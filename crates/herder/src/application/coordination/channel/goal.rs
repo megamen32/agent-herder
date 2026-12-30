@@ -1,5 +1,5 @@
 //! Goals and to-do lists as lines of a topic file. A member has one goal at a
-//! time; a `goal` line changes only what it names, so an agent can also write
+//! thread; a `goal` line changes only what it names, so an agent can also write
 //! one by hand. Lines replace the state, the file keeps the history.
 
 use super::decide::{Code, validate_member};
@@ -68,6 +68,8 @@ pub struct GoalLine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
 }
 
@@ -76,6 +78,8 @@ pub struct GoalLine {
 #[serde(rename_all = "camelCase")]
 pub struct Goal {
     pub from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
     pub text: String,
     /// How the result is checked.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,7 +129,14 @@ pub fn check_goal_line(line: &GoalLine) -> Result<(), Code> {
     {
         return Err("invalid_session");
     }
+    if line.thread.as_ref().is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err("invalid_goal_thread");
+    }
     Ok(())
+}
+
+pub fn goal_key(member: &str, thread: Option<&str>) -> String {
+    thread.map_or_else(|| member.to_owned(), |thread| format!("{member}\0{thread}"))
 }
 
 fn given(value: Option<String>) -> Option<String> {
@@ -154,6 +165,7 @@ pub fn next_goal(current: Option<&Goal>, line: GoalLine) -> Option<Goal> {
             since: line.at.clone(),
             at: line.at,
             from: line.from,
+            thread: line.thread,
         });
     };
     let mut goal = goal.clone();
@@ -180,12 +192,22 @@ pub fn next_goal(current: Option<&Goal>, line: GoalLine) -> Option<Goal> {
     Some(goal)
 }
 
+/// Reopening a personal goal starts another stint; shared items retain
+/// their original creation date.
+pub(super) fn next_personal_goal(current: Option<&Goal>, line: GoalLine) -> Option<Goal> {
+    let mut goal = next_goal(current, line)?;
+    if goal.state.open() && current.is_some_and(|old| !old.state.open()) {
+        goal.since = goal.at.clone();
+    }
+    Some(goal)
+}
+
 /// Decides a goal change: the goal it leads to and the line to append, if
 /// anything changes. A repeated call therefore writes nothing.
 pub fn decide_goal(channel: &Channel, line: GoalLine) -> Result<(Goal, Option<String>), Code> {
     check_goal_line(&line)?;
-    let current = channel.goals.get(&line.from);
-    let next = next_goal(current, line.clone()).ok_or("goal_not_set")?;
+    let current = channel.goals.get(&goal_key(&line.from, line.thread.as_deref()));
+    let next = next_personal_goal(current, line.clone()).ok_or("goal_not_set")?;
     let same = current.is_some_and(|goal| {
         *goal
             == Goal {

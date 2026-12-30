@@ -131,3 +131,11 @@ fn hand_written_lines_fold_beside_letters() {
     );
     assert!(channel.members.contains_key("a"), "others can write to a");
 }
+
+#[test]
+fn the_since_time_of_a_reopened_personal_goal_is_the_new_start() {
+    let closed = Goal { from: "a".into(), text: "ship".into(), state: GoalState::Done,
+        at: Some("two".into()), since: Some("one".into()), ..Goal::default() };
+    let reopen = GoalLine { at: Some("three".into()), ..line(None, Some(GoalState::Active)) };
+    assert_eq!(next_personal_goal(Some(&closed), reopen).unwrap().since.as_deref(), Some("three"));
+}

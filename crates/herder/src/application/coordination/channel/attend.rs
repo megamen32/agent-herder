@@ -91,11 +91,11 @@ impl Work {
             let known = work.signs.entry(key(channel, id)).or_default();
             *known = std::mem::take(known).join(&signs);
         };
-        let own = channel.goals.iter().map(|(id, goal)| (id.as_str(), goal));
+        let own = channel.goals.values().map(|goal| (goal.from.as_str(), goal));
         let shared = channel.tasks.values().filter_map(|task| Some((task.assignee.as_deref()?, &task.goal)));
         for (id, goal) in own.chain(shared) {
             let at = moved(goal);
-            sign(id, match goal.state.open() {
+            sign(goal.session.as_deref().filter(|_| goal.thread.is_some()).unwrap_or(id), match goal.state.open() {
                 true => Signs { holds: Some(at), ..Signs::default() },
                 false => Signs { closed: Some((at, topic.to_owned())), ..Signs::default() },
             });

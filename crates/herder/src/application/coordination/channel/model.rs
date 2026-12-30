@@ -242,8 +242,10 @@ pub struct Channel {
     #[serde(skip)]
     pub later: BTreeMap<String, BTreeSet<u64>>,
     pub questions: BTreeMap<String, Question>,
-    /// The current goal of each member that set one.
+    /// The current personal goal per member and caller thread.
     pub goals: BTreeMap<String, Goal>,
+    #[serde(skip)]
+    pub finished_goals: Vec<Goal>,
     /// The shared to-do items by `task_key`.
     pub tasks: BTreeMap<String, Task>,
     #[serde(skip)]

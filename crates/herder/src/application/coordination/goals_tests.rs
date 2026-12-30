@@ -186,3 +186,47 @@ fn follow_is_read_as_a_value_or_as_its_word() {
     }
     assert_eq!(decode::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
 }
+
+#[test]
+fn same_dot_threads_can_finish_independently_and_recent_goals_are_separate_from_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let now_ms = 1_798_722_000_000;
+    let ctx = Context {
+        now_ms,
+        at: crate::application::coordination::timestamp(now_ms),
+        new_id: "fixture".into(),
+        new_key: "fixture-key".into(),
+        via: "test".into(),
+        session: None,
+        mark: None,
+        public_base: "https://example.test".into(),
+        harnesses: Listing::default,
+    };
+    let send = |mark: &str, data: Value| {
+        let ctx = Context { mark: Some(mark.into()), ..ctx.clone() };
+        let mut args = json!({"topic":"t","me":"pro100-dot"});
+        args.as_object_mut().unwrap().extend(data.as_object().unwrap().clone());
+        super::super::mailbox::call(&store, "goal_set", args, &ctx).unwrap()
+    };
+    send("first", json!({"text":"first goal","session":"chatgpt:first"}));
+    send("second", json!({"text":"second goal","session":"chatgpt:first"}));
+    let active = call(&store, "goal_list", json!({"brief":false}), &ctx, None).unwrap();
+    assert_eq!(active["goals"].as_array().unwrap().len(), 2);
+    send("first", json!({"state":"done","note":"verified"}));
+    send("first", json!({"text":"next goal"}));
+    send("first", json!({"id":"item","text":"shared","state":"done","note":"verified"}));
+    let list = |ctx: &Context| call(&store, "goal_list", json!({"brief":false,"recentGoals":true}), ctx, None).unwrap();
+    let board = list(&ctx);
+    assert_eq!(board["tasks"], json!([]));
+    let goals = board["goals"].as_array().unwrap();
+    assert_eq!(goals.len(), 3, "{board}");
+    let find = |text| goals.iter().find(|g| g["text"] == text).unwrap();
+    assert_eq!(find("first goal")["state"], "done");
+    assert_eq!(find("first goal")["note"], "verified");
+    assert_eq!(find("next goal")["session"], "chatgpt:first");
+    assert_ne!(find("next goal")["thread"], find("second goal")["thread"]);
+    assert_eq!(find("second goal")["state"], "active");
+    let later = Context { now_ms: ctx.now_ms + 86_400_001, ..ctx };
+    assert_eq!(list(&later)["goals"].as_array().unwrap().len(), 2);
+}

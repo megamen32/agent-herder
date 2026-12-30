@@ -101,6 +101,8 @@ struct ListArgs {
     cwd: Option<String>,
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    recent_goals: bool,
     start: Option<usize>,
     /// Branches only, in brief (goal_brief.rs). Without a topic this is the
     /// default; `false` asks for every item of every topic.
@@ -365,8 +367,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             // An id, or a state nobody's own goal has, means a shared item.
             let shared = args.id.is_some() || args.follow.is_some() || args.state == Some(GoalState::Open);
             let own_session = args.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(canonical);
-            let line = GoalLine {
+            let mut line = GoalLine {
                 from: args.me.trim().into(),
+                thread: None,
                 text: args.text,
                 check: args.check,
                 state: args.state,
@@ -476,25 +479,32 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required");
             }
-            let (goal, changed) = store
-                .transact(&path, |channel| match decide_goal(channel, line.clone()) {
-                    Ok((goal, line)) => Outcome {
-                        result: Ok((goal, line.is_some())),
-                        line,
-                    },
-                    Err(code) => Outcome {
-                        line: None,
-                        result: Err(code),
-                    },
+            let session = own_session.or_else(|| ctx.session.as_deref().map(canonical));
+            line.session = session.or(line.session);
+            line.thread = goal_thread(ctx.mark.as_deref(), line.session.as_deref());
+            let (goal, changed, hint) = store
+                .transact(&path, |channel| {
+                    let line = personal_line(channel, line.clone(), ctx.mark.is_some());
+                    let hint = collision_hint(channel, &line);
+                    match decide_goal(channel, line) {
+                        Ok((goal, line)) => Outcome {
+                            result: Ok((goal, line.is_some(), hint)),
+                            line,
+                        },
+                        Err(code) => Outcome {
+                            line: None,
+                            result: Err(code),
+                        },
+                    }
                 })
                 .map_err(io)??;
-            Ok(json!({"goal": goal_json(&topic, &goal), "changed": changed, "file": path}))
+            Ok(json!({"goal": goal_json(&topic, &goal), "changed": changed, "hint": hint, "file": path}))
         }
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
-            if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
+            if !args.recent_goals && super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
                 return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
                     .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()));
             }
@@ -579,9 +589,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut areas = Vec::new();
             let mut closed = 0;
             let mut told = Vec::new();
+            let since_ms = args.recent_goals.then(|| ctx.now_ms.saturating_sub(DAY_MS));
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
-                let channel = store.read(&path).map_err(io)?;
+                let channel = store.read_goals_since(&path, since_ms).map_err(io)?;
                 if let Some(me) = args.me.as_deref().filter(|_| picked.is_some()) {
                     told.extend(super::goal_tree::tell_once(store, topic, me, &channel));
                 }
@@ -592,7 +603,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
                 }));
                 areas.extend(areas_json(topic, &channel));
-                goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
+                goals.extend(shown.into_iter().map(|goal| board_goal_json(topic, &channel, goal, args.recent_goals)));
+                if args.recent_goals {
+                    goals.extend(recent_done(&channel, args.all, ctx.now_ms)
+                        .map(|goal| board_goal_json(topic, &channel, goal, true)));
+                }
             }
             let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
             if let Some(lines) = told.pop() {
@@ -603,6 +618,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         _ => Err("unsupported"),
     }
 }
+
+#[cfg(unix)]
+#[path = "goal_activity.rs"]
+mod activity;
+#[cfg(unix)]
+use activity::{DAY_MS, board_goal_json, collision_hint, goal_thread, personal_line, recent_done};
 
 #[cfg(test)]
 #[path = "goals_tests.rs"]

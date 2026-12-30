@@ -4,7 +4,7 @@
 use super::{ChatRecord, tick::Run};
 use crate::adapters::chatgpt::{NormalizedMessage, autopilot_loop::OWNER_STOP};
 use crate::application::coordination::{
-    channel::{Goal, GoalLine, GoalState, Outcome, decide_goal},
+    channel::{Goal, GoalLine, GoalState, Outcome, decide_goal, goal_key},
     channel_store::ChannelStore,
 };
 use serde_json::{Value, json};
@@ -122,9 +122,11 @@ pub fn verdict_line(before: &ChatRecord, after: &ChatRecord, goal: &Goal) -> Opt
 /// Effect: appends the line, unless the agent changed its goal in the meantime.
 pub fn record(store: &ChannelStore, declared: &Declared, line: GoalLine, at: &str) -> std::io::Result<()> {
     let Some(path) = store.topic_path(&declared.topic) else { return Ok(()) };
-    let line = GoalLine { via: Some("autopilot".into()), at: Some(at.into()), ..line };
+    let thread = declared.goal.thread.clone();
+    let key = goal_key(&declared.goal.from, thread.as_deref());
+    let line = GoalLine { thread, via: Some("autopilot".into()), at: Some(at.into()), ..line };
     store.transact(&path, |channel| {
-        let current = channel.goals.get(&declared.goal.from) == Some(&declared.goal);
+        let current = channel.goals.get(&key) == Some(&declared.goal);
         let decided = current.then(|| decide_goal(channel, line.clone()).ok()).flatten();
         Outcome { line: decided.and_then(|(_, line)| line), result: () }
     })
