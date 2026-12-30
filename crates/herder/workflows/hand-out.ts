@@ -37,25 +37,8 @@ const ROUTER_SCHEMA = {
   properties: { kind: { type: "string", minLength: 1 }, reason: { type: "string", minLength: 1 } },
 };
 
-// A worker is done once its PR is pushed (owner, 30.12.2026): merge-green lands it, and what breaks later goes to a
-// fresh worker. Only an item that others wait for stays open until the merge; no model runs meanwhile.
 const firstLook = 5 * 60000;
 const rarest = 15 * 60000;
-const longestWait = 3 * 24 * 3600000;
-
-type Waiting = { deadlineMs: number; delayMs: number; errors: number };
-type Look = { nowMs: number; state?: GitPull["state"]; error?: string };
-
-// Pure: how the wait for the merge goes on after a look at the PR; a note ends it.
-export function afterLook(w: Waiting, look: Look): Waiting | { note: string } {
-  if (look.state === "MERGED") return { note: "The PR is merged." };
-  if (look.state === "CLOSED") return { note: "The PR was closed without a merge." };
-  const errors = look.error ? w.errors + 1 : 0;
-  if (errors === 3) return { note: `The PR could not be read, so nobody knows whether it is merged: ${look.error}` };
-  if (look.nowMs >= w.deadlineMs) return { note: "The PR is not merged after three days: begin from its branch." };
-  return { ...w, errors, delayMs: Math.min(w.delayMs * 2, rarest) };
-}
-
 // Pure: the last model of the route is out of quota for long: herder puts the item off until the reset.
 // `before` is what this run already has, so that the next worker goes on with its PR and opens no second one.
 export function quotaAnswer(error: unknown, route: any[], before?: { result?: string; pr?: string }): { outcome: "quota"; result: string; until: number } | undefined {
@@ -85,18 +68,6 @@ export function deadRunNote(item: Held, run: any): string | undefined {
   const text = typeof run.result === "string" ? run.result : JSON.stringify(run.result ?? "");
   const pr = text.match(/https:\/\/github\.com\/[^\s)]+\/pull\/\d+/)?.[0];
   return `Hand-out run ${item.run_id} ended ${run.state}: ${error}${pr ? `; PR ${pr}` : ""}`;
-}
-
-async function merged(url: string): Promise<string> {
-  let waiting: Waiting = { deadlineMs: await now() + longestWait, delayMs: firstLook, errors: 0 };
-  for (;;) {
-    await sleep(waiting.delayMs);
-    let read: { state?: GitPull["state"]; error?: string };
-    try { read = { state: (await git({ op: "pull", url })).state }; } catch (error) { read = { error: String((error as Error)?.message ?? error) }; }
-    const next = afterLook(waiting, { nowMs: await now(), ...read });
-    if ("note" in next) return next.note;
-    waiting = next;
-  }
 }
 
 const longestLook = 20 * 3600000; // below the day after which an item in work counts as left alone
@@ -477,10 +448,8 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         const back = await call("goal_set", { ...item, state: "active", assignee: start.me });
         if (back.heldBy) return { id: start.id, heldBy: back.heldBy };
         answer = { ...answer, outcome, result: `${rest}\n${note}`, pr: undefined };
-        if (outcome === "done" && start.awaited) answer.result += `\n${await merged(rest.split("\n").pop()!)}`;
       } else if (answer?.outcome === "done" && answer.pr) {
-        const note = start.awaited ? `\n${await merged(answer.pr)}` : "";
-        answer = { ...answer, result: `${answer.result}\n${answer.pr}${note}` };
+        answer = { ...answer, result: `${answer.result}\n${answer.pr}` };
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {

@@ -31,6 +31,8 @@ pub enum Standing {
     Decide,
     /// Put off to a later time.
     Later,
+    /// Progress depends on checks, merge or rollout of a named PR.
+    Pull,
     /// Other items have to be closed first.
     After,
     /// Offered to `assignee`, who still has time to answer.
@@ -81,9 +83,31 @@ pub fn quiet_for(task: &Task, now_ms: i64) -> i64 {
     changed_ms(task).map_or(0, |at| now_ms - at)
 }
 
+/// The deferrer is the writer of the condition or date, not the assignee.
+pub(super) fn author(current: Option<&Task>, line: &super::TaskLine, due: Option<&str>, until: Option<&str>) -> Option<String> {
+    let set = |s: Option<&str>| s.is_some_and(|s| !s.trim().is_empty());
+    if !set(due) && !set(until) {
+        return None;
+    }
+    if set(line.due.as_deref()) || set(line.until.as_deref()) || line.remind == Some(true) {
+        let who = &line.goal.from;
+        return Some(if line.remind == Some(true) || who == "owner" {
+            "owner".into()
+        } else if super::super::hand_out::is_hands(who) {
+            HERDER.into()
+        } else {
+            who.clone()
+        });
+    }
+    current.and_then(|task| task.deferred_by.clone())
+}
+
 pub fn standing(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
     if !task.goal.state.open() || super::tree::cancelled(channel, task) {
         return Standing::Closed;
+    }
+    if super::pull_wait::current(task).is_some() {
+        return Standing::Pull;
     }
     if super::tree::branch(channel, task) {
         return match super::tree::need(channel, task, now_ms) {
@@ -180,6 +204,8 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
     let mut letters = follow::silent(channel, topic, clock);
     let mut asked = Vec::new();
     for (key, task) in &channel.tasks {
+        let id = format!("{}-recovery-{}", clock.new_id, asked.len());
+        asked.extend(super::recovery::letter(channel, topic, task, &Clock { new_id: &id, ..*clock }));
         if super::remind::come(task, clock.now_ms) && !super::tree::cancelled(channel, task) {
             let clock = Clock { new_id: &format!("{}-remind-{}", clock.new_id, asked.len()), ..*clock };
             let ask = super::remind::ask(task, HERDER);

@@ -1,27 +1,13 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { isoTime, afterLook, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
+import main, { isoTime, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
 
 const pr = "https://github.com/team/project/pull/8";
 const done = { outcome: "done", result: "pushed", pr };
-const minutes = 60000;
-const wait = { deadlineMs: 100 * minutes, delayMs: 5 * minutes, errors: 0 };
-test.each([
-  [{}, { nowMs: 1, state: "MERGED" }, { note: "The PR is merged." }],
-  [{}, { nowMs: 1, state: "CLOSED" }, { note: "The PR was closed without a merge." }],
-  [{}, { nowMs: 1, state: "OPEN" }, { ...wait, delayMs: 10 * minutes }],
-  [{ delayMs: 10 * minutes, errors: 2 }, { nowMs: 1, state: "OPEN" }, { ...wait, delayMs: 15 * minutes }],
-  [{}, { nowMs: 1, error: "offline" }, { ...wait, errors: 1, delayMs: 10 * minutes }],
-  [{ errors: 2 }, { nowMs: 1, error: "HTTP 403" }, { note: "The PR could not be read, so nobody knows whether it is merged: HTTP 403" }],
-  [{}, { nowMs: wait.deadlineMs, state: "OPEN" }, { note: "The PR is not merged after three days: begin from its branch." }],
-  [{}, { nowMs: wait.deadlineMs, state: "MERGED" }, { note: "The PR is merged." }],
-] as [Partial<typeof wait>, any, any][])("how the wait for the merge goes on %#", (over, look, expected) => {
-  expect(afterLook({ ...wait, ...over }, look)).toEqual(expected);
-});
 /** An item whose worker answers with a PR; `looks` are the states GitHub shows. */
-async function follow(looks: unknown[], awaited: boolean, answers: any[] = [done]) {
+async function follow(looks: unknown[], answers: any[] = [done]) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
   const sleep = vi.fn(async (ms: number) => { time += ms; });
@@ -32,13 +18,13 @@ async function follow(looks: unknown[], awaited: boolean, answers: any[] = [done
   });
   vi.stubGlobal("sleep", sleep);
   vi.stubGlobal("git", git);
-  const { sets, asked } = await run(["a"], answers, undefined, [], {}, { awaited });
+  const { sets, asked } = await run(["a"], answers);
   return { answer: sets[sets.length - 1].answer, asked, sleep, git, sets };
 }
 
 // Owner, 30.12: a worker is finished once its PR is pushed; what breaks later goes to a fresh one.
-test("a pushed PR ends the item at once, whatever its checks say", async () => {
-  const { answer, asked, git, sleep } = await follow([], false);
+test("a pushed PR ends the worker's turn without waiting for merge", async () => {
+  const { answer, asked, git, sleep } = await follow([]);
   expect([asked.length, git.mock.calls.length, sleep.mock.calls.length]).toEqual([1, 0, 0]);
   expect(answer).toEqual({ outcome: "done", result: `pushed\n${pr}`, again: 0 });
 });
@@ -55,25 +41,11 @@ test.each([
 ])("a PR of which %s ran, %#", async (checked, looks, readied, outcome, note) => {
   const exec = vi.fn(async () => ({ exitCode: 0, stderr: "", stdout: "" }));
   vi.stubGlobal("exec", exec);
-  const { answer, asked, sets } = await follow([...looks], false, [{ ...done, checked }]);
+  const { answer, asked, sets } = await follow([...looks], [{ ...done, checked }]);
   expect([answer.outcome, exec.mock.calls.length, asked.length]).toEqual([outcome, readied, 1]);
   expect(answer.result).toContain(note);
   // While GitHub compiles, the item takes no place of the hand-out.
   expect(sets.some(set => set.state === "open" && set.assignee === "" && set.due)).toBe(checked === "nothing");
-});
-
-test("an item that others wait for ends with the merge, without a model", async () => {
-  const open = { state: "OPEN" };
-  const { answer, asked, git, sleep } = await follow([open, new Error("offline"), open, { state: "MERGED" }], true);
-  expect(asked).toHaveLength(1);
-  expect(git).toHaveBeenCalledWith({ op: "pull", url: pr });
-  expect(sleep.mock.calls.map(([ms]) => ms / minutes)).toEqual([5, 10, 15, 15]);
-  expect(answer).toEqual({ outcome: "done", result: `pushed\n${pr}\nThe PR is merged.`, again: 0 });
-});
-
-test("a PR nobody merges frees the waiting items after three days", async () => {
-  const { answer } = await follow(Array(400).fill({ state: "OPEN" }), true);
-  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("not merged after three days") });
 });
 
 test("without a PR the original answer passes straight through", async () => {
@@ -311,7 +283,7 @@ test.each([[false, true], [true, false]])("planner %s: a long quota wait gives t
 });
 
 test("a second try that meets the limit keeps the PR for the next worker", async () => {
-  const { answer } = await follow([], false, [{ ...done, outcome: "not_done" }, Object.assign(new Error("quota"), { resetsAt: until })]);
+  const { answer } = await follow([], [{ ...done, outcome: "not_done" }, Object.assign(new Error("quota"), { resetsAt: until })]);
   expect(answer).toMatchObject({ outcome: "quota", until, result: expect.stringContaining(pr) });
 });
 

@@ -194,9 +194,17 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
             .leaving(taken)
             .trying(tries)
             .observing(read, Arc::new(herder::application::log_queue::line));
+        let mut pulls = tokio::task::JoinSet::new();
         for round in 0u64.. {
             let full = round.is_multiple_of(FULL_SCAN_TICKS);
             let mut outcome = waker.round(&store, full, &deliver).await;
+            // Do not wait for GitHub on the path that delivers mail.
+            if round.is_multiple_of(8) && pulls.is_empty() {
+                let items = waker.scan.pull_items();
+                if !items.is_empty() {
+                    pulls.spawn(herder::application::coordination::pull_reconcile::round(store.clone(), items));
+                }
+            }
             let tick = tokio::time::sleep(WAKE_TICK);
             tokio::pin!(tick);
             loop {
@@ -207,6 +215,14 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
                 outcome = tokio::select! {
                     () = &mut tick => break,
                     settled = waker.settle(&store), if !waker.tasks.is_empty() => settled.map(drop),
+                    read = pulls.join_next(), if !pulls.is_empty() => {
+                        match read {
+                            Some(Ok(Err(error))) => herder::qlog!("PR wait pass failed: {error}"),
+                            Some(Err(error)) => herder::qlog!("PR wait pass stopped: {error}"),
+                            _ => (),
+                        }
+                        Ok(())
+                    },
                 };
             }
         }

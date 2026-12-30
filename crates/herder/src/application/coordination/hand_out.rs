@@ -65,8 +65,6 @@ pub struct Start {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub router: Option<RouterStart>,
     pub folder: String,
-    /// Other items wait for this one: its PR has to be merged before it is done.
-    pub awaited: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -271,7 +269,6 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             away,
             router,
             folder,
-            awaited: super::channel::waited_for(channel, &task.id),
         }))
     };
     // An urgent item begins above the number of the project as well.
@@ -577,11 +574,10 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_ends_with_its_pr_and_only_an_awaited_item_waits_for_the_merge() {
+    fn a_worker_ends_with_its_pr_even_if_other_items_wait_for_it() {
         let file = item("api", r#","size":"S""#) + &item("alone", r#","size":"S""#) + &item("ui", r#","size":"S","after":["API"]"#);
         let starts = startable(configured, &fold(&file), "p", &models(), 9, 0, "r1", &[], &mut Slots::default());
-        let awaited: Vec<_> = starts.iter().map(|start| (start.id.as_str(), start.awaited)).collect();
-        assert_eq!(awaited, [("api", true), ("alone", false)]);
+        assert_eq!(starts.iter().map(|start| start.id.as_str()).collect::<Vec<_>>(), ["api", "alone"]);
         for part in ["with its address (https://github.com/OWNER/REPO/pull/N) in pr", "whatever breaks later goes to a fresh worker"] {
             assert!(starts[0].prompt.contains(part), "{}", starts[0].prompt);
         }
