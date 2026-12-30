@@ -22,7 +22,14 @@ pub(crate) fn finish(child: &mut Child) -> io::Result<ExitStatus> {
         let killed = child.kill();
         let status = child.wait();
         drain()?;
-        killed?;
+        // A naturally exited child may race with cleanup; its kill(2) returns
+        // ESRCH/InvalidInput even though wait() supplied the real status.
+        if let Err(error) = killed {
+            match error.kind() {
+                io::ErrorKind::InvalidInput | io::ErrorKind::NotFound => {}
+                _ => return Err(error),
+            }
+        }
         status
     }
     #[cfg(not(target_os = "linux"))]
