@@ -24,7 +24,9 @@ pub(super) fn early(tool: &str, args: &catalog::Request) -> EarlyRoute {
         )) => EarlyRoute::CodexQuestion,
         ("human_request", R::HumanRequest(
             catalog::HumanRequest::Get { .. }
-            | catalog::HumanRequest::ListForPanel { .. },
+            | catalog::HumanRequest::ListForPanel { .. }
+            | catalog::HumanRequest::DeliverKeptForPanel { .. }
+            | catalog::HumanRequest::AnswerForPanel { .. },
         )) => EarlyRoute::HumanRequest,
         ("wait", R::Wait(catalog::Wait::Register {
             kind: catalog::WaitKind::Process { .. }, ..

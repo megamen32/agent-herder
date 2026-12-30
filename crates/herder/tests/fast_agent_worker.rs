@@ -44,6 +44,7 @@ fn runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
         json!({"harness":"fast-agent","ahapVersion":"0.1"}),
     );
     assert_eq!(init["capabilities"]["modelAtCreate"], true);
+    assert_eq!(init["capabilities"]["cancelByInput"], true);
     rpc("init", json!({}));
     rpc
 }
@@ -137,12 +138,17 @@ print('ok')
         (&a, "hold", "stopped"),
     ] {
         let key = json!({"id":id});
+        let mut sent = Value::Null;
         if !msg.is_empty() {
-            let receipt = rpc("sendMessage", send(id, msg));
-            assert_eq!(receipt["ok"], true, "{receipt}");
+            sent = rpc("sendMessage", send(id, msg));
+            assert_eq!(sent["ok"], true, "{sent}");
         }
         if msg == "hold" {
-            rpc("stopSession", key.clone());
+            // The stop herder itself sends: only the named input is cut.
+            let mut cancel = |input: &Value| rpc("cancelTurn", json!({"id":id,"inputMessageId":input}));
+            assert_eq!(cancel(&receipt["nativeInputMessageId"])["cancelled"], false);
+            let input = &sent["nativeInputMessageId"];
+            assert_eq!(cancel(input), json!({"sessionId":id,"inputMessageId":input,"cancelled":true}));
         }
         if matches!(msg, "firstcut" | "latercut") {
             for _ in 0..500 {
