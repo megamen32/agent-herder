@@ -84,7 +84,7 @@ test("the worker learns the reason and the limits", () => {
 
 function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, conflicts = [] as string[], touches = {} as { [number: string]: string[] } } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
-  const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [];
+  const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [], searchScripts: string[] = [];
   if (seen) saved.set("seen", Object.fromEntries(pulls.map(p => [keyOf(p), p.head]))); // the look before found them ready too
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("state", { get: async (k: string) => saved.get(k) ?? null, set: async (k: string, v: any) => saved.set(k, v) });
@@ -98,6 +98,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     const script: string = argv[2], done = (stdout: string, exitCode = 0) => ({ exitCode, stdout, stderr: "HTTP 405", timedOut: false, truncated: false });
     expect(script).toMatch(/^export HOME=~\n/);
     if (script.includes("search(")) { // two PRs a page
+      searchScripts.push(script);
       if (hiccups-- > 0) return done("", 1);
       const from = Number(argv[4] || 0), next = from + 2 < pulls.length ? String(from + 2) : null;
       return done([{ next }, ...pulls.slice(from, from + 2)].map(line => JSON.stringify(line)).join("\n"));
@@ -111,7 +112,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     if (verb === refuse) return done("", 1);
     return done(verb === "update-branch" ? update : "");
   });
-  return { saved, calls, sets };
+  return { saved, calls, sets, searchScripts };
 }
 
 test("a finished PR is merged at the judged head without a model, PRs above it move to its base", async () => {
@@ -122,7 +123,7 @@ test("a finished PR is merged at the judged head without a model, PRs above it m
   expect(sets).toEqual([]);
 });
 
-test("a green PR in the second owner's repository is merged the same way", async () => {
+test("the owner scan joins owner qualifiers with OR", async () => {\n  const { searchScripts } = world([pull]);\n  await main();\n  expect(searchScripts.some(script => script.includes("(user:megamen32 OR user:bezrabot)"))).toBe(true);\n});\n\ntest("a green PR in the second owner's repository is merged the same way", async () => {
   const { calls } = world([{ ...pull, repo: "bezrabot/exmanager-core", number: 6, branch: "occasion-store" }]);
   expect((await main()).told).toEqual({ "bezrabot/exmanager-core#6": "merged" });
   expect(calls[0]).toEqual(["/merge", "bezrabot/exmanager-core", "6", "abc", "squash"]);
