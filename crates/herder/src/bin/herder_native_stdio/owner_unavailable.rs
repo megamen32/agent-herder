@@ -388,6 +388,7 @@ pub(super) fn build_with_reason(
 mod export_diagnostic_tests {
     use super::{export_failure_reason, message_page_complete, RefuseNative};
     use herder::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
+    use herder::mcp::{catalog, transport::ApplicationPort};
     use serde_json::json;
 
     #[test]
