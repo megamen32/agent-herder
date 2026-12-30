@@ -95,9 +95,9 @@ fn rows(models: &WorkerModels, provider: &str, base: &Value) -> io::Result<Vec<(
 /// What the settings of a project add: rows of accounts it does not take are
 /// switched off, and if the usual model is one of them, the same model on an
 /// account it takes stands in.
-fn hidden(models: &WorkerModels, topic: &str, config: &Value) -> Option<Value> {
+fn hidden(models: &WorkerModels, topics: &[String], config: &Value) -> Option<Value> {
     let served: BTreeSet<_> = models.accounts.values().flat_map(|map| map.keys()).collect();
-    let refused = |model: &str| allowed::refused_model(models, topic, model);
+    let refused = |model: &str| topics.iter().any(|topic| allowed::refused_model(models, topic, model));
     let mut tree = json!({});
     for provider in served {
         let keys = config["providers"][provider]["models"].as_object().into_iter().flat_map(|rows| rows.keys());
@@ -325,15 +325,18 @@ fn providers(global: &Path, models: &WorkerModels, problems: &mut Vec<String>) -
     }
     root.to_serde_value().ok_or_else(invalid)
 }
-/// The folders to look after with the project whose rule holds there: those of
-/// the projects, then all others people open in OpenCode, for their parts.
-fn places(models: &WorkerModels, known: &Value, folders: &[String], paths: impl Fn(&str) -> Vec<PathBuf>) -> Vec<(String, Option<String>)> {
+/// The folders to look after, each with all projects whose rules hold there:
+/// those of the projects, then all others people open in OpenCode.
+fn places(models: &WorkerModels, known: &Value, folders: &[String], paths: impl Fn(&str) -> Vec<PathBuf>) -> Vec<(Vec<String>, Option<String>)> {
     let own: Vec<_> = models.projects.iter().map(|(topic, project)| {
-        (topic.clone(), project.folder.as_deref().or_else(|| known[topic]["folder"].as_str()).map(str::to_owned))
+        let folder = project.folder.as_deref().or_else(|| known[topic]["folder"].as_str());
+        let others = folder.map(|folder| allowed::owners(models, &paths(folder))).unwrap_or_default();
+        let topics = [topic.clone()].into_iter().chain(others.into_iter().filter(|other| other != topic));
+        (topics.collect(), folder.map(str::to_owned))
     }).collect();
     let others: Vec<_> = folders.iter()
-        .filter(|folder| !own.iter().any(|(_, known)| known.as_ref() == Some(*folder)))
-        .map(|folder| (allowed::owner(models, &paths(folder)).unwrap_or_default().to_owned(), Some(folder.clone())))
+        .filter(|folder| !own.iter().any(|(_, known): &(Vec<String>, _)| known.as_ref() == Some(*folder)))
+        .map(|folder| (allowed::owners(models, &paths(folder)), Some(folder.clone())))
         .collect();
     [own, others].concat()
 }
@@ -351,8 +354,9 @@ fn sync_folders(global: &Path, models: &WorkerModels, known: &Value, folders: &[
         problems.push("Не удалось прочитать общие настройки OpenCode".into());
         return Some(problems.join("; "));
     };
-    for (topic, folder) in &places(models, known, folders, allowed::paths) {
-        let pin = hidden(models, topic, &config);
+    for (topics, folder) in &places(models, known, folders, allowed::paths) {
+        let topic = topics.join(", ");
+        let pin = hidden(models, topics, &config);
         let pin = pin.as_ref();
         let Some(folder) = folder.as_deref().map(Path::new).filter(|p| p.is_dir()) else {
             if pin.is_some() {
@@ -555,13 +559,18 @@ mod tests {
 
     #[test]
     fn a_part_of_a_project_and_its_worktrees_follow_its_rule() {
-        let mut models = two("app", Path::new("/w/app"), json!({"exceptAccounts":["x/b"],"parts":["tools"]}));
+        let mut models = two("app", Path::new("/w/app"), json!({"exceptAccounts":["x/b"],"parts":["tools","lib"]}));
         models.projects.insert("free".into(), Project::default());
+        // `lib` is a project of its own and a part of `app`: both rules hold.
+        models.projects.insert("lib".into(), Project { folder: Some("/w/lib".into()), except_accounts: vec!["x/c".into()], ..Project::default() });
         let folders = ["/w/app", "/w/tools", "/trees/fix", "/w/other"].map(str::to_owned);
         let paths = |folder: &str| if folder == "/trees/fix" { vec!["/w/app".into()] } else { vec![folder.into()] };
         let found = places(&models, &json!({"free":{"folder":"/w/free"}}), &folders, paths);
-        let at = |topic: &str, folder: &str| (topic.to_owned(), Some(folder.to_owned()));
-        assert_eq!(found, [at("app", "/w/app"), at("free", "/w/free"), at("app", "/w/tools"), at("app", "/trees/fix"), at("", "/w/other")]);
+        let at = |topics: &[&str], folder: &str| (topics.iter().map(|topic| topic.to_string()).collect::<Vec<_>>(), Some(folder.to_owned()));
+        assert_eq!(found, [at(&["app"], "/w/app"), at(&["free"], "/w/free"), at(&["lib", "app"], "/w/lib"),
+            at(&["app"], "/w/tools"), at(&["app"], "/trees/fix"), at(&[], "/w/other")]);
+        let config = json!({"providers":{"p":{"models":{"g":{},"b/g":{}}}}});
+        assert_eq!(hidden(&models, &["lib".into(), "app".into()], &config), hidden(&models, &["app".into()], &config));
     }
 
     #[test]
@@ -569,7 +578,7 @@ mod tests {
         for (usual, refused, expected) in [("p/b/g", "x/b", json!("p/g")), ("p/g", "x/a", json!("p/b/g")), ("p/g", "x/b", json!(null)), ("q/g", "x/a", json!(null))] {
             let models = two("app", Path::new("/w"), json!({"exceptAccounts":[refused]}));
             let config = json!({"model":usual,"providers":{"p":{"models":{"g":{},"b/g":{}}}}});
-            assert_eq!(hidden(&models, "app", &config).unwrap()["model"], expected, "{usual} {refused}");
+            assert_eq!(hidden(&models, &["app".into()], &config).unwrap()["model"], expected, "{usual} {refused}");
         }
     }
 

@@ -101,12 +101,13 @@ pub fn takes(models: &WorkerModels, topic: &str, instance: &str, model: Option<&
     })
 }
 
-/// The project with a rule that these paths belong to (`refusal`).
-pub fn owner<'a>(models: &'a WorkerModels, paths: &[PathBuf]) -> Option<&'a str> {
+/// All projects with a rule that these paths belong to (`refusal`).
+pub fn owners(models: &WorkerModels, paths: &[PathBuf]) -> Vec<String> {
     models.projects.iter()
         .filter(|(_, project)| !project.only_accounts.is_empty() || !project.except_accounts.is_empty())
-        .find(|(topic, project)| paths.iter().any(|path| holds(topic, project, path)))
-        .map(|(topic, _)| topic.as_str())
+        .filter(|(topic, project)| paths.iter().any(|path| holds(topic, project, path)))
+        .map(|(topic, _)| topic.clone())
+        .collect()
 }
 
 /// Whether the project refuses this model id on an instance that serves its provider.
@@ -199,8 +200,8 @@ mod tests {
     #[test]
     fn a_part_belongs_to_the_project_with_the_rule() {
         let set = models();
-        for (path, expected) in [("/w/film_tools", Some("video_watching")), ("/srv/films/x", Some("video_watching")), ("/srv/free", None), ("/w", None)] {
-            assert_eq!(owner(&set, &[path.into()]), expected, "{path}");
+        for (path, expected) in [("/w/film_tools", vec!["video_watching"]), ("/srv/films/x", vec!["video_watching"]), ("/srv/free", vec![]), ("/w", vec![])] {
+            assert_eq!(owners(&set, &[path.into()]), expected, "{path}");
         }
     }
 
