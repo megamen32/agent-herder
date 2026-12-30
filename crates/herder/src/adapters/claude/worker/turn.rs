@@ -85,7 +85,7 @@ pub(in crate::adapters) enum Outcome {
     /// The provider refused the account (401/403): retrying the same key repeats it.
     Auth(String),
     Stopped,
-    /// Killed from outside before a result: the runner resumes the turn once.
+    /// Killed from outside before a result: the runner decides whether to resume the turn.
     Cut,
 }
 
@@ -240,7 +240,7 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
 }
 
 /// The words the CLI gets: the message, or a nudge when the turn was cut.
-pub(in crate::adapters) fn prompt(row: &Value) -> &str {
+fn prompt(row: &Value) -> &str {
     if row["resumed"] == true {
         "Your turn was cut off by a Herder restart. Continue where you left off."
     } else {
@@ -249,11 +249,10 @@ pub(in crate::adapters) fn prompt(row: &Value) -> &str {
 }
 
 /// Record the CLI before giving it work: the helper can die first.
-pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut std::process::Child) -> io::Result<()> {
-    let mut running = row.clone();
+pub(in crate::adapters) fn record_process(dir: &Path, row: &mut Value, child: &mut std::process::Child) -> io::Result<()> {
     let observed=crate::process::capture_process(child.id(),"local").and_then(|identity|{
-        running["process"]=json!(identity);
-        atomic(&dir.join("session"),&running)
+        row["process"]=json!(identity);
+        atomic(&dir.join("session"),row)
     });
     if observed.is_err() {
         let _ = child.kill();
@@ -266,22 +265,33 @@ pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut s
 pub(in crate::adapters) fn supervise(
     child: &mut std::process::Child,
     stop: &Path,
-    mut poll: impl FnMut() -> io::Result<()>,
+    mut poll: impl FnMut(bool),
 ) -> io::Result<std::process::ExitStatus> {
-    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
-        poll()?;
+    let observed = loop {
+        if stop.exists() {
+            break Ok(());
+        }
+        let exited = match crate::process::child_exited_without_reap(child.id()) {
+            Ok(exited) => exited,
+            Err(error) => break Err(error),
+        };
+        // Before reaping: even an exited child's PID still belongs to this turn.
+        poll(exited);
+        if exited {
+            break Ok(());
+        }
         thread::sleep(Duration::from_millis(50));
-    }
+    };
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    child.wait()
+    let status = child.wait();
+    observed.and(status)
 }
 
 pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
-    let messages = row["messages"].as_array().unwrap();
     let cwd = PathBuf::from(info["cwd"].as_str().unwrap());
     let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
     let fresh = !resumable(
@@ -361,14 +371,15 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    let id = id.to_owned();
     record_process(dir, row, &mut child)?;
     let stdout = child.stdout.take().unwrap();
-    let session = id.to_owned();
+    let session = id;
     let usage = dir.join("usage.jsonl");
     let prompt = if row["resumed"] == true && !fresh {
         prompt(row)
     } else {
-        messages.last().unwrap()["text"].as_str().unwrap()
+        row["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
     }.to_owned();
     if let Some(owner) = owner {
         return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
@@ -394,7 +405,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    let status = supervise(&mut child, &stop, || Ok(()))?;
+    let status = supervise(&mut child, &stop, |_| {})?;
     // A detached descendant may still hold the pipe after a crash.
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
