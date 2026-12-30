@@ -57,23 +57,26 @@ const RESTORE_PAUSE: Duration = Duration::from_millis(500);
 
 impl ChatGptReader {
     /// One send. In an open conversation, text already in the box is no reason to refuse: herder's own
-    /// leftover goes, a person's draft comes back after the send.
+    /// leftover goes, a person's draft comes back after the send. `before_click`: called with the chat's
+    /// prompts once the page listed them, before anything is typed.
     pub(crate) async fn submit_guarded(
         &mut self,
         conversation_id: Option<&str>,
         text: &str,
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
+        before_click: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use {crate::adapters::browser::Refusal, BrowserSubmitError::Refused};
-        let mut sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, None, None).await;
+        let mut before_click = before_click;
+        let mut sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, None, before_click.as_deref_mut()).await;
         let Some(id) = conversation_id else { return sent };
         let mut taken = None;
         if matches!(sent, Err(Refused(Refusal::Draft))) {
             match self.make_room(id, text).await {
                 Next::Send(draft) => {
                     taken = draft;
-                    sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, None, None).await;
+                    sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, None, before_click.as_deref_mut()).await;
                 }
                 Next::Refuse(draft) => taken = draft,
             }

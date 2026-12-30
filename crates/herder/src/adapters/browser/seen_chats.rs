@@ -91,7 +91,8 @@ pub(super) fn known(config: &Config) -> Chats {
 fn save(config: &Config, chats: &Chats) -> std::io::Result<()> {
     let path = file(config);
     if let Some(root) = path.parent() {
-        std::fs::create_dir_all(root)?;
+        // Ours alone, whatever the umask: the draft store refuses a root that others may write to.
+        drafts::directory_file(root, true)?;
     }
     let part = path.with_extension(format!("{}.part", std::process::id()));
     std::fs::write(&part, serde_json::to_vec(chats)?)?;

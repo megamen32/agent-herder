@@ -301,7 +301,7 @@ impl ChatGptReader {
         text: &str,
         attachments: &[BrowserAttachment],
     ) -> Result<(String, String), BrowserSubmitError> {
-        self.submit_guarded(conversation_id, text, attachments, None)
+        self.submit_guarded(conversation_id, text, attachments, None, None)
             .await
     }
 
