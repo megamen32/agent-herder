@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import { ModelLimitSection, type AccountRates } from "../src/web-ui/quota-panel.js";
+import { LimitTokensLeft, leftScale, ModelLimitSection, type AccountRates, type Subscription } from "../src/web-ui/quota-panel.js";
 
 const day = 86_400_000;
 const account: AccountRates = {
@@ -24,4 +24,17 @@ it("says per model what 1 % of the week holds, how sure that is and what is miss
 
 it("stays away without data", () => {
   expect(renderToStaticMarkup(<ModelLimitSection accounts={[]} />)).toBe("");
+});
+
+
+it("the shared page rows keep a real zero distinct from invalid and missing estimates", () => {
+  const sub: Subscription = { id: "fixture", title: "ChatGPT", known: true, windows: [], left: [
+    { model: "gpt-6.2-sol", tokens: 0 }, { model: "gpt-6.3-astra", tokens: NaN }, { model: "gpt-6.1-terra", tokens: -1 },
+  ] };
+  expect(leftScale([sub, { ...sub, known: false, left: [{ model: "unknown", tokens: 999 }] }])).toBe(1);
+  const html = renderToStaticMarkup(<LimitTokensLeft sub={sub} scale={1} />).replace(/<!-- -->/g, "");
+  expect(html).toContain("0 токенов"); expect(html).toContain("width:0%");
+  expect(html).not.toContain("Astra"); expect(html).not.toContain("Terra"); expect(html).not.toContain("Нет оценки");
+  expect(renderToStaticMarkup(<LimitTokensLeft sub={{ ...sub, left: undefined }} scale={1} />)).toContain("Нет оценки");
+  expect(renderToStaticMarkup(<LimitTokensLeft sub={{ ...sub, known: false }} scale={1} />)).toBe("");
 });

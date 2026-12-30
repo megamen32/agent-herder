@@ -81,7 +81,7 @@ async function getJson<T>(path: string): Promise<T> {
 /** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). */
 export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null };
 export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
-export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[] };
+export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; left?: Array<{ model: string; tokens: number }> };
 type Band = { low: number; high: number };
 type ModelRate = {
   model: string; level: "good" | "rough" | "none"; estimated: boolean; accuracy: string; steps: number;
@@ -110,6 +110,20 @@ const share = (value: number) => Math.min(100, Math.max(0, value));
 
 const numberRu = (value: number, digits = 1) => value.toLocaleString("ru-RU", { maximumFractionDigits: digits });
 const tokensShort = (value: number) => value >= 1e9 ? `${numberRu(value / 1e9)} млрд` : `${numberRu(value / 1e6, value < 1e7 ? 1 : 0)} млн`;
+const leftRows = (s: Subscription) => s.known && Array.isArray(s.left) ? s.left.filter(row => row && typeof row.model === "string" && !!row.model.trim() && Number.isFinite(row.tokens) && row.tokens >= 0) : [];
+export const leftScale = (subs: readonly Subscription[]) => subs.flatMap(leftRows).reduce((max, row) => Math.max(max, row.tokens), 1);
+const leftDetails = "Оценка по прошлому расходу недельного лимита; не учитывает окно 5 ч.";
+export function LimitTokensLeft({ sub, scale }: { sub: Subscription; scale: number }) {
+  const rows = leftRows(sub);
+  if (!rows.length) return sub.known ? <div className="limit-left-unknown" title={leftDetails}>Нет оценки остатка токенов</div> : null;
+  return <div className="limit-left" title={leftDetails}>
+    <small>Примерно осталось до сброса недели</small>
+    {rows.map(({ model, tokens }) => <div key={model} className="limit-left-row">
+      <div className="limit-left-label"><span>{humanModelName(model)}</span><b>{tokens >= 1e6 ? tokensShort(tokens) : numberRu(tokens, 0)} токенов</b></div>
+      <div className="limit-left-track" role="img" aria-label={`${humanModelName(model)}: примерно ${numberRu(tokens, 0)} токенов; ${leftDetails}`}><div className="limit-left-fill" style={{ width: `${share(tokens / scale * 100)}%` }} /></div>
+    </div>)}
+  </div>;
+}
 const span = (band: Band | null | undefined, unit = "") => band ? ` (от ${unit}${numberRu(band.low)} до ${unit}${numberRu(band.high)})` : "";
 const DAY = 86_400_000;
 
@@ -210,6 +224,7 @@ export function peekPlace(anchor: Box, size: Size, view: Size, side: "right" | "
 export function LimitPeekBody({ board, accounts = [], now = new Date() }: { board?: LimitBoard | null; accounts?: readonly AccountName[]; now?: Date }) {
   if (board === undefined) return <p role="status">Читаю лимиты…</p>;
   if (!board) return <p>Лимиты сейчас не прочитать.</p>;
+  const scale = leftScale(board.subscriptions);
   return <>{board.subscriptions.map(sub => <div className="limit-peek-sub" key={sub.id}>
     <div className="limit-peek-name"><strong>{subscriptionName(sub)}</strong><small>{accountMail(accounts, sub.accountId)}</small></div>
     {sub.windows.length ? sub.windows.map(w => <div className={`limit-peek-row tone-${w.tone ?? "neutral"}`} key={w.name}>
@@ -218,6 +233,7 @@ export function LimitPeekBody({ board, accounts = [], now = new Date() }: { boar
       <b>{Math.round(w.usedPercent)} %</b>
       <small>{w.resetAt ? peekReset(w.resetAt, now) : ""}</small>
     </div>) : <small>{sub.reason ?? "Остаток неизвестен"}</small>}
+    <LimitTokensLeft sub={sub} scale={scale} />
   </div>)}
   <small className="limit-peek-legend">Черта на полоске: сколько времени уже прошло.</small></>;
 }
@@ -301,6 +317,7 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
     const timer = setInterval(() => { void load(); }, 180_000);
     return () => { active = false; clearInterval(timer); };
   }, [request, saved]);
+  const scale = leftScale(board?.subscriptions ?? []);
   return <section className="card limit-board">
     <h2 className="section-title">Подписки</h2>
     {board === undefined ? <p role="status">Читаю лимиты подписок…</p>
@@ -311,6 +328,7 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
           <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
           <AccountOwner account={accounts.find(account => account.id === s.accountId)} onSaved={() => setSaved(count => count + 1)} />
           {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
+          <LimitTokensLeft sub={s} scale={scale} />
         </div>)}
         <ModelLimitSection accounts={board.modelRates} />
       </>}
