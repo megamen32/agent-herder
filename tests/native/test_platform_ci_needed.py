@@ -74,7 +74,7 @@ class PlatformCI(unittest.TestCase):
         self.assertIn("native_herder:",routing)
         self.assertIn("python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py",routing)
         pack=routing.index("python3 scripts/package_macos.py")
-        native=routing.index("cargo test --release --locked --target",pack)
+        native=routing.index("cargo test --profile "$PROFILE" --locked --target",pack)
         upload=routing.index("uses: actions/upload-artifact@v4",native)
         self.assertLess(pack,native)
         verify = routing.index("name: Verify native macOS release tests",pack)
@@ -86,6 +86,8 @@ class PlatformCI(unittest.TestCase):
         self.assertIn('test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"',routing[verify:upload])
         self.assertIn('CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core',routing[verify:upload])
         self.assertIn("if-no-files-found: error",routing[upload:])
+        self.assertIn("inputs.macos_archive && 'release' || 'dev'",routing[verify:upload])
+        self.assertIn("macos_archive: ${{ github.event_name != 'pull_request' ||",mac)
         self.assertNotIn("continue-on-error:",routing)
         self.assertNotIn("gh release",routing)
         # Ordinary Linux caller supplies only os, so pack remains off.
