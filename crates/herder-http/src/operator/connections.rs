@@ -1,7 +1,6 @@
 //! Owner cabinet projections. Only explicit owner capabilities may apply changes.
 mod runtime;
 mod scheduled;
-mod extensions;
 use super::adapter_listing;
 use axum::{
     Json, Router,
@@ -110,7 +109,6 @@ async fn projects(
 }
 pub fn routes(home: PathBuf, host: String, server: Primary) -> Router {
     Router::new()
-        .merge(extensions::routes(Owner { runtime: runtime::path(&home), host: host.clone(), server: server.clone() }))
         .route("/api/harness-runtime", get(runtime::get).put(runtime::set))
         .route("/api/adapters", get(adapters))
         .route("/api/sessions/{harness}/projects", get(projects))

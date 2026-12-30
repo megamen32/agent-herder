@@ -1,0 +1,257 @@
+{
+  "inventory": {
+    "instances": [
+      {
+        "instance_ref": "oc-demo",
+        "harness": "opencode",
+        "node_ref": "Рабочая машина",
+        "actions": {
+          "skill": {
+            "actions": [
+              "enable",
+              "disable"
+            ]
+          },
+          "mcp": {
+            "actions": [
+              "enable",
+              "disable"
+            ]
+          }
+        }
+      },
+      {
+        "instance_ref": "cx-demo",
+        "harness": "codex",
+        "node_ref": "Рабочая машина",
+        "actions": {
+          "skill": {
+            "actions": [
+              "enable",
+              "disable"
+            ]
+          },
+          "mcp": {
+            "actions": [
+              "enable",
+              "disable"
+            ]
+          }
+        }
+      },
+      {
+        "instance_ref": "oc-away",
+        "harness": "opencode",
+        "node_ref": "Другая машина",
+        "actions": {},
+        "error": "discovery_unavailable"
+      }
+    ],
+    "items": [
+      {
+        "kind": "skill",
+        "name": "docs",
+        "pack": null,
+        "description": "Проверяет документацию и предлагает понятные формулировки. Отмечает устаревшие примеры и пропущенные шаги.",
+        "places": [
+          {
+            "instance_ref": "oc-demo",
+            "scope": "global",
+            "status": "loaded",
+            "source": "/demo/skills/docs/SKILL.md"
+          },
+          {
+            "instance_ref": "cx-demo",
+            "scope": "global",
+            "status": "disabled",
+            "source": "/demo/skills/docs/SKILL.md"
+          }
+        ]
+      },
+      {
+        "kind": "skill",
+        "name": "notes",
+        "pack": null,
+        "description": "Собирает рабочие заметки и помогает найти нужное решение.",
+        "places": [
+          {
+            "instance_ref": "oc-demo",
+            "scope": "global",
+            "status": "loaded",
+            "source": "/demo/skills/notes/SKILL.md"
+          },
+          {
+            "instance_ref": "cx-demo",
+            "scope": "global",
+            "status": "loaded",
+            "source": "/demo/skills/notes/SKILL.md"
+          }
+        ]
+      },
+      {
+        "kind": "skill",
+        "name": "release-check",
+        "pack": "release-kit",
+        "description": "Проверяет изменения перед выпуском.",
+        "places": [
+          {
+            "instance_ref": "oc-demo",
+            "scope": "global",
+            "status": "loaded",
+            "source": "/demo/plugins/release-kit/skills/release-check/SKILL.md"
+          }
+        ]
+      },
+      {
+        "kind": "skill",
+        "name": "release-plan",
+        "pack": "release-kit",
+        "description": "Собирает план выпуска и список изменений.",
+        "places": [
+          {
+            "instance_ref": "oc-demo",
+            "scope": "global",
+            "status": "loaded",
+            "source": "/demo/plugins/release-kit/skills/release-plan/SKILL.md"
+          },
+          {
+            "instance_ref": "cx-demo",
+            "scope": "global",
+            "status": "loaded",
+            "source": "/demo/plugins/release-kit/skills/release-plan/SKILL.md"
+          }
+        ]
+      },
+      {
+        "kind": "skill",
+        "name": "old-reports",
+        "pack": null,
+        "description": "Собирает отчёты в старом формате.",
+        "places": [
+          {
+            "instance_ref": "oc-demo",
+            "scope": "global",
+            "status": "disabled",
+            "source": "/demo/skills/old-reports/SKILL.md"
+          }
+        ]
+      },
+      {
+        "kind": "mcp",
+        "name": "Справочник",
+        "pack": null,
+        "description": "Находит ответы в документации.",
+        "places": [
+          {
+            "instance_ref": "oc-demo",
+            "scope": "global",
+            "status": "connected",
+            "source": "/demo/config.toml"
+          },
+          {
+            "instance_ref": "cx-demo",
+            "scope": "global",
+            "status": "disabled",
+            "source": "/demo/config.toml"
+          }
+        ]
+      },
+      {
+        "kind": "mcp",
+        "name": "Журнал задач",
+        "pack": null,
+        "description": "Показывает состояние задач по проекту.",
+        "places": [
+          {
+            "instance_ref": "oc-demo",
+            "scope": "global",
+            "status": "needs_auth",
+            "source": "/demo/config.toml"
+          }
+        ]
+      }
+    ]
+  },
+  "refused": {
+    "instances": [
+      {
+        "instance_ref": "oc-demo",
+        "harness": "opencode",
+        "node_ref": "Рабочая машина",
+        "results": [
+          {
+            "name": "notes",
+            "outcome": "disabled",
+            "status": "disabled",
+            "changed": true
+          }
+        ]
+      },
+      {
+        "instance_ref": "cx-demo",
+        "harness": "codex",
+        "node_ref": "Рабочая машина",
+        "results": [
+          {
+            "name": "notes",
+            "code": "action_unsupported",
+            "changed": false
+          }
+        ]
+      },
+      {
+        "instance_ref": "oc-away",
+        "harness": "opencode",
+        "node_ref": "Другая машина",
+        "error": "discovery_unavailable"
+      }
+    ]
+  },
+  "packDisabled": {
+    "instances": [
+      {
+        "instance_ref": "oc-demo",
+        "harness": "opencode",
+        "node_ref": "Рабочая машина",
+        "results": [
+          {
+            "name": "release-check",
+            "outcome": "disabled",
+            "status": "disabled",
+            "changed": true
+          },
+          {
+            "name": "release-plan",
+            "outcome": "disabled",
+            "status": "disabled",
+            "changed": true
+          }
+        ]
+      },
+      {
+        "instance_ref": "cx-demo",
+        "harness": "codex",
+        "node_ref": "Рабочая машина",
+        "results": [
+          {
+            "name": "release-check",
+            "code": "not_present",
+            "changed": false
+          },
+          {
+            "name": "release-plan",
+            "outcome": "disabled",
+            "status": "disabled",
+            "changed": true
+          }
+        ]
+      },
+      {
+        "instance_ref": "oc-away",
+        "harness": "opencode",
+        "node_ref": "Другая машина",
+        "error": "discovery_unavailable"
+      }
+    ]
+  }
+}

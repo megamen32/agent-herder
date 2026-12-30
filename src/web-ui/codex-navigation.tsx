@@ -2,7 +2,7 @@ import { workflowReadRetryDelay } from "./workflow-api.js";
 import * as React from "react";
 
 /** Разделы сайта: название, пояснение и место в меню. Чистые данные, общие для меню и заголовков. */
-export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "settings";
+export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "skills" | "settings";
 
 export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   chat: { label: "Чаты", lead: "Разговоры с агентами на всех машинах." },
@@ -16,6 +16,7 @@ export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   quota: { label: "Лимиты", lead: "Сколько осталось у подписок и на что ушло." },
   logs: { label: "Журнал", lead: "Что происходит внутри пастуха прямо сейчас." },
   projects: { label: "Проекты", lead: "Какие модели и среды можно запускать в каждом проекте." },
+  skills: { label: "Скиллы", lead: "Что умеют агенты в OpenCode и Codex. Лишнее выключается сразу везде." },
   settings: { label: "Настройки", lead: "Как пастух раздаёт дела и что ему разрешено." },
 };
 
@@ -49,7 +50,7 @@ export const createApi = (send: typeof fetch = (path, init) => fetch(path, init)
 export const NAVIGATION_GROUPS: readonly (readonly NavigationId[])[] = [
   ["new", "chat", "questions", "unfinished", "workflows", "jobs"],
   ["search", "machines", "statistics", "quota", "logs"],
-  ["projects", "settings", "menu"],
+  ["projects", "skills", "settings", "menu"],
 ];
 /** На телефоне внизу помещаются пять кнопок, остальное открывает «Ещё». */
 export const PHONE_NAVIGATION: readonly NavigationId[] = ["chat", "questions", "new", "unfinished", "menu"];
@@ -82,7 +83,7 @@ export const pagePath = (page: HerderPage): string => PAGE_PATHS[page];
 /** Какой пункт меню подсветить для адреса страницы. */
 export function sectionOfPage(page: string): SectionId {
   if (page in SECTIONS) return page as SectionId;
-  return ["harnesses", "skills", "hooks"].includes(page) ? "settings" : "chat";
+  return ["harnesses", "hooks"].includes(page) ? "settings" : "chat";
 }
 export const sectionHref = (id: SectionId, _path = "/"): string => pagePath(id);
 
@@ -150,6 +151,7 @@ const paths: Record<NavigationId, string> = {
   machines: "M3 4h18v12H3ZM8 21h8M12 16v5",
   search: "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15ZM16 16l5 5",
   projects: "M3 6h7v6H3ZM14 6h7v6h-7ZM3 16h7v4H3ZM14 16h7v4h-7Z",
+  skills: "M8 3h8v5h5v8h-5v5H8v-5H3V8h5Z",
   settings: "M4 6h16M4 12h16M4 18h16M8 3v6M16 9v6M10 15v6",
   quota: "M4 18a8 8 0 1 1 16 0M12 18l4-6",
   logs: "M4 4h16v12H4ZM8 20h8M12 16v4M7 8h10M7 12h6",

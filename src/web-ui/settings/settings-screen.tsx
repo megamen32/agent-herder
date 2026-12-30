@@ -1,4 +1,4 @@
-import { PageFrame, pagePath } from "../codex-navigation.js";
+import { createApi, PageFrame, pagePath } from "../codex-navigation.js";
 import React from "react";
 
 import { ProjectsSettings } from "../projects-settings.js";
@@ -25,7 +25,6 @@ import { DeepSeekPace, IndexingSection } from "./indexing-section.js";
 import { RuntimeSection } from "./runtime-section.js";
 import { LessonsSection, WorkerModelsSection } from "./worker-models.js";
 import { HarnessRuntimeSection } from "./harness-runtime-section.js";
-import { SkillsSection } from "./skills-section.js";
 import { ProjectsSection } from "./projects-section.js";
 import { FleetConfirmation } from "./fleet-confirmation.js";
 import { CommonSettingsSection } from "./common-settings-section.js";
@@ -99,12 +98,13 @@ export function SettingsScreen({
   const [connecting, setConnecting] = React.useState(false);
   React.useEffect(() => { if (tab !== "settings") setConnecting(false); }, [tab]);
   const current = connecting && tab === "settings" ? "connection" : tab;
+  if (tab === "skills") return <PageFrame section="skills"><SkillsSection /></PageFrame>;
   return (
     <PageFrame section={tab === "projects" ? "projects" : "settings"}>
     {tab === "projects" ? <ProjectsSettings onOpenLaunchSettings={onOpenLaunchSettings} /> :
     <section className="herder-settings-page" aria-label="Настройки">
       <div className="tabs" role="tablist" aria-label="Разделы настроек">
-        {([['settings', 'Раздача дел'], ['harnesses', 'Среды'], ['skills', 'Скиллы'], ['hooks', 'События'], ['connection', 'Подключение']] as const).map(([key, label]) =>
+        {([['settings', 'Раздача дел'], ['harnesses', 'Среды'], ['hooks', 'События'], ['connection', 'Подключение']] as const).map(([key, label]) =>
           <button key={key} type="button" role="tab" aria-selected={current === key} onClick={() => {
             setConnecting(key === 'connection');
             onTabChange(key === 'connection' ? 'settings' : key);
@@ -112,7 +112,6 @@ export function SettingsScreen({
       </div>
       <div className="herder-settings-panel" role="tabpanel">
         {current === 'harnesses' && <HarnessRuntimeSection />}
-        {current === 'skills' && <SkillsSection />}
         {current === 'connection' && <McpConnectionSection />}
         {current === 'hooks' && <><HooksRuntimeSwitch /><HooksSection /></>}
         {current === 'settings' && <>
@@ -474,4 +473,264 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
       </section>
     </div>
   );
+}
+
+// The cabinet API owns discovery and applies a single write across environments.
+export type ExtensionKind = "skill" | "mcp";
+type ExtensionState = "on" | "off" | "mixed";
+type ExtensionPlace = { instance_ref: string; status: string; source?: string | null; scope?: string | null };
+type ExtensionInstance = { instance_ref: string; harness: string; node_ref?: string; error?: string | null };
+type ExtensionItem = { kind: ExtensionKind; name: string; description?: string | null; pack?: string | null; places: ExtensionPlace[] };
+export type ExtensionInventory = { instances: ExtensionInstance[]; items: ExtensionItem[] };
+type ExtensionCommand = { kind: ExtensionKind; names: string[]; enabled: boolean };
+type ExtensionResult = { name: string; code?: string | null; status?: string | null; outcome?: string };
+export type ExtensionAnswer = { instances: Array<ExtensionInstance & { results?: ExtensionResult[] }> };
+
+const extensionTabs = { skill: "Скиллы", mcp: "MCP-серверы" } as const;
+const extensionStates = { on: "включено", off: "выключено", mixed: "частично" } as const;
+const extensionHarnesses: Record<string, string> = { opencode: "OpenCode", codex: "Codex", claude: "Claude Code", zcode: "ZCode" };
+const extensionRef = (instance?: ExtensionInstance) => instance ? extensionHarnesses[instance.harness] ?? instance.harness : "Неизвестная среда";
+const extensionWhere = (instance?: ExtensionInstance) => [extensionRef(instance), instance?.node_ref].filter(Boolean).join(" · ");
+const extensionIsOn = (place: ExtensionPlace) => place.status !== "disabled";
+const extensionInventory = createApi();
+
+export function extensionView(data: ExtensionInventory, kind: ExtensionKind, query: string) {
+  const byId = new Map(data.instances.map(instance => [instance.instance_ref, instance]));
+  const search = query.trim().toLowerCase();
+  const groups = new Map<string, ExtensionItem[]>();
+  const counts = { skill: 0, mcp: 0 };
+  for (const item of data.items) {
+    counts[item.kind]++;
+    if (item.kind !== kind) continue;
+    const id = kind === "skill" && item.pack ? `pack:${item.pack}` : `item:${item.name}`;
+    groups.set(id, [...(groups.get(id) ?? []), item]);
+  }
+  const describe = (id: string, title: string, items: ExtensionItem[]) => {
+    const places = items.flatMap(item => item.places);
+    const enabled = places.filter(extensionIsOn).length;
+    const state: ExtensionState = !enabled ? "off" : enabled === places.length ? "on" : "mixed";
+    return { id, title, items, state, harnesses: [...new Set(places.map(place => extensionRef(byId.get(place.instance_ref))))].sort().join(", ") };
+  };
+  const order = (a: ReturnType<typeof describe>, b: ReturnType<typeof describe>) =>
+    Number(a.state === "off") - Number(b.state === "off") || a.title.localeCompare(b.title, "ru");
+  const totals = { on: 0, off: 0, mixed: 0 };
+  const rows = [...groups].flatMap(([id, items]) => {
+    const packed = id.startsWith("pack:");
+    const row = describe(id, packed ? id.slice(5) : items[0].name, items);
+    totals[row.state]++;
+    const members = items.map(item => describe(`item:${item.name}`, item.name, [item]));
+    const matches = (item: ReturnType<typeof describe>) =>
+      [item.title, item.harnesses, ...(item.items.length === 1 ? [item.items[0].description] : [])]
+        .some(text => text?.toLowerCase().includes(search));
+    const children = packed ? members.filter(member => matches(row) || matches(member)).sort(order) : [];
+    return matches(row) || children.length ? [{ ...row, children, packed }] : [];
+  }).sort(order);
+  const unavailable = [...new Set(data.instances.filter(instance => instance.error).map(extensionRef))];
+  return { rows, counts, totals, byId, unavailable };
+}
+
+export function extensionCommand(kind: ExtensionKind, rows: Array<{ items: ExtensionItem[] }>, enabled: boolean): ExtensionCommand {
+  return { kind, names: [...new Set(rows.flatMap(row => row.items.map(item => item.name)))], enabled };
+}
+
+export function previewExtensionSwitch(data: ExtensionInventory, command: ExtensionCommand): ExtensionInventory {
+  return { ...data, items: data.items.map(item => item.kind === command.kind && command.names.includes(item.name)
+    ? { ...item, places: item.places.map(place => ({ ...place, status: command.enabled ? "loaded" : "disabled" })) } : item) };
+}
+
+export function settleExtensionSwitch(
+  data: ExtensionInventory, command: ExtensionCommand, answer?: ExtensionAnswer, observed?: ExtensionInventory,
+) {
+  const preview = previewExtensionSwitch(data, command);
+  const issues = new Map<string, string[]>();
+  let needsRead = false;
+  const instances = new Map((Array.isArray(answer?.instances) ? answer.instances : []).map(instance => [instance.instance_ref, instance]));
+  const before = new Map(data.instances.map(instance => [instance.instance_ref, instance]));
+  const items = data.items.map((item, index) => {
+    if (preview.items[index] === item) return item;
+    const key = `${item.kind}:${item.name}`;
+    const issue = (where: string, text: string) => issues.set(key, [...(issues.get(key) ?? []), `${where}: ${text}`]);
+    const placeIds = new Set(item.places.map(place => place.instance_ref));
+    for (const id of new Set([...placeIds, ...instances.keys()])) {
+      const instance = instances.get(id);
+      const place = before.get(id);
+      const result = instance?.results?.find(receipt => receipt.name === item.name);
+      if (!placeIds.has(id) && !result && (!instance?.error || place?.error)) continue;
+      if (!placeIds.has(id) && result?.code === "not_present") continue;
+      const where = extensionWhere(instance ?? place);
+      if (result?.code === "action_unsupported" || result?.code === "method_not_advertised") {
+        issue(where, "эта среда не меняет настройку через пастуха. Проверьте её настройки.");
+      } else if (result?.code && !["not_present", "outcome_unknown"].includes(result.code)) {
+        issue(where, "не удалось сохранить настройку. Проверьте настройки среды и обновите список.");
+      } else {
+        const status = result?.status ?? (result?.outcome === "working" ? "loaded"
+          : result?.outcome === "disabled" ? "disabled" : undefined);
+        if (!result?.code && status && extensionIsOn({ instance_ref: id, status }) === command.enabled) continue;
+        const check = observed?.items.find(row => row.kind === item.kind && row.name === item.name)
+          ?.places.find(entry => entry.instance_ref === id);
+        if (check && extensionIsOn(check) === command.enabled) continue;
+        needsRead = true;
+        issue(where, instance?.error
+          ? "среда не ответила. Проверьте связь и обновите список."
+          : "изменение не подтвердилось. Обновите список.");
+      }
+    }
+    return issues.has(key) ? item : preview.items[index];
+  });
+  return { data: { ...data, items }, issues, needsRead };
+}
+
+async function readExtensionInventory() {
+  const data = await extensionInventory<ExtensionInventory>("/api/extensions");
+  if (!Array.isArray(data?.items) || !Array.isArray(data?.instances)) throw new Error("invalid_inventory");
+  return data;
+}
+
+export function writeExtensionSwitch(command: ExtensionCommand, request: ReturnType<typeof createApi> = extensionInventory) {
+  return request<ExtensionAnswer>("/api/extensions/switch", { method: "POST", body: JSON.stringify(command) });
+}
+
+type ExtensionRow = ReturnType<typeof extensionView>["rows"][number];
+type ExtensionControls = {
+  byId: ReturnType<typeof extensionView>["byId"]; checked: ReadonlySet<string>;
+  issues: ReadonlyMap<string, string[]>; busy: boolean;
+  select: (id: string, checked: boolean) => void;
+  change: (command: ExtensionCommand, pack?: boolean) => void;
+};
+
+function ExtensionLine({ row, controls }: { row: Omit<ExtensionRow, "children" | "packed"> & Partial<Pick<ExtensionRow, "children" | "packed">>; controls: ExtensionControls }) {
+  const { checked, issues, busy, byId, select, change } = controls;
+  const { id, title, items, state, harnesses, packed, children } = row;
+  const primary = items[0];
+  const places = packed ? undefined : primary.places;
+  const trouble = [...new Set(items.flatMap(item => issues.get(`${item.kind}:${item.name}`) ?? []))];
+  return <li data-extension-state={state}>
+    <div className="row-top">
+      <div className="extension-label">
+        <label className="extension-check">
+          <input type="checkbox" aria-label={`Выбрать ${title}`} checked={checked.has(id)} disabled={busy}
+            onChange={event => select(id, event.target.checked)} />
+        </label>
+        <div><strong>{title}</strong>{packed && <span className="row-sub"> · Скиллы: {items.length}</span>}
+          <div className="row-sub">{harnesses}</div>
+        </div>
+      </div>
+      <button type="button" className="btn" aria-pressed={state === "mixed" ? "mixed" : state === "on"}
+        aria-label={`Переключить ${title} во всех средах`} disabled={busy || trouble.length > 0 || items.length > 256}
+        onClick={() => change(extensionCommand(primary.kind, [row], state === "off"), packed)}>
+        <span className="extension-switch" aria-hidden="true" />{extensionStates[state]}
+      </button>
+    </div>
+    {!packed && primary.description && <details className="row-sub extension-description">
+      <summary><span>{primary.description}</span><span>Описание</span></summary><p>{primary.description}</p>
+    </details>}
+    {trouble.length > 0 && <div className="notice bad" role="status">{trouble.map(message => <div key={message}>{message}</div>)}</div>}
+    {packed && items.length > 256 && <p className="row-sub">В наборе больше 256 скиллов. Переключите скиллы по отдельности.</p>}
+    {packed && <details className="row-sub"><summary>Показать скиллы</summary>
+      <ul className="rows">{children?.map(child => <ExtensionLine key={child.id} row={child} controls={controls} />)}</ul>
+    </details>}
+    {places && <details className="row-sub"><summary>Подробности</summary>
+      <ul>{places.map((place, index) => <li key={`${place.instance_ref}:${index}`}>
+        {extensionWhere(byId.get(place.instance_ref))} · {extensionStates[extensionIsOn(place) ? "on" : "off"]}
+        {place.source && <div><code>{place.source}</code></div>}
+      </li>)}</ul>
+    </details>}
+  </li>;
+}
+
+export function SkillsSection() {
+  const [data, setData] = React.useState<ExtensionInventory>();
+  const [kind, setKind] = React.useState<ExtensionKind>("skill");
+  const [query, setQuery] = React.useState("");
+  const [checked, setChecked] = React.useState<ReadonlySet<string>>(new Set());
+  const [issues, setIssues] = React.useState<ReadonlyMap<string, string[]>>(new Map());
+  const [readError, setReadError] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const working = React.useRef(false);
+  const tabId = React.useId();
+  const refresh = React.useCallback(async () => {
+    if (working.current) return;
+    working.current = true;
+    setBusy(true);
+    setReadError(false);
+    try {
+      setData(await readExtensionInventory());
+      setIssues(new Map());
+    } catch {
+      setReadError(true);
+    } finally {
+      working.current = false;
+      setBusy(false);
+    }
+  }, []);
+  React.useEffect(() => { void refresh(); }, [refresh]);
+
+  if (!data) return <section className="card">
+    {readError ? <><p className="notice bad">Не удалось загрузить список. Проверьте связь с пастухом.</p>
+      <button type="button" className="btn" onClick={refresh}>Обновить список</button></>
+      : <p className="notice" role="status">Загружаем список…</p>}
+  </section>;
+
+  const view = extensionView(data, kind, query);
+  const allRows = query ? extensionView(data, kind, "").rows : view.rows;
+  const selection = allRows.flatMap(row => [row, ...row.children]).filter(row => checked.has(row.id));
+  const bulk = extensionCommand(kind, selection, false);
+  const blocked = bulk.names.some(name => issues.has(`${kind}:${name}`));
+  const select = (id: string, value: boolean) => setChecked(previous => {
+    const next = new Set(previous);
+    if (value) next.add(id); else next.delete(id);
+    return next;
+  });
+
+  const change = async (command: ExtensionCommand, pack?: boolean) => {
+    if (working.current || !command.names.length || command.names.length > 256) return;
+    working.current = true;
+    setBusy(true);
+    setData(previewExtensionSwitch(data, command));
+    try {
+      const answer = await writeExtensionSwitch(command).catch(() => undefined);
+      let result = settleExtensionSwitch(data, command, answer);
+      if (result.needsRead) {
+        // Read back state after a missing receipt. Never send the same write again here.
+        const observed = await readExtensionInventory().catch(() => undefined);
+        if (observed) result = settleExtensionSwitch(data, command, answer, observed);
+      }
+      setData(pack && result.issues.size ? data : result.data);
+      setIssues(previous => new Map([...previous, ...result.issues]));
+      if (!result.issues.size) setChecked(new Set());
+    } finally {
+      working.current = false;
+      setBusy(false);
+    }
+  };
+  const controls = { ...view, checked, busy, issues, select, change };
+  return <>
+    {view.unavailable.length > 0 && <p className="notice wait">Не все места ответили: {view.unavailable.join(", ")}. Записи из остальных мест доступны.</p>}
+    <div className="tabs" aria-label="Виды расширений">
+      {(Object.keys(extensionTabs) as ExtensionKind[]).map(key => <button key={key} type="button"
+        aria-pressed={kind === key} aria-controls={tabId} disabled={busy} onClick={() => {
+          setKind(key); setChecked(new Set()); setQuery("");
+        }}>{extensionTabs[key]} ({view.counts[key]})</button>)}
+    </div>
+    <label className="field">Поиск
+      <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Название или описание" />
+    </label>
+    <div className="tiles">
+      {(Object.keys(extensionStates) as ExtensionState[]).map(key => <div className="tile" key={key}>
+        <b>{view.totals[key]}</b><span>{extensionStates[key]}</span>
+      </div>)}
+    </div>
+    <section className="card" id={tabId} aria-label={extensionTabs[kind]}>
+      <div className="page-actions">
+        <button className="btn main" type="button" disabled={!selection.length || bulk.names.length > 256 || busy || blocked}
+          onClick={() => void change(bulk)}>Выключить выбранные ({selection.length})</button>
+        {issues.size > 0 && <button className="btn" type="button" disabled={busy} onClick={refresh}>Обновить список</button>}
+      </div>
+      {bulk.names.length > 256 && <p className="row-sub">За раз можно выключить до 256. Снимите часть отметок.</p>}
+      {readError && <p className="notice bad">Не удалось обновить список. Проверьте связь с пастухом.</p>}
+      {view.rows.length ? <ul className="rows">{view.rows.map(row => <ExtensionLine key={row.id} row={row} controls={controls} />)}</ul>
+        : <div className="empty">{query.trim() ? "Ничего не найдено. Попробуйте другой запрос." : "Здесь пока ничего нет."}</div>}
+      <p className="row-sub">Меняются настройки, файлы остаются. Для открытых чатов применение не проверено.</p>
+    </section>
+  </>;
 }
