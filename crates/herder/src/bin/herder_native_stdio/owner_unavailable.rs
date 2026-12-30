@@ -431,6 +431,7 @@ mod export_diagnostic_tests {
         assert_eq!(answer.is_error, None);
         let payload = answer.structured_content.unwrap();
         assert_eq!(payload["projects"], json!([]));
+        assert_eq!(payload["complete"], json!(false));
         assert_eq!(payload["reason"], json!("No project is shown because this instance's adapter is unavailable: startup failed."));
         assert_eq!(payload["help"], json!(herder::application::fleet::meshd::fanout::PROJECTS_HELP));
         let stranger = ConnectionIdentity::new(
