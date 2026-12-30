@@ -309,6 +309,8 @@ function dataOf(result) {
   const text = arr(result?.content).find(c => c.type === "text")?.text;
   try { return JSON.parse(text); } catch { return { message: text }; }
 }
+/* Список дел читается за секунду, запуски десятки секунд: показываем после каждого шага. */
+async function pass(list, runs, show) { await list(); show(); await runs(); show(); }
 /* pure:end */
 </script>
 <script>
@@ -634,21 +636,26 @@ let busy = false, again;
 async function refresh() {
   if (busy || document.hidden) return;
   busy = true;
-  try {
+  const list = async () => {
     await read("tasks", "goal_list", { brief: false }, "tasks");
     if (!bad.tasks) stamp = Date.now();
     else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
+  };
+  const slow = async () => {
     delete bad.runs;
     if (!hosts) await findHosts();
     await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
     if (waits) await runs("merges", 1, { name: "merge-green", state: "completed" });
-  } finally { busy = false; }
-  const why = Object.values(bad)[0] || "";
-  $("problem").textContent = trouble(why, stamp, Date.now());
-  $("problem").title = why;
+  };
+  const show = () => {
+    const why = Object.values(bad)[0] || "";
+    $("problem").textContent = trouble(why, stamp, Date.now());
+    $("problem").title = why;
+    draw();
+  };
+  try { await pass(list, slow, show); } finally { busy = false; }
   /* Отказ пастуха длится секунды: спрашиваем снова раньше, чем через минуту. */
-  if (why) { clearTimeout(again); again = setTimeout(refresh, 15000); }
-  draw();
+  if (Object.values(bad)[0]) { clearTimeout(again); again = setTimeout(refresh, 15000); }
 }
 $("project").addEventListener("change", e => { project = e.target.value; tellHome(); draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
 $("showDone").addEventListener("click", async () => {
