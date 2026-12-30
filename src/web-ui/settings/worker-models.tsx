@@ -18,10 +18,11 @@ type Models = {
   accountProviders?: Record<string, Record<string, string>>;
   accountPlaces?: Record<string, string[]>;
   accountParallel?: Record<string, number>;
-  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean;
+  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean; byMark?: boolean;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
+  ladder?: { measure?: boolean; models: string[][]; known?: Record<string, Record<string, [number, number]>> };
 };
 type Account = { unavailable?: Limit["accountUnavailable"]; name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
 type Limit = { accountUnavailable?: "auth" | "no_active_plan" | "insufficient_balance" | null; remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
@@ -360,6 +361,14 @@ export function Editor(props: Props) {
     </select></label>
     <label><input type="checkbox" role="switch" checked={models.planner !== false}
       onChange={event => change({ ...models, planner: event.target.checked })} /> Пастух сам ведёт план</label>
+    <label><input type="checkbox" role="switch" aria-label="Раздавать дела по отметке лимита" checked={models.byMark !== false}
+      onChange={event => change({ ...models, byMark: event.target.checked ? undefined : false })} /> Раздавать дела по отметке лимита</label>
+    <small>Чем дальше аккаунт отстаёт от отметки времени на неделе, тем больше дел идёт одновременно. За отметкой дела идут по одному, срочные начинаются сразу.</small>
+    {models.ladder && <>
+      <label><input type="checkbox" role="switch" aria-label="Измерять модели на делах" checked={!!models.ladder.measure}
+        onChange={event => change({ ...models, ladder: { ...models.ladder!, measure: event.target.checked } })} /> Измерять модели на делах</label>
+      <small>Дело начинает самая простая модель: сначала наименьшее усилие, потом наибольшее, на следующих делах середина. Выключено: дело сразу получает ступень, которая уже справлялась. Порядок: {models.ladder.models.map(efforts => efforts.join(" → ")).join(", ")}.</small>
+    </>}
     <h3>Проекты</h3>
     {Object.keys(all).map(name => {
       const project: Project = projects[name] ?? { sizes: {} };
@@ -394,7 +403,7 @@ export function Editor(props: Props) {
       </div>;
     })}
     <AddName label="Добавить проект" taken={all} create={name => change({ ...models, projects: { ...projects, [name]: { sizes: {} } } })} />
-    <label>Одновременно дел в проекте <input type="number" min="1" defaultValue={models.parallel ?? 5}
+    <label>{models.byMark === false ? "Одновременно дел в проекте" : "Одновременно дел на модели без лимита"} <input type="number" min="1" defaultValue={models.parallel ?? 5}
       onChange={event => { if (event.target.validity.valid && event.target.value) change({ ...models, parallel: event.target.valueAsNumber }); }}
       onBlur={event => { event.target.value = String(models.parallel ?? 5); }} /></label>
     <details><summary>Где запускать</summary>
