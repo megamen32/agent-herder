@@ -391,14 +391,16 @@ async fn keyed_create_and_delivery_survive_a_slow_neighbour_once() {
         )
         .await;
     fs::remove_file(b.path("create-delay")).unwrap();
-    assert_eq!(created["effect"], "confirmed", "{created}");
-    assert!(created["session_ref"].as_str().is_some(), "{created}");
+    // With a first message the answer has two parts: the chat itself and its delivery.
+    assert_eq!(created["create"]["effect"], "confirmed", "{created}");
+    assert_eq!(created["prompt"]["outcome"], "confirmed", "{created}");
+    let session = created["create"]["session_ref"].as_str().unwrap_or_else(|| panic!("{created}"));
 
     fs::write(b.path("delay"), "4").unwrap();
     let sent = a
         .tool(
             "deliver_message",
-            json!({"session_ref":created["session_ref"],"message":"slow delivery","mode":"queue","request_key":"slow-delivery"}),
+            json!({"session_ref":session,"message":"slow delivery","mode":"queue","request_key":"slow-delivery"}),
         )
         .await;
     fs::remove_file(b.path("delay")).unwrap();

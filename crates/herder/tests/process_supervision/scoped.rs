@@ -86,8 +86,11 @@ fn parent_exit_waits_for_background_and_setsid_descendants() {
     };
     let r = f.start(request);
     let reference = r.record.execution_ref;
+    // The descendant stays until this test has seen it: a fixed sleep was over
+    // before the first look on a slow macOS runner.
     let live = f.until(&reference, |s| s.confirmed_live);
     assert!(live.record.receipt.is_none());
+    fs::write(f.root.join("seen-live"), "").unwrap();
     let finished = f.until(&reference, |s| s.record.receipt.is_some());
     assert_eq!(
         fs::read_to_string(f.root.join("descendant")).unwrap(),
