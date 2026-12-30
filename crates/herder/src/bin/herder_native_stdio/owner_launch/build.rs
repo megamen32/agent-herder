@@ -87,7 +87,6 @@ pub(crate) fn build_owner(
         )?),
         reader: messages.clone(),
         database: opened.database.clone(),
-        metadata_inventory_home: metadata_inventory_home.clone(),
     });
     let reader = Arc::new(OwnerNativeReader {
         control: control.clone(),
@@ -177,17 +176,6 @@ pub(crate) fn build_owner(
         policy.clone(),
         reopened,
     ));
-    if metadata_inventory_home.is_some() {
-        let a = authority.clone(); let c = control.clone(); let i = identity.clone(); let g = grants.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tick.tick().await;
-                let a = a.clone(); let c = c.clone(); let i = i.clone(); let g = g.clone();
-                let _ = tokio::task::spawn_blocking(move || a.register_inventory(&i, &g, c.as_ref(), Default::default())).await;
-            }
-        });
-    }
     let handoff = opened
         .owner
         .codex_recovery
@@ -280,6 +268,15 @@ pub(crate) fn build_owner(
         native_exec,
     )?;
     activate_workflows(&workflows);
+    if let Some(home) = &metadata_inventory_home {
+        super::metadata_registration::start(
+            home.clone(),
+            instance.clone(),
+            authority.clone(),
+            identity.clone(),
+            grants.clone(),
+        );
+    }
     let app = Arc::new(OwnerApp {
         models: super::super::owner_policy::models::Reader::new(
             super::super::owner_policy::models::Source::codex(catalog_process, timeout),

@@ -15,11 +15,17 @@ use std::{
 
 /// Select owner-created Codex chats without opening rollouts or calling a model.
 pub fn registerable_ids(sessions: &[Value]) -> BTreeSet<String> {
-    sessions.iter().filter(|session| {
-        !session["archived"].as_bool().unwrap_or(true)
-            && !matches!(session["source"].as_str(), Some("exec"))
-            && !session["source"].as_str().is_some_and(|s| s.starts_with("subAgent"))
-    }).filter_map(|session| session["native_session_id"].as_str().map(str::to_owned)).collect()
+    sessions
+        .iter()
+        .filter(|session| {
+            !session["archived"].as_bool().unwrap_or(true)
+                && !matches!(session["source"].as_str(), Some("exec"))
+                && !session["source"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("subAgent"))
+        })
+        .filter_map(|session| session["native_session_id"].as_str().map(str::to_owned))
+        .collect()
 }
 
 pub fn registerable_metadata_ids(home: &Path) -> Result<BTreeSet<String>, String> {
@@ -27,10 +33,14 @@ pub fn registerable_metadata_ids(home: &Path) -> Result<BTreeSet<String>, String
     let mut ids = BTreeSet::new();
     loop {
         let page = list_metadata(home, cursor.as_deref(), 200, None, None, Some(false))?;
-        let sessions = page["sessions"].as_array().ok_or("inventory_invalid_response")?;
+        let sessions = page["sessions"]
+            .as_array()
+            .ok_or("inventory_invalid_response")?;
         ids.extend(registerable_ids(sessions));
         cursor = page["next_cursor"].as_str().map(str::to_owned);
-        if cursor.is_none() { return Ok(ids); }
+        if cursor.is_none() {
+            return Ok(ids);
+        }
     }
 }
 
