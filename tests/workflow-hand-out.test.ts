@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { advance, deadRunNote, parts } from "../crates/herder/workflows/hand-out.js";
+import main, { advance, deadRunNote, keptPlaces, parts } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
@@ -417,4 +417,18 @@ test("a Dot's PR is followed and its first repair goes back to it", async () => 
   expect(letters).toHaveLength(2);
   const hands = calls.filter(([tool, args]) => tool === "goal_list" && args.hand).map(([, args]) => args.hand);
   expect(hands.at(-1)).toMatchObject({ members: ["pro100-dot"], prompt: expect.stringContaining(failure) });
+});
+
+const maha = { instance: "fast", model: "gpt/maha" };
+const pro = { instance: "fast", model: "gpt/pro" };
+const dot = { members: ["dot"] };
+test.each([
+  ["the order of the start wins", [maha, pro], [pro, maha], [maha, pro]],
+  ["a place the kind refuses is gone", [maha, dot, pro], [pro, dot], [dot, pro]],
+  ["null fields equal missing ones", [dot], [{ instance: null, model: null, members: ["dot"] }], [dot]],
+  ["other members are another place", [dot], [{ members: ["other"] }], []],
+  ["a repeated place stays as often as the start has it", [maha, maha], [maha], [maha, maha]],
+  ["nothing in common", [maha], [pro], []],
+])("kept places: %s", (_name, route, judged, kept) => {
+  expect(keptPlaces(route, judged)).toEqual(kept);
 });
