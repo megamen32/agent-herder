@@ -1,5 +1,6 @@
 //! Experimental request-authenticated HTTP transport. No authority or listener is
 //! configured here; the embedding owner must supply both over trusted channels.
+pub mod transcription;
 #[cfg(unix)]
 pub mod authority_channel;
 pub mod fleet_api;
@@ -230,12 +231,9 @@ impl ServerHandler for HttpServer {
 
 fn deprecated_result(mut result: CallToolResult, deprecated: Option<Value>) -> CallToolResult {
     if let Some(deprecated) = deprecated
-        && let Some(value) = result
-            .structured_content
-            .as_mut()
-            .and_then(|value| value.as_object_mut())
+        && let Some(value) = result.structured_content.as_mut()
     {
-        value.insert("deprecated".into(), deprecated);
+        catalog::with_deprecation(value, &deprecated);
     }
     result
 }

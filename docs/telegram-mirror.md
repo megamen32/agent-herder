@@ -19,3 +19,24 @@
 Дот видит имя автора перед текстом. Ответы приходят в ту же группу и тему. Личная переписка и другие цепочки туда не пересылаются. У друзей есть доступ к инструментам Дота без подтверждений. Подключайте только группы, участникам которых доверяете.
 
 A delivery that a restart, a settings change or a timeout cut off is asked for again with the same request key (herder never sends a key twice) and looked for in the room for up to three minutes. Only then does the topic say that the outcome is unknown.
+
+## Голосовые сообщения
+
+Для голосовых, аудио и видеосообщений создайте в той же папке каналов файл
+`transcription.json` (путь папки задаёт `AGENT_HERDER_CHANNEL_DIR`):
+
+```json
+{"endpoint":"http://127.0.0.1:PORT/v1/audio/transcriptions","model":"whisper-1","key_file":"/home/me/.config/agent-herder/transcription.key"}
+```
+
+`endpoint` — единственный обязательный параметр; `model` по умолчанию равен
+`whisper-1`, а `key_file` можно не указывать для сервера без ключа. Если ключ
+указан, его файл должен иметь права `0600`. Это OpenAI-compatible multipart API:
+herder отправляет поля `model`, `response_format=json` и `file` на указанный
+адрес; встроенного адреса нет. Поэтому для смены сервера достаточно изменить
+`endpoint` (и при необходимости `model` или `key_file`), перезапуск не нужен.
+
+При успешной расшифровке бот отвечает на исходное сообщение строкой `Услышал:`
+и передаёт услышанный текст в ту же тему. Ошибку настройки, недоступный сервер,
+слишком длинную запись или отсутствие речи бот также пишет одной фразой ответом
+на исходную запись.

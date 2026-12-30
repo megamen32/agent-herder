@@ -52,6 +52,21 @@ pub(crate) mod newcomers;
 pub mod owner_notices;
 pub mod offers;
 pub mod memory_check;
+#[cfg(unix)]
+pub mod memory_cli;
+#[cfg(unix)]
+pub mod memory_files;
+mod memory_format;
+#[cfg(unix)]
+mod memory_fs;
+#[cfg(unix)]
+pub mod memory_import;
+pub mod memory_record;
+pub mod model_results;
+#[cfg(unix)]
+pub mod model_results_read;
+#[cfg(test)]
+mod model_results_tests;
 pub mod notes;
 #[cfg(unix)]
 pub mod project_memory;

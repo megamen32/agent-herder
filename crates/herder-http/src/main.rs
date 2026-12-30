@@ -49,7 +49,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use caller::has_local_opencode_caller;
 
@@ -84,6 +84,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if herder::process::worker_cli::is_local_worker_invocation() {
         herder::process::worker_cli::worker_main();
         return Ok(());
+    }
+    if let Some(result) = herder::application::coordination::memory_cli::run(std::env::args_os().skip(1)) {
+        return Ok(result?);
     }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
@@ -447,6 +450,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             node.clone(),
             server.clone(),
             harness,
+            workflow_sso.clone(),
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,
@@ -458,8 +462,18 @@ async fn serve_http<S: ServerHandler + 'static>(
         routes = routes.merge(judge.routes().route_layer(middleware::from_fn_with_state(oauth.clone(), panel::human_question_owner)));
     }
     if let Some(root) = web {
-        if !root.join("index.html").is_file() {
+        let index = root.join("index.html");
+        if !index.is_file() {
             return Err("web root must contain built index.html".into());
+        }
+        // The UI is a small client-side app. Only its known page paths get the
+        // shell; API, MCP and unknown paths keep their existing routes/404s.
+        for path in [
+            "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines",
+            "/statistics", "/limits", "/logs", "/projects", "/settings", "/harnesses",
+            "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
+        ] {
+            routes = routes.route_service(path, ServeFile::new(index.clone()));
         }
         routes = routes.fallback_service(ServeDir::new(root));
     }

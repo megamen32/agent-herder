@@ -54,6 +54,8 @@ struct App {
     models: super::owner_policy::models::Reader,
     native_queue: Option<super::owner_zcode::NativeQueue>,
     zcode_store: Option<super::owner_zcode::Store>,
+    /// ZCode keeps MCP servers and skills in its own files.
+    extension_files: Option<herder::adapters::harness_files::FileHarness>,
     registration_probe: RegistrationProbe,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,

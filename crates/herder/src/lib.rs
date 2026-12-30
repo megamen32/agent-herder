@@ -75,6 +75,7 @@ pub mod adapters {
         pub mod isolated_worker;
         pub mod read;
     }
+    pub mod harness_files;
     pub mod opencode {
         pub mod connection;
         pub mod control;
@@ -232,6 +233,7 @@ pub mod domain {
     pub mod attachment;
     pub mod auto_continue;
     pub mod completion;
+    pub mod continue_rules;
     pub mod extension_change;
     pub mod extensions;
     pub mod harness_caps;
@@ -254,6 +256,7 @@ pub mod process;
 
 pub mod deepseek_workflow;
 pub mod error;
+pub(crate) mod file_stamp;
 pub mod json_file;
 pub mod search;
 pub mod store;

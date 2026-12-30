@@ -2,7 +2,6 @@ use super::address::{Address, AddressLine};
 use super::goal::{Goal, GoalLine};
 use super::tag::Tag;
 use super::task::{Task, TaskLine};
-use super::memory::{Memory, MemoryLine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,7 +36,6 @@ pub enum Entry {
     Join(Member),
     Goal(GoalLine),
     Task(TaskLine),
-    Memory(MemoryLine),
     /// Who holds a role or carries an alias, folded by `address`.
     Address(AddressLine),
     Read {
@@ -122,6 +120,9 @@ pub struct Post {
     /// The author was a herder session bound to this connection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verified: bool,
+    /// Herder wrote it about a shared item; such letters are gathered (`gather`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<super::gather::About>,
 }
 
 fn is_message(kind: &Kind) -> bool {
@@ -228,6 +229,9 @@ pub struct Channel {
     pub read: BTreeMap<String, u64>,
     /// Last wake of each member: newest letter covered and when.
     pub woken: BTreeMap<String, (u64, i64)>,
+    /// When a notice last surely arrived in each member's session.
+    #[serde(skip)]
+    pub told: BTreeMap<String, i64>,
     /// Members whose session did not take the last letter.
     pub refused: BTreeMap<String, Refusal>,
     /// Letters sent to each member in full inside a notice, and whether that
@@ -246,8 +250,6 @@ pub struct Channel {
     pub children: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip)]
     pub unchanged: BTreeMap<String, u32>,
-    /// Project memory by record id.
-    pub memory: BTreeMap<String, Memory>,
     /// Roles and aliases by normal name.
     pub addresses: BTreeMap<String, Address>,
     #[serde(skip)]

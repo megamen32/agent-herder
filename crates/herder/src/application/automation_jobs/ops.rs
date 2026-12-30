@@ -63,6 +63,11 @@ impl JobRegistry {
         Ok(store.jobs)
     }
 
+    /// The append-only file of finished jobs. It only grows: read it from a saved offset.
+    pub(crate) fn history_path(&self) -> std::path::PathBuf {
+        archive::path(&self.path)
+    }
+
     pub(crate) fn find(&self, kind: &str, request_key: &str) -> io::Result<Option<JobRecord>> {
         self.get(&job_id(kind, request_key)?)
     }
@@ -167,10 +172,10 @@ impl JobRegistry {
         job.updated_at_ms = now_ms();
         job.error = Some("workflow claim has no active owner; recovering its saved journal".into());
         let result = job.clone();
-        let archived = self.publish(&store)?;
+        let publication = self.publish(&store)?;
         owned.insert(id.to_owned(), owner);
         drop((owned, guard));
-        self.reach_disk(archived).inspect_err(|_| self.release_unconfirmed_claim(id))?;
+        self.reach_disk(publication).inspect_err(|_| self.release_unconfirmed_claim(id))?;
         Ok(Some(result))
     }
 
@@ -245,14 +250,14 @@ impl JobRegistry {
         }
         Arc::make_mut(job).updated_at_ms = now_ms();
         let result = Arc::clone(job);
-        let archived = self.publish(&store)?;
+        let publication = self.publish(&store)?;
         // Whoever reopens the finished job next must find its lease free.
         if result.state.terminal() {
             self.release_unconfirmed_claim(id);
         }
         drop(guard);
-        if archived || must_reach_disk(&before, &result) {
-            self.reach_disk(archived)?;
+        if publication.archived || must_reach_disk(&before, &result) {
+            self.reach_disk(publication)?;
         }
         Ok(Some(result))
     }
