@@ -482,12 +482,16 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
 // The cabinet API owns discovery and applies a single write across environments.
 export type ExtensionKind = "skill" | "mcp";
 type ExtensionState = "on" | "off" | "mixed";
-type ExtensionPlace = { instance_ref: string; status: string; source?: string | null; scope?: string | null };
+type ExtensionPlaceState = "on" | "off" | "project";
+type ExtensionPlace = {
+  instance_ref: string; state: ExtensionPlaceState; source?: string | null; project?: string | null; pending?: boolean;
+};
 type ExtensionInstance = { instance_ref: string; harness: string; node_ref?: string; error?: string | null };
 type ExtensionItem = { kind: ExtensionKind; name: string; description?: string | null; pack?: string | null; places: ExtensionPlace[] };
 export type ExtensionInventory = { instances: ExtensionInstance[]; items: ExtensionItem[] };
-type ExtensionCommand = { kind: ExtensionKind; names: string[]; enabled: boolean };
-type ExtensionResult = { name: string; code?: string | null; status?: string | null; outcome?: string };
+type ExtensionTarget = { state: "on" | "off"; project?: never } | { state: "project"; project: string };
+type ExtensionCommand = ExtensionTarget & { kind: ExtensionKind; names: string[] };
+type ExtensionResult = { name: string; code?: string; status?: string; outcome?: string; project?: string; effect?: string };
 export type ExtensionAnswer = { instances: Array<ExtensionInstance & { results?: ExtensionResult[] }> };
 
 const extensionTabs = { skill: "Скиллы", mcp: "MCP-серверы" } as const;
@@ -495,7 +499,7 @@ const extensionStates = { on: "включено", off: "выключено", mix
 const extensionHarnesses: Record<string, string> = { opencode: "OpenCode", codex: "Codex", claude: "Claude Code", zcode: "ZCode" };
 const extensionRef = (instance?: ExtensionInstance) => instance ? extensionHarnesses[instance.harness] ?? instance.harness : "Неизвестная среда";
 const extensionWhere = (instance?: ExtensionInstance) => [extensionRef(instance), instance?.node_ref].filter(Boolean).join(" · ");
-const extensionIsOn = (place: ExtensionPlace) => place.status !== "disabled";
+
 const extensionInventory = createApi();
 
 export function extensionView(data: ExtensionInventory, kind: ExtensionKind, query: string) {
@@ -511,9 +515,17 @@ export function extensionView(data: ExtensionInventory, kind: ExtensionKind, que
   }
   const describe = (id: string, title: string, items: ExtensionItem[]) => {
     const places = items.flatMap(item => item.places);
-    const enabled = places.filter(extensionIsOn).length;
-    const state: ExtensionState = !enabled ? "off" : enabled === places.length ? "on" : "mixed";
-    return { id, title, items, state, harnesses: [...new Set(places.map(place => extensionRef(byId.get(place.instance_ref))))].sort().join(", ") };
+    const all = (state: ExtensionPlaceState) => places.every(place => !place.pending && place.state === state);
+    const state: ExtensionState = all("off") ? "off" : all("on") ? "on" : "mixed";
+    const details = places.map(place => ({
+      where: extensionWhere(byId.get(place.instance_ref)),
+      state: place.pending ? "применено не полностью"
+        : place.state === "project" ? "только в проекте" : extensionStates[place.state],
+      project: place.project,
+      source: place.source,
+    }));
+    return { id, title, items, state, details,
+      harnesses: [...new Set(places.map(place => extensionRef(byId.get(place.instance_ref))))].sort().join(", ") };
   };
   const order = (a: ReturnType<typeof describe>, b: ReturnType<typeof describe>) =>
     Number(a.state === "off") - Number(b.state === "off") || a.title.localeCompare(b.title, "ru");
@@ -530,16 +542,19 @@ export function extensionView(data: ExtensionInventory, kind: ExtensionKind, que
     return matches(row) || children.length ? [{ ...row, children, packed }] : [];
   }).sort(order);
   const unavailable = [...new Set(data.instances.filter(instance => instance.error).map(extensionRef))];
-  return { rows, counts, totals, byId, unavailable };
+  return { rows, counts, totals, unavailable };
 }
 
-export function extensionCommand(kind: ExtensionKind, rows: Array<{ items: ExtensionItem[] }>, enabled: boolean): ExtensionCommand {
-  return { kind, names: [...new Set(rows.flatMap(row => row.items.map(item => item.name)))], enabled };
+export function extensionCommand(kind: ExtensionKind, rows: Array<{ items: ExtensionItem[] }>, target: ExtensionTarget): ExtensionCommand {
+  return { kind, names: [...new Set(rows.flatMap(row => row.items.map(item => item.name)))], ...target };
 }
 
 export function previewExtensionSwitch(data: ExtensionInventory, command: ExtensionCommand): ExtensionInventory {
   return { ...data, items: data.items.map(item => item.kind === command.kind && command.names.includes(item.name)
-    ? { ...item, places: item.places.map(place => ({ ...place, status: command.enabled ? "loaded" : "disabled" })) } : item) };
+    ? { ...item, places: item.places.map(place => ({ ...place,
+      state: command.state, project: command.project ?? null, pending: false,
+      source: (place.project ?? null) === (command.project ?? null) ? place.source : undefined,
+    })) } : item) };
 }
 
 export function settleExtensionSwitch(
@@ -555,31 +570,46 @@ export function settleExtensionSwitch(
     const key = `${item.kind}:${item.name}`;
     const issue = (where: string, text: string) => issues.set(key, [...(issues.get(key) ?? []), `${where}: ${text}`]);
     const placeIds = new Set(item.places.map(place => place.instance_ref));
+    const readItem = observed?.items.find(row => row.kind === item.kind && row.name === item.name);
+    const matches = (state?: ExtensionPlaceState, project?: string | null) =>
+      state === command.state && (project ?? null) === (command.project ?? null);
+    const confirmedPlaces = new Map<string, ExtensionPlace>();
     for (const id of new Set([...placeIds, ...instances.keys()])) {
       const instance = instances.get(id);
-      const place = before.get(id);
+      const previous = before.get(id);
       const result = instance?.results?.find(receipt => receipt.name === item.name);
-      if (!placeIds.has(id) && !result && (!instance?.error || place?.error)) continue;
+      if (!placeIds.has(id) && !result && (!instance?.error || previous?.error)) continue;
       if (!placeIds.has(id) && result?.code === "not_present") continue;
-      const where = extensionWhere(instance ?? place);
-      if (result?.code === "action_unsupported" || result?.code === "method_not_advertised") {
+      const where = extensionWhere(instance ?? previous);
+      const code = result?.code ?? instance?.error;
+      const pending = result?.effect === "pending" || result?.status === "pending";
+      if (code === "action_unsupported" || code === "method_not_advertised") {
         issue(where, "эта среда не меняет настройку через пастуха. Проверьте её настройки.");
-      } else if (result?.code && !["not_present", "outcome_unknown"].includes(result.code)) {
+      } else if (!pending && result?.code && !["not_present", "outcome_unknown"].includes(result.code)) {
         issue(where, "не удалось сохранить настройку. Проверьте настройки среды и обновите список.");
       } else {
-        const status = result?.status ?? (result?.outcome === "working" ? "loaded"
-          : result?.outcome === "disabled" ? "disabled" : undefined);
-        if (!result?.code && status && extensionIsOn({ instance_ref: id, status }) === command.enabled) continue;
-        const check = observed?.items.find(row => row.kind === item.kind && row.name === item.name)
-          ?.places.find(entry => entry.instance_ref === id);
-        if (check && extensionIsOn(check) === command.enabled) continue;
+        const check = readItem?.places.find(entry => entry.instance_ref === id);
+        if (check && !check.pending && matches(check.state, check.project)) {
+          confirmedPlaces.set(id, check);
+          continue;
+        }
+        const status = result?.status ?? result?.outcome;
+        const state = result?.project || status === "project" ? "project" : status === "disabled" ? "off"
+          : ["loaded", "working", "installed"].includes(status ?? "") ? "on" : undefined;
+        if (!code && !pending && result?.outcome !== "not_confirmed" && matches(state, result?.project)) {
+          const place = preview.items[index].places.find(entry => entry.instance_ref === id);
+          if (!observed && (!place || item.places.some(entry => entry.instance_ref === id && entry.state === "project")
+            || command.state === "project")) needsRead = true;
+          confirmedPlaces.set(id, place ?? { instance_ref: id, state: command.state, project: command.project });
+          continue;
+        }
         needsRead = true;
-        issue(where, instance?.error
-          ? "среда не ответила. Проверьте связь и обновите список."
+        issue(where, pending || check?.pending ? "настройка применена не полностью. Обновите список."
+          : instance?.error ? "среда не ответила. Проверьте связь и обновите список."
           : "изменение не подтвердилось. Обновите список.");
       }
     }
-    return issues.has(key) ? item : preview.items[index];
+    return issues.has(key) ? item : { ...item, places: [...confirmedPlaces.values()] };
   });
   return { data: { ...data, items }, issues, needsRead };
 }
@@ -596,17 +626,16 @@ export function writeExtensionSwitch(command: ExtensionCommand, request: ReturnT
 
 type ExtensionRow = ReturnType<typeof extensionView>["rows"][number];
 type ExtensionControls = {
-  byId: ReturnType<typeof extensionView>["byId"]; checked: ReadonlySet<string>;
+  checked: ReadonlySet<string>;
   issues: ReadonlyMap<string, string[]>; busy: boolean;
   select: (id: string, checked: boolean) => void;
   change: (command: ExtensionCommand, pack?: boolean) => void;
 };
 
 function ExtensionLine({ row, controls }: { row: Omit<ExtensionRow, "children" | "packed"> & Partial<Pick<ExtensionRow, "children" | "packed">>; controls: ExtensionControls }) {
-  const { checked, issues, busy, byId, select, change } = controls;
-  const { id, title, items, state, harnesses, packed, children } = row;
+  const { checked, issues, busy, select, change } = controls;
+  const { id, title, items, state, details, harnesses, packed, children } = row;
   const primary = items[0];
-  const places = packed ? undefined : primary.places;
   const trouble = [...new Set(items.flatMap(item => issues.get(`${item.kind}:${item.name}`) ?? []))];
   return <li data-extension-state={state}>
     <div className="row-top">
@@ -621,7 +650,7 @@ function ExtensionLine({ row, controls }: { row: Omit<ExtensionRow, "children" |
       </div>
       <button type="button" className="btn" aria-pressed={state === "mixed" ? "mixed" : state === "on"}
         aria-label={`Переключить ${title} во всех средах`} disabled={busy || trouble.length > 0 || items.length > 256}
-        onClick={() => change(extensionCommand(primary.kind, [row], state === "off"), packed)}>
+        onClick={() => change(extensionCommand(primary.kind, [row], { state: state === "off" ? "on" : "off" }), packed)}>
         <span className="extension-switch" aria-hidden="true" />{extensionStates[state]}
       </button>
     </div>
@@ -633,10 +662,11 @@ function ExtensionLine({ row, controls }: { row: Omit<ExtensionRow, "children" |
     {packed && <details className="row-sub"><summary>Показать скиллы</summary>
       <ul className="rows">{children?.map(child => <ExtensionLine key={child.id} row={child} controls={controls} />)}</ul>
     </details>}
-    {places && <details className="row-sub"><summary>Подробности</summary>
-      <ul>{places.map((place, index) => <li key={`${place.instance_ref}:${index}`}>
-        {extensionWhere(byId.get(place.instance_ref))} · {extensionStates[extensionIsOn(place) ? "on" : "off"]}
-        {place.source && <div><code>{place.source}</code></div>}
+    {!packed && <details className="row-sub"><summary>Подробности</summary>
+      <ul>{details.map((place, index) => <li key={`${place.where}:${index}`}>
+        {place.where} · {place.state}
+        {place.project && <div>Проект: <code>{place.project}</code></div>}
+        {place.source && <div>Источник: <code>{place.source}</code></div>}
       </li>)}</ul>
     </details>}
   </li>;
@@ -678,7 +708,7 @@ export function SkillsSection() {
   const view = extensionView(data, kind, query);
   const allRows = query ? extensionView(data, kind, "").rows : view.rows;
   const selection = allRows.flatMap(row => [row, ...row.children]).filter(row => checked.has(row.id));
-  const bulk = extensionCommand(kind, selection, false);
+  const bulk = extensionCommand(kind, selection, { state: "off" });
   const blocked = bulk.names.some(name => issues.has(`${kind}:${name}`));
   const select = (id: string, value: boolean) => setChecked(previous => {
     const next = new Set(previous);
@@ -707,7 +737,7 @@ export function SkillsSection() {
       setBusy(false);
     }
   };
-  const controls = { ...view, checked, busy, issues, select, change };
+  const controls = { checked, busy, issues, select, change };
   return <>
     {view.unavailable.length > 0 && <p className="notice wait">Не все места ответили: {view.unavailable.join(", ")}. Записи из остальных мест доступны.</p>}
     <div className="tabs" aria-label="Виды расширений">
@@ -734,7 +764,7 @@ export function SkillsSection() {
       {readError && <p className="notice bad">Не удалось обновить список. Проверьте связь с пастухом.</p>}
       {view.rows.length ? <ul className="rows">{view.rows.map(row => <ExtensionLine key={row.id} row={row} controls={controls} />)}</ul>
         : <div className="empty">{query.trim() ? "Ничего не найдено. Попробуйте другой запрос." : "Здесь пока ничего нет."}</div>}
-      <p className="row-sub">Меняются настройки, файлы остаются. Для открытых чатов применение не проверено.</p>
+      <p className="row-sub">Выключение не удаляет скилл. Для уже открытых чатов применение не проверено.</p>
     </section>
   </>;
 }
