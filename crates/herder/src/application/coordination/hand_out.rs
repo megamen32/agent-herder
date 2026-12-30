@@ -323,7 +323,7 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
     let moment = |ms| chrono::DateTime::from_timestamp_millis(ms).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     let due = answer.until.and_then(moment);
     // The refused place is passed over an hour: the item waits as long, or the next run asks it there again.
-    let passed = now_ms.saturating_add(accounts::REFUSED_MS as i64).and_then(moment);
+    let passed = moment(now_ms.saturating_add(accounts::REFUSED_MS as i64));
     match (answer.outcome, stronger) {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None },
