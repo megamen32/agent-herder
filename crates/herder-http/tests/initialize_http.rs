@@ -129,7 +129,7 @@ async fn hand_out_guide_is_discoverable_and_readable_over_http() {
     assert!((2..=3).contains(&instructions.lines().count()));
     // 400 plus the owner's two lines (29.12.2026): asking the owner, and filing the owner's wishes.
     assert!(instructions.len() <= 580, "startup instructions grew: {instructions}");
-    for hint in ["Authorized project work", "goal_list", "goal_set", "own me", "after", "human_request_create", "WISHES.md",
+    for hint in ["Authorized project work", "goal_list", "goal_set", "own me", "after", "human_request_create", "remind true",
         "Guide grants no permissions", uri] {
         assert!(instructions.contains(hint), "{instructions}");
     }
