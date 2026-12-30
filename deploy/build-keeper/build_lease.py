@@ -37,7 +37,6 @@ RUNS = 10  # so many earlier runs are remembered
 
 
 # ---- pure ----
-# BUILD_LEASE_OWNER=agent-herder
 
 def command(tool, args):
     """Index of the tool's own command, or None: `+stable --locked test` gives 2."""
@@ -309,7 +308,7 @@ def run(argv, env, book, me):
     """(exit code or None when it gave way to the server, what it took or None)"""
     own_group = subprocess.run(grouped(["true"]), env=env, capture_output=True).returncode == 0
     child, started = subprocess.Popen(grouped(argv) if own_group else argv, env=env, preexec_fn=end_with_parent), time.monotonic()
-    told, shown, most, last, folder, mine = started, started, 0, None, None, group("self")
+    told, most, last, folder, mine = started, 0, None, None, group("self")
     lacks, since, paused, ended = False, None, False, False
     while True:
         try:
@@ -328,9 +327,9 @@ def run(argv, env, book, me):
             told = now
             with book.open() as b:
                 for one in b["running"]:
-                    if one["pid"] == me["pid"]:
+                    if one["pid"] == me["pid"] and last is not None:
                         one["used"] = most
-                        one["used_cores"] = round(last["cpu"] / max(1, now - started), 1) if last else 0
+                        one["used_cores"] = round(last["cpu"] / max(1, now - started), 1)
                 youngest = max(b["running"], key=lambda one: one["started"], default=me)["pid"] == me["pid"]
             since = (since or now) if lacks and youngest else None
             move = relief(lacks, youngest, now - since if since else 0, last["gb"] if last else 0) if apart else "go"
@@ -341,9 +340,6 @@ def run(argv, env, book, me):
                 paused = move == "pause"
                 signal_all(folder, signal.SIGSTOP if paused else signal.SIGCONT)
                 say("the server is out of memory, this build pauses" if paused else "the build goes on")
-        if now - shown >= 60:
-            shown = now
-            announce("renew", me, host)
     took = {"gb": round(most, 2), "cores": round(last["cpu"] / max(1, time.monotonic() - started), 1)} if last else None
     return None if ended else code if code >= 0 else 128 - code, took
 
