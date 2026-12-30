@@ -66,7 +66,7 @@ describe("npm package metadata", () => {
 
   it("shows BezHarness on public and installed surfaces", () => {
     const read = (file: string) => readFileSync(resolve(repositoryRoot, file), "utf8");
-    expect(read("src/web-ui/index.html")).toContain("<title>BezHarness</title>");
+    expect(read("src/web-ui/index.html")).toContain("<title>Пастух</title>");
     expect(read("landing/index.html")).toContain("<span>BezHarness</span>");
     expect(read("landing/index.html")).toContain("npm start -- --trusted-owner-profile /protected/owner.json");
     expect(read("landing/index.html")).toContain(">BezHands ↗</a>");

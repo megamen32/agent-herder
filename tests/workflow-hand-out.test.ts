@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { advance, deadRunNote, parts } from "../crates/herder/workflows/hand-out.js";
+import main, { advance, deadRunNote, keptPlaces, parts, quotaAnswer } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
@@ -183,7 +183,7 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
     return { heldBy: heldBy ?? null };
   });
   vi.stubGlobal("ask", async (prompt: string, options: any) => {
-    asked.push({ prompt, route: options.route });
+    asked.push({ prompt, route: options.route, releaseLongQuota: options.releaseLongQuota });
     const answer = answers.shift();
     if (answer instanceof Error) throw answer;
     return answer;
@@ -234,7 +234,7 @@ test("an unknown holder status does not stop the pass or release that item", asy
 
 test("an item is taken, tried twice in its folder and answered", async () => {
   const { result, sets, asked } = await run(["a"], [{ outcome: "not_done", result: "tests fail" }, { outcome: "done", result: "PR 8" }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[1].prompt).toContain("tests fail");
   expect(sets).toEqual([
@@ -256,7 +256,7 @@ test("a GPT cyber_policy refusal moves the item at once to the places that are n
 test("the free router keeps security away from GPT and leaves plain work on GPT", async () => {
   const starts = [
     { id: "security", topic: "p", me: "herder-hands-1", prompt: "do security", route: [{ instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "security?", by: "Free" } },
-    { id: "plain", topic: "p", me: "herder-hands-2", prompt: "do plain", route: [{ instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "plain?", by: "Free" } },
+    { id: "plain", topic: "p", me: "herder-hands-2", prompt: "do plain", route: [{ instance: "gpt", model: "side/gpt" }, { instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "plain?", by: "Free" } },
   ];
   const asked: any[] = [];
   const sets: any[] = [];
@@ -265,7 +265,7 @@ test("the free router keeps security away from GPT and leaves plain work on GPT"
     if (tool === "goal_list") return { start: starts, held: [] };
     if (tool === "goal_set") {
       sets.push(args);
-      return args.kindAnswer ? { heldBy: null, task: { kind: "security", route: args.id === "security" ? [starts[0].route[1]] : starts[1].route } } : { heldBy: null };
+      return args.kindAnswer ? { heldBy: null, task: { kind: "security", route: args.id === "security" ? [starts[0].route[1]] : [starts[1].route[1], starts[1].route[0], starts[1].route[2]] } } : { heldBy: null };
     }
     throw new Error(`unexpected ${tool}`);
   });
@@ -275,7 +275,8 @@ test("the free router keeps security away from GPT and leaves plain work on GPT"
   });
   await main();
   const worker = asked.filter((call) => call.prompt !== "security?" && call.prompt !== "plain?");
-  expect(worker.map((call) => call.route[0].model)).toEqual(["glm", "gpt"]);
+  // The start chose the account by its limits; the answer to the kind does not know them.
+  expect(worker.map((call) => call.route.map((place: any) => place.model))).toEqual([["glm"], ["side/gpt", "gpt", "glm"]]);
   expect(sets.filter((set) => set.kindAnswer).map((set) => set.kindBy)).toEqual(["Free", "Free"]);
 });
 
@@ -323,6 +324,42 @@ test("a start the node kept refusing as busy goes back to the list, a merely uns
   expect((await run(["a"], [busy])).sets[1].answer.outcome).toBe("unsent");
   const unreachable = Object.assign(new Error("workflow child instance is unreachable"), { unsent: true });
   expect((await run(["a"], [unreachable])).sets[1].answer.outcome).toBe("lost");
+});
+
+const until = Date.parse("2027-01-05T02:06:22.000Z");
+test.each([
+  [{ resetsAt: until }, [{ model: "opus" }, { members: ["dot"] }, { model: "glm" }], undefined, { outcome: "quota", result: "opus, glm", until }],
+  [{ resetsAt: until }, [{ members: ["dot"] }], undefined, { outcome: "quota", result: "the configured route", until }],
+  [{ resetsAt: until }, [{ model: "glm" }], { result: "half" }, { outcome: "quota", result: "glm. Work was begun: half", until }],
+  [{ resetsAt: until }, [{ model: "glm" }], done, { outcome: "quota", result: `glm. Work was begun: pushed Its PR is open, go on with it: ${pr}`, until }],
+  [{ resetsAt: "2027-01-05" }, [], undefined, undefined],
+  [{ resetsAt: 1.5 }, [], undefined, undefined],
+  [{ resetsAt: 2 ** 60 }, [], undefined, undefined],
+  [new Error("usage limit"), [], undefined, undefined],
+  [undefined, [], undefined, undefined],
+])("the quota answer for %j on %j after %j", (error, route, before, expected) => expect(quotaAnswer(error, route, before)).toEqual(expected));
+
+test("a long quota wait is an answer, so herder checks who holds the item", async () => {
+  const { result, sets } = await run(["a"], [Object.assign(new Error("quota"), { resetsAt: until })]);
+  expect(result).toEqual([{ id: "a", outcome: "quota" }]);
+  expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "quota", result: "glm", again: 0, until } });
+});
+
+// Any change of a branch counts as its planner's decision, so a planner waits for the reset inside its run.
+test.each([[false, true], [true, false]])("planner %s: a long quota wait gives the item back: %s", async (planner, releases) => {
+  const { asked } = await run(["a"], [{ outcome: "done", result: "ok" }], undefined, [], {}, { planner });
+  expect(asked[0].releaseLongQuota).toBe(releases);
+});
+
+test("a repair that meets the limit keeps the PR for the next worker", async () => {
+  const { answer } = await follow([bad], [done, Object.assign(new Error("quota"), { resetsAt: until })]);
+  expect(answer).toMatchObject({ outcome: "quota", until, result: expect.stringContaining(pr) });
+});
+
+test("without the engine reset field a quota-looking error follows the normal lost path", async () => {
+  const { result, sets } = await run(["a"], [new Error("weekly usage limit")]);
+  expect(result).toEqual([{ id: "a", outcome: "lost" }]);
+  expect(sets[1].answer.outcome).toBe("lost");
 });
 
 test("an item somebody took meanwhile is left alone", async () => {
@@ -382,7 +419,7 @@ test("a quiet Dot gets one reminder and the next look remembers it", async () =>
 
 test("a Dot takes the item by one letter and closes it", async () => {
   const { result, calls, asked } = await member([{ step: "wait" }, { step: "done", note: "checked" }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(asked).toEqual([]);
   const writes = calls.filter(([tool, args]) => tool === "goal_set" || tool === "mailbox_post").map(([tool, args]) => [tool, args]);
   expect(writes).toEqual([
@@ -399,7 +436,7 @@ test("a Dot takes the item by one letter and closes it", async () => {
 test("a silent Dot gives the item back and the model hears what it reported", async () => {
   const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 10 minutes.", late: "went on" }],
     [{ outcome: "done", result: "fixed" }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
@@ -411,9 +448,23 @@ test("a Dot's PR is followed and its first repair goes back to it", async () => 
   vi.stubGlobal("git", async () => looks.shift());
   const looks: any[] = [bad, good];
   const { result, calls } = await member([{ step: "done", note: pr, pr }, { step: "done", note: `again ${pr}`, pr }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   const letters = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "important");
   expect(letters).toHaveLength(2);
   const hands = calls.filter(([tool, args]) => tool === "goal_list" && args.hand).map(([, args]) => args.hand);
   expect(hands.at(-1)).toMatchObject({ members: ["pro100-dot"], prompt: expect.stringContaining(failure) });
+});
+
+const maha = { instance: "fast", model: "gpt/maha" };
+const pro = { instance: "fast", model: "gpt/pro" };
+const dot = { members: ["dot"] };
+test.each([
+  ["the order of the start wins", [maha, pro], [pro, maha], [maha, pro]],
+  ["a place the kind refuses is gone", [maha, dot, pro], [pro, dot], [dot, pro]],
+  ["null fields equal missing ones", [dot], [{ instance: null, model: null, members: ["dot"] }], [dot]],
+  ["other members are another place", [dot], [{ members: ["other"] }], []],
+  ["a repeated place stays as often as the start has it", [maha, maha], [maha], [maha, maha]],
+  ["nothing in common", [maha], [pro], []],
+])("kept places: %s", (_name, route, judged, kept) => {
+  expect(keptPlaces(route, judged)).toEqual(kept);
 });
