@@ -1,0 +1,13 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Проверка старых кэшей сборки
+ConditionPathExists=%E/agent-herder/helpers/cargo-target-sweep.env
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=%E/agent-herder/helpers/cargo-target-sweep.env
+ExecStart=/usr/bin/python3 "%E/agent-herder/helpers/release/deploy/cargo-target-sweep/cargo-target-sweep.py" preview $ARGS
+Nice=15
+IOWeight=20
+TimeoutStartSec=125min

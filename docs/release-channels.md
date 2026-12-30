@@ -54,7 +54,7 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/in
 ~/.local/share/agent-herder/current/install.sh --rollback       # вернуть предыдущую версию
 ```
 
-Скрипт сверяет SHA-256, кладёт версию в `releases/<версия>` и переключает ссылку `current`. Службы он не трогает: `herder-http` перезапускаете вы. Происхождение файла можно проверить: `gh attestation verify <файл> -R megamen32/agent-herder`.
+Скрипт сверяет SHA-256, кладёт версию в `releases/<версия>` и переключает ссылку `current`. На Linux он также устанавливает [пользовательские службы помощников](helper-ownership.md), но не включает их без явного указания и не перезапускает уже работающие службы. `herder-http` перезапускаете вы. Происхождение файла можно проверить: `gh attestation verify <файл> -R megamen32/agent-herder`.
 
 ## server-100
 

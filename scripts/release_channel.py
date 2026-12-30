@@ -105,6 +105,25 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def pack_helpers(repo, root):
+    shutil.copytree(repo / "deploy/herder-helpers/units", root / "units")
+    for relative in (
+        "deploy/account-guard-copy/account-guard-copy",
+        "deploy/build-keeper/build_keeper.py",
+        "deploy/cargo-target-sweep/cargo-target-sweep.py",
+        "deploy/fleet-agent-rules-sync/fleet-agent-rules-sync.py",
+        "deploy/limit-readings/pull.sh",
+        "deploy/limit-readings/remote.py",
+        "deploy/limit-watch/watch.py",
+        "scripts/main_compiles_mail.py",
+        "scripts/release_reliability.py",
+        "scripts/session_copy/session_copy.py",
+    ):
+        dest = root / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(repo / relative, dest)
+
+
 def pack(binaries, web, version, sha, out, *, target=TARGET):
     name = bundle_name(target, sha)
     root = out / "agent-herder"
@@ -117,6 +136,8 @@ def pack(binaries, web, version, sha, out, *, target=TARGET):
     shutil.copy(repo / "LICENSE", root / "LICENSE")
     shutil.copy(repo / "scripts/install.sh", root / "install.sh")
     shutil.copy(repo / "scripts/start-local.py", root / "start-local.py")
+    if target == TARGET:
+        pack_helpers(repo, root / "helpers")
     (root / "VERSION").write_text(version + "\n")
     (root / "SOURCE_SHA").write_text(sha + "\n")
     (root / "TARGET").write_text(target + "\n")

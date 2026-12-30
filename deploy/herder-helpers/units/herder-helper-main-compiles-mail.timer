@@ -1,0 +1,11 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Уведомления о сбоях сборки main
+ConditionPathExists=%E/agent-herder/helpers/main-compiles-mail.env
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=3min
+
+[Install]
+WantedBy=timers.target

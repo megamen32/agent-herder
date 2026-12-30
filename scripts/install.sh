@@ -8,9 +8,11 @@
 #   install.sh --rollback        go back to the version installed before this one
 #   install.sh --start-local     install/update and run a private local cabinet (foreground)
 #
-# It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
-# and the links `current` and `previous`; optional --start-local uses a separate persistent owner
-# directory. It never starts, stops or restarts any existing service.
+#   install.sh --enable-helper ID  also enable and start one already configured Linux helper
+#
+# Releases go under AGENT_HERDER_HOME (default ~/.local/share/agent-herder). On Linux,
+# register the bundled user helper units. Do not restart running units, touch legacy
+# schedules, or enable a helper unless explicitly requested.
 set -eu
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
@@ -34,6 +36,78 @@ point() {
     fi
 }
 
+# The unit files have stable names. Their payload follows an atomically replaced
+# release pointer; subscriptions (the systemd wants links) survive updates and rollback.
+install_helpers() (
+    release=$1
+    enable=$2
+    if [ ! -d "$release/helpers/units" ]; then
+        [ -z "$enable" ] || fail "this release has no Linux helpers"
+        # A rollback to a release older than helpers leaves helpers as they were.
+        return 0
+    fi
+    release=$(CDPATH= cd -- "$release" && pwd -P) || exit 1
+    config=${XDG_CONFIG_HOME:-$HOME/.config}
+    settings=$config/agent-herder/helpers
+    units=$config/systemd/user
+    marker='# Managed by Agent Herder: helper unit'
+
+    target=
+    if [ -n "$enable" ]; then
+        case "$enable" in *[!a-z0-9-]*|-*) fail "bad helper ID" ;; esac
+        target=herder-helper-$enable.timer
+        [ -f "$release/helpers/units/$target" ] || target=herder-helper-$enable.service
+        [ -f "$release/helpers/units/$target" ] || fail "unknown helper: $enable"
+        [ -f "$settings/$enable.env" ] || fail "configure $settings/$enable.env first"
+    fi
+    umask 077
+    mkdir -p "$units" "$settings"
+    for src in "$release"/helpers/units/herder-helper-*; do
+        dest=$units/\${src##*/}
+        [ ! -L "$dest" ] || fail "not replacing local link: $dest"
+        if [ -e "$dest" ]; then
+            [ -f "$dest" ] && [ "$(head -n 1 "$dest")" = "$marker" ] ||
+                fail "not replacing local unit: $dest"
+        fi
+    done
+    if [ -L "$settings/release" ]; then
+        existing=$(readlink "$settings/release")
+        case "$existing" in */releases/*/helpers) ;; *) fail "not replacing local link: $settings/release" ;; esac
+    elif [ -e "$settings/release" ]; then
+        fail "not replacing local path: $settings/release"
+    fi
+
+    stage=$(mktemp -d "$units/.helpers.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    if [ "$(readlink "$settings/release" 2>/dev/null || :)" != "$release/helpers" ]; then
+        # Stage next to its destination, including when XDG_CONFIG_HOME is on another filesystem.
+        (home=$settings; point release "$release/helpers")
+    fi
+    for src in "$release"/helpers/units/herder-helper-*; do
+        name=\${src##*/}
+        cmp -s "$src" "$units/$name" && continue
+        cp "$src" "$stage/$name"
+        mv -T "$stage/$name" "$units/$name"
+    done
+
+    if ! command -v systemctl >/dev/null || ! systemctl --user daemon-reload; then
+        echo "Helper units installed. Run systemctl --user daemon-reload in a user session." >&2
+        [ -z "$target" ] || fail "could not contact the user manager to enable $enable"
+        return 0
+    fi
+    if [ -n "$target" ]; then
+        fragment=$(systemctl --user show --property=FragmentPath --value "$target")
+        [ "$fragment" = "$units/$target" ] || fail "the user manager is not using $units"
+        if ! systemctl --user enable --now "$target"; then
+            systemctl --user show -p UnitFileState -p ActiveState "$target"
+            fail "could not enable and start $target"
+        fi
+        systemctl --user show -p UnitFileState -p ActiveState "$target"
+        systemctl --user is-enabled --quiet "$target" && systemctl --user is-active --quiet "$target" ||
+            fail "$target is not enabled and active"
+    fi
+)
+
 main() {
     base=${AGENT_HERDER_RELEASES_URL:-https://github.com/megamen32/agent-herder/releases}
     home=${AGENT_HERDER_HOME:-$HOME/.local/share/agent-herder}
@@ -47,11 +121,13 @@ main() {
     channel=
     rollback=
     start_local=
+    enable_helper=
     while [ $# -gt 0 ]; do
         case "$1" in
             --channel) [ $# -ge 2 ] || fail "--channel needs stable or dev"; channel=$2; shift 2 ;;
             --rollback) rollback=1; shift ;;
             --start-local) start_local=1; shift ;;
+            --enable-helper) [ $# -ge 2 ] && [ -n "$2" ] || fail "--enable-helper needs an ID"; enable_helper=$2; shift 2 ;;
             *) fail "unknown option '$1'" ;;
         esac
     done
@@ -60,12 +136,13 @@ main() {
         command -v python3 >/dev/null || fail "python3 is required for macOS installation"
     fi
     if [ -n "$rollback" ]; then
-        [ -z "$start_local" ] || fail "--rollback and --start-local are separate operations"
+        [ -z "$start_local$enable_helper" ] || fail "--rollback is a separate operation"
         [ -L "$home/previous" ] || fail "no previous version to go back to"
         now=$(readlink "$home/current")
         back=$(readlink "$home/previous")
         point current "$back"
         point previous "$now"
+        [ -n "$mac_target" ] || install_helpers "$home/current" ""
         echo "Agent Herder: back to ${back#releases/}. Restart herder-http to use it."
         return
     fi
@@ -128,6 +205,11 @@ main() {
         point current "releases/$version"
         echo "Agent Herder $version ($channel) is in $home/current."
         [ -z "$now" ] || echo "It replaced ${now#releases/}; restart herder-http to use it, or run install.sh --rollback."
+    fi
+    if [ -z "$mac_target" ]; then
+        install_helpers "$home/current" "$enable_helper"
+    elif [ -n "$enable_helper" ]; then
+        fail "--enable-helper requires Linux user systemd"
     fi
     if [ -n "$start_local" ]; then
         [ -f "$home/current/start-local.py" ] || fail "this release predates --start-local; binaries are installed, see README.md"

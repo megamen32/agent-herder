@@ -1,0 +1,11 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Копирование настроек защиты аккаунтов
+ConditionPathExists=%E/agent-herder/helpers/account-guard-copy.env
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=%E/agent-herder/helpers/account-guard-copy.env
+ExecStart=/bin/bash "%E/agent-herder/helpers/release/deploy/account-guard-copy/account-guard-copy" $ARGS
+TimeoutStartSec=5min

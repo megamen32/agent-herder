@@ -1,0 +1,11 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Резервное копирование чатов
+ConditionPathExists=%E/agent-herder/helpers/agent-session-copy.env
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1d
+
+[Install]
+WantedBy=timers.target
