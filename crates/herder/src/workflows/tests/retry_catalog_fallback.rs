@@ -131,6 +131,17 @@ async fn workflow_refused_place_goes_on_to_the_next_model() {
             route,
             true,
         ),
+        // The ask died at once with the adapter's auth refusal: the new place never started.
+        (
+            r#"Error: {"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#,
+            route,
+            true,
+        ),
+        (
+            r#"{"kind":"auth","message":"auth: the CLI sign-in refused: 403"}"#,
+            route,
+            true,
+        ),
         // The free limit of the harness is used up.
         (
             r#"OpenCode turn reported an error: {"cause":"other","class":"provider.free-limit","httpStatus":429,"message":"free limit reached"}"#,

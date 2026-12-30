@@ -307,6 +307,12 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone() },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}") },
         (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
+        // The place died of a refused sign-in: nobody is at the work, the refused place is
+        // passed over for a while, so the item goes back on the list at once instead of to
+        // whoever filed it.
+        (Ended::Lost, _) if workflows_core::provider_error::sign_in_refused(result) =>
+            Change { state: GoalState::Open, size: None, assignee: None,
+                note: format!("The place's sign-in was refused; nobody is at the work. The next run hands it to another place: {result}") },
         (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
         (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}") },
         (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}") },
@@ -578,5 +584,23 @@ mod tests {
             assert_eq!((got.state, got.size, got.assignee.as_deref()), (state, next, assignee), "{size} {outcome:?}");
             assert!(got.note.contains("why"));
         }
+    }
+    #[test]
+    fn a_lost_auth_refusal_reopens_the_item_for_another_place() {
+        for result in [
+            r#"Error: {"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#,
+            r#"turn reported an error: {"cause":"auth","httpStatus":403}"#,
+        ] {
+            let channel = fold(&item("a", r#","size":"M""#));
+            let answer = Answer { outcome: Ended::Lost, result: result.into(), again: 0, gpt_refused: false };
+            let got = change(&channel.tasks["a"], &answer);
+            assert_eq!((got.state, got.size, got.assignee), (GoalState::Open, None, None), "{result}");
+            assert!(got.note.contains("sign-in was refused"), "{}", got.note);
+            assert_eq!(tried(&answer, &got), Try::Lost);
+        }
+        let channel = fold(&item("a", r#","size":"M""#));
+        let answer = Answer { outcome: Ended::Lost, result: "killed by oom".into(), again: 0, gpt_refused: false };
+        let got = change(&channel.tasks["a"], &answer);
+        assert_eq!((got.state, got.assignee.as_deref()), (GoalState::Blocked, Some("lead")));
     }
 }

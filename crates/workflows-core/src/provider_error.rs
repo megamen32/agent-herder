@@ -15,13 +15,21 @@ pub enum AskError {
 /// The words a harness puts before the failure that ended its turn.
 const TURN_FAILURE: &str = "turn reported an error:";
 
-/// Pure: whether the harness itself ended the turn with a refused sign-in (its failure names
-/// the cause `auth`). A refusal read anywhere else is not the end of a turn.
+/// The words the workflow runtime puts before a thrown error.
+const THROWN: &str = "Error: ";
+/// Pure: whether the work ended with a refused sign-in: the harness ended the turn with a
+/// failure naming the cause `auth`, or the ask died at once with the adapter's auth refusal
+/// (`kind` `auth`, thrown to the workflow as `Error: {...}`). A refusal read anywhere else
+/// (a quota line, a worker quoting it) is not the end of the work.
 pub fn sign_in_refused(error: &str) -> bool {
-    error
+    let payload = error
         .split_once(TURN_FAILURE)
-        .and_then(|(_, failure)| serde_json::from_str::<Value>(failure.trim()).ok())
-        .is_some_and(|failure| failure["cause"] == "auth")
+        .or_else(|| error.split_once(THROWN))
+        .map(|(_, failure)| failure)
+        .unwrap_or(error);
+    serde_json::from_str::<Value>(payload.trim())
+        .ok()
+        .is_some_and(|failure| failure["cause"] == "auth" || failure["kind"] == "auth")
 }
 
 pub fn has_status(error: &str, status: &str) -> bool {
@@ -200,16 +208,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_turn_ended_by_a_refused_sign_in_is_a_sign_in_refusal() {
+    fn only_a_work_ended_by_a_refused_sign_in_is_a_sign_in_refusal() {
         for (error, expected) in [
             (r#"OpenCode turn reported an error: {"cause":"auth","class":null,"httpStatus":401,"message":"x"}"#, AskError::SignIn),
             (r#"turn reported an error: {"cause":"auth","httpStatus":403}"#, AskError::SignIn),
+            // The ask died at once: the adapter's auth refusal, thrown to the workflow.
+            (r#"Error: {"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#, AskError::SignIn),
+            (r#"Error: {"cause":"auth","class":null,"httpStatus":401,"message":"x"}"#, AskError::SignIn),
+            (r#"{"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#, AskError::SignIn),
             (r#"turn reported an error: {"cause":"other","class":"provider.free-limit","httpStatus":429}"#, AskError::Transient),
             (r#"turn reported an error: {"cause":"other","httpStatus":400,"message":"invalid_request"}"#, AskError::Permanent),
             (r#"turn reported an error: {"cause":"other","httpStatus":503}"#, AskError::Transient),
             (r#"turn reported an error: not json, cause auth"#, AskError::Permanent),
             ("unauthorized 401", AskError::Permanent),
             (r#"failure {"cause":"auth"}"#, AskError::Permanent),
+            (r#"Error: {"kind":"quota","message":"the day is over"}"#, AskError::Permanent),
         ] {
             assert_eq!(classify(error), expected, "{error}");
         }
