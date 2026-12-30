@@ -76,7 +76,26 @@ fn fixture(root: &Path) {
     fs::write(&cli,r#"#!/bin/sh
 set -eu
 echo "$*" >> calls
+mode=; sid=; prev=
+for a in "$@"; do
+  case "$prev" in --session-id|--resume) mode=$prev; sid=$a;; esac
+  prev=$a
+done
+conv="$CLAUDE_CONFIG_DIR/projects/$(printf %s "$PWD" | sed 's|[/.]|-|g')/$sid.jsonl"
+if [ "$mode" = "--resume" ] && [ ! -e "$conv" ]; then
+  echo "No conversation found with session ID $sid" >&2
+  exit 1
+fi
 read -r prompt || :
+case "$prompt" in
+  # Dies before Claude Code wrote anything down: no init frame, no transcript.
+  startup*) if [ ! -e go ]; then while [ ! -e cut ]; do /bin/sleep .02; done; kill -9 "$PPID"; exit 1; fi;;
+esac
+if [ "$mode" = "--session-id" ]; then
+  echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$sid\"}"
+  mkdir -p "${conv%/*}"
+  touch "$conv"
+fi
 case "$prompt" in
  restart*|twice*) while [ ! -e cut ]; do /bin/sleep .02; done; kill -9 "$PPID"; exit 1;;
  'Your turn was cut off'*) if [ -e twice ]; then kill -9 "$PPID"; exit 1; fi
@@ -86,6 +105,9 @@ case "$prompt" in
  wait) while [ ! -e release ]; do /bin/sleep .02; done;;
  limit) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1900000000}}'; exit 1;;
  crash) echo '{"type":"assistant"}'; exit 2;;
+ # Frames of Claude Code 2.1.x signed in with a key the API refuses.
+ auth) echo "{\"type\":\"assistant\",\"session_id\":\"$sid\",\"error\":\"authentication_failed\",\"api_error_status\":401,\"message\":{\"model\":\"<synthetic>\",\"content\":[{\"type\":\"text\",\"text\":\"Invalid API key · Fix external API key\"}]}}"
+  echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":401,\"terminal_reason\":\"api_error\",\"session_id\":\"$sid\",\"result\":\"Invalid API key · Fix external API key\"}"; exit 1;;
  hold) exec /bin/sleep 20;;
  inherited) /bin/sleep 20 & ;;
 esac
@@ -363,10 +385,19 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
 
 /// Speaks the question protocol of the real CLI. `ask*` asks its question again when resumed.
 const OWNED_CLI: &str = r#"#!/usr/bin/python3
-import json,os,signal,sys,time
+import json,os,re,signal,sys,time
 signal.alarm(60)
 open("calls","a").write(" ".join(sys.argv[1:])+"\n")
+mode=sid=""
+for n,a in enumerate(sys.argv[1:]):
+    if a in ("--session-id","--resume"): mode,sid=a,sys.argv[n+2]
+conv=os.path.join(os.environ["CLAUDE_CONFIG_DIR"],"projects",re.sub(r"[/.]","-",os.getcwd()),sid+".jsonl")
+if mode=="--resume" and not os.path.exists(conv):
+    sys.stderr.write("No conversation found with session ID "+sid+"\n"); sys.exit(1)
 def send(frame): print(json.dumps(frame),flush=True)
+# Like the real CLI: the init frame names the session, the transcript appears with it.
+send({"type":"system","subtype":"init","session_id":sid,"modelUsage":{}})
+os.makedirs(os.path.dirname(conv),exist_ok=True); open(conv,"a").close()
 i=json.loads(sys.stdin.readline())
 # Claude Code 2.1.333 names all its commands and agents here: 77 KB on server-100.
 send({"type":"control_response","response":{"subtype":"success","request_id":i["request_id"],"response":{"commands":"x"*77000}}})
@@ -393,6 +424,13 @@ if text=="asks": ask()
 if text=="asks later": open("begun","w").close(); wait("release"); ask()
 if text=="signal": open("begun","w").close(); wait("release"); os.kill(os.getpid(),signal.SIGTERM)
 if text=="breaks": print("no frame",flush=True); time.sleep(60)
+if text=="after lost jobs":
+    # Claude Code 2.1.333 on --resume after a former turn left a background command.
+    a=sys.argv[1:]; sid=a[a.index("--session-id")+1] if "--session-id" in a else a[a.index("--resume")+1]
+    send({"type":"result","subtype":"success","is_error":False,"num_turns":0,"result":"","session_id":sid,"modelUsage":{},"origin":{"kind":"task-notification"}})
+    send({"type":"system","subtype":"init","session_id":sid})
+    send({"type":"assistant","session_id":sid,"message":{"role":"assistant","content":[{"type":"text","text":"answer"}]}})
+    send({"type":"result","subtype":"success","is_error":False,"result":"answer","session_id":sid}); sys.exit(0)
 send({"type":"result","subtype":"success","is_error":False,"result":"done"})
 "#;
 
@@ -439,6 +477,33 @@ fn an_owned_turn_outlives_its_runner() {
         let calls = fs::read_to_string(root.join("calls")).unwrap();
         assert_eq!(calls.matches("--resume").count(), resumed, "{prompt}: {calls}");
     }
+}
+
+/// The CLI first reports the background jobs its former process lost, as an
+/// empty result of our session. The question channel must stay open for the
+/// real answer that follows.
+#[test]
+fn an_owned_turn_after_lost_jobs_records_the_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("claude"), OWNED_CLI).unwrap();
+    fs::set_permissions(root.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rpc = owned_runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let key = json!({"id":rpc("createSession", create)["id"]});
+    let send = json!({"id":key["id"],"options":{"message":"after lost jobs","inputId":"once"}});
+    assert_eq!(rpc("sendMessage", send)["ok"], true);
+    let mut row = Value::Null;
+    for _ in 0..750 {
+        row = rpc("getSession", key.clone());
+        if row["status"] != "running" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row["status"], "idle", "{row}");
+    let messages = rpc("getSessionMessages", key);
+    assert_eq!(messages.as_array().unwrap().last().unwrap()["text"], "answer", "{messages}");
 }
 
 /// A turn that nobody asks about goes on as well: its answer is waited for by a callback.
@@ -697,4 +762,129 @@ fn a_cli_that_dies_at_once_each_time_ends_failed_after_the_limit() {
     let calls = fs::read_to_string(root.join("calls")).unwrap();
     assert_eq!(calls.matches("--resume").count(), 3, "{calls}");
     assert_eq!(calls.matches(&format!("--session-id {id}")).count(), 1);
+}
+
+/// A first turn killed before the CLI wrote its conversation used to be
+/// unresumable: `--resume` found nothing. It now starts the conversation over.
+#[test]
+fn a_first_turn_killed_before_any_output_answers_when_resumed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut rpc = runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let id = rpc("createSession", create)["id"].clone();
+    let key = json!({"id":id});
+    assert_eq!(
+        rpc("sendMessage", json!({"id":id,"options":{"message":"startup","inputId":"once"}}))["ok"],
+        true
+    );
+    for _ in 0..250 {
+        if root.join("calls").exists() { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(rpc);
+    fs::write(root.join("cut"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // Let the retried turn through: the CLI answers a fresh start only.
+    fs::remove_file(root.join("cut")).unwrap();
+    fs::write(root.join("go"), "").unwrap();
+    rpc = runner(root);
+    let mut row = Value::Null;
+    for _ in 0..1000 {
+        row = rpc("getSession", key.clone());
+        if row["status"] != "running" { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row["status"], "idle", "{row}");
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    let id = id.as_str().unwrap();
+    assert_eq!(calls.matches(&format!("--resume {id}")).count(), 0, "{calls}");
+    assert_eq!(calls.matches(&format!("--session-id {id}")).count(), 2, "{calls}");
+    let messages = rpc("getSessionMessages", key);
+    assert_eq!(messages.as_array().unwrap().last().unwrap()["text"], r#"{"ok":true}"#);
+}
+
+/// The first turn failed for good; the next message begins the conversation
+/// the CLI never wrote, with the new message as its first prompt.
+#[test]
+fn a_second_message_after_a_failed_first_turn_answers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut rpc = runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let id = rpc("createSession", create)["id"].clone();
+    let key = json!({"id":id});
+    assert_eq!(
+        rpc("sendMessage", json!({"id":id,"options":{"message":"startup","inputId":"once"}}))["ok"],
+        true
+    );
+    for _ in 0..250 {
+        if root.join("calls").exists() { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(rpc);
+    fs::write(root.join("cut"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    rpc = runner(root);
+    let mut row = Value::Null;
+    for _ in 0..1000 {
+        row = rpc("getSession", key.clone());
+        if row["status"] == "failed" { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(
+        rpc("sendMessage", json!({"id":id,"options":{"message":"now answer","inputId":"twice"}}))["ok"],
+        true
+    );
+    for _ in 0..1000 {
+        row = rpc("getSession", key.clone());
+        if row["status"] != "running" { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row["status"], "idle", "{row}");
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    assert_eq!(
+        calls.matches(&format!("--resume {}", id.as_str().unwrap())).count(),
+        0,
+        "{calls}"
+    );
+    let messages = rpc("getSessionMessages", key);
+    assert_eq!(messages.as_array().unwrap().last().unwrap()["text"], r#"{"ok":true}"#);
+}
+
+/// Started in the home folder, Claude Code would read the home profile of
+/// another setup as project settings; a repository keeps its own. A refused
+/// key ends the turn as a failed sign-in with the words of the CLI.
+#[test]
+fn the_home_folder_skips_project_settings_and_a_401_fails_the_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    let mut rpc = runner(root);
+    let mut turn = |cwd: &Path, msg: &str| {
+        let id = rpc("createSession", json!({"options":{"name":msg,"cwd":cwd,"model":"haiku"}}))["id"].clone();
+        assert_eq!(rpc("sendMessage", json!({"id":id,"options":{"message":msg,"inputId":msg}}))["ok"], true);
+        let mut row = Value::Null;
+        for _ in 0..500 {
+            row = rpc("getSession", json!({"id":id}));
+            if row["status"] != "running" { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        row
+    };
+    assert_eq!(turn(&repo, "plain")["status"], "idle");
+    let row = turn(root, "auth");
+    assert_eq!(row["status"], "failed", "{row}");
+    let failure = row["failure"].as_str().unwrap_or_default();
+    assert!(failure.contains("sign-in") && failure.contains("Invalid API key"), "{row}");
+    // The fake CLI writes down its calls in the folder it was started in.
+    let call = |dir: &Path| fs::read_to_string(dir.join("calls")).unwrap();
+    let (in_repo, at_home) = (call(&repo), call(root));
+    assert!(!in_repo.contains("--setting-sources"), "repository: {in_repo}");
+    assert_eq!(at_home.matches("--setting-sources user,local").count(), 1, "home: {at_home}");
 }

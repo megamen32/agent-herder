@@ -44,7 +44,7 @@ impl WorkflowRepository {
     ) -> io::Result<WorkflowStateView> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
+        let mut file = self.read_to_change()?;
         let plan = apply_state_write(&file, workflow, key, value, secret, metadata,
             expected_revision, last_writer_run, writer_key, definition_revision, record_receipt, unix_ms())?;
         let (state, changed) = apply_write_plan(&mut file, plan);
@@ -61,7 +61,7 @@ impl WorkflowRepository {
         }
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
+        let mut file = self.read_to_change()?;
         let mut captured = Vec::with_capacity(cookies.len());
         let mut changed = false;
         for (index, (name, value)) in cookies {
@@ -93,7 +93,7 @@ impl WorkflowRepository {
     pub(super) fn delete_state_for_revision(&self, workflow: &str, key: &str, revision: u64, receipt: Option<&str>, definition_revision: Option<u64>) -> io::Result<Option<WorkflowStateView>> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
+        let mut file = self.read_to_change()?;
         check_state_lifetime(&file, workflow, definition_revision)?;
         if receipt.is_some_and(|receipt| file.state_deletions.contains(receipt)) {
             return Ok(None);
@@ -117,7 +117,7 @@ impl WorkflowRepository {
         Ok(Some(removed))
     }
 
-    pub(super) fn read_state_snapshot(&self, workflow: &str, revision: Option<u64>) -> io::Result<WorkflowFile> {
+    pub(super) fn read_state_snapshot(&self, workflow: &str, revision: Option<u64>) -> io::Result<Arc<WorkflowFile>> {
         // Atomic replacement gives the fence and state entries the same snapshot.
         let file = self.read()?;
         if revision == Some(0) {
@@ -131,11 +131,11 @@ impl WorkflowRepository {
         Ok(self
             .read_state_snapshot(workflow, Some(revision))?
             .state
-            .into_iter()
+            .iter()
             .find(|item| item.workflow == workflow && item.key == key)
             .map(|item| {
-                item.secret_ref
-                    .map_or(item.value, |secret_ref| json!({"secretRef":secret_ref}))
+                item.secret_ref.as_ref()
+                    .map_or_else(|| item.value.clone(), |secret_ref| json!({"secretRef":secret_ref}))
             }))
     }
 
@@ -143,12 +143,12 @@ impl WorkflowRepository {
         let value = self
             .read_state_snapshot(workflow, Some(revision))?
             .state
-            .into_iter()
+            .iter()
             .find(|item| {
                 item.workflow == workflow && item.secret && item.secret_ref.as_deref() == Some(secret_ref)
                     && item.metadata.as_ref().and_then(|metadata| metadata["httpOrigin"].as_str()) == Some(origin)
             })
-            .map(|item| item.value);
+            .map(|item| item.value.clone());
         value
             .map(|value| {
                 value.as_str().map(str::to_owned).ok_or_else(|| {
