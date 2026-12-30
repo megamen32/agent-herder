@@ -1,4 +1,4 @@
-use super::*;
+use super::{app_ask_fail::StartFailureEvidence, *};
 
 impl WorkflowApplication {
     pub(super) async fn dispatch_agent(
@@ -63,7 +63,7 @@ impl WorkflowApplication {
         let generation = saved_result["generations"][&call.key].as_u64().unwrap_or(0);
         let dispatch = &saved_result["dispatch"];
         let current = &dispatch[&call.key];
-        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, true);
+        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, StartFailureEvidence::NoEffect);
         let previous_key = args["continue_key"].as_str();
         let previous = previous_key
             .map(|key| &dispatch[key])
@@ -267,10 +267,9 @@ impl WorkflowApplication {
                 let error = create_error_text(&content)
                     .unwrap_or_else(|| "create session returned no session_ref".into());
                 // A missing create receipt is ambiguous. A new journal key would authorize another create.
-                if create_effect_is_none(&content) {
-                    unsent(&error);
-                } else {
-                    reconcile_create(&error);
+                match StartFailureEvidence::from_create(&content) {
+                    StartFailureEvidence::Unknown => reconcile_create(&error),
+                    evidence => self.finish_ask_failure(&id, &source, &journal, &call, &error, true, None, evidence),
                 }
                 return;
             };
