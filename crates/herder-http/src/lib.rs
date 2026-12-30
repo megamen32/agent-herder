@@ -11,6 +11,8 @@ pub mod mailbox;
 pub mod telegram_mirror;
 #[cfg(unix)]
 pub mod mailbox_first;
+#[cfg(unix)]
+pub mod next_steps;
 pub mod mailbox_limit;
 #[cfg(unix)]
 pub mod mailbox_said;
@@ -228,12 +230,9 @@ impl ServerHandler for HttpServer {
 
 fn deprecated_result(mut result: CallToolResult, deprecated: Option<Value>) -> CallToolResult {
     if let Some(deprecated) = deprecated
-        && let Some(value) = result
-            .structured_content
-            .as_mut()
-            .and_then(|value| value.as_object_mut())
+        && let Some(value) = result.structured_content.as_mut()
     {
-        value.insert("deprecated".into(), deprecated);
+        catalog::with_deprecation(value, &deprecated);
     }
     result
 }

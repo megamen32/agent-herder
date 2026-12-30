@@ -75,13 +75,13 @@ fn parent_exit_waits_for_background_and_setsid_descendants() {
     #[cfg(target_os = "linux")]
     let request = f.request(
         "descendants",
-        "setsid /bin/sh -c 'sleep 0.5; printf complete > descendant' & exit 0",
+        "setsid /bin/sh -c 'sleep 3; printf complete > descendant' & exit 0",
     );
     #[cfg(target_os = "macos")]
     let request = {
         let mut r = f.request("descendants", "true");
         r.argv = vec!["/usr/bin/python3".into(), "-c".into(),
-            "import os,time,pathlib; p=os.fork();\nif p==0:\n os.setsid(); time.sleep(.5); pathlib.Path('descendant').write_text('complete'); os._exit(0)\nos._exit(0)".into()];
+            "import os,time,pathlib; p=os.fork();\nif p==0:\n os.setsid(); time.sleep(3); pathlib.Path('descendant').write_text('complete'); os._exit(0)\nos._exit(0)".into()];
         r
     };
     let r = f.start(request);

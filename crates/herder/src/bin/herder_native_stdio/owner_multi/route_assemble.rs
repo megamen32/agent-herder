@@ -307,8 +307,13 @@ pub(super) fn wait_status_arguments(args: &Map<String, Value>) -> Value {
     routed
 }
 
-pub(super) fn model_quotas_valid() -> bool {
-    catalog::dispatch("discover_model_quotas", json!({})).is_ok()
+/// `account` and `since` of a quota question; `None` when it is malformed.
+pub(super) fn model_quotas_arguments(mut args: Map<String, Value>) -> Option<(Option<String>, Option<String>)> {
+    args.remove("action");
+    match catalog::dispatch("discover_model_quotas", Value::Object(args)).ok()?.request {
+        catalog::Request::Discover(catalog::Discover::ModelQuotas { account, since }) => Some((account, since)),
+        _ => None,
+    }
 }
 
 pub(super) fn invalid_request() -> CallToolResponse {

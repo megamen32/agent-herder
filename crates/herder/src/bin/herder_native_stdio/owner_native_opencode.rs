@@ -87,6 +87,9 @@ mod owner_app;
 #[path = "owner_native_opencode/observation.rs"]
 mod observation;
 
+#[path = "owner_native_opencode/recent_turns.rs"]
+mod recent_turns;
+
 #[path = "owner_native_opencode/port.rs"]
 mod port;
 
@@ -309,6 +312,7 @@ pub(super) async fn prepare(
         super::owner_launch::activate_workflows(&workflows);
     };
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_forms(OpenCodeSessionReader::new(control.control.connection().clone()))
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())
         .with_saturated_stop_hold()

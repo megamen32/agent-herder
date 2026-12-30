@@ -54,7 +54,9 @@ pub mod adapters {
     pub mod cdp;
     pub mod claude;
     pub mod fast_agent;
-    pub mod fast_agent_port;
+    #[cfg(unix)]
+    #[path = "fast_agent/worker.rs"]
+    pub mod fast_agent_worker;
     pub mod profiles;
     pub mod qoder;
     pub mod minimax_code {
@@ -73,6 +75,7 @@ pub mod adapters {
         pub mod isolated_worker;
         pub mod read;
     }
+    pub mod harness_files;
     pub mod opencode {
         pub mod connection;
         pub mod control;
@@ -159,6 +162,7 @@ pub mod application {
     pub mod delivery_keys;
     pub mod found_keys;
     pub mod found_keys_hook;
+    pub mod next_steps;
     pub mod fleet;
     pub mod harness_hook;
     pub mod human_request;
@@ -174,6 +178,8 @@ pub mod application {
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
+    pub mod account_use;
+    pub mod limit_history;
     pub mod limit_resets;
     pub mod launcher_read;
     pub mod launcher_registry;
@@ -210,6 +216,7 @@ pub mod application {
     pub mod scoped_stop;
     pub mod session_children;
     pub mod settings;
+    pub mod started_by;
     pub mod target;
     pub mod target_gate;
     pub mod text_commands;
@@ -226,10 +233,13 @@ pub mod domain {
     pub mod attachment;
     pub mod auto_continue;
     pub mod completion;
+    pub mod continue_rules;
     pub mod extension_change;
     pub mod extensions;
     pub mod harness_caps;
     pub mod lease_holder;
+    pub mod limit_fit;
+    pub mod limit_period;
     pub mod recovery;
     pub mod resource;
     pub mod stall_watchdog;
@@ -246,6 +256,7 @@ pub mod process;
 
 pub mod deepseek_workflow;
 pub mod error;
+pub(crate) mod file_stamp;
 pub mod json_file;
 pub mod search;
 pub mod store;

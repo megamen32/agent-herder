@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import { codexWindowLabel, CostSection, subscriptionWindows } from "../src/web-ui/quota-panel.js";
+import { CostSection, LimitBar, resetText, subscriptionName } from "../src/web-ui/quota-panel.js";
 
 it("shows the selected period, job and expandable mobile-sized branches", () => {
   const job = { root: "root", apiUsd: 4, line: "Claude · 3 вызовов", branches: [
@@ -10,10 +10,24 @@ it("shows the selected period, job and expandable mobile-sized branches", () => 
   const html = renderToStaticMarkup(<CostSection days={7} setDays={() => {}} reload={() => {}} report={{ jobs: [job], issues: [] }} />);
   for (const text of ["Сегодня", "7 дней", "<details", "<summary", job.line, "root → child", "у подагентов: 2", "class=\"card cost-section\""]) expect(html).toContain(text);
 });
-it("keeps one row per known subscription and omits empty cards", () => {
-  expect(subscriptionWindows([{ name: "Claude", windows: [{ name: "Неделя", remaining: 54 }] }, { name: "GLM", windows: [] }])).toEqual([{ name: "Claude", windows: [{ name: "Неделя", remaining: 54 }] }]);
-  expect(codexWindowLabel(5 * 60 * 60)).toBe("В коротком окне");
-  expect(codexWindowLabel(7 * 24 * 60 * 60)).toBe("На этой неделе");
+it("says when a limit renews in plain words", () => {
+  const now = new Date(2026, 11, 29, 6, 0); // Tuesday
+  const at = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m).getTime() / 1000;
+  expect(resetText(at(29, 14, 30), now)).toBe("Обновится сегодня в 14:30");
+  expect(resetText(at(30, 0), now)).toBe("Обновится завтра в 00:00");
+  expect(resetText(at(31, 0), now)).toBe("Обновится в четверг, 00:00");
+  expect(resetText(new Date(2027, 0, 5, 9).getTime() / 1000, now)).toBe("Обновится 5 января, 09:00");
+  expect(subscriptionName({ title: "ChatGPT", account: "maha" })).toBe("ChatGPT · maha");
+  expect(subscriptionName({ title: "Claude" })).toBe("Claude");
+});
+
+it("draws the used share and a mark at the passed share of the period", () => {
+  const html = renderToStaticMarkup(<LimitBar now={new Date(2026, 11, 29, 6)} window={{ name: "Неделя", usedPercent: 50, passedPercent: 93, tone: "amber",
+    caption: "Сейчас: 7-й день из 7", aria: "Прошло 93 % недели. Сейчас: 7-й день из 7", resetAt: new Date(2026, 11, 30, 0).getTime() / 1000 }} />);
+  for (const text of ["использовано 50 %", "width:50%", "left:93%", 'aria-label="Прошло 93 % недели. Сейчас: 7-й день из 7"', "Сейчас: 7-й день из 7", "Обновится завтра в 00:00", "tone-amber"]) expect(html).toContain(text);
+  const plain = renderToStaticMarkup(<LimitBar window={{ name: "Лимит", usedPercent: 10 }} />);
+  expect(plain).not.toContain("limit-bar-mark");
+  expect(plain).not.toContain("осталось");
 });
 
 it("groups repeated missing-cost explanations under details", () => {

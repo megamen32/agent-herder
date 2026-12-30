@@ -28,63 +28,34 @@ dimension fields, and recheck activation after embedding and before vector
 search; an absent field, different same-width model, or withdrawn activation
 cannot be used as an authorized semantic hit.
 
-## Required authority and explicit source scope
+## Where the text comes from
 
-Do not enable historical reindex from inherited opt-in alone. The operator
-must independently verify each permitted source and all excluded roots for
-that host, then provision a private JSON manifest at
-`AGENT_HERDER_RAG_SCOPE_FILE`. It must be an owner-only file in an owner-only
-canonical directory, under ancestors that other users cannot replace. Old
-TSV manifests are intentionally invalid. There is no implicit source discovery
-or broad enrollment. Example format (synthetic placeholders, not runnable):
+The semantic index reads no native transcript. The text of a session is the
+copy herder already keeps in its word index (`session_search_messages` in the
+owner's authority database, schema v5), so every harness reads the same way:
+an OpenCode profile whose code home is `~/.config/opencode`, a Codex session
+whose rollout moved to cold storage, a daily folder with mode 775 or a month
+folder that is a link. There is no second set of native readers.
 
-```json
-{
-  "version": 2,
-  "denied_roots": ["/synthetic/restricted-project"],
-  "allowed": [{
-    "harness": "codex",
-    "source": "/synthetic/profile-home/sessions/authorized.jsonl",
-    "project": "/synthetic/approved-project",
-    "owner_profile": "/synthetic/private/profile.json",
-    "principal": "fixture-owner",
-    "address": {
-      "instance": {"node":"fixture-node","instance_id":"fixture-instance"},
-      "native_session_id":"fixture-native-id"
-    },
-    "session_ref": "fixture-registered-ref",
-    "file": "/synthetic/profile-home/sessions/authorized.jsonl",
-    "device": 1,
-    "inode": 2
-  }]
-}
-```
+The background worker gets only the HTTP daemon's trusted owner profiles. For
+each one it reads, in one transaction, the registered sessions the word search
+also shows (same `ListingProofs` membership, same newest-2048 bound) and the
+word index revision (`session_search_state.snapshot_id`) of each. No message
+text is read for that. A session whose revision matches its checkpoint is not
+read again; a changed one gets a fresh permit, and its messages are read in the
+same transaction that proves registration and revision again. The revision is
+checked once more before any vector write; a change in between is a refusal
+for this sweep and a retry on the next one.
 
-The manifest is not a grant. The existing protected owner launcher must validate
-its current authority, and its read-only registry must prove the exact owning
-principal, node, instance, harness, registered session and native ID. The
-operator must independently prevalidate the complete set of canonical, lexical
-exclusion roots and aliases before provisioning the private manifest. If that
-cannot be established without prohibited access, do not provision it. The CLI
-never probes denied roots and rejects lexical matches before touching the
-candidate's source, project or profile paths. Allowed paths reject symlink
-components rather than resolving them. For rollout sources, the protected profile's native thread
-metadata must bind the native ID to exactly this rollout path/project; the
-pinned, no-follow file's first header must also match both before any message
-is read. For SQLite readers, `source` is the exact native session ID and `file`
-is the documented database under the protected profile's home; ambient
-`HOME` or database environment overrides never identify the source. The pinned
-file must match device/inode and project metadata and messages are read in one
-read-only snapshot. An unknown binding, missing metadata, symlink, file swap,
-unapproved owner/session or source change is a refusal, not an invitation to
-scan for an alternative. No new grants are created.
+The project of a session is its declared registration workspace (empty when
+none). `excludedFolders` refuses a session whose workspace is inside one, and
+semantic hits keep only the session's current workspace as project.
 
-The runtime receives an opaque permit and rechecks the owner, source,
-manifest and opt-in during indexing. Point IDs include the full scoped owner
-and source identity, not merely a native session ID; semantic lookup also
-filters on the same owner scope. Project roots are not inferred from names or
-untrusted aliases. Provisioning a correct manifest is an operator task using
-already authorized metadata, not transcript discovery.
+The settings view (`coverage`) says how many registered sessions the last sweep
+saw, how many are indexed, how many wait (with the reason of the last attempt)
+and how many are refused, with the reason for each kind of refusal, for
+example "no text in the word index yet". `activationProblem` names why an
+existing activation file is not used.
 
 ## Model and mutation receipts
 
@@ -115,15 +86,16 @@ provenance before deployment; real migration is not proven by a mock.
 ## Synthetic preflight
 
 Run only the loopback fixtures, which provision a newly registered synthetic
-owner and native source in temporary private directories without production
-credentials, Qwen, or existing transcripts:
+owner and its word index text in temporary private directories without
+production credentials, Qwen, or existing transcripts:
 
 ```sh
 cargo test --locked --manifest-path crates/herder/Cargo.toml --test rag_qdrant_auth --test rag_qwen_migration
 ```
 
-The fixture checks the protected owner/session and native metadata gate,
-header/symlink/exclusion refusal, exact SQLite source snapshot, returned model
+The fixture copies the real shapes (config code home, missing rollout, 775
+folder, linked month folder) and checks the protected owner/session gate,
+refusal without word index text, reads only after a revision change, returned model
 and row identity, completion and count receipts, replay refusal, and untouched
 legacy state. The prior live canary switch is not valid for the new collection.
 The separate canary requires explicitly provisioned synthetic owner scope and

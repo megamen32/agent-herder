@@ -49,7 +49,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use caller::has_local_opencode_caller;
 
@@ -249,11 +249,8 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         }
     }
     ownership.claim(&mut profiles)?;
-    let _rag_worker = if ownership.enabled() {
-        herder::rag::background::start(profile_paths.clone())
-    } else {
-        None
-    };
+    // The index worker has its own cross-process lock, not the adapter claim.
+    let _rag_worker = herder::rag::background::start(profile_paths.clone());
     let owner = profiles[0].owner.clone();
     if profiles.len() == 1 && watch.is_none() {
         if ownership.embedded_opencode() {
@@ -450,6 +447,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             node.clone(),
             server.clone(),
             harness,
+            workflow_sso.clone(),
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,
@@ -457,9 +455,22 @@ async fn serve_http<S: ServerHandler + 'static>(
             guard_sessions,
             auth_mode == "oauth",
         ));
+    if auth_mode == "oauth" && let Some(judge) = herder_http::next_steps::Judge::configured(Arc::new(wake_owners.clone())) {
+        routes = routes.merge(judge.routes().route_layer(middleware::from_fn_with_state(oauth.clone(), panel::human_question_owner)));
+    }
     if let Some(root) = web {
-        if !root.join("index.html").is_file() {
+        let index = root.join("index.html");
+        if !index.is_file() {
             return Err("web root must contain built index.html".into());
+        }
+        // The UI is a small client-side app. Only its known page paths get the
+        // shell; API, MCP and unknown paths keep their existing routes/404s.
+        for path in [
+            "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines",
+            "/statistics", "/limits", "/logs", "/projects", "/settings", "/harnesses",
+            "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
+        ] {
+            routes = routes.route_service(path, ServeFile::new(index.clone()));
         }
         routes = routes.fallback_service(ServeDir::new(root));
     }
@@ -587,6 +598,9 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     #[cfg(unix)]
     if let Some(store) = mailbox {
+        if let Some(dir) = store.root().parent() {
+            herder::application::limit_history::spawn(dir.to_path_buf());
+        }
         herder::application::limit_resets::spawn(store.clone());
         herder::application::lease_turn::spawn(store.clone());
         herder_http::telegram_mirror::spawn(wake_owners.clone());

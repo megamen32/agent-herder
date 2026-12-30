@@ -251,8 +251,12 @@ mod dated_tests;
 mod projects_tests;
 #[path = "tests/sessions_tests.rs"]
 mod sessions_tests;
+#[path = "tests/started_by_tests.rs"]
+mod started_by_tests;
 #[path = "tests/links_tests.rs"]
 mod links_tests;
+#[path = "tests/zcode_status_tests.rs"]
+mod zcode_status_tests;
 #[path = "tests/history_failure.rs"]
 mod history_failure;
 #[path = "tests/registry_archive_tests.rs"]

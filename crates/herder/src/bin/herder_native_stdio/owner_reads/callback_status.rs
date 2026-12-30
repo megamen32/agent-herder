@@ -28,7 +28,7 @@ where
     Some(CallToolResult::structured(observe(policy, &canonical.0, snapshot)))
 }
 
-pub(super) fn observe(policy: &super::OwnerPolicy, child: &str, observation: Value) -> Value {
+pub(in super::super) fn observe(policy: &super::OwnerPolicy, child: &str, observation: Value) -> Value {
     let receipts = super::read_store(policy).and_then(|db| {
         herder::application::completion::session_callbacks(&db, child)
             .map_err(|_| "scope_unavailable")

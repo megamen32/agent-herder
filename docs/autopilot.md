@@ -902,3 +902,7 @@ new session. Explicit fleet resource DENIED, unreadable/malformed registry,
 campaign session holds, native limits and human fences still reject delivery.
 No registry entry or hold is removed; external message APIs do not set this
 internal purpose.
+
+## Next-step judge
+
+The signed-in owner can call `GET /api/next-steps?session_ref=session:…` for a quiet session. `Judge::suggest` tries `mail.first_answer` models in order within 90 seconds. It sends masked requests and the last answer, skipping internal `first-` chats. The response is `{verdict, summary, options}` (`done`, `go_on`, `owner`) or `null`. Each turn is reserved under the channel directory in `next-steps/` before sending. A failed or interrupted attempt stays empty across restarts. The judge shares the leader’s blocker criteria and never sends a continuation itself.

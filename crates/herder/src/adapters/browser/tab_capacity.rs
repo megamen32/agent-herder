@@ -158,16 +158,28 @@ fn live_draft(drafts: &[Draft], key: &str) -> bool {
         .any(|d| d.id == key && matches!(d.state, DraftState::Pending | DraftState::Sending))
 }
 
+/// Whether a record of herder's names a tab it uses (its value is a tab id, not a time).
+fn names_tab(drafts: &[Draft], key: &str) -> bool {
+    match key.strip_prefix("draft:") {
+        Some(_) => live_draft(drafts, key),
+        // A tab herder opened only to read a chat is recorded as `readtab:<id>`; it carries no label when the
+        // runner restarted, and must still count as herder's own so that it can be closed to make room.
+        None => key.starts_with("conversation/") || key.starts_with("readtab:"),
+    }
+}
+
 fn tracks(memory: &BTreeMap<String, u64>, drafts: &[Draft], tab: u64) -> bool {
-    memory.iter().any(|(key, id)| {
-        *id == tab
-            && match key.strip_prefix("draft:") {
-                Some(_) => live_draft(drafts, key),
-                // A tab herder opened only to read a chat is recorded as `readtab:<id>`; it carries no label when the
-                // runner restarted, and must still count as herder's own so that it can be closed to make room.
-                None => key.starts_with("conversation/") || key.starts_with("readtab:"),
-            }
-    })
+    memory.iter().any(|(key, id)| *id == tab && names_tab(drafts, key))
+}
+
+/// The tab of a draft herder may still send: it stays whatever its page shows.
+fn holds_live_draft(memory: &BTreeMap<String, u64>, drafts: &[Draft], tab: u64) -> bool {
+    memory.iter().any(|(key, id)| *id == tab && key.starts_with("draft:") && live_draft(drafts, key))
+}
+
+/// Pure. Every tab herder's own records name (the anchor, chats, read tabs, live drafts): ours even without a route label.
+pub(super) fn recorded(memory: &BTreeMap<String, u64>, drafts: &[Draft]) -> HashSet<u64> {
+    memory.iter().filter(|(key, _)| key.as_str() == "anchor" || names_tab(drafts, key)).map(|(_, id)| *id).collect()
 }
 
 /// Classify every ChatGPT tab of this profile.
@@ -249,6 +261,11 @@ pub(super) fn slots(
                     (None, false) if slot.herder => Slot { used: Use::Unread, ..slot },
                     (None, false) => slot,
                 };
+            } else if slot.herder && slot.route.starts_with("/c/") && !holds_live_draft(memory, drafts, id) {
+                // Herder's own chat at a route no chat id parses from (`/c/local-chatgpt:…`, live 29.12): it was kept as a
+                // home or a reservation forever. It goes like a finished chat; the page probe keeps it while it answers or
+                // holds text, and a live lease of anybody else's keeps it too.
+                slot.used = Use::Read;
             } else if tracks(memory, drafts, id) {
                 slot = Slot { used: Use::Reserved, herder: true, ..slot };
             } else {

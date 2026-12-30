@@ -159,11 +159,28 @@ function SessionMetadataEditor({sessionId,harness,hostId,verified,renameVerified
     </label>)}
     <div className="inspector-actions"><button type="button" className="quiet-button" disabled={saving||!verified||!hostId||!dirty.current.size} onClick={()=>void save()}>{saving?"Сохраняю…":"Сохранить"}</button></div>
     {message && <SessionLabelNotice message={message} failed={failed}/>}
+    <StartedByChoice target={{sessionId,harness,hostId}} verified={verified} stored={(saved as {startedBy?:string}|null)?.startedBy}/>
     <NativeLabelRename key={JSON.stringify([hostId,harness,sessionId,renameVerified])} target={{hostId,harness,sessionId}} verified={renameVerified===true} label={saved}/>
   </div>;
 }
 
 type RenameTarget=Omit<SessionMetadataProps,"verified"|"renameVerified">;
+/** The owner's choice «моя / не моя» on a session; it wins over herder's guess of who started it. */
+function StartedByChoice({target,verified,stored}:{target:RenameTarget;verified:boolean;stored?:string}){
+  const [choice,setChoice]=React.useState(stored??"");
+  const [busy,setBusy]=React.useState(false);
+  React.useEffect(()=>setChoice(stored??""),[stored]);
+  const set=async(value:string)=>{
+    if(busy||!verified)return;
+    setBusy(true);
+    try{
+      const response=await fetch("/api/sessions/label",{method:"POST",headers:{"content-type":"application/json",accept:"application/json"},body:JSON.stringify({...target,startedBy:value})});
+      if(response.ok)setChoice(value);
+    }finally{setBusy(false)}
+  };
+  const button=(value:string,text:string)=><button type="button" className="quiet-button" aria-pressed={choice===value} disabled={busy||!verified} onClick={()=>void set(choice===value?"":value)}>{text}</button>;
+  return <div className="inspector-actions" aria-label="Чья сессия">{button("owner","Моя")}{button("agent","Не моя")}</div>;
+}
 export function nativeLabelTitle(label:SessionMetadataLabel):string{
   return LABEL_FIELDS.map(field=>label[field]?.trim()).filter(Boolean).join(" · ");
 }
@@ -475,9 +492,17 @@ export type BoardStep =
   | { kind: "call"; id: number; url: string; init: RequestInit }
   | { kind: "open"; id: number; url: string }
   | { kind: "height"; height: number }
+  | { kind: "plan"; topic: string; view: string }
   | { kind: "none" };
 
-const PALETTE = { "--panel": "--surface-1", "--ink": "--text", "--dim": "--muted", "--line": "--border", "--hot": "--accent", "--bad": "--status-error" };
+const PALETTE = { "--panel": "--surface-1", "--ink": "--text", "--dim": "--muted", "--line": "--border", "--hot": "--accent", "--bad": "--status-error", "--ok": "--status-done", "--wait": "--status-waiting" };
+
+/** Адрес плана проекта: `/unfinished?plan=<проект>`. */
+export function planAddress(href: string, topic: string): string {
+  const url = new URL(href);
+  if (topic) url.searchParams.set("plan", topic); else url.searchParams.delete("plan");
+  return url.href;
+}
 
 /** Тема и цвета пастуха под именами доски. */
 export function boardContext(theme: string | undefined, colour: (name: string) => string) {
@@ -499,6 +524,7 @@ export function boardStep(message: BoardMessage, context: ReturnType<typeof boar
     const height = Number(params.height);
     return Number.isFinite(height) && height > 0 ? { kind: "height", height: Math.ceil(height) } : { kind: "none" };
   }
+  if (method === "herder/plan") return { kind: "plan", topic: String(params.topic ?? ""), view: String(params.view ?? "") };
   if (id === undefined || typeof method !== "string") return { kind: "none" };
   if (method === "ui/initialize") return { kind: "reply", id, result: {
     protocolVersion: params.protocolVersion, hostInfo: { name: "agent-herder", version: "1.0.0" },
@@ -528,7 +554,18 @@ export function ProgressScreen(): React.ReactElement {
       if (!frame.current || event.source !== frame.current.contentWindow) return;
       const step = boardStep(event.data as BoardMessage, readContext());
       if (step.kind === "height") setHeight(step.height);
-      if (step.kind === "reply") send({ id: step.id, result: step.result });
+      if (step.kind === "plan") {
+        history.replaceState(history.state, "", planAddress(window.location.href, step.topic));
+        // Рамка доски без своего хранилища: вид плана помнит страница.
+        try { localStorage.setItem("herder-plan-view", step.view); } catch { /* запомнится до перезагрузки */ }
+      }
+      if (step.kind === "reply") {
+        send({ id: step.id, result: step.result });
+        const topic = new URLSearchParams(window.location.search).get("plan");
+        let view: string | null = null;
+        try { view = localStorage.getItem("herder-plan-view"); } catch { /* вид по ширине экрана */ }
+        if (topic || view) send({ method: "ui/notifications/tool-input", params: { arguments: { topic, view } } });
+      }
       if (step.kind === "refuse") refuse(step.id, step.message);
       if (step.kind === "open") { window.open(step.url, "_blank", "noopener"); send({ id: step.id, result: {} }); }
       if (step.kind !== "call") return;

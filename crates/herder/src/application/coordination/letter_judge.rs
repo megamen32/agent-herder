@@ -8,6 +8,7 @@
 use super::{
     channel::{Channel, Entry, Outcome, Post, Tag, render_entry},
     channel_store::ChannelStore,
+    first_answer::Model,
     first_facts::short,
     mailbox::Context,
 };
@@ -20,6 +21,12 @@ const EARLIER_CHARS: usize = 600;
 const WHY_CHARS: usize = 200;
 /// What herder writes itself, a turn in a queue for one, is always timely.
 const HERDER: [&str; 2] = ["herder", "herder-queue"];
+
+/// Who may judge: the chats, not the small local reserve. In the first night
+/// (29.12) both its "later" were wrong, and its "now" changes nothing.
+pub fn judges(models: &[Model]) -> Vec<&Model> {
+    models.iter().filter(|model| matches!(model, Model::Chat { .. })).collect()
+}
 
 /// Whether the model already said that this letter can wait for `me`.
 pub fn is_later(channel: &Channel, me: &str, seq: u64) -> bool {
@@ -130,6 +137,14 @@ mod tests {
             r#"{"type":"later","from":"b","seq":1}"#].join("\n");
         let waits: Vec<_> = due_wakes(&fold(&file), 5000).into_iter().map(|wake| (wake.member, wake.waits.map(|waits| waits.news))).collect();
         assert_eq!(waits, [("b".to_owned(), Some(true)), ("c".to_owned(), None)]);
+    }
+
+    #[test]
+    fn only_chats_judge() {
+        let chat = Model::Chat { instance: "c".into(), model: None };
+        let reserve = Model::Api { url: "http://r".into(), model: "small".into() };
+        assert_eq!(judges(&[reserve.clone(), chat.clone()]), [&chat]);
+        assert!(judges(&[reserve]).is_empty());
     }
 
     #[test]

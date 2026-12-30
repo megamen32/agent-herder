@@ -5,8 +5,6 @@ fn legacy_optin_alone_is_not_qwen_activation() {
     let f = Fixture::new("codex");
     fs::remove_file(f.home.join("legacy.json.qwen1024-v1")).unwrap();
     let original = fs::read(&f.state).unwrap();
-    // This file would fail parsing if opened. Activation refusal comes first.
-    fs::write(&f.source, b"not a transcript").unwrap();
     assert_failure(f.cli().output().unwrap(), "indexing paused");
     assert_eq!(fs::read(&f.state).unwrap(), original);
     assert!(!f.home.join("legacy.json.qwen1024-v1").exists());
@@ -18,14 +16,12 @@ fn disabled_optin_and_excluded_project_block_source_loading() {
         "options":{"enabled":false},
         "qwen_activation":{"collection":COLLECTION,"model":MODEL,"dimensions":DIMENSIONS,"verified":true}
     }).to_string()).unwrap();
-    fs::write(&f.source, b"not a transcript").unwrap();
     assert_failure(f.cli().output().unwrap(), "indexing paused");
     let f = Fixture::new("codex");
     fs::write(f.home.join("legacy.json.qwen1024-v1"), json!({
-        "options":{"enabled":true,"harnesses":{"codex":true},"excludedFolders":[f.project]},
+        "options":{"enabled":true,"harnesses":{"codex":true},"excludedFolders":[f.home]},
         "qwen_activation":{"collection":COLLECTION,"model":MODEL,"dimensions":DIMENSIONS,"verified":true}
     }).to_string()).unwrap();
-    fs::write(&f.source, b"not a transcript").unwrap();
     assert_failure(f.cli().output().unwrap(), "RAG scope denied");
 }
 

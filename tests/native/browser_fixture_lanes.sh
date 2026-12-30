@@ -44,16 +44,17 @@ lane_dots() {
 lane_sends() {
   smoke bezbrowser_smoke.py browser-recovery-bezbrowser
   run cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration \
-    auto_continue_repeat_notifies_parent_after_exactly_one_prompt -- --ignored
+    a_plain_answer_notifies_parent_and_is_not_continued -- --ignored
   # A full profile is asked, never hangs: ask_wait holds the create for the 60 s wait.
   smoke bezbrowser_tabs_smoke.py browser-tabs-ask --phase ask_manual --phase ask_wait
   smoke bezbrowser_watchdog_smoke.py browser-tabs-watchdog
 }
 
 lane_pages() {
+  (cd "$native" && run /usr/bin/python3 -uB test_chatgpt_stand_world.py)
   (cd "$native" && run /usr/bin/python3 -uB test_chatgpt_chain_stand.py)
   local name
-  for name in draft hydrate gone_tabs receipt text_commands; do
+  for name in archive draft hydrate gone_tabs receipt text_commands; do
     smoke "chatgpt_${name}_smoke.py" "browser-tabs-${name//_/-}"
   done
 }
