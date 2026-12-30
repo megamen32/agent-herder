@@ -28,6 +28,7 @@ const SOURCE: &str = "codex:h:i";
 #[derive(Default)]
 struct Owner {
     delivered: Mutex<Vec<String>>,
+    reject_next: std::sync::atomic::AtomicBool,
 }
 impl ApplicationPort for Owner {
     fn call<'a>(&'a self, _: &'a herder::auth::identity::ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
@@ -37,7 +38,15 @@ impl ApplicationPort for Owner {
                     Some(CallToolResult::structured(json!({"session_ref":"session:f","complete":true,"owner":{
                         "instance_ref":"fixture-instance","node_ref":"h","harness":"codex","native_session_id":native_session_id}})))
                 }
+                catalog::Request::Deliver(catalog::Deliver::Receipt { session_ref, request_key, .. }) => {
+                    Some(CallToolResult::structured(json!({
+                        "complete": true, "found": false, "session_ref": session_ref, "request_key": request_key,
+                    })))
+                }
                 catalog::Request::Deliver(request) => {
+                    if self.reject_next.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return Some(CallToolResult::structured_error(json!({"code":"delivery_unavailable"})));
+                    }
                     self.delivered.lock().unwrap().push(format!("{request:?}"));
                     Some(CallToolResult::structured(json!({"outcome":"confirmed"})))
                 }
@@ -217,14 +226,25 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     assert_eq!(end["target"], json!({"hostId":"h","harness":"codex","sessionId":"f"}));
     assert_eq!(end["project"], "agent-herder");
     let end_id = end["id"].as_str().unwrap().to_owned();
-    // A chosen option reaches the session once, even pressed twice.
+    // A refused delivery leaves the chosen option open on every device.
+    owner.reject_next.store(true, std::sync::atomic::Ordering::Relaxed);
+    let response = post("/api/owner-notices/choose", json!({"id":end_id,"index":0})).await.unwrap();
+    assert!(!response.status().is_success());
+    let shown: Value = client.get(format!("{page}/api/owner-notices")).send().await.unwrap().json().await.unwrap();
+    let pending = shown["finished"].as_array().unwrap().iter().find(|n| n["id"] == end_id).unwrap();
+    assert_eq!(pending["chosen"], 0);
+    assert_eq!(pending["state"], "open");
+    world.tick(&inbox, &sessions, t() + 305).await;
+    assert!(world.take().is_empty(), "a refused delivery must not close the pushes");
+
+    // A retry under the same key reaches the session once, even pressed twice.
     for _ in 0..2 {
         let chosen: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":0})).await.unwrap().json().await.unwrap();
         assert_eq!(chosen["status"], "answered", "{chosen}");
     }
     let other: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":1})).await.unwrap().json().await.unwrap();
     assert_eq!(other["status"], "already_closed");
-    let delivered: BTreeSet<String> = owner.delivered.lock().unwrap().iter().cloned().collect();
+    let delivered = owner.delivered.lock().unwrap().clone();
     assert_eq!(delivered.len(), 1, "one delivery, one request key: {delivered:?}");
     assert!(delivered.iter().all(|d| d.contains("Release it now.") && d.contains(&format!("{end_id}:0"))), "{delivered:?}");
 
