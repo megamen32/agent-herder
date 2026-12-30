@@ -77,8 +77,8 @@ struct Container {
     image: String,
     state: String,
     number: String,
-    replace: String,
-    rollout: String,
+    replace: Option<String>,
+    rollout: Option<String>,
 }
 
 fn containers(
@@ -135,16 +135,18 @@ fn replacement_of(old: &Container, temp: &Container, service: &str, id: &str) ->
     };
     let old_name = old.name.strip_prefix('/');
     // A previous interruption may have left the survivor under its temp name.
-    let old_temp_name = (old.rollout == id)
+    let old_temp_name = (old.rollout.as_deref() == Some(id))
         .then(|| old_name.and_then(|s| s.get(12..)?.strip_prefix('_')))
         .flatten();
     old.id.get(..12) == Some(prefix)
         && (old_name == Some(final_name) || old_temp_name == Some(final_name))
         && temp.state == "created"
-        && temp.rollout == id
+        && temp.rollout.as_deref() == Some(id)
         && temp.number == old.number
         && temp.number.parse::<u32>().is_ok_and(|n| n > 0)
-        && (temp.replace == final_name || temp.replace == format!("{service}-{}", temp.number))
+        && temp.replace.as_deref().is_some_and(|replace| {
+            replace == final_name || replace == format!("{service}-{}", temp.number)
+        })
 }
 
 fn extra_to_remove<'a>(
@@ -300,8 +302,8 @@ mod tests {
                 image: "old".into(),
                 state: "running".into(),
                 number: "1".into(),
-                replace: String::new(),
-                rollout: String::new(),
+                replace: None,
+                rollout: None,
             };
             let mut temp = Container {
                 id: "staged".into(),
@@ -309,18 +311,18 @@ mod tests {
                 image: "new".into(),
                 state: "created".into(),
                 number: "1".into(),
-                replace: "app-1".into(),
-                rollout: "run-1".into(),
+                replace: Some("app-1".into()),
+                rollout: Some("run-1".into()),
             };
             match case {
                 "interrupted_again" => {
                     old.name = "/bbbbbbbbbbbb_project-app-1".into();
-                    old.rollout = "run-1".into();
+                    old.rollout = Some("run-1".into());
                 }
                 "custom_name" => {
                     old.name = "/custom".into();
                     temp.name = "/0123456789ab_custom".into();
-                    temp.replace = "custom".into();
+                    temp.replace = Some("custom".into());
                 }
                 "interrupted_restore" => {
                     old.image = "new".into();
@@ -329,8 +331,8 @@ mod tests {
                 "running_extra" => temp.state = "running".into(),
                 "scaled" => temp.number = "2".into(),
                 "wrong_id" => temp.name = "/344444444444_project-app-1".into(),
-                "wrong_replace" => temp.replace = "another-app".into(),
-                "wrong_run" => temp.rollout = "someone-else".into(),
+                "wrong_replace" => temp.replace = Some("another-app".into()),
+                "wrong_run" => temp.rollout = Some("someone-else".into()),
                 "unrelated_image" => temp.image = "third".into(),
                 _ => {}
             }
