@@ -370,7 +370,7 @@ fn topic(
         Some("goals") => {
             let channel = store.read(&path).map_err(io)?;
             let all = param(params, "all") == Some("1");
-            Ok(page(200, goals_text(topic, &link, &channel, all, &(ctx.harnesses)())))
+            Ok(page(200, goals_text(topic, &link, &channel, all, &(ctx.harnesses)(), ctx.now_ms)))
         }
         Some("say") => {
             let (Some(from), Some(nonce), Some(text)) = (

@@ -43,7 +43,7 @@ fn a_session_has_its_latest_goal() {
         item("t3", goal(None, "2026-01-03T00:00:00Z", GoalState::Active)),
     ]);
     assert_eq!(goals.len(), 1);
-    assert_eq!(goals["session:1"].topic, "t1");
+    assert_eq!(for_run(&goals["session:1"], None).unwrap().topic, "t1");
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn a_goal_of_an_earlier_task_is_not_shown() {
     let earlier = goal(None, "1970-01-01T00:01:40Z", GoalState::Done);
     let run = |windows: &[Vec<NormalizedMessage>], goal: Option<&Goal>| {
         let mut run = record_with(0, None).runtime.run.unwrap();
-        windows.iter().for_each(|messages| refresh(&mut run, Some(Brief { goal, facts: None }), messages, "cmd"));
+        windows.iter().for_each(|messages| refresh(&mut run, Some(Brief { goal, facts: None, topic: None }), messages, "cmd"));
         run.declared
     };
     for (seconds, shown) in [(Some(99.0), true), (Some(101.0), false), (None, true)] {
@@ -97,4 +97,22 @@ fn the_leader_decides_the_state_of_a_declared_goal() {
         let line = verdict_line(&before, &after, &goal(None, "2026-01-01T00:00:00Z", state));
         assert_eq!(line.and_then(|line| line.state), expected, "{name}");
     }
+}
+
+#[test]
+fn the_run_keeps_its_id_when_another_goal_is_filed() {
+    let row = |id: &str, topic: &str, at: &str| Declared {
+        topic: topic.into(),
+        goal: Goal { id: Some(id.into()), ..goal(Some("session:1"), at, GoalState::Active) },
+    };
+    let goals = [
+        row("g-one", "p", "2026-01-01T00:00:00Z"),
+        row("g-two", "p", "2026-01-02T00:00:00Z"),
+        row("g-one", "q", "2026-01-03T00:00:00Z"),
+    ];
+    let before = record_with(0, Some(json!({"goalId":"g-one","topic":"p","goal":"ship","check":null,"since":null})));
+    let run = before.runtime.run.as_ref();
+    assert_eq!(for_run(&goals, run), Some(&goals[0]));
+    assert_eq!(for_run(&goals[1..], run), None);
+    assert!(verdict_line(&before, &stopped("done"), &goals[1].goal).is_none());
 }

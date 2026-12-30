@@ -25,15 +25,15 @@ fn open_goals_come_first_and_closed_ones_on_request() {
 
 #[test]
 fn page_quotes_what_agents_wrote() {
-    let text = goals_text("t", "L", &topic(), false, &Listing::default());
+    let text = goals_text("t", "L", &topic(), false, &Listing::default(), 0);
     for part in [
-        "new [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
+        "new (legacy:new) [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
         "To do, 1 left:\n> [in_progress] x\n> [cancelled] y\n",
         "Closed: 1. With them: L/goals?all=1",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default()).contains("(no open goals)"));
+    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default(), 0).contains("(no open goals)"));
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn items_that_need_somebody_come_first() {
     assert_eq!(areas_json("t", &channel), [json!({"topic": "t", "member": "dot", "areas": ["*"]})]);
     let item = task_json(&channel, "t", &channel.tasks["pay"], 0);
     assert_eq!((&item["needsOwner"], &item["state"]), (&json!(true), &json!("open")));
-    let page = goals_text("t", "L", &channel, false, &Listing::default());
+    let page = goals_text("t", "L", &channel, false, &Listing::default(), 0);
     for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {
         assert!(page.contains(part), "{part}: {page}");
     }
@@ -225,7 +225,18 @@ fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
     assert_eq!(repeat["goal"]["id"], *one);
     assert_eq!(repeat["goal"]["note"], "more proof");
     assert_eq!(list(7)["goals"].as_array().unwrap().len(), 2);
-    assert_eq!(set(Some("two"), 8, json!({"state":"done"}))["goal"]["id"], *two);
-    assert_eq!(set(None, 9, json!({"state":"done"}))["goal"]["id"], *one);
-    assert_eq!(list(10)["goals"], json!([]));
+    let other = set(Some("three"), 8, json!({"text":"first"}));
+    let three = &other["goal"]["id"];
+    assert!(three.is_string() && three != one, "same text, different chat: {other}");
+    assert_eq!(set(Some("two"), 9, json!({"state":"done"}))["goal"]["id"], *two);
+    assert_eq!(set(Some("one"), 10, json!({"state":"done"}))["goal"]["id"], *one);
+    assert_eq!(set(None, 11, json!({"state":"done"}))["goal"]["id"], *three);
+    assert_eq!(list(12)["goals"], json!([]));
+    let retry = set(Some("one"), 13, json!({"text":"first"}));
+    assert_eq!(retry["goal"]["id"], *one);
+    assert_eq!(retry["goal"]["state"], "done");
+
+    let new = set(Some("one"), 14, json!({"text":"next"}));
+    assert_eq!(set(None, 15, json!({"goalId":new["goal"]["id"],"state":"cancelled"}))["goal"]["state"], "cancelled");
+    assert_eq!(list(16)["goals"], json!([]));
 }
