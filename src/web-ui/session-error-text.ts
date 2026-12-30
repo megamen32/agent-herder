@@ -7,6 +7,7 @@
  * The text here names the state and the way out.
  */
 
+import { referenceErrors } from "./session-reference.js";
 /** The reason of the failure of the read, and what the owner does next. */
 export type SessionOpenError = { reason: string; hint: string };
 
@@ -14,7 +15,7 @@ export type SessionOpenError = { reason: string; hint: string };
 export const pausesDetailPolling = (error: string | undefined): boolean => error === "source_unavailable";
 
 /** Known answers of the backend, in order, and what the owner reads for each. */
-const known: readonly [(error: string) => boolean, SessionOpenError][] = [
+const known: readonly [(error: string) => boolean, SessionOpenError][] = [ ...referenceErrors,
   [pausesDetailPolling, { reason: "Источник недоступен: чат открыт в ChatGPT",
     hint: "Пастух сейчас не может прочитать этот чат. Продолжайте в ChatGPT; история появится здесь, когда чтение восстановится. Чтобы проверить снова, выберите чат ещё раз." }],
   [error => /not found/i.test(error), { reason: "Этого чата нет на его машине",

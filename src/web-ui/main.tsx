@@ -30,7 +30,7 @@ import { CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, leg
 import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
-import {isFleetSessionLink,localSessionReadKey} from './session-list.js';
+import {isFleetSessionLink,localSessionReadKey} from './session-list.js'; import {sessionReference,useSessionReference} from './session-reference.js';
 import {mergeActiveActivity} from './active-activity.js';
 import {useActiveActivity} from './use-active-activity.js';
 import {SessionInspector, statusLabel, statusClass, useSessionAutomation, type HerderSession} from './session-activity-panel.js';
@@ -285,7 +285,7 @@ function App() {
   const linkedKey=externalSessionLink?(deepLinkKey??activeKey):(activeKey?.startsWith('mesh:')?activeKey:undefined);
   const linkedHost=linkedKey && pinnedHost(detailPin.current,linkedKey,directory.scope);
   const linkedResolution=React.useMemo(()=>linkedKey?resolveAddressLink(linkedKey,linkedHost,directory.rows.map(row=>row.address),directory.localHostId,!directory.pending&&!directory.partial&&!directory.more,detailsVerified&&details?.session?[...sessions,details.session]:sessions):undefined,[linkedKey,linkedHost,directory.rows,directory.localHostId,directory.pending,directory.partial,directory.more,sessions,detailsVerified,details?.session]);
-  const linkedLocalKey=localSessionReadKey(linkedKey??activeKey,linkedResolution);
+  const linkedLocalKey=sessionReference(activeKey)?undefined:localSessionReadKey(linkedKey??activeKey,linkedResolution);
   const detailsReadGateRef = React.useRef(new DetailsReadGate());
   const [mobileView, setMobileView] = React.useState<"sessions" | "chat">(() => readPage() !== "chat" || readSessionFromHash() ? "chat" : "sessions");
   // На телефоне панель открывается тем, чем владелец закончил: открытая
@@ -644,7 +644,7 @@ function App() {
       return;
     }
     void loadDetails(linkedLocalKey,true,linkedResolution?.kind==='pending');
-  }, [linkedLocalKey, loadDetails, selectionRevision]);
+  }, [linkedLocalKey, loadDetails, selectionRevision]); useSessionReference(activeKey, selectionRevision, api, selectSession, setDetailsError);
   React.useEffect(() => {
     let sessionTimer = 0;
     let jobTimer = 0;
@@ -1470,7 +1470,7 @@ function App() {
       {!showCreateSession && <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
         onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlderLocalPage();}}>
         <div className="message-column" role="log" aria-busy={detailsHydrating} aria-live="polite" aria-relevant="additions text" aria-label="Переписка">
-          {!details && detailsError && <ChatOpenProblem error={detailsError} onRetry={()=>linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
+          {!details && detailsError && <ChatOpenProblem error={detailsError} onRetry={()=>sessionReference(activeKey) ? reselect() : linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
           {!details && !detailsError && activeKey && <ChatRead key={activeKey} retry={()=>linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
           {!details && !detailsError && !activeKey && <ChatWelcome entries={visibleSessionEntries} total={listStillComing(currentPage)?undefined:currentPage?.total} filtered={hasSessionFilters} onCreate={openCreateSession} onShowAll={clearSessionFilters} onOpen={openListed}/>}
           {detailsHydrating && details && !details.messages.length && activeKey && <ChatRead retry={()=>void loadDetails(activeKey)}/>}
