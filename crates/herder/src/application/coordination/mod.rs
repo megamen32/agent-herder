@@ -15,6 +15,8 @@ pub mod coordinator;
 pub mod first_answer;
 pub mod first_facts;
 pub mod goals;
+#[cfg(unix)]
+pub mod item_inspector;
 mod goal_tree;
 mod goal_brief;
 pub mod hand_out;

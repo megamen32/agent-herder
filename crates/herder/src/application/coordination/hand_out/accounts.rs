@@ -210,7 +210,7 @@ impl Slots {
     }
 
     /// Whether an item in work only waits for the merge of its PR and so takes no place.
-    pub(super) fn only_waits(&self, topic: &str, task: &Task) -> bool {
+    pub(in crate::application::coordination) fn only_waits(&self, topic: &str, task: &Task) -> bool {
         self.answered.contains(&(topic.to_owned(), key(&task.id)))
     }
 
@@ -282,6 +282,14 @@ impl Slots {
         let behind = only(&|model| pace.begins(model, keys(&self.limits, Some(model))));
         if modelled(&behind) || !modelled(&open) { return Some(behind); }
         self.by_member(&behind).then_some(behind)
+    }
+
+    /// Call with the open route only when a normal start was held back by pacing.
+    pub(in crate::application::coordination) fn past_mark(&self, open: &[Place]) -> bool {
+        self.pace.as_ref().is_some_and(|pace| open.iter().any(|place| {
+            let model = place.model.as_deref().unwrap_or(&place.instance);
+            place.members.is_empty() && pace.has_mark(model) && !pace.begins(model, keys(&self.limits, Some(model)))
+        }))
     }
 
     /// The places whose account has room and refused neither the sign-in nor a request too many
@@ -444,6 +452,10 @@ mod tests {
             "itemPercent": 4., "accounts": {account: {}}});
         let begun = |a: f64, b: f64, urgent: bool| {
             let mut slots = Slots::new(&WorkerModels::default(), json!({"p/a": model("x", a), "q/b": model("y", b)}), 0);
+            if a == 60. && b == 60. {
+                assert!(slots.past_mark(&places(&["p/a", "q/b"])));
+                assert!(!slots.past_mark(&places(&["other"])));
+            }
             let mut first = Vec::new();
             while let Some(route) = slots.fitting(places(&["p/a", "q/b"]), urgent).filter(|_| first.len() < 5) {
                 slots.take(&route);

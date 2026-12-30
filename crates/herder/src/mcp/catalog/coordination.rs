@@ -436,6 +436,8 @@ pub(super) struct GoalList {
     brief: Option<bool>,
     /// With topic: one item with its full text, path and direct children.
     id: Option<String>,
+    /// With topic and id: scheduling settings for the web inspector.
+    inspector: Option<bool>,
     /// For the hand-out: which of these members of the mail is free, and the
     /// one letter for it. {topic, id, members, rooms?, prompt, folder}
     hand: Option<serde_json::Value>,

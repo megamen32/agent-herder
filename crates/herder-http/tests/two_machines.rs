@@ -522,3 +522,57 @@ async fn the_owners_word_reaches_a_branch_and_makes_it_decide() {
     assert_eq!(leaf["structuredContent"]["code"], "say_branch_only", "{leaf}");
     assert_eq!(machine.post("/api/progress", json!({"topic":"t","id":"g"})).await.0, 400);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn progress_item_settings_require_owner_and_drive_the_hand_out() {
+    let mut machine = Machine::new("machine-a");
+    let channel = machine.path("inspector-channels");
+    fs::create_dir(&channel).unwrap();
+    fs::write(channel.join("worker-models.json"), json!({
+        "sizes":{"S":["Cheap","Wanted","Blocked","Other account"]},
+        "places":{
+            "Cheap":{"instance":"oc","model":"test/cheap"},
+            "Wanted":{"instance":"oc","model":"test/wanted"},
+            "Blocked":{"instance":"oc","model":"test/blocked"},
+            "Other account":{"instance":"oc2","model":"second/other"}
+        },
+        "accountPlaces":{"test/banned":["oc2"]},
+        "projects":{"sample":{"without":["Blocked"],"exceptAccounts":["test/banned"]}}
+    }).to_string()).unwrap();
+    let reset = chrono::Utc::now().timestamp() + 7 * 86400 / 2;
+    let past_mark = json!({"weekLeft":20,"weekSize":1,"weekReset":reset,"itemPercent":4,
+        "accounts":{"fixture":{}}});
+    fs::write(channel.join("worker-limits.json"), json!({
+        "plans":[], "limits":{"test/cheap":past_mark,"test/wanted":past_mark}
+    }).to_string()).unwrap();
+    machine.start(&sso().await, &"b".repeat(64), &[("AGENT_HERDER_CHANNEL_DIR", channel.to_str().unwrap())]);
+    machine.tool("goal_set", json!({
+        "topic":"sample","me":"filer","id":"item","text":"Work","size":"S","cwd":machine.root.path()
+    })).await;
+
+    let read = "/api/progress?tool=goal_list&arguments=%7B%22topic%22:%22sample%22,%22id%22:%22item%22,%22inspector%22:true%7D";
+    let save = json!({"topic":"sample","id":"item","settings":{"model":"Wanted","urgent":true}});
+    let (_, before) = machine.get(read).await;
+    assert_eq!(before["structuredContent"]["inspector"]["models"], json!(["Cheap","Wanted"]), "{before}");
+    assert_eq!(before["structuredContent"]["inspector"]["reason"], "time_mark", "{before}");
+    let ordinary = machine.tool("goal_list", json!({"topic":"sample","start":1})).await;
+    assert_eq!(ordinary["start"], json!([]), "{ordinary}");
+    let unsigned = reqwest::Client::new().post(format!("{}/api/progress", machine.url)).json(&save).send().await.unwrap();
+    assert_eq!(unsigned.status(), 401);
+    let mut banned = save.clone();
+    banned["settings"]["model"] = json!("Blocked");
+    assert_eq!(machine.post("/api/progress", banned).await.1["isError"], true);
+    let (_, rejected) = machine.call_tool("goal_set", json!({
+        "topic":"sample","id":"item","me":"owner","settings":{"model":"Wanted","urgent":true}
+    })).await;
+    assert_ne!(rejected["isError"], false, "MCP must not impersonate the signed-in panel");
+
+    let (_, saved) = machine.post("/api/progress", save).await;
+    assert_eq!(saved["isError"], false, "{saved}");
+    let (_, observed) = machine.get(read).await;
+    let settings = &observed["structuredContent"]["inspector"];
+    assert_eq!((settings["model"].clone(), settings["urgent"].clone()), (json!("Wanted"), json!(true)));
+    let started = machine.tool("goal_list", json!({"topic":"sample","start":1})).await;
+    assert_eq!(started["start"][0]["route"].as_array().unwrap().len(), 1, "{started}");
+    assert_eq!(started["start"][0]["route"][0]["model"], "test/wanted");
+}

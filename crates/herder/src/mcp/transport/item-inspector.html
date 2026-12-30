@@ -1,0 +1,144 @@
+<style>
+#item-inspector{border:1px solid var(--line);border-radius:1rem;background:var(--panel);padding:1rem;margin:0 0 1rem}
+#item-inspector:focus{outline:2px solid var(--dim);outline-offset:-2px}
+#item-inspector h2,#item-inspector p{overflow-wrap:anywhere}
+#item-inspector form{display:grid;gap:.8rem;margin-top:.8rem}
+#item-inspector label{display:flex;gap:.5rem;align-items:center}
+#item-inspector label:first-child{display:grid}
+#item-inspector select{box-sizing:border-box;width:100%;max-width:28rem;min-height:44px;font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:.5rem;padding:.4rem}
+#item-inspector button,.item-settings-link{min-height:44px}
+button.item-settings-link{text-align:left;overflow-wrap:anywhere;text-decoration:underline;text-underline-offset:.18em}
+</style>
+<script>
+const ITEM_WAIT = {
+  accounts: "Ждёт свободного аккаунта: подходящие аккаунты заняты или сейчас недоступны.",
+  time_mark: "Ждёт отметку времени по лимиту аккаунта. «Форсировать» разрешает запуск после этой отметки.",
+  checks: "Ждёт завершения проверок.",
+  merge: "Ждёт проверок или слияния изменений.",
+  dependency: "Ждёт другую задачу",
+  due: "Отложено",
+  running: "Уже в работе.",
+  owner: "Ждёт вашего решения.",
+  offered: "Ждёт, когда исполнитель примет задачу.",
+  blocked: "Задача заблокирована.",
+  planning: "Ждёт решения по плану.",
+  disabled: "Раздача в проекте выключена.",
+  no_size: "Пастух пока не раздаёт задачу: не указан размер.",
+  folder: "Папка проекта не найдена.",
+  no_model: "Нет доступной разрешённой модели.",
+  queue: "Ждёт своей очереди.",
+  closed: "Задача закрыта.",
+};
+const ITEM_ERROR = {
+  task_not_found: "Задача больше не найдена.",
+  item_settings_read_only: "Настройки этой задачи больше нельзя менять.",
+  item_model_not_allowed: "Модель теперь запрещена или недоступна. Закройте настройки, откройте их снова и выберите другую.",
+  item_models_unavailable: "Не удалось прочитать список разрешённых моделей.",
+  item_settings_at_mail_home: "Настройки меняются на сервере, где хранится общий список задач.",
+};
+const SIZE_TEXT = { S: "S — небольшая", M: "M — средняя", L: "L — большая" };
+function itemWait(data) {
+  const text = ITEM_WAIT[data.reason] || "Не удалось определить, чего ждёт задача.";
+  if (data.reason === "dependency") return text + (data.dependencies?.length ? ": " + data.dependencies.join(", ") : "") + ".";
+  if (data.reason !== "due") return text;
+  const date = data.due && new Date(data.due);
+  return date && Number.isFinite(date.getTime())
+    ? text + " до " + date.toLocaleString("ru-RU", { timeZone: "Europe/Moscow", dateStyle: "medium", ...(data.due.includes("T") ? { timeStyle: "short" } : {}) }) + " (МСК)."
+    : text + ".";
+}
+
+function createItemInspector(el, mount, call, onSave) {
+  let opened = 0;
+  const readArgs = item => ({ topic: item.topic, id: item.id, inspector: true });
+  const result = async (name, args) => {
+    const { failed, data } = await call(name, args);
+    if (failed) throw new Error(ITEM_ERROR[data?.code] || "Пастух не смог обработать запрос.");
+    return data;
+  };
+  const button = (text, fn) => {
+    const b = el("button", "", text);
+    b.type = "button";
+    b.addEventListener("click", fn);
+    return b;
+  };
+  const open = async (item, trigger) => {
+    const token = ++opened;
+    const status = el("p", "dim", "Читаю настройки…");
+    status.setAttribute("role", "status");
+    mount.replaceChildren(
+      el("h2", "", "Настройки задачи: " + (item.title || item.what || item.id)),
+      button("Закрыть", () => { ++opened; mount.hidden = true; trigger?.focus(); }),
+      status,
+    );
+    mount.hidden = false;
+    mount.focus();
+    mount.scrollIntoView({ block: "nearest" });
+    let observed;
+    try {
+      observed = (await result("goal_list", readArgs(item)))?.inspector;
+      if (!observed) throw new Error("Пастух не вернул настройки задачи.");
+    } catch (e) {
+      status.textContent = e.message;
+      return;
+    }
+    if (token !== opened) return;
+    status.textContent = "";
+    const wait = el("p", "", itemWait(observed));
+    const running = el("p", "dim", "Задача уже запущена. Изменения вступят в силу со следующего запуска.");
+    running.hidden = !observed.running;
+    mount.append(wait, el("p", "dim", "Размер: " + (SIZE_TEXT[observed.size] || "не указан")), running);
+    if (observed.editable === false) {
+      mount.append(el("p", "dim", "Модель: " + (observed.model || "выбирает пастух")));
+      return;
+    }
+    const form = el("form"), model = el("select"), urgent = el("input"), submit = el("button", "", "Сохранить");
+    const modelField = el("label", "", "Модель"), force = el("label"), saved = el("p", "dim");
+    saved.setAttribute("role", "status");
+    const option = (value, label) => { const o = el("option", "", label); o.value = value; return o; };
+    model.append(option("", "Выбирает пастух"), ...observed.models.map(name => option(name, name)));
+    if (observed.model && !observed.models.includes(observed.model)) {
+      mount.append(el("p", "warn", "Сохранённая модель «" + observed.model + "» больше не разрешена. Выберите другую модель или доверьте выбор пастуху."));
+      const missing = option("", "Выберите модель");
+      missing.disabled = true;
+      model.append(missing);
+      missing.selected = true;
+      submit.disabled = true;
+      model.addEventListener("change", () => { submit.disabled = false; });
+    } else {
+      model.value = observed.model || "";
+    }
+    urgent.type = "checkbox"; urgent.checked = observed.urgent;
+    modelField.append(model); force.append(urgent, "Форсировать");
+    form.append(modelField, force, el("p", "dim", "Форсирование не отменяет запреты на модели и аккаунты, проверки и зависимости."), submit, saved);
+    mount.append(form);
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const settings = { model: model.value, urgent: urgent.checked };
+      const lock = value => { for (const control of [model, urgent, submit]) control.disabled = value; };
+      lock(true);
+      saved.textContent = "Сохраняю…";
+      try {
+        let written;
+        try {
+          written = await result("goal_set", { topic: item.topic, id: item.id, settings });
+          if (written?.saved !== true) throw new Error("Нет подтверждения записи.");
+        } catch (e) {
+          const check = (await result("goal_list", readArgs(item)).catch(() => null))?.inspector;
+          if (!check || (check.model || "") !== settings.model || check.urgent !== settings.urgent) throw e;
+          written = check;
+        }
+        running.hidden = !written.running;
+        saved.textContent = "Сохранено.";
+        const current = (await result("goal_list", readArgs(item)).catch(() => null))?.inspector;
+        if (current) { wait.textContent = itemWait(current); running.hidden = !current.running; }
+        onSave();
+      } catch (e) {
+        saved.textContent = "Сохранение не подтверждено. " + e.message;
+      } finally {
+        lock(false);
+      }
+    });
+  };
+  return { open };
+}
+</script>

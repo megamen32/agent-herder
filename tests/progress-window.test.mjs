@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
+const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress-view.html", import.meta.url), "utf8");
 const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
 const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once,about,trouble}`)();
 
@@ -241,4 +241,40 @@ test("the plan is shown as soon as the list is read, before the slow runs", asyn
   finishRuns();
   await going;
   assert.deepEqual(seen, ["list", "show", "runs", "show"]);
+});
+
+test("the web item's settings display allowed models and save the selected model and force checkbox", async () => {
+  const part = readFileSync(new URL("../crates/herder/src/mcp/transport/item-inspector.html", import.meta.url), "utf8");
+  const inspector = new Function(part.split("<script>")[1].split("</script>")[0] + ";return createItemInspector")();
+  function el(tag, cls, text) {
+    return { tag, cls, textContent: text, children: [], events: {},
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = nodes; },
+      setAttribute() {}, focus() {}, scrollIntoView() {},
+      addEventListener(name, fn) { this.events[name] = fn; } };
+  }
+  const mount = el("section"), calls = [];
+  const task = { topic: "t", id: "i", title: "Задача" };
+  let observed = { size: "S", running: true, reason: "time_mark", model: null, models: ["Wanted"], urgent: false };
+  const call = async (name, args) => {
+    calls.push([name, args]);
+    if (name === "goal_list") return { data: { inspector: observed } };
+    observed = { ...observed, ...args.settings };
+    return { data: { saved: true, running: observed.running } };
+  };
+  await inspector(el, mount, call, () => {}).open(task);
+  const all = node => typeof node === "object" ? [node, ...node.children.flatMap(all)] : [];
+  const nodes = all(mount);
+  assert.match(nodes.map(n => n.textContent).join(" "), /отметку времени/);
+  assert.match(nodes.map(n => n.textContent).join(" "), /следующего запуска/);
+  assert.deepEqual(nodes.filter(n => n.tag === "option").map(n => n.textContent), ["Выбирает пастух", "Wanted"]);
+  nodes.find(n => n.tag === "select").value = "Wanted";
+  nodes.find(n => n.type === "checkbox").checked = true;
+  await nodes.find(n => n.tag === "form").events.submit({ preventDefault() {} });
+  assert.deepEqual(calls, [
+    ["goal_list", { topic: "t", id: "i", inspector: true }],
+    ["goal_set", { topic: "t", id: "i", settings: { model: "Wanted", urgent: true } }],
+    ["goal_list", { topic: "t", id: "i", inspector: true }],
+  ]);
+  assert.ok(all(mount).some(n => n.textContent === "Сохранено."));
 });
