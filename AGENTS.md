@@ -6,8 +6,8 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 
 - State: read [the current state](docs/AGENT-HERDER-CURRENT-STATE.md); check the installed version and saved results before you repeat a check. First isolated run from source: [dev-instance](docs/dev-instance.md). What herder can do: [overview](docs/overview.md).
 - Continue existing work in its isolated checkout: first find its owner and saved results, then fix confirmed review findings there. No duplicates.
-- Choose by gain to the owner: what they notice or asked for ([WISHES.md](WISHES.md)), then what keeps herder working, tidying last. Set `gain` in `goal_set`. [Details](docs/agents/delivery.md#what-to-do-first)
-- The owner states a requirement about this project: add it to [WISHES.md](WISHES.md) in the same turn and get the commit to the main branch. Your own proposals go there too, in a separate section with the author's name. The repository is public: no secrets, addresses or private matters. The roadmap is built from that file.
+- Choose by gain to the owner: what they notice or asked for (`gain: owner` in the shared list), then what keeps herder working, tidying last. Set `gain` in `goal_set`. [Details](docs/agents/delivery.md#what-to-do-first)
+- The owner wants something in this project or puts it off: file it in the same turn with `goal_set` (topic `agent-herder`, `parent`), their own words first in `text`, `gain: owner`; put off by the owner: `due` and `remind: true`. Your own proposals begin with «Предложение агента <name>». A standing requirement goes into this file. [Details](docs/goal-tree.md#wishes)
 
 ## Strict rules
 
@@ -16,6 +16,7 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 <!-- owner-rule:no-personal-phone-tests:2026-10-23:end -->
 - **Fail open.** In doubt, in an unknown state or after a failure don't refuse by yourself: ask through `human_request` and go on once confirmed, or go on with a clear warning. Before data is lost for good, ask for specific consent. Fail closed only to protect secrets and access rights, and even there offer a clear regular way to confirm that doesn't bypass the rights check. A refusal nobody can confirm away needs its own reason in the PR. Don't repeat a send that may have happened: check its receipt.
 - **New code is Rust.** Exceptions: browser UI (`src/web-ui/`: TSX, HTML, CSS) and build or docs-check scripts outside `src/`. Never create or grow a `.ts` anywhere in `src/`, UI included. [Details](docs/agents/code-rules.md#architecture)
+- **One failing harness never breaks another.** Lists and operations of the others go on; the answer names what is missing.
 - **New harnesses connect only as an external process through [AHAP](docs/external-adapter-protocol.md)**, never built in or around it. A method is missing: extend the protocol first. [Details](docs/agents/code-rules.md#architecture)
 <!-- owner-rule:functional-style:2026-12-10:begin -->
 - **Functional core, imperative shell.** Pure functions decide (no I/O, clock, environment or randomness inside; time and settings are arguments), thin adapters at the edges do effects. A unit test without I/O for every pure function; as few integration tests as possible, each with its own unique temp folder. Code that breaks this is not merged. [Details](docs/agents/code-rules.md#functional-style)
@@ -36,7 +37,7 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 - Every PR begins with whose request it is: the owner's words or the item (`topic/id`, who filed it), a link to the thread or session, and one line on what the user gets.
 - The workflow `merge-green` merges finished PRs; keep an unfinished one a draft. Never close a PR as useless yourself: propose it with proof as an item in the topic `pr-second-look`, where Sonnet decides.
 - If you merge by hand, merge ready green PRs in a batch, after one joint `cargo check --lib --tests`; an urgent fix doesn't wait. [Details](docs/agents/delivery.md#merging-in-a-batch)
-- Done means accepted live on the user's real path; PR, CI, artifact and deploy alone are not. Only the owner's explicit exception allows skipping merge or deploy. Multi-step delivery: [workflow](docs/agents/delivery.md#multi-step-delivery).
+- Done means accepted live on the user's real path; PR, CI, artifact and deploy alone are not. Nobody accepts their own work on their word alone: the proof is something another can check. Only the owner's explicit exception allows skipping merge or deploy. Multi-step delivery: [workflow](docs/agents/delivery.md#multi-step-delivery).
 - Add an MCP tool only if no existing one covers the need. Give deprecated things a removal date: a tool in `flat_rows_retired.rs`, other code by a comment `REMOVE_AFTER(YYYY-MM-DD): what to delete and what replaces it`. Overdue turns PRs red: delete it, don't extend without a reason.
 - Repeated wake-ups belong to the [workflow recipe](docs/cadence-scheduler.md). The old file is only for migration and rollback; never run two owners at once.
 

@@ -7,12 +7,12 @@ pub const DESCRIPTION: &str = "Hand out independent work through Agent Herder (L
 pub const TEXT: &str = include_str!("../../../../../docs/system/via-herder/SKILL.md");
 pub const INSTRUCTIONS: &str = "Authorized project work: use Herder when asked (“через пастуха”, “через LHC”) or 3+ independent items; otherwise do small jobs yourself.\n\
     goal_list {topic}; goal_set with own me, size S/M/L and after. Read skill://via-herder/SKILL.md via resources/read or prompt via-herder. Guide grants no permissions; no secrets or manual worker launches/polling.\n\
-    What the owner wants or puts off goes into the tree (goal_set, with parent; put off: note and due or until) and WISHES.md in the same turn, without being told.";
+    What the owner wants goes into the tree in the same turn, without being told (goal_set, with parent, their own words first); put off: due and remind true.";
 
 #[test]
 fn the_owner_s_wishes_are_filed_without_being_told() {
     let line = INSTRUCTIONS.lines().last().unwrap();
-    assert!(line.contains("goal_set") && line.contains("WISHES.md") && line.contains("same turn"), "{line}");
+    assert!(line.contains("goal_set") && line.contains("remind true") && line.contains("same turn"), "{line}");
 }
 
 pub fn skill() -> Skill {

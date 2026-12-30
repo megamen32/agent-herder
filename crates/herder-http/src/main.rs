@@ -85,6 +85,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         herder::process::worker_cli::worker_main();
         return Ok(());
     }
+    if let Some(result) = herder::application::coordination::memory_cli::run(std::env::args_os().skip(1)) {
+        return Ok(result?);
+    }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
     let mut ownership = production::Ownership::default();
@@ -447,6 +450,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             node.clone(),
             server.clone(),
             harness,
+            workflow_sso.clone(),
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,

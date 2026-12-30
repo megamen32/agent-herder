@@ -169,7 +169,7 @@ pub fn asks_what_to_continue(answer: &str) -> bool {
     // One question at most: a further question of its own still goes to the parent.
     answer.chars().count() <= 200
         && answer.matches(['?', '？']).count() <= 1
-        && WHAT_TO_CONTINUE.is_match(answer)
+        && (WHAT_TO_CONTINUE.is_match(answer) || super::continue_rules::asks_which_task(answer))
 }
 
 /// The text the parent reads: the finished answer when the reply only asks what to continue.

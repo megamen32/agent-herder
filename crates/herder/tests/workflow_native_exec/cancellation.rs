@@ -100,6 +100,7 @@ async fn workflow_native_exec_revocation_denies_saved_output_and_cancel_without_
             catalog::Request::JobList(catalog::JobList {
                 instance_ref: None,
                 limit: None,
+                full: None,
             }),
         )
         .await
@@ -188,6 +189,11 @@ async fn workflow_native_exec_cancel_recovers_prepared_record_before_dispatch_wa
     // workflow registry persisted its dispatch descriptor.
     let path = f.database.with_extension("workflow-jobs.json");
     let mut store: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Recreate a pre-upgrade snapshot with the missing dispatch fields.
+    for row in store["jobs"].as_array_mut().unwrap() {
+        let file = path.with_extension(format!("run-{}", row["digest"].as_str().unwrap()));
+        *row = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    }
     let job = store["jobs"]
         .as_array_mut()
         .unwrap()

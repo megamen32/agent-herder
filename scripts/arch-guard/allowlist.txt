@@ -5,6 +5,9 @@ src/web-ui/settings/worker-models.tsx
 # Owner identity, native question routing, persistence and delivery remain in Rust.
 src/web-ui/human-question-inbox.tsx
 src/web-ui/human-question-push.tsx
+# Browser-only «Вход в Claude» card (React presentation). Profile state, the sign-in
+# process, link parsing and code delivery stay in Rust (adapters/claude/signin).
+src/web-ui/claude-signin-panel.tsx
 *.lock
 *lock.json
 *lock.yaml
