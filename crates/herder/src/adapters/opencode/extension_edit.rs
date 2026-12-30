@@ -137,8 +137,8 @@ pub fn edit_skill_permission(
         }
         return Ok(Some(root.to_string()));
     }
-    let permission = object.object_value_or_create("permission");
-    let skill = permission.object_value_or_create("skill");
+    let permission = object.object_value_or_create("permission").ok_or(EditError::PermissionRuleUnoverridable)?;
+    let skill = permission.object_value_or_create("skill").ok_or(EditError::PermissionRuleUnoverridable)?;
     let exact = skill.get(name).and_then(|value| string_value(&value));
     let wildcard = skill.get("*").and_then(|value| string_value(&value));
     if !enabled {
@@ -174,6 +174,31 @@ pub fn edit_skill_permission(
         }
     }
     Ok(Some(root.to_string()))
+}
+
+/// Write a last, exact permission without removing any unrelated matching rules.
+pub(super) fn override_skill_permission(text: &str, name: &str, allow: bool) -> Result<String, EditError> {
+    let root = parse(text)?;
+    let object = root.object_value_or_create().ok_or(EditError::Unreadable)?;
+    let effect = if allow { "allow" } else { "deny" };
+    if let Some(rules) = object.array_value("permissions") {
+        rules.append(input(&serde_json::json!({"action":"skill","resource":name,"effect":effect})));
+    } else {
+        if object.get("permission").is_some() && object.object_value("permission").is_none() {
+            return Err(EditError::PermissionRuleUnoverridable);
+        }
+        let permission = object.object_value_or_create("permission").ok_or(EditError::PermissionRuleUnoverridable)?;
+        if let Some(skill) = permission.get("skill")
+            && permission.object_value("skill").is_none()
+        {
+            let default = string_value(&skill).ok_or(EditError::PermissionRuleUnoverridable)?;
+            skill.set_value(input(&serde_json::json!({"*":default})));
+        }
+        let skill = permission.object_value_or_create("skill").ok_or(EditError::PermissionRuleUnoverridable)?;
+        if let Some(rule) = skill.get(name) { rule.remove(); }
+        skill.append(name, CstInputValue::String(effect.into()));
+    }
+    Ok(root.to_string())
 }
 
 /// The server as OpenCode 2 writes it.

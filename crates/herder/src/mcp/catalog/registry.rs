@@ -58,7 +58,7 @@ actions!(Discover {
         kind: ExtensionKind,
         /// Name of the MCP server or skill inside the harness.
         name: String,
-        /// Additional names switched in the same adapter read/write cycle (maximum 256 total).
+        /// Additional names switched independently (maximum 256 total).
         names: Option<Vec<String>>,
         /// Absolute project directory on the instance's host; omitted: attach globally.
         project: Option<String>,

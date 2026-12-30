@@ -188,6 +188,7 @@ fn server_rewrites(
         (ExtensionAction::Remove, _) => Edit::Remove,
         (ExtensionAction::Enable, _) => Edit::Enabled(true),
         (ExtensionAction::Disable, _) => Edit::Enabled(false),
+        (ExtensionAction::ProjectOnly, _) => return Err("action_unsupported"),
         (ExtensionAction::Add, Some(server)) => Edit::Put {
             server,
             force: change.force,
@@ -255,7 +256,7 @@ fn skill_step(
 }
 
 /// herder edits files of its own machine, so the instance has to be on it too.
-fn same_host(endpoint: &Url) -> bool {
+pub(super) fn same_host(endpoint: &Url) -> bool {
     endpoint.host_str().is_some_and(|host| {
         let ip = host
             .trim_start_matches('[')
@@ -353,6 +354,14 @@ pub async fn apply(
     if !same_host(peer.endpoint()) {
         return Err("harness_files_not_on_this_host");
     }
+    if change.kind == ExtensionKind::Skill
+        && (change.change == ExtensionAction::ProjectOnly
+            || (change.project.is_none() && matches!(change.change, ExtensionAction::Enable | ExtensionAction::Disable)))
+    {
+        if let Some(receipt) = super::skill_scope::switch(peer, change).await? {
+            return Ok(receipt);
+        }
+    }
     let project = change.project.as_deref();
     let prepare = async {
         let writer = WRITER.lock().await;
@@ -427,96 +436,6 @@ pub async fn apply(
     Ok(receipt(change, changed, last.as_deref(), written))
 }
 
-/// Batch skill switches share the one config read, one atomic replacement and one confirmation read.
-pub async fn apply_many(
-    peer: &OpenCodeConnection,
-    changes: &[ExtensionChange],
-) -> Result<Vec<ExtensionReceipt>, &'static str> {
-    let Some(first) = changes.first() else {
-        return Err("names_required");
-    };
-    if changes.len() == 1
-        || first.kind != ExtensionKind::Skill
-        || !matches!(
-            first.change,
-            ExtensionAction::Enable | ExtensionAction::Disable
-        )
-    {
-        return futures_util::future::join_all(changes.iter().map(|change| apply(peer, change)))
-            .await
-            .into_iter()
-            .collect();
-    }
-    let caps = ExtensionCaps::declared(&local_extensions("opencode"));
-    for change in changes {
-        plan_change(&caps, change)?;
-        if change.project != first.project || change.kind != first.kind {
-            return Err("one_kind_and_scope_per_call");
-        }
-    }
-    if !same_host(peer.endpoint()) {
-        return Err("harness_files_not_on_this_host");
-    }
-    let project = first.project.as_deref();
-    let writer = WRITER.lock().await;
-    let config = extensions::get(peer, "/api/config", project)
-        .await
-        .map_err(|error| match error {
-            ExtensionReadError::ProjectNotFound => "project_not_found",
-            ExtensionReadError::Unavailable => "source_unavailable",
-        })?;
-    let before = extensions::list(peer, &[ExtensionKind::Skill], project)
-        .await
-        .map_err(|_| "source_unavailable")?;
-    let place = extensions::place(&Value::Null, &config, project);
-    let folder = scope_folder(&place, first.scope()).ok_or("config_folder_unknown")?;
-    let home = place.home.ok_or("config_folder_unknown")?;
-    let files = Files::new(home);
-    let path = permission_path(&folder);
-    let previous = files
-        .read(&path)
-        .map_err(|_| "config_unreadable")?
-        .unwrap_or_else(|| "{}\n".to_owned());
-    let enabled = first.change == ExtensionAction::Enable;
-    let mut next = previous.clone();
-    for change in changes {
-        if let Some(edited) =
-            super::extension_edit::edit_skill_permission(&next, &change.name, enabled)
-                .map_err(refusal)?
-        {
-            next = edited;
-        }
-    }
-    let changed = next != previous;
-    if changed {
-        files
-            .write(&path, Some(&previous), &next)
-            .map_err(unwritable)?;
-    }
-    drop(writer);
-    let after = extensions::list(peer, &[ExtensionKind::Skill], project)
-        .await
-        .map_err(|_| "source_unavailable")?;
-    Ok(changes
-        .iter()
-        .map(|change| {
-            let before_disabled = before
-                .iter()
-                .find(|row| row.name == change.name)
-                .is_some_and(|row| row.status == "disabled");
-            let after_disabled = after
-                .iter()
-                .find(|row| row.name == change.name)
-                .is_some_and(|row| row.status == "disabled");
-            receipt(
-                change,
-                before_disabled != after_disabled,
-                Some(&after),
-                changed.then(|| path.to_string_lossy().into_owned()),
-            )
-        })
-        .collect())
-}
 
 #[cfg(test)]
 #[path = "extension_set_tests.rs"]

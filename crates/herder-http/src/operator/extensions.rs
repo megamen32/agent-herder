@@ -2,16 +2,43 @@
 
 use super::connections::Owner;
 use axum::{extract::State, http::StatusCode, Json};
-use herder::domain::extensions::ExtensionKind;
+use herder::domain::extensions::{valid_project, ExtensionKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SwitchState {
+    On,
+    Off,
+    Project,
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SwitchBody {
     kind: ExtensionKind,
     names: Vec<String>,
-    enabled: bool,
+    state: SwitchState,
+    project: Option<String>,
+}
+
+impl SwitchBody {
+    fn action(&self) -> Result<&'static str, &'static str> {
+        match (self.state, self.project.as_deref()) {
+            (SwitchState::On, None) => Ok("enable"),
+            (SwitchState::Off, None) => Ok("disable"),
+            (SwitchState::Project, Some(folder)) if self.kind == ExtensionKind::Skill && valid_project(folder) => Ok("project_only"),
+            _ => Err("invalid_project"),
+        }
+    }
+}
+
+fn state(row: &Value) -> &str {
+    if row["project"].is_string() { "project" }
+    else if row["status"] == "disabled" { "off" }
+    else { "on" }
 }
 
 pub(super) fn plugin_pack(source: Option<&str>) -> Option<String> {
@@ -46,6 +73,9 @@ pub(super) fn merge_items(rows: &[Value]) -> Value {
             "scope": row["scope"],
             "status": row["status"],
             "source": row["source"],
+            "state": state(row),
+            "project": row["project"],
+            "pending": row["error"] == "skill_scope_pending",
         });
         let item = merged.entry(key).or_insert_with(|| {
             json!({
@@ -53,9 +83,15 @@ pub(super) fn merge_items(rows: &[Value]) -> Value {
                 "name": name,
                 "description": row["description"],
                 "pack": plugin_pack(row["source"].as_str()),
+                "state": state(row),
+                "project": row["project"],
                 "places": [],
             })
         });
+        if item["state"] != place["state"] || item["project"] != place["project"] {
+            item["state"] = json!("mixed");
+            item["project"] = Value::Null;
+        }
         item["places"]
             .as_array_mut()
             .expect("places is an array")
@@ -141,11 +177,13 @@ pub(super) async fn switch(
             Json(json!({"ok":false,"error":"invalid_names"})),
         ));
     }
+    let action = body.action().map_err(|error| (
+        StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":error})),
+    ))?;
     let instances = owner
         .instances()
         .await
         .map_err(|error| (error.0, error.1))?;
-    let action = if body.enabled { "enable" } else { "disable" };
     let mut answers = Vec::new();
     for instance in instances {
         let instance_ref = instance["instance_ref"].as_str().unwrap_or_default();
@@ -187,12 +225,13 @@ pub(super) async fn switch(
                         "kind": body.kind,
                         "name": present[0],
                         "names": present,
+                        "project": body.project,
                     }),
                 )
                 .await;
             match response {
                 Ok(value) => {
-                    results.extend(value["results"].as_array().cloned().unwrap_or_default())
+                    results.extend(value["results"].as_array().cloned().unwrap_or_else(|| vec![value.clone()]))
                 }
                 Err(error) => {
                     results.extend(present.into_iter().map(
@@ -209,12 +248,26 @@ pub(super) async fn switch(
         }
         answers.push(json!({"instance_ref":instance_ref,"harness":instance["harness"],"node_ref":instance["node_ref"],"results":results}));
     }
-    Ok(Json(json!({"instances":answers})))
+    let changed = answers.iter().flat_map(|answer| answer["results"].as_array().into_iter().flatten())
+        .any(|result| result["changed"] == true);
+    Ok(Json(json!({"state":body.state,"project":body.project,"changed":changed,"instances":answers})))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_selects_the_native_switch_and_requires_an_absolute_project() {
+        let parse = |value| serde_json::from_value::<SwitchBody>(value).unwrap();
+        assert_eq!(parse(json!({"kind":"skill","names":["note"],"state":"project","project":"/work"})).action(), Ok("project_only"));
+        assert_eq!(parse(json!({"kind":"skill","names":["note"],"state":"project","project":"work"})).action(), Err("invalid_project"));
+        assert_eq!(parse(json!({"kind":"skill","names":["note"],"state":"on"})).action(), Ok("enable"));
+        assert_eq!(parse(json!({"kind":"skill","names":["note"],"state":"off"})).action(), Ok("disable"));
+        let rows = json!([{"kind":"skill","name":"note","project":"/work","status":"project","instance_ref":"a"}]);
+        assert_eq!(merge_items(rows.as_array().unwrap())[0]["project"], "/work");
+        assert_eq!(merge_items(rows.as_array().unwrap())[0]["places"][0]["state"], "project");
+    }
 
     #[test]
     fn packs_plugin_skill_paths_without_leaking_the_path() {

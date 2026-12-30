@@ -245,6 +245,7 @@ fn mcp_rows(mcp: &Value, config: &Value, place: &Place) -> Vec<Extension> {
                 }),
                 source: row.and_then(|row| row.source).map(str::to_owned),
                 description: None,
+                project: None,
             }
         })
         .collect()
@@ -292,7 +293,7 @@ fn skill_effect(value: &Value, name: &str) -> Option<bool> {
     decision
 }
 
-fn skill_disabled_from_config(config: &Value, name: &str) -> bool {
+pub(super) fn skill_disabled_from_config(config: &Value, name: &str) -> bool {
     skill_effect(config, name) == Some(true)
 }
 
@@ -300,7 +301,7 @@ fn skill_rows(skills: &Value, place: &Place, config: &Value) -> Vec<Extension> {
     let rows = skills["data"].as_array().into_iter().flatten();
     rows.filter_map(|row| {
         let name = row["id"].as_str().or_else(|| row["name"].as_str())?;
-        let path = row["path"].as_str();
+        let path = row["path"].as_str().or_else(|| row["location"].as_str());
         Some(Extension {
             kind: ExtensionKind::Skill,
             name: name.to_owned(),
@@ -320,6 +321,7 @@ fn skill_rows(skills: &Value, place: &Place, config: &Value) -> Vec<Extension> {
             target: None,
             source: path.map(str::to_owned),
             description: row["description"].as_str().map(clipped),
+            project: None,
         })
     })
     .collect()
@@ -418,7 +420,11 @@ pub async fn list(
             now.skills = Some(get(peer, "/api/skill", project).await?);
         }
         if read == SETTLE_READS || settled(&previous, &now, &config, project) {
-            return Ok(rows(&now, &config, project));
+            let rows = rows(&now, &config, project);
+            if kinds.contains(&ExtensionKind::Skill) && super::extension_set::same_host(peer.endpoint()) {
+                return Ok(super::skill_scope::annotate(&config, rows).await);
+            }
+            return Ok(rows);
         }
         previous = now;
         read += 1;

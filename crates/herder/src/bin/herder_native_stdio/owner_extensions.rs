@@ -80,16 +80,11 @@ impl Source<'_> {
 
     async fn apply_many(&self, changes: &[ExtensionChange]) -> Vec<Result<Value, Refusal>> {
         match self {
-            Self::OpenCode(peer) => match extension_set::apply_many(peer, changes).await {
-                Ok(receipts) => receipts
-                    .into_iter()
-                    .map(|receipt| Ok(json!(receipt)))
-                    .collect(),
-                Err(code) => changes
-                    .iter()
-                    .map(|_| Err(Refusal::nothing_changed(code)))
-                    .collect(),
-            },
+            Self::OpenCode(peer) => futures_util::future::join_all(changes.iter().map(|change| async move {
+                extension_set::apply(peer, change).await
+                    .map(|receipt| json!(receipt))
+                    .map_err(Refusal::nothing_changed)
+            })).await,
             Self::Ahap(adapter) => {
                 let adapter = Arc::clone(adapter);
                 let values = changes.to_vec();
@@ -101,7 +96,7 @@ impl Source<'_> {
                         .map(|change| {
                             adapter
                                 .owner_read("applyExtension", json!({"options":change}))
-                                .map_err(adapter_refusal)
+                                .map_err(|error| replayable_refusal(error, change.change))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -110,7 +105,7 @@ impl Source<'_> {
                     Ok(results) => results,
                     Err(_) => changes
                         .iter()
-                        .map(|_| Err(adapter_refusal(AhapError::OutcomeUnknown)))
+                        .map(|change| Err(replayable_refusal(AhapError::OutcomeUnknown, change.change)))
                         .collect(),
                 }
             }
@@ -118,9 +113,12 @@ impl Source<'_> {
                 let (files, changes) = ((*files).clone(), changes.to_vec());
                 let for_write = changes.clone();
                 match blocking(move || {
-                    harness_files::apply::apply_many(&files, &for_write).map(|receipts| {
-                        receipts.into_iter().map(|receipt| json!(receipt)).collect()
-                    })
+                    Ok(json!(for_write.iter().map(|change| {
+                        match harness_files::apply::apply(&files, change) {
+                            Ok(receipt) => json!(receipt),
+                            Err(code) => json!({"code":code, "effect":"none"}),
+                        }
+                    }).collect::<Vec<_>>()))
                 })
                     .await
                 {
@@ -184,6 +182,16 @@ fn adapter_refusal(error: AhapError) -> Refusal {
     }
 }
 
+fn replayable_refusal(error: AhapError, action: herder::domain::extension_change::ExtensionAction) -> Refusal {
+    use herder::domain::extension_change::ExtensionAction::{Disable, Enable, ProjectOnly};
+    let refusal = adapter_refusal(error);
+    if refusal.effect == "unknown" && matches!(action, Enable | Disable | ProjectOnly) {
+        Refusal { code: "retry_same_state".to_owned(), effect: "pending" }
+    } else {
+        refusal
+    }
+}
+
 fn ahap_params(kind: ExtensionKind, project: Option<&str>) -> Value {
     let mut options = json!({"kind":kind});
     if let Some(project) = project {
@@ -229,7 +237,8 @@ fn changes(request: &Request) -> Option<Result<Vec<ExtensionChange>, &'static st
     {
         names.extend(extra.iter().cloned());
     }
-    names.dedup();
+    let mut unique = std::collections::BTreeSet::new();
+    names.retain(|name| unique.insert(name.clone()));
     if names.len() > 256 {
         return Some(Err("too_many_names"));
     }
@@ -256,6 +265,7 @@ async fn set(
     capabilities: &Value,
     source: Source<'_>,
     changes: &[ExtensionChange],
+    batch: bool,
 ) -> CallToolResult {
     let caps = ExtensionCaps::declared(capabilities);
     let applied = if let Some(code) = changes
@@ -285,7 +295,7 @@ async fn set(
             Err(refusal) => named(json!({"code":refusal.code,"effect":refusal.effect}), change),
         })
         .collect();
-    if results.len() == 1 {
+    if !batch && results.len() == 1 {
         let result = results.into_iter().next().unwrap();
         if result.get("code").is_some() {
             CallToolResult::structured_error(result)
@@ -324,7 +334,10 @@ pub async fn call(
     }
     if let Some(changes) = changes(request) {
         return Some(match changes {
-            Ok(changes) => set(policy, capabilities, source, &changes).await,
+            Ok(changes) => {
+                let batch = matches!(request, Request::Discover(Discover::SetExtension { names: Some(_), .. }));
+                set(policy, capabilities, source, &changes, batch).await
+            }
             Err(code) => refuse(code).unwrap(),
         });
     }

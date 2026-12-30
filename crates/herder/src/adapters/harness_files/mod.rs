@@ -5,6 +5,7 @@
 //! `plan`); `apply` is the one place that reads and writes the disk.
 pub mod apply;
 pub mod codex_toml;
+mod codex_scope;
 pub mod plan;
 pub mod zcode_json;
 
@@ -55,10 +56,14 @@ pub fn capabilities(harness: Harness) -> Value {
     let transports = match harness {
         Harness::Codex | Harness::Zcode => json!(["stdio", "http"]),
     };
+    let skill_actions = match harness {
+        Harness::Codex => json!(["list","add","remove","enable","disable","project_only"]),
+        Harness::Zcode => json!(["list","add","remove","enable","disable"]),
+    };
     json!({"extensions":{
         "mcp":{"scopes":["global","project"],"transports":transports,
             "actions":["list","add","remove","enable","disable"]},
-        "skill":{"scopes":["global","project"],"actions":["list","add","remove","enable","disable"]}}})
+        "skill":{"scopes":["global","project"],"actions":skill_actions}}})
 }
 
 /// One declared server as anyone may see it: never arguments, headers, environment or a path of a URL.
