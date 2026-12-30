@@ -184,7 +184,11 @@ fn message(display: &str, wait: &Wait) -> String {
 }
 
 /// One locked receipt per destination. Persist the retry deadline as well as success.
-fn attempt(path: &Path, now: u64, send: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+fn attempt(
+    path: &Path,
+    clock: impl Fn() -> io::Result<u64>,
+    send: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
     let mut receipt = fs::File::options()
         .create(true)
         .truncate(false)
@@ -202,6 +206,9 @@ fn attempt(path: &Path, now: u64, send: impl FnOnce() -> io::Result<()>) -> io::
     } else {
         serde_json::from_str(&data)?
     };
+    // Sample after obtaining the receipt lock; a waiting sibling must not
+    // use a stale timestamp. Measure the backoff from failure completion.
+    let now = clock()?;
     if now < due {
         return Ok(false);
     }
@@ -211,7 +218,8 @@ fn attempt(path: &Path, now: u64, send: impl FnOnce() -> io::Result<()>) -> io::
         Err(error) => {
             let delay = [30, 60, 300, 900][step.min(3)];
             crate::qlog!("AHAP account notice failed: {error}; retry in {delay}s");
-            json!([step.saturating_add(1).min(3), now.saturating_add(delay * 1000)]).to_string()
+            let completed = clock().unwrap_or(u64::MAX).max(now);
+            json!([step.saturating_add(1).min(3), completed.saturating_add(delay * 1000)]).to_string()
         }
     };
     receipt.rewind()?;
@@ -230,11 +238,11 @@ fn deliver(display: &str, harness: &str, wait: &Wait, id: &str) -> io::Result<bo
         return Ok(true);
     }
     let text = message(display, wait);
-    let now = UNIX_EPOCH.elapsed().map_err(io::Error::other)?.as_millis() as u64;
-    let mail = attempt(&dir.join(format!("{id}.letter")), now, || {
+    let clock = || Ok(UNIX_EPOCH.elapsed().map_err(io::Error::other)?.as_millis() as u64);
+    let mail = attempt(&dir.join(format!("{id}.letter")), clock, || {
         letter(harness, id, &text)
     });
-    let human = attempt(&dir.join(format!("{id}.human")), now, || {
+    let human = attempt(&dir.join(format!("{id}.human")), clock, || {
         request(&home, harness, wait, id, &text)
     });
     let (mail, human) = (mail?, human?);
@@ -271,7 +279,7 @@ fn each_destination_backs_off_independently_across_restarts() {
         for now in [0, 1, 29, 30, 89, 90, 389, 390, 1289, 1290, 2190, 3090] {
             for (i, route) in ["letter", "human"].into_iter().enumerate() {
                 let path = dir.path().join(format!("{broken}-{route}"));
-                let sent = attempt(&path, now * 1000, || {
+                let sent = attempt(&path, || Ok(now * 1000), || {
                     attempts[i] += 1;
                     if route == broken && now < 2190 {
                         assert!([0, 30, 90, 390, 1290].contains(&now));
@@ -285,6 +293,26 @@ fn each_destination_backs_off_independently_across_restarts() {
         }
         assert_eq!(attempts, if broken == "letter" { [6, 1] } else { [1, 6] });
     }
+}
+
+#[test]
+fn retry_delay_begins_after_failed_delivery_not_before_another_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notice.human");
+    let now = std::cell::Cell::new(1_000u64);
+    let clock = || Ok(now.get());
+    // The sibling delivery advanced the clock before the human request began.
+    now.set(6_000);
+    assert!(!attempt(&path, clock, || {
+        now.set(8_500); // response (503) only arrives after 2.5 seconds
+        Err(io::Error::other("fixture rejected"))
+    }).unwrap());
+    for early in [31_000, 36_000, 38_499] {
+        now.set(early);
+        assert!(!attempt(&path, clock, || panic!("must not retry early")).unwrap());
+    }
+    now.set(38_500);
+    assert!(attempt(&path, clock, || Ok(())).unwrap());
 }
 
 #[test]
