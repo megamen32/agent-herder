@@ -82,6 +82,11 @@ pub struct WorkerModels {
     /// `ranked` only.
     #[serde(skip)]
     pub standings: BTreeMap<String, pick::Standing>,
+    /// Whether a letter of an agent in a project with bans to a member on a
+    /// banned or unknown account or model waits for the owner's word
+    /// (`mail_border`); a project may switch it off for itself.
+    #[serde(default = "default_true", skip_serializing_if = "is_enabled", rename = "mailAsksOwner")]
+    pub mail_asks_owner: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,15 +157,19 @@ pub struct Project {
     /// The folder its workers start in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// Only `false` means anything: this project asks nothing at its mail border.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "mailAsksOwner")]
+    pub mail_asks_owner: Option<bool>,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Self { planner: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], only_accounts: vec![], except_accounts: vec![], parts: vec![], folder: None }
+        Self { planner: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], only_accounts: vec![], except_accounts: vec![], parts: vec![], folder: None, mail_asks_owner: None }
     }
 }
 
 fn is_enabled(value: &bool) -> bool { *value }
+fn default_true() -> bool { true }
 fn is_zero(value: &u64) -> bool { *value == 0 }
 
 fn default_parallel() -> usize {
@@ -180,7 +189,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, standings: BTreeMap::new() }
+        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, standings: BTreeMap::new(), mail_asks_owner: true }
     }
 }
 
@@ -235,7 +244,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
     let mut sizes = WorkerModels::default().sizes;
     sizes.extend(lists(models.sizes));
     let projects = models.projects.into_iter().filter_map(|(name, project)| {
-        let project = Project { planner: project.planner, hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), only_accounts: names(project.only_accounts), except_accounts: names(project.except_accounts), parts: names(project.parts.iter().filter_map(|part| topic_for_workspace(part)).collect()), folder: filled(project.folder) };
+        let project = Project { planner: project.planner, hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), only_accounts: names(project.only_accounts), except_accounts: names(project.except_accounts), parts: names(project.parts.iter().filter_map(|part| topic_for_workspace(part)).collect()), folder: filled(project.folder), mail_asks_owner: project.mail_asks_owner.filter(|on| !on) };
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
     let places = models.places.into_iter().filter_map(|(name, place)| {
@@ -261,7 +270,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
             (!kind.is_empty() && !about.is_empty()).then_some((kind, RouterKind { about, without }))
         }).collect(),
     });
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new() }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new(), mail_asks_owner: models.mail_asks_owner }
 }
 
 /// Whether a place runs on a GPT account: one that a `gpt/...` account names,

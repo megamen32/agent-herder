@@ -37,7 +37,7 @@ fn begins(whole: &str, part: &str) -> bool {
 
 /// The account of an instance and model; the most exact place wins. An account
 /// named inside the model id needs no place of its own.
-pub(super) fn account(models: &WorkerModels, instance: &str, model: Option<&str>) -> Option<String> {
+pub(in crate::application::coordination) fn account(models: &WorkerModels, instance: &str, model: Option<&str>) -> Option<String> {
     let place = model.map_or(instance.to_owned(), |model| format!("{instance}/{model}"));
     let (_, found) = models.account_places.iter()
         .flat_map(|(account, places)| places.iter().map(move |known| (known, account)))
@@ -53,7 +53,7 @@ pub(super) fn service(account: &str) -> &str {
 
 /// The names of one service limit only that service: `gpt/pro100` says
 /// nothing about Claude.
-fn permits(project: &Project, account: &str) -> bool {
+pub(in crate::application::coordination) fn permits(project: &Project, account: &str) -> bool {
     let allowed = &project.only_accounts;
     if project.except_accounts.iter().any(|name| name == account) { return false; }
     allowed.iter().any(|name| name == account) || !allowed.iter().any(|name| service(name) == service(account))
@@ -63,7 +63,7 @@ fn called(topic: &str, project: &Project, name: &str) -> bool {
     topic == name || project.parts.iter().any(|part| part == name)
 }
 
-fn holds(topic: &str, project: &Project, path: &Path) -> bool {
+pub(in crate::application::coordination) fn holds(topic: &str, project: &Project, path: &Path) -> bool {
     project.folder.as_deref().is_some_and(|folder| path.starts_with(folder))
         || path.components().any(|part| match part {
             Component::Normal(name) => name.to_str().and_then(topic_for_workspace).is_some_and(|name| called(topic, project, &name)),

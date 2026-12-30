@@ -3,7 +3,7 @@
 use herder::{
     application::{
         coordination::{
-            Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox,
+            Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox, mail_border,
             mailbox_home, notes::Actor,
         },
         fleet::meshd::{MeshdClient, MeshdFailure},
@@ -88,7 +88,19 @@ impl OwnerCoordination {
             let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
             context.session = session;
             context.mark = mark;
-            let result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            // A project that bans accounts or models holds letters to a banned or unknown recipient. A border
+            // that cannot be asked stops no mail: the journal says so.
+            let border = mail_border::ask(&channels, &name, &mut args).unwrap_or_else(|error| {
+                herder::qlog!("mail border could not be asked, the call goes on: {error}");
+                None
+            });
+            if let Some(border) = border.as_ref().filter(|border| border.none()) {
+                return Ok(border.warning());
+            }
+            let mut result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            if let Some(border) = border {
+                border.merge(&mut result);
+            }
             if name == "goal_list" {
                 for item in result["start"].as_array().into_iter().flatten() {
                     let local = item["route"].as_array().into_iter().flatten()
@@ -292,3 +304,7 @@ impl ApplicationPort for Mounted {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "owner_coordination_mail_border_tests.rs"]
+mod mail_border_tests;
