@@ -8,10 +8,12 @@
 #   install.sh --rollback        go back to the version installed before this one
 #   install.sh --start-local     install/update and run a private local cabinet (foreground)
 #
+# --start-local works without any harness; install only the provider CLI or AHAP adapter you use.
 # It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
 # and the links `current` and `previous`; optional --start-local uses a separate persistent owner
 # directory. It never starts, stops or restarts any existing service.
 set -eu
+umask 077
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 

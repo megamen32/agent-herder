@@ -50,14 +50,9 @@ def setup(bundle, local):
     code_home = private_dir(local / 'codex-home')
     workspace = private_dir(local / 'workspace')
     if not os.path.lexists(authority):
-        # Never provision fake provider credentials or substitute a dummy
-        # executable. A native Codex installation is an explicit prerequisite.
-        executable = os.environ.get('AGENT_HERDER_CODEX_EXECUTABLE') or shutil.which('codex')
-        if not executable:
-            fail("Install the Codex CLI, then rerun --start-local; the Herder binaries are already installed.")
-        executable = Path(executable).resolve(strict=True)
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            fail("The selected Codex executable is unavailable.")
+        # The authority belongs to Herder, not to a provider. Bootstrap it even
+        # when no harness is installed; a provider is selected below only when
+        # its executable is actually present.
         subprocess.run([str(bundle/'bin/ahap-owner-bootstrap'),str(owner_home)], check=True,
                        stdout=subprocess.DEVNULL)
     trusted_dir(authority)
@@ -67,14 +62,17 @@ def setup(bundle, local):
            for key,value in expected.items()) or not isinstance(seed.get('generation'),str) or not seed['generation']:
         fail("Incomplete owner authority. Its files were preserved; inspect before retrying.")
     if not os.path.lexists(profile):
-        executable = os.environ.get('AGENT_HERDER_CODEX_EXECUTABLE') or shutil.which('codex')
-        if not executable:
-            fail("Install Codex before completing the owner profile. The authority seed is preserved.")
-        executable = Path(executable).resolve(strict=True)
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            fail("The selected Codex executable is unavailable.")
+        codex = os.environ.get('AGENT_HERDER_CODEX_EXECUTABLE') or shutil.which('codex')
+        if codex:
+            codex = Path(codex).resolve(strict=True)
+            if not codex.is_file() or not os.access(codex, os.X_OK):
+                fail("The selected Codex executable is unavailable.")
+        # "none" is a core-only owner: it has the authority, coordination,
+        # workflow store and web cabinet, but no provider adapter. /bin/false
+        # is only a schema placeholder and is never launched as a harness.
+        kind, executable = ('codex', codex) if codex else ('none', Path('/bin/false'))
         value = {**expected,'generation':seed['generation'],
-                 'owner':{'kind':'codex','principal':f'local-{os.geteuid()}',
+                 'owner':{'kind':kind,'principal':f'local-{os.geteuid()}',
                           'node':socket.gethostname(),'instance':f'local-{uuid.uuid4().hex}',
                           'executable':str(executable),'code_home':str(code_home),
                           'cwd':str(workspace),'restrict_cwd':True}}
@@ -152,7 +150,11 @@ def run(home):
                     else:
                         fail(f"Cabinet did not become healthy. See {log}; the authority was preserved.")
                 print(f'Healthy local cabinet: http://{address}/',flush=True)
-                print(f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(code_home))} codex login',flush=True)
+                owner = private_json(profile).get('owner', {})
+                if owner.get('kind') == 'codex':
+                    print(f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(code_home))} codex login',flush=True)
+                else:
+                    print('No harness installed; Herder core, coordination, workflows and pages are ready.',flush=True)
                 print('Keep this terminal open; Ctrl-C stops this cabinet. Updates never stop active sessions.',flush=True)
                 return process.wait()
             finally:

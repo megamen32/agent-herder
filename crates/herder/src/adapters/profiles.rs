@@ -31,7 +31,7 @@ pub struct LeaseWriter {
     pub methods: &'static [&'static str],
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct AdapterProfile {
     pub session_keys: bool,
     pub extra_registration: bool,
@@ -73,6 +73,13 @@ pub struct AdapterProfile {
     pub reader: Reader,
     pub label: Option<&'static str>,
     pub sqlite: Option<(&'static str, &'static str)>,
+}
+
+/// A profile with no adapter capability is the Herder-only owner. It is
+/// deliberately detected from capabilities, not from a provider name, so a
+/// missing or future harness cannot become a core startup dependency.
+pub fn is_harnessless(name: &str) -> bool {
+    profile(name) == AdapterProfile::default()
 }
 
 pub fn profile(name: &str) -> AdapterProfile {
@@ -305,6 +312,9 @@ fn offline_sources_and_reader_aliases() {
     assert!(profile("claude").self_registering);
     assert!(profile("chatgpt").self_registering);
     assert!(!profile("zai").self_registering);
+    assert!(is_harnessless("none"));
+    assert!(is_harnessless("unknown"));
+    assert!(!is_harnessless("codex"));
     assert!(profile("claude").native_runner);
     assert!(!profile("chatgpt").native_runner);
     for (name, env) in [("opencode", "OPENCODE_DB_PATH"), ("zcode", "ZCODE_DB_PATH")] {

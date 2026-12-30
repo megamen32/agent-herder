@@ -1,4 +1,5 @@
 """One-command native startup over fake release and local HTTP, never a real harness."""
+import json
 import os
 from pathlib import Path
 import select
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'scripts'))
@@ -80,6 +82,8 @@ server.serve_forever()
                     auth=home/'local/herder-owner-home/authority'
                     snapshots.append({p.name:p.read_bytes() for p in auth.iterdir() if p.is_file()})
                     self.assertIn('profile.json',snapshots[-1])
+                    profile=json.loads((home/'local/herder-owner-home/authority/profile.json').read_text())
+                    self.assertEqual(profile['owner']['kind'],'codex')
                 finally:
                     # Terminate only the command's owned process group.
                     proc.terminate()
@@ -97,3 +101,73 @@ server.serve_forever()
                 self.assertNotEqual(blocked.returncode,0)
                 self.assertNotIn('Healthy local cabinet:',blocked.stdout)
                 self.assertEqual(other.getsockname()[1],port)
+
+    def test_install_start_without_any_harness(self):
+        with tempfile.TemporaryDirectory(prefix='herder-no-harness-',dir=Path.home()) as tmp:
+            root=Path(tmp)
+            home=root/'install'; binary=root/'bin'; web=root/'web'; out=root/'out'
+            for folder in (binary,web,out): folder.mkdir()
+            (web/'index.html').write_text('core cabinet')
+            (binary/'ahap-owner-bootstrap').write_text("""#!/usr/bin/env python3
+import json,pathlib,sys
+authority=pathlib.Path(sys.argv[1])/'authority';authority.mkdir()
+for name in ('state.db','gate'): (authority/name).write_text('retained fixture')
+seed={'database':str(authority/'state.db'),'gate':str(authority/'gate'),'generation':'fixture-generation','profile_seed':str(authority/'seed.json')}
+(authority/'seed.json').write_text(json.dumps(seed))
+""")
+            (binary/'herder-http').write_text("""#!/usr/bin/env python3
+import http.server,sys
+args=sys.argv; addr=args[args.index('--listen')+1]
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  if self.path=='/health':
+   self.send_response(200);self.end_headers();self.wfile.write(b'{"ok":true}');return
+  if self.path in ('/','/workflows','/goals','/mail'):
+   self.send_response(200);self.end_headers();self.wfile.write(b'core page');return
+  self.send_error(404)
+ def do_POST(self):
+  if self.path in ('/api/goal','/api/mail','/api/workflow'):
+   self.send_response(200);self.end_headers();self.wfile.write(b'{"accepted":true}');return
+  self.send_error(404)
+server=http.server.HTTPServer(('127.0.0.1',int(addr.split(':')[1])),Handler)
+print('herder-http: listening on '+addr,flush=True);server.serve_forever()
+""")
+            release.pack(binary,web,'dev-no-harness','c'*40,out)
+            target=root/'releases/download/dev';target.parent.mkdir(parents=True);target.symlink_to(out)
+            sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close()
+            env={**os.environ,'PATH':'/usr/bin:/bin','AGENT_HERDER_HOME':str(home),
+                 'AGENT_HERDER_RELEASES_URL':f'file://{root}/releases',
+                 'AGENT_HERDER_LOCAL_PORT':str(port)}
+            env.pop('AGENT_HERDER_CODEX_EXECUTABLE',None)
+            proc=subprocess.Popen(
+                ['sh',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local'],
+                env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+            try:
+                lines=[]; deadline=time.monotonic()+15
+                while time.monotonic()<deadline:
+                    if select.select([proc.stdout],[],[],.2)[0]:
+                        line=proc.stdout.readline()
+                        if not line: break
+                        lines.append(line)
+                        if 'Healthy local cabinet:' in line: break
+                    if proc.poll() is not None: break
+                self.assertIn('Healthy local cabinet:', ''.join(lines))
+                status=proc.stdout.readline().strip()
+                self.assertEqual(status,
+                    'No harness installed; Herder core, coordination, workflows and pages are ready.')
+                profile=json.loads(
+                    (home/'local/herder-owner-home/authority/profile.json').read_text())
+                self.assertEqual(profile['owner']['kind'],'none')
+                # The disposable cabinet exposes the core paths even though no
+                # provider executable exists.
+                for path in ('/','/workflows','/goals','/mail'):
+                    with urllib.request.urlopen(f'http://127.0.0.1:{port}{path}') as response:
+                        self.assertEqual(response.status,200)
+                request=urllib.request.Request(
+                    f'http://127.0.0.1:{port}/api/goal',data=b'{}',method='POST')
+                with urllib.request.urlopen(request) as response:
+                    self.assertEqual(response.status,200)
+            finally:
+                proc.terminate()
+                try: proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired: proc.kill();proc.communicate()

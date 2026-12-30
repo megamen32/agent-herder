@@ -96,6 +96,17 @@ pub(super) fn message_page_complete(harness: &str, page: &serde_json::Value) -> 
 fn export_failure_reason<'a>(code: &str, startup_reason: &'a str) -> Option<&'a str> {
     (code == "owner_adapter_unavailable").then_some(startup_reason)
 }
+
+/// Missing providers are a normal installation state. A configured provider
+/// that failed remains diagnosable, while the capability-free owner is not an
+/// error at all.
+fn availability(harness: &str, reason: &str) -> (&'static str, Option<&str>) {
+    if herder::adapters::profiles::is_harnessless(harness) {
+        ("not_installed", None)
+    } else {
+        ("unavailable", Some(reason))
+    }
+}
 impl ApplicationPort for App {
     fn call<'a>(
         &'a self,
@@ -183,11 +194,15 @@ impl ApplicationPort for App {
                     && result.is_error != Some(true)
                     && let Some(mut data) = result.structured_content.take()
                 {
+                    let (status, status_reason) =
+                        availability(&self.policy.harness, &self.reason);
                     for field in ["instances"] {
                         if let Some(rows) = data[field].as_array_mut() {
                             for row in rows {
-                                row["availability"] = json!("unavailable");
-                                row["reason"] = json!(self.reason);
+                                row["availability"] = json!(status);
+                                if let Some(reason) = status_reason {
+                                    row["reason"] = json!(reason);
+                                }
                             }
                         }
                     }
@@ -289,8 +304,8 @@ pub(super) fn build_with_reason(
     let native_exec = super::owner_exec::open_or_degrade(
         (
             opened.owner.native_exec.clone(),
-            opened
-                .owner_host_exec
+            (opened.owner_host_exec
+                || herder::adapters::profiles::is_harnessless(&opened.owner.kind))
                 .then_some(opened.owner.cwd.as_path()),
         ),
         runtime.as_ref(),
@@ -298,18 +313,17 @@ pub(super) fn build_with_reason(
         &authority,
         &identity,
     );
-    let workflows = native_exec
-        .map(|native| {
-            let application = Arc::new(
-                herder::workflows::WorkflowApplication::open(&policy.db)?
-                    .with_legacy_jobs(false)
-                    .with_native_exec(native),
-            );
-            application.start_tick();
-            Ok::<_, std::io::Error>(application)
-        })
-        .transpose()?;
-    let workflow_engine = workflows.is_some();
+    // The workflow store is a Herder core service. It must remain available
+    // when an adapter is absent or broken; only native execution is optional.
+    let application = herder::workflows::WorkflowApplication::open(&policy.db)?
+        .with_legacy_jobs(false);
+    let application = match native_exec {
+        Some(native) => application.with_native_exec(native),
+        None => application,
+    };
+    application.start_tick();
+    let workflows = Some(Arc::new(application));
+    let workflow_engine = true;
     let source = Arc::new(DependencySource::new(
         authority.clone(),
         instance.clone(),
@@ -399,6 +413,15 @@ mod export_diagnostic_tests {
         assert_eq!(
             export_failure_reason("owner_adapter_unavailable", "startup"),
             Some("startup")
+        );
+    }
+
+    #[test]
+    fn capability_free_owner_is_not_installed_but_failed_provider_is_unavailable() {
+        assert_eq!(super::availability("none", "ignored"), ("not_installed", None));
+        assert_eq!(
+            super::availability("codex", "handshake failed"),
+            ("unavailable", Some("handshake failed"))
         );
     }
 }
