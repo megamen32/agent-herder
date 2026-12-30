@@ -23,6 +23,7 @@ In the runtime settings document (`harness-runtime-settings.json`, read again on
 - If the provider answers 429 to a reading near the deadline, the reset is spent from the last reading.
 - Letters: a reset was found, spent, refused, lost, or an account or its usage cannot be read (for three hours and one hour). Each is sent once.
 - `discover_model_quotas` shows `limit_resets`: the resets, when each expires and when it will be spent.
+- The limit bars and the hand-out count with the next reset herder will spend: the thin mark reaches the end of the bar when that reset comes, before the provider's own date, and the caption names the day («сброс 6 января, сгорает»). A held reset that herder will not spend, because the feature is off or its sign-in is gone, leaves the provider's date, and the bar says so.
 
 ## Accounts
 

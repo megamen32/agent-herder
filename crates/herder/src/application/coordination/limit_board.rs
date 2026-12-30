@@ -2,7 +2,7 @@
 //! bar per window with the mark of time passed, and one line on top. Pure:
 //! the plan readings, the cached limits and `now` are arguments.
 use crate::application::account_names::{Account, Names, identify};
-use crate::domain::limit_period::{AHEAD_POINTS, mark, period_genitive, same_week, window_length};
+use crate::domain::limit_period::{AHEAD_POINTS, mark, period, period_genitive, same_week, window_length};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -18,7 +18,7 @@ pub fn title(provider: &str) -> Option<&'static str> {
 }
 
 /// The same window kinds as the ranking: provider seconds first, then names.
-fn kind(w: &Value) -> Option<String> {
+pub(crate) fn kind(w: &Value) -> Option<String> {
     Some(match w["limit_window_seconds"].as_u64() {
         Some(604800) => "weekly".into(),
         Some(18000) => "session".into(),
@@ -157,14 +157,26 @@ fn windows(row: &Value, now: i64) -> Vec<Value> {
                 _ => None,
             });
             let reset = w["reset_at"].as_i64();
-            let mut bar = mark(used, reset, length, now);
+            let mut bar = mark(used, period(reset, length, w["spend_at"].as_i64(), now), now);
             bar["name"] = json!(label(&kind, length));
             bar["resetAt"] = json!(reset.filter(|r| *r > now));
+            if let Some(why) = w["spend_why"].as_str() {
+                bar["note"] = json!(unspent(why));
+            }
             bar
         })
         .collect();
     out.sort_by_key(|w| w["periodSeconds"].as_u64().unwrap_or(u64::MAX));
     out
+}
+
+/// Why a held reset is not spent (`limit_resets::held::Unspent`), for its owner.
+fn unspent(why: &str) -> &'static str {
+    match why {
+        "off" => "Сброс сгорит: автосброс лимитов выключен",
+        "sign_in" => "Сброс сгорит: вход в аккаунт не работает",
+        _ => "Сброс сгорит",
+    }
 }
 
 fn closed(row: &Value) -> bool {
@@ -321,10 +333,11 @@ pub fn week_period(limit: &Value) -> Option<u64> {
 
 /// The weekly mark of every account in a cached limit, for «Кому раздавать дела».
 pub fn with_account_marks(limit: &mut Value, now: i64) {
-    let period = week_period(limit);
+    let length = week_period(limit);
     for account in limit["accounts"].as_object_mut().into_iter().flat_map(|a| a.values_mut()) {
         if let Some(left) = account["weekLeft"].as_f64() {
-            account["weekMark"] = mark(100. - left, account["weekReset"].as_i64(), period, now);
+            let whole = period(account["weekReset"].as_i64(), length, account["weekSpendAt"].as_i64(), now);
+            account["weekMark"] = mark(100. - left, whole, now);
         }
     }
 }

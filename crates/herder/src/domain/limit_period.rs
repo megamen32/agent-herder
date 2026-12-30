@@ -1,7 +1,9 @@
 //! How much of a limit's period has passed: the thin mark on a limit bar.
 //!
 //! Pure: the clock is the argument `now` (unix seconds). No forecast from the
-//! current speed: only the share of time passed beside the share used.
+//! current speed: only the share of time passed beside the share used. The
+//! period ends at the next reset, the provider's or a held free reset herder
+//! spends before it.
 use serde_json::{Value, json};
 
 pub const SESSION_SECONDS: u64 = 5 * 3600;
@@ -45,25 +47,41 @@ pub fn same_week<'a>(reset: i64, names: impl IntoIterator<Item = (&'a str, i64)>
         .map(|(_, name)| name)
 }
 
-/// Share of the period passed, 0..=1. A reset in the past, a missing reset or
-/// an unknown length gives None.
-pub fn passed_share(reset_at: Option<i64>, length_seconds: Option<u64>, now: i64) -> Option<f64> {
-    let (reset, length) = (reset_at?, length_seconds.filter(|l| *l > 0)? as f64);
-    if reset <= now {
-        return None;
-    }
-    let left = (reset - now) as f64;
-    Some((1. - left / length).clamp(0., 1.))
+/// The stretch the mark runs along: from the last reset to the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Period {
+    pub start: i64,
+    /// The next reset: the provider's, or a held one spent before it.
+    pub end: i64,
+    /// The window's length when nothing cuts it.
+    pub length: u64,
+    /// A held free reset ends the period before the provider's reset.
+    pub cut: bool,
+}
+
+/// `spend_at`: when a held free reset will be spent. It ends the period when
+/// that is before `reset_at`; a spend that is due already waits at the end of
+/// the bar until it happens. None: the period ended, or its length is unknown.
+pub fn period(reset_at: Option<i64>, length_seconds: Option<u64>, spend_at: Option<i64>, now: i64) -> Option<Period> {
+    let reset = reset_at.filter(|reset| *reset > now)?;
+    let length = length_seconds.filter(|l| *l > 0)?;
+    let spend = spend_at.map(|at| at.clamp(now, reset)).filter(|at| *at < reset);
+    Some(Period { start: (reset - length as i64).min(now), end: spend.unwrap_or(reset), length, cut: spend.is_some() })
+}
+
+/// Share of the period passed, 0..=1.
+pub fn passed_share(period: Period, now: i64) -> f64 {
+    let total = period.end - period.start;
+    if total <= 0 { 1. } else { ((now - period.start) as f64 / total as f64).clamp(0., 1.) }
 }
 
 /// Share of time passed minus share used, in points of 100. Positive: use is
 /// behind the time (room to spare); negative: use is ahead of the time.
-pub fn behind(used_percent: f64, reset_at: Option<i64>, length_seconds: Option<u64>, now: i64) -> Option<f64> {
-    used_percent
-        .is_finite()
-        .then_some(())
-        .and_then(|_| passed_share(reset_at, length_seconds, now))
-        .map(|share| share * 100. - used_percent)
+pub fn behind(used_percent: f64, period: Option<Period>, now: i64) -> Option<f64> {
+    if !used_percent.is_finite() {
+        return None;
+    }
+    period.map(|p| passed_share(p, now) * 100. - used_percent)
 }
 
 /// Colour of a bar: red from 95 % used, amber when use is ahead of the time
@@ -87,18 +105,43 @@ fn hours_minutes(seconds: u64) -> String {
     }
 }
 
+const MONTHS: [&str; 12] =
+    ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+/// Moscow time, as the owner reads it.
+const MSK: i64 = 3 * 3600;
+
+/// «2 дн 3 ч»; under a day hours and minutes.
+fn days_hours(seconds: i64) -> String {
+    match (seconds / 86400, seconds % 86400 / 3600) {
+        (0, _) => hours_minutes(seconds.max(0) as u64),
+        (days, 0) => format!("{days} дн"),
+        (days, hours) => format!("{days} дн {hours} ч"),
+    }
+}
+
 /// «Сейчас: 7-й день из 7» for periods of whole days, else
-/// «Сейчас: 1 ч 55 мин из 5 ч».
-pub fn caption(reset_at: Option<i64>, length_seconds: Option<u64>, now: i64) -> Option<String> {
-    passed_share(reset_at, length_seconds, now)?;
-    let length = length_seconds?;
+/// «Сейчас: 1 ч 55 мин из 5 ч». A period a held reset cuts names the day that
+/// reset comes: «Сейчас: 2 дн 3 ч из 6 дн 14 ч · сброс 6 января, сгорает».
+pub fn caption(period: Option<Period>, now: i64) -> Option<String> {
+    let period = period?;
     // Whole seconds, not a float share: 1 h 55 min must not read 1 h 54 min.
-    let passed = length.saturating_sub((reset_at? - now) as u64);
-    Some(if length >= 2 * 86400 && length % 86400 == 0 {
-        let days = length / 86400;
+    let total = period.end - period.start;
+    let passed = (now - period.start).clamp(0, total.max(0));
+    if period.cut {
+        let reset = chrono::DateTime::from_timestamp(period.end + MSK, 0)?;
+        return Some(format!(
+            "Сейчас: {} из {} · сброс {} {}, сгорает",
+            days_hours(passed),
+            days_hours(total),
+            reset.day(),
+            MONTHS[reset.month0() as usize]
+        ));
+    }
+    Some(if period.length >= 2 * 86400 && period.length % 86400 == 0 {
+        let days = period.length / 86400;
         format!("Сейчас: {}-й день из {days}", (passed / 86400 + 1).min(days))
     } else {
-        format!("Сейчас: {} из {}", hours_minutes(passed), hours_minutes(length))
+        format!("Сейчас: {} из {}", hours_minutes(passed as u64), hours_minutes(period.length))
     })
 }
 
@@ -117,16 +160,17 @@ fn round1(v: f64) -> f64 {
 
 /// Everything a limit bar shows beside its fill: the passed share, the
 /// colour, the caption under the mark and the words for a screen reader.
-pub fn mark(used_percent: f64, reset_at: Option<i64>, length_seconds: Option<u64>, now: i64) -> Value {
+pub fn mark(used_percent: f64, period: Option<Period>, now: i64) -> Value {
     let used = used_percent.clamp(0., 100.);
-    let passed = passed_share(reset_at, length_seconds, now).map(|s| round1(s * 100.));
-    let gap = behind(used, reset_at, length_seconds, now).map(round1);
-    let caption = caption(reset_at, length_seconds, now);
+    let passed = period.map(|p| round1(passed_share(p, now) * 100.));
+    let gap = behind(used, period, now).map(round1);
+    let caption = caption(period, now);
+    let length = period.map(|p| p.length);
     let aria = passed.zip(caption.as_ref()).map(|(p, c)| {
-        format!("Прошло {p:.0} % {}. {c}", period_genitive(length_seconds))
+        format!("Прошло {p:.0} % {}. {c}", period_genitive(length))
     });
-    json!({"usedPercent":round1(used),"periodSeconds":length_seconds,"passedPercent":passed,
-        "behind":gap,"tone":tone(used, gap),"caption":caption,"aria":aria})
+    json!({"usedPercent":round1(used),"periodSeconds":length,"passedPercent":passed,"behind":gap,
+        "tone":tone(used, gap),"caption":caption,"aria":aria,"endAt":period.map(|p| p.end)})
 }
 
 /// Adds `period_seconds` and `passed_percent` to one window of a plan reading.
@@ -135,7 +179,8 @@ pub fn annotate_window(window: &mut Value, now: i64) {
         return;
     }
     let length = window_length(window);
-    let passed = passed_share(window["reset_at"].as_i64(), length, now).map(|s| round1(s * 100.));
+    let passed = period(window["reset_at"].as_i64(), length, window["spend_at"].as_i64(), now)
+        .map(|p| round1(passed_share(p, now) * 100.));
     window["period_seconds"] = json!(length);
     window["passed_percent"] = json!(passed);
 }
@@ -184,7 +229,7 @@ mod tests {
             (50., Some(NOW + day), Some(0), None),
             (f64::NAN, Some(NOW + day), Some(WEEK_SECONDS), None),
         ] {
-            let got = behind(used, reset, length, NOW);
+            let got = behind(used, period(reset, length, None, NOW), NOW);
             match (got, expected) {
                 (Some(g), Some(e)) => assert!((g - e).abs() < 0.001, "{used} {reset:?} {length:?}: {g} != {e}"),
                 (g, e) => assert_eq!(g, e, "{used} {reset:?} {length:?}"),
@@ -218,7 +263,7 @@ mod tests {
             (NOW + 3 * 3600, SESSION_SECONDS, Some("Сейчас: 2 ч из 5 ч")),
             (NOW - 5, SESSION_SECONDS, None),
         ] {
-            assert_eq!(caption(Some(reset), Some(length), NOW).as_deref(), expected);
+            assert_eq!(caption(period(Some(reset), Some(length), None, NOW), NOW).as_deref(), expected);
         }
         for (used, gap, expected) in [
             (50., Some(43.), "neutral"),
@@ -229,12 +274,28 @@ mod tests {
         ] {
             assert_eq!(tone(used, gap), expected);
         }
-        let m = mark(50., Some(NOW + 43200), Some(WEEK_SECONDS), NOW);
+        let m = mark(50., period(Some(NOW + 43200), Some(WEEK_SECONDS), None, NOW), NOW);
         assert_eq!(m["passedPercent"], 92.9);
         assert_eq!(m["tone"], "neutral");
         assert_eq!(m["aria"], "Прошло 93 % недели. Сейчас: 7-й день из 7");
-        let unknown = mark(50., None, Some(WEEK_SECONDS), NOW);
+        let unknown = mark(50., period(None, Some(WEEK_SECONDS), None, NOW), NOW);
         assert!(unknown["passedPercent"].is_null() && unknown["caption"].is_null());
+    }
+
+    #[test]
+    fn a_held_reset_ends_the_period_when_it_is_spent() {
+        let day = 86400;
+        let held = period(Some(NOW + 6 * day), Some(WEEK_SECONDS), Some(NOW + 2 * day), NOW).unwrap();
+        assert_eq!((held.start, held.end, held.cut), (NOW - day, NOW + 2 * day, true));
+        for (now, expected) in [(NOW, 33.3), (NOW + 2 * day - 1, 100.), (NOW + 2 * day, 100.)] {
+            assert!((round1(passed_share(held, now) * 100.) - expected).abs() < 0.05, "{now}");
+        }
+        assert_eq!(caption(Some(held), NOW).as_deref(), Some("Сейчас: 1 дн из 3 дн · сброс 17 января, сгорает"));
+        // A spend after the provider's reset changes nothing; one that is due already waits at the end.
+        let late = period(Some(NOW + 6 * day), Some(WEEK_SECONDS), Some(NOW + 9 * day), NOW).unwrap();
+        assert_eq!((late.end, late.cut), (NOW + 6 * day, false));
+        let due = period(Some(NOW + 6 * day), Some(WEEK_SECONDS), Some(NOW - 600), NOW).unwrap();
+        assert_eq!((due.end, passed_share(due, NOW)), (NOW, 1.));
     }
 
     #[test]

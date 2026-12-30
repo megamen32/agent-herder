@@ -303,7 +303,7 @@ const OWNERS_RESERVE: f64 = 70.;
 /// Where a subscription stands (`pick::Standing`) after an item that costs
 /// `item` percent of a plan of size 1. Without the cost or the size: as it is now.
 fn standing(limit: &serde_json::Value, item: Option<f64>, plan: Option<f64>, now: i64) -> pick::Standing {
-    use crate::domain::limit_period::behind;
+    use crate::domain::limit_period::{behind, period};
     let thousandths = |value: f64| (value * 1000.).round() as i64;
     let size = ["weekSize", "windowSize"].iter().find_map(|field| limit[field].as_f64()).filter(|size| *size > 0.);
     let large = -thousandths(size.or(plan).unwrap_or(0.));
@@ -312,9 +312,18 @@ fn standing(limit: &serde_json::Value, item: Option<f64>, plan: Option<f64>, now
     let kept = limit["sessionUsed"].as_f64().is_some_and(|used| used >= OWNERS_RESERVE)
         && limit["sessionReset"].as_i64().is_none_or(|reset| reset > now);
     let used = |left: f64, size: &serde_json::Value| 100. - left / size.as_f64().unwrap_or(1.).max(f64::MIN_POSITIVE);
+    // A held reset (`weekSpendAt`, `spendAt`) ends the period the mark runs along.
     let lag = match limit["weekLeft"].as_f64() {
-        Some(week) => behind(used(week, &limit["weekSize"]), limit["weekReset"].as_i64(), super::limit_board::week_period(limit), now),
-        None => behind(used(left, &limit["windowSize"]), limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), now),
+        Some(week) => behind(
+            used(week, &limit["weekSize"]),
+            period(limit["weekReset"].as_i64(), super::limit_board::week_period(limit), limit["weekSpendAt"].as_i64(), now),
+            now,
+        ),
+        None => behind(
+            used(left, &limit["windowSize"]),
+            period(limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), limit["spendAt"].as_i64(), now),
+            now,
+        ),
     };
     let cost = item.zip(size).map_or(0., |(item, size)| item / size);
     (false, kept, lag.is_none(), thousandths(lag.map_or(0., |lag| cost - lag)), large)
@@ -523,6 +532,9 @@ mod tests {
             ("all past the mark", json!({"claude":week(0.1, 20., 1.),"gpt":week(0.1, 60., 1.),"other":week(0.1, 11., 1.)}), ["Astra","Opus","Other"]),
             // Both 10 points behind, with different speeds: the owner's order.
             ("tie", json!({"claude":week(0.5, 40., 1.),"gpt":week(0.25, 15., 1.)}), ["Astra","Opus","Other"]),
+            // The tie, but a held reset ends Claude's week halfway through what is left: 2 of 3 days gone.
+            ("a held reset cuts the week", json!({"claude":with(week(0.5, 40., 1.), "weekSpendAt", json!(NOW + 151_200)),
+                "gpt":week(0.25, 15., 1.)}), ["Opus","Astra","Other"]),
         ] {
             let ordered = ranked(set.clone(), &limits, NOW, |_, _| None);
             assert_eq!(for_item(&ordered, "p", Size::L), ["first",order[0],order[1],order[2],"last"], "{case}");

@@ -4,9 +4,10 @@
 //! settings and `now` are arguments; `read` is the only effect.
 use super::{
     journal::{Account, Journal},
-    plan::Unit,
+    plan::{self, Unit},
     settings::Settings,
 };
+use crate::{adapters::quota_providers::model_plan, application::coordination::limit_board};
 use serde_json::{Value, json};
 
 /// Why a held reset stays unspent.
@@ -32,17 +33,108 @@ pub fn read() -> (Journal, Settings) {
     (journal, settings)
 }
 
+/// Whether a reset refills a window of this kind. `full`: any window.
+fn refills(reset: &str, kind: &str) -> bool {
+    match reset {
+        "full" => true,
+        "weekly" | "model" => kind == "weekly",
+        "session" => kind == "session",
+        _ => false,
+    }
+}
+
+/// A sign-in that is gone lets nothing be spent; other failures may pass.
+fn sign_in_gone(account: &Account) -> bool {
+    account.failure.as_deref().is_some_and(|why| matches!(why, "login_missing" | "login_expired" | "login_required" | "auth"))
+}
+
 /// The reset of account `id` that herder spends next among those refilling a
-/// window of `kind`: the unit, and why it is not spent (`None`: it is).
-/// None: no such reset is held.
-pub fn next(_journal: &Journal, _id: &str, _settings: &Settings, _kind: &str, _now: i64) -> Option<(Unit, Option<Unspent>)> {
-    None
+/// window of `kind`: the unit, and why it is not spent (`None`: it will be).
+/// None: no such reset is held any more.
+pub fn next(journal: &Journal, id: &str, settings: &Settings, kind: &str, now: i64) -> Option<(Unit, Option<Unspent>)> {
+    let account = journal.accounts.get(id)?;
+    let unit = plan::units(id, &account.resets, settings.lead_ms)
+        .into_iter()
+        .filter(|unit| unit.expires_ms > now && refills(&unit.reset.window, kind))
+        .find(|unit| !journal.claims.get(&unit.key).is_some_and(|claim| claim.state.settled()))?;
+    let unspent =
+        if !settings.enabled { Some(Unspent::Off) } else if sign_in_gone(account) { Some(Unspent::SignIn) } else { None };
+    Some((unit, unspent))
+}
+
+/// The same account under another prefix: `zai-<hash>` and `key-<hash>`.
+fn same_key(a: &str, b: &str) -> bool {
+    match (a.split_once('-'), b.split_once('-')) {
+        (Some((_, a)), Some((_, b))) => !a.is_empty() && a == b,
+        _ => false,
+    }
+}
+
+fn measured(row: &Value) -> bool {
+    row["windows"].as_array().is_some_and(|w| !w.is_empty())
 }
 
 /// Notes on the windows of the plan readings what a held reset changes:
 /// `spend_at` (unix seconds) when herder spends one before the window refills
-/// by itself, `spend_why` while one is held that will not be spent.
-pub fn attach(_plans: &mut Value, _journal: &Journal, _settings: &Settings, _now: i64) {}
+/// by itself, `spend_why` while one is held that will not be spent; notes
+/// that no longer hold are removed. A journal account is found by its id, by
+/// its key under another prefix, or as the one account holding a reset beside
+/// the one account that was read.
+pub fn attach(plans: &mut Value, journal: &Journal, settings: &Settings, now: i64) {
+    for plan in plans.as_array_mut().into_iter().flatten() {
+        let Some(provider) = plan["provider"].as_str().map(str::to_owned) else { continue };
+        let accounts: Vec<&str> = journal
+            .accounts
+            .iter()
+            .filter(|(_, account)| model_plan(&format!("{}/x", account.provider)) == provider)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let holding: Vec<&str> = accounts.iter().copied().filter(|id| !journal.accounts[*id].resets.is_empty()).collect();
+        // `read`: how many of the rows were measured. The one account that was
+        // read, when it is the only one, holds the resets of the one that holds any.
+        let note = |row: &mut Value, read: usize| {
+            let id = row["backend_id"].as_str().unwrap_or(provider.as_str());
+            let known = accounts
+                .iter()
+                .copied()
+                .find(|known| known == id || same_key(known, id))
+                .or_else(|| (read == 1 && measured(row) && holding.len() == 1).then(|| holding[0]));
+            // What an earlier look noted may no longer hold.
+            for w in row["windows"].as_array_mut().into_iter().flatten() {
+                if let Some(object) = w.as_object_mut() {
+                    object.remove("spend_at");
+                    object.remove("spend_why");
+                }
+            }
+            let Some(known) = known else { return };
+            for w in row["windows"].as_array_mut().into_iter().flatten() {
+                let Some(kind) = limit_board::kind(w) else { continue };
+                let Some((unit, unspent)) = next(journal, known, settings, &kind, now * 1000) else { continue };
+                // A spend after the window refilled by itself changes nothing here.
+                if w["reset_at"].as_i64().is_some_and(|reset| unit.due_ms >= reset * 1000) {
+                    continue;
+                }
+                let (field, value) = match unspent {
+                    Some(why) => ("spend_why", json!(why.code())),
+                    None => ("spend_at", json!(unit.due_ms / 1000)),
+                };
+                if let Some(object) = w.as_object_mut() {
+                    object.insert(field.into(), value);
+                }
+            }
+        };
+        let own = measured(plan);
+        let rows = plan["accounts"].as_array_mut().filter(|rows| !rows.is_empty() && (!own || rows.iter().any(measured)));
+        let Some(rows) = rows else {
+            note(plan, 1);
+            continue;
+        };
+        let read = rows.iter().filter(|row| measured(row)).count();
+        for row in rows {
+            note(row, read);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
