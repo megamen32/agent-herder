@@ -4,22 +4,22 @@
 
 /// The tags a harness wraps its own text in. A wrapper that carries a person's
 /// words, like `<wake>`, is not one of them.
-const BLOCKS: [&str; 7] = [
+const BLOCKS: [&str; 6] = [
     "system-reminder",
     "system-note",
     "environment_context",
     "user_instructions",
-    "INSTRUCTIONS",
     "session-context",
     "task-notification",
 ];
-/// The line Codex puts above an instructions block.
+/// The line Codex puts above an instructions block. `<INSTRUCTIONS>` is a name
+/// people write too, so only the block under this line is the harness's.
 const AGENTS_HEADING: &str = "# AGENTS.md instructions";
 
 /// The message without the harness's own blocks. A block that is not closed
 /// stays: better to index too much than to lose what a person wrote.
 pub(super) fn own_talk(text: &str) -> String {
-    let mut talk = text.to_owned();
+    let mut talk = without_agents_block(text);
     for tag in BLOCKS {
         let (open, close) = (format!("<{tag}"), format!("</{tag}"));
         let mut from = 0;
@@ -39,11 +39,32 @@ pub(super) fn own_talk(text: &str) -> String {
             from = start;
         }
     }
-    let talk: Vec<&str> = talk
-        .lines()
-        .filter(|line| !line.starts_with(AGENTS_HEADING))
-        .collect();
-    talk.join("\n").trim().to_owned()
+    talk.trim().to_owned()
+}
+
+/// The text without the heading and the block right under it.
+fn without_agents_block(text: &str) -> String {
+    let heading = text
+        .starts_with(AGENTS_HEADING)
+        .then_some(0)
+        .or_else(|| text.find(&format!("\n{AGENTS_HEADING}")).map(|at| at + 1));
+    let Some(start) = heading else {
+        return text.to_owned();
+    };
+    let under = text[start..].find('\n').map_or(text.len(), |at| start + at);
+    let block = text[under..].trim_start();
+    match block
+        .starts_with("<INSTRUCTIONS>")
+        .then(|| block.find("</INSTRUCTIONS>"))
+        .flatten()
+    {
+        Some(end) => format!(
+            "{}{}",
+            &text[..start],
+            &block[end + "</INSTRUCTIONS>".len()..]
+        ),
+        None => text.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -67,6 +88,12 @@ mod tests {
         let wake = "<wake reason=\"mention\">\n<message from=\"human\">Настройка хранится в файле</message>\n<system-note>internal</system-note>\n</wake>";
         let talk = own_talk(wake);
         assert!(talk.contains("Настройка хранится в файле") && !talk.contains("internal"));
+    }
+
+    #[test]
+    fn instructions_markup_a_person_wrote_is_kept() {
+        let asked = "What does this config mean?\n<INSTRUCTIONS>\nuse port 80\n</INSTRUCTIONS>";
+        assert_eq!(own_talk(asked), asked);
     }
 
     #[test]
