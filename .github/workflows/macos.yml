@@ -7,7 +7,7 @@ on:
     branches: [main]
     tags: ['v[0-9]*']
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
   schedule:
     - cron: '27 3 * * *'  # daily arm64
     - cron: '47 3 * * 0'  # weekly Intel coverage
@@ -29,7 +29,7 @@ concurrency:
 jobs:
   select:
     # Ignore unrelated label events; they cannot cancel a running Mac check.
-    if: (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'full-ci') && !github.event.pull_request.draft
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'full-ci')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

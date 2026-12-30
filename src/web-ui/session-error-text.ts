@@ -18,8 +18,7 @@ export const pausesDetailPolling = (error: string | undefined): boolean => error
 const known: readonly [(error: string) => boolean, SessionOpenError][] = [ ...referenceErrors,
   [pausesDetailPolling, { reason: "Источник недоступен: чат открыт в ChatGPT",
     hint: "Пастух сейчас не может прочитать этот чат. Продолжайте в ChatGPT; история появится здесь, когда чтение восстановится. Чтобы проверить снова, выберите чат ещё раз." }],
-  [error => /not found/i.test(error), { reason: "Этого чата нет на его машине",
-    hint: "Что делать: откройте «Машины» и проверьте, что машина чата на связи, затем выберите чат ещё раз." }],
+  [error => /not found/i.test(error), { reason: "Этого чата нет на его машине", hint: "Что делать: откройте «Машины» и проверьте, что машина чата на связи, затем выберите чат ещё раз." }],
   [error => /timeout|timed out|abort/i.test(error), { reason: "Чат не ответил вовремя", hint: "Что делать: выберите чат ещё раз." }],
 ];
 

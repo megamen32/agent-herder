@@ -2,7 +2,7 @@ name: V1 core native package
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'deploy/fleet/build-v1-core.py'
       - 'deploy/fleet/test-build-v1-core.py'

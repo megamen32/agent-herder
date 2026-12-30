@@ -8,7 +8,7 @@ on:
   # always reports and can be a required check. The relevance
   # decision is scripts/browser-fixture-needed.py, a pure function of the changed files.
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
   workflow_dispatch:
   schedule:
     - cron: '17 2 * * *'
@@ -26,8 +26,8 @@ jobs:
   native-recovery-browser:
     # The required check of main. One machine on purpose: when GitHub's queue is long, every extra job waits for a
     # machine again. The three lanes run at once (tests/native/browser_fixture_lanes.sh).
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     name: Browser fixture and ChatGPT recovery
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:

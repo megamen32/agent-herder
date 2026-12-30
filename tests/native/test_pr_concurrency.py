@@ -1,8 +1,6 @@
-"""A pull request takes runners only for what somebody waits for: its newest commit, and no draft."""
+"""A newer commit of a pull request ends the checks of the older one, so they do not hold runners."""
 import re
 from pathlib import Path
-
-import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 
@@ -35,29 +33,21 @@ def test_every_pr_workflow_cancels_its_older_runs():
     assert [name for name in on_pr if not cancels_older_pr_runs(texts[name])] == []
 
 
-def runs_for_drafts(text: str) -> list[str]:
-    """Pure: the jobs that a draft would start, and the events missing to end its checks and to begin them again."""
-    flow = yaml.safe_load(text)
-    types = (flow[True]["pull_request"] or {}).get("types", [])
-    missing = [kind for kind in ("ready_for_review", "converted_to_draft") if kind not in types]
-    def starts(job: dict) -> bool:
-        rule = str(job.get("if", ""))
-        after_skipped = "needs" in job and "cancelled()" not in rule and "always()" not in rule
-        never_on_pr = re.search(r"event_name (== 'push'|!= 'pull_request' &&)", rule)
-        return not (after_skipped or never_on_pr or "!github.event.pull_request.draft" in rule)
-    return missing + [name for name, job in flow["jobs"].items() if starts(job)]
+def jobs_of_a_draft(text: str) -> list[str]:
+    """Pure: the first jobs of a PR workflow (those that need no other) that start although the PR is a draft."""
+    jobs = re.split(r"^  (?=[\w-]+:\n)", text.split("\njobs:\n", 1)[1], flags=re.M)[1:]
+    conditions = {job.split(":", 1)[0]: re.search(r"^    if: (.+)$", job, re.M) for job in jobs if "\n    needs:" not in job}
+    never = ("pull_request.draft", "event_name == 'push'", "github.event_name != 'pull_request' &&", "(github.event_name != 'pull_request' || contains(")
+    return [name for name, found in conditions.items() if not found or not any(part in found[1] for part in never)]
 
 
-def test_draft_rule():
-    flow = "on:\n  pull_request:\n    types: [%s]\njobs:\n  a:\n    if: %s\n  b:\n    needs: a\n"
-    kinds = "opened, ready_for_review, converted_to_draft"
-    assert runs_for_drafts(flow % (kinds, "x && !github.event.pull_request.draft")) == []
-    assert runs_for_drafts(flow % (kinds, "x")) == ["a"]
-    assert runs_for_drafts(flow % (kinds, "github.event_name == 'push'")) == []
-    assert runs_for_drafts(flow % ("opened", "x && !github.event.pull_request.draft")) == ["ready_for_review", "converted_to_draft"]
-
-
-def test_a_draft_takes_no_runner():
+def test_a_draft_takes_one_machine_until_it_is_ready():
+    # 30.12: a PR that had never been compiled waited in a queue of over an hour and took places from the others.
+    assert jobs_of_a_draft("on:\njobs:\n  a:\n    runs-on: x\n  b:\n    needs: a\n") == ["a"]
     texts = {path.name: path.read_text() for path in WORKFLOWS.glob("*.yml")}
-    on_pr = {name: text for name, text in texts.items() if re.search(r"^  pull_request:", text, re.M)}
-    assert {name: found for name, text in on_pr.items() if (found := runs_for_drafts(text))} == {}
+    on_pr = {name: text for name, text in texts.items() if re.search(r"^  pull_request:\n    types:", text, re.M)}
+    assert len(on_pr) == 5
+    assert {name: jobs_of_a_draft(text) for name, text in on_pr.items() if jobs_of_a_draft(text)} == {"fleet-session.yml": ["rust-fast"]}
+    # Its matrix has one part for a draft: compile and unit tests of the changed crates.
+    assert """&& '["draft"]' ||""" in on_pr["fleet-session.yml"]
+    assert [name for name, text in on_pr.items() if "ready_for_review" not in text] == []

@@ -13,6 +13,11 @@ src/web-ui/settings/owner-notices-section.tsx
 # Browser-only «Вход в Claude» card (React presentation). Profile state, the sign-in
 # process, link parsing and code delivery stay in Rust (adapters/claude/signin).
 src/web-ui/claude-signin-panel.tsx
+# Reading a session reference of an alarm's link, and the run graph in the chat: presentation only, the lookup and
+# the graph itself stay in Rust.
+src/web-ui/session-reference.tsx
+src/web-ui/workflow-api.tsx
+src/web-ui/workflow-chat.tsx
 *.lock
 *lock.json
 *lock.yaml
