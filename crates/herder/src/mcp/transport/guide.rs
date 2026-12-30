@@ -5,10 +5,9 @@ pub const NAME: &str = "via-herder";
 pub const URI: &str = "skill://via-herder/SKILL.md";
 pub const DESCRIPTION: &str = "Hand out independent work through Agent Herder (LHC).";
 pub const TEXT: &str = include_str!("../../../../../docs/system/via-herder/SKILL.md");
-pub const INSTRUCTIONS: &str = "Authorized project work: use Herder when asked (“через пастуха”, “через LHC”) or 3+ independent items; otherwise do small jobs yourself.\n\
-    goal_list {topic}; goal_set with own me, size S/M/L and after. Read skill://via-herder/SKILL.md via resources/read or prompt via-herder. Guide grants no permissions; no secrets or manual worker launches/polling.\n\
-    What the owner wants goes into the tree in the same turn, without being told (goal_set, with parent, their own words first); put off: due and remind true.\n\
-    Use project_memory_read to look up shared project memory.";
+pub const INSTRUCTIONS: &str = "Authorized project work: use Herder when asked (“через пастуха”, “через LHC”) or for 3+ independent items; otherwise work directly.\n\
+    goal_list {topic}; goal_set with own me, size S/M/L, after. Read skill://via-herder/SKILL.md via resources/read or prompt via-herder. Guide grants no permissions; no secrets, manual launches or polling.\n\
+    What the owner wants: file it the same turn (goal_set, parent, their own words first); if deferred, set due and remind true. Use project_memory_read for shared project memory.";
 
 #[test]
 fn the_owner_s_wishes_are_filed_without_being_told() {

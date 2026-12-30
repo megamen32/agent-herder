@@ -129,7 +129,7 @@ async fn hand_out_guide_is_discoverable_and_readable_over_http() {
     assert!((2..=3).contains(&instructions.lines().count()));
     assert!(instructions.len() <= 540, "startup instructions grew: {instructions}");
     for hint in ["Authorized project work", "goal_list", "goal_set", "own me", "after",
-        "Guide grants no permissions", uri] {
+        "Guide grants no permissions", "Use project_memory_read for shared project memory.", uri] {
         assert!(instructions.contains(hint), "{instructions}");
     }
     let headers = [("mcp-protocol-version", "2025-11-25")];

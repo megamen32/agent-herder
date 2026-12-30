@@ -1,7 +1,7 @@
 //! Reversible, local installation. The entire journal is published before
 //! the first edit. Each file can then be at either its before or after value.
 use super::{PROFILES, home};
-use crate::application::coordination::memory_files;
+use crate::{adapters::opencode::memory_brief, application::coordination::memory_files};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -12,9 +12,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-
-const PLUGIN: &str = include_str!("../../../../../../integrations/opencode/memory-brief.js");
-const PLUGIN_NAME: &str = "agent-herder-memory-brief.js";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Snapshot {
@@ -188,7 +185,7 @@ fn executable() -> io::Result<PathBuf> {
     env::current_exe()
 }
 
-fn plan(home: &Path, opencode: &Path, memory: &Path, herder: &Path) -> io::Result<Vec<Edit>> {
+fn plan(home: &Path, config_home: &Path, memory: &Path, herder: &Path) -> io::Result<Vec<Edit>> {
     let mut edits = Vec::new();
     for profile in PROFILES {
         let path = home.join(profile).join("settings.json");
@@ -209,11 +206,8 @@ fn plan(home: &Path, opencode: &Path, memory: &Path, herder: &Path) -> io::Resul
             });
         }
     }
-    let path = opencode.join("plugins").join(PLUGIN_NAME);
-    let text = format!(
-        "const installedHerderBinary = {};\n{PLUGIN}",
-        serde_json::to_string(utf8(herder)?)?
-    );
+    let path = memory_brief::path(config_home);
+    let text = memory_brief::source(utf8(herder)?, utf8(memory)?)?;
     match read(&path)? {
         None => edits.push(Edit {
             path,
@@ -275,7 +269,7 @@ pub(super) fn run(undo: bool, out: &mut impl Write) -> io::Result<()> {
                 .map_or_else(|| home.join(".config"), PathBuf::from);
             let edits = plan(
                 &home,
-                &absolute(&config)?.join("opencode"),
+                &absolute(&config)?,
                 &absolute(&memory_files::root()?)?,
                 &executable()?,
             )?;
@@ -317,6 +311,39 @@ pub(super) fn run(undo: bool, out: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_path_helpers_check_the_parent_and_utf8() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        assert_eq!(
+            parent(Path::new("/profile/settings.json")),
+            Path::new("/profile")
+        );
+        assert_eq!(utf8(Path::new("/память")).unwrap(), "/память");
+        assert!(utf8(Path::new(OsStr::from_bytes(b"/bad/\xff"))).is_err());
+    }
+
+    #[test]
+    fn edit_states_follow_the_direction_with_or_without_an_original() {
+        let after = Snapshot {
+            text: "installed".into(),
+            mode: 0o600,
+        };
+        let before = Snapshot {
+            text: "original".into(),
+            mode: 0o644,
+        };
+        for original in [None, Some(before)] {
+            let edit = Edit {
+                path: "/profile/settings.json".into(),
+                before: original,
+                after: after.clone(),
+            };
+            assert_eq!(edit.states(false), (edit.before.as_ref(), Some(&after)));
+            assert_eq!(edit.states(true), (Some(&after), edit.before.as_ref()));
+        }
+    }
 
     #[test]
     fn adds_only_the_requested_setting() {

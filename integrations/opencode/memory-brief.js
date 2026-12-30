@@ -3,13 +3,18 @@ import { execFile } from 'node:child_process';
 
 const timeout = 2000;
 const maxBuffer = 32 * 1024;
-// `memory install` prepends the absolute path of the deployed Herder binary.
+// `memory install` prepends the deployed binary and the shared memory root.
 const binary = typeof installedHerderBinary === 'string' ? installedHerderBinary : 'herder-http';
+
+const memoryRoot = typeof installedMemoryRoot === 'string' ? installedMemoryRoot : undefined;
 
 function runBrief(cwd) {
   return new Promise((resolve) => {
     const child = execFile(binary, ['memory', 'brief', '--cwd', cwd], {
       cwd,
+      env: memoryRoot === undefined
+        ? process.env
+        : { ...process.env, AGENT_HERDER_MEMORY_DIR: memoryRoot },
       maxBuffer,
       killSignal: 'SIGKILL',
       windowsHide: true,
