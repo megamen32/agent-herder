@@ -68,7 +68,7 @@ impl OwnerCoordination {
     }
 
     /// Reads files, also those of other harnesses, so it runs off the server's own thread.
-    async fn mailbox(&self, identity: &ConnectionIdentity, name: &str, args: Value) -> Option<CallToolResult> {
+    async fn mailbox(&self, identity: &ConnectionIdentity, name: &str, mut args: Value) -> Option<CallToolResult> {
         let Caller::Principal(principal) = identity.caller() else {
             return Some(refused("unauthorized"));
         };
@@ -88,9 +88,10 @@ impl OwnerCoordination {
             let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
             context.session = session;
             context.mark = mark;
-            // A project that bans accounts or models holds letters to a banned or unknown recipient. A border
-            // that cannot be asked stops no mail: the journal says so.
-            let border = mail_border::ask(&channels, &name, &mut args).unwrap_or_else(|error| {
+            // A project that bans accounts or models holds what its agent sends to a member on a banned
+            // or unknown account or model: its own letters, and herder's letters about an item it changes.
+            // A border that cannot be asked stops no mail: the log says so.
+            let border = mail_border::ask(&channels, &name, &mut args, &context).unwrap_or_else(|error| {
                 herder::qlog!("mail border could not be asked, the call goes on: {error}");
                 None
             });

@@ -3,7 +3,8 @@
 //! written and asks for the owner's words.
 use super::*;
 use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
-use herder::application::coordination::{channel::fold, worker_models};
+use herder::application::coordination::channel::{GoalState, Task, fold};
+use herder::application::coordination::worker_models;
 
 /// `films` bans the maha account and Claude models; `free` bans nothing.
 fn settings() -> Value {
@@ -42,7 +43,7 @@ fn mail(settings: Value) -> Mail {
 fn call(store: &ChannelStore, name: &str, args: Value) -> Value {
     let coordinator = OwnerCoordination {
         jobs: None,
-        registry: DependencyRegistry::new(),
+        registry: Arc::new(DependencyRegistry::new()),
         store: None,
         channels: Some(store.clone()),
         local_host: "test".into(),
@@ -61,9 +62,27 @@ fn letter(to: &str) -> Value {
     json!({"topic": "films", "me": "worker", "text": "the list is ready", "to": [to], "cwd": "/srv/films/src", "nonce": "n1"})
 }
 
-fn posts(store: &ChannelStore, from: &str) -> Vec<String> {
-    let path = store.topic_path("films").unwrap();
+fn posts_in(store: &ChannelStore, topic: &str, from: &str) -> Vec<String> {
+    let path = store.topic_path(topic).unwrap();
     fold(&std::fs::read_to_string(path).unwrap()).posts.into_iter().filter(|post| post.from == from).map(|post| post.text).collect()
+}
+
+fn posts(store: &ChannelStore, from: &str) -> Vec<String> {
+    posts_in(store, "films", from)
+}
+
+/// A call made past the border, as herder itself writes.
+fn direct(store: &ChannelStore, name: &str, args: Value) -> Value {
+    mailbox::call(store, name, args, &mailbox::Context::now("test".into()).unwrap()).unwrap()
+}
+
+fn journal(store: &ChannelStore) -> Vec<Value> {
+    let Ok(log) = std::fs::read_to_string(store.root().join("mail-border.jsonl")) else { return vec![] };
+    log.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn item_of(store: &ChannelStore, id: &str) -> Task {
+    fold(&std::fs::read_to_string(store.topic_path("films").unwrap()).unwrap()).tasks[id].clone()
 }
 
 #[test]
@@ -140,21 +159,32 @@ fn a_to_that_reaches_no_member_now_is_left_for_whoever_joins_later() {
     assert_eq!(posts(&mail.store, "worker").len(), 1);
 }
 
-/// A reply with an empty `to` wakes only the author of the letter it answers, so he is judged;
-/// named beside others, the author gets nothing of it and is not.
+/// A letter that names nobody lies open to everyone else in the topic: it is held while one of them may
+/// not read it, and named once, as the whole topic. Named beside others, the author of the letter it
+/// answers gets nothing of it and is not judged alone.
 #[test]
-fn a_reply_that_names_nobody_wakes_only_its_author_so_he_is_judged() {
+fn a_letter_that_names_nobody_is_judged_by_everyone_who_can_read_it() {
     let mail = mail(settings());
-    let asked = json!({"topic": "films", "me": "stranger", "text": "is the list ready?"});
-    mailbox::call(&mail.store, "mailbox_post", asked, &mailbox::Context::now("test".into()).unwrap()).unwrap();
+    direct(&mail.store, "mailbox_post", json!({"topic": "films", "me": "stranger", "text": "is the list ready?"}));
     let written = fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap()).posts;
     let mut reply = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "text": "yes", "replyTo": written[0].seq});
     let answer = call(&mail.store, "mailbox_post", reply.clone());
-    assert_eq!((answer["code"].as_str(), answer["refused"][0]["to"].as_str()), (Some("owner_consent_needed"), Some("stranger")), "{answer}");
+    assert_eq!((answer["code"].as_str(), answer["refused"][0]["to"].as_str()), (Some("owner_consent_needed"), Some("*films")), "{answer}");
+    let reason = answer["refused"][0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("a letter that names nobody can be read by all 4 members of films: 2 on an account or model your projects do not take, 1 of an account or model herder does not know"), "{reason}");
     assert!(posts(&mail.store, "worker").is_empty());
+    let rows = journal(&mail.store);
+    assert_eq!(rows.len(), 1, "one row for the whole topic: {rows:?}");
+    assert_eq!((rows[0]["member"].as_str(), rows[0]["unknownMembers"].clone(), rows[0]["missing"].clone()), (Some("*films"), json!(1), json!(["account", "model"])), "{rows:?}");
     reply["to"] = json!(["astra-pro100"]);
-    assert_ne!(call(&mail.store, "mailbox_post", reply)["code"], "owner_consent_needed");
-    assert_eq!(posts(&mail.store, "worker").len(), 1);
+    assert_ne!(call(&mail.store, "mailbox_post", reply.clone())["code"], "owner_consent_needed");
+    reply.as_object_mut().unwrap().remove("to");
+    reply["ownerSaid"] = json!("можно");
+    let sent = call(&mail.store, "mailbox_post", reply);
+    assert_ne!(sent["code"], "owner_consent_needed", "{sent}");
+    let written = posts(&mail.store, "worker");
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert!(written[1].starts_with("The owner said: «можно»\nyes"), "{written:?}");
 }
 
 #[test]
@@ -187,28 +217,94 @@ fn a_project_without_bans_is_unchanged_and_the_switch_needs_no_restart() {
     assert_eq!(answer["code"], "owner_consent_needed", "switched back on while herder runs: {answer}");
 }
 
+/// Herder's letter to the assignee is the caller's writing too: with a held reader nothing of the item changes.
 #[test]
 fn an_item_for_an_assignee_on_a_forbidden_account_asks_as_well() {
     let mail = mail(settings());
     let item = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "state": "open", "text": "cut the trailer", "check": "it is cut", "assignee": "astra-maha"});
     let refused = call(&mail.store, "goal_set", item.clone());
-    assert_eq!(refused["code"], "owner_consent_needed", "{refused}");
-    let path = mail.store.topic_path("films").unwrap();
-    assert!(fold(&std::fs::read_to_string(path).unwrap()).tasks.is_empty(), "the item was filed all the same");
+    assert_eq!((refused["code"].as_str(), refused["refused"][0]["to"].as_str(), refused["effect"].as_str()), (Some("owner_consent_needed"), Some("astra-maha"), Some("none")), "{refused}");
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.starts_with("owner_consent_needed: nothing is changed, since herder would write to astra-maha: project films does not take gpt maha."), "{message}");
+    assert!(fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap()).tasks.is_empty(), "the item was filed all the same");
+    assert!(journal(&mail.store).is_empty(), "known and banned is nothing to repair");
     let mut with_owner = item;
     with_owner["ownerSaid"] = json!("можно");
     let answer = call(&mail.store, "goal_set", with_owner);
     assert_ne!(answer["code"], "owner_consent_needed", "{answer}");
+    assert_eq!(answer["asked"], "astra-maha", "{answer}");
+    let task = item_of(&mail.store, answer["task"]["id"].as_str().unwrap());
+    assert_eq!(task.goal.text, "The owner said: «можно»\ncut the trailer", "the owner's words stay with the item");
 }
 
+/// A role of the project names whoever holds it.
 #[test]
 fn an_item_for_a_role_assignee_in_a_project_is_judged() {
     let mail = mail(settings());
-    let item = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "state": "open", "text": "cut the trailer", "check": "it is cut", "assignee": "worker@films"});
+    direct(&mail.store, "mailbox_join", json!({"topic": "films", "me": "astra-maha", "role": "cutter", "about": "cuts"}));
+    let item = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "state": "open", "text": "cut the trailer", "check": "it is cut", "assignee": "cutter@films"});
     let refused = call(&mail.store, "goal_set", item);
-    assert_eq!(refused["code"], "owner_consent_needed", "{refused}");
-    let path = mail.store.topic_path("films").unwrap();
-    assert!(fold(&std::fs::read_to_string(path).unwrap()).tasks.is_empty(), "the item was filed all the same");
+    assert_eq!((refused["code"].as_str(), refused["refused"][0]["to"].as_str()), (Some("owner_consent_needed"), Some("astra-maha")), "{refused}");
+    assert!(refused["message"].as_str().unwrap().starts_with("owner_consent_needed: nothing is changed, since herder would write to astra-maha"), "{refused}");
+    assert!(fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap()).tasks.is_empty(), "the item was filed all the same");
+}
+
+/// Herder's news to those who follow an item is held with the change that makes it.
+#[test]
+fn news_to_the_followers_of_an_item_is_held_with_the_change() {
+    let mail = mail(settings());
+    let filed = direct(&mail.store, "goal_set", json!({"topic": "films", "me": "astra-pro100", "state": "open", "text": "cut the trailer", "check": "it is cut"}));
+    let id = filed["task"]["id"].as_str().unwrap().to_owned();
+    direct(&mail.store, "goal_set", json!({"topic": "films", "me": "stranger", "id": id, "follow": true}));
+    let taken = call(&mail.store, "goal_set", json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "id": id, "state": "active", "assignee": "worker"}));
+    assert_ne!(taken["code"], "owner_consent_needed", "{taken}");
+    let closed = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "id": id, "state": "done", "note": "the trailer is cut"});
+    let held = call(&mail.store, "goal_set", closed.clone());
+    assert_eq!((held["code"].as_str(), held["refused"][0]["to"].as_str()), (Some("owner_consent_needed"), Some("stranger")), "{held}");
+    assert_eq!(item_of(&mail.store, &id).goal.state, GoalState::Active, "the item was closed all the same");
+    assert_eq!(journal(&mail.store)[0]["tool"], "goal_set");
+    let mut with_owner = closed;
+    with_owner["ownerSaid"] = json!("можно");
+    let answer = call(&mail.store, "goal_set", with_owner);
+    assert_ne!(answer["code"], "owner_consent_needed", "{answer}");
+    assert_eq!(answer["told"], json!(["stranger"]), "{answer}");
+    let task = item_of(&mail.store, &id);
+    assert_eq!(task.goal.state, GoalState::Done);
+    assert_eq!(task.goal.text, "cut the trailer", "the item keeps its words");
+    assert!(task.goal.note.as_deref().unwrap().starts_with("The owner said: «можно»\nthe trailer is cut"), "{:?}", task.goal.note);
+    let posts = fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap()).posts;
+    let news: Vec<&str> = posts.iter().filter(|post| post.to.iter().any(|to| to == "stranger")).map(|post| post.text.as_str()).collect();
+    assert!(news.iter().any(|text| text.contains("\nworker says: The owner said: «можно»\nthe trailer is cut")), "{news:?}");
+}
+
+/// Herder's own hand-out jobs are outside the border on both sides: what they file goes out, and they get letters.
+#[test]
+fn herders_hand_out_jobs_are_outside_the_border() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({"topic": "films", "me": "herder-hands-job-1"}));
+    let item = json!({"topic": "films", "me": "herder-hands-job-1", "cwd": "/srv/films/src", "state": "open", "text": "cut the trailer", "check": "it is cut", "assignee": "stranger"});
+    let answer = call(&mail.store, "goal_set", item);
+    assert_ne!(answer["code"], "owner_consent_needed", "{answer}");
+    assert_eq!(answer["asked"], "stranger", "{answer}");
+    let sent = call(&mail.store, "mailbox_post", letter("herder-hands-job-1"));
+    assert_ne!(sent["code"], "owner_consent_needed", "{sent}");
+    assert_eq!(posts(&mail.store, "worker"), ["the list is ready"]);
+}
+
+/// Working in a project shows in its topic as well as in its folder: an open item there holds what the
+/// member writes elsewhere, and a dropped one holds no more.
+#[test]
+fn an_open_item_in_a_banned_project_holds_the_members_letters_from_any_folder() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "stranger", "session": "claude-web:session_1"}));
+    let filed = direct(&mail.store, "goal_set", json!({"topic": "films", "me": "worker", "state": "open", "text": "cut the trailer", "check": "it is cut"}));
+    let mut letter = json!({"topic": "free", "me": "worker", "text": "the list is ready", "to": ["stranger"]});
+    let held = call(&mail.store, "mailbox_post", letter.clone());
+    assert_eq!((held["code"].as_str(), held["refused"][0]["to"].as_str()), (Some("owner_consent_needed"), Some("stranger")), "{held}");
+    assert!(posts_in(&mail.store, "free", "worker").is_empty());
+    direct(&mail.store, "goal_set", json!({"topic": "films", "me": "worker", "id": filed["task"]["id"], "state": "cancelled"}));
+    assert_ne!(call(&mail.store, "mailbox_post", letter)["code"], "owner_consent_needed");
+    assert_eq!(posts_in(&mail.store, "free", "worker"), ["the list is ready"]);
 }
 
 #[test]
