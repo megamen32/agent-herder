@@ -60,7 +60,8 @@ pub(super) fn opencode(path: &Path, look: &Look) -> Result<Vec<Opened>> {
     let has = |table: &str| db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1", [table], |row| row.get::<_, i64>(0));
     let mut opened = Vec::new();
     let mut read = false;
-    for (table, kinds) in [("session_part", "'tool'"), ("session_message", "'tool','shell'")] {
+    // Tools lay inside assistant messages before they became rows of session_part; both kinds of chat are there.
+    for (table, kinds) in [("session_part", "'tool'"), ("session_message", "'tool','shell','assistant'")] {
         if has(table)? == 0 {
             continue;
         }
@@ -76,16 +77,19 @@ pub(super) fn opencode(path: &Path, look: &Look) -> Result<Vec<Opened>> {
             let (chat, at): (String, i64) = (row.get(0)?, row.get(1)?);
             let (body, folder, kind): (String, Option<String>, String) = (row.get(2)?, row.get(3)?, row.get(4)?);
             let Ok(body) = serde_json::from_str::<Value>(&body) else { continue };
-            opened.extend(look.opened(opencode_call(&kind, &body), &format!("opencode:{chat}"), folder.as_deref(), at));
+            let chat = format!("opencode:{chat}");
+            opened.extend(opencode_calls(&kind, &body).into_iter().flat_map(|call| look.opened(call, &chat, folder.as_deref(), at)));
         }
     }
     if read { Ok(opened) } else { Err("no OpenCode tool tables".into()) }
 }
 
-fn opencode_call<'a>(kind: &str, body: &'a Value) -> (&'a str, &'a Value) {
+fn opencode_calls<'a>(kind: &str, body: &'a Value) -> Vec<(&'a str, &'a Value)> {
+    let tool = |body: &'a Value| (body["name"].as_str().or(body["tool"].as_str()).unwrap_or_default(), &body["state"]["input"]);
     match kind {
-        "shell" => ("shell", &body["command"]),
-        _ => (body["name"].as_str().or(body["tool"].as_str()).unwrap_or_default(), &body["state"]["input"]),
+        "shell" => vec![("shell", &body["command"])],
+        "assistant" => body["content"].as_array().into_iter().flatten().filter(|part| part["type"] == "tool").map(tool).collect(),
+        _ => vec![tool(body)],
     }
 }
 

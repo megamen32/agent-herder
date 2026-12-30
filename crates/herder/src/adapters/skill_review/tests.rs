@@ -35,6 +35,8 @@ fn opencode(home: &Path) {
     };
     add("session_part", "new", "tool", json!({"name": "skill", "state": {"input": {"id": "alpha"}, "output": "/skills/beta/SKILL.md"}}));
     add("session_message", "old", "shell", json!({"command": "cat /skills/alpha/SKILL.md", "output": "ignored"}));
+    let nested = json!({"type": "tool", "name": "skill", "state": {"input": {"id": "alpha"}, "output": "/skills/beta/SKILL.md"}});
+    add("session_message", "nested", "assistant", json!({"content": [{"type": "text", "text": "/skills/beta/SKILL.md"}, nested]}));
     add("session_message", "old", "assistant", json!({"text": "instructions mention /skills/beta/SKILL.md"}));
 }
 
@@ -53,8 +55,8 @@ fn both_journals_are_read_and_only_calls_count() {
     codex(home.path());
     opencode(home.path());
     let report = report(home.path());
-    assert_eq!(report["read"], json!({"opencode": 2, "codex": 1, "skippedReviews": 0, "failed": []}));
-    assert_eq!(report["kept"], json!([{"name": "alpha", "reason": "Открывали, 2 чата"}, {"name": "beta", "reason": "Открывали, 1 чат"}]));
+    assert_eq!(report["read"], json!({"opencode": 3, "codex": 1, "skippedReviews": 0, "failed": []}));
+    assert_eq!(report["kept"], json!([{"name": "alpha", "reason": "Открывали, 3 чата"}, {"name": "beta", "reason": "Открывали, 1 чат"}]));
 }
 
 #[test]
