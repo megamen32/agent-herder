@@ -125,7 +125,7 @@ where
         let mut page = ask("session_messages", json!({})).await?["page"].take();
         let mut last = None;
         if !page["next_cursor"].is_null() {
-            last = ask("session_last_assistant", json!({})).await.and_then(|said| Some(said["text"].as_str()?.to_owned()));
+            last = ask("session_messages", json!({"last_assistant": true})).await.and_then(|said| Some(said["text"].as_str()?.to_owned()));
             for _ in 1..PAGES {
                 let cursor = page["next_cursor"].take();
                 if cursor.is_null() || !is_over(&status, listen.woken_at_ms) {

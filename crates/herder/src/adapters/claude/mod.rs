@@ -4,6 +4,7 @@
 mod channels;
 pub mod inventory;
 pub(crate) mod login;
+pub mod signin;
 pub(super) mod native;
 mod own_limit;
 pub mod native_questions;

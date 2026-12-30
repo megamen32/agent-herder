@@ -23,6 +23,9 @@ mod flat_rows_internal;
 mod flat_rows_retired;
 #[path = "catalog/routing.rs"]
 mod routing;
+#[path = "catalog/joins.rs"]
+mod joins;
+pub use joins::{JOINS, Join, Switch, joined};
 #[allow(dead_code)]
 #[path = "catalog/domain_schema.rs"]
 mod domain_schema;

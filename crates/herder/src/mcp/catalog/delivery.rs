@@ -44,7 +44,11 @@ pub(super) fn delivery_schema(mut schema: serde_json::Value) -> serde_json::Valu
 pub struct JobList {
     #[serde(rename = "instance_ref", skip_serializing_if = "Option::is_none")]
     pub instance_ref: Option<String>,
+    /// Newest jobs to answer (default 20, at most 500).
     pub limit: Option<u32>,
+    /// true: whole jobs with results and metadata; otherwise short summary rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
