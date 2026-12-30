@@ -255,7 +255,7 @@ export default async function main() {
   const file = (id: string, fields: Record<string, unknown>) => herder("goal_set", { topic, me, id, state: "open", ...fields });
   let started = 0, everywhere: Item[] | null = null; // the big list is read only when a repair is due
   const repair = async (p: Pull, why: string) => {
-    const other = taken(p, everywhere ??= (await herder("goal_list", {})).tasks);
+    const other = taken(p, everywhere ??= (await herder("goal_list", { brief: false })).tasks);
     if (other) { (waiting["another item repairs it"] ??= []).push(keyOf(p)); return; }
     const key = keyOf(p), check = `${urlOf(p)} can be merged: no conflict, checks green, no unanswered P0/P1 remark. Or it is closed with a reason.`;
     const idle = useless(items.find(item => item.id === itemOf(p)));

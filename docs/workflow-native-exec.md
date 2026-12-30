@@ -27,7 +27,9 @@ The existing `workflow_save`, `workflow_run`, `workflow_status` and
 `workflow_cancel` tools are the public interface; there is no separate public
 exec MCP tool. Native workflows can run without a `WorkflowHost` or an AI
 session binding when the trusted owner launcher supplies a native executor.
-The generic `job_get`, `job_cancel` and `job_list` entry points enforce the same
+The generic job entry points (`workflow_status` and `workflow_cancel` with
+`job_id`, `workflow_runs` with `jobs: true`; formerly `job_get`, `job_cancel`
+and `job_list`) enforce the same
 native owner and current-policy checks. Listings omit inaccessible runs before
 applying their limit. Legacy workflows without native capability keep their
 existing same-principal access across owner profiles.

@@ -220,16 +220,17 @@ impl Waker {
     {
         let context = Context::now("wake".into())?;
         let now_ms = context.now_ms;
-        let kept = self.kept.len();
+        let (kept, held) = (self.kept.len(), self.held.len());
         self.kept.retain(|_, ask_at| *ask_at > now_ms);
-        let full = full || self.rescan || !self.pending.is_empty() || self.kept.len() < kept;
+        // A wake that was held is asked about again, though its topic is as it was.
+        self.held.retain(|_, ask_at| *ask_at > now_ms);
+        let full = full || self.rescan || !self.pending.is_empty() || self.kept.len() < kept || self.held.len() < held;
         let due = tokio::task::block_in_place(|| self.scan.due(store, now_ms, full))?;
         self.rescan = false;
         self.pending.retain(|(topic, member), _| {
             due.iter()
                 .any(|d| d.topic == *topic && d.wake.member == *member)
         });
-        self.held.retain(|_, ask_at| *ask_at > now_ms);
         let mut busy: HashSet<String> =
             self.sending.values().map(|sending| sending.due.wake.session.clone()).collect();
         let pending = |due: &TopicWake| self.pending.get(&id(due)).copied();
@@ -252,7 +253,7 @@ impl Waker {
             // goes at once only into a turn that runs anyway.
             let tries = self.tries.clone().filter(|_| (finished || !due.wake.asks.is_empty()) && refusals == 0);
             let news = !due.wake.to_judge().is_empty();
-            let waits = due.wake.waits.or(tries.as_ref().map(|_| Waits { since_ms: now_ms, news }));
+            let waits = due.wake.waits.or(tries.as_ref().map(|_| Waits { since_ms: now_ms, news, gathered_ms: None }));
             // Of a finished session it does not matter whether it is cold.
             let held = self.holds.as_ref().zip(waits.filter(|_| !finished)).map(|(holds, waits)| holds(session.clone(), waits));
             let taken = self.taken.as_ref().map(|taken| taken(session));
@@ -317,7 +318,7 @@ impl Waker {
         }
         let Ended::Tried(outcome) = outcome else {
             herder::qlog!("mailbox wake held topic={} member={} up_to={}", id.0, id.1, due.wake.up_to);
-            self.held.insert(id, now_ms.saturating_add(mailbox_cold::RECHECK_MS));
+            self.held.insert(id, now_ms.saturating_add(due.wake.waits.as_ref().map_or(mailbox_cold::RECHECK_MS, mailbox_cold::recheck_ms)));
             return Ok(true);
         };
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
