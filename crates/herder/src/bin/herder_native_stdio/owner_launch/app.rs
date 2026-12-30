@@ -41,13 +41,15 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            if let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::CodexListForPanel{..}|catalog::HumanRequest::CodexAnswerForPanel{..})) = request {
+            if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::CodexQuestion)
+                && let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::CodexListForPanel{..}|catalog::HumanRequest::CodexAnswerForPanel{..})) = request {
                 return Some(match self.codex_question(identity,op) {
                     Ok(value)=>rmcp::model::CallToolResult::structured(value),
                     Err(code)=>rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":code})),
                 });
             }
-            if let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::Get { .. } | catalog::HumanRequest::ListForPanel { .. } | catalog::HumanRequest::DeliverKeptForPanel { .. } | catalog::HumanRequest::AnswerForPanel { .. })) = request
+            if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::HumanRequest)
+                && let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::Get { .. } | catalog::HumanRequest::ListForPanel { .. } | catalog::HumanRequest::DeliverKeptForPanel { .. } | catalog::HumanRequest::AnswerForPanel { .. })) = request
             {
                 return Some(
                     super::super::owner_opencode::human_request::call(
@@ -85,7 +87,9 @@ impl ApplicationPort for OwnerApp {
                     }
                 }
             }
-            if let catalog::Request::Wait(catalog::Wait::Register {
+            if matches!(routing::early(request.diagnostic_group(), &request),
+                routing::EarlyRoute::WaitProcess | routing::EarlyRoute::WaitAutomation)
+                && let catalog::Request::Wait(catalog::Wait::Register {
                 session_ref,
                 request_key,
                 kind,
@@ -104,18 +108,10 @@ impl ApplicationPort for OwnerApp {
                 }
                 return self.waits.call(identity, automation).await;
             }
-            if matches!(
-                &request,
-                catalog::Request::Workflow(_) | catalog::Request::Block(_)
-            ) {
+            if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::Workflow) {
                 return self.workflows.call(identity, request).await;
             }
-            if matches!(
-                &request,
-                catalog::Request::JobList(_)
-                    | catalog::Request::JobGet(_)
-                    | catalog::Request::JobCancel(_)
-            ) {
+            if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::Jobs) {
                 if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal)
                 {
                     return Some(rmcp::model::CallToolResult::structured_error(
@@ -167,7 +163,8 @@ impl ApplicationPort for OwnerApp {
                     )),
                 };
             }
-            if let catalog::Request::Session(
+            if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::Archive)
+                && let catalog::Request::Session(
                 catalog::Session::Archive {
                     session_ref,
                     request_key,
@@ -229,133 +226,26 @@ impl ApplicationPort for OwnerApp {
                     ),
                 });
             }
-            if let Some(result) = self.models.call(identity, &request, &self.policy).await {
+            if matches!(routing::specialized(routing::SpecializedStage::Models, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
+                && let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
-            if let Some(result) = self.extensions(identity, &request).await {
+            if matches!(routing::specialized(routing::SpecializedStage::Extensions, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
+                && let Some(result) = self.extensions(identity, &request).await {
                 return Some(result);
             }
-            if let catalog::Request::Export(catalog::Export::Export {
-                session_ref,
-                format,
-                options,
-            }) = &request
-            {
-                use rmcp::model::CallToolResult;
-                use serde_json::json;
-                let exported = (|| {
-                    super::super::transcript_archive::validate(options)?;
-                    if options
-                        .host_id
-                        .as_deref()
-                        .is_some_and(|host| host != self.instance.node.0)
-                    {
-                        return Err("owner_profile_mismatch");
-                    }
-                    let (canonical, address, _) = super::super::owner_reads::authorize_reference(
-                        identity,
-                        &self.policy,
-                        &self.instance,
-                        session_ref,
-                    )?;
-                    if *format == catalog::ExportFormat::Common {
-                        return Err("unsupported_format");
-                    }
-                    let index_revision = super::super::owner_reads::observation_revision(
-                        identity,
-                        &self.policy,
-                        &canonical,
-                    )
-                    .ok();
-                    let thread = self
-                        .interrupt
-                        .create
-                        .native_control()
-                        .read_snapshot_thread(&address)
-                        .map_err(|_| "owner_read_unavailable")?;
-                    let path =
-                        std::path::Path::new(thread["path"].as_str().ok_or("rollout_unavailable")?);
-                    let bytes = super::super::transcript_archive::rollout(
-                        &self.code_home,
-                        path,
-                        &address.native_session_id,
-                    )
-                    .map_err(|_| "rollout_unavailable")?;
-                    let status = match thread["status"]["type"].as_str() {
-                        Some("active")
-                            if thread["status"]["activeFlags"].as_array().is_some_and(
-                                |flags| {
-                                    flags.iter().any(|v| {
-                                        v == "waitingOnApproval" || v == "waitingOnUserInput"
-                                    })
-                                },
-                            ) =>
-                        {
-                            "needs_input"
-                        }
-                        Some("active") => "running",
-                        Some("idle") => "idle",
-                        Some("systemError") if options.observation_only => "failed",
-                        Some("systemError") => "stopped",
-                        _ => "unknown",
-                    };
-                    let raw = json!({"lineage":super::super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
-                    let mut result = super::super::transcript_archive::Archive {
-                        workspace: &self.workspace,
-                        harness: &self.policy.harness,
-                        host: &self.instance.node.0,
-                        id: &address.native_session_id,
-                        session_ref: &canonical.0,
-                    }
-                    .save(&bytes, &raw, status, options)?;
-                    if !options.observation_only && let Some(expected) = &index_revision {
-                        super::super::owner_reads::observe_transcript_at(identity, &self.policy, &canonical, &bytes, true, expected);
-                    }
-                    if options.observation_only {
-                        result["ownerCwd"] = thread["cwd"].clone();
-                    }
-                    Ok(result)
-                })();
-                return Some(match exported {
-                    Ok(value) if value.get("code").is_some() => {
-                        CallToolResult::structured_error(value)
-                    }
-                    Ok(mut value) if options.observation_only => {
-                        let saved = value["provider"].as_str().map(str::to_owned);
-                        let cwd = value
-                            .as_object_mut()
-                            .and_then(|v| v.remove("ownerCwd"))
-                            .and_then(|v| v.as_str().map(std::path::PathBuf::from))
-                            .unwrap_or_else(|| self.workspace.clone());
-                        let model = value["model"].as_str().unwrap_or("");
-                        let (provider, origin) = self
-                            .quota_config
-                            .route(saved.clone(), cwd)
-                            .await
-                            .unwrap_or_else(|| {
-                                (
-                                    saved
-                                        .filter(|p| !profiles::BUILTIN_PROVIDERS.contains(&p.as_str()))
-                                        .unwrap_or_default(),
-                                    None,
-                                )
-                            });
-                        value["interfaceQuota"] = herder::application::interface_quota::snapshot(
-                            &provider,
-                            model,
-                            origin,
-                            Some(self.code_home.clone()),
-                        )
-                        .await;
-                        CallToolResult::structured(value)
-                    }
-                    Ok(value) => CallToolResult::structured(value),
-                    Err(code) => CallToolResult::structured_error(
-                        json!({"code":code,"host":self.instance.node.0}),
-                    ),
-                });
+            if matches!(
+                routing::specialized(
+                    routing::SpecializedStage::Export,
+                    request.diagnostic_group(),
+                    &request
+                ),
+                routing::SpecializedRoute::Handle
+            ) {
+                return self.export_call(identity, &request).await;
             }
-            if let Some(result) = super::super::owner_reads::native_search(
+            if matches!(routing::specialized(routing::SpecializedStage::NativeSearch, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
+                && let Some(result) = super::super::owner_reads::native_search(
                 identity,
                 &request,
                 &self.policy,
@@ -388,7 +278,8 @@ impl ApplicationPort for OwnerApp {
             ) {
                 return Some(result);
             }
-            if let Some(result) = super::super::owner_reads::codex_registered_list(
+            if matches!(routing::specialized(routing::SpecializedStage::RegisteredList, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
+                && let Some(result) = super::super::owner_reads::codex_registered_list(
                 identity,
                 self.authority.caller_session(),
                 &request,
@@ -397,7 +288,8 @@ impl ApplicationPort for OwnerApp {
             ) {
                 return Some(result);
             }
-            if let catalog::Request::Sessions(catalog::Sessions::Inventory {
+            if matches!(routing::specialized(routing::SpecializedStage::Inventory, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
+                && let catalog::Request::Sessions(catalog::Sessions::Inventory {
                 node_ref,
                 instance_ref,
                 cwd,
@@ -421,7 +313,8 @@ impl ApplicationPort for OwnerApp {
                     *archived,
                 ));
             }
-            if let Some(result) = self.policy.discover_instance(
+            if matches!(routing::specialized(routing::SpecializedStage::Discovery, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
+                && let Some(result) = self.policy.discover_instance(
                 identity,
                 &request,
                 Some(&herder::adapters::codex::control::declared_capabilities()),
@@ -429,7 +322,8 @@ impl ApplicationPort for OwnerApp {
             ) {
                 return Some(result);
             }
-            if let Some(result) = super::super::owner_registration::call(
+            if matches!(routing::specialized(routing::SpecializedStage::Registration, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
+                && let Some(result) = super::super::owner_registration::call(
                 identity,
                 &request,
                 self.interrupt.as_ref(),
@@ -440,10 +334,11 @@ impl ApplicationPort for OwnerApp {
             ) {
                 return Some(result);
             }
-            if matches!(&request, catalog::Request::Create(_)) {
+            if matches!(routing::specialized(routing::SpecializedStage::Create, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle) {
                 return self.create.call(identity, request).await;
             }
-            if let catalog::Request::Deliver(operation) = request {
+            if matches!(routing::specialized(routing::SpecializedStage::Deliver, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
+                && let catalog::Request::Deliver(operation) = request {
                 return super::super::owner_opencode::deliver_to_owner(
                     identity,
                     operation,
@@ -454,7 +349,8 @@ impl ApplicationPort for OwnerApp {
                 )
                 .await;
             }
-            if let Some(pilot) = &self.autopilot {
+            if matches!(routing::specialized(routing::SpecializedStage::Autopilot, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle) {
+                if let Some(pilot) = &self.autopilot {
                 if let Some(result) = pilot.call(identity, request.clone()).await {
                     return Some(result);
                 }
@@ -468,6 +364,7 @@ impl ApplicationPort for OwnerApp {
                 return Some(rmcp::model::CallToolResult::structured_error(
                     serde_json::json!({"code":"autopilot_not_configured","effect":"none"}),
                 ));
+                }
             }
             if let Some(mut result) = call_waits_and_process(
                 identity,
@@ -503,7 +400,7 @@ impl ApplicationPort for OwnerApp {
                 }
                 return Some(result);
             }
-            if matches!(&request, catalog::Request::Resource(_)) {
+            if matches!(routing::final_route(request.diagnostic_group(), &request), routing::FinalRoute::Resource) {
                 return match &self.resources {
                     Some(resources) => resources.call(identity, request).await,
                     None => Some(rmcp::model::CallToolResult::structured_error(
@@ -511,14 +408,16 @@ impl ApplicationPort for OwnerApp {
                     )),
                 };
             }
-            let session = match &request {
-                catalog::Request::Session(catalog::Session::Messages { session_ref, .. })
-                | catalog::Request::Configure(catalog::Configure::SetSession {
-                    session_ref, ..
-                })
-                | catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. }) => {
-                    SessionRef(session_ref.clone())
-                }
+            let session = match routing::final_route(request.diagnostic_group(), &request) {
+                routing::FinalRoute::ScopedMessages
+                | routing::FinalRoute::ScopedConfigure
+                | routing::FinalRoute::ScopedStop => match &request {
+                    catalog::Request::Session(catalog::Session::Messages { session_ref, .. })
+                    | catalog::Request::Configure(catalog::Configure::SetSession { session_ref, .. })
+                    | catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. }) =>
+                        SessionRef(session_ref.clone()),
+                    _ => unreachable!("pure route matches request shape"),
+                },
                 _ => return None,
             };
             let Caller::Principal(principal) = identity.caller() else {
@@ -601,51 +500,5 @@ impl ApplicationPort for OwnerApp {
                 _ => None,
             }
         })
-    }
-}
-
-
-impl OwnerApp {
-    fn codex_question(&self,identity:&ConnectionIdentity,op:catalog::HumanRequest)->Result<Value,&'static str> {
-        use catalog::HumanRequest::*;
-        use serde_json::json;
-        let Caller::Principal(principal)=identity.caller() else {return Err("unauthorized");};
-        let (instance_ref,host_id,harness)=match &op {
-            CodexListForPanel{instance_ref,host_id,harness}|CodexAnswerForPanel{instance_ref,host_id,harness,..}=>(instance_ref,host_id,harness),
-            _=>return Err("unsupported"),
-        };
-        if principal.id!=self.policy.principal || instance_ref!=&self.instance.instance_id ||
-            host_id!=&self.instance.node.0 || harness!=&self.policy.harness || harness!=profiles::THREAD_OWNER {return Err("unauthorized");}
-        let control=self.interrupt.create.native_control();
-        match op {
-            CodexListForPanel{host_id,harness,..}=>{
-                let mut questions=Vec::new();
-                for mut row in control.pending_user_input()? {
-                    let Some(thread)=row["thread_id"].as_str().map(str::to_owned) else {continue;};
-                    let Ok((_,address,_))=super::super::owner_reads::authorize_reference(identity,&self.policy,&self.instance,&thread) else {continue;};
-                    if address.instance!=self.instance || address.native_session_id!=thread {continue;}
-                    row.as_object_mut().expect("typed row").remove("thread_id");
-                    row["session"]=json!({"hostId":host_id,"harness":harness,"nativeSessionId":thread});
-                    questions.push(row);
-                }
-                Ok(json!({"questions":questions,"partial":false}))
-            }
-            CodexAnswerForPanel{session_ref,native_session_id,id,answers,..}=>{
-                let session=SessionRef(session_ref);
-                let read=self.policy.session_read_grant(&principal.id,&self.instance,&session).map_err(|_|"scope_unavailable")?.ok_or("unauthorized")?;
-                let write=self.policy.session_write_grant(&principal.id,&self.instance,&session).map_err(|_|"scope_unavailable")?.ok_or("unauthorized")?;
-                let grants=[read];
-                let (address,generation)=self.authority.resolve_session_read(identity,&grants,&session,&self.instance).map_err(|_|"unauthorized")?;
-                if address.instance!=self.instance || address.native_session_id!=native_session_id || generation!=self.policy.generation {return Err("unauthorized");}
-                self.authority.resolve_session(identity,&[write],&session,&self.instance).map_err(|_|"unauthorized")?;
-                if self.authority.human_stop_held(identity,&grants,&session,&self.instance).map_err(|_|"scope_unavailable")? {return Err("human_stop_held");}
-                match control.answer_user_input(&address,&id,&answers) {
-                    Ok(true)=>Ok(json!({"status":"resolved"})),
-                    Ok(false)|Err("codex_question_submission_unconfirmed")=>Ok(json!({"status":"submitted_unconfirmed"})),
-                    Err(code)=>Err(code),
-                }
-            }
-            _=>Err("unsupported"),
-        }
     }
 }

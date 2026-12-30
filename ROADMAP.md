@@ -131,7 +131,7 @@
 ## Разбиение файлов: остаток смешанной логики (codex control)
 
 ## Разбиение файлов: остаток смешанной логики (owner_launch)
-- **`owner_launch/app.rs` (`OwnerApp::call`, ~550 строк):** маршрутизация MCP-вызовов смешана с I/O и решениями доступа в одной `call`. Перенесено без переписывания (585 строк, в пределе 600); выделить чистые решения маршрута за прежним интерфейсом отдельным PR, зафиксировав поведение тестом.
+- **`owner_launch/app.rs` (`OwnerApp::call`):** remaining route decisions and effects still share the dispatcher; continue extracting decisions without changing check order.
 
 ## Разбиение файлов: остаток смешанной логики (project_release_bridge)
 - **`Bridge::handle`:** решения маршрута release, очереди, занятости, отключённого режима и повтора вынесены в `project_release_bridge/release_decide.rs` с таблицами тестов; эффекты оставлены на краях.
