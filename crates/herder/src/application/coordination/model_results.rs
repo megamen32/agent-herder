@@ -22,7 +22,7 @@ pub enum Said {
 }
 
 /// How the item ended in the run of an ask: hand-out goes on after a worker
-/// says done (it follows the checks of the PR and asks for repairs), so the
+/// answers (a second try, the next model, the wait for a merge), so the
 /// worker's word is not the end. A finished hand-out run returns
 /// `[{id, outcome}]`, one entry per item it worked on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,9 +52,11 @@ pub fn end_of(finals: Option<&Value>, ended: bool, item: &str) -> End {
         .flatten()
         .find(|entry| entry["id"].as_str().is_some_and(|id| id.trim().to_lowercase() == item));
     match entry.and_then(|entry| entry["outcome"].as_str()) {
+        // The checks of its PR failed, whatever the worker said.
+        Some("done") if entry.is_some_and(|entry| entry["red"] == true) => End::NotDone,
         Some("done") => End::Done,
         Some("not_done") => End::NotDone,
-        Some("lost" | "unsent" | "gone" | "quota" | "sign_in_refused") => End::Cut,
+        Some("lost" | "unsent" | "unchecked" | "broken" | "gone" | "quota" | "sign_in_refused") => End::Cut,
         _ => End::Unknown,
     }
 }
@@ -285,6 +287,16 @@ pub struct Table {
 
 pub const SPARSE_BELOW: u32 = 5;
 pub const PERCENT_FROM: u32 = 20;
+
+/// Solved at the first try, and not solved so, per model and size; a cut try says nothing.
+pub fn tried(rows: &[Row]) -> BTreeMap<(String, Size), (u32, u32)> {
+    let mut found = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.outcome != Outcome::Cut) {
+        let (solved, failed): &mut (u32, u32) = found.entry((row.model.clone(), row.size)).or_default();
+        *if row.outcome == Outcome::First { solved } else { failed } += 1;
+    }
+    found
+}
 
 fn median(mut values: Vec<f64>) -> Option<f64> {
     values.sort_by(f64::total_cmp);

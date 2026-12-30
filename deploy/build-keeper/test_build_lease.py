@@ -24,7 +24,8 @@ class Pure(unittest.TestCase):
             self.assertEqual(b.build_of_run("cargo", b.TOOLS["cargo"], line.split()), build and build.split(), line)
 
     def test_worktrees_and_runs_of_one_project_learn_together(self):
-        for folder, dot, name in [("/w/herder", None, "herder"), ("/tmp/x", "gitdir: /w/herder/.git/worktrees/x\n", "herder")]:
+        for folder, dot, name in [("/w/herder", None, "herder"), ("/tmp/x", "gitdir: /w/herder/.git/worktrees/x\n", "herder"),
+                                  ("/tmp/vpn-test2git.vXlVFj0L", None, "vpn-test2git"), ("/w/pavel.github.io", None, "pavel.github.io"), ("/w/site.example", None, "site.example")]:
             self.assertEqual(b.project(folder, dot), name)
         for line, key in [("cargo --locked test a", "p cargo test"), ("npm run build:web", "p node build:web"), ("npm test", "p node test"), ("pytest -q x", "p python")]:
             name, *args = line.split()
@@ -53,6 +54,13 @@ class Pure(unittest.TestCase):
             (small, [big], {"gb": 25, "cores": 9}, 20, "wait"), (small, [], {"gb": 5, "cores": 0}, 20, "wait"),
         ]:
             self.assertEqual(b.step(me, waiting, space, now, 600), move, (me["pid"], len(waiting), space, now))
+
+    def test_an_overloaded_disk_or_an_operator_holds_new_builds(self):
+        for stalls, before, busy in [((50, 12), False, False), ((5, 20), False, True), ((12, 5), True, True), ((5, 12), True, True), ((9, 9), True, False)]:
+            self.assertEqual(b.disk_busy(stalls, before), busy, (stalls, before))
+        self.assertEqual((b.hold(False, None), b.hold(True, "K3s heals"), "disk" in b.hold(True, None)), (None, "K3s heals", True))
+        me, room = {"pid": 1, "since": 0, "gb": 1, "cores": 1}, {"gb": 9, "cores": 9}
+        self.assertEqual([b.step(me, [], room, now, 600, "held") for now in (0, 599, 600)], ["wait", "wait", "late"])
 
     def test_only_a_short_server_costs_a_build_and_only_the_youngest(self):
         for free, stall, before, short in [(30, 0, False, False), (3, 0, False, True), (6, 0, False, False), (6, 0, True, True), (9, 0, True, False),
@@ -86,7 +94,7 @@ class Live(unittest.TestCase):
         real.chmod(0o755)
         (self.folder / "front/cargo").symlink_to(HERE / "build_lease.py")
         self.env = {**os.environ, "PATH": f"{self.folder}/front:{self.folder}/real:{os.environ['PATH']}", "BUILD_LEASE_BOOK": str(self.book),
-                    "BUILD_LEASE_HERDER": "/nowhere", "BUILD_LEASE_MEMORY": "1000"}
+                    "BUILD_LEASE_HERDER": "/nowhere", "BUILD_LEASE_MEMORY": "1000", "BUILD_LEASE_IO": "0"}
         self.env.pop(b.HELD, None)
         # The first build takes every core, so that a second one has to wait on any machine.
         self.learn("repo cargo build", 0.9 * os.cpu_count() * (1 - b.RESERVE))
@@ -144,6 +152,17 @@ class Live(unittest.TestCase):
             said = late.communicate(timeout=30)[1]
             self.assertEqual((late.returncode, answer in said), (75, True), said)
         self.assertNotIn("start test", self.lines())
+
+    def test_an_operators_hold_sends_to_ci_at_once_and_lets_the_others_begin_when_it_ends(self):
+        quiet = self.folder / "quiet"
+        quiet.write_text("K3s heals")
+        late, waits = self.start("test"), self.start("check", cwd="plain")
+        said = late.communicate(timeout=10)[1]
+        self.assertEqual((late.returncode, "K3s heals" in said, "push your branch" in said), (75, True, True), said)
+        self.assertEqual((waits.poll(), self.lines()), (None, []))
+        os.utime(quiet, (0, 0))  # forgotten by whoever held
+        waits.communicate(timeout=30)
+        self.assertEqual((waits.returncode, self.lines()), (0, ["start check", "end check"]))
 
     def test_a_killed_build_ends_and_blocks_nobody(self):
         first = self.start("build", NAP="4")

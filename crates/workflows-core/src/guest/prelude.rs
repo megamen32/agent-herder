@@ -84,8 +84,10 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   let everyUnsent = true;
   let lastBusy = false;
   const failed = () => Object.assign(new Error(lastError), guarded || everyUnsent ? {unsent:true} : {},
-    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt},
+    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried},
     refuser === undefined ? {} : {signInRefused:true, place: refuser});
+  // What each place answered last, for whoever reports the failure.
+  const tried = [];
   const legacyErrors = [];
   for (const [index, step] of route.entries()) {
     for (let attempt = 1; ; attempt++) {
@@ -120,6 +122,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           everyUnsent = everyUnsent && failure.unsent === true;
           lastBusy = failure.busy === true;
           if (failure.class === "sign_in") refuser = `${step.instance ? step.instance + "/" : ""}${step.model ?? "default"}`;
+          if (failure.action !== "retry") tried.push(`${[step.instance, step.model].filter(Boolean).join("/") || "default"}: ${lastError}`);
           if (mutating) throw new Error(lastError);
           if (guarded && failure.unsent !== true) throw new Error(lastError);
           if (failure.action === "retry") continue;
