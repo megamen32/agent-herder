@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 const WAIT_MS: u64 = 20_000;
 /// How long the host lets one block run, in seconds.
 const RUN_LIMIT_S: u64 = 3_600;
+/// The host stops a read of the checks when the runner stops waiting for it: no task outlives its read.
+const READ_LIMIT_S: u64 = WAIT_MS / 1000;
 
 /// The runtime settings, from the environment of the runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +72,8 @@ pub(crate) fn reply_of(value: &Value) -> Option<Reply> {
     Some(Reply { task, exit: out["exit_code"].as_i64(), stdout: text("stdout"), stderr: text("stderr"), running: false })
 }
 
-fn shell_args(settings: &Settings, script: &str) -> Value {
-    let mut args = json!({"cmd": script, "timeout": RUN_LIMIT_S});
+fn shell_args(settings: &Settings, script: &str, limit_s: u64) -> Value {
+    let mut args = json!({"cmd": script, "timeout": limit_s});
     if let Some(user) = &settings.run_as_user {
         args["run_as_user"] = json!(user);
     }
@@ -79,11 +81,11 @@ fn shell_args(settings: &Settings, script: &str) -> Value {
 }
 
 /// Pure: the hub code that starts `shell_exec` as a durable task, or reads the task `task`, and waits for it a while.
-pub(crate) fn hub_code(settings: &Settings, target: &Target, script: &str, task: Option<&str>) -> String {
+pub(crate) fn hub_code(settings: &Settings, target: &Target, script: &str, task: Option<&str>, limit_s: u64) -> String {
     let start = format!(
         "const t=await mcp.tasks.start({},'shell_exec',{});id=t.taskId||t.id||(t.task&&t.task.taskId);",
         json!(format!("shell:{}", target.host)),
-        shell_args(settings, script)
+        shell_args(settings, script, limit_s)
     );
     let begin = match task {
         Some(task) => format!("let id={};", json!(task)),
@@ -98,6 +100,10 @@ return {{task_id:id,out:(w&&w.result)||null}};"
 /// Runs the script of a block on its host, or reads the task that runs it. A block the host already ran is only read: the
 /// script itself keeps it to one run (`wrap::script`).
 pub(crate) async fn run(settings: &Settings, target: &Target, script: &str, task: Option<&str>) -> Result<Reply, String> {
+    run_within(settings, target, script, task, RUN_LIMIT_S).await
+}
+
+async fn run_within(settings: &Settings, target: &Target, script: &str, task: Option<&str>, limit_s: u64) -> Result<Reply, String> {
     let limited = settings.block_limit_s.map(|limit_s| wrap::limited(script, limit_s));
     let script = limited.as_deref().unwrap_or(script);
     if let Some(local) = &settings.local_shell {
@@ -105,13 +111,13 @@ pub(crate) async fn run(settings: &Settings, target: &Target, script: &str, task
     }
     let link = crate::application::fleet::relay::Relay::link();
     let relay = link.relay()?;
-    let read = relay.exec_code(hub_code(settings, target, script, task)).await;
+    let read = relay.exec_code(hub_code(settings, target, script, task, limit_s)).await;
     match read {
         Ok(value) => reply_of(&value).ok_or_else(|| "the hub's answer has no task".to_owned()),
         // A task the hub no longer knows: the same script reads the outcome on the host by the block's key.
         Err(_) if task.is_some() => {
             let value = relay
-                .call(&format!("shell:{}", target.host), "shell_exec", shell_args(settings, script))
+                .call(&format!("shell:{}", target.host), "shell_exec", shell_args(settings, script, limit_s))
                 .await
                 .map_err(str::to_owned)?;
             reply_of(&json!({"task_id": task, "out": value})).ok_or_else(|| "no reply".to_owned())
@@ -123,7 +129,9 @@ pub(crate) async fn run(settings: &Settings, target: &Target, script: &str, task
 /// Reads the head of a pull request on the host of the chat, the way its blocks run: with the `gh` of the user there, for
 /// the runner itself has no GitHub login.
 pub(crate) async fn read_checks(settings: &Settings, target: &Target, url: &str) -> Result<Value, String> {
-    reading_of(&run(settings, target, &checks::read_command(url), None).await?)
+    // shortcut: the answer of gh travels through the relay's 64 KB like the output of a block; a PR with some 200 checks
+    // is told as unreadable after five reads, never shown green — project the rollup on the host when such a PR is waited for.
+    reading_of(&run_within(settings, target, &checks::read_command(url), None, READ_LIMIT_S).await?)
 }
 
 /// Pure: the rollup out of what the host answered to `checks::read_command`.
@@ -258,10 +266,18 @@ mod tests {
     fn the_hub_code_starts_a_task_once_and_then_reads_it() {
         let settings = Settings { run_as_user: Some("u".into()), pace: Pace::default(), local_shell: None, stall_s: 60, block_limit_s: None };
         let target = Target { host: "server-100".into(), folder: "/w".into() };
-        let start = hub_code(&settings, &target, "echo 'x'", None);
+        let start = hub_code(&settings, &target, "echo 'x'", None, RUN_LIMIT_S);
         assert!(start.contains(r#"mcp.tasks.start("shell:server-100",'shell_exec',{"cmd":"echo 'x'","run_as_user":"u","timeout":3600})"#), "{start}");
-        let read = hub_code(&settings, &target, "echo 'x'", Some("t1"));
+        let read = hub_code(&settings, &target, "echo 'x'", Some("t1"), RUN_LIMIT_S);
         assert!(read.starts_with(r#"let id="t1";const w=await mcp.tasks.wait(id"#) && !read.contains("tasks.start"), "{read}");
+    }
+
+    #[test]
+    fn a_read_of_the_checks_stops_on_the_host_when_the_runner_stops_waiting() {
+        let settings = Settings { run_as_user: None, pace: Pace::default(), local_shell: None, stall_s: 60, block_limit_s: None };
+        let target = Target::default();
+        let read = hub_code(&settings, &target, "gh pr view", None, READ_LIMIT_S);
+        assert!(read.contains(r#"{"cmd":"gh pr view","timeout":20})"#) && read.contains(&format!("timeout_ms:{WAIT_MS}")), "{read}");
     }
 
     #[test]

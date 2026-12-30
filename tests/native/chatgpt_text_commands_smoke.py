@@ -136,6 +136,7 @@ def checks_scene(bins, root):
                       "read them yourself", "the chat gets the first line of the error and reads by itself")
         exact(len(lines(root / "gh-refused")), 5, "one message after five failed reads, then no more")
         exact(wait_for(lambda: status(again, session) == "idle", 30), True, "DONE ends the second chat too")
+        exact(len(world.rows("send")), before + 2, "the ask and one message, nothing more")
         diag = [line for found in home.rglob("native-diag.log") for line in found.read_text().splitlines()]
         exact(sum("cannot read the checks" in line for line in diag), 1, f"the error is logged once: {diag[-3:]}")
         exact(world.rows("unexpected"), [], "the stand receives no unexpected requests")

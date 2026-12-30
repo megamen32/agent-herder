@@ -280,9 +280,18 @@ mod tests {
     }
 
     #[test]
-    fn the_read_runs_gh_of_the_host_and_hands_it_the_pr_as_one_word() {
+    fn table_the_read_command_hands_the_pr_to_gh_as_one_word() {
         assert_eq!(read_command(URL), format!("GH_PROMPT_DISABLED=1 gh pr view '{URL}' --json {GH_FIELDS}"));
         assert_eq!(GH_FIELDS.split(',').last(), Some("statusCheckRollup"));
+        // An apostrophe in the address ends no quote.
+        assert_eq!(
+            read_command("https://github.com/a/b'/pull/1"),
+            format!("GH_PROMPT_DISABLED=1 gh pr view 'https://github.com/a/b'\\''/pull/1' --json {GH_FIELDS}")
+        );
+    }
+
+    #[test]
+    fn the_read_command_runs_gh_of_the_host_and_hands_it_the_pr_as_one_word() {
         let dir = tempfile::tempdir().unwrap();
         let gh = dir.path().join("gh");
         std::fs::write(&gh, "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$GH_PROMPT_DISABLED\" \"$1\" \"$2\" \"$3\"\n").unwrap();
