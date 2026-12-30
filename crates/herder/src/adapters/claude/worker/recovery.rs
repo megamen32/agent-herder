@@ -204,7 +204,9 @@ pub(super) fn follow(root:&Path,look:impl Fn(&Path)->io::Result<Value>+Send+'sta
         while let Ok(dir)=receive.try_recv(){
             if running(read(&dir))&&!turns.contains(&dir){turns.push(dir);}
         }
-        turns.retain(|dir|running(look(dir)));
+        // The watcher only recovers persisted running turns. Do not have it
+        // compete with the next send just to observe an already settled row.
+        turns.retain(|dir|running(read(dir)) && running(look(dir)));
         thread::sleep(std::time::Duration::from_millis(SETTLE_MS as u64));
     });
 }
@@ -220,16 +222,50 @@ pub(super) fn follow_dir(dir:&Path){
 pub(super) fn snapshot(
     resume_error: super::ResumeError, dir:&Path,question_owner:Option<&OwnerLaunchBinding>,registry:Option<&registry::Registry>,
 )->io::Result<Value>{
-    let mut row = read(dir)?;
-    if row["info"]["status"] == "running" {
-        let guard = lock(dir)?;
-        if guard.try_lock().is_ok() {
-            row = reconcile(resume_error,dir,&guard,question_owner,registry)?;
-        }
+    let guard = lock(dir)?;
+    match guard.try_lock() {
+        Ok(()) => reconcile(resume_error, dir, &guard, question_owner, registry),
+        Err(fs::TryLockError::WouldBlock) => Ok(while_owned(read(dir)?)),
+        Err(fs::TryLockError::Error(error)) => Err(error),
     }
-    Ok(row)
 }
 
+/// A terminal row is durable before the detached owner drops the same lock
+/// needed for the next send. Until then, expose the turn as still running.
+fn while_owned(mut row: Value) -> Value {
+    if row["info"]["status"] != "running" {
+        row["info"]["status"] = json!("running");
+        row["info"]["nativeLastTurn"] = row["turn"].as_str().map_or(Value::Null, |turn| {
+            json!({"turnId":turn,"status":"running"})
+        });
+        row["info"]["event"] = Value::Null;
+        row["info"]["failure"] = Value::Null;
+    }
+    row
+}
+
+#[test]
+fn held_worker_lock_defers_terminal_status_and_metadata() {
+    for (status, terminal) in [
+        ("idle", json!({"turnId":"turn","status":"completed"})),
+        ("failed", json!({"turnId":"turn","status":"failed"})),
+        ("stopped", json!({"turnId":"turn","status":"interrupted"})),
+        ("unknown", Value::Null),
+    ] {
+        let row = json!({"turn":"turn","info":{
+            "status":status,"nativeLastTurn":terminal,"event":"completed","failure":"fixture"
+        },"messages":["result"]});
+        let projected = while_owned(row);
+        assert_eq!(projected["info"], json!({
+            "status":"running","nativeLastTurn":{"turnId":"turn","status":"running"},
+            "event":null,"failure":null
+        }));
+        assert_eq!(projected["messages"], json!(["result"]));
+        assert_eq!(while_owned(projected.clone()), projected);
+    }
+    let idle = json!({"info":{"status":"idle"}});
+    assert!(while_owned(idle)["info"]["nativeLastTurn"].is_null());
+}
 
 #[cfg(target_os="linux")]
 #[cfg(test)]

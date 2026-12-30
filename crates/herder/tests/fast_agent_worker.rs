@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::{
-    fs,
+    fs::{self, File},
     io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -141,7 +141,7 @@ print('ok')
         let mut sent = Value::Null;
         if !msg.is_empty() {
             sent = rpc("sendMessage", send(id, msg));
-            assert_eq!(sent["ok"], true);
+            assert_eq!(sent["ok"], true, "{sent}");
         }
         if msg == "hold" {
             // The stop herder itself sends: only the named input is cut.
@@ -207,4 +207,70 @@ print('ok')
     )
     .unwrap();
     assert!(usage.contains("\"cacheReadInputTokens\":3"));
+}
+
+#[test]
+fn send_right_after_reported_end_is_admitted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::os::unix::fs::symlink("/bin/true", root.join("fast-agent")).unwrap();
+    let mut rpc = runner(root);
+    let info = rpc(
+        "createSession",
+        json!({"options":{"cwd":root,"name":"test"}}),
+    );
+    let id = info["id"].as_str().unwrap();
+    let key = json!({"id":id});
+    let dir = root.join("herder-workers").join(id);
+
+    // Reproduce the detached worker's last two effects independently of the
+    // scheduler: persist its completed row, but retain its actual lock file.
+    let lock_path = dir.join("lock");
+    let guard = File::create_new(&lock_path).unwrap();
+    guard.lock().unwrap();
+    let turn = "00000000-0000-0000-0000-000000000001";
+    let mut completed = info;
+    completed["nativeLastTurn"] = json!({"turnId":turn,"status":"completed"});
+    completed["event"] = json!("completed");
+    let staged = dir.join("fixture-completion");
+    fs::write(
+        &staged,
+        json!({"info":completed,"turn":turn,"messages":[]}).to_string(),
+    )
+    .unwrap();
+    fs::rename(staged, dir.join("session")).unwrap();
+
+    let draining = rpc("getSession", key.clone());
+    let held = if draining["status"] == "running" {
+        assert_eq!(
+            draining["nativeLastTurn"]["status"], "running",
+            "{draining}"
+        );
+        assert!(draining["event"].is_null(), "{draining}");
+        drop(guard);
+        assert_eq!(rpc("getSession", key), completed);
+        None
+    } else {
+        // If the runner claims it is already idle, exercise the immediate
+        // send with the barrier still held so the full refusal is reported.
+        assert_eq!(draining["status"], "idle", "{draining}");
+        Some(guard)
+    };
+    let receipt = rpc(
+        "sendMessage",
+        json!({"id":completed["id"],"options":{"message":"next","inputId":"next"}}),
+    );
+    assert_eq!(receipt["ok"], true, "status: {draining}; send: {receipt}");
+    assert!(
+        held.is_none(),
+        "completion was reported under the lock: {draining}"
+    );
+
+    // Let the admitted worker exit before removing its private session folder.
+    File::options()
+        .write(true)
+        .open(lock_path)
+        .unwrap()
+        .lock()
+        .unwrap();
 }
