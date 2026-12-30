@@ -1,7 +1,7 @@
 //! The hook process and manual migration share the installed herder binary.
 pub async fn handle(raw_args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     if raw_args.get(1).is_some_and(|flag| flag == "--hook-move") {
-        use super::{legacy::Profile, migration};
+        use super::{Profile, migration};
         let profile = match raw_args.get(2).map(String::as_str) {
             Some("codex") => Profile::Codex,
             Some("claude") => Profile::Claude,
@@ -15,11 +15,11 @@ pub async fn handle(raw_args: &[String]) -> Result<bool, Box<dyn std::error::Err
         println!("{}", migration::run(profile, undo).await?);
         return Ok(true);
     }
-    if let [_, flag] = raw_args.as_slice()
+    if let [_, flag] = raw_args
         && flag == "--hook"
     {
         let input = std::io::read_to_string(std::io::stdin().lock())?;
-        println!("{}", super::run(&input).await);
+        println!("{}", crate::application::harness_hook::run(&input).await);
         return Ok(true);
     }
     Ok(false)

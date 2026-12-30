@@ -10,7 +10,7 @@ fn adapter_identifies_events_and_keeps_context_on_a_replaced_result() {
         assert_eq!(cases.len(), EVENTS.len());
         for (input, event) in cases.iter().zip(EVENTS) {
             assert_eq!(input["hook_event_name"], *event);
-            assert_eq!(profile_for(input, false, false), profile);
+            assert_eq!(hook_profiles::detect(input, false, false), profile);
             let mut input = input.clone();
             let mut joined = Joined::default();
             let first = json!({"hookSpecificOutput":{
@@ -25,10 +25,15 @@ fn adapter_identifies_events_and_keeps_context_on_a_replaced_result() {
             joined.apply(&mut input, "One", first);
             joined.apply(&mut input, "Two", second);
             let answer = wire(joined, profile, event);
-            assert_eq!(
-                answer["hookSpecificOutput"]["additionalContext"],
-                "one\n\ntwo"
-            );
+            if matches!(*event, "Stop" | "SubagentStop" | "SessionEnd") {
+                assert_eq!(answer, json!({"systemMessage":"one\n\ntwo"}));
+            } else {
+                assert_eq!(answer["hookSpecificOutput"]["hookEventName"], *event);
+                assert_eq!(
+                    answer["hookSpecificOutput"]["additionalContext"],
+                    "one\n\ntwo"
+                );
+            }
             if *event == "PostToolUse" {
                 assert_eq!(input["tool_response"], "redacted");
                 if profile == Profile::Codex {
@@ -82,8 +87,60 @@ fn transition_uses_legacy_loop_until_its_exact_old_entry_is_gone() {
     let config = home.join(".codex");
     let old = json!({"hooks":{"PostToolUse":[{"hooks":[{"type":"command",
         "command":"python3 /test/opensource/traz/traz/loop_guard.py"}]}]}});
-    assert!(legacy_active(&part, "PostToolUse", &[old], home, &config));
-    assert!(!legacy_active(&part, "PostToolUse", &[], home, &config));
+    assert!(legacy_active(
+        &part,
+        "PostToolUse",
+        "Bash",
+        &[old],
+        home,
+        &config
+    ));
+    assert!(!legacy_active(
+        &part,
+        "PostToolUse",
+        "Bash",
+        &[],
+        home,
+        &config
+    ));
+}
+
+#[test]
+fn legacy_graphify_only_suppresses_calls_its_matcher_covers() {
+    let home = Path::new("/test");
+    let config = home.join(".codex");
+    let mut part = plan::builtins().remove(0);
+    part.id = "graphify".into();
+    part.command = vec!["/test/.local/bin/graphify".into(), "hook-check".into()];
+    let old = [
+        json!({"hooks":{"PreToolUse":[{"matcher":"Read|Glob","hooks":[{
+            "type":"command","command":"/test/.local/bin/graphify hook-check"
+        }]}]}}),
+    ];
+    assert!(legacy_active(
+        &part,
+        "PreToolUse",
+        "Read",
+        &old,
+        home,
+        &config
+    ));
+    assert!(!legacy_active(
+        &part,
+        "PreToolUse",
+        "Bash",
+        &old,
+        home,
+        &config
+    ));
+    assert!(!legacy_active(
+        &part,
+        "PostToolUse",
+        "Read",
+        &old,
+        home,
+        &config
+    ));
 }
 
 #[tokio::test]
@@ -107,7 +164,7 @@ async fn timed_out_and_disabled_parts_do_not_suppress_the_next_answer() {
         &parts,
         Profile::Claude,
         None,
-        |_, _| false,
+        |_, _, _| false,
     )
     .await;
     assert_eq!(answer["hookSpecificOutput"]["additionalContext"], "brief");

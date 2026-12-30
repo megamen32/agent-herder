@@ -86,11 +86,14 @@ pub fn builtins() -> Vec<Part> {
 pub fn matches(part: &Part, event: &str, selector: &str) -> bool {
     part.enabled
         && part.events.iter().any(|e| e == event)
-        && part.matcher.as_deref().is_none_or(|matcher| {
-            matcher == "*"
-                || regex::Regex::new(&format!("^(?:{matcher})$"))
-                    .is_ok_and(|re| re.is_match(selector))
-        })
+        && matches_selector(part.matcher.as_deref(), selector)
+}
+
+pub(super) fn matches_selector(matcher: Option<&str>, selector: &str) -> bool {
+    matcher.is_none_or(|matcher| {
+        matcher == "*"
+            || regex::Regex::new(&format!("^(?:{matcher})$")).is_ok_and(|re| re.is_match(selector))
+    })
 }
 
 #[derive(Default)]
@@ -254,6 +257,19 @@ mod tests {
                 .flat_map(|part| &part.events)
                 .all(|e| EVENTS.contains(&e.as_str()))
         );
+    }
+
+    #[test]
+    fn selectors_use_full_regex_matches_and_ignore_invalid_patterns() {
+        for (matcher, selector, expected) in [
+            (None, "Bash", true),
+            (Some("*"), "", true),
+            (Some("Read|Glob"), "Glob", true),
+            (Some("Read|Glob"), "ReadFile", false),
+            (Some("["), "Bash", false),
+        ] {
+            assert_eq!(matches_selector(matcher, selector), expected);
+        }
     }
 
     #[test]

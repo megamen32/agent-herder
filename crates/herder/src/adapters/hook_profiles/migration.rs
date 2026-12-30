@@ -2,10 +2,10 @@
 mod proof;
 
 use super::{
-    legacy::{Old, Profile, classify, words},
-    plan::Part,
-    settings,
+    Profile,
+    legacy::{Old, classify, words},
 };
+use crate::application::harness_hook::{EVENTS, Part, settings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -115,7 +115,7 @@ fn select(
                 Err(e) => return Err(e),
             };
             let doc: Value = serde_json::from_str(&text)?;
-            let ours = super::EVENTS.iter().any(|event| {
+            let ours = EVENTS.iter().any(|event| {
                 super::legacy::entries(&doc, event)
                     .any(|(_, hook)| hook["enabled"] != false && old(hook, home, root).is_some())
             });
@@ -161,7 +161,7 @@ fn remove(
     };
     for (event, groups) in events
         .iter_mut()
-        .filter(|(event, _)| super::EVENTS.contains(&event.as_str()))
+        .filter(|(event, _)| EVENTS.contains(&event.as_str()))
     {
         let Some(groups) = groups.as_array_mut() else {
             continue;

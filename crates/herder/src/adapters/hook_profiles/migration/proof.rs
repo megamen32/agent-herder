@@ -1,4 +1,4 @@
-use super::Profile;
+use super::{EVENTS, Profile};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -137,7 +137,7 @@ fn codex_root(listing: &Value) -> Option<PathBuf> {
     }
     let hooks = entry["hooks"].as_array()?;
     let mut root = None;
-    for &event in super::super::EVENTS {
+    for &event in EVENTS {
         let wire = format!("{}{}", event[..1].to_ascii_lowercase(), &event[1..]);
         let mut matches = hooks
             .iter()
@@ -197,7 +197,7 @@ mod tests {
     use super::*;
     #[test]
     fn codex_requires_every_current_hook_trusted_and_unfiltered() {
-        let hooks: Vec<_> = super::super::super::EVENTS.iter().map(|event| json!({
+        let hooks: Vec<_> = EVENTS.iter().map(|event| json!({
             "eventName":format!("{}{}",event[..1].to_ascii_lowercase(),&event[1..]),"pluginId":PLUGIN,
             "trustStatus":"trusted","enabled":true,"source":"plugin","handlerType":"command",
             "sourcePath":"/local/plugin/hooks/hooks.json","command":"sh \"/local/plugin/scripts/agent-herder-hook.sh\"",

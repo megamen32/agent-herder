@@ -1,11 +1,9 @@
 //! One hook entry point; local effects are bounded and the plan is pure.
-pub mod cli;
-pub mod legacy;
-pub mod migration;
 mod plan;
 mod process;
 pub mod settings;
 pub use plan::EVENTS;
+pub(crate) use plan::Part;
 
 use super::{
     coordination::{
@@ -15,8 +13,11 @@ use super::{
     },
     found_keys_hook,
 };
-use legacy::{Old, Profile};
-use plan::{Joined, Part};
+use crate::adapters::hook_profiles::{
+    self, Profile,
+    legacy::{self, Old},
+};
+use plan::Joined;
 use serde_json::{Value, json};
 use std::{
     fs, io,
@@ -36,7 +37,7 @@ pub async fn run(text: &str) -> Value {
     if input["agent_herder_hook_probe"] == 1 {
         return json!({"agent_herder_hook_protocol":1});
     }
-    let profile = profile_for(
+    let profile = hook_profiles::detect(
         &input,
         std::env::var_os("CLAUDE_CODE_ENTRYPOINT").is_some(),
         std::env::var_os("CODEX_THREAD_ID").is_some(),
@@ -66,48 +67,34 @@ pub async fn run(text: &str) -> Value {
         .get(profile_dir.to_string_lossy().as_ref())
         .or_else(|| setting.account_places.get(profile.id()))
         .cloned()
-        .or_else(|| {
-            // Same place as the old local account guard. Other profiles opt in
-            // with the real account place, never one inferred from a model name.
-            (profile == Profile::Codex).then(|| "codex-local".into())
-        });
-    route(input, &dir, &parts, profile, place, |part, event| {
-        legacy_active(part, event, &configs, &home, &profile_dir)
-    })
+        .or_else(|| profile.default_account_place().map(str::to_owned));
+    route(
+        input,
+        &dir,
+        &parts,
+        profile,
+        place,
+        |part, event, selector| legacy_active(part, event, selector, &configs, &home, &profile_dir),
+    )
     .await
 }
 
-fn profile_for(input: &Value, claude_env: bool, codex_env: bool) -> Profile {
-    // A nested harness inherits its parent's environment variables; prefer
-    // fields and transcript layout over the environment.
-    if input.get("turn_id").is_some() || input.get("thread_id").is_some() {
-        return Profile::Codex;
-    }
-    if let Some(path) = input["transcript_path"].as_str() {
-        if path
-            .rsplit('/')
-            .next()
-            .is_some_and(|file| file.starts_with("rollout-"))
-        {
-            return Profile::Codex;
-        }
-        if path.contains("/projects/") {
-            return Profile::Claude;
-        }
-    }
-    if input.get("prompt_id").is_some() || claude_env && !codex_env {
-        Profile::Claude
-    } else {
-        Profile::Codex
-    }
-}
-
-fn legacy_active(part: &Part, event: &str, configs: &[Value], home: &Path, config: &Path) -> bool {
+fn legacy_active(
+    part: &Part,
+    event: &str,
+    selector: &str,
+    configs: &[Value],
+    home: &Path,
+    config: &Path,
+) -> bool {
     configs
         .iter()
         .flat_map(|doc| legacy::entries(doc, event))
-        .any(|(_, hook)| {
-            if hook["type"] != "command" || hook["enabled"] == false {
+        .any(|(matcher, hook)| {
+            if hook["type"] != "command"
+                || hook["enabled"] == false
+                || !plan::matches_selector(matcher, selector)
+            {
                 return false;
             }
             let Some(argv) = hook["command"].as_str().and_then(legacy::words) else {
@@ -128,7 +115,7 @@ async fn route(
     parts: &[Part],
     profile: Profile,
     place: Option<String>,
-    skip: impl Fn(&Part, &str) -> bool,
+    skip: impl Fn(&Part, &str, &str) -> bool,
 ) -> Value {
     let Some(event) = input["hook_event_name"]
         .as_str()
@@ -167,7 +154,7 @@ async fn route(
     for part in ordered {
         if part.profile.as_deref().is_some_and(|id| id != profile.id())
             || !plan::matches(part, &event, &selector)
-            || skip(part, &event)
+            || skip(part, &event, &selector)
         {
             continue;
         }
@@ -354,7 +341,7 @@ fn wire(joined: Joined, profile: Profile, event: &str) -> Value {
         if let Some(text) = context.as_ref().and_then(Value::as_str) {
             let text = answer["systemMessage"]
                 .as_str()
-                .map_or_else(|| text.to_owned(), |old| format!("{old}\\n\\n{text}"));
+                .map_or_else(|| text.to_owned(), |old| format!("{old}\n\n{text}"));
             answer["systemMessage"] = json!(text);
         }
         return answer;
@@ -364,7 +351,7 @@ fn wire(joined: Joined, profile: Profile, event: &str) -> Value {
         if event == "PreToolUse" {
             if joined.blocked {
                 detail.remove("updatedInput");
-            } else if profile == Profile::Codex
+            } else if profile.requires_tool_decisions()
                 && detail.contains_key("updatedInput")
                 && !detail.contains_key("permissionDecision")
             {
@@ -372,7 +359,7 @@ fn wire(joined: Joined, profile: Profile, event: &str) -> Value {
             }
         }
     }
-    if profile == Profile::Codex
+    if profile.requires_tool_decisions()
         && event == "PostToolUse"
         && let Some(updated) = answer
             .get_mut("hookSpecificOutput")
@@ -385,7 +372,7 @@ fn wire(joined: Joined, profile: Profile, event: &str) -> Value {
             .map_or_else(|| updated.to_string(), str::to_owned);
         answer["decision"] = json!("block");
         answer["reason"] = json!(format!(
-            "{text}\\n[This call has run. The hook replaced the output above; its exit code is not shown.]"
+            "{text}\n[This call has run. The hook replaced the output above; its exit code is not shown.]"
         ));
     }
     if answer.get("hookSpecificOutput").is_some_and(|inner| {

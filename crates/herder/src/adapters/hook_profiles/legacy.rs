@@ -1,40 +1,6 @@
 //! Only known argv at known locations are ours; a matching basename is not enough.
 use serde_json::Value;
-use std::path::{Path, PathBuf};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Profile {
-    Codex,
-    Claude,
-}
-
-impl Profile {
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-        }
-    }
-    pub fn directory(self, home: &Path) -> PathBuf {
-        let (var, sub) = match self {
-            Self::Codex => ("CODEX_HOME", ".codex"),
-            Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-        };
-        std::env::var_os(var)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(sub))
-    }
-
-    pub fn files(self, root: &Path) -> Vec<PathBuf> {
-        match self {
-            Self::Codex => vec![root.join("hooks.json")],
-            Self::Claude => ["settings.json", "settings.local.json"]
-                .map(|file| root.join(file))
-                .into(),
-        }
-    }
-}
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Old {
@@ -143,8 +109,6 @@ mod tests {
         let foreign = words("python3 /foreign/loop_guard.py").unwrap();
         assert_eq!(classify(&foreign, home, &conf), None);
         assert!(words("bash \"$HOME/cmd\"").is_none());
-        assert_eq!(Profile::Codex.id(), "codex");
-        assert_eq!(Profile::Claude.files(home).len(), 2);
         let doc = json!({"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command"}]}]}});
         assert_eq!(entries(&doc, "Stop").next().unwrap().0, None);
     }
