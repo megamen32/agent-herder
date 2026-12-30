@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const FRESH_DAYS: i64 = 14;
 const RARE: [&str; 4] = ["release", "deploy", "operate", "rollout"];
 /// Descriptions name these to say where a skill runs, so a project of such a name says nothing.
-const HARNESSES: [&str; 6] = ["opencode", "codex", "claude", "hermes", "openchamber", "chatgpt"];
+const HARNESSES: [&str; 12] = [
+    "opencode", "codex", "claude", "hermes", "openchamber", "chatgpt",
+    "zcode", "qoder", "fast-agent", "deepseek", "minimax-code", "browser-chat",
+];
 const CLAUDE_APP: [&str; 6] = ["claude app", "claude desktop", "claude in chrome", "mcp__claude", "mcp__remote-devices", "mcp__computer-use"];
 
 pub(super) struct Facts<'a> {

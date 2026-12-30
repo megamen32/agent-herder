@@ -108,9 +108,12 @@ fn a_project_is_no_clue_when_only_the_text_or_a_skill_bears_its_name() {
 
 #[test]
 fn a_project_named_after_a_harness_is_no_clue() {
-    let mut case = case(&[("stack", "Configure OpenCode access to Chrome.")]);
-    case.request.projects.push(Project { name: "opencode".into(), folder: "/work/opencode".into() });
-    assert!(case.proposed()[0].starts_with("stack: Off"), "{:?}", case.proposed());
+    for harness in ["opencode", "zcode", "qoder", "fast-agent", "deepseek", "minimax-code", "browser-chat"] {
+        let description = format!("Configure {harness} access to Chrome.");
+        let mut case = case(&[("stack", description.as_str())]);
+        case.request.projects.push(Project { name: harness.into(), folder: format!("/work/{harness}") });
+        assert!(case.proposed()[0].starts_with("stack: Off"), "{harness}: {:?}", case.proposed());
+    }
 }
 
 #[test]
