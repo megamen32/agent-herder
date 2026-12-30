@@ -24,9 +24,11 @@ impl ScopedAuthority {
     pub(crate) fn start_receipt_index(self) {
         let _ = std::thread::Builder::new().name("receipt-index".into()).spawn(move || {
             if self.lock_bounded(REGISTRATION_WAIT).and_then(|(_guard, writer)| {
-                index_receipts(writer.connection()).map_err(|_| GateError::Store)
+                index_receipts(writer.connection())
+                    .and_then(|()| crate::application::completion::index_outbox(writer.connection()))
+                    .map_err(|_| GateError::Store)
             }).is_err() {
-                crate::application::log_queue::line("authority: receipt index unavailable");
+                crate::application::log_queue::line("authority: receipt or outbox index unavailable");
             }
         });
     }
