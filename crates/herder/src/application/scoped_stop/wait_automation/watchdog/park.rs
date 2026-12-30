@@ -72,6 +72,25 @@ mod tests {
         assert_eq!(last_sent_age(&db, "nobody", day2), None);
     }
 
+    /// Asked for every due session on every look: the answer must cost one
+    /// session, not the whole table (live 30.12: 7 % of all state.db reads).
+    #[test]
+    fn the_age_of_a_session_does_not_read_the_sends_of_the_others() {
+        let db = crate::store::unfenced_schema();
+        crate::application::scoped_stop::registration::index_receipts(&db).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<20000)
+             INSERT INTO intents SELECT 'old'||x,'old'||x,'p','t'||(x%100),'old'||x,'','confirmed',NULL,'2026-12-01T00:00:00Z','2026-12-01T00:00:00Z','' FROM n;
+             INSERT INTO intents SELECT 'a','a','p','s','a','','confirmed',NULL,'2026-12-02T00:00:00Z','2026-12-02T00:00:00Z','';",
+        )
+        .unwrap();
+        let day2 = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap().timestamp() as u64;
+        let steps = crate::store::count_steps(&db);
+        assert_eq!(last_sent_age(&db, "s", day2 + 90), Some(90));
+        let steps = steps.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(steps < 100, "the query took {steps} steps over the whole store");
+    }
+
     /// The outer boundary: thirty old sessions that are always due, a tick every two seconds that takes at most four of them
     /// (the batch of the watchdog), each look parking its session: an hour is at most sixty looks, not thousands.
     #[test]

@@ -200,7 +200,9 @@ impl super::super::WorkflowApplication {
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
                 metadata["native_exec_protocol"] = json!(1);
                 metadata["dispatch"] = result["dispatch"].clone();
-                metadata["journal"] = result["journal"].clone();
+                if let Some(object) = metadata.as_object_mut() {
+                    object.remove("journal");
+                }
             });
         }
         if answered {
@@ -286,7 +288,9 @@ impl super::super::WorkflowApplication {
                 }
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
                 metadata["dispatch"] = result["dispatch"].clone();
-                metadata["journal"] = result["journal"].clone();
+                if let Some(object) = metadata.as_object_mut() {
+                    object.remove("journal");
+                }
             });
         }
         let action = exec_tick_action(answered, queued);
@@ -460,8 +464,10 @@ impl super::super::WorkflowApplication {
                     }
                 }
                 if let Some(metadata) = &mut job.metadata {
-                    metadata["journal"] = result["journal"].clone();
                     metadata["dispatch"] = result["dispatch"].clone();
+                    if let Some(object) = metadata.as_object_mut() {
+                        object.remove("journal");
+                    }
                 }
             });
             if saved.is_err() {
