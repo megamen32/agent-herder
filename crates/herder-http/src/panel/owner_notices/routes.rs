@@ -5,7 +5,7 @@ use super::{super::{error, Error, Panel}, lock, views, Notices};
 use axum::{extract::State, http::StatusCode, routing::{get, post}, Json, Router};
 use herder::application::owner_notices::{
     finished::Extra,
-    model::{Choice, Settings},
+    model::{Settings, State as NoticeState},
     page,
 };
 use serde::Deserialize;
@@ -97,31 +97,96 @@ struct Choose {
     index: usize,
 }
 
-/// The owner chose a way to continue: delivered once into that session as
-/// the owner's message. The request key is stable, so a repeat after an
-/// unknown outcome is the same delivery, never a second message.
+#[derive(Debug, PartialEq, Eq)]
+enum DeliveryLookup {
+    Missing,
+    Accepted,
+    Pending,
+}
+
+fn delivery_lookup(receipt: &Value, session_ref: &str, key: &str) -> DeliveryLookup {
+    if receipt["complete"] != true || receipt["session_ref"] != session_ref || receipt["request_key"] != key {
+        return DeliveryLookup::Pending;
+    }
+    if receipt["found"] == false {
+        return DeliveryLookup::Missing;
+    }
+    if receipt["found"] == true && receipt.get("turn_failure").is_none()
+        && matches!(receipt["state"].as_str(), Some("confirmed" | "admitted"))
+    {
+        return DeliveryLookup::Accepted;
+    }
+    DeliveryLookup::Pending
+}
+
+/// Reserve the option, then check the durable delivery before submitting the
+/// same key again. A timeout does not close the notice or allow another option.
 async fn choose(State(state): State<Notified>, Json(body): Json<Choose>) -> Result<Json<Value>, Error> {
     let notices = notices(&state)?;
-    let (choice, session): (Choice, String) = {
+    let (choice, session, retry) = {
         let mut store = lock(&notices.store);
-        let notice = store.notice(&body.id).cloned().ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_notice"))?;
-        match store.choose(&body.id, body.index).map_err(|_| unavailable())? {
-            Some(choice) => (choice, notice.session),
-            // Chosen before: the same choice again repeats the same delivery.
-            None if notice.chosen == Some(body.index) => (notice.options[body.index].clone(), notice.session),
-            None => return Ok(Json(json!({"ok":false,"status":"already_closed"}))),
+        let notice = store.notice(&body.id).ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_notice"))?;
+        let session = notice.session.clone();
+        let same = notice.chosen == Some(body.index);
+        if same && notice.state == NoticeState::Answered {
+            return Ok(Json(json!({"ok":true,"status":"answered"})));
+        }
+        if same && notice.state == NoticeState::Open && let Some(choice) = notice.options.get(body.index) {
+            (choice.clone(), session, true)
+        } else if let Some(choice) = store.choose(&body.id, body.index).map_err(|_| unavailable())? {
+            (choice, session, false)
+        } else {
+            return Ok(Json(json!({"ok":false,"status":"already_closed"})));
         }
     };
     let (host, harness, id) = views::session_target(&session).ok_or_else(|| error(StatusCode::CONFLICT, "no_session"))?;
     let (panel, target) = state.panel.target(&harness, Some(host.as_str()), &id).await?;
-    let args = json!({
-        "session_ref": target["session_ref"],
-        "message": choice.text,
-        "request_key": format!("{}:{}", body.id, body.index),
-        "mode": "queue",
-    });
-    let result = panel.call("deliver_message", args).await?;
+    let session_ref = target["session_ref"].as_str().ok_or_else(|| error(StatusCode::CONFLICT, "no_session"))?;
+    let key = format!("{}:{}", body.id, body.index);
+    let known = if retry {
+        let receipt = panel.call("deliver_receipt", json!({"session_ref":session_ref,"request_key":key})).await?;
+        match delivery_lookup(&receipt, session_ref, &key) {
+            DeliveryLookup::Missing => None,
+            DeliveryLookup::Accepted => Some(receipt),
+            DeliveryLookup::Pending => return Ok(Json(json!({"ok":false,"status":"pending"}))),
+        }
+    } else {
+        None
+    };
+    let result = if let Some(receipt) = known {
+        receipt
+    } else {
+        panel.call("deliver_message", json!({
+            "session_ref": session_ref,
+            "message": choice.text,
+            "request_key": key,
+            "mode": "queue",
+        })).await?
+    };
+    lock(&notices.store).settle(&body.id, NoticeState::Answered).map_err(|_| unavailable())?;
     Ok(Json(json!({"ok":true,"status":"answered","receipt":result})))
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_receipt_can_confirm_or_allow_a_retry() {
+        for (found, state, session, key, complete, expected) in [
+            (false, "", "s", "k", true, DeliveryLookup::Missing),
+            (true, "confirmed", "s", "k", true, DeliveryLookup::Accepted),
+            (true, "admitted", "s", "k", true, DeliveryLookup::Accepted),
+            (true, "unknown", "s", "k", true, DeliveryLookup::Pending),
+            (true, "rejected", "s", "k", true, DeliveryLookup::Pending),
+            (false, "", "s", "other", true, DeliveryLookup::Pending),
+            (false, "", "other", "k", true, DeliveryLookup::Pending),
+            (false, "", "s", "k", false, DeliveryLookup::Pending),
+        ] {
+            let receipt = json!({"complete":complete,"found":found,"state":state,"session_ref":session,"request_key":key});
+            assert_eq!(delivery_lookup(&receipt, "s", "k"), expected, "{receipt}");
+        }
+    }
 }
 
 #[derive(Deserialize)]

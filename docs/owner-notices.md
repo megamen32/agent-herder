@@ -49,9 +49,9 @@ with no further turn, no open question, no unfinished children or waits.
 - Optional extra `{summary, options:[{label, text}]}` from the thread
   «Подсказывать, как продолжить сессию»: the summary replaces the line, the
   options stand on the page. Without it the notice goes out plain; it never
-  waits longer than `extra_wait_seconds` (default 0). A chosen option comes
-  out of `Store::choose` once, to be delivered with `deliver_message` into the
-  session as the owner's message.
+  waits longer than `extra_wait_seconds` (default 0). The first tap reserves the option on disk. The notice stays open until the
+  session accepts the owner's message. Another tap on that same option checks
+  the delivery receipt and sends only if the stable request key is still unused.
 
 ## Channels (`fanout.rs`)
 
