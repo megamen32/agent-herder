@@ -178,10 +178,16 @@ fn read_mark(channel: &Channel, me: &str) -> u64 {
 pub fn read_line(channel: &Channel, ask: Ask<'_>, view: &Value, now_ms: i64, at: &str) -> Option<String> {
     let me = ask.me?;
     let concerns = |post: &Post| post.to.is_empty() || calls_for(channel, post, me);
+    let page_start = view["posts"].as_array()
+        .and_then(|posts| posts.first())
+        .and_then(|post| post["seq"].as_u64());
+    let skipped_unread = ask.newest && page_start.is_some_and(|first| {
+        unread_for(channel, me, now_ms).into_iter().any(|post| post.seq < first && concerns(post))
+    });
     let jumped = ask.cursor.is_some_and(|cursor| {
         unread_for(channel, me, now_ms).into_iter().any(|post| post.seq <= cursor && concerns(post))
     });
-    if jumped || !ask.tags.is_empty() {
+    if jumped || skipped_unread || !ask.tags.is_empty() {
         return None;
     }
     decide_read(channel, me, view["cursor"].as_u64(), at)
