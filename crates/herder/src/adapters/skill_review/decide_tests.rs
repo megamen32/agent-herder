@@ -107,6 +107,13 @@ fn a_project_is_no_clue_when_only_the_text_or_a_skill_bears_its_name() {
 }
 
 #[test]
+fn a_project_named_after_a_harness_is_no_clue() {
+    let mut case = case(&[("stack", "Configure OpenCode access to Chrome.")]);
+    case.request.projects.push(Project { name: "opencode".into(), folder: "/work/opencode".into() });
+    assert!(case.proposed()[0].starts_with("stack: Off"), "{:?}", case.proposed());
+}
+
+#[test]
 fn skills_made_for_another_program_go_off() {
     let case = case(&[("hermes-cron", "Watchers"), ("morning", "Brief for the Claude app"), ("review", "Asks Claude for a second look")]);
     let ends: Vec<_> = case.proposed().iter().map(|line| line.split(" - ").nth(1).unwrap().to_owned()).collect();

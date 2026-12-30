@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const FRESH_DAYS: i64 = 14;
 const RARE: [&str; 4] = ["release", "deploy", "operate", "rollout"];
+/// Descriptions name these to say where a skill runs, so a project of such a name says nothing.
+const HARNESSES: [&str; 6] = ["opencode", "codex", "claude", "hermes", "openchamber", "chatgpt"];
 const CLAUDE_APP: [&str; 6] = ["claude app", "claude desktop", "claude in chrome", "mcp__claude", "mcp__remote-devices", "mcp__computer-use"];
 
 pub(super) struct Facts<'a> {
@@ -175,12 +177,12 @@ fn made_for(name: &str, description: &str) -> Option<&'static str> {
 }
 
 /// The one project that the skill's name or description speaks of. A project whose name is
-/// also a skill's says nothing.
+/// also a skill's or a harness's says nothing.
 fn project_named<'a>(name: &str, description: &str, projects: &'a [Project], skills: &BTreeSet<&str>) -> Option<&'a Project> {
     let head = format!("{name} {description}");
     let begins = |project: &str| one_dash(name).strip_prefix(&one_dash(project)).is_some_and(|rest| rest.starts_with('-'));
     let mut found = projects.iter().filter(|project| {
-        project.name.chars().count() > 3 && !skills.contains(project.name.as_str()) && (names_word(&head, &project.name) || begins(&project.name))
+        project.name.chars().count() > 3 && !skills.contains(project.name.as_str()) && !HARNESSES.contains(&one_dash(&project.name).as_str()) && (names_word(&head, &project.name) || begins(&project.name))
     });
     found.next().filter(|_| found.next().is_none())
 }
