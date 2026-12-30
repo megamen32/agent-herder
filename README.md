@@ -34,7 +34,12 @@ real /health endpoint and displays the loopback address. With no provider instal
 still starts the Herder core: the shared list, mail, workflows and web pages remain
 available, and the provider is shown as `not_installed`. Install one harness you use
 (Codex, OpenCode, Claude, or an AHAP adapter) rather than installing all of them.
-To select a non-Codex CLI, set `AGENT_HERDER_HARNESS` to its command name; set `AGENT_HERDER_HARNESS_EXECUTABLE` when it is not on `PATH`. Keep the terminal open; Ctrl-C stops only this cabinet. Local processes on this machine
+Choose a provider on first start with `AGENT_HERDER_HARNESS` and, if its executable is not on
+`PATH`, `AGENT_HERDER_HARNESS_EXECUTABLE`. Providers that need a server address,
+browser account or AHAP settings still need their own [protected profile](docs/dev-instance.md).
+Compiling workflows requires Node.js and TypeScript, not a harness; set
+`AGENT_HERDER_TYPESCRIPT_MODULE` to the absolute path to `typescript/lib/typescript.js`.
+Keep the terminal open; Ctrl-C stops only this cabinet. Local processes on this machine
 can act as the owner; do not expose this port or use this mode on a shared host. Re-run
 to update; existing profile/state are preserved, and a running cabinet is not restarted.
 For the stable release channel, see [release channels](docs/release-channels.md).

@@ -314,6 +314,77 @@ async fn workflow_wait_deadline_includes_status_probe() {
     assert_eq!(result.structured_content.unwrap()["code"], "cancelled");
 }
 #[tokio::test]
+async fn concurrent_session_creates_make_one_session_and_busy_is_retryable() {
+    struct CreateOnce {
+        calls: AtomicUsize,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl ApplicationPort for CreateOnce {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                if !matches!(request, catalog::Request::Create(_)) {
+                    return None;
+                }
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                self.release.notified().await;
+                Some(CallToolResult::structured(json!({
+                    "create": {"effect": "confirmed", "session_ref": "session:one"}
+                })))
+            })
+        }
+    }
+
+    let concrete = Arc::new(CreateOnce {
+        calls: AtomicUsize::new(0),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    });
+    let app: Arc<dyn ApplicationPort> = concrete.clone();
+    let mut server =
+        NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+    server.set_node_slots(Arc::new(tokio::sync::Semaphore::new(1)));
+    let request = || {
+        catalog::dispatch(
+            "session_create",
+            json!({"instance_ref":"fixture","prompt":"make one","request_key":"same-key"}),
+        )
+        .unwrap()
+    };
+
+    let first = server.call_application(&app, request());
+    tokio::pin!(first);
+    tokio::select! {
+        _ = concrete.entered.notified() => {}
+        _ = &mut first => panic!("the first create finished before admission was tested"),
+    }
+
+    let busy = server
+        .call_application(&app, request())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(busy["code"], "node_busy");
+    assert_eq!(busy["effect"], "none");
+    assert!(
+        busy["retry_after_ms"].as_u64().unwrap_or_default() > 0,
+        "a busy connection must tell the caller when to retry: {busy}"
+    );
+    assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
+
+    concrete.release.notify_one();
+    let created = first.await.unwrap().structured_content.unwrap();
+    assert_eq!(created["create"]["session_ref"], "session:one");
+    assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn mutation_deadline_keeps_node_slot_until_worker_finishes() {
     let concrete = Arc::new(SlowApplication {
         calls: AtomicUsize::new(0),

@@ -57,7 +57,7 @@ def harness_status(kind, executable):
     if kind == 'none':
         return 'No harness installed; Herder core, coordination, workflows and pages are ready.'
     if executable is None:
-        return f'Harness {kind} is not available; Herder core, coordination, workflows and pages are ready.'
+        return f'Harness {kind} is not installed; Herder core, coordination, workflows and pages are ready.'
     return f'Harness {kind} selected; Herder core, coordination, workflows and pages are ready.'
 
 
@@ -88,7 +88,7 @@ def setup(bundle, local):
     owner_home = private_dir(local / 'herder-owner-home')
     authority = owner_home / 'authority'
     profile = authority / 'profile.json'
-    code_home = private_dir(local / 'codex-home')
+    code_home = Path.home() / '.codex'
     workspace = private_dir(local / 'workspace')
     if not os.path.lexists(authority):
         # The authority belongs to Herder, not to a provider. Bootstrap it even
@@ -111,17 +111,24 @@ def setup(bundle, local):
     # reported as unavailable by the running cabinet.
     executable = executable or Path('/bin/false')
     if not os.path.lexists(profile):
-        value = {**expected,'generation':seed['generation'],
+        value = {**expected,'generation':seed['generation'],'local_cabinet':True,
                  'owner':{'kind':kind,'principal':f'local-{os.geteuid()}',
                           'node':socket.gethostname(),'instance':f'local-{uuid.uuid4().hex}',
                           'executable':str(executable),'code_home':str(code_home),
-                          'cwd':str(workspace),'restrict_cwd':True}}
+                           'cwd':str(workspace),'restrict_cwd':False,
+                           'codex_metadata_inventory':True}}
         # One writer holds the install-start lock; create once, never replace.
         with profile.open('x') as stream:
             json.dump(value,stream)
     value = private_json(profile)
     if any(value.get(key)!=expected_value for key,expected_value in expected.items()) or value.get('generation')!=seed['generation']:
         fail("Existing local profile refers to a different authority; it was not changed.")
+    owner = value.get('owner', {})
+    old_code_home = str(local / 'codex-home')
+    if (owner.get('code_home') == old_code_home and owner.get('restrict_cwd') is True
+            and owner.get('codex_metadata_inventory') is not True):
+        owner.update(code_home=str(code_home), restrict_cwd=False, codex_metadata_inventory=True)
+        profile.write_text(json.dumps({**value, 'owner': owner}))
     return profile, code_home
 
 
@@ -153,7 +160,13 @@ def run(home):
                    HERDER_LEASE_DIR=str(runtime['leases']),AGENT_HERDER_AUTOPILOT_STATE_DIR=str(runtime['autopilot']),
                    AGENT_HERDER_COORDINATION_DB=str(local/'coordination.db'),
                    AGENT_HERDER_OAUTH_STATE=str(local/'oauth.json'))
+        for key in ('AGENT_HERDER_MESHD_SOCKET', 'AGENT_HERDER_MESHD_SERVICE_SOCKET',
+                    'AGENT_HERDER_MESHD_ALLOWED_PEERS', 'AGENT_HERDER_MAIL_HOME',
+                    'AGENT_HERDER_TYPESCRIPT_MODULE'):
+            if key in os.environ:
+                env[key] = os.environ[key]
         address=f'127.0.0.1:{port}'
+        env['AGENT_HERDER_PUBLIC_URL'] = f'http://{address}'
         print("Single-user local mode only: local processes can act as the owner. Never expose this port.",flush=True)
         log=local/'herder-http.log'
         # Fresh private log: require this child's actual listening line as
