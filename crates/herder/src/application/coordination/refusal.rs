@@ -117,9 +117,10 @@ mod tests {
 
     #[derive(serde::Deserialize, Debug)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    // `reply_to` is required on purpose: serde accepts a missing `Option` field.
     struct Sample {
         topic: String,
-        reply_to: Option<u64>,
+        reply_to: u64,
     }
 
     #[test]
