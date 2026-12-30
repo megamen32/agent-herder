@@ -26,6 +26,7 @@ mod progress;
 pub use progress::routes as progress_routes;
 mod rag;
 mod readiness;
+mod reference;
 mod transcript;
 mod workflows;
 pub(crate) mod human_questions;
@@ -494,6 +495,7 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
         .route("/api/sessions/rescan", post(chats::rescan))
         .route("/api/sessions", get(list))
         .route("/api/job-costs", get(job_costs::read))
+        .route("/api/session-reference/{reference}", get(reference::get))
         .route("/api/sessions/{harness}/{id}/details", get(details))
         .route("/api/sessions/{harness}/{id}/transcript", get(transcript::transcript))
         .route("/api/sessions/{harness}/{id}/message", post(message))
