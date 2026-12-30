@@ -4,7 +4,7 @@ use herder::{
     application::{
         coordination::{
             Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox,
-            mailbox_home, notes::Actor,
+            mailbox_home, notes::Actor, refusal::Refusal,
         },
         fleet::meshd::{MeshdClient, MeshdFailure},
     },
@@ -55,8 +55,9 @@ impl MailHome {
     }
 }
 
-fn refused(code: &str) -> CallToolResult {
-    CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
+/// A refusal that says what was wrong with the call, so the next one succeeds.
+fn refused(code: &'static str) -> CallToolResult {
+    CallToolResult::structured_error(Refusal::from(code).json())
 }
 
 impl OwnerCoordination {
@@ -101,14 +102,14 @@ impl OwnerCoordination {
                     }
                 }
             }
-            Ok::<_, &'static str>(result)
+            Ok::<_, Refusal>(result)
         });
         Some(match answer.await {
             Ok(Ok(value)) => CallToolResult::structured(value),
-            Ok(Err(code)) => refused(code),
+            Ok(Err(refusal)) => CallToolResult::structured_error(refusal.json()),
             // The call broke midway: its line may already be in the file.
             Err(_) => CallToolResult::structured_error(
-                json!({"code":"coordination_unavailable","effect":"unknown"}),
+                json!({"code":"coordination_unavailable","effect":"unknown","message":"The call broke midway, so its line may already be in the file: read the topic before writing again."}),
             ),
         })
     }
@@ -130,9 +131,7 @@ impl OwnerCoordination {
             return None;
         }
         let Caller::Principal(principal) = identity.caller() else {
-            return Some(CallToolResult::structured_error(
-                json!({"code":"unauthorized","effect":"none"}),
-            ));
+            return Some(refused("unauthorized"));
         };
         let Some(store) = self.store.as_ref() else {
             return None;
@@ -147,7 +146,11 @@ impl OwnerCoordination {
                 Some("delete") => "coordination_note_delete",
                 _ => {
                     return Some(CallToolResult::structured_error(
-                        json!({"code":"invalid_arguments","effect":"none"}),
+                        Refusal {
+                            code: "invalid_arguments",
+                            message: "coordination_note needs action: create, list, get, update or delete.".into(),
+                        }
+                        .json(),
                     ));
                 }
             }
@@ -158,9 +161,7 @@ impl OwnerCoordination {
             && !is_read(name, &args)
             && (name.starts_with("coordination_") || name == "message_reaction")
         {
-            return Some(CallToolResult::structured_error(
-                json!({"code":"self_binding_required","effect":"none"}),
-            ));
+            return Some(refused("self_binding_required"));
         }
         let actor = Actor {
             principal: &principal.id.0,
@@ -199,7 +200,7 @@ impl OwnerCoordination {
                 CallToolResult::structured(value)
             }
             Err(Error(code)) => {
-                CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
+                CallToolResult::structured_error(Refusal::from(code).json())
             }
         })
     }
