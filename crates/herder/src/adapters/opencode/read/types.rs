@@ -44,9 +44,8 @@ pub struct OpenCodeSessionPage {
     pub next: Option<String>,
 }
 
-/// One bulk metadata inventory for a search. `complete` is false when a slow
-/// or transiently failing page stopped the walk early; the sessions carried
-/// are the verified ones.
+/// Verified native metadata for the requested IDs. `complete` means all
+/// requested IDs were found; partial results retain the verified rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenCodeSearchInventory {
     pub sessions: Vec<OpenCodeSession>,

@@ -213,16 +213,17 @@ impl ApplicationPort for OwnerApp {
                             })?
                     })
                 },
-                |limit| {
+                |requested| {
                     let connection = self.interrupt.control.connection().clone();
                     let inventory = thread_block_on(async move {
-                        OpenCodeSessionReader::new(connection).search_inventory(limit).await
+                        OpenCodeSessionReader::new(connection).search_inventory(requested).await
                     })?;
-                    Ok(inventory
+                    let rows = inventory
                         .sessions
                         .into_iter()
                         .map(|session| json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}))
-                        .collect())
+                        .collect();
+                    Ok((rows, inventory.complete))
                 },
             ) {
                 return Some(result);

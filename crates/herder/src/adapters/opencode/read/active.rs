@@ -94,24 +94,25 @@ impl OpenCodeSessionReader {
     }
 
     /// One metadata inventory for a search, rather than one HTTP request per
-    /// registered session. Keep the native archive default (no filter).
-    /// A slow or transiently failing page leaves the verified pages to the
-    /// caller as an incomplete inventory; identity and authorization
-    /// failures still fail the whole read.
+    /// registered session. Stop when every requested ID has been seen, the
+    /// native inventory ends or the shared deadline expires. Keep the native
+    /// archive default (no filter).
     pub async fn search_inventory(
         &self,
-        limit: usize,
+        requested: &BTreeSet<String>,
     ) -> Result<OpenCodeSearchInventory, ReadError> {
+        const PAGE_SIZE: &str = "256";
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut pending = requested.clone();
         let mut sessions = Vec::new();
         let mut cursor = None::<String>;
-        let mut complete = true;
-        while sessions.len() < limit {
+        let mut used_cursors = BTreeSet::new();
+        let mut verified_page = false;
+        while !pending.is_empty() {
             let mut url = self.connection.endpoint().clone();
-            let remaining = limit - sessions.len();
             {
                 let mut query = url.query_pairs_mut();
-                query.clear().append_pair("limit", &remaining.to_string());
+                query.clear().append_pair("limit", PAGE_SIZE);
                 if let Some(cursor) = &cursor {
                     query.append_pair("cursor", cursor);
                 } else {
@@ -126,26 +127,23 @@ impl OpenCodeSessionReader {
             .await
             {
                 Ok(Ok(page)) => page,
-                Ok(Err(error)) if !sessions.is_empty() && is_transient_page_failure(&error) => {
-                    complete = false;
-                    break;
-                }
+                Ok(Err(error)) if verified_page && is_transient_page_failure(&error) => break,
                 Ok(Err(error)) => return Err(error),
-                Err(_) => {
-                    complete = false;
-                    break;
-                }
+                Err(_) => break,
             };
-            if page.sessions.is_empty() {
-                break;
-            }
-            sessions.extend(page.sessions.into_iter().take(remaining));
-            cursor = page.next;
-            if cursor.is_none() {
-                break;
+            verified_page = true;
+            let (remaining, matches) = select_search_metadata(requested, pending, page.sessions);
+            pending = remaining;
+            sessions.extend(matches);
+            match page.next {
+                Some(next) if used_cursors.insert(next.clone()) => cursor = Some(next),
+                _ => break,
             }
         }
-        Ok(OpenCodeSearchInventory { sessions, complete })
+        Ok(OpenCodeSearchInventory {
+            sessions,
+            complete: pending.is_empty(),
+        })
     }
 
     async fn session_page(
@@ -191,6 +189,25 @@ impl OpenCodeSessionReader {
     }
 }
 
+/// Keep only requested observations, including duplicates so the caller can
+/// still reject ambiguous identity. Unregistered rows do not consume the budget
+/// of IDs the search needs to find.
+fn select_search_metadata(
+    requested: &BTreeSet<String>,
+    mut pending: BTreeSet<String>,
+    rows: Vec<OpenCodeSession>,
+) -> (BTreeSet<String>, Vec<OpenCodeSession>) {
+    let matches = rows
+        .into_iter()
+        .filter(|row| {
+            let id = &row.address.native_session_id;
+            pending.remove(id);
+            requested.contains(id)
+        })
+        .collect();
+    (pending, matches)
+}
+
 /// Transport and server-side (5xx) failures of `session_page` come back; its
 /// identity, authorization, decode and other status failures do not.
 fn is_transient_page_failure(error: &ReadError) -> bool {
@@ -214,6 +231,39 @@ mod tests {
         assert!(parse_active(json!({"ses_idle":{"type":"unknown"}})).is_err());
         assert!(parse_active(json!({"data":{"ses_idle":{"type":"unknown"}}})).is_err());
         assert!(parse_active(json!([])).is_err());
+    }
+
+    #[test]
+    fn unrelated_native_rows_do_not_exhaust_the_requested_inventory() {
+        let row = |id: String| OpenCodeSession {
+            address: SessionAddress {
+                instance: InstanceRef {
+                    node: crate::domain::address::NodeRef("test".into()),
+                    instance_id: "opencode".into(),
+                },
+                native_session_id: id,
+            },
+            title: None,
+            parent_session_id: None,
+            project_id: "project".into(),
+            outcome: None,
+            needs_permission: None,
+            model: None,
+            time: OpenCodeSessionTime {
+                created: 0.0, updated: 0.0, busy: None, idle: None, archived: None,
+            },
+            directory: "/work".into(),
+        };
+        let older = row("ses_older_registered".into());
+        let requested = BTreeSet::from([older.address.native_session_id.clone()]);
+        let first = (0..256).map(|i| row(format!("ses_unregistered_{i}"))).collect();
+        let (pending, matches) = select_search_metadata(&requested, requested.clone(), first);
+        assert!(matches.is_empty());
+        assert_eq!(pending, requested);
+        let (pending, matches) =
+            select_search_metadata(&requested, pending, vec![older.clone(), older.clone()]);
+        assert!(pending.is_empty());
+        assert_eq!(matches, vec![older.clone(), older], "keep duplicates for identity validation");
     }
 
     #[test]

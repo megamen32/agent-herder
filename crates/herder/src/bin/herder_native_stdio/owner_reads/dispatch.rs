@@ -114,36 +114,36 @@ pub(in super::super) fn native_search(
     read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
     metadata: impl Fn(&SessionAddress) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
-    native_search_with_inventory(identity, request, policy, workspace, read, |_| {
-        let corpus = registered_corpus(identity, policy, &policy.instance)
-            .map_err(|code| ReadError(code.into()))?;
+    native_search_with_metadata(identity, request, policy, workspace, read, &|corpus| {
         let mut rows = Vec::new();
-        let mut unavailable = None;
-        for (session, address) in corpus.sessions {
-            if authorize(identity, policy, &policy.instance, &session)
+        let mut unavailable = false;
+        for (session, address) in &corpus.sessions {
+            if authorize(identity, policy, &policy.instance, session)
                 .ok()
                 .as_ref()
-                != Some(&address)
+                != Some(address)
             {
                 continue;
             }
             // Missing observations already make search coverage partial.
-            let row = match metadata(&address) {
+            let row = match metadata(address) {
                 Ok(row) => row,
-                Err(error) => {
-                    unavailable = Some(error);
+                Err(_) => {
+                    unavailable = true;
                     continue;
                 }
             };
             if row["id"] != address.native_session_id {
-                return Err(ReadError("native metadata identity mismatch".into()));
+                return Err("source_unavailable");
             }
             rows.push(row);
         }
-        if rows.is_empty() && let Some(error) = unavailable {
-            return Err(error);
+        if rows.is_empty() && unavailable {
+            return Err("source_unavailable");
         }
-        Ok(rows)
+        let registered = corpus.sessions.iter().map(|(_, a)| a.native_session_id.as_str()).collect();
+        let rows = observe::rows_by_registered_id(&registered, &rows)?;
+        Ok(SearchMetadata { rows, complete: true })
     })
 }
 
@@ -155,23 +155,42 @@ pub(in super::super) fn native_search_with_inventory(
     policy: &OwnerPolicy,
     workspace: &std::path::Path,
     read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
-    metadata: impl Fn(usize) -> Result<Vec<Value>, ReadError>,
+    metadata: impl Fn(&std::collections::BTreeSet<String>) -> Result<(Vec<Value>, bool), ReadError>,
+) -> Option<CallToolResult> {
+    native_search_with_metadata(identity, request, policy, workspace, read, &|corpus| {
+        let requested: std::collections::BTreeSet<_> = corpus.sessions
+            .iter()
+            .map(|(_, address)| address.native_session_id.clone())
+            .collect();
+        if requested.is_empty() {
+            return Ok(SearchMetadata { rows: BTreeMap::new(), complete: true });
+        }
+        let (rows, complete) = metadata(&requested).map_err(|_| "source_unavailable")?;
+        let registered = requested.iter().map(String::as_str).collect();
+        let rows = observe::rows_by_registered_id(&registered, &rows)?;
+        Ok(SearchMetadata { rows, complete })
+    })
+}
+
+fn native_search_with_metadata(
+    identity: &ConnectionIdentity,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    workspace: &std::path::Path,
+    read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
+    metadata: &impl Fn(&Corpus) -> ReadResult<SearchMetadata>,
 ) -> Option<CallToolResult> {
     if !matches!(request, catalog::Request::Search(_)) {
         return None;
     }
-    handle(
+    handle_read::handle_with_search_metadata(
         identity,
         None,
         request,
         policy,
         &policy.instance,
         workspace,
-        &|method, params| {
-            if method == "listSessions" {
-                let limit = params["options"]["limit"].as_u64().unwrap_or(NATIVE_PAGE as u64);
-                return metadata(limit as usize).map(Value::Array);
-            }
+        &|_, params| {
             let id = params["id"]
                 .as_str()
                 .ok_or_else(|| ReadError("missing native id".into()))?;
@@ -184,6 +203,7 @@ pub(in super::super) fn native_search_with_inventory(
             "source":{"kind":"native","format":format,"location":id}}),
             )
         },
+        metadata,
     )
 }
 

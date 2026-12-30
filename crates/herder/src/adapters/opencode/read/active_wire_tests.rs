@@ -92,7 +92,7 @@ async fn serve_inventory(stream: TcpStream, answer: fn(&str) -> (u16, String)) {
     let (status, body) = if path == "/openapi.json" {
         (
             200,
-            r#"{"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/session/active":{"get":{}},"/api/event":{"get":{}}}}"#.to_owned(),
+            r#"{"openapi":"3.1.0","paths":{"/api/session":{"get":{}}}}"#.to_owned(),
         )
     } else {
         answer(&path)
@@ -115,7 +115,7 @@ async fn serve_inventory(stream: TcpStream, answer: fn(&str) -> (u16, String)) {
 
 async fn inventory_reader(endpoint: String) -> (OpenCodeSessionReader, tempfile::TempDir) {
     let directory = tempfile::TempDir::new().unwrap();
-    let connection = OpenCodeConnection::open(
+    let connection = OpenCodeConnection::open_read_only(
         InstanceRef {
             node: NodeRef("loopback".into()),
             instance_id: "opencode-inventory-test".into(),
@@ -173,10 +173,14 @@ async fn served_inventory(
     (reader, server, directory)
 }
 
+fn wanted_inventory_ids() -> BTreeSet<String> {
+    BTreeSet::from(["ses_inventory_first".into(), "ses_inventory_older".into()])
+}
+
 #[tokio::test]
 async fn a_transient_second_page_keeps_the_verified_first_page_as_incomplete() {
     let (reader, server, _directory) = served_inventory(transient_second_page).await;
-    let inventory = reader.search_inventory(10).await.unwrap();
+    let inventory = reader.search_inventory(&wanted_inventory_ids()).await.unwrap();
     server.abort();
     assert_eq!(inventory.sessions.len(), 1, "{inventory:?}");
     assert_eq!(
@@ -192,7 +196,7 @@ async fn a_transient_second_page_keeps_the_verified_first_page_as_incomplete() {
 #[tokio::test]
 async fn an_identity_failure_on_a_later_page_still_fails_the_inventory() {
     let (reader, server, _directory) = served_inventory(unauthorized_second_page).await;
-    let inventory = reader.search_inventory(10).await;
+    let inventory = reader.search_inventory(&wanted_inventory_ids()).await;
     server.abort();
     let error = inventory.unwrap_err();
     assert!(error.0.contains("identity"), "{error:?}");
@@ -201,7 +205,7 @@ async fn an_identity_failure_on_a_later_page_still_fails_the_inventory() {
 #[tokio::test]
 async fn a_transient_first_page_still_fails_the_inventory() {
     let (reader, server, _directory) = served_inventory(transient_first_page).await;
-    let inventory = reader.search_inventory(10).await;
+    let inventory = reader.search_inventory(&wanted_inventory_ids()).await;
     server.abort();
     let error = inventory.unwrap_err();
     assert!(error.0.contains("503"), "{error:?}");

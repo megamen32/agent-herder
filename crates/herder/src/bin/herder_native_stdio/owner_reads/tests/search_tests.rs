@@ -42,13 +42,13 @@ use super::*;
                 &f.policy,
                 &f.root,
                 |_| Err(ReadError("transcript temporarily unavailable".into())),
-                |limit| {
-                    assert!(limit >= 2);
+                |ids| {
+                    assert_eq!(ids.iter().map(String::as_str).collect::<Vec<_>>(), ["native-older", "native-owned"]);
                     inventory_calls.set(inventory_calls.get() + 1);
-                    Ok(vec![
+                    Ok((vec![
                         json!({"id":"native-owned", "title":"NeedleTitle"}),
                         json!({"id":"native-foreign", "title":"NeedleTitle"}),
-                    ])
+                    ], false))
                 },
             )
             .unwrap(),
@@ -59,6 +59,27 @@ use super::*;
         assert_eq!(result["hits"][1]["session_ref"], "owned", "{result}");
         assert_eq!(result["complete"], false);
         assert!(result["limitations"].to_string().contains("no metadata observation"));
+    }
+
+    #[test]
+    fn project_search_with_no_observed_matches_stays_partial_when_inventory_stops_early() {
+        let f = Fixture::new();
+        f.own();
+        f.index(&[]);
+        let request = catalog::Request::Search(catalog::Search::Search {
+            query: "needle".into(),
+            project_ref: Some("/path/known-only-to-native".into()),
+            cursor: None,
+        });
+        let result = payload(native_search_with_inventory(
+            &identity("alice"), &request, &f.policy, &f.root,
+            |_| panic!("no session can be matched to the project without metadata"),
+            |_| Ok((vec![], false)),
+        ).unwrap());
+        assert_eq!(result["hits"], json!([]), "{result}");
+        assert_eq!(result["authorized_sessions"], 0, "{result}");
+        assert_eq!(result["complete"], false, "{result}");
+        assert!(result["limitations"].to_string().contains("no metadata observation"), "{result}");
     }
 
     #[test]
