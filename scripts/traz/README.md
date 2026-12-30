@@ -16,3 +16,31 @@ Works on the copy of the sessions (`scripts/session_copy`), on the server that h
 - The wording that won the rounds of `evolve.py` on Luna, 20 to 2 on the held cases, lost on Terra with 381 cases, 27 to 51. An edited prompt belongs to the model it was tuned on.
 
 So a change of the wording counts only when it wins on many cases and on the model that will use it.
+
+## Where the archive comes from
+
+The scheduled `agent-session-copy` collector retains native sessions on its
+configured hosts, including sessions no one explicitly exports. The Herder
+owner also copies finished conversations already observed in its v5 message
+index into the same private corpus. A copy is eligible when the latest indexed
+user/assistant message is a confirmed, nonempty final answer. The background
+pass does not open chat pages or read a provider to fill gaps. Thus unobserved
+turns, sources without finality evidence, and native tool records absent from
+the index still need a native collector or an adapter observation.
+
+Both producers use `index.sqlite`. `herder` in its `harness` column denotes
+the normalized archive format; `meta.source` retains the actual harness,
+host, instance, native ID, Herder session reference and observation revision.
+`meta.coverage` distinguishes complete and partial indexed message histories;
+neither implies a complete native trace. `session_copy.py read CORPUS KEY`
+decompresses either format. TRAZ reads the normalized message records too;
+its existing masking and case-selection rules still apply. The private
+corpus is not a new MCP resource and never includes raw text in the logs.
+
+On the owner that runs the corpus, set
+`HERDER_SESSION_COPY_CORPUS=/srv/storage/archives/agent-sessions` in the
+Herder service environment. The corpus must already exist and be private and
+owned by the service user. An unset variable leaves isolated instances and
+other owners untouched. No manual `session_export` is required. Explicit
+exports still produce a separate bounded `.summary.json` beside the native
+export.

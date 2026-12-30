@@ -18,7 +18,7 @@ use std::{
 
 const INLINE_CAP: usize = 8192;
 static SERIAL: AtomicU64 = AtomicU64::new(0);
-fn hash(bytes: &[u8]) -> String {
+pub(super) fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|v| format!("{v:02x}"))
@@ -182,7 +182,21 @@ fn rollout_file(home: &Path, path: &Path) -> io::Result<File> {
     }
     Err(io::Error::other("missing rollout"))
 }
-fn subdir(dir: &File, name: &str) -> io::Result<File> {
+pub(super) fn open_dir(path: &Path) -> io::Result<File> {
+    if !path.is_absolute() {
+        return Err(io::Error::other("expected an absolute directory"));
+    }
+    let mut dir = File::open("/")?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => dir = open(&dir, name, libc::O_DIRECTORY)?,
+            _ => return Err(io::Error::other("invalid directory path")),
+        }
+    }
+    Ok(dir)
+}
+pub(super) fn subdir(dir: &File, name: &str) -> io::Result<File> {
     let c = CString::new(name)?;
     if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o700) } < 0 {
         let e = io::Error::last_os_error();
@@ -192,7 +206,7 @@ fn subdir(dir: &File, name: &str) -> io::Result<File> {
     }
     open(dir, OsStr::new(name), libc::O_DIRECTORY)
 }
-fn publish(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
+pub(super) fn publish(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
     match regular(dir, OsStr::new(name)) {
         Ok(mut f) => {
             if f.metadata()?.len() == data.len() as u64 {
@@ -244,13 +258,18 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn compressed_summary(
-    archive: &Archive<'_>,
-    bytes: &[u8],
-    raw: &Value,
-    status: &str,
-) -> Value {
+fn compressed_summary(archive: &Archive<'_>, bytes: &[u8], raw: &Value, status: &str) -> Value {
     let records = parse_document(bytes, raw["source"]["format"].as_str().unwrap_or(""));
+    let mut summary = digest(&records, status, raw["currentTask"].as_str(), "", 8192);
+    if raw["source"]["kind"] == "observed-cli-output"
+        && let Ok(trace) = serde_json::from_slice::<Value>(bytes)
+        && trace["schema"] == "agent-herder.hermes-cli-trace.v1"
+    {
+        summary["outputExcerpt"] = json!({
+            "stdout": trace["stdout"].as_str().map(|text| text.chars().take(256).collect::<String>()),
+            "stderr": trace["stderr"].as_str().map(|text| text.chars().take(256).collect::<String>()),
+        });
+    }
     json!({
         "format": "agent-herder-session-summary-v1",
         "source": {
@@ -263,7 +282,7 @@ fn compressed_summary(
         },
         "complete": raw["complete"],
         "timestampCoverage": raw["timestampCoverage"],
-        "summary": digest(&records, status, raw["currentTask"].as_str(), "", 8192),
+        "summary": summary,
     })
 }
 
@@ -303,19 +322,13 @@ impl Archive<'_> {
         let summary_path = directory.join(&summary_name);
         let sha = hash(bytes);
         let summary = compressed_summary(self, bytes, raw, status);
-        let summary_bytes = serde_json::to_vec_pretty(&summary).map_err(|_| "summary_encode_failed")?;
+        let summary_bytes =
+            serde_json::to_vec_pretty(&summary).map_err(|_| "summary_encode_failed")?;
         let summary_sha = hash(&summary_bytes);
         let entry = json!({"harness":self.harness,"sessionId":self.id,"path":path,"sha256":sha,"source":raw["source"],"complete":raw["complete"],"timestampCoverage":raw["timestampCoverage"],"limitations":raw.get("limitations").cloned().unwrap_or(json!([])),
             "compressedCopy": {"path": summary_path, "sha256": summary_sha, "format": "agent-herder-session-summary-v1"}});
         let persisted = (|| -> io::Result<()> {
-            let mut dir = File::open("/")?;
-            for component in root.components() {
-                match component {
-                    Component::RootDir => {}
-                    Component::Normal(name) => dir = open(&dir, name, libc::O_DIRECTORY)?,
-                    _ => return Err(io::Error::other("invalid workspace path")),
-                }
-            }
+            let mut dir = open_dir(root)?;
             for part in [".agent-herder", "transcripts", &harness] {
                 dir = subdir(&dir, part)?
             }
@@ -350,7 +363,7 @@ impl Archive<'_> {
                 json!({"code":"inline_limit_exceeded","limitBytes":INLINE_CAP,"handle":handle}),
             );
         }
-        let mut result = json!({"format":"native","session_ref":self.session_ref,"handle":handle,"digest":digest(&parse_document(bytes,raw["source"]["format"].as_str().unwrap_or("")),status,raw["currentTask"].as_str(),options.query.as_deref().unwrap_or(""),budget),"complete":entry["complete"],"source":entry["source"],"timestampCoverage":entry["timestampCoverage"],"limitations":entry["limitations"],"compressedCopy":summary});
+        let mut result = json!({"format":"native","session_ref":self.session_ref,"handle":handle,"digest":digest(&parse_document(bytes,raw["source"]["format"].as_str().unwrap_or("")),status,raw["currentTask"].as_str(),options.query.as_deref().unwrap_or(""),budget),"complete":entry["complete"],"source":entry["source"],"timestampCoverage":entry["timestampCoverage"],"limitations":entry["limitations"],"compressedCopy":entry["compressedCopy"]});
         if options.inline {
             result["bytes_base64"] = json!(STANDARD.encode(bytes));
             result["encoding"] = json!("base64")
@@ -450,6 +463,28 @@ mod tests {
         assert_eq!(summary["summary"]["counts"]["messages"], 2);
         assert_eq!(summary["summary"]["recent"][1]["text"], "skill saved");
         assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
+    }
+
+    #[test]
+    fn compressed_summary_contains_bounded_hermes_cli_output() {
+        let archive = Archive {
+            workspace: Path::new("/workspace"),
+            harness: "hermes",
+            host: "test",
+            id: "native-id",
+            session_ref: "ref",
+        };
+        let bytes = serde_json::to_vec(&json!({
+            "schema":"agent-herder.hermes-cli-trace.v1",
+            "stdout":"Пр".repeat(300), "stderr":"failed"
+        }))
+        .unwrap();
+        let raw = json!({"source":{"kind":"observed-cli-output","format":"json"}});
+        let summary = compressed_summary(&archive, &bytes, &raw, "idle");
+        let output = &summary["summary"]["outputExcerpt"];
+        assert_eq!(output["stdout"].as_str().unwrap().chars().count(), 256);
+        assert_eq!(output["stderr"], "failed");
+        assert_eq!(summary["summary"]["counts"]["messages"], 0);
     }
 
     #[test]
