@@ -188,4 +188,19 @@ mod tests {
             "inventory_cursor_invalid"
         );
     }
+
+    #[test]
+    fn project_session_preserves_rfc3339_last_activity() {
+        let row = json!({
+            "session_ref": "session-1",
+            "id": "session-1",
+            "lastActivity": "2026-12-30T08:00:00Z",
+            "native": {"cwd": "/launch"},
+            "workspace": {},
+            "status": "running",
+            "title": "fixture",
+        });
+        let (_, projected) = project_session("peer-a", "opencode-a", "opencode", &row).unwrap();
+        assert_eq!(projected["lastActivity"], "2026-12-30T08:00:00Z");
+    }
 }
