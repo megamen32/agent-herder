@@ -27,6 +27,8 @@ mod types;
 #[cfg(test)]
 mod delivery_tests;
 #[cfg(test)]
+mod expiry_tests;
+#[cfg(test)]
 mod tests;
 
 pub use decide::outbox_key;
