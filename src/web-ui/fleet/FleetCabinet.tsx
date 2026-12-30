@@ -9,8 +9,23 @@ import {machineName,machineStatus,machineReason} from './machine-labels.js';
 import {fleetSessionStatus} from './session-labels.js';
 import {harnessLabel} from '../session-list-quick-filters.js';
 import {failedSessionSnapshot,type FleetSessionSnapshot} from './session-snapshot.js';
-import {helperEnabled,helperInventory,helperStorageKey,flipHelper} from './helper-inventory.js';
 import {activeActivityIndex,type ActiveActivityRow} from '../active-activity.js';
+type HelperStatus={name:string;label:string;lastRun:string;fault:string;enabled:boolean};
+const helperInventory:readonly HelperStatus[]=[
+ {name:'build-keeper',label:'Ограничитель сборок',lastRun:'Нет данных',fault:'—',enabled:true},
+ {name:'limit-readings',label:'Чтение лимитов',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
+ {name:'limit-watch',label:'Наблюдатель лимитов',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
+ {name:'agent-session-copy',label:'Копия сессий',lastRun:'Нет данных',fault:'—',enabled:true},
+ {name:'release-reliability',label:'Надёжность релиза',lastRun:'Нет данных',fault:'—',enabled:true},
+ {name:'main-compiles-mail',label:'Письмо о сборке main',lastRun:'Нет данных',fault:'—',enabled:true},
+ {name:'fleet-agent-rules-sync',label:'Синхронизация правил',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
+ {name:'cargo-target-sweep',label:'Очистка cargo target',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
+ {name:'own-links-watch',label:'Наблюдатель ссылок',lastRun:'Нет данных',fault:'Перенесён из /tmp при установке',enabled:true},
+ {name:'account-guard-copy',label:'Копия account guard',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
+];
+const helperStorageKey='agent-herder.helper-switches';
+const helperEnabled=(helper:HelperStatus,switches:Readonly<Record<string,boolean>>):boolean=>switches[helper.name]??helper.enabled;
+const flipHelper=(switches:Readonly<Record<string,boolean>>,name:string):Record<string,boolean>=>({...switches,[name]:!switches[name]});
 // Public machine catalog only: names to show while the first answer is on its way.
 const fleetCatalog:FleetHost[]=[
  {hostId:'roomhacker-server-100',label:'Сервер 100',uiUrl:'https://agent.bezrabotnyi.com',state:'stale',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[]},
