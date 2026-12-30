@@ -37,6 +37,9 @@ open | answered | closed, whose, project, ring_at, options, chosen}`
 
 A turn of a session ended and it is quiet for `quiet_minutes` (default 3),
 with no further turn, no open question, no unfinished children or waits.
+Before publishing an otherwise eligible turn, the HTTP shell checks the
+canonical wait authority for that session. An active wait or stop suppresses
+the notice; an unavailable authority is logged and does not stop notices.
 
 - Title = the session's title, text = the first line of its last answer;
   ended by an error: «Закончилась с ошибкой: …».
@@ -142,14 +145,12 @@ behind a real listener, a fake owner that resolves a session and records
 deliveries. It checks: the owner's question rings once at once on every
 device; an unknown one once with the mark and never after «Не моя»; an
 agent's only after `agent_minutes`; one end notice for the owner's session
-and none for an agent's, unknown, stopped or old one; an answer closes the
-others; a chosen option is delivered once; a restart repeats nothing; a
+and none for a waiting, agent's, unknown, stopped or old one; an answer closes
+the others; a refused option stays open and can then be delivered once; a restart repeats nothing; a
 failing device holds up only itself.
 
 ## Left
 
-- `waiting` of a session view is read from a `waiting` field of the row; no
-  owner fills it yet.
 - An index that lags may give the answer before the last one as the line of an
   end notice.
 

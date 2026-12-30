@@ -93,6 +93,7 @@ fn question(id: &str, native: &str) -> Value {
 
 struct World {
     push: Push,
+    panel: Panel,
     notices: Arc<Notices>,
     service: Arc<Mutex<Service>>,
     subs: Vec<Subscription>,
@@ -108,7 +109,7 @@ impl World {
             store.record(&self.push.owner, &read, now).unwrap();
             store.seen(&self.push.owner).unwrap()
         };
-        self.notices.look(&value, sessions, &|id| seen.get(id).copied(), now);
+        self.notices.look(&self.panel, &value, sessions, &|id| seen.get(id).copied(), now).await;
         channel::deliver(&self.push, &self.notices, &self.subs, &messages.into_iter().collect(), now).await;
     }
     /// (device path, push id, body or `close`) of what came since the last take.
@@ -152,7 +153,7 @@ async fn fake_push_service(service: Arc<Mutex<Service>>) -> String {
 
 /// The notice routes of herder-http behind a real listener, over a panel
 /// whose owner is the fake.
-async fn notice_server(dir: &std::path::Path, owner: Arc<Owner>, notices: Arc<Notices>) -> String {
+async fn notice_server(dir: &std::path::Path, owner: Arc<Owner>, notices: Arc<Notices>) -> (String, Panel) {
     let authority = Arc::new(ScopedAuthority::new(dir.join("db"), dir.join("gate"), "fixture".into()).unwrap());
     let server = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("fixture-owner".into()) }), None),
         vec![], authority, owner));
@@ -160,9 +161,9 @@ async fn notice_server(dir: &std::path::Path, owner: Arc<Owner>, notices: Arc<No
         server: server.into(), harness: "codex".into(), host: "h".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = routes(Notified { panel, notices: Some(notices) });
+    let app = routes(Notified { panel: panel.clone(), notices: Some(notices) });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    base
+    (base, panel)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -178,9 +179,10 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     let subs = vec![device("https://fcm.googleapis.com/fcm/send/phone"), device("https://fcm.googleapis.com/fcm/send/laptop")];
     for sub in &subs { assert_eq!(push.store.lock().unwrap().save("owner", &public_key, sub, t() - 100).unwrap(), Save::Saved); }
     let open = || Arc::new(Notices::open(dir.path().join("notices"), t()).unwrap());
-    let mut world = World { push, notices: open(), service: service.clone(), subs };
+    let notices = open();
     let owner = Arc::new(Owner::default());
-    let page = notice_server(dir.path(), owner.clone(), world.notices.clone()).await;
+    let (page, panel) = notice_server(dir.path(), owner.clone(), notices.clone()).await;
+    let mut world = World { push, panel, notices, service: service.clone(), subs };
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let post = |path: &str, body: Value| client.post(format!("{page}{path}")).json(&body).send();
     let (phone, laptop) = ("fcm/send/phone", "fcm/send/laptop");
