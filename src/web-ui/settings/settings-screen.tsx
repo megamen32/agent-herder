@@ -25,6 +25,7 @@ import { DeepSeekPace, IndexingSection } from "./indexing-section.js";
 import { RuntimeSection } from "./runtime-section.js";
 import { LessonsSection, WorkerModelsSection } from "./worker-models.js";
 import { HarnessRuntimeSection } from "./harness-runtime-section.js";
+import { SkillsSection } from "./skills-section.js";
 import { ProjectsSection } from "./projects-section.js";
 import { FleetConfirmation } from "./fleet-confirmation.js";
 import { CommonSettingsSection } from "./common-settings-section.js";
@@ -46,7 +47,7 @@ import "./settings-polish.css";
  * contour; the herder does not touch it, it only gives it a place.
  */
 
-export type SettingsTab = "settings" | "harnesses" | "projects" | "hooks";
+export type SettingsTab = "settings" | "harnesses" | "skills" | "projects" | "hooks";
 
 /**
  * The one line that says how the state of a setting is in effect.
@@ -103,7 +104,7 @@ export function SettingsScreen({
     {tab === "projects" ? <ProjectsSettings onOpenLaunchSettings={onOpenLaunchSettings} /> :
     <section className="herder-settings-page" aria-label="Настройки">
       <div className="tabs" role="tablist" aria-label="Разделы настроек">
-        {([['settings', 'Раздача дел'], ['harnesses', 'Среды'], ['hooks', 'События'], ['connection', 'Подключение']] as const).map(([key, label]) =>
+        {([['settings', 'Раздача дел'], ['harnesses', 'Среды'], ['skills', 'Скиллы'], ['hooks', 'События'], ['connection', 'Подключение']] as const).map(([key, label]) =>
           <button key={key} type="button" role="tab" aria-selected={current === key} onClick={() => {
             setConnecting(key === 'connection');
             onTabChange(key === 'connection' ? 'settings' : key);
@@ -111,6 +112,7 @@ export function SettingsScreen({
       </div>
       <div className="herder-settings-panel" role="tabpanel">
         {current === 'harnesses' && <HarnessRuntimeSection />}
+        {current === 'skills' && <SkillsSection />}
         {current === 'connection' && <McpConnectionSection />}
         {current === 'hooks' && <><HooksRuntimeSwitch /><HooksSection /></>}
         {current === 'settings' && <>

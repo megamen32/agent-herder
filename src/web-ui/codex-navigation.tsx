@@ -71,6 +71,7 @@ export const PAGE_PATHS = {
   settings: "/settings",
   harnesses: "/harnesses",
   hooks: "/hooks",
+  skills: "/skills",
   autopilot: "/autopilot",
   autocontinue: "/autocontinue",
   "launch-policy": "/launch-policy",
@@ -81,17 +82,17 @@ export const pagePath = (page: HerderPage): string => PAGE_PATHS[page];
 /** Какой пункт меню подсветить для адреса страницы. */
 export function sectionOfPage(page: string): SectionId {
   if (page in SECTIONS) return page as SectionId;
-  return ["harnesses", "hooks"].includes(page) ? "settings" : "chat";
+  return ["harnesses", "skills", "hooks"].includes(page) ? "settings" : "chat";
 }
 export const sectionHref = (id: SectionId, _path = "/"): string => pagePath(id);
 
-export const SETTINGS_TABS = ["projects", "settings", "harnesses", "hooks"] as const;
+export const SETTINGS_TABS = ["projects", "settings", "harnesses", "skills", "hooks"] as const;
 export const AUTOMATION_PAGES = ["autocontinue", "autopilot", "launch-policy"] as const;
 export type HerderPage = SectionId | (typeof SETTINGS_TABS)[number] | (typeof AUTOMATION_PAGES)[number];
 
 export const pageFromSearch = (search: string): HerderPage => {
   const page = new URLSearchParams(search).get("page");
-  return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
+  return ["statistics","search","machines","projects","settings","harnesses","skills","hooks","jobs","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
 };
 
 export const pageFromLocation = (pathname: string, search: string): HerderPage => {

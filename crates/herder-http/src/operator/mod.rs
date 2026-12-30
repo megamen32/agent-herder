@@ -86,7 +86,8 @@ async fn mutation_origin(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let requires_origin = path == "/api/settings"
         || path.starts_with("/api/settings/")
-        || path == "/api/mcp-connection";
+        || path == "/api/mcp-connection"
+        || path == "/api/skills";
     let native_runtime_write = path == "/api/harness-runtime"
         && !request.headers().contains_key(header::ORIGIN)
         && !request
