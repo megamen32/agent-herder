@@ -180,3 +180,25 @@ fn only_definitive_denials_exclude_an_account() {
         assert_eq!(unavailable_reason(&json!({"error_class":reason})).is_some(), denied);
     }
 }
+
+#[test]
+fn an_account_refused_now_keeps_its_bars_but_gets_no_work() {
+    let main = |class: Value, windows: Value| json!([{"provider":"codex","accounts":[{"backend_id":"main","error_class":class,"windows":windows}]}]);
+    let bars = json!([{"window":"weekly","used_percent":3,"reset_at":NOW + DAY}]);
+    let mut old = stamped(main(json!(null), bars.clone()), NOW - 180);
+    old[0]["windows"] = bars;
+    old[0]["observed_ms"] = json!((NOW - 180) * 1000);
+    let account = |plans: &Value| plans[0]["accounts"][0].clone();
+    let refused = with_last_known(main(json!("auth"), json!([])), &old, NOW);
+    assert_eq!(account(&refused)["windows"][0]["used_percent"], 3);
+    assert_eq!(unavailable_reason(&account(&refused)), Some("auth"));
+    // The refusal is not remembered: a look that only timed out says nothing about access.
+    let silent = with_last_known(main(json!("timeout"), json!([])), &refused, NOW + 60);
+    assert_eq!(account(&silent)["windows"][0]["used_percent"], 3);
+    assert_eq!(unavailable_reason(&account(&silent)), None);
+    // The same beside an account that did answer.
+    let two = |mut plans: Value| { plans[0]["accounts"].as_array_mut().unwrap().push(json!({"backend_id":"side","plan_type":"prolite","windows":[{"window":"weekly","used_percent":10,"reset_at":NOW + DAY}]})); stamped(plans, NOW) };
+    let beside = with_last_known(two(main(json!("auth"), json!([]))), &old, NOW);
+    assert_eq!(account(&beside)["windows"][0]["used_percent"], 3);
+    assert_eq!(unavailable_reason(&account(&beside)), Some("auth"));
+}

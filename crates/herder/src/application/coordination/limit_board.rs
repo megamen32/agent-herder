@@ -85,6 +85,17 @@ fn still_holds(row: &Value, now: i64) -> bool {
         && row["windows"].as_array().into_iter().flatten().all(|w| w["reset_at"].as_i64().is_none_or(|r| r > now))
 }
 
+/// The last reading, with what the provider said this time about access: the
+/// bars stay on the page, but a refused account gets no work.
+fn kept(last: &Value, now: &Value) -> Value {
+    let mut row = last.clone();
+    match unavailable_reason(now) {
+        Some(reason) => row["refused"] = json!(reason),
+        None => drop(row.as_object_mut().and_then(|row| row.remove("refused"))),
+    }
+    row
+}
+
 /// A provider or one account of it that did not answer this time shows what it
 /// said last, until that is an hour old or its period has ended.
 pub fn with_last_known(mut plans: Value, old: &Value, now: i64) -> Value {
@@ -95,7 +106,12 @@ pub fn with_last_known(mut plans: Value, old: &Value, now: i64) -> Value {
         let answered = |plan: &Value| measured(plan) || plan["accounts"].as_array().into_iter().flatten().any(measured);
         if !answered(plan) {
             if still_holds(last, now) {
-                *plan = last.clone();
+                let mut kept = kept(last, plan);
+                for row in kept["accounts"].as_array_mut().into_iter().flatten() {
+                    let now = plan["accounts"].as_array().into_iter().flatten().find(|new| new["backend_id"] == row["backend_id"]);
+                    *row = self::kept(row, now.unwrap_or(&Value::Null));
+                }
+                *plan = kept;
             }
             continue;
         }
@@ -104,11 +120,11 @@ pub fn with_last_known(mut plans: Value, old: &Value, now: i64) -> Value {
         };
         for known in last["accounts"].as_array().into_iter().flatten().filter(|row| still_holds(row, now)) {
             match rows.iter().position(|row| row["backend_id"] == known["backend_id"]) {
-                Some(at) if !measured(&rows[at]) => rows[at] = known.clone(),
+                Some(at) if !measured(&rows[at]) => rows[at] = kept(known, &rows[at]),
                 Some(_) => {}
                 // The same subscription may answer under another id: its plan is there then.
                 None if rows.iter().any(|row| measured(row) && row["plan_type"] == known["plan_type"]) => {}
-                None => rows.push(known.clone()),
+                None => rows.push(kept(known, &Value::Null)),
             }
         }
     }
@@ -164,7 +180,7 @@ pub fn known_name<'a>(provider: &str, row: &Value, names: &'a [(String, i64)]) -
 
 /// A definitive denial, not a transient failure to read a limit.
 pub(super) fn unavailable_reason(row: &Value) -> Option<&str> {
-    row["error_class"].as_str().filter(|reason| matches!(*reason, "auth" | "no_active_plan" | "insufficient_balance"))
+    row["refused"].as_str().or(row["error_class"].as_str()).filter(|reason| matches!(*reason, "auth" | "no_active_plan" | "insufficient_balance"))
 }
 
 /// Why the bars of an account are missing, for its owner.
