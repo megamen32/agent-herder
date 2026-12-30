@@ -292,6 +292,13 @@ function doneToday(tasks, midnight) {
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
     .map(t => ({ id: t.id, topic: t.topic, ...itemLabel(t), pr: prOf(t.note), at: Date.parse(t.at) }));
 }
+/* Один промах чтения ничего не меняет для человека: говорим, только когда данные правда устарели. */
+function trouble(failed, stamp, now) {
+  if (!failed) return "";
+  if (!stamp) return "Пастух пока не отвечает. Дела появятся сами, обновлять страницу не нужно.";
+  const minutes = Math.floor((now - stamp) / 60000);
+  return minutes < 5 ? "" : `Пастух не отвечает уже ${plural(minutes, "минуту", "минуты", "минут")}. Показаны последние данные, страница спрашивает снова сама.`;
+}
 /* Несколько хозяев сценариев: пастух не выбирает сам, а называет их в отказе. */
 const hostsOf = answer => arr(answer?.candidates).map(c => c.instance_ref).filter(Boolean);
 /* Один запуск могут назвать оба хозяина. */
@@ -603,14 +610,14 @@ async function read(name, tool, input, take) {
     if (failed) throw new Error(data?.message || data?.code || "отказ");
     got[name] = arr(data?.[take]); delete bad[name];
     if (tool === "goal_list") everywhere = arr(data.topics);
-  } catch (e) { bad[name] = "Пастух не ответил: " + e.message + ". Показаны последние данные, окошко попробует ещё раз."; }
+  } catch (e) { bad[name] = e.message; }
 }
 async function findHosts() {
   try {
     const { data } = await call("workflow_runs", { state: "waiting", limit: 1 });
     hosts = hostsOf(data);
     if (!hosts.length) hosts = [null];
-  } catch (e) { bad.runs = "Пастух не ответил: " + e.message; }
+  } catch (e) { bad.runs = e.message; }
 }
 /* Запросы идут по одному: окошко не занимает очередь пастуха. */
 async function runs(state, limit, more = {}) {
@@ -623,7 +630,7 @@ async function runs(state, limit, more = {}) {
   }
   if (answered) got[state] = once(rows);
 }
-let busy = false;
+let busy = false, again;
 async function refresh() {
   if (busy || document.hidden) return;
   busy = true;
@@ -636,7 +643,11 @@ async function refresh() {
     await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
     if (waits) await runs("merges", 1, { name: "merge-green", state: "completed" });
   } finally { busy = false; }
-  $("problem").textContent = Object.values(bad)[0] || "";
+  const why = Object.values(bad)[0] || "";
+  $("problem").textContent = trouble(why, stamp, Date.now());
+  $("problem").title = why;
+  /* Отказ пастуха длится секунды: спрашиваем снова раньше, чем через минуту. */
+  if (why) { clearTimeout(again); again = setTimeout(refresh, 15000); }
   draw();
 }
 $("project").addEventListener("change", e => { project = e.target.value; tellHome(); draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
