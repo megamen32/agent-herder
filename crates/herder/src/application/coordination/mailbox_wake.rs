@@ -3,18 +3,19 @@
 //! Letters written by hand into the file wake their addressee as well.
 
 use super::{
-    channel::{Channel, Clock, Entry, OUTCOME_UNKNOWN, Outcome, Wake, Work, due_lines, failure_lines, key_hash, render_entry, wakes_for},
+    channel::{Channel, Clock, Entry, OUTCOME_UNKNOWN, Outcome, Wake, Work, due_lines, failure_lines, key_hash, render_entry, session::canonical, taught, wakes_for, way},
     channel_store::ChannelStore,
     mailbox::{Context, topic_key, topic_link},
-    mailbox_notice::{Notice, notice},
+    mailbox_notice::{Notice, Reader, notice},
 };
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, io, time::SystemTime};
+use std::{collections::{BTreeSet, HashMap, HashSet}, io, time::SystemTime};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicWake {
     pub topic: String,
     pub wake: Wake,
+    pub reader: Reader,
 }
 
 /// Remembers which files changed, so an idle mailbox costs one `stat` per topic.
@@ -25,6 +26,8 @@ pub struct Scan {
     forwarded: super::mailbox_address::Stamps,
     /// Who works, by topic: an item in one topic counts for letters in all.
     work: HashMap<String, Work>,
+    /// Sessions that have had the how-to, by topic: once is enough for all.
+    taught: HashMap<String, BTreeSet<String>>,
 }
 
 impl Scan {
@@ -56,6 +59,7 @@ impl Scan {
                 channel = store.read(&path)?;
             }
             self.work.insert(topic.clone(), Work::of(&topic, &channel));
+            self.taught.insert(topic.clone(), taught(&channel));
             self.seen.insert(topic.clone(), stamp);
             changed.push((topic, channel));
         }
@@ -66,7 +70,14 @@ impl Scan {
         let wakes = |(topic, channel): &(String, Channel)| {
             let topic = topic.clone();
             let wakes = wakes_for(channel, &work, now_ms).into_iter();
-            wakes.map(move |wake| TopicWake { topic: topic.clone(), wake }).collect::<Vec<_>>()
+            wakes
+                .map(|wake| {
+                    let session = canonical(&wake.session);
+                    let taught = self.taught.values().any(|known| known.contains(&session));
+                    let reader = Reader { taught, way: way(channel, &wake.member) };
+                    TopicWake { topic: topic.clone(), wake, reader }
+                })
+                .collect::<Vec<_>>()
         };
         Ok(changed.iter().flat_map(wakes).collect())
     }
@@ -136,7 +147,7 @@ pub fn delivery(
     let key = topic_key(store, &due.topic, ctx).ok()?;
     let link = topic_link(&ctx.public_base, &due.topic, &key);
     let code = super::mailbox_marks::code(&store.link_secret(&ctx.new_key).ok()?, &due.wake.session);
-    let Notice { text, given } = notice(&due.topic, &due.wake, &link, &code);
+    let Notice { text, given } = notice(&due.topic, &due.wake, due.reader, &link, &code);
     let args = json!({
         "session_ref": super::mailbox_session::canonical(&due.wake.session),
         "message": text,
@@ -229,12 +240,38 @@ mod tests {
         let due = |topic: &str, session: &str, at: &str| {
             let letter = Post { at: Some(at.into()), ..Post::default() };
             let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished: None };
-            TopicWake { topic: topic.into(), wake }
+            TopicWake { topic: topic.into(), wake, reader: Reader::default() }
         };
         let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
         let busy = HashSet::from(["2".to_owned()]);
         let started = startable(all, &busy, |due| due.topic != "later");
         assert_eq!(started, [due("b", "1", "T1"), due("a", "1", "T3")]);
+    }
+
+    /// The owner, 30.12: the how-to came with every letter, 4,955 times a week.
+    #[test]
+    fn a_chat_gets_the_how_to_once_whatever_the_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path().join("mail"));
+        let ctx = Context::now("mcp:test".into()).unwrap();
+        let mut scan = Scan::default();
+        let mut texts = Vec::new();
+        for topic in ["one", "two"] {
+            for (tool, args) in [
+                ("mailbox_join", json!({"topic":topic,"me":"b","session":"session:b"})),
+                ("mailbox_post", json!({"topic":topic,"me":"b","text":"I use the tools","nonce":"n"})),
+                ("mailbox_post", json!({"topic":topic,"me":"a","to":["b"],"tag":"question","text":"Up?","nonce":"q"})),
+            ] {
+                super::super::mailbox::call(&store, tool, args, &Context::now("mcp:test".into()).unwrap()).unwrap();
+            }
+            let due = scan.due(&store, ctx.now_ms, true).unwrap().pop().unwrap();
+            let (args, given) = delivery(&store, &due, 0, &ctx).unwrap();
+            texts.push(args["message"].as_str().unwrap().to_owned());
+            record(&store, &due, &given, None, Context::now("wake".into()).unwrap().now_ms).unwrap();
+        }
+        println!("{}\n=====\n{}", texts[0], texts[1]);
+        assert_eq!(texts.iter().map(|text| text.contains("This how-to comes once")).collect::<Vec<_>>(), [true, false]);
+        assert!(texts[1].contains("> Up?") && !texts[1].contains("https://"), "{}", texts[1]);
     }
 
     #[test]
@@ -269,6 +306,7 @@ mod tests {
         let due = TopicWake {
             topic: "k3s".into(),
             wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![], lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished: None },
+            reader: Reader::default(),
         };
         let mut other = due.clone();
         assert_eq!(request_key(&due, 0), request_key(&other, 0));

@@ -2,7 +2,7 @@ import React from "react";
 import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vitest";
-import { accountRows, add, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
+import { accountRows, add, projectLimit, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
 
 const models = { sizes: { S: ["A", "B"], M: ["B", "C"] }, places: { D: { instance: "local" } }, projects: { app: { sizes: { L: ["E"] }, future: true } }, extra: 42 };
 test.each([
@@ -53,6 +53,14 @@ test("join and split adjacent models", () => {
   expect(change.mock.calls[0][0].sizes.S).toEqual([["A", "B"]]);
   click(change.mock.calls[0][0]);
   expect(change.mock.calls[1][0]).toEqual(models);
+});
+
+test("only a list with equal models says what decides between them", () => {
+  const rule = "Из равных берётся та, чья подписка сильнее отстаёт по времени";
+  const page = (sizes: object) => renderToStaticMarkup(Cards({ models: { ...models, sizes }, change: vi.fn(), limits: {} }));
+  expect(page({ S: [["A", "B"]], M: ["C"] }).split(rule)).toHaveLength(2);
+  expect(page({ S: ["A", "B"], M: ["C"] })).not.toContain(rule);
+  expect(renderToStaticMarkup(Editor({ models, change: vi.fn(), limits: {} }))).not.toContain("больше запаса");
 });
 
 test("pointer drag, arrows, global switch and inherited project list", () => {
@@ -151,18 +159,6 @@ test("approximate cost and account plan selection", () => {
   expect(find(Editor({ models, change, limits: { D: reported } }), "Тариф D: 1")).toBeUndefined();
 });
 
-test('project account survives edits and can be cleared', () => {
-  const configured = { ...models, accounts: { other: { fixture: 'second' } }, accountPlans: { other: 'prolite' } };
-  const select = find(Editor({ models: configured, limits: {}, change: vi.fn() }), 'Аккаунт GPT: app');
-  expect(JSON.stringify(select.children)).toContain('prolite');
-  const change = vi.fn();
-  const draft = { ...models, accounts: { other: { fixture: 'second' } } };
-  for (const value of ['other', '']) {
-    find(Editor({ models: change.mock.lastCall?.[0] ?? draft, limits: {}, change }), 'Аккаунт GPT: app').onChange({ target: { value } });
-    expect(change.mock.lastCall?.[0].projects.app).toEqual({ ...models.projects.app, account: value || undefined });
-  }
-});
-
 test("a place keeps members of the mail instead of an instance", () => {
   const change = vi.fn();
   const blank = { ...models, places: { Dot: { instance: "" } } };
@@ -204,14 +200,32 @@ test("a note is edited under the places only for listed names without a place", 
   expect(find(editor, "Заметка: A").maxLength).toBe(200);
 });
 
-test("a project names the only accounts it takes", () => {
+test("one control per project: any account, one only, or any except one", () => {
   const change = vi.fn();
-  const draft = { ...models, accountPlaces: { "gpt/one": ["codex"], "gpt/two": ["oc"] }, projects: { app: { sizes: {}, onlyAccounts: ["gpt/one"] } } };
+  const accountPlaces = { "gpt/one": ["codex"], "gpt/two": ["oc/pool"], "claude/own": ["cc"] };
+  const draft = { ...models, accountPlaces, projects: { app: { sizes: {}, onlyAccounts: ["claude/own"] } } };
+  const select = (page: unknown) => find(page, "Аккаунт GPT: app");
   const page = Editor({ models: draft, change, limits: {} });
-  find(page, "Только GPT two: app").onChange();
-  expect(change.mock.calls[0][0].projects.app.onlyAccounts).toEqual(["gpt/one", "gpt/two"]);
+  expect(find(page, "Аккаунт Claude: app")).toBeUndefined();
+  for (const [rule, onlyAccounts, exceptAccounts] of [["only:gpt/two", ["claude/own", "gpt/two"], undefined],
+    ["except:gpt/one", ["claude/own"], ["gpt/one"]], ["", ["claude/own"], undefined]] as const) {
+    select(page).onChange({ target: { value: rule } });
+    const next = change.mock.lastCall?.[0];
+    expect(next.projects.app).toMatchObject({ onlyAccounts });
+    expect(next.projects.app.exceptAccounts).toEqual(exceptAccounts);
+    expect(select(Editor({ models: next, change, limits: {} })).value).toBe(rule);
+  }
+  const text = renderToStaticMarkup(page);
+  for (const option of ["любой, пастух выбирает по лимиту", "только two", "любой, кроме one"]) expect(text).toContain(option);
   find(page, "Входит в проект: app").onChange({ target: { value: "a, ,b" } });
-  expect(change.mock.calls[1][0].projects.app.parts).toEqual(["a", "b"]);
-  expect(renderToStaticMarkup(page)).toContain("Только аккаунты: GPT one");
-  expect(renderToStaticMarkup(Editor({ models, change, limits: {} }))).not.toContain("Аккаунты: любые");
+  expect(change.mock.lastCall?.[0].projects.app.parts).toEqual(["a", "b"]);
+  expect(select(Editor({ models, change, limits: {} }))).toBeUndefined();
+});
+
+test("a project shows the limit of the account it takes", () => {
+  const draft = { ...models, accounts: { one: { pool: "a" } }, accountPlaces: { "gpt/two": ["oc/pool"] }, places: { G: { instance: "oc", model: "pool/g" } } };
+  const limits = { G: { remainingPercent: 1, window: "weekly" }, "one/G": { remainingPercent: 2, window: "weekly" } };
+  const left = (project: object) => projectLimit(draft, { sizes: {}, ...project }, limits, "G")?.remainingPercent;
+  expect([left({}), left({ onlyAccounts: ["gpt/two"] }), left({ exceptAccounts: ["gpt/one"] })]).toEqual([1, 1, 1]);
+  expect([left({ onlyAccounts: ["gpt/one"] }), left({ exceptAccounts: ["gpt/two"] })]).toEqual([2, 2]);
 });
