@@ -193,6 +193,19 @@ async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::syn
     }
 }
 
+/// Pure: the order in which due sources are indexed, each with the number of
+/// its owner profile. The profiles take turns, so the newest sessions of every
+/// one come before the backlog of any.
+fn turns<T>(queues: Vec<Vec<T>>) -> Vec<(usize, T)> {
+    let mut queues: Vec<_> = queues.into_iter().map(Vec::into_iter).collect();
+    let mut order = Vec::new();
+    loop {
+        let before = order.len();
+        order.extend(queues.iter_mut().enumerate().filter_map(|(owner, queue)| queue.next().map(|item| (owner, item))));
+        if order.len() == before { return order; }
+    }
+}
+
 static COVERAGE: std::sync::Mutex<Option<super::coverage::Coverage>> = std::sync::Mutex::new(None);
 
 /// The last published counts of the current or last sweep, if any ran.
@@ -208,6 +221,7 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
     let allowed = |budget| !stop.load(Ordering::Acquire) && Budget::configured() == Some(budget);
     let Some(index) = VectorIndex::configured() else { return; };
     let mut coverage = Coverage::default();
+    let mut queues = Vec::with_capacity(profiles.len());
     for profile in profiles {
         if !allowed(limit.budget) { return; }
         let profile_path = profile.clone();
@@ -230,41 +244,43 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
             Err(reason) => { coverage.refuse_profile(reason); Vec::new() }
         };
         publish(&coverage);
-        for source in sources {
-            if !allowed(limit.budget) { return; }
-            if !indexing::enabled(&source.harness) { continue; }
-            let harness = source.harness;
-            let source_id = source.source;
-            let path = profile.clone();
-            let read_harness = harness.clone();
-            let read_source = source_id.clone();
-            let expected_budget=limit.budget;
-            let read_stop=Arc::clone(stop);
-            let prepared = tokio::task::spawn_blocking(move || {
-                if read_stop.load(Ordering::Acquire) || Budget::configured()!=Some(expected_budget) || !indexing::enabled(&read_harness) {
-                    return Err("indexing paused");
-                }
-                // Fresh authority at the exact source boundary, then skip
-                // unchanged sources before any text is read.
-                let permit = IndexScope::for_owner_profile(path)?.authorize(&read_harness, &read_source)?;
-                if read_stop.load(Ordering::Acquire) || Budget::configured()!=Some(expected_budget) {
-                    return Err("indexing paused");
-                }
-                indexing::prepare_source(permit, chrono::Utc::now().timestamp_millis(), ||{})
-            }).await.unwrap_or(Err("indexing stopped"));
-            let result = match prepared {
-                Ok(Some(prepared)) => {
-                    if !allowed(limit.budget) { return; }
-                    // Source-specific failure (including revoked authority) never
-                    // starts another concurrent task; other sources stay eligible.
-                    index.index_prepared_with_budget(prepared, limit, ||{}).await.map(|_| ())
-                }
-                Ok(None) => Ok(()),
-                Err(reason) => Err(reason),
-            };
-            coverage.settle(outcome(result));
-            publish(&coverage);
-        }
+        queues.push(sources);
+    }
+    for (owner, source) in turns(queues) {
+        let profile = &profiles[owner];
+        if !allowed(limit.budget) { return; }
+        if !indexing::enabled(&source.harness) { continue; }
+        let harness = source.harness;
+        let source_id = source.source;
+        let path = profile.clone();
+        let read_harness = harness.clone();
+        let read_source = source_id.clone();
+        let expected_budget=limit.budget;
+        let read_stop=Arc::clone(stop);
+        let prepared = tokio::task::spawn_blocking(move || {
+            if read_stop.load(Ordering::Acquire) || Budget::configured()!=Some(expected_budget) || !indexing::enabled(&read_harness) {
+                return Err("indexing paused");
+            }
+            // Fresh authority at the exact source boundary, then skip
+            // unchanged sources before any text is read.
+            let permit = IndexScope::for_owner_profile(path)?.authorize(&read_harness, &read_source)?;
+            if read_stop.load(Ordering::Acquire) || Budget::configured()!=Some(expected_budget) {
+                return Err("indexing paused");
+            }
+            indexing::prepare_source(permit, chrono::Utc::now().timestamp_millis(), ||{})
+        }).await.unwrap_or(Err("indexing stopped"));
+        let result = match prepared {
+            Ok(Some(prepared)) => {
+                if !allowed(limit.budget) { return; }
+                // Source-specific failure (including revoked authority) never
+                // starts another concurrent task; other sources stay eligible.
+                index.index_prepared_with_budget(prepared, limit, ||{}).await.map(|_| ())
+            }
+            Ok(None) => Ok(()),
+            Err(reason) => Err(reason),
+        };
+        coverage.settle(outcome(result));
+        publish(&coverage);
     }
     coverage.complete = true;
     publish(&coverage);
@@ -282,6 +298,11 @@ mod tests {
             "dimensions":super::super::DIMENSIONS,"verified":true}})
     }
 
+    #[test]
+    fn every_profile_gets_its_newest_sources_before_any_backlog() {
+        let order = turns(vec![vec!["codex new", "codex old", "codex older"], vec![], vec!["claude new", "claude old"]]);
+        assert_eq!(order, [(0, "codex new"), (2, "claude new"), (0, "codex old"), (2, "claude old"), (0, "codex older")]);
+    }
     #[test]
     fn verified_activation_defaults_operator_rate_but_rejects_malformed_explicit_limits() {
         let mut state = activation();
