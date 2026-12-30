@@ -143,9 +143,10 @@ Reloading the page read the on state back. Helper-only registration left the
 cabinet `current` and `previous` links untouched. No production timer or
 browser profile was used.
 
-The production `own-links-watch` invocation was not stopped. Its current
-process still has the old `/tmp` command line; the loaded unit points the
-next start at the durable location. The Rust HTTP boundary test is for GitHub
-Checks, not server-100. Live acceptance is still open: after the guarded
-rollout and registration, repeat the off/on read-back on the authorized
-machines page and record the next watcher PID and its durable command line.
+The production `own-links-watch` invocation was cut over reversibly on
+server-100: the old PID was stopped only after the durable copy was present,
+the user manager was reloaded, and the persistent unit was started. The new
+PID is running `/home/roomhacker/.local/share/agent-herder/helpers/own-links-watch/watch.py`;
+the old `/tmp/own-links` files remain untouched as rollback evidence. The Rust
+HTTP boundary test is for GitHub Checks, not server-100. The next acceptance
+step is the authorized machines-page off/on read-back after helper registration.

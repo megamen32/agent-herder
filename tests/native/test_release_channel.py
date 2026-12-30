@@ -83,6 +83,7 @@ class Installer(unittest.TestCase):
                 done = subprocess.run(
                     ["sh", str(ROOT / "scripts/install.sh"), *args], capture_output=True, text=True,
                     env={"PATH": os.environ["PATH"], "HOME": str(tmp), "AGENT_HERDER_HOME": str(home),
+                         "XDG_CONFIG_HOME": str(home / ".config"),
                          "AGENT_HERDER_RELEASES_URL": f"file://{tmp}/releases"})
                 self.assertEqual(done.returncode == 0, ok, done.stdout + done.stderr)
                 return done.stdout + done.stderr
@@ -97,6 +98,31 @@ class Installer(unittest.TestCase):
             self.assertEqual((home / "current/web-static/index.html").read_text(), "v0.3.0")
             self.assertFalse((home / "current/bin/SHA256SUMS").exists())
             self.assertTrue((home / "current/start-local.py").is_file())
+            helper_units = home / ".config/systemd/user"
+            expected_helpers = {
+                "herder-helper-account-guard-copy.service",
+                "herder-helper-agent-session-copy.service",
+                "herder-helper-account-guard-copy.timer",
+                "herder-helper-build-keeper.service",
+                "herder-helper-cargo-target-sweep.service",
+                "herder-helper-fleet-agent-rules-sync.service",
+                "herder-helper-limit-readings.service",
+                "herder-helper-limit-watch.service",
+                "herder-helper-main-compiles-mail.service",
+                "herder-helper-own-links-watch.service",
+                "herder-helper-release-reliability.service",
+                "herder-helper-agent-session-copy.timer",
+                "herder-helper-cargo-target-sweep.timer",
+                "herder-helper-fleet-agent-rules-sync.timer",
+                "herder-helper-limit-readings.timer",
+                "herder-helper-main-compiles-mail.timer",
+                "herder-helper-release-reliability.timer",
+            }
+            self.assertEqual({path.name for path in helper_units.iterdir()}, expected_helpers)
+            self.assertTrue((home / "current/helpers/units").is_dir())
+            self.assertTrue(all("# Managed by Agent Herder: helper unit" in path.read_text()
+                                for path in helper_units.iterdir()))
+            self.assertFalse(any("/tmp" in path.read_text() for path in helper_units.iterdir()))
             self.assertIn("already installed", install())
 
             install("--channel", "dev")
@@ -112,7 +138,7 @@ class Installer(unittest.TestCase):
             self.assertIn("checksum mismatch", install(ok=False))
             self.assertEqual(running(), "dev-1")
             self.assertIn("unknown channel", install("--channel", "beta", ok=False))
-            self.assertEqual([p.name for p in home.glob(".*")], [])
+            self.assertEqual([p.name for p in home.glob(".*")], [".config"])
 
             recorded = (tmp / "releases/latest/download" / (m.bundle_name() + ".sha256")).read_text().split()[0]
             stable = (tmp / "releases/latest/download" / m.bundle_name()).read_bytes()
