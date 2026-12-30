@@ -123,7 +123,13 @@ test("a finished PR is merged at the judged head without a model, PRs above it m
   expect(sets).toEqual([]);
 });
 
-test("the owner scan joins owner qualifiers with OR", async () => {\n  const { searchScripts } = world([pull]);\n  await main();\n  expect(searchScripts.some(script => script.includes("(user:megamen32 OR user:bezrabot)"))).toBe(true);\n});\n\ntest("a green PR in the second owner's repository is merged the same way", async () => {
+test("the owner scan joins owner qualifiers with OR", async () => {
+  const { searchScripts } = world([pull]);
+  await main();
+  expect(searchScripts.some(script => script.includes("(user:megamen32 OR user:bezrabot)"))).toBe(true);
+});
+
+test("a green PR in the second owner's repository is merged the same way", async () => {
   const { calls } = world([{ ...pull, repo: "bezrabot/exmanager-core", number: 6, branch: "occasion-store" }]);
   expect((await main()).told).toEqual({ "bezrabot/exmanager-core#6": "merged" });
   expect(calls[0]).toEqual(["/merge", "bezrabot/exmanager-core", "6", "abc", "squash"]);
