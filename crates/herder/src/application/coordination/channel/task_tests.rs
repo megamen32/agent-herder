@@ -253,10 +253,9 @@ fn an_item_closed_by_another_agent_tells_its_author_with_no_task() {
     let channel = fold(&file);
     let letter = channel.posts.last().unwrap();
     assert_eq!((letter.from.as_str(), letter.to.as_slice()), ("dot", ["chat".to_owned()].as_slice()));
-    for part in ["PR 1", "the page opens", "\"state\":\"open\"", "\"assignee\":\"dot\""] {
+    for part in ["PR 1", "the page opens", "check it yourself", "\"state\":\"open\"", "\"assignee\":\"dot\""] {
         assert!(letter.text.contains(part), "lacks {part}: {}", letter.text);
     }
-    assert!(!letter.text.contains("check it yourself"), "{}", letter.text);
     let (_, again) = after(&file, done("dot", &id));
     assert_eq!(again.line, None, "one letter for one close");
 
