@@ -2,7 +2,7 @@
 
 ## What to do first
 
-Choose work by its gain to the owner. First what they will notice: broken, slow, awkward, or asked for by them ([WISHES.md](../../WISHES.md)). Then what herder would stop working without. Splitting files, moving tests out and editing texts come last, when there is no other work, unless the file is in the way of the current change or over the hard size limit. Give a shared item its `gain` (`goal_set`): herder hands out items by it.
+Choose work by its gain to the owner. First what they will notice: broken, slow, awkward, or asked for by them (`gain: owner` in the shared list). Then what herder would stop working without. Splitting files, moving tests out and editing texts come last, when there is no other work, unless the file is in the way of the current change or over the hard size limit. Give a shared item its `gain` (`goal_set`): herder hands out items by it.
 
 ## Merging in a batch
 

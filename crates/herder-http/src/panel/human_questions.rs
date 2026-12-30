@@ -56,7 +56,7 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         (source,within(source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten())
     }));
     let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
-    let goals=async {within(panel.call("goal_list",json!({})),limit).await.and_then(Result::ok)};
+    let goals=async {within(panel.call("goal_list",json!({"brief":false})),limit).await.and_then(Result::ok)};
     let web_registered=sources.iter().any(|s|s.harness=="claude" && (s.instance=="claude-web" || s.host=="claude-web"));
     let web=async {
         if web_registered {within(herder::adapters::claude::web_questions(),limit).await.unwrap_or((vec![],true))} else {(vec![],false)}

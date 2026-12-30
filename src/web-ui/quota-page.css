@@ -51,3 +51,13 @@
 .account-owner, .account-owner form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
 .account-owner > span { overflow-wrap: anywhere; }
 .account-owner input { width: 200px; max-width: 100%; min-height: 36px; box-sizing: border-box; padding: 6px 10px; border: 1px solid var(--border-2); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font: inherit; }
+
+/* «Вход в Claude» card */
+.claude-signin { display: grid; gap: 12px; }
+.claude-signin-code { display: grid; gap: 10px; margin-top: 6px; }
+.claude-signin-code input { width: 100%; box-sizing: border-box; }
+.claude-signin-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.claude-signin .btn { min-height: 44px; }
+.claude-signin .row-top { flex-wrap: wrap; }
+.claude-signin .row-top > .state { white-space: normal; }
+.claude-signin-code > .btn { justify-self: start; }

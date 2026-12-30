@@ -40,6 +40,14 @@ fn archive_outcome(
     (state, value)
 }
 
+/// Pure: does a person's stop refuse this change? Archiving starts no work, so
+/// a stopped session can be put away (live 29.12: stopped test sessions could
+/// not be cleaned up); the stop itself stays and still holds off automatic
+/// continuing. Bringing a session back out stays refused while it is stopped.
+fn stop_refuses(held: bool, archived: bool) -> bool {
+    held && !archived
+}
+
 impl ScopedAuthority {
     /// Native callback is bounded and must never retry. The authority gate covers
     /// identity/STOP validation, dispatch and receipt persistence, as for send.
@@ -144,7 +152,7 @@ impl ScopedAuthority {
             }
             return Ok(result.and_then(|r|serde_json::from_str(&r).ok()).unwrap_or_else(||json!({"session_ref":session.0,"code":"archive_outcome_unknown","effect":"unknown"})));
         }
-        if scope_held(writer.connection(), &binding)? {
+        if stop_refuses(scope_held(writer.connection(), &binding)?, archived) {
             return Ok(json!({"code":"human_stop","effect":"none"}));
         }
         let prepared = writer
@@ -184,5 +192,15 @@ impl ScopedAuthority {
         .map_err(|_| GateError::Store)?;
         tx.commit().map_err(|_| GateError::Store)?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn table_a_stop_refuses_only_bringing_a_session_back() {
+        for (held, archived, refused) in [(false, true, false), (false, false, false), (true, true, false), (true, false, true)] {
+            assert_eq!(super::stop_refuses(held, archived), refused, "held={held} archived={archived}");
+        }
     }
 }

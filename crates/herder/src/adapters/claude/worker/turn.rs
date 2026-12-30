@@ -100,11 +100,11 @@ pub(in crate::adapters) enum Outcome {
     Answer(String),
     Quota(Option<i64>),
     Failed(String),
+    /// The provider refused the account (401/403): retrying the same key repeats it.
+    Auth(String),
     Stopped,
     /// Killed from outside before a result: the runner resumes the turn once.
     Cut,
-    /// The API refused the sign-in (401): the words of the CLI.
-    Auth(String),
 }
 
 pub(in crate::adapters) fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
@@ -185,23 +185,31 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
-/// The words of the CLI when the API refused its sign-in, from the assistant
-/// frame it makes up (`error: authentication_failed`) or the result frame.
+/// Pure: the CLI's words when the provider refused its sign-in, from the
+/// assistant frame it makes up (`error: authentication_failed`) or the result
+/// frame, which carries the HTTP status or only the words of the refusal.
 fn refused_sign_in(v: &Value) -> Option<String> {
-    let refused = v["api_error_status"] == 401 || v["error"] == "authentication_failed";
-    let words = match v["type"].as_str() {
-        Some("result") => v["result"].as_str().map(str::to_owned),
-        Some("assistant") => v["message"]["content"].as_array().map(|parts| {
+    let status = v["api_error_status"].as_i64().or(v["apiErrorStatus"].as_i64());
+    let result = v["result"].as_str().unwrap_or_default();
+    let refused = v["error"] == "authentication_failed"
+        || (v["is_error"] == true
+            && (matches!(status, Some(401 | 403))
+                || result.starts_with("Failed to authenticate")
+                || result.contains("API Error: 401")));
+    let words = match v["type"].as_str()? {
+        "result" => result.to_owned(),
+        "assistant" => v["message"]["content"].as_array().map_or(String::new(), |parts| {
             parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(" ")
         }),
-        _ => None,
+        _ => return None,
     };
-    refused.then(|| words.filter(|w| !w.trim().is_empty()).unwrap_or_else(|| "401".into()))
+    let words = if words.trim().is_empty() { "401".into() } else { words };
+    refused.then(|| words.chars().take(300).collect())
 }
 
-/// The failure a session keeps for a refused sign-in.
+/// The failure a session keeps for a refused sign-in; `cause` is what readers go by.
 fn sign_in_failure(words: &str) -> String {
-    json!({"kind":"auth","message":format!("auth: Claude Code sign-in refused: {words}")}).to_string()
+    json!({"cause":"auth","message":format!("Claude Code sign-in refused: {words}")}).to_string()
 }
 
 /// Started in the home folder, leave out a foreign home profile as project settings.
@@ -433,6 +441,33 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     Ok(ended(result, status))
 }
 
+/// Pure: the status of a turn that ended without an answer, with its failure
+/// written into the row.
+fn settle(row: &mut Value, outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Auth(words) => {
+            row["info"]["failure"] = json!(sign_in_failure(&words));
+            "failed"
+        }
+        Outcome::Unknown if row["resumed"] == true => "failed",
+        Outcome::Quota(reset) => {
+            row["info"]["failure"] =
+                json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
+            "failed"
+        }
+        Outcome::Failed(text) => {
+            row["info"]["failure"] = json!(text);
+            "failed"
+        }
+        Outcome::Unknown => {
+            mark_unknown(row);
+            "unknown"
+        }
+        Outcome::Answer(_) => "idle",
+        Outcome::Stopped | Outcome::Cut => "stopped",
+    }
+}
+
 type Execute = fn(&Path, &mut Value, &str, Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome>;
 pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
     let mut row = read(dir)?;
@@ -452,25 +487,7 @@ pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super:
             row["info"]["event"] = json!("completed");
             "idle"
         }
-        Outcome::Auth(words) => {
-            row["info"]["failure"] = json!(sign_in_failure(&words));
-            "failed"
-        }
-        Outcome::Unknown if row["resumed"] == true => "failed",
-        Outcome::Quota(reset) => {
-            row["info"]["failure"] =
-                json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
-            "failed"
-        }
-        Outcome::Failed(text) => {
-            row["info"]["failure"] = json!(text);
-            "failed"
-        }
-        Outcome::Unknown => {
-            mark_unknown(&mut row);
-            "unknown"
-        }
-        Outcome::Stopped | Outcome::Cut => "stopped",
+        other => settle(&mut row, other),
     };
     row["info"]["lastActivity"] = json!(at);
     row["info"]["nativeLastTurn"]["status"] = json!(match status {
@@ -505,6 +522,28 @@ fn expired_windows_are_unknown() {
         );
     }
     assert!(fresh_plan(plan, 20).is_none());
+}
+
+#[test]
+fn a_refused_account_is_an_auth_failure() {
+    let words = "Failed to authenticate. API Error: 401 Invalid API key";
+    for (line, expected) in [
+        (json!({"type":"result","subtype":"success","is_error":true,"result":words}), Outcome::Auth(words.into())),
+        (json!({"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":"x"}), Outcome::Auth("x".into())),
+        (json!({"type":"result","subtype":"success","is_error":true,"api_error_status":403,"result":"y"}), Outcome::Auth("y".into())),
+        (json!({"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":words}]}}), Outcome::Auth(words.into())),
+        (json!({"type":"result","subtype":"success","is_error":true,"api_error_status":500,"result":"z"}), Outcome::Unknown),
+        (json!({"type":"result","subtype":"success","result":"API Error: 401 is a fine topic"}), Outcome::Answer("API Error: 401 is a fine topic".into())),
+    ] {
+        assert_eq!(event(Outcome::Unknown, &line, "s"), expected, "{line}");
+    }
+    // A failed exit keeps the refusal; it is not resumed as a cut turn.
+    assert_eq!(outcome(Outcome::Auth("a".into()), Some(1), None), Outcome::Auth("a".into()));
+    let mut row = json!({"info":{"status":"running"},"messages":[]});
+    assert_eq!(settle(&mut row, Outcome::Auth(words.into())), "failed");
+    let failure: Value = serde_json::from_str(row["info"]["failure"].as_str().unwrap()).unwrap();
+    assert_eq!(failure["cause"], "auth");
+    assert_eq!(failure["message"], format!("Claude Code sign-in refused: {words}"));
 }
 
 #[test]

@@ -10,6 +10,9 @@ src/web-ui/session-questions.tsx
 # Owner notices on that page and in the settings; the deciding stays in Rust.
 src/web-ui/owner-notices-inbox.tsx
 src/web-ui/settings/owner-notices-section.tsx
+# Browser-only «Вход в Claude» card (React presentation). Profile state, the sign-in
+# process, link parsing and code delivery stay in Rust (adapters/claude/signin).
+src/web-ui/claude-signin-panel.tsx
 *.lock
 *lock.json
 *lock.yaml
