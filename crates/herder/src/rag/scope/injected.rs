@@ -67,9 +67,48 @@ fn without_agents_block(text: &str) -> String {
     }
 }
 
+/// Owner text in Claude exports is explicitly attributed. Mail/coordination
+/// envelopes are user-role rows too, but are not the owner's utterance.
+pub(super) fn owner_request_talk(text: &str) -> String {
+    if text.contains("Mail in herder (пастух)") || text.starts_with("Coordinator relay:") {
+        return String::new();
+    }
+    let mut picked = Vec::new();
+    for (tag, attr) in [("message", "from=\"human\""), ("cited", "author=\"user\"")] {
+        let open = format!("<{tag} {attr}>");
+        let close = format!("</{tag}>");
+        let mut rest = text;
+        while let Some(start) = rest.find(&open) {
+            let body = &rest[start + open.len()..];
+            let Some(end) = body.find(&close) else { break };
+            picked.push(body[..end].to_owned());
+            rest = &body[end + close.len()..];
+        }
+    }
+    if picked.is_empty() {
+        own_talk(text)
+    } else {
+        picked.join("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::own_talk;
+    use super::{own_talk, owner_request_talk};
+
+    #[test]
+    fn only_explicit_owner_attribution_and_no_coordination_envelopes() {
+        assert_eq!(
+            owner_request_talk("<message from=\"human\">owner words</message>"),
+            "owner words"
+        );
+        assert_eq!(
+            owner_request_talk("<cited author=\"user\">quoted owner words</cited>"),
+            "quoted owner words"
+        );
+        assert_eq!(owner_request_talk("Mail in herder (пастух), topic x"), "");
+        assert_eq!(owner_request_talk("Coordinator relay: owner said x"), "");
+    }
 
     #[test]
     fn an_instructions_block_and_reminders_are_not_talk() {

@@ -53,7 +53,7 @@ pub(super) fn messages(rows: Vec<Row>) -> Vec<Message> {
     rows.into_iter()
         .filter(|row| matches!(row.role.as_str(), "user" | "assistant" | "legacy"))
         // What an assistant says is its own; other rows may carry the harness's blocks.
-        .map(|row| Row { text: if row.role == "assistant" { row.text } else { super::injected::own_talk(&row.text) }, ..row })
+        .map(|row| Row { text: if row.role == "assistant" { row.text } else { super::injected::owner_request_talk(&row.text) }, ..row })
         .filter(|row| !row.text.trim().is_empty())
         .map(|row| Message { id: row.id, role: row.role, text: row.text, timestamp_ms: row.timestamp_ms.unwrap_or(0) })
         .collect()
@@ -67,7 +67,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE session_search_state(session_ref TEXT PRIMARY KEY,snapshot_id TEXT,content_truncated INT);
             CREATE TABLE session_search_messages(session_ref TEXT,message_id TEXT,message_no INT,role TEXT,content TEXT,timestamp_ms INT);
-            INSERT INTO session_search_state VALUES('a','messages:v2:complete:1',0);
+            INSERT INTO session_search_state VALUES('a','messages:v3:complete:1',0);
             INSERT INTO session_search_messages VALUES('a','m2',2,'assistant','second answer',20),('a','m1',1,'user','first question',10),
                 ('a','t',3,'tool','tool output stays out',30),('a','e',4,'user','   ',40),('b','x',1,'user','other session',1);").unwrap();
         db
@@ -83,6 +83,20 @@ mod tests {
     }
 
     #[test]
+    fn stored_user_rows_keep_owner_claude_words_not_mail_wrappers_or_relays() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"CREATE TABLE session_search_messages(session_ref TEXT,message_id TEXT,message_no INT,role TEXT,content TEXT,timestamp_ms INT);
+            INSERT INTO session_search_messages VALUES
+            ('a','request',1,'user','<message from="human">безбраузер менять настройку через файлы в хроме</message>',1),
+            ('a','cite',2,'user','<cited author="user">я хочу менять настройку через файлы</cited>',2),
+            ('a','mail',3,'user','Mail in herder (пастух), topic agent-herder: безбраузер настройка',3),
+            ('a','relay',4,'user','Coordinator relay: owner wants to change browser settings',4);"#).unwrap();
+        let found = messages(rows(&db, "a").unwrap());
+        let shape: Vec<_> = found.iter().map(|m| (m.id.as_str(),m.text.as_str())).collect();
+        assert_eq!(shape, [("request","безбраузер менять настройку через файлы в хроме"),("cite","я хочу менять настройку через файлы")]);
+    }
+
+    #[test]
     fn a_legacy_whole_transcript_row_without_time_is_kept() {
         let row = Row { id: "@legacy".into(), role: "legacy".into(), text: "old text".into(), timestamp_ms: None };
         let kept = messages(vec![row]);
@@ -92,7 +106,7 @@ mod tests {
     #[test]
     fn the_revision_is_read_without_any_message_and_old_schemas_are_named() {
         let db = word_index();
-        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v2:complete:1".into(), false)));
+        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v3:complete:1".into(), false)));
         assert_eq!(revision(&db, "b").unwrap(), None);
         assert_eq!(schema_ready(&db), Err(WORD_INDEX_OLD));
         db.pragma_update(None, "user_version", 5).unwrap();
@@ -102,6 +116,6 @@ mod tests {
     fn truncated_content_is_reported_as_partial() {
         let db = word_index();
         db.execute("UPDATE session_search_state SET content_truncated=1 WHERE session_ref='a'", []).unwrap();
-        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v2:complete:1".into(), true)));
+        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v3:complete:1".into(), true)));
     }
 }
