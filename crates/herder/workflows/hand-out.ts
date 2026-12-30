@@ -188,6 +188,24 @@ export function dotActionExport(context: any, actions: any[], result: any): { id
 
 type Part = { members: string[] } | { models: any[] };
 
+type Place = { instance?: string; model?: string; members?: string[] };
+
+// Keep the chosen accounts in order. A move is safe only when the old and new
+// places left over for that model can be paired unambiguously.
+export function currentPlaces(old: Place[], now: { heldBy?: string; task?: { route?: Place[] } } | undefined): Place[] {
+  if (now?.heldBy || !Array.isArray(now?.task?.route)) return old;
+  const models = now.task.route.filter(place => place?.instance && !place.members?.length);
+  const exact = old.map(place => models.find(candidate => candidate.instance === place.instance && candidate.model === place.model));
+  const unclaimed = models.filter(candidate => !exact.includes(candidate));
+  const next = old.flatMap((place, i) => {
+    const same = exact[i];
+    if (same) return [same];
+    if (!place.model || old.some((other, j) => i !== j && !exact[j] && other.model === place.model)) return [];
+    const moves = unclaimed.filter(candidate => candidate.model === place.model);
+    return moves.length === 1 ? moves : [];
+  });
+  return next.length ? next : old;
+}
 
 // The review of the fresh Dot exports of a run: one cheap ask reads every export once and names its
 // concrete faults; the pure code below counts faults across runs and keeps one short list of the
@@ -353,18 +371,19 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     }
     let asked = 0;
     // Any change of a branch counts as its planner's decision, so a planner waits for the reset in its run.
-    const run = async (prompt: string, places: any[]) => {
-      if (asked > 0) {
-        try {
-          const current = await call("goal_set", { ...item, state: "active" });
-          places = currentPlaces(places, current);
-        } catch (_) { /* Retain the last known route if its refresh fails. */ }
-      }
-      asked += 1;
-      const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
-      asked += 1;
-      const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
-      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
+    const runner = (places: Place[]) => {
+      let current = places;
+      return async (prompt: string) => {
+        asked += 1;
+        if (asked > 1) {
+          // Active is an open state: the holder gets the current route even when nothing changes.
+          try { current = currentPlaces(current, await call("goal_set", { ...item, state: "active" })); }
+          catch (_) { /* Keep the last known route when refresh fails. */ }
+        }
+        const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
+        return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
+      };
+    };
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
     const give = async (members: string[], prompt: string): Promise<any> => {
@@ -448,6 +467,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           answer = said;
           // One repair goes to the same member by the same way, the next ones to the models after it.
           const after = all.slice(n + 1).flatMap(rest => "models" in rest ? rest.models : []);
+          const run = runner(after);
           let repairs = 0;
           const repair = async (text: string) => {
             repairs += 1;
@@ -456,7 +476,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
             if (again.gone) throw new Error("the item was given to somebody else");
             if (!again.back) return again;
             if (!after.length) return { outcome: "not_done", result: again.note ?? "no place left for the repair" };
-            return run(text, after);
+            return run(text);
           };
           if (answer.pr) {
             const checked = await followChecks(answer, prompt, repair);
@@ -466,9 +486,10 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
             };
           }
         } else {
-          answer = await run(prompt, part.models);
-          if (!start.planner && answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
-          if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, text => run(text, part.models));
+          const run = runner(part.models);
+          answer = await run(prompt);
+          if (!start.planner && answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result);
+          if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, run);
         }
       }
     };
