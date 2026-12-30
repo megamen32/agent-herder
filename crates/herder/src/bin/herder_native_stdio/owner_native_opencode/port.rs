@@ -215,10 +215,11 @@ impl ApplicationPort for OwnerApp {
                 },
                 |limit| {
                     let connection = self.interrupt.control.connection().clone();
-                    let sessions = thread_block_on(async move {
+                    let inventory = thread_block_on(async move {
                         OpenCodeSessionReader::new(connection).search_inventory(limit).await
                     })?;
-                    Ok(sessions
+                    Ok(inventory
+                        .sessions
                         .into_iter()
                         .map(|session| json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}))
                         .collect())

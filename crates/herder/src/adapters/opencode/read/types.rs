@@ -44,6 +44,15 @@ pub struct OpenCodeSessionPage {
     pub next: Option<String>,
 }
 
+/// One bulk metadata inventory for a search. `complete` is false when a slow
+/// or transiently failing page stopped the walk early; the sessions carried
+/// are the verified ones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenCodeSearchInventory {
+    pub sessions: Vec<OpenCodeSession>,
+    pub complete: bool,
+}
+
 /// One native OpenCode message projected without inventing turn links.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenCodeMessage {

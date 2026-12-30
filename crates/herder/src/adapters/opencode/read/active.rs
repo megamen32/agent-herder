@@ -96,10 +96,14 @@ impl OpenCodeSessionReader {
     /// One metadata inventory for a search, rather than one HTTP request per
     /// registered session. Keep the native archive default (no filter).
     /// A slow page leaves the observations already available to the caller.
-    pub async fn search_inventory(&self, limit: usize) -> Result<Vec<OpenCodeSession>, ReadError> {
+    pub async fn search_inventory(
+        &self,
+        limit: usize,
+    ) -> Result<OpenCodeSearchInventory, ReadError> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
         let mut sessions = Vec::new();
         let mut cursor = None::<String>;
+        let mut complete = true;
         while sessions.len() < limit {
             let mut url = self.connection.endpoint().clone();
             let remaining = limit - sessions.len();
@@ -119,8 +123,12 @@ impl OpenCodeSessionReader {
             )
             .await
             {
-                Ok(result) => result?,
-                Err(_) => break,
+                Ok(Ok(page)) => page,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
             };
             if page.sessions.is_empty() {
                 break;
@@ -131,7 +139,7 @@ impl OpenCodeSessionReader {
                 break;
             }
         }
-        Ok(sessions)
+        Ok(OpenCodeSearchInventory { sessions, complete })
     }
 
     async fn session_page(
