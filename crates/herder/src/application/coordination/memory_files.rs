@@ -100,7 +100,7 @@ impl<'a> MemoryFiles<'a> {
             let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".md")) else {
                 continue;
             };
-            if matches!(id, "MEMORY" | "README") {
+            if format::reserved(id) {
                 continue;
             }
             let record = dir.read(&name.to_string_lossy()).ok().and_then(|mut file| {

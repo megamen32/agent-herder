@@ -9,11 +9,16 @@ pub(super) struct Document {
     pub body: String,
 }
 
+/// The index and the read-me are no records, however they are spelled.
+pub(super) fn reserved(id: &str) -> bool {
+    id.eq_ignore_ascii_case("memory") || id.eq_ignore_ascii_case("readme")
+}
+
 pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
-        && !matches!(name, "memory" | "readme")
+        && !reserved(name)
         && name
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
@@ -226,8 +231,7 @@ pub(super) fn linked_file(line: &str) -> Option<&str> {
         && !id.starts_with('.')
         && !id.contains(['/', '\\'])
         && !id.chars().any(char::is_control)
-        && !id.eq_ignore_ascii_case("memory")
-        && !id.eq_ignore_ascii_case("readme"))
+        && !reserved(id))
     .then_some(file)
 }
 

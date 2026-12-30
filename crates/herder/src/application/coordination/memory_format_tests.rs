@@ -107,3 +107,11 @@ fn brief_prefers_project_and_bounds_a_long_common_index() {
     assert_eq!(date_key("2026-12-30T06:32:12Z"), 20261230);
     assert_eq!(date_key("not a date"), 0);
 }
+
+#[test]
+fn the_index_and_the_readme_are_no_records_in_any_spelling() {
+    for id in ["MEMORY", "memory", "README", "Readme"] {
+        assert!(reserved(id), "{id}");
+    }
+    assert!(!reserved("memory-files"));
+}
