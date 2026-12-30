@@ -1,8 +1,10 @@
 // Merges the owner's finished pull requests by itself: no model looks, merges or decides. What stands
 // in the way (conflict, red check, unanswered P0/P1 review) becomes an item for the cheap models of
 // the topic `ci-repair` (worker-models.json). It never rolls anything out.
-// When many PRs of one repository wait for GitHub's machines, they go through the checks together as one
-// batch: a PR of its own whose branch merge-batch/… holds the heads of its members (owner, 27.12.2026).
+// When several PRs of one repository wait for GitHub's machines, they go through the checks together as one
+// batch: a PR of its own whose branch merge-batch/… holds the heads of its members (owner, 27.12.2026). A
+// PR joins while it still waits (owner, 30.12.2026); the halves of a red batch find who broke it, and a
+// fresh worker repairs that one while the others land.
 // Save as merge-green on opencode-noticeplace-local. Needs trusted exec with a signed-in gh.
 // Off for one PR: draft, or "do not merge" in its title or a label. Off for a repository: put its full
 // name into the list `off` of the workflow state (it replaces the list below).
@@ -18,7 +20,7 @@ const quiet = 60 * minute;   // whoever opened it may be repairing it
 const stale = day;           // checks older than this are run again on top of the present base
 const old = 3 * day;         // older heads are sorted by somebody who reads them
 const perRun = 2;            // new repairs in one look
-const many = 8;              // more PRs than this waiting for a machine make a batch
+const many = 1;              // more PRs than this waiting for a machine make a batch
 const most = 20;             // members of one batch
 
 export type Check = { name: string; app: string; state: string; run: number | null };
@@ -81,13 +83,13 @@ export const serious = (threads: Thread[]) => threads.filter(thread => !thread.r
 export const readyNow = (pulls: Pull[], off: string[], time: number): { [key: string]: string } =>
   Object.fromEntries(pulls.filter(p => look(p, pulls, off, time) === "ready").map(p => [keyOf(p), p.head]));
 
-// Pure: the PRs of one repository and base that all wait for a machine, when there are many of them. One batch
+// Pure: the PRs of one repository and base that still wait for a machine, when there are at least two. One batch
 // (and its halves) at a time; a PR that a batch gave back proves itself alone.
 export function batches(pulls: Pull[], off: string[], time: number, reruns: Counts): Pull[][] {
   const waits = pulls.filter(p => {
     const open = p.checks.filter(check => going.includes(check.state));
     return look(p, pulls, off, time) === "checks are running" && !members(p).length && !failed(p).length && p.mergeable === "MERGEABLE"
-      && time - p.committedMs >= 2 * settle && open.every(check => check.state !== "IN_PROGRESS") && !reruns[aloneKey(p)]
+      && time - p.committedMs >= 2 * settle && open.some(check => check.state !== "IN_PROGRESS") && !reruns[aloneKey(p)]
       && !pulls.some(other => other.repo === p.repo && members(other).length);
   });
   const queues = new Map<string, Pull[]>();

@@ -286,13 +286,15 @@ test("a member is left alone while its batch is open", () => {
 
 test.each([
   ["nine that wait", nine, {}, [1, 2, 3, 4, 5, 6, 7, 8, 9]],
-  ["eight are few enough", nine.slice(1), {}, null],
-  ["one that runs already goes on alone", [...nine.slice(1), { ...nine[0], checks: [queued, { ...queued, state: "IN_PROGRESS" }] }], {}, null],
-  ["a red one is no candidate", [...nine.slice(1), { ...nine[0], checks: [queued, red] }], {}, null],
-  ["a fresh push is no candidate", [...nine.slice(1), { ...nine[0], committedMs: time - 60000 }], {}, null],
-  ["one that a batch gave back proves itself alone", nine, { "megamen32/App#1@alone@h1": 1 }, null],
+  ["two are enough (owner, 30.12.2026)", nine.slice(7), {}, [8, 9]],
+  ["a single one goes on alone", nine.slice(8), {}, null],
+  ["one that still waits for a machine joins, whatever runs already", [nine[1], { ...nine[0], checks: [queued, { ...queued, state: "IN_PROGRESS" }] }], {}, [2, 1]],
+  ["one whose last check runs goes on alone", [nine[1], { ...nine[0], checks: [{ ...queued, state: "IN_PROGRESS" }] }], {}, null],
+  ["a red one is no candidate", [nine[1], { ...nine[0], checks: [queued, red] }], {}, null],
+  ["a fresh push is no candidate", [nine[1], { ...nine[0], committedMs: time - 60000 }], {}, null],
+  ["one that a batch gave back proves itself alone", nine.slice(0, 2), { "megamen32/App#1@alone@h1": 1 }, null],
   ["no second batch beside an open one", [...nine, { ...batch, title: "Batch of 2 PRs: #20 #21" }], {}, null],
-  ["two bases are two queues", nine.map(p => p.number > 5 ? { ...p, base: "release" } : p), {}, null],
+  ["two bases are two queues", [nine[0], { ...nine[1], base: "release" }], {}, null],
 ])("batches: %s", (_, pulls, reruns, found) =>
   expect(batches(pulls as Pull[], [], time, reruns as any).map(all => all.map(p => p.number))).toEqual(found ? [found] : []));
 
