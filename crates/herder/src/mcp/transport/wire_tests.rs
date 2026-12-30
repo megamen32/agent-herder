@@ -461,7 +461,7 @@ async fn adapter_read_cooldown_does_not_refuse_coordination_reads() {
             result.structured_content.as_ref().and_then(|value| value["code"].as_str()),
             Some("owner_read_cooling_down")
         );
-        assert_eq!(result.is_error, None);
+        assert_eq!(result.is_error, Some(false));
     }
     assert!(started.elapsed() >= Duration::from_secs(5));
 }
