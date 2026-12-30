@@ -277,29 +277,27 @@ def run(stack, bins, root):
     # Live 29.12 on server-100: a finished, idle chat; the hour was used up; the send over the limit came back
     # "outcome unknown", the chat stayed running for 57 minutes and refused every later message, also after the
     # limit was raised. Now the send is plainly not sent, the chat stays idle, and a raised limit frees it at once.
-    exact(status(rpc, session), 'idle', 'the old chat is finished')
+    # A chat nobody stopped: `session` above carries a person's stop, which holds every later send (not_claimed).
+    old = many
+    exact(status(rpc, old), 'idle', 'the old chat is finished')
     save(40, len(ledger()))
     time.sleep(3)  # the core hands the limits to the runner every second
     sent = len(world.rows('send'))
     # A pre-press pace refusal is returned synchronously: there is no task to wait for
     # because the page never received the message.
-    pace_request = {'session_ref': session, 'mode': 'current',
+    pace_request = {'session_ref': old, 'mode': 'current',
                     'message': 'Сверх лимита.', 'request_key': 'over-pace'}
     refused = rpc_tool(rpc, 'deliver_message', pace_request)
-    # A concurrent scoped-stop tick may lose the claim before the native handoff;
-    # the explicit none-effect refusal is safe to replay with the same key.
-    if refused.get('structuredContent', {}).get('reason') == 'not_claimed':
-        refused = rpc_tool(rpc, 'deliver_message', pace_request)
     said = json.dumps(refused, ensure_ascii=False)
     check('deepseek_pace' in said and 'retry after' in said and 'outcome_unknown' not in said and 'admissionUnknown' not in said,
           f'a send over the limit is plainly not sent, with when to retry: {said[:1500]}')
     exact(len(world.rows('send')), sent, 'nothing is sent over the limit')
-    exact(status(rpc, session), 'idle', 'a refused send does not leave the finished chat running')
+    exact(status(rpc, old), 'idle', 'a refused send does not leave the finished chat running')
     save(40)
     time.sleep(3)
-    mutate(rpc, 'deliver_message', {'session_ref': session, 'mode': 'current', 'message': 'После лимита.',
+    mutate(rpc, 'deliver_message', {'session_ref': old, 'mode': 'current', 'message': 'После лимита.',
                                     'request_key': 'after-pace'})
-    exact(wait_for(lambda: texts(rpc, session)[-2:] == ['После лимита.', 'Ответ: После лимита.'], 30), True,
+    exact(wait_for(lambda: texts(rpc, old)[-2:] == ['После лимита.', 'Ответ: После лимита.'], 30), True,
           'a raised limit frees the chat')
     exact(sum(row['text'] == 'После лимита.' for row in world.rows('send')), 1, 'the message arrives exactly once')
     exact(sum(row['text'] == 'Сверх лимита.' for row in world.rows('send')), 0, 'the refused message never went out')
