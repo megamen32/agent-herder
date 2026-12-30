@@ -1,6 +1,6 @@
 // Removes the git worktrees agents left behind: what is only in the folder goes into git first, then the folder goes.
 // Work that never reached the main branch is read by Luna, and what is useful becomes an item for the coordinator of
-// the project: a branch alone is forgotten. Save as worktree-sweep on opencode-noticeplace-local. Needs trusted exec.
+// the project: a branch alone is forgotten. Save as worktree-sweep on fast-agent-local. Needs trusted exec.
 // Bring one back: git worktree add PATH BRANCH, and if a saved state exists (git for-each-ref refs/archive/worktrees):
 // git -C PATH restore --source=REF --worktree .
 // Off: workflow_automation_update enabled false. One worktree stays: git worktree lock PATH --reason WHY.
@@ -47,7 +47,7 @@ const chatsPerRun = 5, answerIn = 40 * 60000;
 const perAsk = 6;    // works of one repository read in one chat
 const perLetter = 8; // works in one item; its text may have 16 KiB
 const route = [
-  { instance: "opencode-noticeplace-local", model: "opencodex/gpt-6-luna", retries: 2 },
+  { instance: "fast-agent-local", model: "opencodex/gpt-6-luna", retries: 2 },
   { instance: "claude-code-local", model: "haiku", retries: 2 },
 ];
 const schema = { type: "object", additionalProperties: false, required: ["works"], properties: { works: { type: "array", items: {

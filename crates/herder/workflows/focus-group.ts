@@ -26,7 +26,7 @@ export type Problem = { title: string; why: string; fix: string; weight: 1 | 2 |
 const minute = 60000, home = "agents-projects/focus-group", worker = "opencode-noticeplace-local";
 const folder = `/home/roomhacker/${home}`;
 const instant: AskStep[] = [{ instance: "chatgpt-pro100-srv", retries: 1 }];
-const luna: AskStep = { instance: worker, model: "opencodex/gpt-6-luna", cwd: folder, retries: 2 };
+const luna: AskStep = { instance: "fast-agent-local", model: "opencodex/gpt-6-luna", cwd: folder, retries: 2 };
 
 export const people: Person[] = [
   { name: "boss", who: "a busy owner of a small business, no programmer, wants a result in two minutes and hates jargon", route: [...instant, luna] },

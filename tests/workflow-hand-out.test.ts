@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { advance, deadRunNote, keptPlaces, parts, quotaAnswer } from "../crates/herder/workflows/hand-out.js";
+import main, { advance, currentPlaces, deadRunNote, keptPlaces, parts, quotaAnswer } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
@@ -180,6 +180,10 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
       return { run: status };
     }
     sets.push(args);
+    if (tool === "goal_set" && over.currentRoute && args.state === "active" && sets.length > 1) {
+      if (over.readFails) throw new Error("route read failed");
+      return { task: { route: over.currentRoute } };
+    }
     return { heldBy: heldBy ?? null };
   });
   vi.stubGlobal("ask", async (prompt: string, options: any) => {
@@ -190,6 +194,28 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
   });
   return { result: await main(), sets, asked, lists };
 }
+
+test("currentPlaces follows a model to its new instance without changing order or adding models", () => {
+  const old = [{ instance: "old", model: "gpt" }, { instance: "keep", model: "other" }];
+  expect(currentPlaces(old, { task: { route: [{ instance: "new", model: "gpt" }, { instance: "unused", model: "extra" }] } }))
+    .toEqual([{ instance: "new", model: "gpt" }]);
+  expect(currentPlaces(old, { heldBy: "someone" })).toBe(old);
+  expect(currentPlaces(old, { task: { route: [] } })).toBe(old);
+});
+
+test("a moved route is used for the repair ask", async () => {
+  const { asked } = await run(["a"], [{ outcome: "not_done", result: "first" }, { outcome: "done", result: "fixed" }], undefined, [], {}, {
+    route: [{ instance: "old", model: "glm" }], currentRoute: [{ instance: "fast-agent-local", model: "glm" }],
+  });
+  expect(asked.map(one => one.route[0].instance)).toEqual(["old", "fast-agent-local"]);
+});
+
+test("a failed route read keeps the previous place for the repair ask", async () => {
+  const { asked } = await run(["a"], [{ outcome: "not_done", result: "first" }, { outcome: "done", result: "fixed" }], undefined, [], {}, {
+    route: [{ instance: "old", model: "glm" }], currentRoute: [{ instance: "fast-agent-local", model: "glm" }], readFails: true,
+  });
+  expect(asked.map(one => one.route[0].instance)).toEqual(["old", "old"]);
+});
 
 test("the saved workflow says that it follows checks itself", async () => {
   const { lists } = await run(["a"], [{ outcome: "not_done", result: "x" }, { outcome: "done", result: "PR 8" }]);
@@ -239,6 +265,7 @@ test("an item is taken, tried twice in its folder and answered", async () => {
   expect(asked[1].prompt).toContain("tests fail");
   expect(sets).toEqual([
     { topic: "p", me: "herder-hands-1", id: "a", state: "active" },
+    { topic: "p", me: "herder-hands-1", id: "a", state: "active" },
     { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "PR 8", again: 1 } },
   ]);
 });
@@ -250,7 +277,7 @@ test("a GPT cyber_policy refusal moves the item at once to the places that are n
   const { sets, asked } = await run(["a"], [refusal, { outcome: "done", result: "fixed" }], undefined, [], {}, { route, away });
   expect(asked.map(a => a.route.map((p: any) => p.model))).toEqual([["openai/luna", "luna", "zai/glm"], ["zai/glm"]]);
   expect(asked[1].prompt).toContain("cyber_policy");
-  expect(sets[1].answer).toEqual({ outcome: "done", result: "fixed", again: 1, gptRefused: true });
+  expect(sets.at(-1)?.answer).toEqual({ outcome: "done", result: "fixed", again: 1, gptRefused: true });
 });
 
 test("the free router keeps security away from GPT and leaves plain work on GPT", async () => {

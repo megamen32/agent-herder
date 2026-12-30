@@ -188,6 +188,7 @@ export function dotActionExport(context: any, actions: any[], result: any): { id
 
 type Part = { members: string[] } | { models: any[] };
 
+
 // The review of the fresh Dot exports of a run: one cheap ask reads every export once and names its
 // concrete faults; the pure code below counts faults across runs and keeps one short list of the
 // repeated ones with their export sources. The counts live in workflow state key `dot-review`; the
@@ -282,6 +283,15 @@ export async function reviewExports(fresh: Array<{ id: string; markdown: string 
       }
     }
   }
+  }
+
+// Keep the chosen model order/account, while following each model to its current instance.
+export function currentPlaces(old: any[], now: any): any[] {
+  if (now?.heldBy || !Array.isArray(now?.task?.route) || !now.task.route.length) return old;
+  const current = now.task.route;
+  const next = old.map(place => current.find((candidate: any) => candidate.model === place.model)).filter(Boolean);
+  return next.length ? next : old;
+
 }
 
 // The route in parts: a place of members of the mail alone, all models from the first one on together, so that a
@@ -343,7 +353,15 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     }
     let asked = 0;
     // Any change of a branch counts as its planner's decision, so a planner waits for the reset in its run.
-    const run = (prompt: string, places: any[]) => {
+    const run = async (prompt: string, places: any[]) => {
+      if (asked > 0) {
+        try {
+          const current = await call("goal_set", { ...item, state: "active" });
+          places = currentPlaces(places, current);
+        } catch (_) { /* Retain the last known route if its refresh fails. */ }
+      }
+      asked += 1;
+      const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
       asked += 1;
       const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
       return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
