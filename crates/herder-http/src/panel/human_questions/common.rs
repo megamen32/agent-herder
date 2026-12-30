@@ -200,7 +200,7 @@ pub(crate) async fn answer(
                 other=>other.map(|v|v["changed"]==true && v["task"]["question"].is_null()),
             }
         }
-        Some("workflow")=>panel.call("workflow_answer",json!({"run_id":row["run_id"],"question_id":row["question_id"],"text":single().ok_or_else(invalid)?})).await.map(|_|true),
+        Some("workflow")=>panel.call("workflow_resume",json!({"run_id":row["run_id"],"question_id":row["question_id"],"answer":single().ok_or_else(invalid)?})).await.map(|_|true),
         Some("codex")=>{
             let answers=answers.into_iter().map(|(k,v)|if v.len()==1{Ok((k,v[0].clone()))}else{Err(invalid())}).collect::<Result<_,_>>()?;
             codex_answer(State(panel.clone()),Json(CodexAnswer{id:id.into(),session:session()?,answers})).await.map(|(code,_)|code==StatusCode::OK)

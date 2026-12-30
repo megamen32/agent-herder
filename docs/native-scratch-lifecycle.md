@@ -29,7 +29,8 @@ is immutable in `scratch-policy.json` in the same store. Only this one enrolled
 store coordinates its producers. Multiple independent profiles/stores do not
 automatically share a global disk budget.
 
-An authenticated, authorized `automation_create` request retains its existing
+An authenticated, authorized `automation_create` request (retired from the
+tool list; it answers until 2027-04-05) retains its existing
 resource-binding authorization and adds only:
 
 ```json

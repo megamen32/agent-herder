@@ -96,7 +96,7 @@ async fn projects(
         .as_str()
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "missing_instance"))?;
     let v = owner
-        .discover("discover_projects", json!({"instance_ref":id}))
+        .discover("discover_instances", json!({"kind":"projects","instance_ref":id}))
         .await?;
     let rows = v["projects"]
         .as_array()

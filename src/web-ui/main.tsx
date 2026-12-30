@@ -10,7 +10,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { SESSION_LIST_REFRESH_MS, sessionListRefreshDelay, sessionKey, sessionTurnLinkFromHash, selectionAfterSessionRefresh, type SessionListSession, type SessionListSettings } from "./session-list.js";
 import { CodexQuotaSettings } from "./codex-quota-settings.js";
-import { JobCosts, QuotaPanel, StatisticsView, SubscriptionLimits, useStatistics } from "./quota-panel.js";
+import { ClaudeSigninPanel, JobCosts, QuotaPanel, StatisticsView, SubscriptionLimits, useStatistics } from "./quota-panel.js";
 import { JobsView, useJobs, type HerderJob } from "./scheduled-tasks.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
 import { AppErrorBoundary, ProgressScreen, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalDetails, retainLocalDetailTail, canAdoptLocalDetailScope, readAdoptedLocalPrefix, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
@@ -889,7 +889,7 @@ function App() {
     const url = new URL(window.location.href);
     url.pathname = pagePath(page);
     url.searchParams.delete("page");
-    if (page !== "questions") url.searchParams.delete("question");
+    if (page !== "questions") url.searchParams.delete("question"); if (page !== "unfinished") url.searchParams.delete("plan");
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);
@@ -1461,7 +1461,7 @@ function App() {
     {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : <ProgressScreen />}</PageFrame>}
      {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
      {showResources && <PageFrame section="resources"><ResourcesPage request={api} /></PageFrame>}
-    {showQuota && <PageFrame section="quota"><SubscriptionLimits request={api} /><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
+    {showQuota && <PageFrame section="quota"><ClaudeSigninPanel /><SubscriptionLimits request={api} /><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
     {showStatistics && <PageFrame section="statistics"><StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} /></PageFrame>}
     {!sectionPage && <section className="chat-pane" {...detailAttributes} style={remoteSelection?{display:'none'}:undefined}>
       {activeSession?.hostId && !activeSession.remote && activeSession.meta?.humanStopHeld !== true && !remoteSelection && !showCreateSession &&

@@ -6,8 +6,8 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 
 - State: read [the current state](docs/AGENT-HERDER-CURRENT-STATE.md); check the installed version and saved results before you repeat a check. First isolated run from source: [dev-instance](docs/dev-instance.md). What herder can do: [overview](docs/overview.md).
 - Continue existing work in its isolated checkout: first find its owner and saved results, then fix confirmed review findings there. No duplicates.
-- Choose by gain to the owner: what they notice or asked for ([WISHES.md](WISHES.md)), then what keeps herder working, tidying last. Set `gain` in `goal_set`. [Details](docs/agents/delivery.md#what-to-do-first)
-- The owner states a requirement about this project: add it to [WISHES.md](WISHES.md) in the same turn and get the commit to the main branch. Your own proposals go there too, in a separate section with the author's name. The repository is public: no secrets, addresses or private matters. The roadmap is built from that file.
+- Choose by gain to the owner: what they notice or asked for (`gain: owner` in the shared list), then what keeps herder working, tidying last. Set `gain` in `goal_set`. [Details](docs/agents/delivery.md#what-to-do-first)
+- The owner wants something in this project or puts it off: file it in the same turn with `goal_set` (topic `agent-herder`, `parent`), their own words first in `text`, `gain: owner`; put off by the owner: `due` and `remind: true`. Your own proposals begin with «Предложение агента <name>». A standing requirement goes into this file. [Details](docs/goal-tree.md#wishes)
 
 ## Strict rules
 

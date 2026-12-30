@@ -11,7 +11,7 @@ flowchart LR
   A["Coding sessions"] --> B["BezHarness"] --> C["Web console or MCP"]
 ```
 
-[Everything it does, on one page (Russian)](docs/overview.md)
+**Start here:** [Herder in three pages](docs/guide.md) ([по-русски](docs/guide.ru.md)). Every tool by group: [overview (Russian)](docs/overview.md).
 
 ## Install
 

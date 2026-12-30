@@ -130,4 +130,26 @@ pub(super) const FLAT_ROWS_INTERNAL: &[Flat] = &[
         description: "Bind a resource claim to a supervised execution.",
         read_only: false,
     },
+    // Wait rules: the cadence workflow, the operator panel and resume_after call them by name.
+    Flat {
+        name: "automation_get",
+        tool: "automation",
+        action: Some("get"),
+        description: "Read one durable automation rule.",
+        read_only: true,
+    },
+    Flat {
+        name: "automation_list",
+        tool: "automation",
+        action: Some("list"),
+        description: "List durable automations for a session.",
+        read_only: true,
+    },
+    Flat {
+        name: "automation_delete",
+        tool: "automation",
+        action: Some("delete"),
+        description: "Delete an automation rule at its expected revision.",
+        read_only: false,
+    },
 ];
