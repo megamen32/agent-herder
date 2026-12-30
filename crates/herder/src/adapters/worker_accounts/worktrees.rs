@@ -1,7 +1,12 @@
-//! Git worktree discovery and generated-file exclusions.
-use super::*;
+//! The worktrees of a project, as Git lists them.
+use super::invalid;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-pub(super) fn worktree_list_args() -> [&'static str; 3] {
+fn worktree_list_args() -> [&'static str; 3] {
     ["worktree", "list", "--porcelain"]
 }
 pub(crate) fn decode_worktree_path(value: &str) -> io::Result<PathBuf> {
@@ -56,7 +61,7 @@ pub(crate) fn decode_worktree_path(value: &str) -> io::Result<PathBuf> {
         ))
     }
 }
-pub(super) fn parse_worktrees(listing: &str) -> io::Result<Vec<PathBuf>> {
+fn parse_worktrees(listing: &str) -> io::Result<Vec<PathBuf>> {
     listing
         .split("\n\n")
         .filter(|entry| !entry.trim().is_empty())
@@ -96,72 +101,31 @@ pub(super) fn worktrees(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-pub(super) fn exclude_written(tree: &Path, paths: &[&str]) -> io::Result<()> {
-    if paths.is_empty() || !tree.join(".git").exists() {
-        return Ok(());
-    }
-    let output = Command::new("git")
-        .current_dir(tree)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()?;
-    if !output.status.success() {
-        return Err(invalid());
-    }
-    let common = PathBuf::from(
-        std::str::from_utf8(&output.stdout)
-            .map_err(|_| invalid())?
-            .trim(),
-    );
-    let common = if common.is_absolute() {
-        common
-    } else {
-        tree.join(common)
-    };
-    let exclude = common.join("info/exclude");
-    let old = exclude
-        .try_exists()?
-        .then(|| fs::read_to_string(&exclude))
-        .transpose()?;
-    let additions = paths
-        .iter()
-        .copied()
-        .filter(|path| {
-            !old.as_deref()
-                .unwrap_or_default()
-                .lines()
-                .any(|line| line == *path)
-        })
-        .collect::<Vec<_>>();
-    if additions.is_empty() {
-        return Ok(());
-    }
-    let mut new = old.clone().unwrap_or_default();
-    if !new.is_empty() && !new.ends_with('\n') {
-        new.push('\n');
-    }
-    for path in additions {
-        new.push_str(path);
-        new.push('\n');
-    }
-    replace(&exclude, old.as_deref(), &new)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(super) fn tracked(file: &Path) -> io::Result<bool> {
-    let relative = Path::new(".opencode/opencode.jsonc");
-    let output = Command::new("git")
-        .current_dir(file.parent().and_then(Path::parent).ok_or_else(invalid)?)
-        .args([
-            "ls-files",
-            "--error-unmatch",
-            "--",
-            relative.to_str().ok_or_else(invalid)?,
-        ])
-        .output()?;
-    if output.status.success() {
-        Ok(true)
-    } else if output.status.code() == Some(1) {
-        Ok(false)
-    } else {
-        Err(invalid())
+    #[test]
+    fn parses_git_234_worktree_porcelain_without_nul_mode() {
+        let listing = concat!(
+            "worktree /repo/main folder\nHEAD abc\nbranch refs/heads/main\n\n",
+            "worktree /repo/detached\nHEAD def\ndetached\n\n",
+            "worktree /repo/bare.git\nbare\n\n",
+            "worktree /repo/prunable\nHEAD ghi\nprunable gitdir file points to non-existent location\n\n",
+            "worktree \"/repo/quoted\\040folder\"\nHEAD jkl\n\n",
+        );
+        assert_eq!(
+            parse_worktrees(listing).unwrap(),
+            vec![
+                PathBuf::from("/repo/main folder"),
+                PathBuf::from("/repo/detached"),
+                PathBuf::from("/repo/quoted folder"),
+            ]
+        );
+    }
+
+    #[test]
+    fn worktree_list_arguments_support_git_234() {
+        assert_eq!(worktree_list_args(), ["worktree", "list", "--porcelain"]);
     }
 }

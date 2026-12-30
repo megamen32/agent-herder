@@ -1,11 +1,73 @@
-//! Synchronize account-specific provider pins into OpenCode configurations.
-use super::*;
-
-pub(super) fn providers(
-    global: &Path,
-    models: &WorkerModels,
-    problems: &mut Vec<String>,
-) -> io::Result<Value> {
+//! Synchronize shared provider rows and project-local account exclusions.\nuse super::*;\n\npub(super) fn exclude_written(tree: &Path, paths: &[&str]) -> io::Result<()> {
+    if paths.is_empty() || !tree.join(".git").exists() {
+        return Ok(());
+    }
+    let output = Command::new("git")
+        .current_dir(tree)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()?;
+    if !output.status.success() {
+        return Err(invalid());
+    }
+    let common = PathBuf::from(
+        std::str::from_utf8(&output.stdout)
+            .map_err(|_| invalid())?
+            .trim(),
+    );
+    let common = if common.is_absolute() {
+        common
+    } else {
+        tree.join(common)
+    };
+    let exclude = common.join("info/exclude");
+    let old = exclude
+        .try_exists()?
+        .then(|| fs::read_to_string(&exclude))
+        .transpose()?;
+    let additions = paths
+        .iter()
+        .copied()
+        .filter(|path| {
+            !old.as_deref()
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line == *path)
+        })
+        .collect::<Vec<_>>();
+    if additions.is_empty() {
+        return Ok(());
+    }
+    let mut new = old.clone().unwrap_or_default();
+    if !new.is_empty() && !new.ends_with('\n') {
+        new.push('\n');
+    }
+    for path in additions {
+        new.push_str(path);
+        new.push('\n');
+    }
+    replace(&exclude, old.as_deref(), &new)
+}
+\npub(super) fn tracked(file: &Path) -> io::Result<bool> {
+    let relative = Path::new(".opencode/opencode.jsonc");
+    let output = Command::new("git")
+        .current_dir(file.parent().and_then(Path::parent).ok_or_else(invalid)?)
+        .args([
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            relative.to_str().ok_or_else(invalid)?,
+        ])
+        .output()?;
+    if output.status.success() {
+        Ok(true)
+    } else if output.status.code() == Some(1) {
+        Ok(false)
+    } else {
+        Err(invalid())
+    }
+}
+/// Brings the rows of the accounts into the common settings and returns these.
+pub(super) fn providers(global: &Path, models: &WorkerModels, problems: &mut Vec<String>) -> io::Result<Value> {
     let text = fs::read_to_string(global)?;
     let root = parse(&text)?;
     let config = root.to_serde_value().ok_or_else(invalid)?;
@@ -13,55 +75,46 @@ pub(super) fn providers(
         .object_value()
         .and_then(|o| o.object_value("providers"))
         .ok_or_else(invalid)?;
-    let mut pins = json!({});
+    let plain = |s: &String| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     for (alias, map) in &models.accounts {
-        for (provider, prefix) in map {
-            let valid = decide::valid_provider_account(alias, provider, prefix);
-            let known = models
-                .accounts
-                .values()
-                .filter_map(|accounts| accounts.get(provider).map(String::as_str))
-                .chain(std::iter::once("main"))
-                .collect::<Vec<_>>();
-            let Some(pin) = pinned(&config["providers"][provider], alias, prefix, &known)
-                .ok()
-                .filter(|_| valid)
-            else {
-                problems.push(format!("{alias}: провайдер {provider} не настроен"));
-                continue;
-            };
-            put(&providers, &format!("{provider}-herder-{alias}"), &pin);
-            pins[alias][provider] = parse(&override_text("{}", provider, &pin)?)?
-                .to_serde_value()
-                .ok_or_else(invalid)?["providers"][provider]
-                .clone();
+        for (provider, _) in map.iter().filter(|(provider, prefix)| {
+            ![alias, provider, prefix].into_iter().all(plain) || !config["providers"][provider.as_str()]["models"].is_object()
+        }) {
+            problems.push(format!("{alias}: провайдер {provider} не настроен"));
+        }
+    }
+    let served: BTreeSet<_> = models.accounts.iter()
+        .filter(|(alias, map)| plain(alias) && map.iter().all(|(provider, prefix)| plain(provider) && plain(prefix)))
+        .flat_map(|(_, map)| map.keys()).collect();
+    for provider in served {
+        let Some(target) = providers.object_value(provider).and_then(|provider| provider.object_value("models")) else {
+            continue;
+        };
+        for (key, row) in rows(models, provider, &config["providers"][provider])? {
+            match row {
+                Some(row) => put(&target, &key, &row),
+                None => target.get(&key).into_iter().for_each(|prop| prop.remove()),
+            }
         }
     }
     if replace(global, Some(&text), &root.to_string()).is_err() {
         problems.push("Не удалось записать общие настройки OpenCode".into());
     }
-    Ok(pins)
+    root.to_serde_value().ok_or_else(invalid)
 }
 pub(super) fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Option<String> {
     if models.accounts.is_empty() {
         return None;
     }
     let mut problems = vec![];
-    let pins = providers(global, models, &mut problems).unwrap_or_else(|_| {
+    let Ok(config) = providers(global, models, &mut problems) else {
+        // Without the common settings the projects keep what they have.
         problems.push("Не удалось прочитать общие настройки OpenCode".into());
-        Value::Null
-    });
+        return Some(problems.join("; "));
+    };
     for (topic, project) in &models.projects {
-        let pin = match project.account.as_deref() {
-            Some(alias) => match pins.get(alias) {
-                Some(pin) => Some(pin),
-                None => {
-                    problems.push(format!("{topic}: нет настроек OpenCode для {alias}"));
-                    continue;
-                }
-            },
-            None => None,
-        };
+        let pin = hidden(models, topic, &config);
+        let pin = pin.as_ref();
         let folder = project
             .folder
             .as_deref()
@@ -84,7 +137,7 @@ pub(super) fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Optio
                 continue;
             }
         };
-        if !decide::needs_sync(pin, has_marker) {
+        if !needs_sync(pin, has_marker) {
             continue;
         }
         let trees = worktrees(folder).unwrap_or_else(|_| {
@@ -106,7 +159,7 @@ pub(super) fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Optio
                     continue;
                 }
             };
-            if !decide::needs_sync(pin, has_marker) {
+            if !needs_sync(pin, has_marker) {
                 continue;
             }
             if tree.join(".git").exists() {

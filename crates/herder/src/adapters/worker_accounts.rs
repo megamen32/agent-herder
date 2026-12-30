@@ -1,22 +1,24 @@
-//! OpenCode worker-account configuration and synchronization.
+//! Accounts in OpenCode: one provider whose model ids name the account.
+//! A row means the same account in every folder; a project only hides rows.
 use crate::application::{
     coordination::{
         channel_store::ChannelStore,
         hand_out::known_projects,
-        worker_models::{file, WorkerModels},
+        worker_models::{Project, WorkerModels, file},
     },
     router_quota::path,
 };
 use jsonc_parser::cst::{CstInputValue as Input, CstObject, CstRootNode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
 
 mod config;
-mod decide;
+pub(super) mod decide;
 mod sync;
 mod worktrees;
 
@@ -24,7 +26,7 @@ use config::*;
 use decide::*;
 use sync::*;
 pub(crate) use worktrees::decode_worktree_path;
-use worktrees::*;
+use worktrees::worktrees;
 
 fn update(store: &ChannelStore, models: &WorkerModels) -> Option<String> {
     if models.accounts.is_empty() {
@@ -32,11 +34,7 @@ fn update(store: &ChannelStore, models: &WorkerModels) -> Option<String> {
     }
     let global =
         path("OPENCODE_CONFIG_DIR", ".config/opencode", "opencode.jsonc").unwrap_or_default();
-    sync::sync(
-        &global,
-        models,
-        &known_projects(store, models).unwrap_or_default(),
-    )
+    sync::sync(&global, models, &known_projects(store, models).unwrap_or_default())
 }
 
 pub fn initialize(store: &ChannelStore) -> io::Result<()> {
@@ -58,12 +56,14 @@ pub fn save(
 ) -> io::Result<(WorkerModels, Option<String>)> {
     let (previous, _) = file::read(store);
     let models = file::write(store, models)?;
-    // tidy drops a project when its account was the last custom setting.
+    // tidy drops a project when its rule was the last custom setting; its
+    // files still have to be cleared.
     let mut pending = models.clone();
-    for (topic, mut project) in previous.projects {
-        if project.account.take().is_some() {
-            pending.projects.entry(topic).or_insert(project);
-        }
+    for (topic, project) in previous.projects {
+        pending.projects.entry(topic).or_insert(Project {
+            folder: project.folder,
+            ..Project::default()
+        });
     }
     let problem = update(store, &pending);
     Ok((models, problem))

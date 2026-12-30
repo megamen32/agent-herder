@@ -1,7 +1,7 @@
-//! OpenCode JSONC configuration and project-local pin management.
+//! OpenCode JSONC configuration editing and project-local overlays.
 use super::*;
 
-pub(super) const LOCAL: &str = ".opencode/opencode.jsonc";
+const LOCAL: &str = ".opencode/opencode.jsonc";
 pub(super) fn invalid() -> io::Error {
     io::Error::other("неверный аккаунт или формат настроек OpenCode")
 }
@@ -27,52 +27,40 @@ pub(super) fn put(object: &CstObject, key: &str, value: &Value) {
         object.append(key, input(value));
     }
 }
-pub(super) fn pinned(base: &Value, alias: &str, prefix: &str, known: &[&str]) -> io::Result<Value> {
-    let mut result = base.clone();
-    let models = result
-        .get_mut("models")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(invalid)?;
-    if models.values().any(|model| !model.is_object()) {
-        return Err(invalid());
+/// How herder calls a model of an account, without the names of other accounts.
+
+pub(super) fn overlay(object: &CstObject, tree: &Value) -> io::Result<()> {
+    for (key, value) in tree.as_object().ok_or_else(invalid)? {
+        match value {
+            Value::Object(_) => overlay(&object.object_value_or_create(key).ok_or_else(invalid)?, value)?,
+            _ => put(object, key, value),
+        }
     }
-    models.retain(|name, model| {
-        let id = model["modelID"].as_str().unwrap_or(name);
-        let suffix = match id.split_once('/') {
-            None => id,
-            Some((owner, suffix)) if known.contains(&owner) => suffix,
-            Some(_) => return false,
-        };
-        model["modelID"] = json!(format!("{prefix}/{suffix}"));
-        true
-    });
-    let name = base["name"].as_str().unwrap_or("GPT");
-    let name = name
-        .strip_suffix(')')
-        .and_then(|trimmed| trimmed.rsplit_once(" (").map(|(base, _)| base))
-        .unwrap_or(name);
-    result["name"] = json!(format!("{name} · {alias}"));
-    Ok(result)
+    Ok(())
 }
-pub(super) fn override_text(text: &str, provider: &str, pin: &Value) -> io::Result<String> {
-    let root = parse(text)?;
-    let target = root
-        .object_value()
-        .and_then(|o| o.object_value_or_create("providers"))
-        .and_then(|o| o.object_value_or_create(provider))
-        .ok_or_else(invalid)?;
-    put(&target, "name", &pin["name"]);
-    let models = target
-        .object_value_or_create("models")
-        .ok_or_else(invalid)?;
-    for (name, row) in pin["models"].as_object().ok_or_else(invalid)? {
-        put(
-            &models.object_value_or_create(name).ok_or_else(invalid)?,
-            "modelID",
-            &row["modelID"],
-        );
+/// Takes back what `overlay` wrote, unless somebody changed it since.
+pub(super) fn withdraw(object: &CstObject, tree: &Value) {
+    for (key, expected) in tree.as_object().into_iter().flatten() {
+        let Some(prop) = object.get(key) else { continue };
+        if expected.is_object() {
+            let Some(inner) = object.object_value(key) else { continue };
+            withdraw(&inner, expected);
+            if inner.properties().is_empty() {
+                prop.remove();
+            }
+        } else if prop.value().and_then(|v| v.to_serde_value()).as_ref() == Some(expected) {
+            prop.remove();
+        }
     }
+}
+pub(super) fn edited(text: &str, edit: impl FnOnce(&CstObject) -> io::Result<()>) -> io::Result<String> {
+    let root = parse(text)?;
+    edit(&root.object_value().ok_or_else(invalid)?)?;
     Ok(root.to_string())
+}
+/// The tree a marker file remembers. Up to 29.12.2026 it held only providers.
+pub(super) fn remembered(state: &Value) -> Value {
+    if state["pins"].is_object() { json!({"providers": state["pins"]}) } else { state["tree"].clone() }
 }
 pub(super) fn replace(file: &Path, old: Option<&str>, new: &str) -> io::Result<()> {
     use std::io::Write;
@@ -99,93 +87,49 @@ pub(super) fn replace(file: &Path, old: Option<&str>, new: &str) -> io::Result<(
     }
     Ok(())
 }
-
-pub(super) fn clear(text: &str, pins: &Value) -> io::Result<String> {
-    let root = parse(text)?;
-    let Some(providers) = root
-        .object_value()
-        .and_then(|o| o.object_value("providers"))
-    else {
-        return Ok(text.into());
-    };
-    let remove = |obj: &CstObject, key: &str, expected: &Value| {
-        if let Some(prop) = obj.get(key)
-            && prop.value().and_then(|v| v.to_serde_value()).as_ref() == Some(expected)
-        {
-            prop.remove();
-        }
-    };
-    for (id, pin) in pins.as_object().ok_or_else(invalid)? {
-        let Some(target) = providers.object_value(id) else {
-            continue;
-        };
-        remove(&target, "name", &pin["name"]);
-        if let Some(models) = target.object_value("models") {
-            for (name, row) in pin["models"].as_object().ok_or_else(invalid)? {
-                if let Some(model) = models.object_value(name) {
-                    remove(&model, "modelID", &row["modelID"]);
-                }
-            }
-        }
-    }
-    Ok(root.to_string())
-}
-pub(super) fn apply(mut text: String, pins: &Value) -> io::Result<String> {
-    for (provider, pin) in pins.as_object().ok_or_else(invalid)? {
-        text = override_text(&text, provider, pin)?;
-    }
-    Ok(text)
-}
 // Keep only the public fields written here, never provider credentials.
-pub(super) fn local(file: &Path, pins: Option<&Value>) -> io::Result<Vec<&'static str>> {
+pub(super) fn local(file: &Path, tree: Option<&Value>) -> io::Result<Vec<&'static str>> {
     let marker = file.with_extension("jsonc.herder-pins");
-    let previous = if marker.try_exists()? {
-        Some(fs::read_to_string(&marker)?)
-    } else {
-        None
-    };
-    if previous.is_none() && pins.is_none() {
+    let read = |file: &Path| file.try_exists()?.then(|| fs::read_to_string(file)).transpose();
+    let previous = read(&marker)?;
+    if previous.is_none() && tree.is_none() {
         return Ok(Vec::new());
     }
     let state: Value = match previous.as_deref() {
         Some(raw) => serde_json::from_str(raw).map_err(|_| invalid())?,
         None => Value::Null,
     };
-    let old = if file.try_exists()? {
-        Some(fs::read_to_string(file)?)
-    } else {
-        None
-    };
-    let backup_exists = file.with_extension("jsonc.herder.bak").try_exists()?;
+    let old = read(file)?;
+    let had_backup = file.with_extension("jsonc.herder.bak").try_exists()?;
     let created = old.is_none() || state["created"] == true;
-    let mut written = Vec::new();
-    if let Some(pins) = pins {
-        let before = old.as_deref().unwrap_or("{}");
-        let new = apply(before.to_owned(), pins)?;
-        if old.is_none() {
-            written.push(LOCAL);
-        }
-        replace(file, old.as_deref(), &new)?;
-        if old.is_some() && !backup_exists {
-            written.push(".opencode/opencode.jsonc.herder.bak");
-        } else if old.is_some() && previous.is_some() && backup_exists {
-            written.push(".opencode/opencode.jsonc.herder.bak");
-        }
-        written.push(".opencode/opencode.jsonc.herder-pins");
-        replace(
-            &marker,
-            previous.as_deref(),
-            &json!({"created":created,"pins":pins}).to_string(),
-        )?;
-    } else {
-        if let Some(text) = old.as_deref() {
-            if created && !file.is_symlink() && text == apply("{}".into(), &state["pins"])? {
+    let own = edited(old.as_deref().unwrap_or("{}"), |root| {
+        withdraw(root, &remembered(&state));
+        Ok(())
+    })?;
+    // Nothing of anybody else is left in the file herder made.
+    let empty = created && own.split_whitespace().collect::<String>() == "{}";
+    let Some(tree) = tree else {
+        if empty && !file.is_symlink() {
+            if old.is_some() {
                 fs::remove_file(file)?;
-            } else {
-                replace(file, Some(text), &clear(text, &state["pins"])?)?;
             }
+        } else if let Some(text) = old.as_deref() {
+            replace(file, Some(text), &own)?;
         }
         fs::remove_file(marker)?;
+        return Ok(Vec::new());
+    };
+    let new = edited(if empty { "{}" } else { &own }, |root| overlay(root, tree))?;
+    let same = |text: &str| parse(text).ok().and_then(|root| root.to_serde_value());
+    if old.as_deref().and_then(same) != same(&new) {
+        replace(file, old.as_deref(), &new)?;
     }
+    let mut written = vec![".opencode/opencode.jsonc.herder-pins"];
+    if old.is_none() {
+        written.push(LOCAL);
+    } else if !had_backup || previous.is_some() {
+        written.push(".opencode/opencode.jsonc.herder.bak");
+    }
+    replace(&marker, previous.as_deref(), &json!({"created":created,"tree":tree}).to_string())?;
     Ok(written)
 }
