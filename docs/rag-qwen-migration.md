@@ -103,3 +103,5 @@ payload, `HERDER_QDRANT_QWEN1024_CANARY=1`,
 `HERDER_QDRANT_CANARY_COLLECTION=agent_herder_sessions_v1_qwen1024_v1`, and the
 new session ID `herder-qdrant-gateway-canary-qwen1024-v1`. Do not run any live
 canary merely because mocked CLI fixtures pass.
+
+The word-index revision is opaque (random identifier; no change timestamp). A private monotonic observation predicate can defer an already-due candidate until the same exact owner/registration/revision witness is observed for ten minutes. Turnover, identity change or clock rewind resets its window; missing revision and actual timestamp retain the existing policies. This predicate is not wired to the worker or coverage yet: waiting must not be reported as indexed/current, retention must be bounded, and fresh authorization/revision checks remain mandatory.

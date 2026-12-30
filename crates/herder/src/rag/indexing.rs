@@ -151,7 +151,7 @@ struct PreparedReceipt {
     fingerprint: Option<super::source::SourceFingerprint>,
     prepared_at_ms: Option<i64>,
 }
-const STABLE_MS: i64 = 10 * 60 * 1000;
+pub(super) const STABLE_MS: i64 = 10 * 60 * 1000;
 const DAILY_MS: i64 = 24 * 60 * 60 * 1000;
 fn settled(fingerprint:Option<&super::source::SourceFingerprint>,now:i64)->bool {
     now>=0 && fingerprint.is_none_or(|fp|now.checked_sub(fp.last_changed_ms).is_some_and(|age|age>=STABLE_MS))

@@ -395,6 +395,9 @@ pub fn scrub(text: &str) -> String {
 pub mod background;
 #[cfg(unix)]
 pub mod source;
+// Private observation-only scheduler predicate; not yet wired to coverage.
+#[allow(dead_code)]
+mod quiet_window;
 #[cfg(unix)]
 mod worker_lock;
 mod collection_contract;
