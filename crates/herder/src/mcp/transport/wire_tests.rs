@@ -168,6 +168,7 @@ async fn workflow_control_bypasses_occupied_session_slots() {
     let admission = CreateAdmission {
         isolation: server.isolation.clone().unwrap(),
         node_slots: None,
+        read_slots: None,
         label: AdmissionLabel {
             owner: None,
             caller: None,
@@ -418,6 +419,29 @@ async fn mutation_deadline_keeps_node_slot_until_worker_finishes() {
     assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
 }
 
+/// Live 30.12: three searches of 270 s and a few other reads held every slot of
+/// the node, and each delivery of a letter was refused with `node_busy`.
+#[tokio::test]
+async fn slow_reads_leave_a_node_slot_for_a_write() {
+    let app: Arc<dyn ApplicationPort> = Arc::new(SlowApplication { calls: AtomicUsize::new(0) });
+    let (node, reads) = (Arc::new(tokio::sync::Semaphore::new(2)), Arc::new(tokio::sync::Semaphore::new(1)));
+    let owner = || {
+        let mut owner = NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+        owner.set_node_slots(node.clone());
+        owner.set_node_read_slots(reads.clone());
+        Arc::get_mut(owner.isolation.as_mut().unwrap()).unwrap().read_timeout = Duration::from_millis(30);
+        owner
+    };
+    let read = || catalog::dispatch("discover_projects", json!({})).unwrap();
+    let code = |result: CallToolResult| result.structured_content.unwrap()["code"].clone();
+    // Both reads outlive their callers; the second must not take the last slot.
+    owner().call_application(&app, read()).await.unwrap();
+    assert_eq!(code(owner().call_application(&app, read()).await.unwrap()), "node_busy");
+    let write = catalog::dispatch("session_stop", json!({"session_ref":"fixture","request_key":"fixture"})).unwrap();
+    let written = owner().call_application(&app, write).await.unwrap();
+    assert_eq!(written.structured_content.unwrap()["completed"], true);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn shared_node_wakes_waiting_owner_without_permit_livelock() {
     let server = NativeServer::with_application(
@@ -432,6 +456,7 @@ async fn shared_node_wakes_waiting_owner_without_permit_livelock() {
     let admission = CreateAdmission {
         isolation: server.isolation.unwrap(),
         node_slots: Some(node),
+        read_slots: None,
         label: AdmissionLabel {
             owner: None,
             caller: None,
