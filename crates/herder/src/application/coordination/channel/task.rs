@@ -234,8 +234,9 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     });
     let followers = follow::followers(current, &line);
     let owner_said = super::owner_say::next(current, &line);
-    if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
-        return Some(Task { followers, ..task.clone() });
+    if let Some(task) = current.filter(|_| follow::no_news(&line)) {
+        let title = line.title.as_ref().map_or_else(|| task.title.clone(), |_| given(&line.title).map(Into::into));
+        return Some(Task { followers, title, ..task.clone() });
     }
     let goal = match current {
         None => next_goal(

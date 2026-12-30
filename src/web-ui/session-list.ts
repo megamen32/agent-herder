@@ -55,8 +55,8 @@ export function truncatePreview(text: string, max = 120): string {
 }
 
 export type SessionListSession = {
-  hostId?: string;
-  hostLabel?: string;
+  hostId?: string; hostLabel?: string;
+  account?: string; accountId?: string; // the owner's name of the account, and what its e-mail is asked by
   project?: {launchCwd:string|null; currentCwd:string|null; source:string};
   remote?: boolean;
   id: string;
