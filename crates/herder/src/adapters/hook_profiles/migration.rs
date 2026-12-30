@@ -254,16 +254,16 @@ mod tests {
             {"type":"command","command":"bash /tmp/fixture/.codex/hooks/shared_session_register.sh heart"}
         ]}]},"foreign":true});
         let mut doc = original.clone();
-        let mut parts = super::super::plan::builtins();
+        let (parts, _) = settings::catalogue(vec![]);
         assert!(remove(&mut doc, home, &root, &parts, Profile::Codex).is_err());
-        parts.push(
-            serde_json::from_value(json!({
-                "id":"graphify","title":"Граф","description":"Граф проекта.",
-                "events":["PreToolUse"],"matcher":"Bash","timeoutMs":300,
-                "command":["/tmp/fixture/.local/bin/graphify","hook-check"]
-            }))
-            .unwrap(),
-        );
+        let graphify = serde_json::from_value(json!({
+            "id":"graphify","title":"Граф","description":"Граф проекта.",
+            "events":["PreToolUse"],"matcher":"Bash","timeoutMs":300,
+            "command":["/tmp/fixture/.local/bin/graphify","hook-check"]
+        }))
+        .unwrap();
+        let (parts, warnings) = settings::catalogue(vec![graphify]);
+        assert!(warnings.is_empty());
         assert_eq!(remove(&mut doc, home, &root, &parts, Profile::Codex), Ok(2));
         assert_eq!(
             doc["hooks"]["PreToolUse"][0]["hooks"],
