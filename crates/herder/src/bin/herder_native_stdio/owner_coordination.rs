@@ -292,3 +292,7 @@ impl ApplicationPort for Mounted {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "owner_coordination_tests.rs"]
+mod tests;
