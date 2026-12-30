@@ -313,3 +313,107 @@ fn an_item_put_off_gets_its_time_in_the_real_sandbox() {
         assert_eq!(put_off.as_deref(), Some(due), "{answer}");
     }
 }
+
+
+/// A native refusal reaches the actual guest as an ask error, then the
+/// workflow's answer changes the same persisted item on each run.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_proven_first_letter_refusal_reopens_twice_then_returns_to_the_author() {
+    use crate::application::coordination::{channel::GoalState, channel_store::ChannelStore, mailbox};
+
+    struct RefusingPort {
+        channels: ChannelStore,
+        context: mailbox::Context,
+        refused: AtomicUsize,
+    }
+
+    impl ApplicationPort for RefusingPort {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    catalog::Request::Coordination { name, arguments } => Some(
+                        CallToolResult::structured(
+                            mailbox::call(&self.channels, name, arguments, &self.context).unwrap(),
+                        ),
+                    ),
+                    catalog::Request::Create(catalog::Create::Named { name, .. }) => {
+                        Some(CallToolResult::structured(json!({
+                            "session_ref": name, "native_session_id": name
+                        })))
+                    }
+                    catalog::Request::Deliver(catalog::Deliver::Session { .. }) => {
+                        self.refused.fetch_add(1, Ordering::SeqCst);
+                        Some(CallToolResult::structured_error(json!({
+                            "code": "delivery_refused",
+                            "effect": "none",
+                            "reason": "native_read_unavailable"
+                        })))
+                    }
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let channels = ChannelStore::new(directory.path().join("channels"));
+    let context = mailbox::Context {
+        harnesses: Default::default,
+        ..mailbox::Context::now("test".into()).unwrap()
+    };
+    fs::create_dir(channels.root()).unwrap();
+    fs::write(
+        channels.root().join("worker-models.json"),
+        json!({
+            "sizes": {"S": ["Worker"]},
+            "projects": {"plan": {"folder": directory.path()}},
+            "places": {"Worker": {"instance": "test-instance", "model": "m"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    mailbox::call(
+        &channels,
+        "goal_set",
+        json!({"topic": "plan", "me": "lead", "id": "one", "text": "do it", "size": "S", "state": "open"}),
+        &context,
+    )
+    .unwrap();
+
+    let port = Arc::new(RefusingPort { channels, context, refused: AtomicUsize::new(0) });
+    let application = hosted(directory.path(), port.clone());
+    assert!(application.attach_reads(port.clone()));
+    let source = include_str!("../../../workflows/hand-out.ts");
+
+    for (attempt, state, assignee) in [
+        (1, GoalState::Open, None),
+        (2, GoalState::Open, None),
+        (3, GoalState::Blocked, Some("lead")),
+    ] {
+        let run = application
+            .start_run_with_request_key(
+                "hand-out".into(),
+                source.into(),
+                json!({}),
+                None,
+                Some(format!("refusal-{attempt}")),
+            )
+            .unwrap();
+        let done = terminal_with_ticks(&application, &run.id).await;
+        assert_eq!(port.refused.load(Ordering::SeqCst), attempt as usize);
+        assert_eq!(done.result, Some(json!([{"id": "one", "outcome": "unsent"}])), "{done:?}");
+
+        let channel = port.channels.read(&port.channels.topic_path("plan").unwrap()).unwrap();
+        let item = &channel.tasks["one"];
+        assert_eq!((item.goal.state, item.assignee.as_deref()), (state, assignee));
+        assert_eq!(item.tries, attempt);
+        assert!(item.due.is_none(), "a proven refusal needs no lost-worker pause");
+        let note = item.goal.note.as_deref().unwrap();
+        assert!(note.contains("native_read_unavailable"), "{note}");
+    }
+}
