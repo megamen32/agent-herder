@@ -146,22 +146,18 @@ fn a_report_of_lost_jobs_is_not_the_end_of_our_turn() {
 }
 
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
-    if v["session_id"].as_str().is_some_and(|s| s != id) || matches!(previous, Outcome::Quota(_) | Outcome::Auth(_)) {
+    if v["session_id"].as_str().is_some_and(|s| s != id)
+        || matches!(previous, Outcome::Quota(_) | Outcome::Auth(_))
+    {
         return previous;
+    }
+    if let Some(words) = refused_sign_in(v) {
+        return Outcome::Auth(words);
     }
     match v["type"].as_str() {
         Some("rate_limit_event") if v["rate_limit_info"]["status"] == "rejected" => {
             Outcome::Quota(v["rate_limit_info"]["resetsAt"].as_i64())
         }
-        _ if auth_refusal(v) => Outcome::Auth(
-            v["result"]
-                .as_str()
-                .or(v["message"]["content"][0]["text"].as_str())
-                .unwrap_or("authentication failed")
-                .chars()
-                .take(300)
-                .collect(),
-        ),
         Some("result") if v["subtype"] == "success" && v["is_error"] != true => v["result"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -171,7 +167,58 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
+/// Pure: the CLI's words when the provider refused its sign-in, from the
+/// assistant frame it makes up (`error: authentication_failed`) or the result
+/// frame, which carries the HTTP status or only the words of the refusal.
+fn refused_sign_in(v: &Value) -> Option<String> {
+    let status = v["api_error_status"].as_i64().or(v["apiErrorStatus"].as_i64());
+    let result = v["result"].as_str().unwrap_or_default();
+    let refused = v["error"] == "authentication_failed"
+        || (v["is_error"] == true
+            && (matches!(status, Some(401 | 403))
+                || result.starts_with("Failed to authenticate")
+                || result.contains("API Error: 401")));
+    let words = match v["type"].as_str()? {
+        "result" => result.to_owned(),
+        "assistant" => v["message"]["content"].as_array().map_or(String::new(), |parts| {
+            parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(" ")
+        }),
+        _ => return None,
+    };
+    let words = if words.trim().is_empty() { "401".into() } else { words };
+    refused.then(|| words.chars().take(300).collect())
+}
+
+/// The failure a session keeps for a refused sign-in; `cause` is what readers go by.
+fn sign_in_failure(words: &str) -> String {
+    json!({"cause":"auth","message":format!("Claude Code sign-in refused: {words}")}).to_string()
+}
+
+/// Started in the home folder, leave out a foreign home profile as project settings.
+fn skip_project_settings(cwd: &Path, home: Option<&Path>, config: Option<&Path>) -> bool {
+    home == Some(cwd) && config != Some(cwd.join(".claude").as_path())
+}
+
+/// Claude Code resumes only a conversation it has written down: without a frame
+/// of this session or the transcript file there is nothing to continue.
+fn resumable(seen: bool, transcript: bool) -> bool {
+    seen && transcript
+}
+
+/// Where Claude Code keeps a conversation: <config>/projects/<cwd, / and . as ->/<id>.jsonl.
+fn transcript_path(config: &Path, cwd: &str, id: &str) -> PathBuf {
+    config.join("projects").join(cwd.replace(['/', '.'], "-")).join(format!("{id}.jsonl"))
+}
+
 fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
+    // A frame naming this session proves the CLI knows the conversation.
+    if v["session_id"].as_str() == Some(session)
+        && let Some(dir) = usage.parent()
+        && let Ok(seen) = dir.join("seen").try_exists()
+        && !seen
+    {
+        let _ = File::create(dir.join("seen"));
+    }
     if v["type"] == "rate_limit_event" {
         let _ = publish(line);
     }
@@ -230,6 +277,14 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
     let messages = row["messages"].as_array().unwrap();
+    let cwd = PathBuf::from(info["cwd"].as_str().unwrap());
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    let fresh = !resumable(
+        dir.join("seen").exists(),
+        env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude"))
+        }).is_some_and(|config| transcript_path(&config, &cwd.to_string_lossy(), id).exists()),
+    );
     let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
     if stop.exists() {
         return Ok(Outcome::Stopped);
@@ -262,6 +317,14 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     if owner.is_some() {
         command.args(["--input-format","stream-json","--permission-prompt-tool","stdio"]);
     }
+    let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+    if skip_project_settings(
+        &real(PathBuf::from(info["cwd"].as_str().unwrap())),
+        env::var_os("HOME").map(|home| real(home.into())).as_deref(),
+        env::var_os("CLAUDE_CONFIG_DIR").map(|config| real(config.into())).as_deref(),
+    ) {
+        command.args(["--setting-sources", "user,local"]);
+    }
     let mut child = command
         .current_dir(info["cwd"].as_str().unwrap())
         .args([
@@ -273,7 +336,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
             info["model"].as_str().unwrap(),
             "--permission-mode",
             mode,
-            if messages.len() == 1 && row["resumed"] != true {
+            if fresh {
                 "--session-id"
             } else {
                 "--resume"
@@ -297,7 +360,11 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
-    let prompt = prompt(row).to_owned();
+    let prompt = if row["resumed"] == true && !fresh {
+        prompt(row)
+    } else {
+        messages.last().unwrap()["text"].as_str().unwrap()
+    }.to_owned();
     if let Some(owner) = owner {
         return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
     }
@@ -342,9 +409,8 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
 /// written into the row.
 fn settle(row: &mut Value, outcome: Outcome) -> &'static str {
     match outcome {
-        Outcome::Auth(message) => {
-            row["info"]["failure"] =
-                json!(json!({"cause":"auth","message":message}).to_string());
+        Outcome::Auth(words) => {
+            row["info"]["failure"] = json!(sign_in_failure(&words));
             "failed"
         }
         Outcome::Unknown if row["resumed"] == true => "failed",
@@ -422,20 +488,6 @@ fn expired_windows_are_unknown() {
     assert!(fresh_plan(plan, 20).is_none());
 }
 
-/// Pure: the CLI reports that the provider refused the account. The assistant
-/// frame says `error: authentication_failed`; the result frame carries the
-/// HTTP status or the words of the refusal.
-fn auth_refusal(v: &Value) -> bool {
-    let status = v["api_error_status"].as_i64().or(v["apiErrorStatus"].as_i64());
-    let text = v["result"].as_str().unwrap_or_default();
-    v["error"] == "authentication_failed"
-        || (v["type"] == "result"
-            && v["is_error"] == true
-            && (matches!(status, Some(401 | 403))
-                || text.starts_with("Failed to authenticate")
-                || text.contains("API Error: 401")))
-}
-
 #[test]
 fn a_refused_account_is_an_auth_failure() {
     let words = "Failed to authenticate. API Error: 401 Invalid API key";
@@ -455,7 +507,7 @@ fn a_refused_account_is_an_auth_failure() {
     assert_eq!(settle(&mut row, Outcome::Auth(words.into())), "failed");
     let failure: Value = serde_json::from_str(row["info"]["failure"].as_str().unwrap()).unwrap();
     assert_eq!(failure["cause"], "auth");
-    assert_eq!(failure["message"], words);
+    assert_eq!(failure["message"], format!("Claude Code sign-in refused: {words}"));
 }
 
 #[test]
