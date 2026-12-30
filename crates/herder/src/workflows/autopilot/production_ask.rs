@@ -7,7 +7,8 @@ use super::{
     ask_run::{self, Admit, RunView},
     tick::Receipt,
 };
-use crate::{application::automation_jobs::JobRecord, workflows::WorkflowApplication};
+use crate::{application::automation_jobs::{JobRecord, JobState}, workflows::WorkflowApplication};
+use serde_json::{Value, json};
 
 /// Pure: what the ask decisions see of one job.
 fn view_of(job: &JobRecord) -> RunView {
@@ -57,6 +58,79 @@ pub fn admit_ask(app: &WorkflowApplication, ask: &Ask) -> Result<(), String> {
                 .map_err(str::to_owned),
         },
     }
+}
+
+/// Effect: read a role session after an unknown delivery. The original job is completed from a
+/// visible answer, otherwise its bounded look state is saved. Only the pure recovery decision may
+/// mark the old ask ready; admission then uses the normal queue and the shared attempt counter.
+pub async fn reconcile_ask(
+    app: &WorkflowApplication,
+    port: &dyn crate::mcp::transport::ApplicationPort,
+    identity: &crate::auth::identity::ConnectionIdentity,
+    ask: &Ask,
+    now_ms: u64,
+) -> Result<(), String> {
+    let (status, messages) = super::session_edge::read_session(port, identity, &ask.session, &[], now_ms).await;
+    let page = messages["page"].as_object().map_or(&messages, |_| &messages["page"]);
+    let state = if status["code"].is_string() || messages["code"].is_string() {
+        super::unknown_ask::ChatState::Unavailable
+    } else {
+        super::unknown_ask::chat_state(page, &ask.prompt)
+    };
+    let prefix = ask_run::request_prefix();
+    let jobs = app.jobs.list_keyed(|key| key.starts_with(&prefix)).map_err(|error| error.to_string())?;
+    let Some((job, view)) = jobs
+        .into_iter()
+        .filter(|job| job.kind == "workflow")
+        .filter_map(|job| {
+            let view = view_of(&job);
+            (ask_run::ask_of_run(&view).is_some_and(|candidate| candidate.key == ask.key)).then_some((job, view))
+        })
+        .max_by_key(|(_, view)| ask_run::attempt_of(view))
+    else {
+        return Ok(());
+    };
+
+    let answer = super::unknown_ask::answer(page, &ask.prompt);
+    let prior = super::unknown_ask::look_state(&view.result);
+    let decision = super::unknown_ask::decide(
+        ask_run::attempt_of(&view),
+        prior.0,
+        prior.1.max(view.updated_ms),
+        prior.2,
+        now_ms,
+    );
+    let mut next_result = if let Some(answer) = answer.as_ref() {
+        Value::String(answer.clone())
+    } else {
+        super::unknown_ask::observed(&view.result, state, now_ms)
+    };
+    if answer.is_none() && decision == super::unknown_ask::Decision::AskAgain {
+        next_result["autopilot_unknown_recovery"]["state"] = json!("retry_ready");
+    } else if answer.is_none() && decision == super::unknown_ask::Decision::GiveUp {
+        next_result["autopilot_unknown_recovery"]["state"] = json!("gave_up");
+    }
+
+    app.jobs
+        .update(&job.id, |saved| {
+            if let Some(answer) = answer.as_ref() {
+                saved.state = JobState::Completed;
+                saved.result = Some(Value::String(answer.clone()));
+            } else {
+                saved.result = Some(next_result.clone());
+            }
+        })
+        .map_err(|error| error.to_string())?;
+
+    if decision == super::unknown_ask::Decision::AskAgain {
+        admit_ask(app, ask)?;
+    }
+    if matches!(state, super::unknown_ask::ChatState::Unavailable)
+        || decision == super::unknown_ask::Decision::GiveUp
+    {
+        return Err(format!("{} could not be asked: {}", ask_run::role_name(&ask.role), super::unknown_ask::RECORDED_UNKNOWN));
+    }
+    Ok(())
 }
 
 /// Effect: the receipt of a completed ask, to be passed to the tick as an observation receipt.

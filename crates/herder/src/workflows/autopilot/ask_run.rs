@@ -213,6 +213,9 @@ pub fn next_attempt(runs: &[RunView], key: &str) -> Option<u32> {
         None => Some(1),
         Some(run) => match ask_delivery::delivery_of(run.phase, &run.dispatches) {
             Delivery::NotSent => Some(attempt_of(run) + 1).filter(|next| retry_at_min(*next).is_some()),
+            Delivery::Unknown if super::unknown_ask::retry_ready(&run.result) => {
+                Some(attempt_of(run) + 1).filter(|next| *next <= super::unknown_ask::MAX_ATTEMPT)
+            }
             Delivery::Sent | Delivery::Unknown => None,
         },
     }

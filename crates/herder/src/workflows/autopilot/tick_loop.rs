@@ -2,6 +2,7 @@
 //! asks that must be admitted again, and the ask receipt the tick receives. No I/O here; the
 //! shell that reads tabs and admits runs is `tick_edge.rs`.
 use super::{
+    ask_delivery,
     ask_run::{self, RunView},
     cron,
     executor::{self, Step},
@@ -86,8 +87,47 @@ pub fn redrive_asks(pending: &[Intent], runs: &[RunView], now_ms: u64) -> Vec<St
     pending
         .iter()
         .filter(|intent| intent.receipt.is_none() && is_ask(&intent.effect))
-        .filter(|intent| ask_run::retry_due(runs, &intent.key, now_ms))
-        .map(executor::step)
+        .filter_map(|intent| {
+            let Some(latest) = ask_run::latest_attempt(runs, &intent.key) else {
+                return Some(executor::step(intent));
+            };
+            if latest.phase != ask_run::Phase::Ended {
+                return None;
+            }
+            if ask_delivery::delivery_of(latest.phase, &latest.dispatches) == ask_delivery::Delivery::Unknown {
+                if super::unknown_ask::gave_up(&latest.result) {
+                    return None;
+                }
+                let (absent, checked, state) = super::unknown_ask::look_state(&latest.result);
+                return match super::unknown_ask::decide(
+                    ask_run::attempt_of(latest),
+                    absent,
+                    checked.max(latest.updated_ms),
+                    state,
+                    now_ms,
+                ) {
+                    super::unknown_ask::Decision::Wait => None,
+                    super::unknown_ask::Decision::Look
+                    | super::unknown_ask::Decision::AskAgain
+                    | super::unknown_ask::Decision::GiveUp => match &intent.effect {
+                        Effect::AskSummarizer { session, prompt, .. } => Some(executor::reconcile(
+                            intent,
+                            session,
+                            super::ask_queue::Role::Summarizer,
+                            prompt,
+                        )),
+                        Effect::AskLeader { session, prompt, .. } => Some(executor::reconcile(
+                            intent,
+                            session,
+                            super::ask_queue::Role::Leader,
+                            prompt,
+                        )),
+                        _ => None,
+                    },
+                };
+            }
+            ask_run::retry_due(runs, &intent.key, now_ms).then(|| executor::step(intent))
+        })
         .collect()
 }
 
@@ -276,6 +316,31 @@ mod tests {
         assert_eq!(
             keys(redrive_asks(&pending, &[], 0)),
             vec!["ask-behind", "ask-open", "ask-done", "ask-ended", "ask-not-sent", "ask-unknown"],
+        );
+    }
+
+    #[test]
+    fn recorded_receipt_deadline_enters_role_chat_recovery_at_the_workflow_boundary() {
+        let pending = [intent("done:1:0", ask_effect("leader"), None)];
+        let dispatch = json!({
+            "dispatched": true,
+            "awaiting_receipt": true,
+            "turn_id": null,
+            "last_error": "delivery outcome unknown: receipt deadline elapsed"
+        });
+        let run = RunView {
+            result: json!({"dispatch": {"ask": dispatch.clone()}}),
+            dispatches: vec![dispatch],
+            ..run("done:1:0", ask_run::Phase::Ended, Value::Null)
+        };
+        assert_eq!(
+            redrive_asks(&pending, &[run], 60_000),
+            vec![Step::Reconcile(Ask {
+                key: "done:1:0".into(),
+                session: "leader".into(),
+                role: AskRole::Leader,
+                prompt: "p".into(),
+            })]
         );
     }
 

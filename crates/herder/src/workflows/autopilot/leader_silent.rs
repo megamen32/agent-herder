@@ -22,12 +22,13 @@ pub fn receipt(runtime: &Runtime, runs: &[RunView], status: Status<'_>, now_ms: 
     let run = runtime.run.as_ref()?;
     let asked = runtime.pending.iter().find(|intent| intent.receipt.is_none() && matches!(intent.effect, Effect::AskLeader { .. }))?;
     let refused = ask_run::latest_attempt(runs, &asked.key).is_some_and(|last| delivery_of(last.phase, &last.dispatches) == Delivery::NotSent);
+    let gave_up = ask_run::latest_attempt(runs, &asked.key).is_some_and(|last| super::unknown_ask::gave_up(&last.result));
     let unreviewed = run.state.corrections.iter().rev().take_while(|sent| sent.text == GO_ON).count();
     let waits = refused
-        || claims_end(run)
-        || status == Status::Running
-        || unreviewed >= MAX_UNREVIEWED
-        || (now_ms / 1000).saturating_sub(run.state.last_progress_at) < SILENT_S;
+        || (!gave_up && (claims_end(run) || status == Status::Running
+            || unreviewed >= MAX_UNREVIEWED
+            || (now_ms / 1000).saturating_sub(run.state.last_progress_at) < SILENT_S))
+        || (gave_up && (claims_end(run) || status == Status::Running || unreviewed >= MAX_UNREVIEWED));
     (!waits).then(|| Receipt { key: asked.key.clone(), body: verdict() })
 }
 

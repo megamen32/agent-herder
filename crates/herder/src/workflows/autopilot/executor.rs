@@ -12,6 +12,8 @@ use super::{
 pub enum Step {
     /// Join the per-session ask queue; the head of that session owns the chat turn.
     Enqueue(Ask),
+    /// Reconcile an ask whose delivery receipt is unknown by reading its role chat.
+    Reconcile(Ask),
     /// Send into the existing working tab with the intent's delivery key.
     Deliver { key: String, text: String, model: Option<String> },
     /// Post the pause notice into the working chat under the intent's key.
@@ -85,6 +87,16 @@ pub fn next_send_key(key: &str) -> (String, u32) {
 
 fn enqueue(intent: &Intent, session: &str, role: Role, prompt: &str) -> Step {
     Step::Enqueue(Ask {
+        key: intent.key.clone(),
+        session: session.to_owned(),
+        role,
+        prompt: prompt.to_owned(),
+    })
+}
+
+/// Pure: inspect the role chat before deciding whether an unknown delivery may be repeated.
+pub(super) fn reconcile(intent: &Intent, session: &str, role: Role, prompt: &str) -> Step {
+    Step::Reconcile(Ask {
         key: intent.key.clone(),
         session: session.to_owned(),
         role,

@@ -196,6 +196,10 @@ impl Edges for SessionChat<'_> {
         production_ask::admit_ask(self.app, ask)
     }
 
+    async fn reconcile(&self, ask: &Ask, now_ms: u64) -> Result<(), String> {
+        production_ask::reconcile_ask(self.app, self.port.as_ref(), &self.identity, ask, now_ms).await
+    }
+
     async fn deliver(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {
         self.send(key, text, model).await
     }
