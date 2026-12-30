@@ -240,10 +240,11 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
                 } else { CandidateDue::Waiting("indexing paused") };
                 (row,due)
             }).collect::<Vec<_>>();
-            Ok::<_,&'static str>((sources,found.refused))
+            Ok::<_,&'static str>((sources,found.refused,found.truncated))
         }).await.unwrap_or(Err("discovery stopped"));
         let sources = match discovered {
-            Ok((sources, refused)) => {
+            Ok((sources, refused, truncated)) => {
+                coverage.observe_registry_limit(truncated);
                 refused.into_iter().for_each(|reason| coverage.refuse(reason));
                 let mut ready=Vec::new();
                 let observed_at=observation_clock.elapsed();

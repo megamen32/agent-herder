@@ -49,7 +49,7 @@ export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice |
   return undefined;
 }
 
-export type RagCoverage = { seen: number; indexed: number; waiting: number; refused: number; waiting_reasons: Record<string, number>; refused_reasons: Record<string, number>; complete: boolean };
+export type RagCoverage = { seen: number; indexed: number; waiting: number; refused: number; truncated_profiles?: number; waiting_reasons: Record<string, number>; refused_reasons: Record<string, number>; complete: boolean };
 
 function waitingReasonRu(reason: string): string {
   switch (reason) {
@@ -74,6 +74,9 @@ export function ragCoverageRu(coverage: RagCoverage | null | undefined): string[
     }
   }
   if (coverage.refused > 0) lines.push(`Не взято — ${reasons(coverage.refused_reasons)}.`);
+  if ((coverage.truncated_profiles ?? 0) > 0) {
+    lines.push(`Охват неполный: достигнут предел просмотра регистраций у профилей: ${coverage.truncated_profiles}. Есть непроверенные регистрации за пределами лимита.`);
+  }
   return lines;
 }
 
