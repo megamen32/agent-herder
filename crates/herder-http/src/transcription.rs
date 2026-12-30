@@ -108,9 +108,11 @@ pub fn load_config(channels: &Path) -> Result<Option<Config>, Failure> {
                 .map_err(|_| fail(503, KEY_INVALID))?
                 .trim()
                 .to_owned();
-            (!key.is_empty())
-                .then_some(key)
-                .ok_or(fail(503, KEY_INVALID))?
+            Some(
+                (!key.is_empty())
+                    .then_some(key)
+                    .ok_or(fail(503, KEY_INVALID))?,
+            )
         }
     };
     Ok(Some(Config {

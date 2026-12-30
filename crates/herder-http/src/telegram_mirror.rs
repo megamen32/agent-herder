@@ -416,9 +416,9 @@ where
         if t.last.is_some()
             && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key)
         {
+            let mut p = p;
             let m = &p.message;
             let id = m["message_id"].as_i64().unwrap();
-            let mut p = p;
             let mut enriched = m.clone();
             if api::has_transcription_media(m) {
                 let text = match p.transcript.clone() {
