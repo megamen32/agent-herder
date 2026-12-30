@@ -12,6 +12,9 @@ use reqwest::{Method, StatusCode, Url};
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
 
+mod skill_permissions;
+use skill_permissions::SkillPermissions;
+
 const TEXT_LIMIT: usize = 300;
 /// A location that was just opened answers with incomplete lists first.
 const SETTLE_READS: usize = 3;
@@ -250,50 +253,7 @@ fn mcp_rows(mcp: &Value, config: &Value, place: &Place) -> Vec<Extension> {
         .collect()
 }
 
-fn skill_effect(value: &Value, name: &str) -> Option<bool> {
-    let mut decision = None;
-    if let Some(object) = value.as_object() {
-        if let Some(skill) = object
-            .get("permission")
-            .and_then(|permission| permission.get("skill"))
-        {
-            if let Some(rules) = skill.as_object() {
-                decision = rules.iter().filter(|(pattern, _)| {
-                    super::extension_edit::skill_matches(pattern, name)
-                }).filter_map(|(_, effect)| match effect.as_str() {
-                    Some("allow" | "ask") => Some(false),
-                    Some("deny") => Some(true),
-                    _ => None,
-                }).last();
-            }
-        }
-        if let Some(rules) = object.get("permissions").and_then(Value::as_array) {
-            for rule in rules {
-                if let Some(next) = super::extension_edit::array_rule(rule, name) {
-                    decision = Some(next);
-                }
-            }
-        }
-        for child in object.values() {
-            if let Some(next) = skill_effect(child, name) {
-                decision = Some(next);
-            }
-        }
-    } else if let Some(array) = value.as_array() {
-        for child in array {
-            if let Some(next) = skill_effect(child, name) {
-                decision = Some(next);
-            }
-        }
-    }
-    decision
-}
-
-pub(super) fn skill_disabled_from_config(config: &Value, name: &str) -> bool {
-    skill_effect(config, name) == Some(true)
-}
-
-fn skill_rows(skills: &Value, place: &Place, config: &Value) -> Vec<Extension> {
+fn skill_rows(skills: &Value, place: &Place, permissions: &SkillPermissions) -> Vec<Extension> {
     let rows = skills["data"].as_array().into_iter().flatten();
     rows.filter_map(|row| {
         let name = row["id"].as_str().or_else(|| row["name"].as_str())?;
@@ -306,7 +266,7 @@ fn skill_rows(skills: &Value, place: &Place, config: &Value) -> Vec<Extension> {
                 Some(_) => ExtensionScope::Builtin,
                 None => ExtensionScope::Runtime,
             },
-            status: if skill_disabled_from_config(config, name) {
+            status: if permissions.denies(name) {
                 "disabled"
             } else {
                 "loaded"
@@ -322,11 +282,50 @@ fn skill_rows(skills: &Value, place: &Place, config: &Value) -> Vec<Extension> {
     .collect()
 }
 
+pub(super) struct Config {
+    pub(super) value: Value,
+    permissions: SkillPermissions,
+}
+
+impl Config {
+    pub(super) fn skill_disabled(&self, name: &str) -> bool {
+        self.permissions.denies(name)
+    }
+}
+
+pub(super) async fn get_config(
+    peer: &OpenCodeConnection,
+    project: Option<&str>,
+) -> Result<Config, ExtensionReadError> {
+    let text = get_response(peer, "/api/config", project)
+        .await?
+        .text()
+        .await
+        .map_err(|_| ExtensionReadError::Unavailable)?;
+    let value = serde_json::from_str(&text).map_err(|_| ExtensionReadError::Unavailable)?;
+    Ok(Config {
+        value,
+        permissions: SkillPermissions::from_json(&text)?,
+    })
+}
+
 pub(super) async fn get(
     peer: &OpenCodeConnection,
     path: &str,
     project: Option<&str>,
 ) -> Result<Value, ExtensionReadError> {
+    get_response(peer, path, project)
+        .await?
+        .json()
+        .await
+        .map_err(|_| ExtensionReadError::Unavailable)
+}
+
+async fn get_response(
+    peer: &OpenCodeConnection,
+    path: &str,
+    project: Option<&str>,
+) -> Result<reqwest::Response, ExtensionReadError> {
     let mut query = Url::parse("http://localhost").expect("constant URL");
     if let Some(project) = project {
         query
@@ -344,10 +343,7 @@ pub(super) async fn get(
         .await
         .map_err(|_| ExtensionReadError::Unavailable)?;
     match response.status() {
-        status if status.is_success() => response
-            .json()
-            .await
-            .map_err(|_| ExtensionReadError::Unavailable),
+        status if status.is_success() => Ok(response),
         StatusCode::NOT_FOUND if project.is_some() => {
             let body: Value = response.json().await.unwrap_or_default();
             Err(if body["_tag"] == "LocationNotFoundError" {
@@ -377,7 +373,12 @@ fn settled(previous: &Snapshot, now: &Snapshot, config: &Value, project: Option<
             .is_none_or(|mcp| !unsettled(mcp, config, &place(mcp, config, project)))
 }
 
-fn rows(now: &Snapshot, config: &Value, project: Option<&str>) -> Vec<Extension> {
+fn rows(
+    now: &Snapshot,
+    config: &Value,
+    permissions: &SkillPermissions,
+    project: Option<&str>,
+) -> Vec<Extension> {
     let servers = now
         .mcp
         .iter()
@@ -385,12 +386,25 @@ fn rows(now: &Snapshot, config: &Value, project: Option<&str>) -> Vec<Extension>
     let skills = now
         .skills
         .iter()
-        .flat_map(|skills| skill_rows(skills, &place(skills, config, project), config));
+        .flat_map(|skills| skill_rows(skills, &place(skills, config, project), permissions));
     // Without a project the listing covers what every project gets.
     servers
         .chain(skills)
         .filter(|row| project.is_some() || row.scope != ExtensionScope::Project)
         .collect()
+}
+
+/// Read the installed names once for a switch, using its initial config snapshot.
+pub(super) async fn skill_inventory(
+    peer: &OpenCodeConnection,
+    config: &Config,
+    project: Option<&str>,
+) -> Result<Vec<Extension>, ExtensionReadError> {
+    let now = Snapshot {
+        mcp: None,
+        skills: Some(get(peer, "/api/skill", project).await?),
+    };
+    Ok(rows(&now, &config.value, &config.permissions, project))
 }
 
 /// Reads OpenCode's own view. Asking for a project opens it in OpenCode, exactly as
@@ -406,7 +420,7 @@ pub async fn list(
     let mut previous = Snapshot::default();
     let mut read = 1;
     loop {
-        let config = get(peer, "/api/config", project).await?;
+        let config = get_config(peer, project).await?;
         let mut now = Snapshot::default();
         if kinds.contains(&ExtensionKind::Mcp) {
             now.mcp = Some(get(peer, "/api/mcp", project).await?);
@@ -414,8 +428,8 @@ pub async fn list(
         if kinds.contains(&ExtensionKind::Skill) {
             now.skills = Some(get(peer, "/api/skill", project).await?);
         }
-        if read == SETTLE_READS || settled(&previous, &now, &config, project) {
-            return Ok(rows(&now, &config, project));
+        if read == SETTLE_READS || settled(&previous, &now, &config.value, project) {
+            return Ok(rows(&now, &config.value, &config.permissions, project));
         }
         previous = now;
         read += 1;

@@ -204,7 +204,10 @@ fn skills_take_their_scope_from_their_path() {
         {"name":"c","path":"/home/u/work/proj/.opencode/skills/c/SKILL.md"},
         {"id":"d"},
         {"path":"/nameless/SKILL.md"}]});
-    let rows = skill_rows(&skills, &at(PROJECT), &Value::Null);
+    let permissions =
+        SkillPermissions::from_json(r#"{"permission":{"skill":{"b*":"allow","b":"deny"}}}"#)
+            .unwrap();
+    let rows = skill_rows(&skills, &at(PROJECT), &permissions);
     let view: Vec<_> = rows
         .iter()
         .map(|row| (row.name.as_str(), row.scope))
@@ -220,6 +223,7 @@ fn skills_take_their_scope_from_their_path() {
     );
     assert_eq!(rows[0].description.as_ref().unwrap().len(), TEXT_LIMIT);
     assert_eq!(rows[0].status, "loaded");
+    assert_eq!(rows[1].status, "disabled");
 }
 
 #[test]
@@ -228,7 +232,7 @@ fn without_a_project_its_rows_are_left_out() {
     let config = &shapes["config_project"];
     let now = look(&shapes, "project");
     let names = |project| -> Vec<String> {
-        rows(&now, config, project)
+        rows(&now, config, &SkillPermissions::default(), project)
             .into_iter()
             .map(|row| row.name)
             .collect()

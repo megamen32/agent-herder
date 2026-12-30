@@ -58,7 +58,7 @@ pub(super) fn skill_matches(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|ch| *ch == b'*')
 }
 
-fn decision(effect: &str) -> Option<bool> {
+pub(super) fn decision(effect: &str) -> Option<bool> {
     match effect {
         "allow" | "ask" => Some(false),
         "deny" => Some(true),

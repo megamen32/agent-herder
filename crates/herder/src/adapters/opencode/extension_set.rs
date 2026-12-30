@@ -488,13 +488,13 @@ pub async fn apply_skill_switch(
     };
     let project = first.project.as_deref();
     let writer = WRITER.lock().await;
-    let config = extensions::get(peer, "/api/config", project)
+    let config = extensions::get_config(peer, project)
         .await
         .map_err(unread)?;
-    let before = extensions::list(peer, &[ExtensionKind::Skill], project)
+    let before = extensions::skill_inventory(peer, &config, project)
         .await
         .map_err(unread)?;
-    let place = extensions::place(&Value::Null, &config, project);
+    let place = extensions::place(&Value::Null, &config.value, project);
     let home = place.home.ok_or("config_folder_unknown")?;
     let folder = scope_folder(&place, first.scope()).ok_or("config_folder_unknown")?;
     let files = Files::new(home);
@@ -507,7 +507,7 @@ pub async fn apply_skill_switch(
             .write(&path, previous.as_deref(), &next)
             .map_err(unwritable)?;
         sleep(NOTICE).await;
-        extensions::get(peer, "/api/config", project).await.ok()
+        extensions::get_config(peer, project).await.ok()
     } else {
         Some(config)
     };
@@ -520,7 +520,7 @@ pub async fn apply_skill_switch(
             let expected = change.change == ExtensionAction::Disable;
             let disabled = confirmed
                 .as_ref()
-                .map(|config| extensions::skill_disabled_from_config(config, &change.name));
+                .map(|config| config.skill_disabled(&change.name));
             let effective = disabled == Some(expected);
             if !changed && disabled.is_some() && !effective {
                 return Err("permission_rule_unoverridable");

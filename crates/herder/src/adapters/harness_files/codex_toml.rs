@@ -8,6 +8,7 @@ use crate::{
     domain::extension_change::McpServer,
 };
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike};
 
 const SERVERS: &str = "mcp_servers";
@@ -178,9 +179,44 @@ pub fn skill_disabled(text: &str, name: &str) -> Result<bool, EditError> {
     let Some(Item::ArrayOfTables(config)) = skills.get("config") else {
         return Ok(false);
     };
-    Ok(config.iter().any(|table| {
-        skill_matches(table, name) && table.get("enabled").and_then(Item::as_bool) == Some(false)
-    }))
+    Ok(named_skill_disabled(config, name))
+}
+
+fn named_skill_disabled(config: &ArrayOfTables, name: &str) -> bool {
+    config
+        .iter()
+        .filter(|table| skill_matches(table, name))
+        .last()
+        .is_some_and(denies_skill)
+}
+
+fn denies_skill(table: &Table) -> bool {
+    table.get("enabled").and_then(Item::as_bool) == Some(false)
+}
+
+/// Only trailing denies affect the selected names or paths. Leave any earlier
+/// rules shadowed by an allow intact, including when undoing an appended deny.
+fn skill_rule_removals(config: &ArrayOfTables, names: &[String], paths: &[&str]) -> Vec<usize> {
+    let mut allowed_names = BTreeSet::new();
+    let mut allowed_paths = BTreeSet::new();
+    let mut remove = Vec::new();
+    for index in (0..config.len()).rev() {
+        let Some(table) = config.get(index) else {
+            continue;
+        };
+        let name = table.get("name").and_then(Item::as_str);
+        let path = table.get("path").and_then(Item::as_str);
+        if !denies_skill(table) {
+            allowed_names.extend(name);
+            allowed_paths.extend(path);
+        } else if name.is_some_and(|name| {
+            names.iter().any(|selected| selected.as_str() == name) && !allowed_names.contains(name)
+        }) || path.is_some_and(|path| paths.contains(&path) && !allowed_paths.contains(path))
+        {
+            remove.push(index);
+        }
+    }
+    remove
 }
 
 /// Switch several skills in the single Codex user config text.
@@ -207,22 +243,12 @@ pub(super) fn edit_skill_config(
         let Some(Item::ArrayOfTables(config)) = skills.get_mut("config") else {
             return Ok(None);
         };
-        let mut removed = false;
-        for index in (0..config.len()).rev() {
-            if let Some(table) = config.get(index)
-                && (names.iter().any(|name| skill_matches(table, name))
-                    || table
-                        .get("path")
-                        .and_then(Item::as_str)
-                        .is_some_and(|path| paths.contains(&path)))
-                && table.get("enabled").and_then(Item::as_bool) == Some(false)
-            {
-                config.remove(index);
-                removed = true;
-            }
-        }
-        if !removed {
+        let remove = skill_rule_removals(config, names, paths);
+        if remove.is_empty() {
             return Ok(None);
+        }
+        for index in remove {
+            config.remove(index);
         }
         if config.is_empty() {
             skills.remove("config");
@@ -259,14 +285,7 @@ pub(super) fn edit_skill_config(
     for name in names {
         // Codex uses the last matching named setting. Do not overwrite an existing
         // enabled row: removing our later deny must restore the original bytes.
-        if config
-            .iter()
-            .filter(|table| skill_matches(table, name))
-            .last()
-            .and_then(|table| table.get("enabled"))
-            .and_then(Item::as_bool)
-            != Some(false)
-        {
+        if !named_skill_disabled(config, name) {
             let mut table = Table::new();
             table.insert("name", Item::Value(name.as_str().into()));
             table.insert("enabled", Item::Value(false.into()));
