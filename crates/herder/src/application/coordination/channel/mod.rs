@@ -17,7 +17,6 @@ mod deferred;
 mod follow;
 mod goal;
 mod known;
-mod memory;
 mod model;
 mod owner_ask;
 mod owner_say;
@@ -42,7 +41,6 @@ pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_
 pub use follow::follow_hint;
 pub use known::{Way, taught, way};
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
-pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory, next_memory};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };

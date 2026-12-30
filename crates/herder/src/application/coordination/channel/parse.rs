@@ -1,6 +1,5 @@
 use super::address::{fold_address, fold_post, fold_read, fold_wake, valid_line};
 use super::goal::{check_goal_line, next_goal};
-use super::memory::{check_memory_line, next_memory};
 use super::task::{check_areas, check_task_line, next_task, task_key};
 use super::session::split;
 use super::model::{Channel, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Refusal};
@@ -45,7 +44,7 @@ pub fn parse_line(line: &str) -> Parsed {
             }
         }
     }
-    let Ok(mut entry) = serde_json::from_value::<Entry>(value) else {
+    let Ok(entry) = serde_json::from_value::<Entry>(value) else {
         return Parsed::Invalid;
     };
     let valid = match &entry {
@@ -70,7 +69,6 @@ pub fn parse_line(line: &str) -> Parsed {
         }
         Entry::Goal(goal) => check_goal_line(goal).is_ok(),
         Entry::Task(task) => check_task_line(task).is_ok(),
-        Entry::Memory(memory) => check_memory_line(memory).is_ok(),
         Entry::Address(line) => valid_line(line),
         Entry::Share { .. } => true,
     };
@@ -194,14 +192,6 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             question.answer = Some(answer.text);
             question.answered_by = Some(answer.from);
             question.closed = answer.close;
-        }
-        Entry::Memory(line) => {
-            let id = line.id.clone();
-            match next_memory(channel.memory.get(&id), line) {
-                Ok(Some(memory)) => channel.memory.insert(id, memory),
-                Ok(None) => channel.memory.remove(&id),
-                Err(_) => return false,
-            };
         }
         Entry::Goal(line) => {
             let from = line.from.clone();
