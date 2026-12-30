@@ -19,8 +19,8 @@ An item is a **branch** when it has a `level` or an item under it. A branch is n
 
 `tree.rs` (pure) says for every open branch what it needs, from the items and the clock; nothing about it is stored.
 
-1. **Moving**: something under it is being done, can start, or waits for its time. Leave it alone.
-2. **Needs a decision**: it has no item under it that moves, or nothing below has changed for a day, and nobody has decided on the branch since. A branch put off with `due` waits for that time.
+1. **Moving**: something under it is being done, can start, or waits for its time. Leave it alone during normal planning; a spare hand-out place can trigger an early review (see rule 2).
+2. **Needs a decision**: it has no item under it that moves, or nothing below has changed for a day, and nobody has decided on the branch since. A branch put off with `due` waits for that time. If hand-out and planning are enabled, all free sized work in the topic has been placed, and a place is still free, the hand-out can review one moving direction early. It picks the direction with the most eligible put-off items: open, unassigned, not an owner reminder (`remind: true`), no open question for the owner, and no open prerequisite. Directions with a `lead` or a decision in the last six hours are skipped. There is still only one planner per topic.
 3. **Waits for the owner**: it has a `question`.
 
 A branch that needs a decision is offered to its `lead` by one letter. After an hour without an answer (no lead: at once) the hand-out starts a planner, the way it starts a worker for a free item, on the models of size L. So the plan goes on although every chat sleeps.
@@ -32,6 +32,8 @@ The planner gets the path up to the goal, the measure, what closed since the las
 3. otherwise files the next one to five items under it, with `size`, `check` and `gain`; drops what no longer serves the goal; if the measure has not moved although items closed, changes the way instead of adding more of the same;
 4. asks the owner (`question`) only what the owner alone can decide;
 5. or puts the branch off with `due` and says why.
+
+For an early review, the planner gets the direction’s eligible put-off items and the topic’s free items without a size or assignee. It can reopen up to ten items delayed only for order, time or priority (`state: open`, `size`, `until: ""`, `due: ""`, and an absolute `cwd` if the topic has no folder), close finished work with proof, and consolidate duplicates. It leaves work waiting for the owner, a named outside event or a real date alone, and sizes the free unsized items without assigning them.
 
 Its answer becomes the note of the branch, which stays open unless the planner closed it, put it off or asked the owner. That note is the decision, so the same state never starts a second planner.
 

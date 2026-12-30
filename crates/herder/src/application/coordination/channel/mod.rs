@@ -16,6 +16,7 @@ mod decide;
 mod deferred;
 mod follow;
 mod goal;
+pub(super) mod idle_plan;
 mod known;
 mod memory;
 mod model;

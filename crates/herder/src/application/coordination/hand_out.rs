@@ -179,7 +179,7 @@ pub fn router_prompt(models: &WorkerModels, task: &Task) -> Option<String> {
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
 pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, common: &[Lesson], slots: &mut Slots) -> Vec<Start> {
-    use super::channel::planner;
+    use super::channel::{idle_plan, planner};
     let enabled = models.projects.get(topic).and_then(|p| p.planner).or(models.planner).unwrap_or(true);
     // An item given to a member of the mail counts as well, asked or taken.
     let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
@@ -189,7 +189,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let mut free = Vec::new();
     for (key, task) in &channel.tasks {
         match standing(channel, task, now_ms) {
-            Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
+            Standing::Branch | Standing::Held if task.goal.state == GoalState::Active && ours(&task)
+                && idle_plan::plannable(channel, task) => { planning = true; busy += 1; }
             Standing::Held | Standing::Asked if ours(&task) && !slots.only_waits(topic, task) => busy += 1,
             Standing::Free => free.push((key, task, false)),
             Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
@@ -199,16 +200,20 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let (chains, gains) = (chains(channel), gains(channel));
     free.sort_by_cached_key(|(key, _, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let fitting = lessons::fitting(topic, channel, common);
-    let start = |(_, task, planner): (&String, &Task, bool)| {
-        if planner && planning { return None; }
+    let places = parallel.saturating_sub(busy);
+    let sized = free.iter().filter(|(_, task, planner)| !planner && task.size.is_some()).count();
+    let mut start = |task: &Task, planner: bool, planning: &mut bool, early: Option<&idle_plan::Review<'_>>| {
+        if planner && *planning { return None; }
         let names = names(models, topic, task, if planner { Size::L } else { task.size? });
         let mut route = worker_models::project_route(models, topic, &names);
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
-        let folder = resolve(models, topic, task)?;
+        let folder = resolve(models, topic, task).or_else(|| {
+            early?.put_off.iter().find_map(|item| resolve(models, topic, item))
+        })?;
         let route = slots.fitting(route)?;
         slots.take(&route);
-        planning |= planner;
+        *planning |= planner;
         let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
         let router = if !planner && task.kind.is_none() {
             let prompt = router_prompt(models, task);
@@ -224,14 +229,23 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             topic: topic.to_owned(),
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
-            prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, &fitting)) },
+            prompt: if let Some(review) = early { review.prompt(topic) }
+                else if planner { planner::prompt(channel, topic, task, now_ms) }
+                else { prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, &fitting)) },
             route,
             away,
             router,
             folder,
         })
     };
-    free.into_iter().filter_map(start).take(parallel.saturating_sub(busy)).collect()
+    let mut batch: Vec<_> = free.into_iter().filter_map(|(_, task, planner)| start(task, planner, &mut planning, None)).take(places).collect();
+    if enabled && !planning && batch.len() == sized && batch.len() < places
+        && models.projects.get(topic).is_none_or(|p| p.hand_out)
+        && let Some(review) = idle_plan::choose(channel, now_ms)
+        && let Some(next) = start(review.direction, true, &mut planning, Some(&review)) {
+        batch.push(next);
+    }
+    batch
 }
 
 /// Parts of every worker's prompt that a member of the mail is told otherwise.
@@ -331,6 +345,7 @@ pub fn is_hands(member: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod idle_plan_tests { include!("hand_out/idle_plan_tests.rs"); }
     mod tree_tests { include!("hand_out_tree_tests.rs"); }
     use super::super::channel::fold;
     use super::*;

@@ -419,6 +419,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     trial: None,
                     without_gpt: None,
                     goal: line,
+                    ..TaskLine::default()
                 };
                 let clock = Clock {
                     now_ms: ctx.now_ms,

@@ -66,6 +66,9 @@ pub struct TaskLine {
     /// string clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    /// The owner put it off: on its day herder asks the owner; see remind.rs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +130,8 @@ pub struct Task {
     /// A condition in words; its branch's planner looks at it again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub remind: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,6 +294,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
+        remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),
@@ -440,14 +446,15 @@ pub fn decide_task(
     let refiled = filed && line.follow.is_none() && current.is_some_and(|task| task.goal.state.open());
     // Two scans can pick different branches before either workflow takes the lock.
     if line.goal.state == Some(GoalState::Active) && super::super::hand_out::is_hands(&line.goal.from)
-        && let Some(branch) = current.filter(|t| super::tree::branch(channel, t))
+        && let Some(branch) = current.filter(|t| super::idle_plan::plannable(channel, t))
         && branch.assignee.as_ref() != Some(&line.goal.from) {
         let other = channel.tasks.values().find(|t| t.goal.state == GoalState::Active
-            && t.assignee.as_deref().is_some_and(super::super::hand_out::is_hands) && super::tree::branch(channel, t));
+            && t.assignee.as_deref().is_some_and(super::super::hand_out::is_hands) && super::idle_plan::plannable(channel, t));
         if let Some(holder) = other.and_then(|t| t.assignee.as_deref()) {
             return Ok(unchanged(Some(holder)).unwrap());
         }
-        if standing(channel, branch, clock.now_ms) != Standing::Decide || !super::planner::ready(channel, topic, branch, clock.now_ms) {
+        let due = standing(channel, branch, clock.now_ms) == Standing::Decide && super::planner::ready(channel, topic, branch, clock.now_ms);
+        if !due && super::idle_plan::candidates(channel, branch, clock.now_ms).is_empty() {
             return Ok(unchanged(Some(&branch.goal.from)).unwrap());
         }
     }
