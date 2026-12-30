@@ -21,6 +21,8 @@ pub(crate) struct Settings {
     pub pace: Pace,
     /// A local command that stands for the host (`<command> <host> <script>`): only for the stand of herder.
     pub local_shell: Option<PathBuf>,
+    /// The `gh` that reads a pull request's checks: the runner has a short PATH of its own.
+    pub gh: PathBuf,
     /// How long a chat waits on the same last message before its tab is loaded again, in seconds (`stall`).
     pub stall_s: u64,
     /// How long a block may run, in seconds, when not `wrap::LIMIT_S`: only the stand makes it short.
@@ -38,6 +40,7 @@ pub(crate) fn settings_from(lookup: impl Fn(&str) -> Option<String>) -> Settings
             per_hour: number("AGENT_HERDER_TEXT_RUN_PER_HOUR").map_or(default.per_hour, |n: u64| n as usize),
         },
         local_shell: lookup("AGENT_HERDER_TEXT_RUN_LOCAL_SHELL").map(PathBuf::from).filter(|path| path.is_absolute()),
+        gh: lookup("AGENT_HERDER_TEXT_RUN_GH").map(PathBuf::from).filter(|path| path.is_absolute()).unwrap_or_else(|| "gh".into()),
         stall_s: number("AGENT_HERDER_TEXT_RUN_STALL_S").filter(|s: &u64| *s > 0).unwrap_or(crate::application::text_commands::stall::FIRST_S),
         block_limit_s: number("AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S").filter(|&s: &u64| s > 0),
     }
@@ -149,6 +152,9 @@ pub(crate) struct Ledger {
     #[serde(default)]
     pub sent: BTreeMap<String, Awaited>,
     pub blocks: BTreeMap<String, Record>,
+    /// Pending PR checks, by remote chat. A finished wait uses the normal result records in `blocks`.
+    #[serde(default)]
+    pub checks: BTreeMap<String, crate::application::text_commands::checks::Wait>,
     /// The ids of answers that were reminded.
     #[serde(default)]
     pub reminded: Vec<String>,
@@ -166,7 +172,7 @@ impl Ledger {
     }
 
     pub(crate) fn expire(&mut self, now: u64) {
-        self.working.retain(|_, (_, at)| !Self::expired(*at, now));
+        self.working.retain(|chat, (_, at)| self.checks.contains_key(chat) || !Self::expired(*at, now));
         // A chat that is no longer worked on waits for no message either.
         let working = &self.working;
         self.sent.retain(|chat, _| working.contains_key(chat));
@@ -206,16 +212,17 @@ mod tests {
     #[test]
     fn table_the_settings_come_from_the_environment() {
         let values = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned());
-        assert_eq!(settings_from(values(&[])), Settings { run_as_user: None, pace: Pace::default(), local_shell: None, stall_s: 60, block_limit_s: None });
+        assert_eq!(settings_from(values(&[])), Settings { run_as_user: None, pace: Pace::default(), local_shell: None, gh: "gh".into(), stall_s: 60, block_limit_s: None });
         let set = settings_from(values(&[
             ("AGENT_HERDER_TEXT_RUN_USER", "roomhacker"),
             ("AGENT_HERDER_TEXT_RUN_GAP_S", "7"),
             ("AGENT_HERDER_TEXT_RUN_PER_HOUR", "30"),
             ("AGENT_HERDER_TEXT_RUN_LOCAL_SHELL", "relative/shell"),
             ("AGENT_HERDER_TEXT_RUN_STALL_S", "5"),
+            ("AGENT_HERDER_TEXT_RUN_GH", "/opt/homebrew/bin/gh"),
             ("AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S", "3"),
         ]));
-        let expected = Settings { run_as_user: Some("roomhacker".into()), pace: Pace { gap_s: 7, per_hour: 30 }, local_shell: None, stall_s: 5, block_limit_s: Some(3) };
+        let expected = Settings { run_as_user: Some("roomhacker".into()), pace: Pace { gap_s: 7, per_hour: 30 }, local_shell: None, gh: "/opt/homebrew/bin/gh".into(), stall_s: 5, block_limit_s: Some(3) };
         assert_eq!(set, expected);
         assert_eq!(settings_from(values(&[("AGENT_HERDER_TEXT_RUN_STALL_S", "0")])).stall_s, 60, "no zero pause");
         for zero in ["0", "x", ""] {
@@ -239,7 +246,7 @@ mod tests {
 
     #[test]
     fn the_hub_code_starts_a_task_once_and_then_reads_it() {
-        let settings = Settings { run_as_user: Some("u".into()), pace: Pace::default(), local_shell: None, stall_s: 60, block_limit_s: None };
+        let settings = Settings { run_as_user: Some("u".into()), pace: Pace::default(), local_shell: None, gh: "gh".into(), stall_s: 60, block_limit_s: None };
         let target = Target { host: "server-100".into(), folder: "/w".into() };
         let start = hub_code(&settings, &target, "echo 'x'", None);
         assert!(start.contains(r#"mcp.tasks.start("shell:server-100",'shell_exec',{"cmd":"echo 'x'","run_as_user":"u","timeout":3600})"#), "{start}");
@@ -266,6 +273,18 @@ mod tests {
             assert_eq!(ledger.working.contains_key("chat"), kept, "{now}");
             assert_eq!(ledger.sent.contains_key("chat"), kept, "{now}: nothing is awaited in a chat nobody works on");
         }
+    }
+
+    #[test]
+    fn a_check_wait_keeps_its_chat_even_after_a_day_offline() {
+        let mut ledger = Ledger::default();
+        ledger.working.insert("chat".into(), ("session".into(), 5));
+        let wait = crate::application::text_commands::checks::Wait::new("checks:a".into(), "url".into(), 5);
+        ledger.checks.insert("chat".into(), wait.clone());
+        let mut restored: Ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        restored.expire(100_000);
+        assert!(restored.working.contains_key("chat"));
+        assert_eq!(restored.checks["chat"], wait);
     }
 
     #[test]

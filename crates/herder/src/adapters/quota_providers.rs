@@ -328,6 +328,14 @@ pub(crate) fn endpoint(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// The key herder itself reads a plan with: its own, else OpenCode's.
+pub(super) fn own_key(provider: &str) -> Option<String> {
+    match provider {
+        "glm" => crate::application::plan_credentials::herder_glm_key(),
+        _ => setting("MINIMAX_API_KEY").or_else(|| super::opencode_auth::read(provider, credential_file)),
+    }
+}
+
 pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Value {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -337,10 +345,7 @@ pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Va
         return unavailable(provider, "adapter_error");
     };
     let credentials = match provider {
-        "glm" => crate::application::plan_credentials::herder_glm_key().map(|t| (t, None)),
-        "minimax" => setting("MINIMAX_API_KEY")
-            .or_else(|| super::opencode_auth::read("minimax", credential_file))
-            .map(|t| (t, None)),
+        "glm" | "minimax" => own_key(provider).map(|t| (t, None)),
         "codex" => crate::application::plan_credentials::codex_cli_entry(home)
             .map(|e| (e.token.unwrap_or_default(), e.account)),
         _ => return unavailable(provider, "unsupported_provider"),
@@ -395,18 +400,10 @@ pub async fn read_plans(budget: Duration) -> Value {
     use crate::application::interface_quota::bounded_with;
     // Every reader runs in parallel under its own bounded budget, so a slow or
     // unreachable provider answers with a named reason instead of stalling.
-    // GLM and Codex read every account the local stores hold; MiniMax stays a
-    // single-key reading.
+    // Each reads every account the local stores hold.
     let one = |provider: &'static str| async move {
         bounded_with(budget, move || async move {
             Ok(super::plan_pool::read(provider, None).await)
-        })
-        .await
-        .unwrap_or_else(|reason| unavailable(provider, reason))
-    };
-    let minimax_one = |provider: &'static str| async move {
-        bounded_with(budget, move || async move {
-            Ok(read_provider(provider, None).await)
         })
         .await
         .unwrap_or_else(|reason| unavailable(provider, reason))
@@ -415,11 +412,14 @@ pub async fn read_plans(budget: Duration) -> Value {
     // router store adds nothing.
     let ((glm, glm_pool), (minimax, minimax_pool), codex, claude) = tokio::join!(
         async { tokio::join!(one("glm"), pool("glm", budget)) },
-        async { tokio::join!(minimax_one("minimax"), pool("minimax", budget)) },
+        async { tokio::join!(one("minimax"), pool("minimax", budget)) },
         one("codex"),
         pool("claude", budget),
     );
-    let joined = |direct: Value, pool: Option<Value>, provider: &str| {
+    let joined = |mut direct: Value, pool: Option<Value>, provider: &str| {
+        if let (Some(rows), Some(others)) = (direct["accounts"].as_array(), pool.as_ref().and_then(|p| p["accounts"].as_array())) {
+            direct["accounts"] = json!(crate::application::account_names::linked(rows, others));
+        }
         let mut row = crate::application::plan_accounts::merge(direct, pool);
         row["call_count_exhausted"] = json!(exhausted(provider, &row));
         row

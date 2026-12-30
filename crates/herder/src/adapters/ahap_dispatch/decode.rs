@@ -44,7 +44,8 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         "createSession" | "createSessionWithOptions" | "applyExtension" | "listHistory" => ("options", ""),
         "renameSession" | "sendMessage" | "sendActiveMessage" | "compactSession"
         | "setPermissions" => ("id options", ""),
-        "stopSession" | "cancelTurn" => ("id", "inputId"),
+        "stopSession" => ("id", "inputId"),
+        "cancelTurn" => ("id", "inputId inputMessageId"),
         "recover" | "forkSession" => ("id", "message"),
         "respondPermission" => ("id permissionId response", "remember expectedDetail"),
         "setServiceTier" => ("id tier", ""),
@@ -188,6 +189,11 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
             v["state"].as_str(),
             Some("not_found" | "admitted" | "failed" | "unknown")
         ),
+        "cancelTurn" if call.params.input_message_id.is_some() => {
+            v["cancelled"].is_boolean()
+                && v["sessionId"].as_str() == id
+                && v["inputMessageId"].as_str() == call.params.input_message_id.as_deref()
+        }
         "readModelCatalog" => {
             v["models"].is_array() && matches!(v["source"].as_str(), Some("live" | "config"))
         }

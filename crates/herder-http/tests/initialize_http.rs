@@ -127,9 +127,9 @@ async fn hand_out_guide_is_discoverable_and_readable_over_http() {
     let instructions = reply["result"]["instructions"].as_str().unwrap();
     let uri = "skill://via-herder/SKILL.md";
     assert!((2..=3).contains(&instructions.lines().count()));
-    assert!(instructions.len() <= 540, "startup instructions grew: {instructions}");
-    for hint in ["Authorized project work", "goal_list", "goal_set", "own me", "after",
-        "Guide grants no permissions", "Use project_memory_read for shared project memory.", uri] {
+    assert!(instructions.len() <= 580, "startup instructions grew: {instructions}");
+    for hint in ["Authorized project work", "goal_list", "goal_set", "own me", "after", "human_request_create", "remind true",
+        "Guide grants no permissions", "Read shared memory with project_memory_read.", uri] {
         assert!(instructions.contains(hint), "{instructions}");
     }
     let headers = [("mcp-protocol-version", "2025-11-25")];

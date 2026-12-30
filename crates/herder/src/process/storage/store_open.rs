@@ -120,8 +120,8 @@ impl ExecutionStore {
         self.prepare(ExecutionRequest::Start(request))
     }
     /// Reserve capacity durably before launch. A repeated request consumes no
-    /// additional slot. Uncertain executions count until their tree is proven
-    /// empty; a control-plane restart therefore cannot over-admit work.
+    /// additional slot. Uncertain executions count until every process seen of
+    /// them is gone (place.rs); a control-plane restart therefore cannot over-admit work.
     pub fn prepare_start_limited(
         &self,
         request: StartRequest,
@@ -142,6 +142,7 @@ impl ExecutionStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
+        let now = unix_millis()?;
         let mut total = 0;
         let mut principal = 0;
         let mut scope = 0;
@@ -158,11 +159,7 @@ impl ExecutionStore {
                 }
                 Err(error) => return Err(error),
             };
-            if record
-                .receipt
-                .as_ref()
-                .is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running)
-            {
+            if !holds_place(&place_facts(&record, now)) {
                 active.remove(&name);
                 continue;
             }
@@ -188,6 +185,7 @@ impl ExecutionStore {
     // is indexed once; afterwards admission reads only potentially live work.
     pub(crate) fn active_reservations(&self) -> io::Result<BTreeSet<String>> {
         let path = self.root.join("active-reservations.json");
+        let now = unix_millis()?;
         match read_json::<ActiveReservations>(&path) {
             Ok(mut index) => {
                 if index.version != 1 {
@@ -206,9 +204,7 @@ impl ExecutionStore {
                         }
                         Err(error) => return Err(error),
                     };
-                    if record.receipt.as_ref().is_some_and(|receipt| {
-                        receipt.tree_complete && !receipt.process_may_be_running
-                    }) {
+                    if !holds_place(&place_facts(&record, now)) {
                         index.executions.remove(&reference);
                     }
                 }
@@ -239,11 +235,7 @@ impl ExecutionStore {
                 }
                 Err(error) => return Err(error),
             };
-            if !record
-                .receipt
-                .as_ref()
-                .is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running)
-            {
+            if holds_place(&place_facts(&record, now)) {
                 active.insert(name);
             }
         }

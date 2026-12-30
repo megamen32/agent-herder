@@ -42,7 +42,14 @@ def version_for(repo, sha, explicit=None):
     return f"dev-{stamp}-{sha[:8]}"
 
 
-def package(repo, sha, target, web, output, version=None):
+def cargo_commands(target, check=False):
+    """Pure: how cargo makes the binaries of the archive, or only checks on a pull request that they compile here."""
+    kind=["check"] if check else ["build","--release"]
+    return [["cargo",*kind,"--locked","--target",target,"--manifest-path",manifest,
+             *(flag for name in binaries for flag in ("--bin",name))] for manifest,binaries in BINS]
+
+
+def package(repo, sha, target, web, output, version=None, check=False):
     if not re.fullmatch(r"[0-9a-f]{40}",sha):
         raise ValueError("exact commit required")
     if target != native_target(platform.system(),platform.machine()):
@@ -56,10 +63,10 @@ def package(repo, sha, target, web, output, version=None):
     target_dir=repo/"target-rust-core"
     env={**os.environ,"CARGO_TARGET_DIR":str(target_dir),
          "HERDER_RELEASE_VERSION":version if release_channel.parse_version(version) else f"dev-{sha}"}
-    for manifest,binaries in BINS:
-        args=["cargo","build","--locked","--release","--target",target,"--manifest-path",manifest]
-        args.extend(flag for name in binaries for flag in ("--bin",name))
+    for args in cargo_commands(target,check):
         subprocess.run(args,cwd=repo,env=env,check=True)
+    if check:
+        return
     output.mkdir(parents=True,exist_ok=True)
     paths=[target_dir/target/"release"/name for _,names in BINS for name in names]
     with tempfile.TemporaryDirectory(prefix="herder-macos-bins-") as directory:
@@ -75,6 +82,7 @@ def package(repo, sha, target, web, output, version=None):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-only",action="store_true",help="only check that the binaries compile, no archive")
     parser.add_argument("--source-sha",required=True)
     parser.add_argument("--target",required=True,choices=release_channel.MAC_TARGETS)
     parser.add_argument("--web-dir",type=Path,required=True)
@@ -82,7 +90,7 @@ def main():
     parser.add_argument("--version")
     a=parser.parse_args()
     package(Path(__file__).resolve().parents[1],a.source_sha,a.target,
-            a.web_dir.resolve(),a.output.resolve(),a.version)
+            a.web_dir.resolve(),a.output.resolve(),a.version,a.check_only)
 
 
 if __name__=="__main__":

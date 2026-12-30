@@ -69,6 +69,8 @@ pub(super) use ids::*;
 #[path = "owner_launch/control.rs"]
 mod control;
 pub(super) use control::*;
+#[path = "owner_launch/metadata_registration.rs"]
+mod metadata_registration;
 #[path = "owner_launch/workflow_host.rs"]
 mod workflow_host;
 pub(super) use workflow_host::*;

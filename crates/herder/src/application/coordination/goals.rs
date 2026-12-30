@@ -215,6 +215,7 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
+    let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
     // An item put off `until` a condition is planned like a branch: the
     // planner's answer is a decision about it, not its proof.
     if super::channel::tree::branch(channel, task) || task.until.is_some() {
@@ -227,13 +228,13 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
                 goal.note = Some(answer.result.clone());
             }
         }
-        return TaskLine { goal, assignee: Some(String::new()), ..line };
+        return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
     }
     let change = hand_out::change(task, answer);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
-    let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
-    TaskLine { size: change.size, assignee: change.assignee, trial, without_gpt, goal, ..line }
+    let due = change.due.or(line.due);
+    TaskLine { size: change.size, assignee: change.assignee, due, trial, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
