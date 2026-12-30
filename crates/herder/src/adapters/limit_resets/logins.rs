@@ -7,6 +7,7 @@ use crate::{
         limit_resets::Failure,
         plan_credentials::{self, Entry},
         router_quota::backend_id,
+        switched_off::SwitchedOff,
     },
 };
 use serde_json::Value;
@@ -206,12 +207,20 @@ fn zai_logins(own: Option<String>, routed: Vec<(String, String, Option<String>)>
 }
 
 /// The Claude profile folders herder knows; also listed on the sign-in page.
+/// A profile the owner switched off on the site is left out.
 pub(crate) fn claude_dirs() -> Vec<PathBuf> {
     let listed = std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = listed.split(':').filter(|dir| !dir.is_empty()).map(PathBuf::from).collect();
     dirs.extend(std::env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR").map(PathBuf::from));
     dirs.extend(std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")));
-    dirs
+    shown(dirs, &crate::application::switched_off::load())
+}
+
+/// Pure: the folders of the profiles that are not switched off. The site
+/// knows a profile as `claude:<folder>`.
+fn shown(dirs: Vec<PathBuf>, off: &SwitchedOff) -> Vec<PathBuf> {
+    use crate::adapters::claude::signin::profile_id;
+    dirs.into_iter().filter(|dir| !off.account(&format!("claude:{}", profile_id(dir)))).collect()
 }
 
 fn minimax_login() -> Option<Login> {
@@ -304,6 +313,18 @@ mod tests {
         ]}));
         let labels: Vec<_> = zai_logins(Some("k2".into()), rows).into_iter().map(|login| login.label).collect();
         assert_eq!(labels, ["Z.AI (OpenCode)", "Z.AI (OmniRoute 92e0c5d1)"]);
+    }
+
+    #[test]
+    fn a_switched_off_profile_is_not_a_folder_herder_knows() {
+        let dirs = || vec![PathBuf::from("/h/.claude"), PathBuf::from("/h/.claude-web"), PathBuf::from("/h/.claude-rc2")];
+        let names = |accounts: &[&str]| {
+            let off = SwitchedOff::read(Some(&json!({ "accounts": accounts })));
+            shown(dirs(), &off).iter().map(|dir| dir.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&[]), [".claude", ".claude-web", ".claude-rc2"]);
+        // The folder that is always added (`~/.claude`) leaves the same way as a listed one.
+        assert_eq!(names(&["claude:.claude", "claude:.claude-web2"]), [".claude-web", ".claude-rc2"]);
     }
 
     /// Only the end of the refresh token is a lost sign-in. An access token that
