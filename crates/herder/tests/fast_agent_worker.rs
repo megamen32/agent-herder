@@ -335,3 +335,62 @@ fn rare_turn_fails_when_fast_agent_hangs() {
         "{row}"
     );
 }
+
+#[test]
+fn rare_turn_counts_silent_fast_agent_session_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cli = root.join("fast-agent");
+    fs::write(
+        &cli,
+        r#"#!/usr/bin/python3
+import datetime, hashlib, json, os, pathlib, socket, sys, time
+args = sys.argv
+def arg(key): return args[args.index(key)+1]
+home = pathlib.Path(arg('--home'))
+sid = 'native-active'
+sessions = home/'sessions'
+data = sessions/sid
+data.mkdir(parents=True)
+locks = sessions/'.locks'
+locks.mkdir()
+now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+digest = hashlib.sha256(sid.encode()).hexdigest()[:12]
+(locks/f'{sid}-{digest}.owner.json').write_text(json.dumps(dict(
+    pid=os.getpid(), host=socket.gethostname(), started_at=now, surface='harness')))
+(data/'session.json').write_text(json.dumps(dict(session_id=sid)))
+for index in range(16):
+    (data/'history_agent.json').write_text(json.dumps([index]))
+    time.sleep(.2)
+pathlib.Path(arg('--trajectory-output')).write_text(json.dumps(dict(session_id=sid)))
+print('finished after session writes')
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rpc = runner_with_idle_limit(root, 2);
+    let created = rpc(
+        "createSession",
+        json!({"options":{"cwd":root,"name":"active"}}),
+    );
+    let receipt = rpc(
+        "sendMessage",
+        json!({"id":created["id"],"options":{"message":"active","inputId":"active"}}),
+    );
+    assert_eq!(receipt["ok"], true);
+    let key = json!({"id":created["id"]});
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let row = loop {
+        let row = rpc("getSession", key.clone());
+        if row["status"] != "running" || std::time::Instant::now() >= deadline {
+            break row;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(row["status"], "idle", "{row}");
+    assert_eq!(row["nativeLastTurn"]["status"], "completed", "{row}");
+    assert_eq!(
+        fs::read_to_string(root.join("sessions/native-active/history_agent.json")).unwrap(),
+        "[15]"
+    );
+}
