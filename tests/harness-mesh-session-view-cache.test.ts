@@ -27,3 +27,15 @@ it('retains exact hydrated history while merging ordered latest ids and rejects 
  }
  expect(mergeLocalDetailTail({...old,messages:Array.from({length:50},(_,i)=>msg(String(i+1)))},{...tail,messages:[msg('50'),msg('51')]}).messages.map(m=>m.id)).toEqual(Array.from({length:50},(_,i)=>String(i+2)));
 });
+
+it('evicts the least recently opened view, not the oldest saved copy', async()=>{
+ const f=fixture();
+ await f.cache.put('owner',address,{text:'keep'});
+ for(let i=0;i<127;i++){f.advance(1);await f.cache.put('owner',{...address,nativeSessionId:String(i)},{text:'other'});}
+ f.advance(1);
+ expect((await f.cache.get('owner',address))?.savedAt).toBe(1000);
+ f.advance(1);
+ await f.cache.put('owner',{...address,nativeSessionId:'new'},{text:'new'});
+ expect((await f.cache.get('owner',address))?.value).toEqual({text:'keep'});
+ expect(await f.cache.get('owner',{...address,nativeSessionId:'0'})).toBeUndefined();
+});

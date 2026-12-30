@@ -447,7 +447,12 @@ async fn serve_http<S: ServerHandler + 'static>(
             .with_allowed_hosts([host])
             .with_allowed_origins([origin.clone()]),
     );
+    let cache_identity = workflow_sso
+        .clone()
+        .map(|sso| fleet_api::cache_identity(fleet.clone(), sso))
+        .unwrap_or_default();
     let mut routes = Router::new()
+        .merge(cache_identity)
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
         .nest_service("/mcp", service)

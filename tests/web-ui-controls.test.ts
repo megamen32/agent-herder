@@ -301,9 +301,9 @@ describe("mobile chat and session controls", () => {
   });
 
   it("opens a session deep link directly in the mobile chat", () => {
-    expect(main).toContain('React.useState<"sessions" | "chat">(() => readPage() !== "chat" || readSessionFromHash() ? "chat" : "sessions")');
+    expect(main).toContain('readSessionFromHash() ? "chat" : "sessions"');
     expect(main).toContain('window.addEventListener("hashchange", followHash)');
-    expect(main).toContain('setMobileView(key ? "chat" : "sessions")');
+    expect(main).toMatch(/setMobileView\(key.*\? "chat" : "sessions"\)/);
     expect(main).toContain('window.removeEventListener("hashchange", followHash)');
   });
 

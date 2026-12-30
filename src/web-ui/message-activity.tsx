@@ -40,7 +40,7 @@ export function ChatRead({failure, retry}: {failure?:string; retry:()=>void}) {
   },[attempt]);
   return failure || slow ? <div className="chat-notice" role="status">
     {failure || 'Чат загружается дольше обычного.'} <button className="quiet-button" type="button" onClick={()=>{setSlow(false);restart();retry();}}>Повторить</button>
-  </div> : <div className="chat-placeholder" role="status" aria-label="Загружаем переписку"><i/><i/><i/><i/><i/></div>;
+  </div> : <div className="chat-placeholder" role="status" aria-label="Открываю чат…"><span>Открываю чат…</span><i/><i/><i/><i/><i/></div>;
 }
 
 
@@ -205,4 +205,32 @@ export function MessageActivityRows({ parts, showReasoning, showTools }: {
   return <div className="message-activity-rows">
     {rows}
   </div>;
+}
+
+/** Details and integrator history render through different components. Prefer
+ * native message identity, then timestamp/role if the two readers use different IDs. */
+export function readingMarker(message:Pick<SessionMessageView,'id'|'nativeMessageId'|'timestamp'|'role'>){
+ return { 'data-reading-id':message.nativeMessageId||message.id,
+  'data-reading-time':message.timestamp?JSON.stringify([message.timestamp,message.role]):undefined };
+}
+
+export function useReadingAnchor(scroll:React.RefObject<HTMLDivElement|null>,target:string|undefined,revision:unknown){
+ const saved=React.useRef<{target:string|undefined;id?:string;time?:string;offset:number;top:number}>(undefined);
+ const capture=()=>{
+  const box=scroll.current;if(!box)return;
+  const edge=box.getBoundingClientRect().top;
+  const row=Array.from(box.querySelectorAll<HTMLElement>('[data-reading-id]')).find(r=>r.getBoundingClientRect().bottom>edge);
+  saved.current={target,id:row?.dataset.readingId,time:row?.dataset.readingTime,offset:row?row.getBoundingClientRect().top-edge:0,top:box.scrollTop};
+ };
+ React.useLayoutEffect(()=>{
+  const box=scroll.current,point=saved.current;
+  saved.current=undefined;
+  if(!box||!point||point.target!==target)return;
+  const rows=Array.from(box.querySelectorAll<HTMLElement>('[data-reading-id]'));
+  const anchor=rows.find(row=>point.id&&row.dataset.readingId===point.id)
+    ??rows.find(row=>point.time&&row.dataset.readingTime===point.time);
+  if(anchor)box.scrollTop+=anchor.getBoundingClientRect().top-box.getBoundingClientRect().top-point.offset;
+  else box.scrollTop=point.top;
+ },[target,revision,scroll]);
+ return capture;
 }

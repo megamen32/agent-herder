@@ -9,7 +9,8 @@ import { harnessLabel } from "./session-list-quick-filters.js";
 import { readPanelLayout, writePanelLayout } from "./ui-layout.js";
 import type { HerderSession } from "./session-activity-panel.js";
 import type { SessionMessageView } from "../types/index.js";
-import type { SessionViewCache } from "./fleet/view-cache.js";
+import { storedCopyLabel, type SessionViewCache, type StoredCopy } from "./fleet/view-cache.js";
+import { cacheableChatPage, cacheableMessages, cacheableChatRow } from "./session-sidebar.js";
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 
 /**
@@ -545,11 +546,64 @@ const readContext = () => {
   return boardContext(root.dataset.theme, (name) => styles.getPropertyValue(name));
 };
 
-export function ProgressScreen(): React.ReactElement {
+// Send a read-only first paint without completing the outstanding RPC;
+// the ordinary live reply still owns reconciliation.
+const cachedBoardPage=page.replace('const HEARD = {',`const HEARD = {
+  "herder/stored-tasks": p => { if (!got.tasks) { got.tasks = p.tasks; everywhere = p.topics; stamp = p.savedAt; draw(); } },`);
+const boardTasksKey=['work-board','tasks'] as const;
+type BoardCopy={tasks:Params[];topics:string[]};
+function pickBoard(row:Params,keys:string):Params {
+ return Object.fromEntries(keys.split(' ').filter(k=>['string','number','boolean'].includes(typeof row[k])).map(k=>[k,row[k]]));
+}
+function boardObject(value:unknown):Params {
+ return value&&typeof value==='object'?value as Params:{};
+}
+function strings(value:unknown):string[] {
+ return Array.isArray(value)?value.filter((entry):entry is string=>typeof entry==='string'):[];
+}
+export function cacheableBoard(result:unknown):BoardCopy|undefined {
+ const answer=boardObject(result);
+ if(answer.isError!==false)return;
+ let raw=answer.structuredContent;
+ if(!raw&&Array.isArray(answer.content)){
+  const text=answer.content.find(entry=>entry?.type==='text')?.text;
+  try {raw=JSON.parse(text);}catch{return;}
+ }
+ const {tasks,topics}=boardObject(raw);
+ if(!Array.isArray(tasks))return;
+ const line=(value:unknown)=>typeof value==='string'?value.split('\n').find(row=>row.trim())?.slice(0,220):undefined;
+ return {topics:strings(topics),tasks:tasks.filter(row=>row&&row.standing!=='closed').map(task=>{
+  const row=boardObject(task);
+  const question=boardObject(row.question),answered=boardObject(row.answered);
+  return {...pickBoard(row,'id topic title at state assignee standing needsOwner level need parent until due notStarted size'),
+   text:row.title?undefined:line(row.text),note:line(row.note),after:strings(row.after),path:strings(row.path),followers:strings(row.followers),
+   models:Array.isArray(row.models)&&row.models.length?['']:[],
+   measure:row.measure?pickBoard(boardObject(row.measure),'what start now target'):undefined,
+   children:row.children?pickBoard(boardObject(row.children),'active open done stuck'):undefined,
+   question:row.question?{...pickBoard(question,'text'),options:strings(question.options)}:undefined,
+   answered:row.answered?{...pickBoard(answered,'text answer'),options:strings(answered.options)}:undefined};
+ })};
+}
+
+export function ProgressScreen({cache,scope}:{cache?:SessionViewCache;scope?:string}={}): React.ReactElement {
   const frame = React.useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = React.useState(420);
+  const [ready,setReady]=React.useState(false),[copyTime,setCopyTime]=React.useState<number>();
+  const freshTasks=React.useRef(false),activeCopy=React.useRef(false),scopeRef=React.useRef(scope);
+  scopeRef.current=scope;
+  React.useEffect(()=>{
+    if(!ready||!scope||!cache)return;
+    let active=true;
+    void cache.get<BoardCopy>(scope,boardTasksKey).then(copy=>{
+      if(!active||freshTasks.current||!copy)return;
+      activeCopy.current=true;setCopyTime(copy.savedAt);
+      frame.current?.contentWindow?.postMessage({jsonrpc:"2.0",method:"herder/stored-tasks",params:{...copy.value,savedAt:copy.savedAt}},"*");
+    });
+    return ()=>{active=false;};
+  },[cache,scope,ready]);
   const [theme, setTheme] = React.useState(() => document.documentElement.dataset.theme);
   React.useEffect(() => {
+    const controller=new AbortController();
     const send = (message: object) => frame.current?.contentWindow?.postMessage({ jsonrpc: "2.0", ...message }, "*");
     const refuse = (id: number, message: string) => send({ id, error: { code: -32000, message } });
     const hear = async (event: MessageEvent) => {
@@ -562,6 +616,7 @@ export function ProgressScreen(): React.ReactElement {
         try { localStorage.setItem("herder-plan-view", step.view); } catch { /* запомнится до перезагрузки */ }
       }
       if (step.kind === "reply") {
+        setReady(true);
         send({ id: step.id, result: step.result });
         const asked = new URLSearchParams(window.location.search), topic = asked.get("plan");
         let view: string | null = asked.get("view");
@@ -571,12 +626,25 @@ export function ProgressScreen(): React.ReactElement {
       if (step.kind === "refuse") refuse(step.id, step.message);
       if (step.kind === "open") { window.open(step.url, "_blank", "noopener"); send({ id: step.id, result: {} }); }
       if (step.kind !== "call") return;
+      if(activeCopy.current&&step.init.method==="POST"){refuse(step.id,"Пока показана сохранённая копия. Дождитесь свежего списка.");return;}
+      const requestedScope=scopeRef.current;
+      const tool=new URL(step.url,location.origin).searchParams;
+      const primary=tool.get("tool")==="goal_list"&&tool.get("arguments")==='{"brief":false}';
       try {
-        const response = await fetch(step.url, step.init);
-        if (response.ok) send({ id: step.id, result: await response.json() });
-        else refuse(step.id, failureText(response.status));
+        const response = await fetch(step.url, {...step.init, signal:controller.signal});
+        if (!response.ok) {refuse(step.id, failureText(response.status));return;}
+        const result=await response.json();
+        if(controller.signal.aborted)return;
+        if(primary){
+          const copy=cacheableBoard(result);
+          if(copy){
+            freshTasks.current=true;activeCopy.current=false;setCopyTime(undefined);
+            if(requestedScope&&requestedScope===scopeRef.current)void cache?.put(requestedScope,boardTasksKey,copy);
+          }
+        }
+        send({ id: step.id, result });
       } catch {
-        refuse(step.id, "нет связи с пастухом");
+        if(!controller.signal.aborted)refuse(step.id, "нет связи с пастухом");
       }
     };
     const repaint = new MutationObserver(() => {
@@ -586,10 +654,11 @@ export function ProgressScreen(): React.ReactElement {
     repaint.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     window.addEventListener("message", hear);
     // Только теперь: доска здоровается сразу, и без слушателя её приветствие пропало бы.
-    if (frame.current) frame.current.srcdoc = page + waitsPart;
-    return () => { window.removeEventListener("message", hear); repaint.disconnect(); };
+    if (frame.current) frame.current.srcdoc = cachedBoardPage + waitsPart;
+    return () => { controller.abort();window.removeEventListener("message", hear); repaint.disconnect(); };
   }, []);
   return <div className="progress-page">
+    {copyTime!==undefined&&<p className="cached-view-notice" role="status">{storedCopyLabel(copyTime)}</p>}
     <iframe ref={frame} title="Общий список дел" sandbox="allow-scripts" style={{ height, colorScheme: theme === "light" ? "light" : "dark" }} />
     <UnfinishedWork />
   </div>;
@@ -654,18 +723,21 @@ export function mergeLocalDetailTail(previous: SessionDetails | null | undefined
   return {...previous, ...latest, children: latest.children ?? previous.children, messages: [...messages.values()].slice(-50)};
 }
 
-export async function readCachedLocalDetails(cache: SessionViewCache, scope: string, localHostId: string, hostId: string | undefined, harness: string, id: string): Promise<SessionDetails | undefined> {
+export { cacheableChatPage };
+
+export function cacheableLocalDetails(details:SessionDetails):SessionDetails {
+ const {session,messages,history,children}=details;
+ const {model,messageCount,durationSec,costUsd}=session;
+ return {session:{...cacheableChatRow(session),model,messageCount,durationSec,costUsd},
+  messages:cacheableMessages(messages),history:history&&{source:history.source,complete:history.complete},
+  children:children?.map(cacheableChatRow)};
+}
+
+export async function readCachedLocalCopy(cache: SessionViewCache, scope: string, localHostId: string, hostId: string | undefined, harness: string, id: string): Promise<StoredCopy<SessionDetails> | undefined> {
   if (!scope || !hostId || hostId !== localHostId) return undefined;
   const row = await cache.get<SessionDetails>(scope, {hostId,harness,nativeSessionId:id});
   if (!row || !sameLocalDetail(row.value,hostId,harness,id)) return undefined;
-  try { return {...row.value, messages: normalizeSessionMessages(row.value.messages)}; } catch { return undefined; }
-}
-
-/** Scope adoption restores only the previously verified local cached prefix; it does not write the pre-scope response. */
-export function readAdoptedLocalPrefix(cache:SessionViewCache,scope:string,latest:SessionDetails,isCurrent:()=>boolean,mergeVisible:(prefix:SessionDetails)=>void):void {
-  const {hostId,harness,id}=latest.session;
-  if(!hostId)return;
-  void readCachedLocalDetails(cache,scope,hostId,hostId,harness,id).then(prefix=>{if(prefix&&isCurrent())mergeVisible(prefix);});
+  try { return {...row,value:{...row.value, messages: normalizeSessionMessages(row.value.messages)}}; } catch { return undefined; }
 }
 
 /** The optional cache never delays the authoritative server read. */
@@ -675,6 +747,6 @@ export function retainLocalDetailTail(cache: SessionViewCache, scope: string, lo
   void previous.then(prefix=>{
     if (!isCurrent()) return;
     if (prefix) mergeVisible(prefix);
-    void cache.put(scope,{hostId,harness,nativeSessionId},mergeLocalDetailTail(prefix,latest));
+    void cache.put(scope,{hostId,harness,nativeSessionId},cacheableLocalDetails(mergeLocalDetailTail(prefix,latest)));
   });
 }
