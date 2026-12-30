@@ -178,7 +178,7 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
         </details>
       </li>;
       })}</ol>
-      {groups.some(group => group.length > 1) && <small>Из равных берётся та, чья подписка сильнее отстаёт по времени</small>}
+      {groups.some(group => group.length > 1) && <small>Из равных берётся та, чья подписка сильнее отстаёт по времени. Если все уже впереди него, решает порядок в списке</small>}
       <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
         onChange={event => update([...levels, event.target.value])}>
         <option value="" disabled>Добавить модель</option>
