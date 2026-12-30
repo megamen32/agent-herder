@@ -101,6 +101,20 @@ async fn topics() {
 
 #[tokio::test]
 async fn friends_only_reach_the_connected_child() {
+    let chat = json!({"id":-5,"type":"group","title":"Клуб"});
+    let by = |update: i64, user: i64| json!({"update_id":update,"message":{"message_id":update,"chat":chat,"from":{"id":user},"text":"/connect"}});
+    friends([by(1, 2), by(2, 1)], "Выберите сессию").await;
+}
+
+/// The owner adds the bot and needs no command: it offers the sessions by itself. A stranger who adds it hears nothing.
+#[tokio::test]
+async fn the_bot_offers_its_sessions_when_the_owner_adds_it() {
+    let chat = json!({"id":-5,"type":"group","title":"Клуб"});
+    let by = |update: i64, user: i64| json!({"update_id":update,"my_chat_member":{"chat":chat,"from":{"id":user},"old_chat_member":{"status":"left"},"new_chat_member":{"status":"member"}}});
+    friends([by(1, 2), by(2, 1)], "Кто будет отвечать").await;
+}
+
+async fn friends(opening: [Value; 2], menu: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let token = root.join("token");
@@ -112,7 +126,7 @@ async fn friends_only_reach_the_connected_child() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route("/bot22:test/{method}",post(move |Path(method):Path<String>,Json(v):Json<Value>| {
-        let output=output.clone();
+        let (output,opening)=(output.clone(),opening.clone());
         async move {
             let result=match method.as_str(){
                 "getMe"=>json!({"id":22,"username":"testbot"}),
@@ -124,12 +138,14 @@ async fn friends_only_reach_the_connected_child() {
                     let log=output.lock().unwrap();
                     let tap=|id:i64,user:i64|json!({"update_id":id,"callback_query":{"id":id.to_string(),"from":{"id":user},"message":{"message_id":17,"chat":{"id":-5,"type":"group","title":"Клуб"}},"data":log[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]}});
                     match v["offset"].as_i64().unwrap(){
-                        0=>json!([msg(1,-5,2,"/connect"),msg(2,-5,1,"/connect")]),
+                        0=>json!(opening),
                         3 if !log.is_empty()=>json!([
                             tap(3,2),msg(4,-5,2,"/ask early"),
                             tap(5,1),tap(6,1),tap(6,1),
                             msg(7,-6,2,"/ask outside"),msg(8,2,2,"/ask private"),
-                            msg(9,-5,2,"ordinary"),
+                            msg(9,-5,2,"ordinary")
+                        ]),
+                        10 if log.iter().any(|v|v["text"].as_str().is_some_and(|t|t.starts_with("Группа подключена")))=>json!([
                             msg(10,-5,2,"/ask привет"),msg(10,-5,2,"/ask привет")
                         ]),
                         _=>json!([]),
@@ -148,12 +164,9 @@ async fn friends_only_reach_the_connected_child() {
         let result = match tool {
             "session_create" => {
                 log.push(args);
-                // The first tap meets a refusal: the owner is told, and the next tap works.
-                if log.len() == 1 {
-                    json!({"create":{"effect":"unknown"},"isError":true})
-                } else {
-                    json!({"create":{"session_ref":"session:child"}})
-                }
+                // A busy session is still starting the chain (30.12): one tap is enough all the same.
+                if log.len() == 1 { json!({"code":"create_pending","effect":"unknown","retry":"safe_same_key"}) }
+                else { json!({"create":{"session_ref":"session:child"}}) }
             }
             "deliver_message" => {
                 log.push(args);
@@ -166,11 +179,11 @@ async fn friends_only_reach_the_connected_child() {
         };
         async move { Ok(result) }
     }));
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     task.abort();
     server.abort();
     let log = calls.lock().unwrap();
-    assert_eq!(log.len(), 3);
+    assert_eq!(log.len(), 3, "{log:?}");
     assert_eq!(log[0]["parent"], "session:a");
     let first = log[0]["prompt"].as_str().unwrap();
     assert!(
@@ -184,7 +197,8 @@ async fn friends_only_reach_the_connected_child() {
     assert!(output.iter().all(|v| v["chat_id"] == -5));
     let texts: Vec<_> = output.iter().map(|v| v["text"].as_str().unwrap()).collect();
     assert_eq!(texts.len(), 4, "{texts:?}");
-    assert!(texts[1].starts_with("Не получилось"));
+    assert!(texts[0].contains(menu), "{texts:?}");
+    assert!(texts[1].starts_with("Подключаю: A."));
     assert!(texts[2].starts_with("Группа подключена: A."));
     assert_eq!(texts[3], "ответ");
     assert_eq!(output[3]["reply_parameters"]["message_id"], 10);

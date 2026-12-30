@@ -100,6 +100,69 @@ fn the_free_judge_answer_is_read_by_the_engine_and_moves_the_item() {
     }
 }
 
+#[test]
+fn the_last_quota_model_holds_a_long_reset_but_waits_for_a_short_one() {
+    for (action, expected_due) in [("fallback", true), ("retry", false)] {
+        let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+        let start = json!({
+            "id": "one",
+            "topic": "plan",
+            "me": "herder-hands-job",
+            "folder": "/",
+            "prompt": "do it",
+            "route": [{"instance": "i", "model": "opus"}]
+        });
+        let (mut journal, mut sets) = (Journal::new(), vec![]);
+        let mut asks = 0;
+        for _ in 0..8 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let answer = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) => {
+                        asks += 1;
+                        Err(format!(
+                            "workflow_ask:{}",
+                            json!({
+                                "action": action,
+                                "error": "quota exhausted",
+                                "unsent": false,
+                                "busy": false,
+                                "resetsAt": 4102444800000u64
+                            })
+                        ))
+                    }
+                    (_, Some("goal_list")) => Ok(json!({"start": [start], "held": []})),
+                    (_, Some("goal_set")) => {
+                        sets.push(call.args["args"].clone());
+                        Ok(json!({}))
+                    }
+                    _ => Ok(json!({})),
+                };
+                journal.insert(call.key, match answer {
+                    Ok(value) => JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 },
+                    Err(error) => JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 },
+                });
+            }
+            if !expected_due && asks >= 2 {
+                break;
+            }
+        }
+
+        if expected_due {
+            let answer = &sets.last().unwrap()["answer"];
+            assert_eq!(answer["until"], 4_102_444_800_000u64, "{sets:?}");
+            assert_eq!((&answer["outcome"], &answer["result"]), (&json!("quota"), &json!("opus")));
+        } else {
+            assert!(sets.iter().all(|args| args["answer"].is_null()));
+            assert!(asks >= 2);
+        }
+    }
+}
+
 /// The fixture of two Dot runs, both recorded by the export. The review reads every fresh export
 /// once; a fault that repeats is listed with its sources, a fault seen once is only counted.
 #[test]

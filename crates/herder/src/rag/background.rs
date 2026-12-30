@@ -1,6 +1,6 @@
 //! One serial indexing worker with default or explicitly approved limits.
 //! A configuration switch never grants source authority.
-use super::{indexing, migration_active, settings, worker_lock};
+use super::{indexing, migration_active, settings, worker_lock, quiet_schedule::{self, CandidateDue, Schedule}, quiet_window::retention::Retention};
 use serde_json::Value;
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tokio::time::{Instant, sleep};
@@ -151,6 +151,8 @@ pub fn start(profiles: Vec<PathBuf>) -> Option<Worker> {
 
 async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::sync::Notify>) {
     let mut limiter: Option<Limiter> = None;
+    let mut quiet = Retention::new();
+    let observation_clock = std::time::Instant::now();
     // Held for the worker's life; the kernel frees it on exit or crash.
     let mut right: Option<std::fs::File> = None;
     while !stop.load(Ordering::Acquire) {
@@ -164,6 +166,7 @@ async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::syn
         }
         if worker_lock::turn(budget.is_some(), right.is_some()) == worker_lock::Turn::Release {
             right = None;
+            quiet = Retention::new();
             ELSEWHERE.store(false, Ordering::Release);
         }
         if let Some(budget) = budget.filter(|_| right.is_some()) {
@@ -181,7 +184,7 @@ async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::syn
             limit.budget = budget;
             if super::qdrant_ready().await && !stop.load(Ordering::Acquire) {
                 RUNNING.store(true, Ordering::Release);
-                sweep(&profiles, limit, &stop).await;
+                sweep(&profiles, limit, &stop, &mut quiet, &observation_clock).await;
                 RUNNING.store(false, Ordering::Release);
             }
         }
@@ -193,18 +196,9 @@ async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::syn
     }
 }
 
-/// Pure: the order in which due sources are indexed, each with the number of
-/// its owner profile. The profiles take turns, so the newest sessions of every
-/// one come before the backlog of any.
-fn turns<T>(queues: Vec<Vec<T>>) -> Vec<(usize, T)> {
-    let mut queues: Vec<_> = queues.into_iter().map(Vec::into_iter).collect();
-    let mut order = Vec::new();
-    loop {
-        let before = order.len();
-        order.extend(queues.iter_mut().enumerate().filter_map(|(owner, queue)| queue.next().map(|item| (owner, item))));
-        if order.len() == before { return order; }
-    }
-}
+#[path = "background_turns.rs"]
+mod turn_order;
+use turn_order::turns;
 
 static COVERAGE: std::sync::Mutex<Option<super::coverage::Coverage>> = std::sync::Mutex::new(None);
 
@@ -216,11 +210,13 @@ fn publish(coverage: &super::coverage::Coverage) {
     if let Ok(mut saved) = COVERAGE.lock() { *saved = Some(coverage.clone()); }
 }
 
-async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>) {
+async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>,
+    quiet: &mut Retention, observation_clock: &std::time::Instant) {
     use super::{VectorIndex, coverage::{Coverage, outcome}, scope::IndexScope};
     let allowed = |budget| !stop.load(Ordering::Acquire) && Budget::configured() == Some(budget);
     let Some(index) = VectorIndex::configured() else { return; };
     let mut coverage = Coverage::default();
+    quiet.advance(observation_clock.elapsed());
     let mut queues = Vec::with_capacity(profiles.len());
     for profile in profiles {
         if !allowed(limit.budget) { return; }
@@ -230,23 +226,37 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
             let found=IndexScope::for_owner_profile(profile_path)?.discovered_sources()?;
             let now=chrono::Utc::now().timestamp_millis();
             let sources=found.sources.into_iter().map(|row| {
-                let due=indexing::enabled(&row.source.harness) && indexing::should_prepare(&row,now).unwrap_or(true);
-                (row.source,due,row.partial)
+                let due=if indexing::enabled(&row.source.harness) {
+                    indexing::should_prepare(&row,now).unwrap_or_else(CandidateDue::Waiting)
+                } else { CandidateDue::Waiting("indexing paused") };
+                (row,due)
             }).collect::<Vec<_>>();
-            Ok::<_,&'static str>((sources,found.refused))
+            Ok::<_,&'static str>((sources,found.refused,found.truncated))
         }).await.unwrap_or(Err("discovery stopped"));
         let sources = match discovered {
-            Ok((sources, refused)) => {
+            Ok((sources, refused, truncated)) => {
+                coverage.observe_registry_limit(truncated);
                 refused.into_iter().for_each(|reason| coverage.refuse(reason));
-                sources.iter().for_each(|(_, due, partial)| if *due { coverage.due(*partial) } else { coverage.current(*partial) });
-                sources.into_iter().filter_map(|(source, due, _)| due.then_some(source)).collect::<Vec<_>>()
+                let mut ready=Vec::new();
+                let observed_at=observation_clock.elapsed();
+                for (row,due) in sources {
+                    match quiet_schedule::schedule(quiet,&row,due,observed_at) {
+                        Schedule::Current=>coverage.current(row.partial),
+                        Schedule::Waiting(reason)=>coverage.defer(row.partial,reason),
+                        Schedule::Ready(gate)=>{
+                            coverage.due(row.partial);
+                            ready.push((row.source,gate));
+                        }
+                    }
+                }
+                ready
             }
             Err(reason) => { coverage.refuse_profile(reason); Vec::new() }
         };
         publish(&coverage);
         queues.push(sources);
     }
-    for (owner, source) in turns(queues) {
+    for (owner, (source, gate)) in turns(queues) {
         let profile = &profiles[owner];
         if !allowed(limit.budget) { return; }
         if !indexing::enabled(&source.harness) { continue; }
@@ -267,7 +277,7 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
             if read_stop.load(Ordering::Acquire) || Budget::configured()!=Some(expected_budget) {
                 return Err("indexing paused");
             }
-            indexing::prepare_source(permit, chrono::Utc::now().timestamp_millis(), ||{})
+            indexing::prepare_scheduled_source(permit, chrono::Utc::now().timestamp_millis(), &gate)
         }).await.unwrap_or(Err("indexing stopped"));
         let result = match prepared {
             Ok(Some(prepared)) => {
@@ -300,7 +310,7 @@ mod tests {
 
     #[test]
     fn every_profile_gets_its_newest_sources_before_any_backlog() {
-        let order = turns(vec![vec!["codex new", "codex old", "codex older"], vec![], vec!["claude new", "claude old"]]);
+        let order: Vec<_> = turns(vec![vec!["codex new", "codex old", "codex older"], vec![], vec!["claude new", "claude old"]]).collect();
         assert_eq!(order, [(0, "codex new"), (2, "claude new"), (0, "codex old"), (2, "claude old"), (0, "codex older")]);
     }
     #[test]

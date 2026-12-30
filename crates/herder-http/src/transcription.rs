@@ -3,6 +3,7 @@
 //! The configuration is deliberately read for every transcription.  A channel
 //! directory contains `transcription.json`; changing it therefore needs no
 //! herder restart and no second configuration path.
+use herder::application::coordination::channel_store::ChannelStore;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -123,8 +124,8 @@ pub fn load_config(channels: &Path) -> Result<Option<Config>, Failure> {
 }
 
 pub fn load_from_environment() -> Result<Config, Failure> {
-    let channels = std::env::var_os("AGENT_HERDER_CHANNEL_DIR").ok_or(fail(503, NOT_CONFIGURED))?;
-    load_config(Path::new(&channels))?.ok_or(fail(503, NOT_CONFIGURED))
+    let channels = ChannelStore::from_env().ok_or(fail(503, NOT_CONFIGURED))?;
+    load_config(channels.root())?.ok_or(fail(503, NOT_CONFIGURED))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -424,11 +425,6 @@ pub async fn transcribe_with_config(config: &Config, audio: Audio) -> Result<Str
 pub async fn transcribe_in(channels: &Path, audio: Audio) -> Result<String, Failure> {
     let config = load_config(channels)?.ok_or(fail(503, NOT_CONFIGURED))?;
     transcribe_with_config(&config, audio).await
-}
-
-pub async fn transcribe(audio: Audio) -> Result<String, Failure> {
-    let channels = std::env::var_os("AGENT_HERDER_CHANNEL_DIR").ok_or(fail(503, NOT_CONFIGURED))?;
-    transcribe_in(Path::new(&channels), audio).await
 }
 
 #[cfg(test)]
