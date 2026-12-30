@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(summary["summary"]["status"], "idle");
         assert_eq!(summary["summary"]["counts"]["messages"], 2);
         assert_eq!(summary["summary"]["recent"][1]["text"], "skill saved");
-        assert_eq!(shell_quote("a'b"), "'a'\\"'\\"'b'");
+        assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
     }
 
     #[test]
