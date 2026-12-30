@@ -9,6 +9,7 @@
 #   install.sh --start-local     install/update and run a private local cabinet (foreground)
 #
 #   install.sh --enable-helper ID  also enable and start one already configured Linux helper
+#   install.sh --helpers-from DIR  register helpers from an already verified, durable release
 #
 # Releases go under AGENT_HERDER_HOME (default ~/.local/share/agent-herder). On Linux,
 # register the bundled user helper units. Do not restart running units, touch legacy
@@ -122,15 +123,30 @@ main() {
     rollback=
     start_local=
     enable_helper=
+    helpers_from=
     while [ $# -gt 0 ]; do
         case "$1" in
             --channel) [ $# -ge 2 ] || fail "--channel needs stable or dev"; channel=$2; shift 2 ;;
             --rollback) rollback=1; shift ;;
             --start-local) start_local=1; shift ;;
+            --helpers-from) [ $# -ge 2 ] && [ -n "$2" ] || fail "--helpers-from needs a release directory"; helpers_from=$2; shift 2 ;;
             --enable-helper) [ $# -ge 2 ] && [ -n "$2" ] || fail "--enable-helper needs an ID"; enable_helper=$2; shift 2 ;;
             *) fail "unknown option '$1'" ;;
         esac
     done
+
+    if [ -n "$helpers_from" ]; then
+        [ -z "$channel$rollback$start_local" ] || fail "--helpers-from does not install or switch the cabinet"
+        case "$system" in Linux-*) ;; *) fail "--helpers-from requires Linux user systemd" ;; esac
+        release=$(CDPATH= cd -- "$helpers_from" && pwd -P) || fail "release directory not found"
+        case "$release" in
+            /tmp|/tmp/*|/var/tmp|/var/tmp/*|/dev/shm|/dev/shm/*|/run|/run/*) fail "helper release must be stored outside temporary directories" ;;
+        esac
+        [ "$(basename "$(dirname "$release")")" = releases ] || fail "use a directory directly under releases/"
+        [ -d "$release/helpers/units" ] || fail "this release has no Linux helpers"
+        install_helpers "$release" "$enable_helper"
+        return
+    fi
 
     if [ -n "$mac_target" ]; then
         command -v python3 >/dev/null || fail "python3 is required for macOS installation"
