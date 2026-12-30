@@ -37,7 +37,7 @@ use super::*;
     #[test]
     fn public_catalog_uses_flat_workflow_accounts_and_session_operations() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().copied().collect();
-        assert!(names.contains("workflow_block_list"));
+        assert!(names.contains("workflow_list") && !names.contains("workflow_block_list"));
         for hidden in FLAT.iter().skip(ADVERTISED.len()) {
             assert!(!names.contains(hidden.name), "{}", hidden.name);
         }

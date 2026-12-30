@@ -28,7 +28,7 @@ use side::Side;
 mod decide;
 pub(crate) mod tab_limit;
 use crate::domain::adapter::BrowserSendDiagnostic;
-use decide::{admitted_turn_failed, browser_send_unconfirmed, codex_create_quota_not_submitted, not_submitted_reason};
+use decide::{admitted_turn_failed, browser_send_unconfirmed, codex_create_quota_not_submitted, not_created_reason, not_submitted_reason};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -330,9 +330,8 @@ fn rpc(
                 browser_send_unconfirmed(harness, method, &object["error"])
             {
                 AhapError::BrowserSendUnconfirmed(diagnostic)
-            } else if method == "createSession"
-                && object["error"]["data"]["outcome"] == "not_created" {
-                AhapError::NotSubmitted("Adapter confirmed no creation".into())
+            } else if let Some(reason) = not_created_reason(method, &object["error"]) {
+                AhapError::NotSubmitted(reason)
             } else if let Some(reason) = not_submitted_reason(&object["error"]) {
                 AhapError::NotSubmitted(reason)
             } else {
