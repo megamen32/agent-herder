@@ -118,7 +118,24 @@ def run(stack, bins, root):
     world.flag("seven-rounds", on=False)
     old_page(world, third, root / "again")
     hanging_block(world, third, root / "hang")
-    return {"turns": 7}
+    paste_of_a_lost_lease(world, third, root / "pasted")
+    return {"turns": 8}
+
+
+def paste_of_a_lost_lease(world, rpc, folder):
+    """The bridge ran the paste of the output and then said that the lease was lost (live 30.12, 05:36): herder repeated the
+    command, the text stood in the box twice, was taken for a person's draft, and the chat stood still for an hour."""
+    folder.mkdir()
+    before = len(world.rows("send"))
+    session = ask(rpc, "pasted", folder, "Скажи медленно, где ты.")
+    check(wait_for(lambda: lines(folder / "began.txt"), 60), "the block began")
+    world.flag("paste-lease-lost")
+    check(wait_for(lambda: len(world.rows("send")) >= before + 2, 60),
+          f"the output went although its paste was reported as refused: {world.rows('send')[before:]}")
+    exact(len(world.rows("paste-lease-lost")), 1, "the lease was lost at the paste")
+    text = world.rows("send")[-1]["text"]
+    exact(text.count("[Output of your block]"), 1, f"the output went once, not twice in one message: {text[:300]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the turn ends")
 
 
 def old_page(world, rpc, folder):
