@@ -259,7 +259,11 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             from, up_to, at_ms, given, unconfirmed, failed,
         } => {
             let up_to = up_to.min(channel.last_seq);
-            fold_wake(channel, &from, up_to, at_ms, &given, failed.is_none() && !unconfirmed);
+            let sure = failed.is_none() && !unconfirmed;
+            fold_wake(channel, &from, up_to, at_ms, &given, sure);
+            if sure {
+                channel.told.insert(from.clone(), at_ms);
+            }
             match failed {
                 Some(why) => {
                     let before = channel.woken.get(&from).map_or(0, |(seq, _)| *seq);
