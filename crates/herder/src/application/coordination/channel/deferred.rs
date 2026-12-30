@@ -3,8 +3,9 @@
 //! stored: an item's standing follows from its lines and the clock, so a dead
 //! author or a dead holder cannot keep it.
 
-use super::decide::{PostDecision, PostInput, decide_post};
+use super::decide::{PostInput, decide_post};
 use super::follow;
+use super::gather::{About, marked};
 use super::goal::GoalState;
 use super::model::{Channel, Kind};
 use super::plan::{chains, closed_before, gains, unmet};
@@ -96,7 +97,7 @@ pub fn standing(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
 pub(super) fn leaf(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
     match task.goal.state {
         GoalState::Done | GoalState::Cancelled => Standing::Closed,
-        _ if task.needs_owner => Standing::Waits,
+        _ if task.needs_owner || super::remind::come(task, now_ms) => Standing::Waits,
         GoalState::Blocked => Standing::Waits,
         GoalState::Active if quiet_for(task, now_ms) >= HOLD_MS => Standing::Free,
         GoalState::Active => Standing::Held,
@@ -177,9 +178,16 @@ fn due_letter(topic: &str, task: &Task, to: &str, free: bool) -> String {
 /// nonce names the item and its time, so each is written once.
 pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<String> {
     let mut letters = follow::silent(channel, topic, clock);
+    let mut asked = Vec::new();
     for (key, task) in &channel.tasks {
-        if let Some(letter) = super::planner::letter(channel, topic, task, clock.now_ms) {
-            letters.push(letter);
+        if super::remind::come(task, clock.now_ms) && !super::tree::cancelled(channel, task) {
+            let clock = Clock { new_id: &format!("{}-remind-{}", clock.new_id, asked.len()), ..*clock };
+            let ask = super::remind::ask(task, HERDER);
+            asked.extend((!task.needs_owner).then(|| super::task::decide_task(channel, topic, ask, &clock).ok()?.line).flatten());
+            continue;
+        }
+        if let Some((to, text, nonce)) = super::planner::letter(channel, topic, task, clock.now_ms) {
+            letters.push((to, text, nonce, About::of(&task.id, true)));
             continue;
         }
         let Some(due) = task.due.as_deref() else { continue };
@@ -195,10 +203,10 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
             task.assignee.clone()
         };
         let Some(to) = to else { continue };
-        letters.push((vec![to.clone()], due_letter(topic, task, &to, free), nonce(key, due, free)));
+        letters.push((vec![to.clone()], due_letter(topic, task, &to, free), nonce(key, due, free), About::of(&task.id, true)));
     }
-    let mut lines = Vec::new();
-    for (to, text, nonce) in letters {
+    let mut lines = asked;
+    for (to, text, nonce, about) in letters {
         let input = PostInput {
             from: HERDER,
             text: &text,
@@ -214,9 +222,7 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
         };
         let id = format!("{}-{}", clock.new_id, lines.len());
         // A repeated nonce means that the letter is already there.
-        if let Ok(PostDecision::Append { line, .. }) =
-            decide_post(channel, input, clock.now_ms, clock.at, &id)
-        {
+        if let Some(line) = decide_post(channel, input, clock.now_ms, clock.at, &id).ok().and_then(|decision| marked(decision, about)) {
             lines.push(line);
         }
     }

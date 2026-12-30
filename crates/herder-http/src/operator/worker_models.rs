@@ -5,10 +5,14 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use herder::application::coordination::{
-    channel_store::ChannelStore,
-    limit_board, worker_limits,
-    worker_models::{file, strength, WorkerModels},
+use herder::application::{
+    account_names,
+    coordination::{
+        channel_store::ChannelStore,
+        limit_board, worker_limits,
+        worker_models::{file, strength, WorkerModels},
+    },
+    limit_history,
 };
 use serde_json::{json, Value};
 
@@ -108,8 +112,13 @@ async fn subscriptions(State(store): State<Store>) -> Answer {
     let (models, _) = file::read(&store);
     let snapshot = worker_limits::snapshot(store.root(), &models).await;
     let now = unix_now();
-    let mut board = limit_board::board(&snapshot["plans"], &snapshot["limits"], &models.account_plans, now);
+    let state = store.root().parent().unwrap_or(store.root()).to_owned();
+    let (names, own) = tokio::task::spawn_blocking(move || (limit_history::account_names(&state), account_names::load(&state)))
+        .await
+        .unwrap_or_default();
+    let mut board = limit_board::board(&snapshot["plans"], &snapshot["limits"], &models.account_plans, &names, &own, now);
     board["checkedAt"] = snapshot["checkedAt"].clone();
+    board["modelRates"] = limit_board::named_rates(snapshot["modelRates"].clone(), &board["subscriptions"]);
     Ok(Json(board))
 }
 

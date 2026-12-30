@@ -28,63 +28,68 @@ dimension fields, and recheck activation after embedding and before vector
 search; an absent field, different same-width model, or withdrawn activation
 cannot be used as an authorized semantic hit.
 
-## Required authority and explicit source scope
+## Where the text comes from
 
-Do not enable historical reindex from inherited opt-in alone. The operator
-must independently verify each permitted source and all excluded roots for
-that host, then provision a private JSON manifest at
-`AGENT_HERDER_RAG_SCOPE_FILE`. It must be an owner-only file in an owner-only
-canonical directory, under ancestors that other users cannot replace. Old
-TSV manifests are intentionally invalid. There is no implicit source discovery
-or broad enrollment. Example format (synthetic placeholders, not runnable):
+The semantic index reads no native transcript. The text of a session is the
+copy herder already keeps in its word index (`session_search_messages` in the
+owner's authority database, schema v5), so every harness reads the same way:
+an OpenCode profile whose code home is `~/.config/opencode`, a Codex session
+whose rollout moved to cold storage, a daily folder with mode 775 or a month
+folder that is a link. There is no second set of native readers.
 
-```json
-{
-  "version": 2,
-  "denied_roots": ["/synthetic/restricted-project"],
-  "allowed": [{
-    "harness": "codex",
-    "source": "/synthetic/profile-home/sessions/authorized.jsonl",
-    "project": "/synthetic/approved-project",
-    "owner_profile": "/synthetic/private/profile.json",
-    "principal": "fixture-owner",
-    "address": {
-      "instance": {"node":"fixture-node","instance_id":"fixture-instance"},
-      "native_session_id":"fixture-native-id"
-    },
-    "session_ref": "fixture-registered-ref",
-    "file": "/synthetic/profile-home/sessions/authorized.jsonl",
-    "device": 1,
-    "inode": 2
-  }]
-}
-```
+The background worker gets only the HTTP daemon's trusted owner profiles. For
+each one it reads, in one transaction, the registered sessions the word search
+also shows (same `ListingProofs` membership, same newest-2048 bound) and the
+word index revision (`session_search_state.snapshot_id`) of each. No message
+text is read for that. A session whose revision matches its checkpoint is not
+read again; a changed one gets a fresh permit, and its messages are read in the
+same transaction that proves registration and revision again. The revision is
+checked once more before any vector write; a change in between is a refusal
+for this sweep and a retry on the next one.
 
-The manifest is not a grant. The existing protected owner launcher must validate
-its current authority, and its read-only registry must prove the exact owning
-principal, node, instance, harness, registered session and native ID. The
-operator must independently prevalidate the complete set of canonical, lexical
-exclusion roots and aliases before provisioning the private manifest. If that
-cannot be established without prohibited access, do not provision it. The CLI
-never probes denied roots and rejects lexical matches before touching the
-candidate's source, project or profile paths. Allowed paths reject symlink
-components rather than resolving them. For rollout sources, the protected profile's native thread
-metadata must bind the native ID to exactly this rollout path/project; the
-pinned, no-follow file's first header must also match both before any message
-is read. For SQLite readers, `source` is the exact native session ID and `file`
-is the documented database under the protected profile's home; ambient
-`HOME` or database environment overrides never identify the source. The pinned
-file must match device/inode and project metadata and messages are read in one
-read-only snapshot. An unknown binding, missing metadata, symlink, file swap,
-unapproved owner/session or source change is a refusal, not an invitation to
-scan for an alternative. No new grants are created.
+The project of a session is its declared registration workspace (empty when
+none). `excludedFolders` refuses a session whose workspace is inside one, and
+semantic hits keep only the session's current workspace as project.
 
-The runtime receives an opaque permit and rechecks the owner, source,
-manifest and opt-in during indexing. Point IDs include the full scoped owner
-and source identity, not merely a native session ID; semantic lookup also
-filters on the same owner scope. Project roots are not inferred from names or
-untrusted aliases. Provisioning a correct manifest is an operator task using
-already authorized metadata, not transcript discovery.
+The settings view (`coverage`) says how many registered sessions the last sweep
+saw, how many are indexed, how many wait (with the reason of the last attempt)
+and how many are refused, with the reason for each kind of refusal, for
+example "no text in the word index yet". `activationProblem` names why an
+existing activation file is not used.
+
+## Bounded registration metadata pages
+
+The private metadata pager implements exclusive native-session-ID keyset
+paging within one pinned owner read transaction, using the existing immutable
+unique binding key. The owner/node/instance/generation predicates remain in
+every query; the existing membership proofs are loaded once, and the same
+workspace exclusion check applies to proved members. Each page examines at
+most 2048 candidates plus one lookahead. Continuation belongs to the exact
+pager, advances from the last examined candidate even when no member passes,
+and refuses missing or mismatched cursors. The end of a snapshot is not a
+claim of complete corpus coverage.
+
+The private sweep driver has hard limits of four pages and four times the
+2048-plus-lookahead candidate row bound. It reserves a lookahead before every
+query, counts returned candidate rows including that witness, separately
+counts member/project-qualified metadata, and distinguishes snapshot tail,
+page-budget exhaustion, candidate-budget exhaustion and unavailable/missing
+continuation. Candidate counts are not visible or indexed-session counts;
+a snapshot tail is not complete corpus coverage.
+
+The same private pager also supports exact metadata lookup by the immutable
+native-session ID key. It uses indexed equality rather than another candidate
+page, reuses the already-loaded membership proofs and workspace exclusions,
+and checks the reverse immutable binding before returning the declared
+project. Missing/unproved keys are not matches; ambiguous or malformed
+identity refuses. This result is metadata only and has no corpus revision
+witness; it is not a SourcePermit or a replacement for fresh Writer::resolve.
+
+This component does not change background indexing, lexical/search scope or
+source permits. Beyond-page metadata must not become searchable until the
+existing exact registration/address and revision checks can be preserved on
+both discovery and fresh content-read/mutation paths. No transcript is read
+by the pager.
 
 ## Model and mutation receipts
 
@@ -115,15 +120,16 @@ provenance before deployment; real migration is not proven by a mock.
 ## Synthetic preflight
 
 Run only the loopback fixtures, which provision a newly registered synthetic
-owner and native source in temporary private directories without production
-credentials, Qwen, or existing transcripts:
+owner and its word index text in temporary private directories without
+production credentials, Qwen, or existing transcripts:
 
 ```sh
 cargo test --locked --manifest-path crates/herder/Cargo.toml --test rag_qdrant_auth --test rag_qwen_migration
 ```
 
-The fixture checks the protected owner/session and native metadata gate,
-header/symlink/exclusion refusal, exact SQLite source snapshot, returned model
+The fixture copies the real shapes (config code home, missing rollout, 775
+folder, linked month folder) and checks the protected owner/session gate,
+refusal without word index text, reads only after a revision change, returned model
 and row identity, completion and count receipts, replay refusal, and untouched
 legacy state. The prior live canary switch is not valid for the new collection.
 The separate canary requires explicitly provisioned synthetic owner scope and
@@ -131,3 +137,19 @@ payload, `HERDER_QDRANT_QWEN1024_CANARY=1`,
 `HERDER_QDRANT_CANARY_COLLECTION=agent_herder_sessions_v1_qwen1024_v1`, and the
 new session ID `herder-qdrant-gateway-canary-qwen1024-v1`. Do not run any live
 canary merely because mocked CLI fixtures pass.
+
+Private exact-key candidate preparation binds the pinned registration owner, generation, harness, address and project. Its identity comparison with a freshly resolved record is metadata-only, never a proof of the protected owner profile or revision. Beyond-page candidates stay pending; the existing bounded resolver may still deny them. No indexing call site or SourcePermit construction is changed.
+
+The isolated exact-key test path re-opens the existing protected owner profile, matches its expected owner/instance/generation/database/gate, pins the read-only authority store, repeats exact candidate proofs and checks the real registry binding plus current word-index schema/revision. The fictional observation fixture is revision metadata only, not a permit; no production call site selects the exact path.
+
+The bounded production resolver and the isolated exact-key test alternative now share the same private request, pinned owner store, canonical binding, schema/revision and project validation helpers. The exact alternative is compiled only under cfg(test); the production candidate selection, callback and permit construction remain bounded and unchanged in behavior.
+
+Both resolver strategies run through one protected profile/store opening, canonical validation, revision-before-callback routine and the original single Record assembly. Exact-key selection is test-only and additionally requires the expected owner evidence and identical pending candidate; the production wrapper always selects bounded mode. Fictional fixtures prove missing/invalid profile and revision refusal before callback in either mode, not a successful protected exact read.
+
+The word-index revision is opaque (random identifier; no change timestamp). A private monotonic observation predicate can defer an already-due candidate until the same exact owner/registration/revision witness is observed for ten minutes. Turnover, identity change or clock rewind resets its window; missing revision and actual timestamp retain the existing policies. Waiting must not be reported as indexed/current, retention must be bounded, and fresh authorization/revision checks remain mandatory.
+
+Private process-local quiet observation retention is capped at 8192 exact scoped candidates, expires 30 minutes after last observation, and evicts oldest-first with an exact-key tie break. Clock rewind or restart resets evidence, and eviction never makes a candidate current or indexed. Waiting, observed eligibility, missing revision, existing timestamp and unknown remain distinct.
+
+The serial worker now applies bounded quiet retention only to due opaque revisions before fresh authorization or body reads. Waiting is recorded in existing waiting coverage (not indexed/current), and the scheduled exact scoped digest must still match the fresh permit witness before the existing checkpoint/body-read boundary. Actual timestamp and no-revision daily policies remain; worker lock release resets observations. The sweep-complete flag still describes the owner traversal, not completed indexing. No deployment is implied.
+
+Truncated registry coverage and quiet waiting are independent observations. A bounded candidate limit is recorded even if membership filters every returned candidate; unexamined registrations are not counted as visible, indexed, refused or waiting sessions. A known due revision waiting for stability contributes only to existing waiting counts. Completing the bounded sweep does not prove complete corpus coverage or that waiting revisions are indexed. The status UI can show both warnings independently and accepts older responses without the optional truncated-profile field.

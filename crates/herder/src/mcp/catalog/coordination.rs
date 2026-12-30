@@ -151,7 +151,7 @@ pub(super) struct ProjectDigestFlush {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct ProjectMemoryRead {
-    /// Project name; without it the last folder of `cwd`.
+    /// Shared memory folder; without it the repository name for `cwd`. `lessons` selects common lessons.
     topic: Option<String>,
     /// Your checkout on herder's machine: records are checked against its files.
     cwd: Option<String>,
@@ -164,12 +164,13 @@ pub(super) struct ProjectMemoryRead {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct ProjectMemoryWrite {
+    /// Shared memory folder. `lessons` writes common lessons.
     topic: Option<String>,
     /// Your checkout on herder's machine, needed to check the anchors.
     cwd: Option<String>,
     /// Your own id, the same as in the mailbox.
     me: String,
-    /// A record to replace, confirm or remove. Without it a new one is made.
+    /// A record to replace, confirm or remove. Lowercase letters, digits, `.`, `_`, `-`, no initial dot or reserved index names. Without it a new one is made.
     id: Option<String>,
     text: Option<String>,
     kind: Option<MemoryKindArg>,
@@ -413,6 +414,8 @@ pub(super) enum GoalTodoState {
 struct ProgressShow {
     /// Show this project (topic) first; omitted: all of them.
     topic: Option<String>,
+    /// `waits`: a map of who waits for whom over all projects; omitted: the items.
+    view: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -442,6 +445,9 @@ pub(super) struct GoalList {
     /// For the hand-out: what an item given to a member says now.
     /// {topic, id, member, givenMs, letterTopic, letterSeq?, takeMs?, quietMs?}
     watch: Option<serde_json::Value>,
+    /// What each model did with the items of the hand-out, per size: the
+    /// table of the page «Сколько стоили дела».
+    results: Option<bool>,
 }
 
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {
@@ -530,10 +536,12 @@ pub(super) fn flat_schema(row: &Flat) -> serde_json::Value {
             schema["properties"]["around"] = serde_json::json!({"type":["integer","null"],"minimum":0,"maximum":3,
                 "description":"With session_ref: neighbouring messages around each hit."});
         }
+        joins::extend_schema(row.name, &mut schema);
         return schema;
     }
-    let schema = coordination_schema(row.name).expect("flat coordination schema exists");
-    with_properties(schema)
+    let mut schema = with_properties(coordination_schema(row.name).expect("flat coordination schema exists"));
+    joins::extend_schema(row.name, &mut schema);
+    schema
 }
 
 /// A tool without arguments still advertises `properties`: strict clients

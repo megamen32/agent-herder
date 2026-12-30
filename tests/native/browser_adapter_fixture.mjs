@@ -48,6 +48,21 @@ let superseded = false;
 const requests = {};
 const documents = [];
 const unexpected = [];
+
+async function readDevToolsActivePort(profile) {
+  let lastError;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try {
+      return (await readFile(join(profile, "DevToolsActivePort"), "utf8")).trim().split("\n");
+    } catch (error) {
+      lastError = error;
+      if (error.code !== "ENOENT") throw error;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  throw lastError;
+}
+
 for (const [i, seed] of seeds.entries()) {
   chats.set(seedIds[i], Object.values(seed.data).map(row => ({
     id: row.id, role: row.role, text: row.content,
@@ -544,7 +559,7 @@ try {
     const { arguments: argv } = await browserSession.send("Browser.getBrowserCommandLine");
     const prefix = "--user-data-dir=";
     const profile = argv.find(arg => arg.startsWith(prefix)).slice(prefix.length);
-    const [port, wsPath] = (await readFile(join(profile, "DevToolsActivePort"), "utf8")).trim().split("\n");
+    const [port, wsPath] = await readDevToolsActivePort(profile);
     assert.match(port, /^[1-9]\d*$/);
     assert.match(wsPath, /^\/devtools\/browser\/[\da-f-]+$/);
     ({ product } = await browserSession.send("Browser.getVersion"));

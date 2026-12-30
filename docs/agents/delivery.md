@@ -2,7 +2,7 @@
 
 ## What to do first
 
-Choose work by its gain to the owner. First what they will notice: broken, slow, awkward, or asked for by them ([WISHES.md](../../WISHES.md)). Then what herder would stop working without. Splitting files, moving tests out and editing texts come last, when there is no other work, unless the file is in the way of the current change or over the hard size limit. Give a shared item its `gain` (`goal_set`): herder hands out items by it.
+Choose work by its gain to the owner. First what they will notice: broken, slow, awkward, or asked for by them (`gain: owner` in the shared list). Then what herder would stop working without. Splitting files, moving tests out and editing texts come last, when there is no other work, unless the file is in the way of the current change or over the hard size limit. Give a shared item its `gain` (`goal_set`): herder hands out items by it.
 
 ## Merging in a batch
 
@@ -19,7 +19,7 @@ Run an OpenChamber Workflow that picks up existing work and confirmed operations
 
 ## Checking Rust
 
-Never compile or test Rust on server-100: GitHub Checks or another machine does it.
+On server-100 say the ordinary command: `cargo`, `go`, `npm`, `pnpm`, `yarn`, `npx` and `pytest` in PATH are [build_lease.py](../../deploy/build-keeper/build_lease.py). A heavy command starts as soon as the memory and cores it needs are free (learned from earlier runs), beside others. "no room yet": leave it running, it starts by itself. Exit code 75, "no room in time": push, GitHub Checks builds it, write "not run locally". Compile nothing on server-88 and 44.
 
 - Without the TypeScript module three engine tests don't compile their scripts; without a private `TMPDIR` the tests with a private folder fail on the folder's mode.
 - Three tests are flaky under load in a full run and green alone: `adapters::codex::create::tests::timeout_is_unknown_and_thread_start_is_not_repeated`, `application::lease_queue::tests::concurrent_writers_observe_a_single_holder`, `application::process_resources::tests::declarations_are_advisory_and_removal_checks_exact_principal`. Compare the set of failing tests with the base instead of expecting everything green.

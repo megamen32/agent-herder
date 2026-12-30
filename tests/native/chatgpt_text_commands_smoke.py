@@ -2,9 +2,14 @@
 """A chat that works through commands it writes. A message `@run <host>:<folder>` gets an answer that ends with one
 ```run block; herder runs it once, sends its output as the next message, and the answer without a block ends the turn.
 The same with the runner stopped while the block runs: the new runner reads the outcome and sends it, the block still ran
-once. The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT Admin is not called.
+once. A new `@run` message after the end is judged only by a page that shows it, however long the page stays old. A block
+that hangs is stopped by the wrapper at its limit (short here: AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S) and its output so far
+comes back with exit 124.
+The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT Admin is not called.
 """
+import json
 import sys
+from contextlib import ExitStack
 
 from ahap_opencode_stand import RpcProcess
 from bezbrowser_smoke import mutate
@@ -41,13 +46,78 @@ def finished(world, folder, before):
             and sends[1]["answer"] in lines(world.dir / "block-answers"))
 
 
+def checks_scene(bins, root):
+    """Only the check reader works while the chat is busy, even across a restart."""
+    root.mkdir(mode=0o700)
+    with ExitStack() as stack:
+        world = World(root)
+        stack.callback(world.close)
+        home = root / "home"
+        home.mkdir(mode=0o700)
+        fake = root / "gh"
+        fake.write_text(
+            '#!/bin/sh\n'
+            'test "$1 $2 $3" = "pr view https://github.com/fixture/repo/pull/1931" || exit 2\n'
+            'echo read >> "$(dirname "$0")/gh-reads"\n'
+            'cat "$(dirname "$0")/gh-result.json"\n'
+        )
+        fake.chmod(0o700)
+        state = root / "gh-result.json"
+        url = "https://github.com/fixture/repo/actions/runs/50/job/100"
+        def report(status, conclusion):
+            pending = state.with_suffix(".tmp")
+            pending.write_text(json.dumps({"state": "OPEN", "headRefOid": "abcd", "statusCheckRollup": [
+                {"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "smoke", "status": status, "conclusion": conclusion, "detailsUrl": url},
+            ]}))
+            pending.replace(state)
+
+        report("IN_PROGRESS", "")
+        env = base_env(home)
+        env.update(AGENT_HERDER_TEXT_RUN_GH=str(fake), AGENT_HERDER_TEXT_RUN_GAP_S="1",
+                   AGENT_HERDER_TEXT_RUN_LOCAL_SHELL="/bin/false")
+        profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
+        rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
+        stack.callback(rpc.close)
+        rpc.preflight()
+        session = ask(rpc, "checks", root, "Дождись проверок PR.")
+        check(wait_for(lambda: lines(root / "gh-reads"), 30),
+              f"WAIT is read by herder, not answered with a reminder: {world.rows('send')}")
+        book = next((home / ".local/state/agent-herder/text-runs").glob("chatgpt-*.json"))
+        saved = list(json.loads(book.read_text())["checks"].values())
+        exact([wait["url"] for wait in saved], ["https://github.com/fixture/repo/pull/1931"],
+              "a pending wait was saved before querying GitHub")
+        exact(status(rpc, session), "running", "pending checks keep the chat busy")
+        exact(len(world.rows("send")), 1, "pending checks send no message")
+        check("WAIT: checks megamen32/agent-herder#1931" in texts(rpc, session)[0],
+              "the instruction explains the plain wait line")
+        rpc.close()
+
+        report("COMPLETED", "FAILURE")
+        again = RpcProcess(bins["herder_native_stdio"], profile, env)
+        stack.callback(again.close)
+        again.preflight()
+        check(wait_for(lambda: len(world.rows("send")) > 1, 100),
+              "the restarted runner returns the check result without reading the chat on request")
+        exact(wait_for(lambda: status(again, session) == "idle", 30), True, "DONE ends the chat")
+        exact(len(world.rows("send")), 2, "one output after the restart")
+        output = world.rows("send")[1]["text"]
+        check(output.startswith("[Output of your block]\nGitHub checks for ")
+              and f"smoke: FAILURE {url}" in output and "build:" not in output,
+              f"only red checks are returned, with conclusion and link: {output}")
+        exact(world.rows("unexpected"), [], "the stand receives no unexpected requests")
+
+
 def run(stack, bins, root):
+    checks_scene(bins, root / "checks")
     world = World(root)
     stack.callback(world.close)
     home = root / "home"
     home.mkdir(mode=0o700)
     env = {**base_env(home), "AGENT_HERDER_TEXT_RUN_LOCAL_SHELL": str(HERE / "chatgpt_stand" / "text_shell.py"),
-           "AGENT_HERDER_TEXT_RUN_GAP_S": "1"}
+           "AGENT_HERDER_TEXT_RUN_GAP_S": "1", "AGENT_HERDER_TEXT_RUN_STALL_S": "1",
+           # One short limit for the whole stand, above the 8 s of the slow blocks.
+           "AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S": "12"}
     profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
     rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(rpc.close)
@@ -109,7 +179,107 @@ def run(stack, bins, root):
     exact(wait_for(lambda: status(third, session) == "idle", 30), True, "the end of the short page ends the turn")
     exact(lines(seven / "runs.txt"), ["ran"] * 7, "every block ran once")
     exact(len(world.rows("send")), 14, "the ask and seven outputs")
-    return {"turns": 4}
+    world.flag("short-window", on=False)
+    world.flag("seven-rounds", on=False)
+    old_page(world, third, root / "again")
+    hanging_block(world, third, root / "hang")
+    paste_of_a_lost_lease(world, third, root / "pasted")
+    unanswered_nudge(world, third, root / "nudge")
+    page_left_empty(world, third, root / "empty")
+    return {"turns": 11, "wait_for_checks": "passed"}
+
+
+def page_left_empty(world, rpc, folder):
+    """While the block ran the tab was loaded again, the site answered 429 and the page stayed without a message (live 30.12,
+    05:44): every look of the runner failed, nobody loaded the page again, and the chat stood for hours."""
+    folder.mkdir()
+    before = len(world.rows("send"))
+    session = ask(rpc, "empty", folder, "Скажи медленно, где ты.")
+    check(wait_for(lambda: lines(folder / "began.txt"), 60), "the block began")
+    world.flag("empty-chat")
+    exact(world.ask({"reload_chat": world.rows("send")[-1]["chat"]}), 1, "the chat's tab was loaded again")
+    exact(len(world.rows("empty-chat")), 1, "and its page stayed empty")
+    check(wait_for(lambda: len(world.rows("send")) == before + 2, 60),
+          f"the page is loaded again and the output goes: {world.rows('send')[before:]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the turn ends")
+    exact(lines(folder / "runs.txt"), ["ran"], "the block ran once")
+
+
+def paste_of_a_lost_lease(world, rpc, folder):
+    """The bridge ran the paste of the output and then said that the lease was lost (live 30.12, 05:36): herder repeated the
+    command, the text stood in the box twice, was taken for a person's draft, and the chat stood still for an hour."""
+    folder.mkdir()
+    before = len(world.rows("send"))
+    session = ask(rpc, "pasted", folder, "Скажи медленно, где ты.")
+    check(wait_for(lambda: lines(folder / "began.txt"), 60), "the block began")
+    world.flag("paste-lease-lost")
+    check(wait_for(lambda: len(world.rows("send")) >= before + 2, 60),
+          f"the output went although its paste was reported as refused: {world.rows('send')[before:]}")
+    exact(len(world.rows("paste-lease-lost")), 1, "the lease was lost at the paste")
+    text = world.rows("send")[-1]["text"]
+    exact(text.count("[Output of your block]"), 1, f"the output went once, not twice in one message: {text[:300]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the turn ends")
+
+
+def old_page(world, rpc, folder):
+    """After DONE the chat gets a new `@run` message, and for a few reads its page still gives the messages from before it
+    (live 29.12: the runner looked once, saw DONE last and forgot the chat; the block of the new answer never ran). Only the
+    status is asked meanwhile, as the autopilot does: no read of the messages may take the chat up again."""
+    folder.mkdir()
+    session = ask(rpc, "again", folder, "Сделай.")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the first turn ends")
+    exact(lines(folder / "runs.txt"), ["ran"], "the first block ran")
+    before = len(world.rows("send"))
+    world.flag("drop-events")  # the end of the new turn is not told by the page script: only the page's data tell it
+    world.flag("old-reads", "2")
+    mutate(rpc, "deliver_message", {"session_ref": session, "mode": "queue", "request_key": "again-second",
+                                    "message": f"@run stand:{folder}\nСделай ещё раз."})
+    check(wait_for(lambda: len(lines(folder / "runs.txt")) >= 2, 60),
+          f"the block of the new answer ran although the page was old at first: {world.rows('send')[before:]}")
+    world.flag("drop-events", on=False)
+    check(wait_for(lambda: len(world.rows("send")) == before + 2
+                   and world.rows("send")[-1]["reply"].endswith("DONE: блок выполнен"), 60),
+          f"its output went: {world.rows('send')[before:]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 90), True, "the second turn ends")
+    exact(lines(folder / "runs.txt"), ["ran", "ran"], "each block ran once")
+    exact(len(world.rows("send")), before + 2, "the new ask and its output")
+
+
+def hanging_block(world, rpc, hang):
+    """The wrapper stops the process group of the block at the limit; the model gets exit 124 and what came so far."""
+    before = len(world.rows("send"))
+    hang.mkdir()
+    session = ask(rpc, "hang", hang, "Зависни.")
+    check(wait_for(lambda: any(row["reply"].endswith("DONE: блок остановлен") for row in world.rows("send")[before:]), 60),
+          f"the hanging block is stopped and its output sent: {world.rows('send')[before:]}")
+    check(wait_for(lambda: len(texts(rpc, session)) >= 4, 30), "the chat shows the output and the last answer")
+    rows = texts(rpc, session)
+    check("\nA block is stopped after 20 minutes: narrow a command, put a long wait in shorter pieces.\n" in rows[0]
+          and f"\nThe AGENTS.md of the project is in {hang} or at the root of its git repository: do not search outside that repository.\n" in rows[0],
+          f"the instruction tells the limit and where AGENTS.md is: {rows[0][:900]}")
+    check(rows[2].startswith("[Output of your block]\nexit 124\n") and "partial-output" in rows[2]
+          and "herder stopped the block after 12 seconds: narrow the command, or put a long wait in shorter pieces." in rows[2],
+          f"exit 124, the output so far and the plain line: {rows[2]}")
+    exact((lines(hang / "began.txt"), lines(hang / "runs.txt")), (["begun"], []), "the block ran once and did not go on")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 30), True, "the turn ends after the stopped block")
+    exact(len(world.rows("send")), before + 2, "the ask and the output of the stopped block")
+
+
+def unanswered_nudge(world, rpc, folder):
+    """A dropped answer leaves the output last; three real reloads send one nudge, two nudges release the chat."""
+    folder.mkdir()
+    before = len(world.rows("send"))
+    world.flag("drop-output-answer")
+    session = ask(rpc, "nudge", folder, "Сделай, но ответ потеряй.")
+    check(wait_for(lambda: lines(folder / "runs.txt") == ["ran"], 60), "the block completed before its answer was dropped")
+    check(wait_for(lambda: sum(row["text"].startswith("[No answer to the message above.") for row in world.rows("send")) == 2, 60),
+          f"two nudges were sent: {world.rows('send')[before:]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "two unanswered nudges release the chat")
+    nudges = [row for row in world.rows("send")[before:] if row["text"].startswith("[No answer to the message above.")]
+    exact(len(nudges), 2, "at most two nudges are sent")
+    exact(len(texts(rpc, session)), 5, "a read shows the ask, the block, its output and the two nudges")
+    exact(status(rpc, session), "idle", "a read does not take the released chat up again")
+    world.flag("drop-output-answer", on=False)
 
 
 if __name__ == "__main__":

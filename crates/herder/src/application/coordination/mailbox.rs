@@ -139,6 +139,9 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
         ".\n- Tag every letter: {TAGS}. Only important, question and the answer to your question (replyTo) wake their reader; the rest comes with its next such letter, or in a few hours"
     ));
     text.push_str(
+        ".\n- Answer: `mailbox_post` with `replyTo` the letter's number, or, after a notice, a line `Answer <topic>#<number>: …` as the last words of your turn (before a tool call they are lost)",
+    );
+    text.push_str(
         ".\n- Few letters, each complete: waking a chat is what costs, not the length, so put the whole context into one letter. What can be undone (merge, rollout, restart) you do at once, without asking or announcing it. No agent can forbid another one something or make it wait: only the owner's quoted words or a taken resource (`resource_acquire`) count.\n- Letters wake you while you have work in hand: an open item or goal (`goal_set`) that moved within a day. Close it when you are done; what comes later goes to whoever leads the work",
     );
     text.push_str(
@@ -381,6 +384,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
 #[cfg(unix)]
 pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
     jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
+    if matches!(name, "project_memory_read" | "project_memory_write") {
+        return super::project_memory::call(name, args, ctx);
+    }
     let _ = mailbox_address::settle_topic(store, name, &mut args);
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
@@ -563,7 +569,6 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             Ok(json!({"link": format!("{base}/mailbox/new?k={key}")}))
         }
         "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx, jobs),
-        "project_memory_read" | "project_memory_write" => super::project_memory::call(store, name, args, ctx),
         _ => Err("unsupported"),
     }
 }

@@ -1,7 +1,7 @@
 //! One temp home with an OpenCode store, a Codex rollout and the copied log
 //! of a proxy: after one pass herder tells what ran on an account.
 use herder::application::{
-    account_use::{Places, answer_at},
+    account_use::{Places, answer_at, week_at},
     limit_history::{Sources, pass},
 };
 use rusqlite::Connection;
@@ -81,6 +81,10 @@ fn one_question_tells_what_ran_on_an_account() {
     assert_eq!(row(1), json!(["vpn", "Panel", "codex", "gpt-6.2-sol", 0.5]));
     assert_eq!((&out["refused"][0]["code"], &out["refused"][0]["title"]), (&json!("cyber_policy"), &json!("Import contacts")));
 
+    let week = week_at(&places, T + 9 * MIN);
+    assert_eq!(week["maha"]["projects"], out["projects"], "in brief, without naming the account");
+    assert_eq!(week["maha"]["sessions"][0]["title"], "Import contacts");
+    assert_eq!(week["pro100"]["counted"]["requests"], 0);
     assert_eq!(ask("pro100", None)["counted"]["requests"], 0);
     assert_eq!(ask("nobody", None), json!({"error":"unknown_account","accounts":["maha","pro100"]}));
     assert_eq!(ask("maha", Some("lately"))["error"], "invalid_since");

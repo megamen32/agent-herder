@@ -2,22 +2,62 @@ use super::*;
 use std::fs;
 
 #[test]
-fn wf1729_rollback() {
+fn workflow_open_sweeps_only_unreferenced_records() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.workflow-jobs.json");
-    let job = JobRegistry::open(&path).unwrap().start("workflow", "rollback", None).unwrap();
-    let bytes = serde_json::to_vec(&job).unwrap();
-    let digest = super::helpers::hex_digest(&bytes);
-    fs::write(path.with_extension(format!("run-{digest}")), bytes).unwrap();
-    let index = serde_json::json!({"jobs": [
-        {"id":"missing", "request_key":"lost", "state":"running", "digest":"0".repeat(64)},
-        {"id":job.id, "request_key":job.request_key, "state":job.state, "digest":digest}
-    ]});
-    fs::write(&path, index.to_string()).unwrap();
     let registry = JobRegistry::open(&path).unwrap();
-    assert_eq!(registry.get(&job.id).unwrap().unwrap().state, JobState::Interrupted);
-    let old: super::types::Store = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(old.jobs[0].id, job.id);
+    let job = registry.start("workflow", "live", None).unwrap();
+    let orphan = path.with_extension(format!("run-{}", "0".repeat(64)));
+    fs::write(&orphan, []).unwrap();
+    let other = JobRegistry::open(&path).unwrap();
+    assert!(!orphan.exists());
+    assert_eq!(JobRegistry::read_store(&other.path).unwrap().jobs[0].id, job.id);
+}
+
+#[test]
+fn workflow_sync_keeps_a_digest_republished_during_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.workflow-jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let job = registry.start("workflow", "restored", None).unwrap();
+    let original = JobRegistry::read_store(&path).unwrap();
+    let other = JobRegistry::open(&path).unwrap();
+    *registry.on_sync.lock().unwrap() = Some(Box::new(move || {
+        let (guard, _) = other.load().unwrap();
+        other.persist(guard, &original, false).unwrap();
+    }));
+    registry.cancel(&job.id).unwrap();
+    assert_eq!(*JobRegistry::read_store(&path).unwrap().jobs[0], job);
+}
+
+#[test]
+fn wf1729_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.workflow-jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let bad = registry.start("workflow", "bad", None).unwrap();
+    let good = registry.start("workflow", "good", None).unwrap();
+    drop(registry);
+    let digest = super::helpers::hex_digest(&serde_json::to_vec(&bad).unwrap());
+    fs::write(path.with_extension(format!("run-{digest}")), []).unwrap();
+    let registry = JobRegistry::open(path).unwrap();
+    assert!(registry.get(&good.id).unwrap().is_some());
+    assert!(registry.get(&bad.id).unwrap().is_none());
+}
+
+#[test]
+fn wf1729_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.workflow-jobs.json");
+    let registry = JobRegistry::open(path).unwrap();
+    let job = registry.start("workflow", "progress", None).unwrap();
+    for progress in 1..=50 {
+        registry.update(&job.id, |job| job.progress = progress).unwrap();
+    }
+    let count = || fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("state.workflow-jobs.run-")).count();
+    let before = count();
+    registry.cancel(&job.id).unwrap();
+    assert!(before <= 2 && count() == 1, "before {before}, after {}", count());
 }
 
 #[test]
@@ -231,6 +271,24 @@ fn review_stop_post_rename_sync_failure_reports_unknown_effect() {
     let error = registry.cancel(&job.id).unwrap_err();
     assert!(publication_unconfirmed(&error));
     assert_eq!(registry.get(&job.id).unwrap().unwrap().state, JobState::Cancelling);
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_records_survive_unconfirmed_index_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.workflow-jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let job = registry.start("workflow", "retained-record", None).unwrap();
+    let old_records: Vec<_> = fs::read_dir(directory.path()).unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".run-"))
+        .map(|entry| entry.path())
+        .collect();
+
+    registry.fail_next_directory_sync();
+    assert!(registry.cancel(&job.id).is_err());
+    assert!(old_records.iter().all(|record| record.exists()));
 }
 
 #[test]

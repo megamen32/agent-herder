@@ -41,7 +41,8 @@ use super::{
 };
 use crate::{
     adapters::worker_usage::{self as inputs, Tokens, Usage},
-    application::model_quotas::{model_plan, read_plans},
+    application::{limit_rates::{self, RateFact}, model_quotas::{model_plan, read_plans}},
+    domain::limit_fit::Level,
     domain::limit_period::window_length,
 };
 use serde_json::{Value, json};
@@ -81,7 +82,7 @@ pub(crate) fn cost(tokens: Tokens, price: Tokens) -> f64 {
         / 1e6
 }
 
-fn measurement(model: &str, prices: &Value, rows: &[Usage], used: f64) -> Option<(f64, bool)> {
+fn measurement(model: &str, prices: &Value, rows: &[Usage], used: f64, rate: Option<f64>) -> Option<(f64, bool)> {
     let target = inputs::price(prices, model)?;
     let mut total = 0.;
     let mut items = BTreeMap::<&str, (usize, Tokens)>::new();
@@ -103,10 +104,48 @@ fn measurement(model: &str, prices: &Value, rows: &[Usage], used: f64) -> Option
     let exact = items.get_key_value(wanted);
     let (_, (count, tokens)) = exact.or_else(|| items.iter().max_by_key(|(_, v)| v.0))?;
     // Reprice a measured workload with the target model's input/output mix.
+    let value = cost(*tokens, target);
     Some((
-        share(used, total, *count, cost(*tokens, target))?,
+        rate.map_or_else(|| share(used, total, *count, value), |rate| share(rate, 1., *count, value))?,
         exact.is_none(),
     ))
+}
+
+/// Percent of the account per dollar: measured for this very model, else what
+/// everything on the account took on average.
+fn model_rate(common: Option<f64>, own: Option<&RateFact>) -> Option<f64> {
+    own.filter(|r| r.level != Level::None && r.percent_per_dollar > 0.).map(|r| r.percent_per_dollar).or(common)
+}
+
+/// The account a route leads to, when it is only one: a rate belongs to one account.
+fn only_account(route: &Value) -> Option<&str> {
+    match route["accounts"].as_array().map(Vec::as_slice) {
+        Some([row]) => row["backend_id"].as_str(),
+        None | Some([]) => route["provider"].as_str(),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_model_uses_its_own_measured_rate_else_the_common_one() {
+    let own = |level| RateFact { percent_per_dollar: 2., level };
+    for (common, own, expected) in [
+        (Some(1.), Some(own(Level::Good)), Some(2.)),
+        (Some(1.), Some(own(Level::Rough)), Some(2.)),
+        (Some(1.), Some(own(Level::None)), Some(1.)),
+        (Some(1.), None, Some(1.)),
+        (None, Some(own(Level::Good)), Some(2.)),
+        (None, None, None),
+    ] {
+        assert_eq!(model_rate(common, own.as_ref()), expected);
+    }
+    for (route, expected) in [
+        (json!({"provider":"codex","accounts":[{"backend_id":"pro100"}]}), Some("pro100")),
+        (json!({"provider":"claude"}), Some("claude")),
+        (json!({"provider":"glm","accounts":[{"backend_id":"a"},{"backend_id":"b"}]}), None),
+    ] {
+        assert_eq!(only_account(&route), expected);
+    }
 }
 
 #[test]
@@ -127,14 +166,16 @@ fn measured_and_estimated_from_the_same_workload() {
         tokens: [422_510_000., 0., 0., 0.],
         item: false,
     });
-    let (value, estimated) = measurement("opencodex/a", &prices, &rows, 19.).unwrap();
+    let (value, estimated) = measurement("opencodex/a", &prices, &rows, 19., None).unwrap();
     assert!(!estimated && (value - 0.08124).abs() < 0.0001);
     assert_eq!(
-        measurement("opencodex/b", &prices, &rows, 19.),
+        measurement("opencodex/b", &prices, &rows, 19., None),
         Some((value * 2., true))
     );
-    assert_eq!(measurement("opencodex/missing", &prices, &rows, 19.), None);
-    assert_eq!(measurement("opencodex/a", &prices, &rows[..2], 19.), None);
+    // The model's own rate, 1 % per dollar, on the same 1.83 dollars an item.
+    assert_eq!(measurement("opencodex/a", &prices, &rows, 19., Some(1.)), Some((1.83, false)));
+    assert_eq!(measurement("opencodex/missing", &prices, &rows, 19., None), None);
+    assert_eq!(measurement("opencodex/a", &prices, &rows[..2], 19., None), None);
 }
 
 fn kind(w: &Value) -> Option<&str> {
@@ -241,6 +282,10 @@ fn pools(
                 accounts[id]["weekLeft"] = json!((100. - used).max(0.));
                 accounts[id]["weekReset"] = w["reset_at"].clone();
             }
+            // A new start avoids an account that has nearly used its short window.
+            if name == "session" {
+                accounts[id]["session"] = json!({"used": used, "resetAt": w["reset_at"].as_i64()});
+            }
             let weight = settings
                 .plan_sizes
                 .get(&key)
@@ -307,9 +352,47 @@ fn an_account_stays_known_when_its_limits_cannot_be_read() {
     }
 }
 
+/// When the short window of each account was read: an old reading must not hold starts back.
+fn seen(mut accounts: Value, at: i64) -> Value {
+    for account in accounts.as_object_mut().into_iter().flat_map(|a| a.values_mut()) {
+        if account["session"].is_object() {
+            account["session"]["seenAt"] = json!(at);
+        }
+    }
+    accounts
+}
+
+#[test]
+fn the_short_window_of_each_account_is_kept_with_its_reading_time() {
+    let plan = json!({"provider":"claude","accounts":[
+        {"backend_id":"a","windows":[{"window":"session","used_percent":91,"reset_at":50},{"window":"weekly","used_percent":100}]},
+        {"backend_id":"b","windows":[{"window":"weekly","used_percent":20}]}]});
+    let accounts = seen(pools(&plan, &WorkerModels::default(), &BTreeMap::new(), 0).1, 7);
+    assert_eq!(accounts["a"]["session"], json!({"used": 91.0, "resetAt": 50, "seenAt": 7}));
+    assert!(accounts["b"]["session"].is_null());
+}
+
+#[test]
+fn a_reading_carries_the_pools_five_hour_window() {
+    let plan = json!({"provider":"codex","accounts":[
+        {"backend_id":"a","windows":[{"window":"session","used_percent":80,"reset_at":900},{"window":"weekly","used_percent":10,"reset_at":5000}]},
+        {"backend_id":"b","windows":[{"window":"session","used_percent":60,"reset_at":700}]}]});
+    let (pooled, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new(), 0);
+    let limit = reading(&pooled, accounts);
+    assert_eq!((limit["sessionUsed"].as_f64(), limit["sessionReset"].as_i64()), (Some(70.), Some(700)), "{limit}");
+    let week_only = json!({"provider":"claude","windows":[{"window":"weekly","used_percent":10,"reset_at":5000}]});
+    let (pooled, accounts) = pools(&week_only, &WorkerModels::default(), &BTreeMap::new(), 0);
+    assert!(reading(&pooled, accounts)["sessionUsed"].is_null());
+}
+
 /// Without a measurement only the accounts are known; the ranking then reads the limit as unknown.
+/// The 5-hour window rides along: the hand-out keeps it for the owner's own chats.
 fn reading(pools: &BTreeMap<String, Pool>, accounts: Value) -> Value {
     let mut reading = tightest(pools).unwrap_or_else(|| json!({}));
+    if let Some(session) = pools.get("session") {
+        reading["sessionUsed"] = json!(100. - session.left / session.size.max(f64::MIN_POSITIVE));
+        reading["sessionReset"] = json!(session.resets.iter().min());
+    }
     reading["accounts"] = accounts;
     reading
 }
@@ -397,12 +480,15 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     );
     let root = root.to_owned();
     let models = models.clone();
-    let kept = plans.clone();
     let result = tokio::task::spawn_blocking(move || {
         let routes = inputs::Routes::read();
         let now_seconds = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs() as i64);
+        let rates = limit_rates::build(root.parent().unwrap_or(&root), &plans, &prices, now_seconds * 1000);
+        let read_now = plans.clone();
+        // One look that fails must not make an account unknown: the choice would then go to another one.
+        let plans = super::limit_board::with_last_known(super::limit_board::stamped(plans, now_seconds), &old["plans"], now_seconds);
         let mut history = BTreeMap::new();
         let mut limits = json!({});
         for plan in plans.as_array().into_iter().flatten() {
@@ -413,7 +499,10 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                 let model = key.as_str();
                 let route = routes.reachable(plan, model, &reported, &models);
                 let (pools, accounts) = pools(&route, &models, &reported, now_seconds);
-                let mut reading = reading(&pools, accounts);
+                let mut reading = reading(&pools, seen(accounts, now_seconds));
+                if super::worker_models::pick::quota_account(&models, model).is_some() {
+                    reading["accountUnavailable"] = json!(super::limit_board::unavailable_reason(&route["accounts"][0]));
+                }
                 let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
                 if let Some(w) = week {
                     let (prefix, real) = routes.resolve(model);
@@ -431,17 +520,23 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                     let total = rows.iter().filter(|r| r.tokens.iter().any(|n| *n > 0.))
                         .map(|r| inputs::price(&prices, &r.model).map(|p| cost(r.tokens, p)))
                         .sum::<Option<f64>>();
-                    reading["percentPerUsd"] = json!(total.and_then(|t| {
-                        percent_per_usd(100. * w.size - w.left, t).map(|rate| rate / w.size)
-                    }));
-                    let measured = measurement(&real, &prices, rows, 100. * w.size - w.left);
+                    let common = total.and_then(|t| percent_per_usd(100. * w.size - w.left, t)).map(|rate| rate / w.size);
+                    let own = only_account(&route).zip(inputs::model_id(&prices, &real)).and_then(|(id, model)| rates.rate(provider, id, model));
+                    let rate = model_rate(common, own);
+                    reading["percentPerUsd"] = json!(rate);
+                    let measured = measurement(&real, &prices, rows, 100. * w.size - w.left, rate.map(|rate| rate * w.size));
                     include_share(&mut reading, w, &old["limits"][model], measured);
                 }
                 limits[model] = reading;
             }
         }
         let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
-        json!({"checkedAt":now.to_rfc3339(),"limits":limits,"plans":kept})
+        json!({
+            "checkedAt": now.to_rfc3339(),
+            "limits": limits,
+            "plans": plans,
+            "modelRates": limit_rates::with_unread(rates.accounts, &old["modelRates"], &read_now),
+        })
     })
     .await
     .unwrap_or_default();
@@ -475,18 +570,16 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
         }
     }
     // Account identities outlive the quota measurements used to rank peers.
-    let models = if inputs::fresh(&file, 900) { ranked(models, &limits, now) } else { models };
+    let plans = models.account_plans.clone();
+    let plan = |alias: &str, model: &str| inputs::defaults(model_plan(model))[plans.get(alias)?].as_f64();
+    let models = ranked(models, if inputs::fresh(&file, 900) { &limits } else { &Value::Null }, now, plan);
     (models, limits)
 }
 
-/// Models on one level are ordered by their limits, and a number per account needs to know the accounts.
+/// Every start to a place asks whether its account has nearly used its short window;
+/// models on one level are ordered by their limits, and a number per account needs to know the accounts.
 fn needs_limits(models: &WorkerModels) -> bool {
-    let grouped = || std::iter::once(&models.sizes)
-        .chain(models.projects.values().map(|p| &p.sizes))
-        .flat_map(|sizes| sizes.values())
-        .flatten()
-        .any(|level| matches!(level, super::worker_models::Level::Together(_)));
-    !models.places.is_empty() && (!models.account_parallel.is_empty() || grouped())
+    !models.places.is_empty()
 }
 
 #[cfg(test)]
@@ -497,7 +590,7 @@ mod start_tests {
     fn limits_are_kept_fresh_for_levels_and_for_numbers_per_account() {
         let place = json!({"A":{"instance":"oc","model":"p/a"}});
         for (settings, wanted) in [
-            (json!({"places":place,"sizes":{"S":["A"]}}), false),
+            (json!({"places":place,"sizes":{"S":["A"]}}), true),
             (json!({"places":place,"sizes":{"S":[["A","B"]]}}), true),
             (json!({"places":place,"sizes":{"S":["A"]},"projects":{"p":{"sizes":{"M":[["A","B"]]}}}}), true),
             (json!({"places":place,"sizes":{"S":["A"]},"accountParallel":{"x":1}}), true),

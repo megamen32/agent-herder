@@ -4,6 +4,7 @@
 mod channels;
 pub mod inventory;
 pub(crate) mod login;
+pub mod signin;
 pub(super) mod native;
 mod own_limit;
 pub mod native_questions;
@@ -18,6 +19,7 @@ pub mod owner_binding;
 mod span;
 mod times;
 mod web;
+pub use web::questions::web_questions;
 pub(super) mod worker;
 #[cfg(test)]
 pub(crate) use web::limit::observation as limit_observation;

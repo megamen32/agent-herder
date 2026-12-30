@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapters::claude::own_limit;
+use crate::application::account_names;
 use std::os::unix::process::ExitStatusExt;
 pub(super) mod owned;
 use std::{
@@ -71,8 +72,25 @@ fn publish(line: &str) -> io::Result<()> {
         let mut value = value;
         fs::create_dir_all(path.parent().unwrap())?;
         atomic(&path, &value)?;
+        let settings = signed_in().and_then(|file| fs::read(file).ok()).unwrap_or_default();
+        if let Some(mail) = owner(&serde_json::from_slice(&settings).unwrap_or_default()) {
+            account_names::remember("claude", [("claude:claude".to_owned(), mail)].into());
+        }
     }
     Ok(())
+}
+/// Where Claude Code of this turn keeps whose login it uses.
+fn signed_in() -> Option<PathBuf> {
+    let home = env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).or_else(|| env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".claude.json"))
+}
+fn owner(settings: &Value) -> Option<String> {
+    account_names::email(settings["oauthAccount"]["emailAddress"].as_str()?)
+}
+#[test]
+fn the_login_of_a_turn_names_its_owner() {
+    assert_eq!(owner(&json!({"oauthAccount":{"emailAddress":"me@mail.example"}})).as_deref(), Some("me@mail.example"));
+    assert_eq!(owner(&json!({"oauthAccount":{}})), None);
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -82,6 +100,8 @@ pub(in crate::adapters) enum Outcome {
     Answer(String),
     Quota(Option<i64>),
     Failed(String),
+    /// The provider refused the account (401/403): retrying the same key repeats it.
+    Auth(String),
     Stopped,
     /// Killed from outside before a result: the runner resumes the turn once.
     Cut,
@@ -124,7 +144,7 @@ fn a_killed_cli_is_cut_and_a_crashed_one_unknown() {
 /// A CLI that lost background jobs with its former process first reports them,
 /// as an empty turn of its own. The answer to our prompt comes after it.
 fn only_lost_jobs(outcome: &Outcome, v: &Value) -> bool {
-    *outcome == Outcome::Unknown && v["origin"]["kind"] == "task-notification"
+    *outcome == Outcome::Unknown && crate::adapters::claude::native_questions::lost_jobs_report(v)
 }
 
 #[test]
@@ -144,8 +164,13 @@ fn a_report_of_lost_jobs_is_not_the_end_of_our_turn() {
 }
 
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
-    if v["session_id"].as_str().is_some_and(|s| s != id) || matches!(previous, Outcome::Quota(_)) {
+    if v["session_id"].as_str().is_some_and(|s| s != id)
+        || matches!(previous, Outcome::Quota(_) | Outcome::Auth(_))
+    {
         return previous;
+    }
+    if let Some(words) = refused_sign_in(v) {
+        return Outcome::Auth(words);
     }
     match v["type"].as_str() {
         Some("rate_limit_event") if v["rate_limit_info"]["status"] == "rejected" => {
@@ -160,7 +185,79 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
+/// Pure: the CLI's words when the provider refused its sign-in, from the
+/// assistant frame it makes up (`error: authentication_failed`) or the result
+/// frame, which carries the HTTP status or only the words of the refusal.
+fn refused_sign_in(v: &Value) -> Option<String> {
+    let status = v["api_error_status"].as_i64().or(v["apiErrorStatus"].as_i64());
+    let result = v["result"].as_str().unwrap_or_default();
+    let refused = v["error"] == "authentication_failed"
+        || (v["is_error"] == true
+            && (matches!(status, Some(401 | 403))
+                || result.starts_with("Failed to authenticate")
+                || result.contains("API Error: 401")));
+    let words = match v["type"].as_str()? {
+        "result" => result.to_owned(),
+        "assistant" => v["message"]["content"].as_array().map_or(String::new(), |parts| {
+            parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(" ")
+        }),
+        _ => return None,
+    };
+    let words = if words.trim().is_empty() { "401".into() } else { words };
+    refused.then(|| words.chars().take(300).collect())
+}
+
+/// The failure a session keeps for a refused sign-in; `cause` is what readers go by.
+fn sign_in_failure(words: &str) -> String {
+    json!({"cause":"auth","message":format!("Claude Code sign-in refused: {words}")}).to_string()
+}
+
+/// Started in the home folder, leave out a foreign home profile as project settings.
+fn skip_project_settings(cwd: &Path, home: Option<&Path>, config: Option<&Path>) -> bool {
+    home == Some(cwd) && config != Some(cwd.join(".claude").as_path())
+}
+
+/// Claude Code resumes only a conversation it has written down. Existing
+/// transcripts also cover sessions created before the marker was introduced.
+fn resumable(seen: bool, transcript: bool) -> bool {
+    // Existing transcripts predate the marker; they are still valid conversations.
+    seen || transcript
+}
+
+#[test]
+fn without_a_written_conversation_a_turn_starts_over() {
+    for (seen, transcript, resume) in [
+        (false, false, false), // cut before any output: the CLI never began
+        (false, true, true),   // existing transcript is enough after an upgrade
+        (true, false, true),   // the marker proves the CLI knows the conversation
+        (true, true, true),    // a conversation to continue
+    ] {
+        assert_eq!(resumable(seen, transcript), resume);
+    }
+}
+
+/// Where Claude Code keeps a conversation: <config>/projects/<cwd, / and . as ->/<id>.jsonl.
+fn transcript_path(config: &Path, cwd: &str, id: &str) -> PathBuf {
+    config.join("projects").join(cwd.replace(['/', '.'], "-")).join(format!("{id}.jsonl"))
+}
+
+#[test]
+fn the_transcript_lives_under_the_slashed_cwd() {
+    assert_eq!(
+        transcript_path(Path::new("/cfg"), "/home/w/.proj", "s1"),
+        Path::new("/cfg/projects/-home-w--proj/s1.jsonl")
+    );
+}
+
 fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
+    // A frame naming this session proves the CLI knows the conversation.
+    if v["session_id"].as_str() == Some(session)
+        && let Some(dir) = usage.parent()
+        && let Ok(seen) = dir.join("seen").try_exists()
+        && !seen
+    {
+        let _ = File::create(dir.join("seen"));
+    }
     if v["type"] == "rate_limit_event" {
         let _ = publish(line);
     }
@@ -181,9 +278,9 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
     }
 }
 
-/// The words the CLI gets: the message, or a nudge when the turn was cut.
-pub(in crate::adapters) fn prompt(row: &Value) -> &str {
-    if row["resumed"] == true {
+/// The words the CLI gets: the message, or a nudge when a real conversation continues.
+pub(in crate::adapters) fn prompt(row: &Value, fresh: bool) -> &str {
+    if row["resumed"] == true && !fresh {
         "Your turn was cut off by a Herder restart. Continue where you left off."
     } else {
         row["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
@@ -218,7 +315,16 @@ pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Pat
 pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
-    let messages = row["messages"].as_array().unwrap();
+    let cwd = PathBuf::from(info["cwd"].as_str().unwrap());
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    // No frame of this session was ever read, or the transcript is gone:
+    // Claude Code has no conversation to resume, so the turn starts it over.
+    let fresh = !resumable(
+        dir.join("seen").exists(),
+        env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude"))
+        }).is_some_and(|config| transcript_path(&config, &cwd.to_string_lossy(), id).exists()),
+    );
     let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
     if stop.exists() {
         return Ok(Outcome::Stopped);
@@ -251,6 +357,14 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     if owner.is_some() {
         command.args(["--input-format","stream-json","--permission-prompt-tool","stdio"]);
     }
+    let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+    if skip_project_settings(
+        &real(PathBuf::from(info["cwd"].as_str().unwrap())),
+        env::var_os("HOME").map(|home| real(home.into())).as_deref(),
+        env::var_os("CLAUDE_CONFIG_DIR").map(|config| real(config.into())).as_deref(),
+    ) {
+        command.args(["--setting-sources", "user,local"]);
+    }
     let mut child = command
         .current_dir(info["cwd"].as_str().unwrap())
         .args([
@@ -262,7 +376,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
             info["model"].as_str().unwrap(),
             "--permission-mode",
             mode,
-            if messages.len() == 1 && row["resumed"] != true {
+            if fresh {
                 "--session-id"
             } else {
                 "--resume"
@@ -286,7 +400,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
-    let prompt = prompt(row).to_owned();
+    let prompt = prompt(row, fresh).to_owned();
     if let Some(owner) = owner {
         return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
     }
@@ -327,6 +441,33 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     Ok(ended(result, status))
 }
 
+/// Pure: the status of a turn that ended without an answer, with its failure
+/// written into the row.
+fn settle(row: &mut Value, outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Auth(words) => {
+            row["info"]["failure"] = json!(sign_in_failure(&words));
+            "failed"
+        }
+        Outcome::Unknown if row["resumed"] == true => "failed",
+        Outcome::Quota(reset) => {
+            row["info"]["failure"] =
+                json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
+            "failed"
+        }
+        Outcome::Failed(text) => {
+            row["info"]["failure"] = json!(text);
+            "failed"
+        }
+        Outcome::Unknown => {
+            mark_unknown(row);
+            "unknown"
+        }
+        Outcome::Answer(_) => "idle",
+        Outcome::Stopped | Outcome::Cut => "stopped",
+    }
+}
+
 type Execute = fn(&Path, &mut Value, &str, Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome>;
 pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
     let mut row = read(dir)?;
@@ -346,21 +487,7 @@ pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super:
             row["info"]["event"] = json!("completed");
             "idle"
         }
-        Outcome::Unknown if row["resumed"] == true => "failed",
-        Outcome::Quota(reset) => {
-            row["info"]["failure"] =
-                json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
-            "failed"
-        }
-        Outcome::Failed(text) => {
-            row["info"]["failure"] = json!(text);
-            "failed"
-        }
-        Outcome::Unknown => {
-            mark_unknown(&mut row);
-            "unknown"
-        }
-        Outcome::Stopped | Outcome::Cut => "stopped",
+        other => settle(&mut row, other),
     };
     row["info"]["lastActivity"] = json!(at);
     row["info"]["nativeLastTurn"]["status"] = json!(match status {
@@ -395,6 +522,28 @@ fn expired_windows_are_unknown() {
         );
     }
     assert!(fresh_plan(plan, 20).is_none());
+}
+
+#[test]
+fn a_refused_account_is_an_auth_failure() {
+    let words = "Failed to authenticate. API Error: 401 Invalid API key";
+    for (line, expected) in [
+        (json!({"type":"result","subtype":"success","is_error":true,"result":words}), Outcome::Auth(words.into())),
+        (json!({"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":"x"}), Outcome::Auth("x".into())),
+        (json!({"type":"result","subtype":"success","is_error":true,"api_error_status":403,"result":"y"}), Outcome::Auth("y".into())),
+        (json!({"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":words}]}}), Outcome::Auth(words.into())),
+        (json!({"type":"result","subtype":"success","is_error":true,"api_error_status":500,"result":"z"}), Outcome::Unknown),
+        (json!({"type":"result","subtype":"success","result":"API Error: 401 is a fine topic"}), Outcome::Answer("API Error: 401 is a fine topic".into())),
+    ] {
+        assert_eq!(event(Outcome::Unknown, &line, "s"), expected, "{line}");
+    }
+    // A failed exit keeps the refusal; it is not resumed as a cut turn.
+    assert_eq!(outcome(Outcome::Auth("a".into()), Some(1), None), Outcome::Auth("a".into()));
+    let mut row = json!({"info":{"status":"running"},"messages":[]});
+    assert_eq!(settle(&mut row, Outcome::Auth(words.into())), "failed");
+    let failure: Value = serde_json::from_str(row["info"]["failure"].as_str().unwrap()).unwrap();
+    assert_eq!(failure["cause"], "auth");
+    assert_eq!(failure["message"], format!("Claude Code sign-in refused: {words}"));
 }
 
 #[test]

@@ -5,7 +5,7 @@
 
 /// Herder runtime settings that every runner inherits from the herder process.
 /// A value configured for the runner itself wins.
-pub(super) const INHERITED: [&str; 12] = [
+pub(super) const INHERITED: [&str; 15] = [
     // A runner has a HOME of its own, so it cannot find these two by itself (`current`).
     "AGENT_HERDER_CHANNEL_DIR",
     "AGENT_HERDER_RUNTIME_SETTINGS_PATH",
@@ -17,6 +17,9 @@ pub(super) const INHERITED: [&str; 12] = [
     "AGENT_HERDER_TEXT_RUN_GAP_S",
     "AGENT_HERDER_TEXT_RUN_PER_HOUR",
     "AGENT_HERDER_TEXT_RUN_LOCAL_SHELL",
+    "AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S",
+    "AGENT_HERDER_TEXT_RUN_STALL_S",
+    "AGENT_HERDER_TEXT_RUN_GH",
     "AGENT_HERDER_STALL_WATCHDOG",
     "AGENT_HERDER_CHATGPT_AUTO_CONTINUE",
     "AGENT_HERDER_CHATGPT_AUTO_CONTINUE_LIMIT",
@@ -93,5 +96,8 @@ mod tests {
         let env = forwarded(&[], |name| Some(format!("{name}-value")));
         assert_eq!(env.len(), INHERITED.len());
         assert!(env.iter().all(|(key, _)| INHERITED.contains(&key.as_str())));
+        for name in ["AGENT_HERDER_TEXT_RUN_LOCAL_SHELL", "AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S", "AGENT_HERDER_TEXT_RUN_STALL_S", "AGENT_HERDER_TEXT_RUN_GH"] {
+            assert!(env.iter().any(|(key, _)| key == name), "{name} reaches the runner");
+        }
     }
 }

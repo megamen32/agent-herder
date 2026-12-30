@@ -16,6 +16,7 @@ impl NativeServer {
             application: Some(application),
             isolation: None,
             node_slots: None,
+            node_read_slots: None,
             node_list_slots: None,
             create_queue_app: None,
             owner_label: None,
@@ -49,6 +50,10 @@ impl NativeServer {
 
     pub fn set_node_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
         self.node_slots = Some(slots);
+    }
+    /// How many of the node's slots reads may hold together; writes may take all.
+    pub fn set_node_read_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
+        self.node_read_slots = Some(slots);
     }
     pub fn set_node_list_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
         self.node_list_slots = Some(slots);

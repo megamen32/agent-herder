@@ -42,13 +42,21 @@ pub fn session_is_gone(error: &str) -> bool {
     .any(|marker| error.contains(marker))
 }
 
+/// OpenAI refused the request as cyber abuse. Asking again, also on another GPT
+/// account, endangers the account (a warning came after 24 such refusals).
+pub fn cyber_policy(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("cyber_policy")
+}
+
 pub fn classify(error: &str) -> AskError {
     if sign_in_refused(error) {
         return AskError::SignIn;
     }
     let error = error.to_ascii_lowercase();
     let contains = |markers: &[&str]| markers.iter().any(|marker| error.contains(marker));
-    if error.starts_with("code: model_catalog_unavailable") {
+    if cyber_policy(&error) {
+        AskError::Permanent
+    } else if error.starts_with("code: model_catalog_unavailable") {
         AskError::Transient
     } else if error.starts_with("code: unsupported_model") {
         AskError::Permanent
@@ -165,14 +173,25 @@ pub fn quota_reset_ms(error: &str) -> Option<u64> {
         .and_then(reset)
         .or_else(|| {
             let (_, after) = error.split_once("reset")?;
-            after.split_whitespace().find_map(|part| {
-                let timestamp =
-                    part.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '"' | '\''));
+            // Quotes, brackets and braces of the message around it are no part of a time.
+            let parts: Vec<_> = after
+                .split_whitespace()
+                .map(|part| part.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+                .collect();
+            parts.iter().enumerate().find_map(|(index, timestamp)| {
                 chrono::DateTime::parse_from_rfc3339(timestamp)
-                    .ok()?
-                    .timestamp_millis()
-                    .try_into()
                     .ok()
+                    .and_then(|at| at.timestamp_millis().try_into().ok())
+                    .or_else(|| {
+                        let time = parts.get(index + 1)?;
+                        chrono::NaiveDateTime::parse_from_str(
+                            &format!("{timestamp} {time}"),
+                            "%Y-%m-%d %H:%M:%S",
+                        )
+                        .ok()
+                        // Provider errors omit the zone; their reset clock is UTC.
+                        .and_then(|at| at.and_utc().timestamp_millis().try_into().ok())
+                    })
             })
         })
 }
@@ -188,6 +207,10 @@ mod tests {
         }
         for (error, expected) in [("reset_at: absent", None), (r#"{\"resetAt\":1700000000}"#, None)] {
             assert_eq!(quota_reset_ms(error), expected);
+        }
+        for tail in ["", ".", "]", "]\"}", r#"\"}"#] {
+            let error = format!("[Weekly Limit Exhausted. Your limit will reset at 2026-10-24 02:06:22{tail}");
+            assert_eq!(quota_reset_ms(&error), Some(1_792_807_582_000), "{error}");
         }
     }
 
@@ -205,6 +228,14 @@ mod tests {
         ] {
             assert_eq!(classify(error), expected, "{error}");
         }
+    }
+
+    #[test]
+    fn a_cyber_policy_refusal_is_never_asked_again() {
+        let error = r#"Codex turn reported an error: {"class":"cyber_policy","httpStatus":400,"message":"This request was flagged"}"#;
+        assert!(cyber_policy(error));
+        assert_eq!(classify(error), AskError::Permanent);
+        assert!(!cyber_policy("Codex turn reported an error: {\"class\":\"server_error\"}"));
     }
 
     #[test]

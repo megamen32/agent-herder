@@ -4,6 +4,11 @@ use super::*;
 /// cases run one at a time.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// An answer that offers to go on: a plain answer ends a ChatGPT turn.
+fn step(n: &str) -> String {
+    format!("Шаг {n} сделан. Продолжить?")
+}
+
 pub(super) async fn run(case: Case) {
     let _serial = SERIAL.lock().await;
     let mut o = Owner::new("auto");
@@ -76,12 +81,13 @@ pub(super) async fn run(case: Case) {
         ),
         answer: Mutex::new(
             match case {
-                Case::Question => "Какой вариант: A или B?",
-                Case::Stalled | Case::Unclear | Case::LoopFinished => "E2E-OK 42",
-                Case::RepeatedFailure => "_Ошибка_: HTTP 503",
-                _ => "шаг один",
-            }
-            .into(),
+                Case::Question => "Какой вариант: A или B?".into(),
+                Case::Stalled | Case::Unclear => "E2E-OK 42. Продолжить?".into(),
+                Case::LoopFinished => "E2E-OK 42".into(),
+                Case::RepeatedFailure => "_Ошибка_: HTTP 503".into(),
+                Case::ChatGptAnswered => "IDLE-gpt-oc-r1".into(),
+                _ => step("один"),
+            },
         ),
     });
     let browser = Arc::new(Browser {
@@ -286,7 +292,8 @@ pub(super) async fn run(case: Case) {
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert_eq!(rows[0].1, "stop");
         }
-        // A repeated answer settles the parent callback, even across another tick.
+        // The same answer after «продолжай» is no progress: on ChatGPT the parent is asked at once, even
+        // across another tick, and nothing more is sent.
         Case::Stalled => {
             for _ in 0..2 {
                 due();
@@ -294,7 +301,25 @@ pub(super) async fn run(case: Case) {
                 assert_eq!(sent().len(), 1);
                 let rows = readiness();
                 assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].1, "stop");
+                assert_eq!(rows[0].1, "ask");
+            }
+            assert!(requests().is_empty());
+        }
+        // A normal answer ends the turn: one readiness record with that answer, and no «продолжай».
+        Case::ChatGptAnswered => {
+            for _ in 0..2 {
+                let rows: Vec<(String, String)> = Connection::open(&o.store.db)
+                    .unwrap()
+                    .prepare("SELECT json_extract(value_json,'$.plan'), json_extract(value_json,'$.detail') FROM settings WHERE scope LIKE '%stall-readiness%'")
+                    .unwrap()
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert_eq!(rows, vec![("stop".to_owned(), "IDLE-gpt-oc-r1".to_owned())]);
+                assert!(sent().is_empty(), "a normal answer is not continued");
+                due();
+                tick().tick(&identity()).await;
             }
             assert!(requests().is_empty());
         }
@@ -335,7 +360,7 @@ pub(super) async fn run(case: Case) {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            assert_eq!(rows, vec![("stop".to_owned(), "E2E-OK 42".to_owned())]);
+            assert_eq!(rows, vec![("stop".to_owned(), "E2E-OK 42. Продолжить?".to_owned())]);
             assert!(requests().is_empty(), "no question to a person");
         }
         // The autopilot holds the session: nothing is sent, and no question reaches a person.
@@ -343,26 +368,21 @@ pub(super) async fn run(case: Case) {
             assert!(sent().is_empty(), "held session was continued");
             assert!(requests().is_empty());
         }
+        // The same failure again is no progress: on ChatGPT one «продолжай», then the parent is asked.
         Case::RepeatedFailure => {
-            for expected in [2, 3] {
-                due();
-                tick().tick(&identity()).await;
-                assert_eq!(sent().len(), expected);
-                assert!(readiness().is_empty());
-            }
             due();
             tick().tick(&identity()).await;
-            assert_eq!(sent().len(), 3);
+            assert_eq!(sent().len(), 1);
             assert_eq!(readiness()[0].1, "ask");
         }
         // Every answer is new, so only the configured limit stops it.
         Case::Limit => {
-            answer("шаг два");
+            answer(&step("два"));
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 2);
             assert!(requests().is_empty());
-            answer("шаг три");
+            answer(&step("три"));
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 2);
@@ -380,7 +400,7 @@ pub(super) async fn run(case: Case) {
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 1);
             assert_eq!(sent()[0].0, refused[0]);
-            answer("шаг два");
+            answer(&step("два"));
             due();
             tick().tick(&identity()).await;
             assert_eq!(sent().len(), 2);
@@ -397,13 +417,14 @@ pub(super) async fn run(case: Case) {
             // The retry must not consume a continuation or count as a repeated answer.
             assert_eq!(
                 auto,
-                &serde_json::json!({"continued": 2, "stalled": 0, "answer": "67b550cd4ec0800a18ebb1d48fae76f5a576444d00985c7f1fcf3b3faf2d27bb", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "blind_since": 0, "finished": "шаг два"})
+                &serde_json::json!({"continued": 2, "stalled": 0, "answer": "ad300d07552253431d9229cf11034ab0e7ad0cf332db0b5bf76453354ab4b12f", "asked": false, "fresh": true, "attempts": 1, "waits": 0, "order": auto["order"], "blind_since": 0, "finished": step("два")})
             );
         }
         // A new answer each time is progress: the fourth still continues and nobody is asked.
         Case::Progress => {
-            for step in ["шаг два", "шаг три", "шаг четыре"] {
-                answer(step);
+            for n in ["два", "три", "четыре"] {
+                let step = step(n);
+                answer(&step);
                 due();
                 tick().tick(&identity()).await;
                 assert!(requests().is_empty(), "{step}");
@@ -471,7 +492,7 @@ pub(super) async fn run(case: Case) {
                 tick().tick(&identity()).await;
             }
             assert!(readiness().is_empty());
-            answer("шаг два");
+            answer(&step("два"));
             due();
             tick().tick(&identity()).await;
             let auto = &auto_state();

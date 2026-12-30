@@ -1,5 +1,17 @@
 # Rollout with one command
 
+## Workflow journal upgrade and `back`
+
+Stop all owners sharing a state directory before switching versions. On first open
+Herder replaces `state.workflow-jobs.json` atomically with an index. Each digest
+names a sibling `state.workflow-jobs.run-<digest>` containing one full job.
+Keep these together when copying state. History and lock paths stay unchanged.
+Rollout reads the same id, request key and state from the index.
+
+Releases from #1879 on (c838472f and later) read the index, so `back` to one of them
+keeps every run and writes full jobs again on the next change. Do not go back
+behind #1879 while the index is in use.
+
 `herder-rollout` (`crates/herder-rollout`) installs a finished main on the server it is started on. Anybody who
 leads the work can run it as the ordinary user; nothing has to be prepared by hand.
 
