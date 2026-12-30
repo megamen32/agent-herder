@@ -33,7 +33,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "wait_register",
         tool: "wait",
         action: Some("register"),
-        description: "Register a durable wake: session dependencies await the running turn or, if idle, the next turn (explicit turn bindings join that turn); end your turn.",
+        description: "Register a durable wake: an idle session waits for its next turn, not its last completed turn; a running session waits for that turn. If the delivery or letter gives you the exact turn ID, pass it in kind.binding.turns with kind.kind=sessions; end your turn.",
         read_only: false,
     },
     Flat {
@@ -159,7 +159,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_post",
         tool: "mailbox_post",
         action: None,
-        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Answer a letter: replyTo its number, or no call at all: a line `Answer <topic>#<number>: …` as the last words of your turn. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes lists members herder will try to wake; delivery is not confirmed. asleep lists those it cannot wake and why.",
+        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Answer a letter: replyTo its number, or no call at all: a line `Answer <topic>#<number>: …` as the last words of your turn. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes with wakeStatus=requested lists wake attempts, not delivery; failures or missing confirmation arrive in a letter to the sender. asleep lists those it cannot wake and why.",
         read_only: false,
     },
     Flat {

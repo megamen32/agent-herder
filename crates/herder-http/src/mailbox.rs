@@ -329,9 +329,10 @@ impl Waker {
         if let Err(reason) = &outcome {
             let what = if *reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
             herder::qlog!(
-                "mailbox wake {what} topic={} member={} reason={reason} will_retry={}",
+                "mailbox wake {what} topic={} member={} up_to={} reason={reason} will_retry={}",
                 id.0,
                 id.1,
+                due.wake.up_to,
                 will_retry(&step)
             );
         }

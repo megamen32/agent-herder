@@ -265,10 +265,13 @@ pub fn post_outcome(
             let may_wait = wakes.iter().any(|id| can_wait(channel, id, &post));
             let mut sent = json!({
                 "wakes": &wakes,
-                "wakesMeaning": "wakes lists members herder will try to wake; delivery is not confirmed.",
+                "wakesMeaning": "Herder will try to wake these members; delivery is not confirmed. If a requested wake fails or cannot be confirmed, the sender gets a letter in this topic.",
                 "post": post_json(&post),
                 "duplicate": false,
             });
+            if !wakes.is_empty() {
+                sent["wakeStatus"] = json!("requested");
+            }
             let sleepers = asleep(channel, &post);
             if !sleepers.is_empty() {
                 sent["asleep"] = json!(sleepers);
