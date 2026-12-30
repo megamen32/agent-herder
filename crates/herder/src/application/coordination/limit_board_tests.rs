@@ -254,6 +254,27 @@ fn no_estimate_for_an_unread_or_ended_week_or_unusable_rates() {
 }
 
 #[test]
+fn no_estimate_when_the_account_id_does_not_identify_one_subscription_and_rate() {
+    let sub = json!({"accountId":"codex:shared","windows":[
+        {"name":"Неделя","usedPercent":20,"resetAt":NOW+1}
+    ]});
+    let unread = json!({"accountId":"codex:shared","windows":[]});
+    let rate = json!({"accountId":"codex:shared","models":[
+        {"model":"gpt-6.2-sol","level":"good","tokensPerPercent":100}
+    ]});
+    let conflicting_rate = json!({"accountId":"codex:shared","models":[
+        {"model":"gpt-6.2-sol","level":"good","tokensPerPercent":200}
+    ]});
+    for (mut subs, rates) in [
+        (json!([sub.clone(), unread]), json!([rate.clone()])),
+        (json!([sub]), json!([rate, conflicting_rate])),
+    ] {
+        with_left(&mut subs, &rates, &Value::Null, NOW);
+        assert!(subs.as_array().unwrap().iter().all(|sub| sub.get("left").is_none()), "{subs}");
+    }
+}
+
+#[test]
 fn rounding_preserves_two_significant_digits_without_fractional_tokens() {
     for (raw, rounded) in [
         (0., Some(0)),

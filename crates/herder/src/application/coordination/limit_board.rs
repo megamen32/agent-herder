@@ -271,9 +271,14 @@ fn round_tokens(raw: f64) -> Option<u64> {
     (rounded < u64::MAX as f64).then_some(rounded as u64)
 }
 
-/// Add weekly estimates only where the reading and the rate name the same account.
+/// Add weekly estimates only for an unambiguous account ID on both sides.
 pub fn with_left(subs: &mut Value, rates: &Value, medium_costs: &Value, now: i64) {
-    for sub in subs.as_array_mut().into_iter().flatten() {
+    let Some(subs) = subs.as_array_mut() else { return };
+    let mut counts = BTreeMap::<String, usize>::new();
+    for id in subs.iter().filter_map(|sub| sub["accountId"].as_str()) {
+        *counts.entry(id.to_owned()).or_default() += 1;
+    }
+    for sub in subs {
         let Some(fields) = sub.as_object_mut() else { continue };
         fields.remove("left");
         let (Some(id), Some(windows)) = (
@@ -285,10 +290,14 @@ pub fn with_left(subs: &mut Value, rates: &Value, medium_costs: &Value, now: i64
         }) else { continue };
         let Some(used) = week["usedPercent"].as_f64().filter(|n| (0. ..=100.).contains(n)) else { continue };
         let rest = 100. - used;
-        let models = rates.as_array().into_iter().flatten()
-            .find(|rate| rate["accountId"].as_str() == Some(id))
-            .and_then(|rate| rate["models"].as_array());
-        let left: Vec<_> = models.into_iter().flatten().filter_map(|rate| {
+        if id.is_empty() || counts.get(id) != Some(&1) {
+            continue;
+        }
+        let mut matching = rates.as_array().into_iter().flatten()
+            .filter(|rate| rate["accountId"].as_str() == Some(id));
+        let (Some(rate), None) = (matching.next(), matching.next()) else { continue };
+        let Some(models) = rate["models"].as_array() else { continue };
+        let left: Vec<_> = models.iter().filter_map(|rate| {
             if !matches!(rate["level"].as_str(), Some("good" | "rough")) {
                 return None;
             }
