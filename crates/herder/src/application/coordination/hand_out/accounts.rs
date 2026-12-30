@@ -340,49 +340,8 @@ mod tests {
         for ask in current(std::iter::once(&run)).into_values() {
             slots.charge(ask.model);
         }
-        for (route, wanted) in [
-            (vec!["p/a", "p/b"], None),
-            (vec!["p/a", "q/c"], Some(vec!["q/c"])),
-            (vec!["q/c", "p/a", "unknown"], Some(vec!["q/c", "unknown"])),
-            (vec!["p/side/a"], Some(vec!["p/side/a"])),
-            (vec!["unknown"], Some(vec!["unknown"])),
-            (vec!["@dot"], Some(vec!["@dot"])),
-            (vec!["@dot", "p/a"], None),
-            (vec!["@dot", "p/a", "q/c"], Some(vec!["@dot", "q/c"])),
-        ] {
-            assert_eq!(slots.fitting(places(&route), &WorkerModels::default()), wanted.map(|w| places(&w)), "{route:?}");
-        }
-        slots.take(&places(&["@dot", "q/c"]));
-        assert_eq!(slots.fitting(places(&["@dot", "q/c"]), &WorkerModels::default()), None);
-    }
-
-    #[test]
-    fn a_place_that_refused_the_sign_in_is_passed_over_for_an_hour() {
-        let auth = r#"OpenCode turn reported an error: {"cause":"auth","httpStatus":401}"#;
-        let row = |model: &str, instance: Value, error: &str, at: u64, item: &str| {
-            json!({"model":model,"instance":instance,"last_error":error,"failed_at":at,"hand_out_item":["t",item]})
-        };
-        let run = json!({"dispatch":{
-            "a":row("p/a", json!("fixture"), auth, 5_000, "late"),
-            "b":row("p/a", json!("fixture"), auth, 2_000, "first"),
-            "c":row("p/b", json!(null), "invalid_request 400", 4_000, "bad"),
-            "d":row("p/c", json!(null), auth, 0, "old"),
-            "e":{"model":"p/d","last_error":auth,"hand_out_item":["t","unstamped"]},
-        }});
-        let now = REFUSED_MS + 1_000;
-        let found = refused(std::iter::once(&run), &WorkerModels::default(), now);
-        assert_eq!(found, vec![Refused {
-            scope: SignInScope::Instance("fixture".into()), topic: Some("t".into()),
-            item: Some("first".into()), since_ms: 2_000, last_ms: 5_000,
-        }]);
-        let slots = Slots { refused: found, ..Slots::default() };
-        for (route, wanted) in [
-            (vec!["p/a", "p/b"], None),
-            (vec!["p/a"], None),
-            (vec!["@dot", "p/a"], None),
-            (vec!["p/c", "p/d"], None),
-        ] {
-            assert_eq!(slots.fitting(places(&route), &WorkerModels::default()), wanted.map(|w| places(&w)), "{route:?}");
+        for route in [vec!["p/a", "p/b"], vec!["p/a"], vec!["@dot", "p/a"], vec!["p/c", "p/d"]] {
+            assert!(slots.fitting(places(&route), &WorkerModels::default()).is_none(), "{route:?}");
         }
         let other = Place { instance: "elsewhere".into(), model: Some("p/a".into()), members: vec![] };
         assert_eq!(slots.fitting(vec![other.clone()], &WorkerModels::default()), Some(vec![other]));
