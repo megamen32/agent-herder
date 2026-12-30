@@ -127,10 +127,25 @@ timer and installing a second release left it at `UnitFileState=disabled`
 and `ActiveState=inactive`. No network helper or production schedule ran
 in the fixture.
 
-The production `own-links-watch` invocation from the old working copy was
-not stopped. Its next invocation is configured to start from the durable
-location. The HTTP boundary test is included for GitHub Checks, not run on
-server-100. A machines-page off/on round trip checked with `systemctl` has
-**not** been verified on the owner's path. Record the actual helper, the
-off and on systemctl readings, and the durable watcher PID after cutover
-before closing the item.
+A follow-up smoke check built the actual `/machines` UI and registered the
+Linux helper payload with `--helpers-from` in a separate systemd user manager
+and session bus. The browser used a fixture HTTP bridge to that manager, not
+the production Rust HTTP service. For `cargo-target-sweep`, the page showed
+the preview's last run (`Result=success`). The browser switches matched
+independent `systemctl show` readings:
+
+| Page switch | `UnitFileState` | `ActiveState` |
+| --- | --- | --- |
+| Off | `disabled` | `inactive` |
+| On | `enabled` | `active` |
+
+Reloading the page read the on state back. Helper-only registration left the
+cabinet `current` and `previous` links untouched. No production timer or
+browser profile was used.
+
+The production `own-links-watch` invocation was not stopped. Its current
+process still has the old `/tmp` command line; the loaded unit points the
+next start at the durable location. The Rust HTTP boundary test is for GitHub
+Checks, not server-100. Live acceptance is still open: after the guarded
+rollout and registration, repeat the off/on read-back on the authorized
+machines page and record the next watcher PID and its durable command line.
