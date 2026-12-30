@@ -84,7 +84,10 @@ fn io_error(error: &str) -> io::Error {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn hashes(files: &Files) -> BTreeMap<String, String> {

@@ -2,6 +2,14 @@ use super::super::policy_tests::{evidence, proposal, record};
 use super::*;
 use serde_json::json;
 
+#[test]
+fn digest_uses_two_lowercase_hex_digits_per_byte() {
+    assert_eq!(
+        hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
 fn make_proposal(repo: &Repo, project: &str, at: u64, changes: serde_json::Value) -> Proposal {
     let snapshot = repo.snapshot(project, at).unwrap();
     Proposal {
