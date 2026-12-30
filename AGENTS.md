@@ -31,7 +31,7 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 
 ## Checking, merging, releasing
 
-- Never compile or test Rust on server-100: GitHub Checks or another machine does it. Flaky tests, binaries and live checks: [checking Rust](docs/agents/delivery.md#checking-rust).
+- Build and test with the ordinary command (`cargo test`, `go build`, `npm test`, `pytest`): on server-100 it takes its share of the machine itself, waits for room or sends you to GitHub Checks. Never go round it by a full path. Compile nothing on server-88 and 44. Flaky tests, binaries and live checks: [checking Rust](docs/agents/delivery.md#checking-rust).
 - `main` is the integration branch and channel `dev`; `stable` is the `vX.Y.Z` tags. Short CI on a PR, full on `main` and at release: [release-channels](docs/release-channels.md).
 - Every PR begins with whose request it is: the owner's words or the item (`topic/id`, who filed it), a link to the thread or session, and one line on what the user gets.
 - The workflow `merge-green` merges finished PRs; keep an unfinished one a draft. Never close a PR as useless yourself: propose it with proof as an item in the topic `pr-second-look`, where Sonnet decides.
