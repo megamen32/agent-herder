@@ -14,9 +14,12 @@ fn optional_exclusions_are_component_aware_and_malformed_is_not_open_scope() {
 }
 
 #[test]
-fn every_word_indexed_harness_without_enrollment_and_scopes_stay_distinct() {
-    for harness in ["codex","opencode","zcode","claude"] { assert!(supports_semantic(harness)); }
-    for harness in ["chatgpt","zai","qoder","fast-agent","unknown"] { assert!(!supports_semantic(harness)); }
+fn every_word_indexed_harness_is_indexed_and_scopes_stay_distinct() {
+    for harness in ["codex","opencode","zcode","claude","chatgpt"] { assert!(supports_semantic(harness)); }
+    for harness in ["zai","qoder","fast-agent","unknown"] { assert!(!supports_semantic(harness)); }
+    let options=json!({"enabled":true,"harnesses":{"zcode":false}});
+    assert!(switched_on(&options,"chatgpt") && !switched_on(&options,"zcode"));
+    assert!(!switched_on(&json!({"enabled":false}),"codex"));
     let instance=InstanceRef{node:crate::domain::address::NodeRef("node".into()),instance_id:"instance".into()};
     assert_ne!(owner_scope("owner-a",&instance,"generation","codex"),owner_scope("owner-b",&instance,"generation","codex"));
     assert_ne!(owner_scope("owner-a",&instance,"generation","codex"),owner_scope("owner-a",&instance,"new-generation","codex"));
