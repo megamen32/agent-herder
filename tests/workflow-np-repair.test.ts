@@ -206,7 +206,7 @@ test("one job: one session in the project folder, heartbeats with the session, t
     const { world, rows } = herderWorld(np.url);
     world.runs["run-1"] = { state: "running", child_session_ref: "opencode-local:ses_1" };
     vi.stubGlobal("sleep", () => pause(5));
-    vi.stubGlobal("ask", async (prompt: string, options: any) => { world.asks.push({ prompt, options }); await pause(60); return answer; });
+    vi.stubGlobal("ask", async (prompt: string, options: any) => { world.asks.push({ prompt, options }); for (let tries = 0; tries < 400 && !world.delivered.length; tries++) await pause(5); return answer; });
     expect(await main()).toEqual({ demo: "reported done" });
     expect(world.asks).toHaveLength(1);
     expect(world.asks[0].options.route[0].cwd).toBe(rows.get("config")!.value.projects.demo);
