@@ -73,7 +73,7 @@ fn glm_window(row: &Value) -> Option<u64> {
         6 => 604_800,
         _ => return None,
     };
-    Some(unit * row["number"].as_u64()?)
+    row["number"].as_u64()?.checked_mul(unit)
 }
 fn window(kind: &str, used: Option<f64>, reset: Option<i64>) -> Value {
     json!({"window":kind,"used_percent":used,"reset_at":reset})
@@ -525,9 +525,9 @@ mod tests {
     #[test]
     fn a_glm_window_is_named_by_its_unit_so_the_week_has_a_mark() {
         let row = |unit: i64, number: i64| json!({"type":"CREDIT_LIMIT","unit":unit,"number":number,"percentage":3});
-        let g = normalize("glm", 200, &json!({"data":{"limits":[row(3, 5), row(6, 1), row(9, 1)]}}), 0);
+        let g = normalize("glm", 200, &json!({"data":{"limits":[row(3, 5), row(6, 1), row(9, 1), row(6, i64::MAX)]}}), 0);
         let seconds: Vec<_> = g["windows"].as_array().unwrap().iter().map(|w| w["limit_window_seconds"].as_u64()).collect();
-        assert_eq!(seconds, [Some(18_000), Some(604_800), None]);
+        assert_eq!(seconds, [Some(18_000), Some(604_800), None, None]);
     }
     #[test]
     fn quota_windows_follow_official_fields() {
