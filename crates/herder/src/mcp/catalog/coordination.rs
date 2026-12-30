@@ -435,9 +435,6 @@ pub(super) struct GoalList {
     all: Option<bool>,
     /// Items to start now in the selected topic or, without topic/cwd, every project except those with handOut false, with at most min(start, parallel) in work per project.
     start: Option<u32>,
-    /// The calling workflow follows the PR checks itself, so the worker is
-    /// asked to answer the PR address instead of waiting for CI.
-    follows_checks: Option<bool>,
     /// Branches of the plan tree only, as a tree: title, need, measure,
     /// counts, last decision, question. Without topic it fits 8 KB and counts
     /// what did not fit per topic.
