@@ -224,6 +224,14 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     };
     let answer: any;
     let prompt = start.prompt;
+    // Herder decides whether a done answer without a PR left code on a branch
+    // or commit: then the worker is asked once more for the PR, as unfinished
+    // work is.
+    const prAsk = async (said: any, again: (text: string) => Promise<any>): Promise<any> => {
+      if (said.outcome !== "done" || said.pr) return said;
+      const ask = await call("goal_list", { answer: { outcome: said.outcome, result: said.result } });
+      return ask.answer ? again(`${prompt}\n\n${ask.answer}`) : said;
+    };
     // A GPT `cyber_policy` refusal: the item goes at once to the places that are not GPT (`start.away`),
     // and herder keeps the mark, so no later start, repair or GPT account is asked again.
     let refused = false;
@@ -247,10 +255,12 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
             if (!after.length) return { outcome: "not_done", result: again.note ?? "no place left for the repair" };
             return run(text, after);
           };
+          answer = await prAsk(answer, repair);
           if (answer.pr) answer = await followChecks(answer, prompt, repair);
         } else {
           answer = await run(prompt, part.models);
           if (!start.planner && answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
+          answer = await prAsk(answer, text => run(text, part.models));
           if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, text => run(text, part.models));
         }
       }

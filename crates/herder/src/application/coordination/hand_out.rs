@@ -12,6 +12,9 @@ use std::cmp::Reverse;
 mod accounts;
 pub(super) use accounts::{Refused, Slots};
 
+mod pr;
+pub(super) use pr::{ASK_PR, pr_ask};
+
 /// Every start has its own id, so a second run cannot take over an item.
 const HANDS: &str = "herder-hands-";
 /// The one writer of the letters about refused sign-ins, so that a letter repeated by the next run is written once.
@@ -255,6 +258,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, adv
         part("Learned from earlier items, where it fits this one:", Some(advice)),
         Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and a branch whose name contains `{}` for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.", task.id)),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
+        Some("Changed code counts as done only with an open PR: push the branch, open the pull request to the main branch, and give its address as pr in your answer. Not being able to run the tests here is no reason to leave it out: GitHub runs them.".into()),
         follows_checks.then(|| "If the item ends in a PR, answer as soon as it is open and pushed, with its address (https://github.com/OWNER/REPO/pull/N) in pr. Do not wait for CI. Herder follows the checks and comes back if a check fails.".to_string()),
         Some(ANSWER_PART.into()),
     ];
@@ -447,6 +451,7 @@ mod tests {
         let file = item("ui", r#","size":"S""#);
         for (follows_checks, wanted) in [(false, false), (true, true)] {
             let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", follows_checks, &[], &mut Slots::default())[0];
+            assert!(start.prompt.contains("counts as done only with an open PR"), "{}", start.prompt);
             let said = start.prompt.contains("with its address (https://github.com/OWNER/REPO/pull/N) in pr");
             assert_eq!(said, wanted, "{follows_checks}: {}", start.prompt);
         }
