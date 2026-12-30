@@ -1,3 +1,4 @@
+import {silentSources} from "./human-question-inbox-model.mjs";
 const SUBSCRIPTIONS = "/api/human-questions/push/subscriptions";
 const sameKey = (actual, wanted) => actual !== null &&
   new Uint8Array(actual).length === wanted.length &&
@@ -48,4 +49,13 @@ export async function disableQuestionPush({workers,request}) {
     await save(request,"DELETE",{endpoint:subscription.endpoint});
     await subscription.unsubscribe();
   }
+}
+
+/** One plain line for sources that have not answered for 15 minutes. */
+export function silentSourcesLine(failed){
+  if(!Array.isArray(failed)||failed.length===0)return '';
+  const since=Math.min(...failed.map(f=>Number(f.since)||0));
+  const time=new Date(since*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
+  const names=silentSources(failed.map(f=>f.source));
+  return `Нет ответа с ${time}: ${names}. Уведомления о новых вопросах оттуда придут, когда ответ появится.`;
 }

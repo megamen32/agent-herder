@@ -5,11 +5,11 @@ use super::{Reading, Spent, Step, Tokens, steps};
 use crate::application::account_use::{Facts, Name, Proxied, Request, Session};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS reading(
@@ -75,6 +75,14 @@ CREATE TABLE IF NOT EXISTS account_name(
     name TEXT PRIMARY KEY,
     label TEXT NOT NULL,
     reset_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS fit(
+    account TEXT NOT NULL,
+    calculated_ms INTEGER NOT NULL,
+    from_ms INTEGER NOT NULL,
+    days INTEGER NOT NULL,
+    steps INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    PRIMARY KEY(account, calculated_ms)) WITHOUT ROWID;
 ";
 
 /// `$AGENT_HERDER_LIMIT_HISTORY_FILE`, else beside `channels/` in the state folder.
@@ -101,6 +109,42 @@ pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
         db.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?;
     }
     Ok(db)
+}
+
+/// One calculation of what the models of an account take; old ones stay.
+#[derive(Clone, Debug)]
+pub(crate) struct StoredFit {
+    pub account: String,
+    pub calculated_ms: i64,
+    pub from_ms: i64,
+    pub days: i64,
+    pub steps: usize,
+    pub result: serde_json::Value,
+}
+
+/// Read: the newest calculation of every account.
+pub(crate) fn latest_fits(path: &Path) -> rusqlite::Result<Vec<StoredFit>> {
+    read_only(path)?
+        .prepare("SELECT account, max(calculated_ms), from_ms, days, steps, result FROM fit GROUP BY account ORDER BY account")?
+        .query_map([], |r| {
+            let result: String = r.get(5)?;
+            Ok(StoredFit {
+                account: r.get(0)?,
+                calculated_ms: r.get(1)?,
+                from_ms: r.get(2)?,
+                days: r.get(3)?,
+                steps: r.get::<_, i64>(4)? as usize,
+                result: serde_json::from_str(&result).unwrap_or_default(),
+            })
+        })?
+        .collect()
+}
+
+pub(crate) fn save_fit(path: &Path, fit: &StoredFit) -> rusqlite::Result<()> {
+    let db = open(path)?;
+    let result = serde_json::to_string(&fit.result).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    db.execute("INSERT OR REPLACE INTO fit(account, calculated_ms, from_ms, days, steps, result) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", params![fit.account, fit.calculated_ms, fit.from_ms, fit.days, fit.steps as i64, result])?;
+    Ok(())
 }
 
 pub(super) type Cursors = BTreeMap<String, (u64, String)>;
@@ -284,6 +328,14 @@ pub fn steps_for(path: &Path, account: &str, from_ms: i64, links: &BTreeMap<Stri
         }
     }
     Ok(steps::steps(&readings, &spent, from_ms))
+}
+
+/// Read: every reading of the windows that belong to `account` (`members`).
+pub(crate) fn readings_for(path: &Path, account: &str, links: &BTreeMap<String, String>) -> rusqlite::Result<Vec<Reading>> {
+    let all: Vec<Reading> = read_only(path)?.prepare("SELECT * FROM reading")?.query_map([], reading)?.collect::<rusqlite::Result<_>>()?;
+    let candidates: Vec<String> = all.iter().map(|r| r.account.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    let members = steps::members(account, &all, &candidates, links);
+    Ok(all.into_iter().filter(|r| members.contains(&r.account)).collect())
 }
 
 fn read_only(path: &Path) -> rusqlite::Result<Connection> {

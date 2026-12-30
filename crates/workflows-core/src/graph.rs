@@ -132,8 +132,40 @@ pub fn execution_graph_input(run: GraphInput<'_>) -> Value {
         "definition_revision":metadata["definition_revision"],
         "nodes":nodes,
         "edges":edges,
+        "child_sessions":child_sessions(metadata, result),
         "inspection_only":true,
     })
+}
+
+/// Only confirmed children, not existing sessions given as ask targets.
+/// Active runs may retain earlier dispatches in metadata after resuming.
+fn child_sessions(metadata: &Value, snapshot: &Value) -> Vec<Value> {
+    let mut children = BTreeMap::new();
+    let dispatches = [metadata, snapshot]
+        .into_iter()
+        .filter_map(|value| value["dispatch"].as_object())
+        .flat_map(|dispatch| dispatch.values());
+    for row in dispatches.chain(std::iter::once(&metadata["leader"])) {
+        let Some(reference) = row["session_ref"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        // Cancellation can recover a create receipt before writing created_child.
+        if !(row["created_child"] == true
+            || (row["created_child"].is_null() && row["create_request"].is_object()))
+        {
+            continue;
+        }
+        let child = children.entry(reference).or_insert_with(|| json!({"session_ref":reference}));
+        for field in ["native_session_id", "harness"] {
+            if let Some(value) = row[field].as_str().filter(|text| !text.is_empty()) {
+                child[field] = json!(value);
+            }
+        }
+        if let Some(remote) = row["remote"].as_bool() {
+            child["remote"] = json!(remote);
+        }
+    }
+    children.into_values().collect()
 }
 
 const LABEL_LIMIT: usize = 80;
@@ -381,6 +413,30 @@ mod tests {
             let output = execution_graph_input(GraphInput { id:"run", metadata:&metadata, result:&result, completed });
             assert_eq!(output["nodes"][0]["kind"], expected_kind);
             assert_eq!(output["nodes"][0]["status"], expected_status);
+        }
+    }
+
+    #[test]
+    fn child_sessions_are_exact_deduplicated_and_not_guest_output() {
+        let metadata = json!({
+            "dispatch": {
+                "early":{"session_ref":"session:a","created_child":true,"sent_prompt":"secret"},
+                "external":{"session_ref":"session:external","created_child":false},
+                "unconfirmed":{"created_child":true}
+            },
+            "leader":{"created_child":true,"session_ref":"session:leader","prompt":"secret"}
+        });
+        let result = json!({"dispatch":{
+            "continued":{"session_ref":"session:a","created_child":true,"native_session_id":"a","harness":"codex","remote":false},
+            "new":{"session_ref":"session:b","create_request":{},"remote":true}
+        }});
+        for (completed, expected) in [(false, json!([
+            {"session_ref":"session:a","native_session_id":"a","harness":"codex","remote":false},
+            {"session_ref":"session:b","remote":true},
+            {"session_ref":"session:leader"}
+        ])), (true, json!([{"session_ref":"session:a"}, {"session_ref":"session:leader"}]))] {
+            let graph = execution_graph_input(GraphInput { id:"run", metadata:&metadata, result:&result, completed });
+            assert_eq!(graph["child_sessions"], expected);
         }
     }
 
