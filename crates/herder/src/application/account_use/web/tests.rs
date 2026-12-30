@@ -154,3 +154,15 @@ fn duplicate_equal_usage_keeps_the_latest_timestamp_independent_of_input_order()
     assert_eq!(reversed.read_page(&[earlier, later], start, start + 1), Ok(false));
     assert_eq!(reversed.results["evt_1"].at, start + 1);
 }
+
+#[test]
+fn zero_result_output_is_retained_as_a_valid_sample() {
+    let start = 1_798_621_200_000;
+    let zero = evt(
+        "2026-12-30T09:00:00.000Z",
+        json!({"type":"result","usage":{"output_tokens":0}}),
+    );
+    let mut thread = Thread::new("chan_ABC".into(), start);
+    assert_eq!(thread.read_page(&[zero], start, start + 1), Ok(false));
+    assert_eq!(thread.results["evt_1"].output, 0);
+}
