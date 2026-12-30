@@ -314,7 +314,7 @@ export const listenUntil = (at: number) => (Math.floor(at / (10 * minute)) + 1) 
 export default async function main(args: Args = {}) {
   const from = await now(), until = args.listenMs === undefined ? listenUntil(from) : from + args.listenMs;
   const savedLease = await row<{ until: number }>(LISTENER);
-  if (savedLease?.value.until > from) return ["listener already running"];
+  if ((savedLease?.value.until ?? 0) > from) return ["listener already running"];
   let leaseRevision: number;
   try {
     leaseRevision = (await state.set(LISTENER, { until: from + minute }, { expectedRevision: savedLease?.revision ?? 0 })).revision;
