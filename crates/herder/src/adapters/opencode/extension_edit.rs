@@ -119,9 +119,26 @@ pub fn edit_skill_permission(
             if effective == Some(true) {
                 return Ok(None);
             }
-            permissions.append(input(
-                &serde_json::json!({"action":"skill","resource":name,"effect":"deny"}),
-            ));
+            let deny = input(&json!({"action":"skill","resource":name,"effect":"deny"}));
+            if permissions
+                .children()
+                .iter()
+                .any(|node| node.is_newline() || node.is_comment())
+                || permissions
+                    .elements()
+                    .last()
+                    .is_some_and(|node| node.trailing_comma().is_some())
+            {
+                permissions.append(deny);
+            } else {
+                // Inserting an object directly adds an array newline that CST
+                // removal leaves behind. Replace a compact slot instead.
+                permissions
+                    .append(CstInputValue::Null)
+                    .as_null_keyword()
+                    .and_then(|slot| slot.replace_with(deny))
+                    .ok_or(EditError::Unreadable)?;
+            }
         } else {
             if effective == Some(true) && exact_deny.is_none() {
                 return Err(EditError::PermissionRuleUnoverridable);

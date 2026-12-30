@@ -11,6 +11,9 @@ use serde_json::{json, Map, Value};
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike};
 
 const SERVERS: &str = "mcp_servers";
+const SKILL_DENY_MARKER: &str = " # agent-herder skill switch";
+const SKILL_FLAG_WAS_UNSET: &str = " # agent-herder skill switch: enabled was unset";
+const SKILL_FLAG_WAS_TRUE: &str = " # agent-herder skill switch: enabled was true";
 
 /// The server as Codex reads it, in the order it is written. A `{env:NAME}` reference
 /// becomes Codex's own way to take the value from the environment, so no token lands in the file.
@@ -189,6 +192,52 @@ pub fn skill_disabled(text: &str, name: &str) -> Result<bool, EditError> {
     }))
 }
 
+/// Restore a flag changed by the legacy editor, or lift a manual deny in place.
+pub(super) fn lift_skill_deny(table: &mut Table) -> bool {
+    let Some(value) = table.get_mut("enabled").and_then(Item::as_value_mut) else {
+        return false;
+    };
+    if value.as_bool() != Some(false) {
+        return false;
+    }
+    let mut decor = value.decor().clone();
+    if let Some(suffix) = decor.suffix().and_then(toml_edit::RawString::as_str) {
+        if suffix == SKILL_FLAG_WAS_UNSET {
+            table.remove("enabled");
+            return true;
+        }
+        if let Some(original) = suffix.strip_suffix(SKILL_FLAG_WAS_TRUE) {
+            decor.set_suffix(original.to_owned());
+        }
+    }
+    *value = true.into();
+    *value.decor_mut() = decor;
+    true
+}
+
+fn deny_skill_entry(table: &mut Table) -> Result<bool, EditError> {
+    let Some(item) = table.get_mut("enabled") else {
+        let mut flag = toml_edit::Value::from(false);
+        flag.decor_mut().set_suffix(SKILL_FLAG_WAS_UNSET);
+        table.insert("enabled", Item::Value(flag));
+        return Ok(true);
+    };
+    let flag = item.as_value_mut().ok_or(EditError::Unreadable)?;
+    if !flag.as_bool().ok_or(EditError::Unreadable)? {
+        return Ok(false);
+    }
+    // Keep the user's comment and remember just the flag we changed, not the table.
+    let mut decor = flag.decor().clone();
+    let suffix = decor
+        .suffix()
+        .and_then(toml_edit::RawString::as_str)
+        .unwrap_or_default();
+    decor.set_suffix(format!("{suffix}{SKILL_FLAG_WAS_TRUE}"));
+    *flag = false.into();
+    *flag.decor_mut() = decor;
+    Ok(true)
+}
+
 /// Switch several skills in the single Codex user config text.
 pub fn edit_skill_states(
     text: &str,
@@ -203,23 +252,38 @@ pub fn edit_skill_states(
         let Some(Item::ArrayOfTables(config)) = skills.get_mut("config") else {
             return Ok(None);
         };
-        let mut removed = false;
+        let mut changed = false;
         for index in (0..config.len()).rev() {
-            if let Some(table) = config.get(index)
-                && names.iter().any(|name| skill_matches(table, name))
-                && table.get("enabled").and_then(Item::as_bool) == Some(false)
+            let Some(table) = config.get_mut(index) else {
+                continue;
+            };
+            if !names.iter().any(|name| skill_matches(table, name))
+                || table.get("enabled").and_then(Item::as_bool) != Some(false)
+            {
+                continue;
+            }
+            if table.len() == 2
+                && table.get("name").and_then(Item::as_str).is_some()
+                && table.decor().suffix().and_then(toml_edit::RawString::as_str)
+                    == Some(SKILL_DENY_MARKER)
             {
                 config.remove(index);
-                removed = true;
+                changed = true;
+            } else {
+                changed |= lift_skill_deny(table);
             }
         }
-        if !removed {
+        if !changed {
             return Ok(None);
         }
         if config.is_empty() {
             skills.remove("config");
-            if skills.is_empty() {
-                document.as_table_mut().remove("skills");
+            if document
+                .get("skills")
+                .and_then(Item::as_table)
+                .is_some_and(|table| table.is_empty() && table.is_implicit())
+            {
+                document.remove("skills");
             }
         }
         return Ok(Some(document.to_string()));
@@ -229,7 +293,9 @@ pub fn edit_skill_states(
         Some(Item::Table(table)) => table,
         Some(_) => return Err(EditError::Unreadable),
         None => {
-            document.insert("skills", Item::Table(Table::new()));
+            let mut table = Table::new();
+            table.set_implicit(true);
+            document.insert("skills", Item::Table(table));
             document
                 .get_mut("skills")
                 .and_then(Item::as_table_mut)
@@ -250,17 +316,13 @@ pub fn edit_skill_states(
     let mut changed = false;
     for name in names {
         let mut found = false;
-        for table in config.iter_mut() {
-            if skill_matches(table, name) {
-                found = true;
-                if table.get("enabled").and_then(Item::as_bool) != Some(false) {
-                    table.insert("enabled", Item::Value(false.into()));
-                    changed = true;
-                }
-            }
+        for table in config.iter_mut().filter(|table| skill_matches(table, name)) {
+            found = true;
+            changed |= deny_skill_entry(table)?;
         }
         if !found {
             let mut table = Table::new();
+            table.decor_mut().set_suffix(SKILL_DENY_MARKER);
             table.insert("name", Item::Value(name.as_str().into()));
             table.insert("enabled", Item::Value(false.into()));
             config.push(table);

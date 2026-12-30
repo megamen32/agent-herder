@@ -1,5 +1,5 @@
 //! Path-specific skill denies leave a repository copy enabled.
-use super::{plan, FileHarness};
+use super::{codex_toml::lift_skill_deny, plan, FileHarness};
 use crate::{
     adapters::{
         ahap_contract::ExtensionReceipt,
@@ -182,15 +182,7 @@ fn render(text: &str, name: &str, rule: &Rule, patch: Patch<'_>) -> Result<Strin
             let rules = config_mut(&mut doc)?;
             for index in existing {
                 let item = rules.get_mut(index).expect("entry exists");
-                if let Some(value) = item.get_mut("enabled").and_then(Item::as_value_mut)
-                    && let toml_edit::Value::Boolean(flag) = value
-                    && !*flag.value()
-                {
-                    let decor = flag.decor().clone();
-                    *value = true.into();
-                    *value.decor_mut() = decor;
-                    changed = true;
-                }
+                changed |= lift_skill_deny(item);
             }
         }
         return Ok(if changed {

@@ -214,3 +214,20 @@ fn skill_switches_restore_codex_config_byte_for_byte() {
     let restored = edit_skill_states(&disabled, &names, true).unwrap().unwrap();
     assert_eq!(restored, original);
 }
+
+#[test]
+fn legacy_skill_switch_keeps_notes_and_a_manually_disabled_entry() {
+    let original = "[[skills.config]]\nname = 'note'\nenabled  =  true  # keep\n\n[[skills.config]]\nname = 'manual'\nenabled = false # keep too\n";
+    let note = ["note".to_owned(), "added".to_owned()];
+    let disabled = edit_skill_states(original, &note, false).unwrap().unwrap();
+    assert!(skill_disabled(&disabled, "note").unwrap());
+    assert!(skill_disabled(&disabled, "added").unwrap());
+    assert_eq!(edit_skill_states(&disabled, &note, false), Ok(None));
+    let restored = edit_skill_states(&disabled, &note, true).unwrap().unwrap();
+    assert_eq!(restored, original);
+
+    let manual = ["manual".to_owned()];
+    let enabled = edit_skill_states(&restored, &manual, true).unwrap().unwrap();
+    assert_eq!(enabled, original.replace("false # keep too", "true # keep too"));
+    assert_eq!(edit_skill_states(&enabled, &manual, true), Ok(None));
+}

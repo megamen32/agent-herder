@@ -50,7 +50,12 @@ pub struct Store {
 
 impl Store {
     pub fn new(home: &Path, global_config: &Path) -> Self {
-        let id = hex(&Sha256::digest(global_config.as_os_str().as_encoded_bytes()));
+        Self::for_scope(home, global_config, global_config)
+    }
+
+    /// Keep a stable journal when the harness can select another config filename.
+    pub fn for_scope(home: &Path, scope: &Path, global_config: &Path) -> Self {
+        let id = hex(&Sha256::digest(scope.as_os_str().as_encoded_bytes()));
         Self {
             path: home
                 .join(".local/state/agent-herder/skill-scope-v2")

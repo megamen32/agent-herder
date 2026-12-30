@@ -54,8 +54,8 @@ impl Settings {
         config_file(&self.folder, false)
     }
 
-    fn store(&self) -> Store {
-        Store::new(&self.home, &self.folder)
+    fn store(&self, global: &Path) -> Store {
+        Store::for_scope(&self.home, &self.folder, global)
     }
 
     fn switch(&self, change: &ExtensionChange) -> Result<Option<ExtensionReceipt>> {
@@ -70,19 +70,20 @@ impl Settings {
             })
             .transpose()?;
         let off = change.change == ExtensionAction::Disable;
-        self.store()
+        let global = self.global();
+        self.store(&global)
             .switch(
                 &change.name,
                 project.as_deref(),
                 off,
                 || {
-                    let mut rules = BTreeMap::from([(self.global(), Rule::DenyName)]);
+                    let mut rules = BTreeMap::from([(global.clone(), Rule::DenyName)]);
                     if let Some(project) = &project {
                         let config = config_file(project, true);
                         if rules.contains_key(&config)
                             || (config.is_file()
                                 && fs::canonicalize(&config).ok()
-                                    == fs::canonicalize(self.global()).ok())
+                                    == fs::canonicalize(&global).ok())
                         {
                             return Err("project_config_overlaps_global_config");
                         }
@@ -194,7 +195,7 @@ pub(super) async fn annotate(config: &Value, mut rows: Vec<Extension>) -> Vec<Ex
     tokio::task::spawn_blocking(move || {
         settings.read_shared(&mut rows, &config);
         // The native inventory still works if the local journal cannot be read.
-        let _ = settings.store().annotate(&mut rows);
+        let _ = settings.store(&settings.global()).annotate(&mut rows);
         rows
     })
     .await
