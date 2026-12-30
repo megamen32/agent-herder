@@ -293,12 +293,15 @@ pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Ve
 /// From this share of its 5-hour window used an account is kept for the owner's own chats.
 const OWNERS_RESERVE: f64 = 70.;
 
-/// Where a subscription stands (`pick::Standing`). All that are past the mark
-/// of the time are equal: among them the owner's order decides.
-fn standing(limit: &serde_json::Value, now: i64) -> pick::Standing {
+/// Where a subscription stands (`pick::Standing`) after an item that costs
+/// `item` percent of a plan of size 1. Without the cost or the size: as it is now.
+fn standing(limit: &serde_json::Value, item: Option<f64>, plan: Option<f64>, now: i64) -> pick::Standing {
     use crate::domain::limit_period::behind;
-    let Some(left) = limit["remainingPercent"].as_f64() else { return (false, false, true, 0) };
-    if left <= 0. { return (true, false, false, 0); }
+    let thousandths = |value: f64| (value * 1000.).round() as i64;
+    let size = ["weekSize", "windowSize"].iter().find_map(|field| limit[field].as_f64()).filter(|size| *size > 0.);
+    let large = -thousandths(size.or(plan).unwrap_or(0.));
+    let Some(left) = limit["remainingPercent"].as_f64() else { return (false, false, true, 0, large) };
+    if left <= 0. { return (true, false, false, 0, large); }
     let kept = limit["sessionUsed"].as_f64().is_some_and(|used| used >= OWNERS_RESERVE)
         && limit["sessionReset"].as_i64().is_none_or(|reset| reset > now);
     let used = |left: f64, size: &serde_json::Value| 100. - left / size.as_f64().unwrap_or(1.).max(f64::MIN_POSITIVE);
@@ -306,12 +309,23 @@ fn standing(limit: &serde_json::Value, now: i64) -> pick::Standing {
         Some(week) => behind(used(week, &limit["weekSize"]), limit["weekReset"].as_i64(), super::limit_board::week_period(limit), now),
         None => behind(used(left, &limit["windowSize"]), limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), now),
     };
-    (false, kept, lag.is_none(), -(lag.unwrap_or(0.).max(0.) * 1000.).round() as i64)
+    let cost = item.zip(size).map_or(0., |(item, size)| item / size);
+    (false, kept, lag.is_none(), thousandths(lag.map_or(0., |lag| cost - lag)), large)
 }
 
 /// Sort only a working copy. Saving settings must retain the owner's tie order.
-pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) -> WorkerModels {
-    models.standings = variants(&models).map(|(_, id)| { let at = standing(&limits[&id], now); (id, at) }).collect();
+/// `plan` is the size of an account's plan by its name and a model id.
+pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64, plan: impl Fn(&str, &str) -> Option<f64>) -> WorkerModels {
+    models.standings = models.places.values().filter_map(|place| place.model.as_deref()).flat_map(|model| {
+        let ids = pick::every(&models, model);
+        // One model costs the same on every account; a plan of another size only feels it differently.
+        let item = ids.iter().find_map(|id| Some(limits[id]["itemPercent"].as_f64()? * limits[id]["weekSize"].as_f64()?));
+        ids.into_iter().map(|id| {
+            let alias = pick::named(&models, &id).or_else(|| pick::plain(&models, id.split('/').next()?));
+            let at = standing(&limits[&id], item, alias.and_then(|alias| plan(alias, &id)), now);
+            (id, at)
+        }).collect::<Vec<_>>()
+    }).collect();
     let sorted = |sizes: &Lists, topic: &str| {
         let mut sizes = sizes.clone();
         for level in sizes.values_mut().flatten() {
@@ -463,7 +477,7 @@ mod tests {
         assert_eq!(variants(&set).count(), 3);
         let limits = json!({"p/m":{"remainingPercent":90,"resetAt":10},"q/m":{"remainingPercent":50,"resetAt":10},
             "p/side/m":{"remainingPercent":0,"resetAt":10}});
-        let set = ranked(set, &limits, 0);
+        let set = ranked(set, &limits, 0, |_, _| None);
         for (topic, expected) in [("app", ["B", "A"]), ("usual", ["A", "B"])] {
             assert_eq!(for_item(&set, topic, Size::S), expected);
         }
@@ -503,7 +517,7 @@ mod tests {
             // Both 10 points behind, with different speeds: the owner's order.
             ("tie", json!({"claude":week(0.5, 40., 1.),"gpt":week(0.25, 15., 1.)}), ["Astra","Opus","Other"]),
         ] {
-            let ordered = ranked(set.clone(), &limits, NOW);
+            let ordered = ranked(set.clone(), &limits, NOW, |_, _| None);
             assert_eq!(for_item(&ordered, "p", Size::L), ["first",order[0],order[1],order[2],"last"], "{case}");
         }
     }

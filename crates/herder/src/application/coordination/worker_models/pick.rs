@@ -4,12 +4,13 @@
 
 use super::{Place, WorkerModels, allowed};
 
-/// Where a subscription stands, the smaller first: used up, a 5-hour window
-/// kept for the owner, unknown figures, and how far use lags behind the mark
-/// of the time (thousandths of a point, negative).
-pub type Standing = (bool, bool, bool, i64);
+/// Where a subscription would stand after one more item, the smaller first:
+/// used up, a 5-hour window kept for the owner, unknown figures, how far it
+/// would be past the mark of the time (thousandths of a point, negative before
+/// the mark), and the size of its plan (thousandths, negative).
+pub type Standing = (bool, bool, bool, i64, i64);
 
-const UNKNOWN: Standing = (false, false, true, 0);
+const UNKNOWN: Standing = (false, false, true, 0, 0);
 
 /// The account that plain ids of this provider use, by its name.
 pub fn plain<'a>(models: &'a WorkerModels, provider: &str) -> Option<&'a str> {
@@ -37,13 +38,20 @@ pub fn others<'a>(models: &'a WorkerModels, model: &'a str) -> impl Iterator<Ite
     models.accounts.keys().filter_map(move |alias| Some((alias.as_str(), on(models, alias, model)?)))
 }
 
+/// The model on every account, the usual one first, from any of its ids.
+pub fn every(models: &WorkerModels, model: &str) -> Vec<String> {
+    let usual = named(models, model).map_or(model.to_owned(), |alias| model.replacen(&format!("/{alias}/"), "/", 1));
+    let others: Vec<_> = others(models, &usual).map(|(_, id)| id).collect();
+    std::iter::once(usual).chain(others).collect()
+}
+
 /// The place on every account this project takes: first the one furthest behind
-/// its mark, among equals the usual one. The next is there for a used-up limit.
+/// its mark after the item, among equals the larger plan. The next is there for a used-up limit.
 pub(super) fn accounts(models: &WorkerModels, topic: &str, place: &Place) -> Vec<Place> {
     let Some(model) = place.model.as_deref() else {
         return allowed::takes(models, topic, &place.instance, None).then(|| place.clone()).into_iter().collect();
     };
-    let mut ids: Vec<_> = std::iter::once(model.to_owned()).chain(others(models, model).map(|(_, id)| id))
+    let mut ids: Vec<_> = every(models, model).into_iter()
         .filter(|id| allowed::takes(models, topic, &place.instance, Some(id)))
         .collect();
     ids.sort_by_key(|id| standing(models, id));
@@ -54,10 +62,14 @@ pub(super) fn standing(models: &WorkerModels, model: &str) -> Standing {
     models.standings.get(model).copied().unwrap_or(UNKNOWN)
 }
 
-/// Where the place of a name stands in this project, by the account it would take.
-pub(super) fn standing_of(models: &WorkerModels, topic: &str, name: &str) -> Standing {
+/// Where the place of a name stands in this project, by the account it would
+/// take. All that are past the mark are equal: there the owner's order of the
+/// names decides, which accounts do not have.
+pub(super) fn standing_of(models: &WorkerModels, topic: &str, name: &str) -> (bool, bool, bool, i64) {
+    let (used_up, kept, unknown, past, _) =
     models.places.get(name).and_then(|place| accounts(models, topic, place).into_iter().next())
-        .and_then(|place| Some(standing(models, place.model.as_deref()?))).unwrap_or(UNKNOWN)
+        .and_then(|place| Some(standing(models, place.model.as_deref()?))).unwrap_or(UNKNOWN);
+    (used_up, kept, unknown, past.min(0))
 }
 
 #[cfg(test)]
@@ -84,6 +96,9 @@ mod tests {
         assert_eq!((plain(&set, "pool"), plain(&set, "zai")), (Some("side"), None));
         assert_eq!(others(&set, "pool/g").collect::<Vec<_>>(), [("main", "pool/main/g".to_owned())]);
         assert_eq!(others(&set, "pool/main/g").count() + others(&set, "zai/z").count(), 0);
+        for model in ["pool/g", "pool/main/g"] {
+            assert_eq!(every(&set, model), ["pool/g", "pool/main/g"], "{model}");
+        }
         for (model, expected) in [("pool/main/g", Some("main")), ("pool/g", None), ("other/main/g", None), ("pool/x/g", None)] {
             assert_eq!(named(&set, model), expected, "{model}");
         }
@@ -102,22 +117,35 @@ mod tests {
         }
     }
 
+    /// `gone` and `used` in percent of the week, `size` of the plan, `item` the share an item takes of it.
+    fn week(gone: i64, used: f64, size: f64, item: Option<f64>) -> serde_json::Value {
+        json!({"remainingPercent": 100. - used, "weekLeft": (100. - used) * size, "weekSize": size, "weekPeriodSeconds": 604_800,
+            "weekReset": 604_800 - gone * 6048, "itemPercent": item})
+    }
+
     #[test]
-    fn the_account_furthest_behind_its_mark_goes_first() {
-        let week = |gone: i64, used: i64| json!({"remainingPercent": 100 - used, "resetAt": 604_800 - gone * 6048, "periodSeconds": 604_800});
-        for (main, side, usual) in [
-            (week(50, 20), week(50, 40), "pool/main/g"),
-            (week(50, 40), week(50, 20), "pool/g"),
-            // Both are past the mark: the usual one, however far.
-            (week(10, 20), week(10, 60), "pool/g"),
-            (week(50, 20), week(10, 20), "pool/main/g"),
-            (week(50, 20), json!(null), "pool/main/g"),
-            (week(50, 20), json!({"remainingPercent": 0}), "pool/main/g"),
+    fn the_account_that_ends_up_least_past_its_mark_goes_first() {
+        let null = json!(null);
+        for (case, main, side, usual) in [
+            ("behind", week(50, 20., 1., None), week(50, 40., 1., None), "pool/main/g"),
+            ("behind, the other way", week(50, 40., 1., None), week(50, 20., 1., None), "pool/g"),
+            ("equal: the item moves the large plan less", week(50, 40., 20., Some(0.25)), week(50, 40., 5., Some(1.)), "pool/main/g"),
+            ("equal, the large plan is the usual one", week(50, 40., 5., Some(1.)), week(50, 40., 20., Some(0.25)), "pool/g"),
+            ("the cost decides", week(50, 40.5, 20., Some(0.25)), week(50, 40., 5., Some(1.)), "pool/main/g"),
+            ("the cost is measured on one account only", week(50, 40.5, 20., None), week(50, 40., 5., Some(1.)), "pool/main/g"),
+            ("the small plan is far behind", week(50, 45., 20., Some(0.25)), week(50, 10., 5., Some(1.)), "pool/g"),
+            ("both past the mark", week(10, 20., 20., Some(0.25)), week(10, 20., 5., Some(1.)), "pool/main/g"),
+            ("both past, the small one less", week(10, 60., 20., Some(0.25)), week(10, 20., 5., Some(1.)), "pool/g"),
+            ("no cost known: the larger plan", week(50, 40., 20., None), week(50, 40., 5., None), "pool/main/g"),
+            ("one unknown", week(50, 20., 1., None), null.clone(), "pool/main/g"),
+            ("one used up", week(50, 20., 1., None), json!({"remainingPercent": 0}), "pool/main/g"),
+            ("nothing known: the plan of the settings", null.clone(), null, "pool/main/g"),
         ] {
             let mut set = models(json!({"exceptAccounts": ["gpt/main"]}));
             set.projects.insert("free".into(), Project::default());
-            let set = ranked(set, &json!({"pool/g": side, "pool/main/g": main}), 0);
-            assert_eq!(route(&set, "free")[0], usual, "{main} {side}");
+            let size = |alias: &str, _: &str| Some(if alias == "main" { 20. } else { 5. });
+            let set = ranked(set, &json!({"pool/g": side, "pool/main/g": main}), 0, size);
+            assert_eq!(route(&set, "free")[0], usual, "{case}");
             assert_eq!(route(&set, "app")[0], "pool/g", "a rule wins over the limits");
         }
     }

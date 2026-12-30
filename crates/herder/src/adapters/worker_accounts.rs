@@ -106,7 +106,7 @@ fn hidden(models: &WorkerModels, topic: &str, config: &Value) -> Option<Value> {
         }
     }
     if let Some(usual) = config["model"].as_str().filter(|model| refused(model))
-        && let Some((_, other)) = pick::others(models, usual).find(|(_, id)| !refused(id))
+        && let Some(other) = pick::every(models, usual).into_iter().find(|id| !refused(id))
     {
         tree["model"] = json!(other);
     }
@@ -539,6 +539,15 @@ mod tests {
 
         assert!(sync(&global, &models, &Value::Null).is_none());
         assert_eq!(value(&folder.join(LOCAL)), json!({"model":"p/b/g","providers":{"p":{"models":{"g":{"disabled":true}}}}}));
+    }
+
+    #[test]
+    fn a_refused_default_model_moves_to_an_account_the_project_takes() {
+        for (usual, refused, expected) in [("p/b/g", "x/b", json!("p/g")), ("p/g", "x/a", json!("p/b/g")), ("p/g", "x/b", json!(null)), ("q/g", "x/a", json!(null))] {
+            let models = two("app", Path::new("/w"), json!({"exceptAccounts":[refused]}));
+            let config = json!({"model":usual,"providers":{"p":{"models":{"g":{},"b/g":{}}}}});
+            assert_eq!(hidden(&models, "app", &config).unwrap()["model"], expected, "{usual} {refused}");
+        }
     }
 
     #[test]
