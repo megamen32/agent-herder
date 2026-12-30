@@ -299,4 +299,18 @@ test("rendered legacy untitled task and question keep their prior labels", () =>
   assert.deepEqual(visible(render.line(ordinary, "t")), ["legacy-id", "t", "Old worker text"]);
   const question = { id: "legacy-question", topic: "t", what: "Old worker text", age: "1 ч", question: "Продолжать?", options: ["Да", "Нет"] };
   assert.deepEqual(visible(render.decide(question)), ["Продолжать?", "t · legacy-question · ждёт 1 ч"]);
+
+test("a finished PR awaiting merge is not stuck; deferral names its author, not its assignee", () => {
+  const pr = "https://github.com/o/r/pull/42";
+  const waiting = task("pr", { state: "blocked", size: "S", pullWait: { url: pr, stage: "merge" } });
+  const seen = page.view([waiting], [], [], [], now, "");
+  assert.equal(tree.statusOf(waiting), "ждёт слияния PR");
+  assert.deepEqual(seen.stuck, []);
+  assert.equal(seen.queue[0].pr, pr);
+  for (const [by, label] of [["owner", "владелец"], ["herder", "пастух"], ["planner", "агент planner"]]) {
+    const off = task("off", { standing: "later", due: "2027-01-06", deferredBy: by, assignee: "worker" });
+    assert.equal(tree.statusOf(off), `отложено до 06.01 · отложил ${label}`);
+  }
+});
+
 });
