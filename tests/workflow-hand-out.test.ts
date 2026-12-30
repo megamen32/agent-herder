@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { advance, deadRunNote, parts } from "../crates/herder/workflows/hand-out.js";
+import main, { advance, deadRunNote, parts, quotaAnswer } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
@@ -183,7 +183,7 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
     return { heldBy: heldBy ?? null };
   });
   vi.stubGlobal("ask", async (prompt: string, options: any) => {
-    asked.push({ prompt, route: options.route });
+    asked.push({ prompt, route: options.route, releaseLongQuota: options.releaseLongQuota });
     const answer = answers.shift();
     if (answer instanceof Error) throw answer;
     return answer;
@@ -323,6 +323,42 @@ test("a start the node kept refusing as busy goes back to the list, a merely uns
   expect((await run(["a"], [busy])).sets[1].answer.outcome).toBe("unsent");
   const unreachable = Object.assign(new Error("workflow child instance is unreachable"), { unsent: true });
   expect((await run(["a"], [unreachable])).sets[1].answer.outcome).toBe("lost");
+});
+
+const until = Date.parse("2027-01-05T02:06:22.000Z");
+test.each([
+  [{ resetsAt: until }, [{ model: "opus" }, { members: ["dot"] }, { model: "glm" }], undefined, { outcome: "quota", result: "opus, glm", until }],
+  [{ resetsAt: until }, [{ members: ["dot"] }], undefined, { outcome: "quota", result: "the configured route", until }],
+  [{ resetsAt: until }, [{ model: "glm" }], { result: "half" }, { outcome: "quota", result: "glm. Work was begun: half", until }],
+  [{ resetsAt: until }, [{ model: "glm" }], done, { outcome: "quota", result: `glm. Work was begun: pushed Its PR is open, go on with it: ${pr}`, until }],
+  [{ resetsAt: "2027-01-05" }, [], undefined, undefined],
+  [{ resetsAt: 1.5 }, [], undefined, undefined],
+  [{ resetsAt: 2 ** 60 }, [], undefined, undefined],
+  [new Error("usage limit"), [], undefined, undefined],
+  [undefined, [], undefined, undefined],
+])("the quota answer for %j on %j after %j", (error, route, before, expected) => expect(quotaAnswer(error, route, before)).toEqual(expected));
+
+test("a long quota wait is an answer, so herder checks who holds the item", async () => {
+  const { result, sets } = await run(["a"], [Object.assign(new Error("quota"), { resetsAt: until })]);
+  expect(result).toEqual([{ id: "a", outcome: "quota" }]);
+  expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "quota", result: "glm", again: 0, until } });
+});
+
+// Any change of a branch counts as its planner's decision, so a planner waits for the reset inside its run.
+test.each([[false, true], [true, false]])("planner %s: a long quota wait gives the item back: %s", async (planner, releases) => {
+  const { asked } = await run(["a"], [{ outcome: "done", result: "ok" }], undefined, [], {}, { planner });
+  expect(asked[0].releaseLongQuota).toBe(releases);
+});
+
+test("a repair that meets the limit keeps the PR for the next worker", async () => {
+  const { answer } = await follow([bad], [done, Object.assign(new Error("quota"), { resetsAt: until })]);
+  expect(answer).toMatchObject({ outcome: "quota", until, result: expect.stringContaining(pr) });
+});
+
+test("without the engine reset field a quota-looking error follows the normal lost path", async () => {
+  const { result, sets } = await run(["a"], [new Error("weekly usage limit")]);
+  expect(result).toEqual([{ id: "a", outcome: "lost" }]);
+  expect(sets[1].answer.outcome).toBe("lost");
 });
 
 test("an item somebody took meanwhile is left alone", async () => {
