@@ -57,6 +57,40 @@ and how many are refused, with the reason for each kind of refusal, for
 example "no text in the word index yet". `activationProblem` names why an
 existing activation file is not used.
 
+## Bounded registration metadata pages
+
+The private metadata pager implements exclusive native-session-ID keyset
+paging within one pinned owner read transaction, using the existing immutable
+unique binding key. The owner/node/instance/generation predicates remain in
+every query; the existing membership proofs are loaded once, and the same
+workspace exclusion check applies to proved members. Each page examines at
+most 2048 candidates plus one lookahead. Continuation belongs to the exact
+pager, advances from the last examined candidate even when no member passes,
+and refuses missing or mismatched cursors. The end of a snapshot is not a
+claim of complete corpus coverage.
+
+The private sweep driver has hard limits of four pages and four times the
+2048-plus-lookahead candidate row bound. It reserves a lookahead before every
+query, counts returned candidate rows including that witness, separately
+counts member/project-qualified metadata, and distinguishes snapshot tail,
+page-budget exhaustion, candidate-budget exhaustion and unavailable/missing
+continuation. Candidate counts are not visible or indexed-session counts;
+a snapshot tail is not complete corpus coverage.
+
+The same private pager also supports exact metadata lookup by the immutable
+native-session ID key. It uses indexed equality rather than another candidate
+page, reuses the already-loaded membership proofs and workspace exclusions,
+and checks the reverse immutable binding before returning the declared
+project. Missing/unproved keys are not matches; ambiguous or malformed
+identity refuses. This result is metadata only and has no corpus revision
+witness; it is not a SourcePermit or a replacement for fresh Writer::resolve.
+
+This component does not change background indexing, lexical/search scope or
+source permits. Beyond-page metadata must not become searchable until the
+existing exact registration/address and revision checks can be preserved on
+both discovery and fresh content-read/mutation paths. No transcript is read
+by the pager.
+
 ## Model and mutation receipts
 
 Use only the shared canonical HTTPS embedding endpoint (loopback HTTP is for
@@ -103,3 +137,19 @@ payload, `HERDER_QDRANT_QWEN1024_CANARY=1`,
 `HERDER_QDRANT_CANARY_COLLECTION=agent_herder_sessions_v1_qwen1024_v1`, and the
 new session ID `herder-qdrant-gateway-canary-qwen1024-v1`. Do not run any live
 canary merely because mocked CLI fixtures pass.
+
+Private exact-key candidate preparation binds the pinned registration owner, generation, harness, address and project. Its identity comparison with a freshly resolved record is metadata-only, never a proof of the protected owner profile or revision. Beyond-page candidates stay pending; the existing bounded resolver may still deny them. No indexing call site or SourcePermit construction is changed.
+
+The isolated exact-key test path re-opens the existing protected owner profile, matches its expected owner/instance/generation/database/gate, pins the read-only authority store, repeats exact candidate proofs and checks the real registry binding plus current word-index schema/revision. The fictional observation fixture is revision metadata only, not a permit; no production call site selects the exact path.
+
+The bounded production resolver and the isolated exact-key test alternative now share the same private request, pinned owner store, canonical binding, schema/revision and project validation helpers. The exact alternative is compiled only under cfg(test); the production candidate selection, callback and permit construction remain bounded and unchanged in behavior.
+
+Both resolver strategies run through one protected profile/store opening, canonical validation, revision-before-callback routine and the original single Record assembly. Exact-key selection is test-only and additionally requires the expected owner evidence and identical pending candidate; the production wrapper always selects bounded mode. Fictional fixtures prove missing/invalid profile and revision refusal before callback in either mode, not a successful protected exact read.
+
+The word-index revision is opaque (random identifier; no change timestamp). A private monotonic observation predicate can defer an already-due candidate until the same exact owner/registration/revision witness is observed for ten minutes. Turnover, identity change or clock rewind resets its window; missing revision and actual timestamp retain the existing policies. Waiting must not be reported as indexed/current, retention must be bounded, and fresh authorization/revision checks remain mandatory.
+
+Private process-local quiet observation retention is capped at 8192 exact scoped candidates, expires 30 minutes after last observation, and evicts oldest-first with an exact-key tie break. Clock rewind or restart resets evidence, and eviction never makes a candidate current or indexed. Waiting, observed eligibility, missing revision, existing timestamp and unknown remain distinct.
+
+The serial worker now applies bounded quiet retention only to due opaque revisions before fresh authorization or body reads. Waiting is recorded in existing waiting coverage (not indexed/current), and the scheduled exact scoped digest must still match the fresh permit witness before the existing checkpoint/body-read boundary. Actual timestamp and no-revision daily policies remain; worker lock release resets observations. The sweep-complete flag still describes the owner traversal, not completed indexing. No deployment is implied.
+
+Truncated registry coverage and quiet waiting are independent observations. A bounded candidate limit is recorded even if membership filters every returned candidate; unexamined registrations are not counted as visible, indexed, refused or waiting sessions. A known due revision waiting for stability contributes only to existing waiting counts. Completing the bounded sweep does not prove complete corpus coverage or that waiting revisions are indexed. The status UI can show both warnings independently and accepts older responses without the optional truncated-profile field.
