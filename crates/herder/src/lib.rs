@@ -87,6 +87,7 @@ pub mod adapters {
         pub mod extensions;
         pub mod read;
         mod recovery_quota;
+        pub mod start_retry;
         pub mod watchdog;
     }
     pub mod chatgpt;
