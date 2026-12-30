@@ -51,7 +51,7 @@ impl State {
 }
 impl AhapClient {
     fn replace_state(&self, state: &mut State, deadline: Instant) -> Result<(), AhapError> {
-        state.timeout_reaped = false;
+        // The dead runner's flags stay until the new one is in: a start that fails leaves the next call free to try again.
         // The runner in place now: a swap may have changed it since this client was opened.
         let live = self.live();
         let remaining=deadline.saturating_duration_since(Instant::now());
