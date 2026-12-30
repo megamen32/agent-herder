@@ -59,6 +59,13 @@ pub enum TimerTrigger {
 
 pub use workflows_core::store_model::{WorkflowResourceTrigger, WorkflowTrigger};
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowRunView {
+    Summary,
+    Verdict,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Workflow {
@@ -137,6 +144,16 @@ pub enum Workflow {
         name: Option<String>,
         state: Option<String>,
         limit: Option<u64>,
+        /// Include only runs updated at or after this Unix time in milliseconds.
+        updated_since_ms: Option<u64>,
+        /// Include only runs updated at or before this Unix time in milliseconds.
+        updated_until_ms: Option<u64>,
+        /// Include only runs created at or after this Unix time in milliseconds.
+        created_since_ms: Option<u64>,
+        /// Order by creation rather than by last update.
+        newest_by_creation: Option<bool>,
+        /// Omitted: the regular run view; summary omits bodies and verdict adds only result.check.
+        view: Option<WorkflowRunView>,
     },
     Automations {
         instance_ref: Option<String>,
