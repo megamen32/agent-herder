@@ -3,6 +3,72 @@ use super::*;
 use workflows_core::journal::step_journal_value;
 
 impl WorkflowApplication {
+    async fn goal_list_for_cut(&self, run_id: &str, call: &PendingCall) -> Option<Value> {
+        let topic = call.args["args"]["topic"].as_str()?;
+        let id = call.args["args"]["id"].as_str()?;
+        let read = PendingCall {
+            key: format!("{}:goal_list_recovery", call.key),
+            kind: "herder".into(),
+            args: json!({"tool":"goal_list","args":{"topic":topic,"id":id}}),
+            issued_rev: call.issued_rev,
+        };
+        self.execute_immediate(run_id, &read)
+            .await
+            .ok()
+            .and_then(|value| value.get("item").cloned())
+    }
+
+    async fn capture_goal_set_before(&self, run_id: &str, pending: &mut [PendingCall]) {
+        for call in pending.iter_mut().filter(|call| {
+            call.kind == "herder"
+                && call.args["tool"] == "goal_set"
+                && call.args["args"]["id"].is_string()
+                && !call.args["args"].get(cut_call::GOAL_SET_BEFORE).is_some()
+        }) {
+            if let Some(before) = self.goal_list_for_cut(run_id, call).await {
+                call.args["args"][cut_call::GOAL_SET_BEFORE] = before;
+            }
+        }
+    }
+
+    async fn reconcile_goal_sets(
+        &self,
+        journal: &mut Journal,
+        pending: &[PendingCall],
+        _events: &[Value],
+    ) {
+        for call in pending.iter().filter(|call| {
+            call.kind == "herder"
+                && call.args["tool"] == "goal_set"
+                && call.args["args"]["id"].is_string()
+        }) {
+            if !journal
+                .get(&call.key)
+                .is_some_and(unconfirmed_external_effect)
+            {
+                continue;
+            }
+            let Some(current) = self.goal_list_for_cut("goal-set-recovery", call).await else {
+                continue;
+            };
+            let decision = cut_call::goal_set_after_cut(&call.args["args"], &current);
+            journal.remove(&call.key);
+            if decision == cut_call::GoalSetAfterCut::NewerChange {
+                eprintln!("goal_set cut kept a newer change: {}", call.key);
+            }
+            stamp_journal(
+                journal,
+                call,
+                JournalValue::Ok {
+                    ok: true,
+                    value: current,
+                    rev: 0,
+                    issued_rev: 0,
+                },
+            );
+        }
+    }
+
     pub(super) async fn advance_with_cursor(
         &self,
         id: String,
@@ -25,9 +91,16 @@ impl WorkflowApplication {
             .cloned()
             .unwrap_or_default();
         // An intent without an answer is a call that a stop of herder cut.
-        if let Some(pending) = stored.as_ref().and_then(|job| job.result.as_ref())
-            .and_then(|result| serde_json::from_value::<Vec<PendingCall>>(result["pending"].clone()).ok())
+        if let Some(mut pending) = stored
+            .as_ref()
+            .and_then(|job| job.result.as_ref())
+            .and_then(|result| {
+                serde_json::from_value::<Vec<PendingCall>>(result["pending"].clone()).ok()
+            })
         {
+            self.capture_goal_set_before(&id, &mut pending).await;
+            self.reconcile_goal_sets(&mut journal, &pending, &events)
+                .await;
             cut_call::reopen(&mut journal, &pending, stable_exec_order);
         }
         let args = stored
@@ -109,9 +182,9 @@ impl WorkflowApplication {
                 )
             })
             .await;
-            let Some((step, elapsed)) =
-                dispatch_decide::ended_step(joined.map_err(|error| (error.is_cancelled(), error.to_string())))
-            else {
+            let Some((step, elapsed)) = dispatch_decide::ended_step(
+                joined.map_err(|error| (error.is_cancelled(), error.to_string())),
+            ) else {
                 return;
             };
             let _ = self.jobs.update(&id, |job| {
@@ -157,15 +230,33 @@ impl WorkflowApplication {
                     self.record(&id, JobState::Failed, Some(error), None, metadata);
                     return;
                 }
-                StepResult::Suspended(pending) => {
-                    if stored.as_ref().and_then(|job| job.result.as_ref()).is_some_and(|saved| {
-                        resume_dispatch_guard::positional_call_requires_reconciliation(saved, &pending)
-                    }) {
+                StepResult::Suspended(mut pending) => {
+                    self.capture_goal_set_before(&id, &mut pending).await;
+                    if stored
+                        .as_ref()
+                        .and_then(|job| job.result.as_ref())
+                        .is_some_and(|saved| {
+                            resume_dispatch_guard::positional_call_requires_reconciliation(
+                                saved, &pending,
+                            )
+                        })
+                    {
                         let (_, metadata) = self.snapshot(
-                            &id, &source, &journal, &events, &args, None, completion_cursor,
+                            &id,
+                            &source,
+                            &journal,
+                            &events,
+                            &args,
+                            None,
+                            completion_cursor,
                         );
-                        self.record(&id, JobState::Failed,
-                            Some("workflow_resume_requires_reconciliation".into()), None, metadata);
+                        self.record(
+                            &id,
+                            JobState::Failed,
+                            Some("workflow_resume_requires_reconciliation".into()),
+                            None,
+                            metadata,
+                        );
                         return;
                     }
                     if let Some(kind) = pending
@@ -202,7 +293,10 @@ impl WorkflowApplication {
                             Dispatch::Decide => {
                                 // Old saved recipes can still resume with a pending decision.
                                 let entry = JournalValue::Err {
-                                    ok: false, error: "unknown decision".into(), rev: 0, issued_rev: 0,
+                                    ok: false,
+                                    error: "unknown decision".into(),
+                                    rev: 0,
+                                    issued_rev: 0,
                                 };
                                 stamp_journal(&mut journal, call, entry);
                                 changed = true;

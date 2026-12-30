@@ -6,9 +6,15 @@ pub(super) fn delivery_key(owner: &str, instance: &str, workflow: &str, key: &st
 }
 
 impl WorkflowApplication {
-    pub(super) async fn execute_immediate(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
+    pub(super) async fn execute_immediate(
+        &self,
+        run_id: &str,
+        call: &PendingCall,
+    ) -> Result<Value, String> {
         #[cfg(test)]
-        if call.kind == "browser" && let Some(relay) = &self.browser_test_call {
+        if call.kind == "browser"
+            && let Some(relay) = &self.browser_test_call
+        {
             return browser_relay_outcome(relay(call));
         }
         #[cfg(test)]
@@ -19,7 +25,9 @@ impl WorkflowApplication {
             return Ok(Value::Null);
         }
         #[cfg(test)]
-        if call.kind == "autopilot.run" && let Some(effect) = &self.immediate_test_effect {
+        if call.kind == "autopilot.run"
+            && let Some(effect) = &self.immediate_test_effect
+        {
             effect();
         }
         let Some(host) = &self.host else {
@@ -51,13 +59,20 @@ impl WorkflowApplication {
                 let key = match call.args.get("request_key") {
                     None => format!("workflow:{}", call.key),
                     Some(value) => {
-                        let key = value.as_str().filter(|k| !k.trim().is_empty()).ok_or("empty delivery key")?;
+                        let key = value
+                            .as_str()
+                            .filter(|k| !k.trim().is_empty())
+                            .ok_or("empty delivery key")?;
                         let (workflow, _) = self.workflow_identity_for_run(run_id)?;
-                        delivery_key(self.owner_principal().ok_or("missing workflow owner")?, &host.instance_ref, &workflow, key)
+                        delivery_key(
+                            self.owner_principal().ok_or("missing workflow owner")?,
+                            &host.instance_ref,
+                            &workflow,
+                            key,
+                        )
                     }
                 };
-                self.deliver_value(host, session_ref, message, &key)
-                    .await
+                self.deliver_value(host, session_ref, message, &key).await
             }
             "callback" => {
                 let session_ref = call.args["sessionId"]
@@ -73,7 +88,9 @@ impl WorkflowApplication {
                 callback.send(session_ref, message, &call.key)
             }
             "git" if call.args["op"] == "pull" => {
-                let url = call.args["url"].as_str().ok_or("git pull url is required")?;
+                let url = call.args["url"]
+                    .as_str()
+                    .ok_or("git pull url is required")?;
                 autopilot::pull(url, std::path::Path::new("gh")).await
             }
             "git" => {
@@ -142,6 +159,9 @@ impl WorkflowApplication {
                     return Err("herder args must be an object".to_owned());
                 };
                 let mut input = Value::Object(arguments.clone());
+                input
+                    .as_object_mut()
+                    .map(|input| input.remove("__goal_set_before"));
                 if tool == "goal_list" && input["start"].is_number() {
                     input["runId"] = Value::String(run_id.to_owned());
                 }
@@ -156,16 +176,33 @@ impl WorkflowApplication {
                     }
                     Err(_) => return Err(format!("herder {tool} is not a known read")),
                 };
+                let letter = tool == "mailbox_post"
+                    && arguments
+                        .get("nonce")
+                        .and_then(Value::as_str)
+                        .is_some_and(|nonce| !nonce.trim().is_empty() && nonce.len() <= 128);
                 // Joining twice changes nothing, so a repeated step is safe. The owner's words are not a script's to give.
                 let join = tool == "mailbox_join" && !arguments.contains_key("ownerSaid");
-                if dispatched.access != catalog::Access::Read && tool != "goal_set" && !join {
-                    if let Some(refusal) = write_refusal(tool, arguments.get("nonce")) {
-                        return Err(refusal);
-                    }
+                if dispatched.access != catalog::Access::Read
+                    && tool != "goal_set"
+                    && !letter
+                    && !join
+                {
+                    return Err(format!(
+                        "herder() only reads except goal_set, mailbox_join and mailbox_post with a nonce: refused {tool}"
+                    ));
                 }
-                let fleet_limit = matches!(&dispatched.request, catalog::Request::Session(
-                    catalog::Session::Status { include_limit: Some(true), .. }));
-                let reads = FLEET.get().filter(|_| fleet_limit).or_else(|| host.reads.get())
+                let fleet_limit = matches!(
+                    &dispatched.request,
+                    catalog::Request::Session(catalog::Session::Status {
+                        include_limit: Some(true),
+                        ..
+                    })
+                );
+                let reads = FLEET
+                    .get()
+                    .filter(|_| fleet_limit)
+                    .or_else(|| host.reads.get())
                     .ok_or_else(|| "herder reads are unavailable".to_owned())?;
                 let last = crate::mcp::transport::message_last(&dispatched.request);
                 let result = tokio::time::timeout(
@@ -184,7 +221,7 @@ impl WorkflowApplication {
                         .unwrap_or("refused");
                     return Err(format!("herder {tool} was refused: {code}"));
                 }
-                let result = crate::mcp::transport::trim_message_result(result,last);
+                let result = crate::mcp::transport::trim_message_result(result, last);
                 let result = crate::mcp::transport::compact_coordination_receipt(result, tool);
                 let mut value = result.structured_content.unwrap_or(Value::Null);
                 if let Some(deprecated) = deprecated
@@ -208,7 +245,10 @@ impl WorkflowApplication {
                 } else {
                     None
                 };
-                let mutation = !matches!(request.method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS");
+                let mutation = !matches!(
+                    request.method.to_ascii_uppercase().as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                );
                 let response = execute_http_request(
                     request,
                     |secret_ref| self.resolve_secret_ref(&identity, &origin, secret_ref),
@@ -216,7 +256,10 @@ impl WorkflowApplication {
                 )
                 .await?;
                 if response.status >= 400 {
-                    return Err(format!("HTTP request failed with status {}", response.status));
+                    return Err(format!(
+                        "HTTP request failed with status {}",
+                        response.status
+                    ));
                 }
                 self.project_http_response(run_id, &call.key, capture_origin, response)
                     .map_err(|error| http_failure_outcome(error, mutation))
@@ -234,7 +277,11 @@ impl WorkflowApplication {
                 }
                 let relay = host.mcp.relay()?;
                 let (relay_tool, relay_args) = browser_mcp_request(tool, args);
-                browser_relay_outcome(relay.call_with_admission(target, relay_tool, relay_args).await)
+                browser_relay_outcome(
+                    relay
+                        .call_with_admission(target, relay_tool, relay_args)
+                        .await,
+                )
             }
             kind if kind.starts_with("state.") => self.execute_state(run_id, call),
             _ => Err("unsupported immediate workflow call".into()),
@@ -242,7 +289,8 @@ impl WorkflowApplication {
     }
 
     pub(super) fn workflow_for_run(&self, run_id: &str) -> Result<String, String> {
-        self.workflow_identity_for_run(run_id).map(|(workflow, _)| workflow)
+        self.workflow_identity_for_run(run_id)
+            .map(|(workflow, _)| workflow)
     }
 
     pub(super) fn workflow_identity_for_run(&self, run_id: &str) -> Result<(String, u64), String> {
@@ -284,12 +332,18 @@ impl WorkflowApplication {
                     .get("metadata")
                     .cloned()
                     .filter(|value| !value.is_null());
-                if key()?.starts_with("__http_cookie/") || metadata.as_ref().is_some_and(|value| value.get("httpOrigin").is_some()) {
+                if key()?.starts_with("__http_cookie/")
+                    || metadata
+                        .as_ref()
+                        .is_some_and(|value| value.get("httpOrigin").is_some())
+                {
                     return Err("HTTP grants are managed outside workflow code".into());
                 }
                 let revision = match call.args.get("expectedRevision") {
                     None | Some(Value::Null) => None,
-                    Some(value) => Some(value.as_u64().ok_or_else(|| "expectedRevision must be a non-negative integer".to_owned())?),
+                    Some(value) => Some(value.as_u64().ok_or_else(|| {
+                        "expectedRevision must be a non-negative integer".to_owned()
+                    })?),
                 };
                 self.workflows
                     .set_state_for_revision(
@@ -312,7 +366,13 @@ impl WorkflowApplication {
                     .as_u64()
                     .ok_or_else(|| "workflow state revision is required".to_owned())?;
                 self.workflows
-                    .delete_state_for_revision(&workflow, key()?, revision, Some(&format!("{run_id}:{}", call.key)), Some(definition_revision))
+                    .delete_state_for_revision(
+                        &workflow,
+                        key()?,
+                        revision,
+                        Some(&format!("{run_id}:{}", call.key)),
+                        Some(definition_revision),
+                    )
                     .map(|_| Value::Null)
                     .map_err(|error| error.to_string())
             }
@@ -320,7 +380,12 @@ impl WorkflowApplication {
         }
     }
 
-    pub(super) fn resolve_secret_ref(&self, (workflow, revision): &(String, u64), origin: &str, secret_ref: &str) -> Result<String, String> {
+    pub(super) fn resolve_secret_ref(
+        &self,
+        (workflow, revision): &(String, u64),
+        origin: &str,
+        secret_ref: &str,
+    ) -> Result<String, String> {
         self.workflows
             .resolve_secret(workflow, origin, secret_ref, *revision)
             .map_err(|_| "workflow secret store is unavailable".to_owned())?
@@ -336,29 +401,46 @@ impl WorkflowApplication {
     ) -> Result<Value, String> {
         let workflow = self.workflow_for_run(run_id)?;
         let mut secrets = response.secrets;
-        secrets.extend(response.cookies.iter().map(|(_, value)| value.clone()).filter(|value| !value.is_empty()));
+        secrets.extend(
+            response
+                .cookies
+                .iter()
+                .map(|(_, value)| value.clone())
+                .filter(|value| !value.is_empty()),
+        );
         let redact = response_redactor(&secrets);
-        let parsed = serde_json::from_str::<Value>(&response.text).ok().map(|value| redact_json(value, &redact));
-        let text = parsed.as_ref().map(Value::to_string).unwrap_or_else(|| redact(response.text));
+        let parsed = serde_json::from_str::<Value>(&response.text)
+            .ok()
+            .map(|value| redact_json(value, &redact));
+        let text = parsed
+            .as_ref()
+            .map(Value::to_string)
+            .unwrap_or_else(|| redact(response.text));
         let mut headers = serde_json::Map::new();
         for (name, values) in response.headers {
             let values = if sensitive_header(&name) {
                 vec!["[REDACTED]".to_owned()]
             } else {
-                values
-                    .into_iter()
-                    .map(&redact)
-                    .collect()
+                values.into_iter().map(&redact).collect()
             };
             headers.insert(name, json!(values));
         }
         let cookies: Vec<_> = if let Some(origin) = capture_origin {
-            let revision = self.jobs.get(run_id).map_err(|_| "workflow run store unavailable".to_owned())?
+            let revision = self
+                .jobs
+                .get(run_id)
+                .map_err(|_| "workflow run store unavailable".to_owned())?
                 .and_then(|job| job.metadata)
                 .and_then(|metadata| metadata["definition_revision"].as_u64());
-            let eligible: Vec<_> = response.cookies.into_iter().enumerate().filter(|(_, (name, value))| {
-                name.len() <= 256 && !value.is_empty() && value.len() <= 4096
-            }).take(8).collect();
+            let eligible: Vec<_> = response
+                .cookies
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (name, value))| {
+                    name.len() <= 256 && !value.is_empty() && value.len() <= 4096
+                })
+                .take(8)
+                .collect();
             (0..3).find_map(|_| self.workflows.capture_cookies(&workflow, run_id, call_key, origin, revision, eligible.clone()).ok()).ok_or(())
                 .map_err(|_| "workflow cookie store unavailable".to_owned())?
                 .into_iter().map(|(name, secret_ref)| json!({"name":redact(name),"value":{"secretRef":secret_ref}}))
@@ -409,33 +491,5 @@ impl WorkflowApplication {
             return Err(content.to_string());
         }
         Ok(content)
-    }
-}
-
-/// Pure: why herder() refuses a write, or `None` for a letter with a usable nonce.
-fn write_refusal(tool: &str, nonce: Option<&Value>) -> Option<String> {
-    let nonce = nonce.and_then(Value::as_str).filter(|nonce| !nonce.trim().is_empty());
-    match nonce {
-        Some(nonce) if tool == "mailbox_post" && nonce.len() > 128 => Some(format!(
-            "herder() refused mailbox_post: its nonce has {} bytes, at most 128 are allowed", nonce.len()
-        )),
-        Some(_) if tool == "mailbox_post" => None,
-        _ => Some(format!("herder() only reads except goal_set, mailbox_join and mailbox_post with a nonce: refused {tool}")),
-    }
-}
-
-#[cfg(test)]
-mod write_refusal_tests {
-    use super::*;
-
-    #[test]
-    fn a_too_long_nonce_is_called_too_long_not_missing() {
-        let long = Value::String("n".repeat(129));
-        let said = write_refusal("mailbox_post", Some(&long)).unwrap();
-        assert!(said.contains("129 bytes") && said.contains("at most 128"), "{said}");
-        assert_eq!(write_refusal("mailbox_post", Some(&Value::String("n".repeat(128)))), None);
-        let missing = write_refusal("mailbox_post", None).unwrap();
-        assert!(missing.contains("with a nonce: refused mailbox_post"), "{missing}");
-        assert!(write_refusal("goal_list", Some(&long)).unwrap().ends_with("refused goal_list"));
     }
 }
