@@ -24,6 +24,119 @@ _start_local_spec.loader.exec_module(start_local)
 
 @unittest.skipUnless(sys.platform=='linux' and os.uname().machine=='x86_64','Linux package')
 class LocalInstall(unittest.TestCase):
+    # These are the provider profiles shipped by the Rust adapter catalogue.
+    # The fixture deliberately supplies no provider implementation: the test
+    # proves that the Herder core starts with one selected provider at a time.
+    HARNESS_KINDS = (
+        'codex', 'opencode', 'zcode', 'claude', 'chatgpt', 'zai', 'deepseek',
+        'browser-chat', 'qoder', 'fast-agent', 'fast-agent-archive', 'minimax',
+        'minimax-code', 'hermes', 'acp', 'external', 'external-ahap',
+    )
+
+    def test_install_start_with_exactly_one_harness(self):
+        with tempfile.TemporaryDirectory(prefix='herder-one-harness-', dir=Path.home()) as tmp:
+            root = Path(tmp)
+            binary = root / 'bin'
+            web = root / 'web'
+            out = root / 'out'
+            for folder in (binary, web, out):
+                folder.mkdir()
+            (web / 'index.html').write_text('core cabinet')
+            (binary / 'ahap-owner-bootstrap').write_text("""#!/usr/bin/env python3
+import json,pathlib,sys
+authority=pathlib.Path(sys.argv[1])/'authority';authority.mkdir()
+for name in ('state.db','gate'): (authority/name).write_text('fixture')
+seed={'database':str(authority/'state.db'),'gate':str(authority/'gate'),'generation':'fixture'}
+(authority/'seed.json').write_text(json.dumps(seed))
+""")
+            (binary / 'herder-http').write_text("""#!/usr/bin/env python3
+import http.server,sys
+args=sys.argv; addr=args[args.index('--listen')+1]
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  if self.path=='/health':
+   self.send_response(200);self.end_headers();self.wfile.write(b'{"ok":true}');return
+  if self.path in ('/','/workflows','/goals','/mail'):
+   self.send_response(200);self.end_headers();self.wfile.write(b'core page');return
+  self.send_error(404)
+ def do_POST(self):
+  if self.path in ('/api/goal','/api/mail','/api/workflow'):
+   self.send_response(200);self.end_headers();self.wfile.write(b'{"accepted":true}');return
+  self.send_error(404)
+server=http.server.HTTPServer(('127.0.0.1',int(addr.split(':')[1])),Handler)
+print('herder-http: listening on '+addr,flush=True);server.serve_forever()
+""")
+            harness = root / 'harness'
+            harness.write_text('#!/bin/sh\nexit 0\n')
+            harness.chmod(0o700)
+            release.pack(binary, web, 'dev-one-harness', 'd' * 40, out)
+            target = root / 'releases/download/dev'
+            target.parent.mkdir(parents=True)
+            target.symlink_to(out)
+
+            for kind in self.HARNESS_KINDS:
+                with self.subTest(kind=kind):
+                    home = root / ('install-' + kind.replace('-', '_'))
+                    sock = socket.socket()
+                    sock.bind(('127.0.0.1', 0))
+                    port = sock.getsockname()[1]
+                    sock.close()
+                    env = {
+                        **os.environ,
+                        'AGENT_HERDER_HOME': str(home),
+                        'AGENT_HERDER_RELEASES_URL': f'file://{root}/releases',
+                        'AGENT_HERDER_LOCAL_PORT': str(port),
+                        'AGENT_HERDER_HARNESS': kind,
+                        'AGENT_HERDER_HARNESS_EXECUTABLE': str(harness),
+                    }
+                    proc = subprocess.Popen(
+                        ['sh', str(ROOT / 'scripts/install.sh'), '--channel', 'dev',
+                         '--start-local'],
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True)
+                    try:
+                        lines = []
+                        deadline = time.monotonic() + 15
+                        while time.monotonic() < deadline:
+                            if select.select([proc.stdout], [], [], .2)[0]:
+                                line = proc.stdout.readline()
+                                if not line:
+                                    break
+                                lines.append(line)
+                                if 'Healthy local cabinet:' in line:
+                                    break
+                            if proc.poll() is not None:
+                                break
+                        self.assertIn('Healthy local cabinet:', ''.join(lines))
+                        status = proc.stdout.readline().strip()
+                        if kind == 'codex':
+                            self.assertTrue(status.startswith('For first Codex sign-in:'))
+                            status = proc.stdout.readline().strip()
+                        self.assertEqual(
+                            status,
+                            f'Harness {kind} selected; Herder core, coordination, '
+                            'workflows and pages are ready.')
+                        profile = json.loads(
+                            (home / 'local/herder-owner-home/authority/profile.json').read_text())
+                        self.assertEqual(profile['owner']['kind'], kind)
+                        for path in ('/', '/workflows', '/goals', '/mail'):
+                            with urllib.request.urlopen(
+                                    f'http://127.0.0.1:{port}{path}') as response:
+                                self.assertEqual(response.status, 200)
+                        for path in ('/api/goal', '/api/mail', '/api/workflow'):
+                            request = urllib.request.Request(
+                                f'http://127.0.0.1:{port}{path}',
+                                data=b'{}', method='POST')
+                            with urllib.request.urlopen(request) as response:
+                                self.assertEqual(response.status, 200)
+                    finally:
+                        proc.terminate()
+                        try:
+                            proc.communicate(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.communicate()
+
     def test_install_start_health_and_preserve_profile(self):
         # Put the disposable authority below the caller's real private HOME,
         # since actual bootstrap correctly rejects /tmp ancestors.
@@ -196,6 +309,8 @@ print('herder-http: listening on '+addr,flush=True);server.serve_forever()
                  'AGENT_HERDER_RELEASES_URL':f'file://{root}/releases',
                  'AGENT_HERDER_LOCAL_PORT':str(port)}
             env.pop('AGENT_HERDER_CODEX_EXECUTABLE',None)
+            env.pop('AGENT_HERDER_HARNESS',None)
+            env.pop('AGENT_HERDER_HARNESS_EXECUTABLE',None)
             proc=subprocess.Popen(
                 ['sh',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local'],
                 env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
@@ -220,10 +335,11 @@ print('herder-http: listening on '+addr,flush=True);server.serve_forever()
                 for path in ('/','/workflows','/goals','/mail'):
                     with urllib.request.urlopen(f'http://127.0.0.1:{port}{path}') as response:
                         self.assertEqual(response.status,200)
-                request=urllib.request.Request(
-                    f'http://127.0.0.1:{port}/api/goal',data=b'{}',method='POST')
-                with urllib.request.urlopen(request) as response:
-                    self.assertEqual(response.status,200)
+                for path in ('/api/goal', '/api/mail', '/api/workflow'):
+                    request=urllib.request.Request(
+                        f'http://127.0.0.1:{port}{path}',data=b'{}',method='POST')
+                    with urllib.request.urlopen(request) as response:
+                        self.assertEqual(response.status,200)
             finally:
                 proc.terminate()
                 try: proc.communicate(timeout=5)
