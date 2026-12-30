@@ -188,3 +188,18 @@ fn long_texts_are_cut_between_lines_and_lose_nothing() {
     assert!(code.len() > 1 && code.iter().all(|x| units(&x.0) <= 4096 && x.1.starts_with("<pre>") && x.1.ends_with("</pre>")));
     assert!(chunks(" \n ").is_empty());
 }
+
+#[test]
+fn an_open_dot_picker_is_left_to_the_questions_page() {
+    let t = Topic { last: Some("0".into()), ..Default::default() };
+    let picker = |open: bool| json!({"question":"Which?","options":["A","B"],"open":open});
+    let page = json!({"messages":[
+        {"id":"0","role":"user","text":"start"},
+        {"id":"1","role":"assistant","text":"Which?","question":picker(true)},
+        {"id":"2","role":"assistant","text":"Done?","question":picker(false)},
+        {"id":"3","role":"assistant","text":"plain"}],"ended_message_ids":["1","2","3"]});
+    assert_eq!(
+        changes(&t, &page, false, false, None).unwrap(),
+        vec![("1".into(), String::new()), ("2".into(), "Done?".into()), ("3".into(), "plain".into())]
+    );
+}
