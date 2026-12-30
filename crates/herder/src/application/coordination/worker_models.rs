@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 pub mod allowed;
 #[cfg(unix)]
 mod newer;
+pub mod pick;
 #[cfg(unix)]
 pub mod strength;
 
@@ -70,6 +71,10 @@ pub struct WorkerModels {
     /// Free models that classify an item before it is handed out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router: Option<Router>,
+    /// Where the subscription of each model id stands, in the working copy of
+    /// `ranked` only.
+    #[serde(skip)]
+    pub standings: BTreeMap<String, pick::Standing>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,8 +121,6 @@ pub struct Place {
 pub struct Project {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planner: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
     #[serde(rename = "handOut", skip_serializing_if = "is_enabled")]
     pub hand_out: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,8 +135,11 @@ pub struct Project {
     /// harness (`allowed`). Empty: any.
     #[serde(rename = "onlyAccounts", skip_serializing_if = "Vec::is_empty")]
     pub only_accounts: Vec<String>,
-    /// Other folders and repositories that belong to it, by name: `onlyAccounts`
-    /// holds there as well.
+    /// Accounts this project never uses; one added later is allowed.
+    #[serde(rename = "exceptAccounts", skip_serializing_if = "Vec::is_empty")]
+    pub except_accounts: Vec<String>,
+    /// Other folders and repositories that belong to it, by name: the rule of
+    /// the accounts holds there as well.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<String>,
     /// The folder its workers start in.
@@ -143,7 +149,7 @@ pub struct Project {
 
 impl Default for Project {
     fn default() -> Self {
-        Self { planner: None, account: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], only_accounts: vec![], parts: vec![], folder: None }
+        Self { planner: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], only_accounts: vec![], except_accounts: vec![], parts: vec![], folder: None }
     }
 }
 
@@ -167,7 +173,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { planner: None, accounts: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None }
+        Self { planner: None, accounts: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, standings: BTreeMap::new() }
     }
 }
 
@@ -222,7 +228,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
     let mut sizes = WorkerModels::default().sizes;
     sizes.extend(lists(models.sizes));
     let projects = models.projects.into_iter().filter_map(|(name, project)| {
-        let project = Project { planner: project.planner, account: filled(project.account), hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), only_accounts: names(project.only_accounts), parts: names(project.parts.iter().filter_map(|part| topic_for_workspace(part)).collect()), folder: filled(project.folder) };
+        let project = Project { planner: project.planner, hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), only_accounts: names(project.only_accounts), except_accounts: names(project.except_accounts), parts: names(project.parts.iter().filter_map(|part| topic_for_workspace(part)).collect()), folder: filled(project.folder) };
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
     let places = models.places.into_iter().filter_map(|(name, place)| {
@@ -248,20 +254,17 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
             (!kind.is_empty() && !about.is_empty()).then_some((kind, RouterKind { about, without }))
         }).collect(),
     });
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new() }
 }
 
-/// Whether a place runs on a GPT account: one that a `gpt/...` account names, also
-/// under the provider a project's own account gets (`account_model`), or members
-/// of the mail (ChatGPT Dots) that no account names.
+/// Whether a place runs on a GPT account: one that a `gpt/...` account names,
+/// or members of the mail (ChatGPT Dots) that no account names.
 pub fn gpt(models: &WorkerModels, place: &Place) -> bool {
-    let is_gpt = |account: Option<&str>| account.map(|account| allowed::service(account).eq_ignore_ascii_case("gpt"));
+    let is_gpt = |account: Option<String>| account.map(|account| allowed::service(&account).eq_ignore_ascii_case("gpt"));
     if place.instance.is_empty() {
         return place.members.iter().any(|member| is_gpt(allowed::account(models, member, None)).unwrap_or(true));
     }
-    let model = place.model.as_deref();
-    let common = model.and_then(|model| common_model(&models.accounts, model));
-    [model, common.as_deref().or(model)].into_iter().any(|model| is_gpt(allowed::account(models, &place.instance, model)) == Some(true))
+    is_gpt(allowed::account(models, &place.instance, place.model.as_deref())) == Some(true)
 }
 
 /// Where herder can start an item given to these models, in their order.
@@ -269,53 +272,36 @@ pub fn route<'a>(models: &'a WorkerModels, names: &[String]) -> Vec<&'a Place> {
     names.iter().filter_map(|name| models.places.get(name)).collect()
 }
 
-fn account_model(accounts: &BTreeMap<String, BTreeMap<String, String>>, alias: Option<&str>, model: &str) -> String {
-    if let Some((provider, id)) = model.split_once('/')
-        && let Some(alias) = alias
-        && accounts.get(alias).is_some_and(|map| map.contains_key(provider)) {
-        return format!("{provider}-herder-{alias}/{id}");
-    }
-    model.to_owned()
-}
-
-/// The model id before `account_model` gave it the provider of an account.
-fn common_model(accounts: &BTreeMap<String, BTreeMap<String, String>>, model: &str) -> Option<String> {
-    let (provider, id) = model.split_once('/')?;
-    let (common, alias) = provider.rsplit_once("-herder-")?;
-    accounts.get(alias)?.contains_key(common).then(|| format!("{common}/{id}"))
-}
-
+/// Every model id herder may start, under the name of its place; another
+/// account of the model is `account/name`.
 pub fn variants(models: &WorkerModels) -> impl Iterator<Item=(String, String)> + '_ {
     models.places.iter().filter_map(|(name,p)| Some((name,p.model.as_deref()?))).flat_map(move |(name, model)| {
-        std::iter::once((name.clone(),model.to_owned())).chain(models.accounts.keys().filter_map(move |alias| {
-            let pinned = account_model(&models.accounts, Some(alias), model);
-            (pinned != model).then(|| (format!("{alias}/{name}"), pinned))
-        }))
+        std::iter::once((name.clone(),model.to_owned()))
+            .chain(pick::others(models, model).map(move |(alias, id)| (format!("{alias}/{name}"), id)))
     })
 }
 
 pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Vec<Place> {
-    let alias = models.projects.get(topic).and_then(|p| p.account.as_deref());
-    route(models, names).into_iter().cloned().map(|mut place| {
-        place.model = place.model.map(|m| account_model(&models.accounts, alias, &m));
+    route(models, names).into_iter().flat_map(|place| {
+        if !place.instance.is_empty() { return pick::accounts(models, topic, place); }
+        let mut place = place.clone();
         place.members.retain(|member| allowed::takes(models, topic, member, None));
-        place
-    }).filter(|place| match place.instance.as_str() {
-        "" => !place.members.is_empty(),
-        instance => allowed::takes(models, topic, instance, place.model.as_deref()),
+        if place.members.is_empty() { vec![] } else { vec![place] }
     }).collect()
 }
 
 /// From this share of its 5-hour window used an account is kept for the owner's own chats.
 const OWNERS_RESERVE: f64 = 70.;
 
-/// Where a model stands among equals, the smaller first: used up, a 5-hour
-/// window kept for the owner, unknown figures, and how far use lags behind
-/// the time of the period (`behind`, the larger first).
-fn standing(limit: &serde_json::Value, now: i64) -> (bool, bool, bool, f64) {
+/// Where a subscription stands (`pick::Standing`) after an item that costs
+/// `item` percent of a plan of size 1. Without the cost or the size: as it is now.
+fn standing(limit: &serde_json::Value, item: Option<f64>, plan: Option<f64>, now: i64) -> pick::Standing {
     use crate::domain::limit_period::behind;
-    let Some(left) = limit["remainingPercent"].as_f64() else { return (false, false, true, 0.) };
-    if left <= 0. { return (true, false, false, 0.); }
+    let thousandths = |value: f64| (value * 1000.).round() as i64;
+    let size = ["weekSize", "windowSize"].iter().find_map(|field| limit[field].as_f64()).filter(|size| *size > 0.);
+    let large = -thousandths(size.or(plan).unwrap_or(0.));
+    let Some(left) = limit["remainingPercent"].as_f64() else { return (false, false, true, 0, large) };
+    if left <= 0. { return (true, false, false, 0, large); }
     let kept = limit["sessionUsed"].as_f64().is_some_and(|used| used >= OWNERS_RESERVE)
         && limit["sessionReset"].as_i64().is_none_or(|reset| reset > now);
     let used = |left: f64, size: &serde_json::Value| 100. - left / size.as_f64().unwrap_or(1.).max(f64::MIN_POSITIVE);
@@ -323,35 +309,40 @@ fn standing(limit: &serde_json::Value, now: i64) -> (bool, bool, bool, f64) {
         Some(week) => behind(used(week, &limit["weekSize"]), limit["weekReset"].as_i64(), super::limit_board::week_period(limit), now),
         None => behind(used(left, &limit["windowSize"]), limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), now),
     };
-    (false, kept, lag.is_none(), lag.unwrap_or(0.))
+    let cost = item.zip(size).map_or(0., |(item, size)| item / size);
+    (false, kept, lag.is_none(), thousandths(lag.map_or(0., |lag| cost - lag)), large)
 }
 
 /// Sort only a working copy. Saving settings must retain the owner's tie order.
-pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) -> WorkerModels {
-    let sort = |sizes: &mut Lists, alias: Option<&str>| {
-        let standing_of = |name: &String| {
-            let model = models.places.get(name).and_then(|p| p.model.as_deref());
-            standing(model.map_or(&serde_json::Value::Null, |model| &limits[account_model(&models.accounts, alias, model)]), now)
-        };
+/// `plan` is the size of an account's plan by its name and a model id.
+pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64, plan: impl Fn(&str, &str) -> Option<f64>) -> WorkerModels {
+    models.standings = models.places.values().filter_map(|place| place.model.as_deref()).flat_map(|model| {
+        let ids = pick::every(&models, model);
+        // One model costs the same on every account; a plan of another size only feels it differently.
+        let item = ids.iter().find_map(|id| Some(limits[id]["itemPercent"].as_f64()? * limits[id]["weekSize"].as_f64()?));
+        ids.into_iter().map(|id| {
+            let alias = pick::named(&models, &id).or_else(|| pick::plain(&models, id.split('/').next()?));
+            let at = standing(&limits[&id], item, alias.and_then(|alias| plan(alias, &id)), now);
+            (id, at)
+        }).collect::<Vec<_>>()
+    }).collect();
+    let sorted = |sizes: &Lists, topic: &str| {
+        let mut sizes = sizes.clone();
         for level in sizes.values_mut().flatten() {
             if let Level::Together(group) = level {
-                group.sort_by(|a, b| {
-                    let (a, b) = (standing_of(a), standing_of(b));
-                    (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then(b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
-                });
+                group.sort_by_cached_key(|name| pick::standing_of(&models, topic, name));
             }
         }
+        sizes
     };
-    for project in models.projects.values_mut() {
-        if project.account.is_some() {
-            for (size, levels) in &models.sizes {
-                project.sizes.entry(*size).or_insert_with(|| levels.clone());
-            }
-        }
-        sort(&mut project.sizes, project.account.as_deref());
-    }
-    sort(&mut models.sizes, None);
-    models
+    let projects = models.projects.iter().map(|(topic, project)| {
+        let ruled = !project.only_accounts.is_empty() || !project.except_accounts.is_empty();
+        let mut sizes = if ruled { models.sizes.clone() } else { Lists::new() };
+        sizes.extend(project.sizes.clone());
+        (topic.clone(), Project { sizes: sorted(&sizes, topic), ..project.clone() })
+    }).collect();
+    let sizes = sorted(&models.sizes, "");
+    WorkerModels { projects, sizes, ..models }
 }
 
 /// Who may do an item of this size in the project, the first choice first.
@@ -480,13 +471,13 @@ mod tests {
     }
 
     #[test]
-    fn inherited_ties_use_the_project_account() {
-        let set = models(json!({"accounts":{"side":{"p":"other"}},"projects":{"app":{"account":"side"}},
+    fn inherited_ties_use_the_account_the_project_takes() {
+        let set = models(json!({"accounts":{"side":{"p":"other"}},"accountPlaces":{"x/usual":["oc/p"]},"projects":{"app":{"onlyAccounts":["x/side"]}},
             "places":{"A":{"instance":"oc","model":"p/m"},"B":{"instance":"oc","model":"q/m"}},"sizes":{"S":[["A","B"]]}}));
         assert_eq!(variants(&set).count(), 3);
         let limits = json!({"p/m":{"remainingPercent":90,"resetAt":10},"q/m":{"remainingPercent":50,"resetAt":10},
-            "p-herder-side/m":{"remainingPercent":0,"resetAt":10}});
-        let set = ranked(set, &limits, 0);
+            "p/side/m":{"remainingPercent":0,"resetAt":10}});
+        let set = ranked(set, &limits, 0, |_, _| None);
         for (topic, expected) in [("app", ["B", "A"]), ("usual", ["A", "B"])] {
             assert_eq!(for_item(&set, topic, Size::S), expected);
         }
@@ -522,10 +513,11 @@ mod tests {
             ("unknown", json!({"other":week(0.9, 0., 1.),"gpt":{"remainingPercent":90}}), ["Other","Astra","Opus"]),
             ("stale", json!({"claude":with(week(0.5, 10., 1.), "weekReset", json!(NOW - 1)),"other":week(0.1, 50., 1.)}), ["Other","Astra","Opus"]),
             ("used up", json!({"gpt":with(week(0.9, 0., 1.), "remainingPercent", json!(0.)),"claude":week(0.1, 50., 1.)}), ["Opus","Other","Astra"]),
+            ("all past the mark", json!({"claude":week(0.1, 20., 1.),"gpt":week(0.1, 60., 1.),"other":week(0.1, 11., 1.)}), ["Astra","Opus","Other"]),
             // Both 10 points behind, with different speeds: the owner's order.
             ("tie", json!({"claude":week(0.5, 40., 1.),"gpt":week(0.25, 15., 1.)}), ["Astra","Opus","Other"]),
         ] {
-            let ordered = ranked(set.clone(), &limits, NOW);
+            let ordered = ranked(set.clone(), &limits, NOW, |_, _| None);
             assert_eq!(for_item(&ordered, "p", Size::L), ["first",order[0],order[1],order[2],"last"], "{case}");
         }
     }

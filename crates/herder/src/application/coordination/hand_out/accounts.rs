@@ -269,7 +269,7 @@ mod tests {
         let mut slots = Slots::new(
             &models,
             json!({"p/a":{"accounts":{"shared":{}}},
-            "p/b":{"accounts":{"shared":{}}},"p-herder-side/a":{"accounts":{"second":{}}},
+            "p/b":{"accounts":{"shared":{}}},"p/side/a":{"accounts":{"second":{}}},
             "q/c":{"accounts":{"second":{}}}}),
         );
         for ask in current(std::iter::once(&run)).into_values() {
@@ -279,7 +279,7 @@ mod tests {
             (vec!["p/a", "p/b"], None),
             (vec!["p/a", "q/c"], Some(vec!["q/c"])),
             (vec!["q/c", "p/a", "unknown"], Some(vec!["q/c", "unknown"])),
-            (vec!["p-herder-side/a"], Some(vec!["p-herder-side/a"])),
+            (vec!["p/side/a"], Some(vec!["p/side/a"])),
             (vec!["unknown"], Some(vec!["unknown"])),
             (vec!["@dot"], Some(vec!["@dot"])),
             (vec!["@dot", "p/a"], None),
