@@ -95,7 +95,9 @@ impl OpenCodeSessionReader {
 
     /// One metadata inventory for a search, rather than one HTTP request per
     /// registered session. Keep the native archive default (no filter).
-    /// A slow page leaves the observations already available to the caller.
+    /// A slow or transiently failing page leaves the verified pages to the
+    /// caller as an incomplete inventory; identity and authorization
+    /// failures still fail the whole read.
     pub async fn search_inventory(
         &self,
         limit: usize,
@@ -124,6 +126,10 @@ impl OpenCodeSessionReader {
             .await
             {
                 Ok(Ok(page)) => page,
+                Ok(Err(error)) if !sessions.is_empty() && is_transient_page_failure(&error) => {
+                    complete = false;
+                    break;
+                }
                 Ok(Err(error)) => return Err(error),
                 Err(_) => {
                     complete = false;
@@ -185,6 +191,13 @@ impl OpenCodeSessionReader {
     }
 }
 
+/// Transport and server-side (5xx) failures of `session_page` come back; its
+/// identity, authorization, decode and other status failures do not.
+fn is_transient_page_failure(error: &ReadError) -> bool {
+    error.0 == "session_list_transport"
+        || error.0.starts_with("OpenCode session list returned HTTP 5")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +214,22 @@ mod tests {
         assert!(parse_active(json!({"ses_idle":{"type":"unknown"}})).is_err());
         assert!(parse_active(json!({"data":{"ses_idle":{"type":"unknown"}}})).is_err());
         assert!(parse_active(json!([])).is_err());
+    }
+
+    #[test]
+    fn page_failures_split_into_transient_and_fatal() {
+        assert!(is_transient_page_failure(&ReadError(
+            "session_list_transport".into()
+        )));
+        assert!(is_transient_page_failure(&ReadError(
+            "OpenCode session list returned HTTP 503".into()
+        )));
+        assert!(!is_transient_page_failure(&ReadError(
+            "OpenCode session list rejected the configured identity".into()
+        )));
+        assert!(!is_transient_page_failure(&ReadError(
+            "OpenCode session list returned HTTP 404".into()
+        )));
     }
 }
 
