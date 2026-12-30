@@ -15,6 +15,7 @@ use std::sync::Arc;
 /// callback sender, anything else through the deliver port as the browser transport does).
 pub struct SessionChat<'a> {
     pub app: &'a WorkflowApplication,
+    pub edge: &'a super::edge::WorkflowEdge<'a>,
     pub port: Arc<dyn ApplicationPort>,
     pub identity: ConnectionIdentity,
     pub session_ref: String,
@@ -137,7 +138,11 @@ pub async fn read_session(
         if answer["code"].is_string() {
             return (status, answer);
         }
-        pages.push(if answer["page"].is_object() { answer["page"].clone() } else { answer });
+        let page = if answer["page"].is_object() { &answer["page"] } else { &answer };
+        if !page["messages"].is_array() || page["isError"] == true || page["omitted"] == true {
+            return (status, json!({"code": "session_history_unreadable"}));
+        }
+        pages.push(page.clone());
         let merged = session_pages::merge_pages(&pages);
         let collected = merged["messages"].as_array().cloned().unwrap_or_default();
         match session_pages::next_read(merged["next_cursor"].as_str(), pages.len(), needed, &collected, baseline_ms) {
@@ -197,7 +202,7 @@ impl Edges for SessionChat<'_> {
     }
 
     async fn reconcile(&self, ask: &Ask, now_ms: u64) -> Result<(), String> {
-        production_ask::reconcile_ask(self.app, self.port.as_ref(), &self.identity, ask, now_ms).await
+        production_ask::reconcile_ask(self.edge, self.port.as_ref(), &self.identity, ask, now_ms).await
     }
 
     async fn deliver(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {

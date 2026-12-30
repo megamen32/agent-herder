@@ -349,6 +349,7 @@ pub(super) async fn settle(
     let host = app.host.as_ref().ok_or("workflow host is unavailable")?;
     let production = Production {
         app,
+        edge: &edge,
         port: session_tick::port_of(host),
         identity: host.identity.clone(),
         instance: bezbrowser::instance_name(&account.profile),
@@ -393,7 +394,9 @@ pub(super) async fn settle(
     if let Ok((after, _)) = edge.load(&account.profile, chat) {
         let now_s = now_ms / 1000;
         warnings.extend(visibility::blocked_warning(chat, &after));
-        warnings.extend(visibility::phase_warning(chat, &after, now_s, visibility::ask_open(&after)));
+        if tick_loop::role_review(&after, runs).0 == super::unknown_ask::Review::Normal {
+            warnings.extend(visibility::phase_warning(chat, &after, now_s, visibility::ask_open(&after)));
+        }
         warnings.extend(visibility::last_stop_warning(chat, &after, now_s));
         warnings.extend(ask_delivery::warnings(chat, &after.runtime.pending, runs, now_ms));
     }

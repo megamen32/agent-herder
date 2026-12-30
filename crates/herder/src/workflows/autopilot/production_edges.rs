@@ -10,6 +10,7 @@ use std::sync::Arc;
 /// asks to the role chats do: one path into the page, with its receipts and its refusals.
 pub struct Production<'a> {
     pub app: &'a WorkflowApplication,
+    pub edge: &'a super::edge::WorkflowEdge<'a>,
     pub port: Arc<dyn ApplicationPort>,
     pub identity: ConnectionIdentity,
     /// The owner instance of the account's browser.
@@ -45,7 +46,7 @@ impl Edges for Production<'_> {
     }
 
     async fn reconcile(&self, ask: &Ask, now_ms: u64) -> Result<(), String> {
-        production_ask::reconcile_ask(self.app, self.port.as_ref(), &self.identity, ask, now_ms).await
+        production_ask::reconcile_ask(self.edge, self.port.as_ref(), &self.identity, ask, now_ms).await
     }
 
     async fn deliver(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String> {

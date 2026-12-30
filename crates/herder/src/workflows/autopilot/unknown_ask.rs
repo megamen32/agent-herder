@@ -1,20 +1,51 @@
-//! Pure recovery decisions for an autopilot ask whose delivery receipt is unknown.
-//! The role chat is read by the edge; this module only decides what that observation permits.
+//! Recovery after an ambiguous role delivery. The chat record, not the terminal ask
+//! job, owns these observations; the next send still uses the normal ask attempt key.
 
-use serde_json::{json, Value};
+use super::{
+    ask_queue::{Ask, Role},
+    ask_run::{self, Phase, RunView},
+    session_source,
+};
+use crate::workflows::{ask_accepted::reconcile::LATEST_LIMITATION, digest};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+#[cfg(test)]
 pub const RECORDED_UNKNOWN: &str = "delivery outcome unknown: receipt deadline elapsed";
-/// Three role-chat checks before the next keyed ask. The first two are looks; the third is the
-/// backoff before the new request. Each newly keyed attempt starts this schedule again.
-pub const PAUSES_MIN: [u64; 3] = [1, 3, 8];
-pub const MAX_ABSENT_LOOKS: u8 = 2;
 pub const MAX_ATTEMPT: u32 = 4;
+const PAUSES_MS: [u64; 3] = [60_000, 180_000, 480_000];
+const ROLE_TIMEOUT_MS: u64 = 30 * 60_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChatState {
-    Present,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Look {
     Absent,
-    Unavailable,
+    Present,
+    Unreadable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Failure {
+    CouldNotAsk,
+    DidNotAnswer,
+}
+
+impl Failure {
+    pub fn reason(self, role: Role) -> &'static str {
+        match (self, role) {
+            (Self::CouldNotAsk, Role::Leader) => "the leader could not be asked",
+            (Self::CouldNotAsk, Role::Summarizer) => "the summarizer could not be asked",
+            (Self::DidNotAnswer, Role::Leader) => "the leader did not answer",
+            (Self::DidNotAnswer, Role::Summarizer) => "the summarizer did not answer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Review {
+    #[default]
+    Normal,
+    Pending,
+    Failed(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,123 +53,192 @@ pub enum Decision {
     Wait,
     Look,
     AskAgain,
-    GiveUp,
+    GiveUp(Failure),
 }
 
-/// The role-chat observation after an unknown delivery.
-pub fn chat_state(page: &Value, prompt: &str) -> ChatState {
-    if page["code"].is_string() || page["isError"] == true || page["omitted"] == true {
-        return ChatState::Unavailable;
-    }
-    let Some(messages) = page["messages"].as_array() else {
-        return ChatState::Unavailable;
-    };
-    if messages.iter().any(|message| {
-        message["role"].as_str() == Some("user") && message["text"].as_str() == Some(prompt)
-    }) {
-        ChatState::Present
-    } else {
-        ChatState::Absent
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reading {
+    Look(Look),
+    Answer(String),
 }
 
-/// An answer after the last exact prompt, and only from a finished assistant message.
-pub fn answer(page: &Value, status: &Value, prompt: &str) -> Option<String> {
-    if page["omitted"] == true {
-        return None;
-    }
-    let messages = page["messages"].as_array()?;
-    let prompt_index = messages.iter().rposition(|message| {
-        message["role"].as_str() == Some("user") && message["text"].as_str() == Some(prompt)
-    })?;
-    messages[prompt_index + 1..].iter().find_map(|message| {
-        let translated = super::session_source::translate("role", page, status);
-        let finished = translated.snapshot.messages.iter().any(|row| {
-            row.role == super::Role::Assistant
-                && row.text == message["text"].as_str().unwrap_or_default()
-                && row.completion_status.as_deref() == Some("finished_successfully")
-                && row.end_turn == Some(true)
-        });
-        if message["role"].as_str() == Some("assistant") && finished {
-            message["text"]
-                .as_str()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned)
-        } else {
-            None
-        }
-    })
-}
-
-/// Stored recovery fields in the ended ask's result.
-pub fn look_state(result: &Value) -> (u8, u64, ChatState) {
-    let recovery = &result["autopilot_unknown_recovery"];
-    let state = match recovery["state"].as_str() {
-        Some("present") => ChatState::Present,
-        Some("unavailable") => ChatState::Unavailable,
-        _ => ChatState::Absent,
-    };
-    (
-        recovery["absent_looks"]
-            .as_u64()
-            .and_then(|n| u8::try_from(n).ok())
-            .unwrap_or(0),
-        recovery["last_checked_ms"].as_u64().unwrap_or(0),
-        state,
-    )
-}
-
-/// The next pure action. An unreadable look is recorded but never counts as an absent look.
-pub fn decide(
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    pub key: String,
     attempt: u32,
-    absent_looks: u8,
-    last_checked_ms: u64,
-    state: ChatState,
-    now_ms: u64,
-) -> Decision {
-    let index = usize::from(absent_looks.min(MAX_ABSENT_LOOKS));
-    let due = last_checked_ms.saturating_add(PAUSES_MIN[index] * 60_000);
-    if now_ms < due {
-        return Decision::Wait;
+    started_ms: u64,
+    checked_ms: u64,
+    absent: usize,
+    seen_question: bool,
+    pub answer: Option<String>,
+    pub failure: Option<Failure>,
+}
+
+impl Recovery {
+    pub fn for_attempt(saved: Option<&Self>, key: &str, run: &RunView) -> Option<Self> {
+        if run.phase != Phase::Ended {
+            return None;
+        }
+        let dispatch = run.dispatches.iter().find(|row| {
+            row["last_error"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("delivery outcome unknown:"))
+        })?;
+        let attempt = ask_run::attempt_of(run);
+        if let Some(saved) = saved.filter(|saved| saved.key == key && saved.attempt == attempt) {
+            return Some(saved.clone());
+        }
+        let started_ms = dispatch["failed_at"].as_u64().unwrap_or(run.updated_ms);
+        Some(Self {
+            key: key.into(),
+            attempt,
+            started_ms,
+            checked_ms: started_ms,
+            absent: 0,
+            seen_question: false,
+            answer: None,
+            failure: None,
+        })
     }
-    match state {
-        ChatState::Present | ChatState::Unavailable => Decision::Look,
-        ChatState::Absent if absent_looks < MAX_ABSENT_LOOKS => Decision::Look,
-        ChatState::Absent if attempt < MAX_ATTEMPT => Decision::AskAgain,
-        ChatState::Absent => Decision::GiveUp,
+
+    /// The next look is due after the scheduled pause or when the role's own clock runs out.
+    pub fn due(&self, now: u64) -> Decision {
+        let delay = PAUSES_MS[self.absent.min(2)];
+        if self.answer.is_some()
+            || self.failure.is_some()
+            || (now < self.checked_ms.saturating_add(delay) && !self.expired(now))
+        {
+            Decision::Wait
+        } else {
+            Decision::Look
+        }
+    }
+
+    fn expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.started_ms) >= ROLE_TIMEOUT_MS
+    }
+
+    /// A due look decides against the current history, not a stale absence. An unreadable
+    /// history cannot authorize a duplicate. A visible question is never asked again.
+    pub fn observed(mut self, reading: Reading, now: u64) -> (Self, Decision) {
+        let expired = self.expired(now);
+        let decision = match reading {
+            Reading::Answer(answer) => {
+                self.answer = Some(answer);
+                Decision::Wait
+            }
+            Reading::Look(look) => {
+                let decision = match look {
+                    _ if self.seen_question && expired => Decision::GiveUp(Failure::DidNotAnswer),
+                    _ if self.seen_question => Decision::Wait,
+                    Look::Absent if self.absent >= 2 && self.attempt < MAX_ATTEMPT => {
+                        Decision::AskAgain
+                    }
+                    Look::Absent if self.absent >= 2 || expired => {
+                        Decision::GiveUp(Failure::CouldNotAsk)
+                    }
+                    Look::Unreadable if expired => Decision::GiveUp(Failure::CouldNotAsk),
+                    Look::Present if expired => Decision::GiveUp(Failure::DidNotAnswer),
+                    _ => Decision::Wait,
+                };
+                match look {
+                    Look::Absent => self.absent = (self.absent + 1).min(2),
+                    Look::Present => {
+                        self.absent = 0;
+                        self.seen_question = true;
+                    }
+                    Look::Unreadable => {}
+                }
+                decision
+            }
+        };
+        if let Decision::GiveUp(reason) = decision {
+            self.failure = Some(reason);
+        }
+        self.checked_ms = now;
+        (self, decision)
     }
 }
 
-/// Persist an observation without changing an unreadable look count.
-pub fn observed(result: &Value, state: ChatState, now_ms: u64) -> Value {
-    let (absent, _, _) = look_state(result);
-    let absent = if state == ChatState::Absent {
-        absent.saturating_add(1)
-    } else {
-        absent
+/// Read the exact question from this run's window and use the same finished-turn
+/// marks as the ordinary session tick. A newer user message ends the turn.
+pub fn read_chat(
+    page: &Value,
+    status: &Value,
+    ask: &Ask,
+    since_ms: u64,
+    sent_digest: Option<&str>,
+) -> Reading {
+    if !status["status"].is_string()
+        || status["code"].is_string()
+        || page["code"].is_string()
+        || status["isError"] == true
+        || page["isError"] == true
+        || page["omitted"] == true
+        || page["gap"] == true
+        || page["truncated"] == true
+    {
+        return Reading::Look(Look::Unreadable);
+    }
+    let Some(rows) = page["messages"].as_array() else {
+        return Reading::Look(Look::Unreadable);
     };
-    let mut next = result.clone();
-    next["autopilot_unknown_recovery"] = json!({
-        "absent_looks": absent,
-        "last_checked_ms": now_ms,
-        "state": match state {
-            ChatState::Present => "present",
-            ChatState::Absent => "absent",
-            ChatState::Unavailable => "unavailable",
-        },
-    });
-    next
-}
-
-/// Mark an ask ready for the normal admission path under its next request key.
-pub fn retry_ready(result: &Value) -> bool {
-    result["autopilot_unknown_recovery"]["state"] == "retry_ready"
-}
-
-/// A give-up marker lets the executor make progress without pretending the role answered.
-pub fn gave_up(result: &Value) -> bool {
-    result["autopilot_unknown_recovery"]["state"] == "gave_up"
+    let snapshot = session_source::translate(&ask.session, page, status).snapshot;
+    let messages = &snapshot.messages;
+    let in_window = |message: &super::NormalizedMessage| {
+        message
+            .create_time
+            .is_some_and(|s| s >= since_ms as f64 / 1000.0)
+    };
+    let matches_prompt = |text: &str| {
+        sent_digest.map_or_else(
+            || text == ask.prompt,
+            |wanted| digest(text.trim().as_bytes()) == wanted,
+        )
+    };
+    if let Some(index) = messages.iter().rposition(|message| {
+        message.role == super::Role::User && matches_prompt(&message.text) && in_window(message)
+    }) {
+        return messages[index + 1..]
+            .iter()
+            .take_while(|message| message.role != super::Role::User)
+            .filter_map(|message| {
+                let text = message.text.trim();
+                let finished = message.end_turn == Some(true)
+                    && message.completion_status.as_deref() == Some("finished_successfully");
+                let indexed = !session_source::is_running(status)
+                    && page["ended_message_ids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id == &message.id));
+                (message.role == super::Role::Assistant
+                    && !text.is_empty()
+                    && (finished || indexed))
+                    .then(|| Reading::Answer(text.to_owned()))
+            })
+            .last()
+            .unwrap_or(Reading::Look(Look::Present));
+    }
+    // The browser's public page is a latest window, not complete history. It can
+    // prove absence only when it reaches back before this question could have landed.
+    let covered = page["next_cursor"].is_null()
+        && page["backwards_cursor"].is_null()
+        && page["limitations"]
+            .as_array()
+            .and_then(|limits| limits.first())
+            .and_then(Value::as_str)
+            == Some(LATEST_LIMITATION)
+        && messages.first().is_some_and(|message| !in_window(message));
+    let uncertain = snapshot.omitted == Some(true) && !covered
+        || rows.iter().any(|row| {
+            row["role"] == "user"
+                && row["text"].as_str().is_some_and(matches_prompt)
+                && session_source::row_time_ms(row).is_none()
+        });
+    Reading::Look(if uncertain {
+        Look::Unreadable
+    } else {
+        Look::Absent
+    })
 }
 
 #[cfg(test)]
@@ -146,158 +246,197 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn start(attempt: u32) -> Recovery {
+        let ask = Ask {
+            key: "k".into(),
+            role: Role::Leader,
+            session: "s".into(),
+            prompt: "p".into(),
+        };
+        let run = RunView {
+            kind: "workflow".into(),
+            request_key: String::new(),
+            phase: Phase::Ended,
+            args: ask_run::ask_args(&ask, attempt),
+            result: Value::Null,
+            dispatches: vec![json!({"last_error": RECORDED_UNKNOWN})],
+            updated_ms: 0,
+        };
+        Recovery::for_attempt(None, "k", &run).unwrap()
+    }
+
     #[test]
     fn unknown_role_ask_decision_table() {
+        let initial = start(1);
+        let (one, _) = initial
+            .clone()
+            .observed(Reading::Look(Look::Absent), 60_000);
+        let (two, _) = one.clone().observed(Reading::Look(Look::Absent), 240_000);
         let cases = [
+            (&initial, 59_999, Decision::Wait),
+            (&initial, 60_000, Decision::Look),
+            (&one, 239_999, Decision::Wait),
+            (&one, 240_000, Decision::Look),
+            (&two, 719_999, Decision::Wait),
+            (&two, 720_000, Decision::Look),
+        ];
+        for (saved, at, expected) in cases {
+            assert_eq!(saved.due(at), expected, "{saved:?} at {at}");
+        }
+        let capped = Recovery {
+            attempt: MAX_ATTEMPT,
+            ..two.clone()
+        };
+        let cases = [
+            (&one, Look::Absent, 240_000, Decision::Wait, 2),
+            (&two, Look::Absent, 720_000, Decision::AskAgain, 2),
+            (&two, Look::Present, 720_000, Decision::Wait, 0),
+            (&two, Look::Unreadable, 720_000, Decision::Wait, 2),
             (
-                "first look is delayed",
-                1,
-                0,
-                1_000,
-                ChatState::Absent,
-                1_000,
-                Decision::Wait,
-            ),
-            (
-                "first absent look",
-                1,
-                0,
-                0,
-                ChatState::Absent,
-                60_000,
-                Decision::Look,
-            ),
-            (
-                "second absent look",
-                1,
-                1,
-                60_000,
-                ChatState::Absent,
-                240_000,
-                Decision::Look,
-            ),
-            (
-                "reask follows the two absent looks",
-                1,
-                2,
-                240_000,
-                ChatState::Absent,
+                &capped,
+                Look::Absent,
                 720_000,
-                Decision::AskAgain,
+                Decision::GiveUp(Failure::CouldNotAsk),
+                2,
             ),
             (
-                "a question waits for its answer",
-                1,
+                &initial,
+                Look::Unreadable,
+                ROLE_TIMEOUT_MS,
+                Decision::GiveUp(Failure::CouldNotAsk),
                 0,
+            ),
+            (
+                &initial,
+                Look::Present,
+                ROLE_TIMEOUT_MS,
+                Decision::GiveUp(Failure::DidNotAnswer),
                 0,
-                ChatState::Present,
-                60_000,
-                Decision::Look,
-            ),
-            (
-                "an unreadable role chat is looked at again",
-                1,
-                0,
-                0,
-                ChatState::Unavailable,
-                60_000,
-                Decision::Look,
-            ),
-            (
-                "later keyed attempts use the same bounded schedule",
-                2,
-                2,
-                240_000,
-                ChatState::Absent,
-                720_000,
-                Decision::AskAgain,
-            ),
-            (
-                "the bounded schedule ends",
-                MAX_ATTEMPT,
-                2,
-                240_000,
-                ChatState::Absent,
-                720_000,
-                Decision::GiveUp,
-            ),
-            (
-                "current question overrides a stale absent retry observation",
-                MAX_ATTEMPT,
-                2,
-                240_000,
-                ChatState::Present,
-                720_000,
-                Decision::Look,
-            ),
-            (
-                "current unreadable observation cannot give up",
-                MAX_ATTEMPT,
-                2,
-                240_000,
-                ChatState::Unavailable,
-                720_000,
-                Decision::Look,
             ),
         ];
-        for (name, attempt, absent, checked, state, now, expected) in cases {
+        for (saved, look, at, expected, absent) in cases {
+            let (next, action) = saved.clone().observed(Reading::Look(look), at);
             assert_eq!(
-                decide(attempt, absent, checked, state, now),
+                (action, next.absent),
+                (expected, absent),
+                "{look:?} at {at}"
+            );
+        }
+        let (answered, action) = two.observed(Reading::Answer("verdict".into()), ROLE_TIMEOUT_MS);
+        assert_eq!(action, Decision::Wait);
+        assert_eq!(answered.answer.as_deref(), Some("verdict"));
+        assert_eq!(answered.due(ROLE_TIMEOUT_MS + 1), Decision::Wait);
+        assert_eq!(
+            Failure::CouldNotAsk.reason(Role::Leader),
+            "the leader could not be asked"
+        );
+        assert_eq!(
+            Failure::DidNotAnswer.reason(Role::Summarizer),
+            "the summarizer did not answer"
+        );
+    }
+
+    #[test]
+    fn unknown_role_ask_reads_only_its_finished_turn() {
+        let ask = Ask {
+            key: "k".into(),
+            role: Role::Leader,
+            session: "s".into(),
+            prompt: "question".into(),
+        };
+        let user = json!({"role":"user","created":2.0,"text":"question"});
+        let partial = json!({"role":"assistant","created":3.0,"text":"verdict","partial":true,"completed":3.0,"phase":"stop"});
+        let answer = json!({"role":"assistant","created":4.0,"text":"verdict","completed":4.0,"phase":"stop"});
+        let newer = json!({"role":"user","created":3.5,"text":"different question"});
+        let cases = [
+            (
+                "finished",
+                json!({"messages":[answer,user]}),
+                "idle",
+                2,
+                Reading::Answer("verdict".into()),
+            ),
+            (
+                "partial",
+                json!({"messages":[user,partial]}),
+                "idle",
+                2,
+                Reading::Look(Look::Present),
+            ),
+            (
+                "unrelated with identical text",
+                json!({"messages":[user,partial,newer,answer]}),
+                "idle",
+                2,
+                Reading::Look(Look::Present),
+            ),
+            (
+                "still running",
+                json!({"messages":[user,answer]}),
+                "running",
+                2,
+                Reading::Look(Look::Present),
+            ),
+            (
+                "old question",
+                json!({"messages":[user,answer]}),
+                "idle",
+                3,
+                Reading::Look(Look::Absent),
+            ),
+            (
+                "indexed browser reply",
+                json!({"messages":[user,{"role":"assistant","id":"a","created":4.0,"text":"verdict"}],"ended_message_ids":["a"]}),
+                "idle",
+                2,
+                Reading::Answer("verdict".into()),
+            ),
+            (
+                "legacy latest window covers delivery",
+                json!({"messages":[user],"complete":false,"limitations":[LATEST_LIMITATION]}),
+                "idle",
+                3,
+                Reading::Look(Look::Absent),
+            ),
+            (
+                "legacy latest window does not cover delivery",
+                json!({"messages":[],"complete":false,"limitations":[LATEST_LIMITATION]}),
+                "idle",
+                2,
+                Reading::Look(Look::Unreadable),
+            ),
+            (
+                "clipped",
+                json!({"messages":[],"next_cursor":"older"}),
+                "idle",
+                2,
+                Reading::Look(Look::Unreadable),
+            ),
+            (
+                "failed read",
+                json!({"code":"owner_read_timeout"}),
+                "idle",
+                2,
+                Reading::Look(Look::Unreadable),
+            ),
+        ];
+        let sent = digest("wire question".as_bytes());
+        assert_eq!(
+            read_chat(
+                &json!({"messages":[{"role":"user","created":2.0,"text":"wire question"}]}),
+                &json!({"status":"idle"}),
+                &ask,
+                2,
+                Some(&sent)
+            ),
+            Reading::Look(Look::Present)
+        );
+        for (name, page, status, since, expected) in cases {
+            assert_eq!(
+                read_chat(&page, &json!({"status":status}), &ask, since, None),
                 expected,
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    fn recorded_receipt_deadline_is_the_unknown_case() {
-        assert_eq!(
-            RECORDED_UNKNOWN,
-            "delivery outcome unknown: receipt deadline elapsed"
-        );
-        assert_eq!(
-            look_state(
-                &json!({"autopilot_unknown_recovery": {"absent_looks": 2, "last_checked_ms": 7}})
-            ),
-            (2, 7, ChatState::Absent)
-        );
-    }
-
-    #[test]
-    fn role_chat_answer_table() {
-        let page = json!({"messages": [
-            {"role": "user", "text": "DONE"},
-            {"role": "assistant", "text": "   "},
-            {"role": "assistant", "text": "answer", "created": 2.0, "completed": true, "phase": "stop"}
-        ]});
-        assert_eq!(chat_state(&page, "DONE"), ChatState::Present);
-        assert_eq!(answer(&page, &json!({"status":"stopped"}), "DONE").as_deref(), Some("answer"));
-        let partial = json!({"messages": [
-            {"role":"user", "text":"DONE"},
-            {"role":"assistant", "text":"partial verdict", "created": 2.0, "completed": null, "phase":"continue"},
-            {"role":"assistant", "text":"finished verdict", "created": 3.0, "completed": true, "phase":"stop"}
-        ]});
-        assert_eq!(
-            answer(&partial, &json!({"status":"stopped"}), "DONE").as_deref(),
-            Some("finished verdict")
-        );
-        let last_prompt = json!({"messages": [
-            {"role":"user", "text":"DONE"},
-            {"role":"assistant", "text":"stale result", "created": 2.0, "completed": true, "phase":"stop"},
-            {"role":"user", "text":"DONE"},
-            {"role":"assistant", "text":"unfinished newest", "created": 4.0, "completed": true, "phase":"stop"}
-        ]});
-        assert_eq!(answer(&last_prompt, &json!({"status":"running"}), "DONE"), None);
-        assert_eq!(
-            chat_state(
-                &json!({"messages": [{"role": "user", "text": "other"}]}),
-                "DONE"
-            ),
-            ChatState::Absent
-        );
-        assert_eq!(
-            chat_state(&json!({"code": "owner_read_timeout"}), "DONE"),
-            ChatState::Unavailable
-        );
     }
 }

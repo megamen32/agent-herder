@@ -2,7 +2,7 @@
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
     Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::{Brief, claims_end, refresh},
-    detect_commands, finish, prompts, text_runs,
+    detect_commands, finish::stop, prompts, text_runs, unknown_ask::{Recovery, Review},
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
@@ -17,6 +17,9 @@ use std::{collections::HashSet, time::Duration};
 #[path = "tick_expiry.rs"]
 mod expiry;
 use expiry::expiry;
+#[path = "tick_observation.rs"]
+mod observation;
+pub use observation::Observation;
 
 #[cfg(test)]
 #[path = "tick_tests.rs"]
@@ -26,6 +29,8 @@ mod tests;
 pub struct Runtime {
     pub run: Option<Run>,
     pub pending: Vec<Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_recovery: Option<Recovery>,
     pub own_ids: HashSet<String>,
     pub backoff: backoff::Backoff,
     /// Callbacks owed to the Claude thread. Kept apart from `pending`, so a run that ends with one
@@ -112,28 +117,6 @@ pub struct Receipt {
     pub key: String,
     pub body: String,
 }
-pub enum Observation<'a> {
-    /// Nothing was seen of the chat: no open tab, or a page that could not be read.
-    Missing,
-    RateLimited {
-        base_ms: u64,
-        cap_ms: u64,
-        jitter_ms: u64,
-    },
-    View {
-        snapshot: &'a ConversationSnapshot,
-        status: Status<'a>,
-        roles: &'a Reservation,
-        others: &'a [Reservation],
-        callback: Option<&'a str>,
-        receipt: Option<Receipt>,
-        /// Cursor for a chat that has no cursor yet (see `baseline::entry_for`). None keeps the
-        /// first-observation exemption of the history.
-        entry_cursor: Option<String>,
-        declared: Option<Brief<'a>>,
-    },
-}
-
 /// Seconds without progress after which a run is stopped (`expiry`). Visibility names it in the sweep.
 pub const PROGRESS_TIMEOUT_S: u64 = 1800;
 
@@ -146,7 +129,13 @@ pub fn tick(
         return (chat, vec![]);
     };
     let task = chat.active.as_ref().and_then(|active| active.start.task());
-    let effects = decide(&mut chat, observation, now_ms);
+    let (observation, review) = match observation {
+        Observation::RoleReview(observation, review) => (*observation, review),
+        other => (other, Review::Normal),
+    };
+    let effects = decide(&mut chat, observation, review, now_ms);
+    expiry::clear_settled_recovery(&mut chat);
+
     chat.version = version;
     if let Some(stop) = super::last_stop_of(&effects, now_ms / 1000) {
         chat.last_stop = Some(super::LastStop { task, ..stop });
@@ -179,7 +168,7 @@ pub fn tick(
     (chat, effects)
 }
 
-fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> Vec<Effect> {
+fn decide(chat: &mut ChatRecord, observation: Observation<'_>, review: Review, now_ms: u64) -> Vec<Effect> {
     let at = now_ms / 1000;
     if let Some(run) = &chat.runtime.run {
         if chat
@@ -232,13 +221,13 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             *chat = baseline::unaccepted(chat, entry_cursor);
             // The page may show an old copy of the chat without the place the run stopped at (live 24.12). That says
             // nothing about the turn: the next read may show it, and a run without progress ends by its own clock.
-            return expiry(chat, at).unwrap_or_default();
+            return expiry(chat, at, review).unwrap_or_default();
         };
         *chat = next;
         if chat.active.as_ref().is_some_and(|a| a.off_requested) {
             return stop(chat, "disabled by human".into());
         }
-        if let Some(e) = expiry(chat, at) {
+        if let Some(e) = expiry(chat, at, review) {
             return e;
         }
         if now_ms < chat.runtime.backoff.until_ms {
@@ -263,10 +252,10 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         }
         let run = chat.runtime.run.as_ref().unwrap();
         if !baseline::complete_read(snapshot, Some(&run.cursor), fresh, &chat.runtime.own_ids) {
-            return expiry(chat, at).unwrap_or_default();
+            return expiry(chat, at, review).unwrap_or_default();
         }
         let Some(boundary) = messages.iter().position(|m| m.id == run.cursor) else {
-            return expiry(chat, at).unwrap_or_default();
+            return expiry(chat, at, review).unwrap_or_default();
         };
         let Ok((_, commands, _)) =
             detect_commands(messages, Some(&run.cursor), &chat.runtime.own_ids, None)
@@ -331,7 +320,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         }
         return observe_turn(chat, messages, status, at);
     }
-    if let Some(e) = expiry(chat, at) {
+    if let Some(e) = expiry(chat, at, review) {
         return e;
     }
     match observation {
@@ -550,15 +539,6 @@ fn fail(chat: &mut ChatRecord) -> Vec<Effect> {
     } else {
         vec![]
     }
-}
-/// Ends the run in this save. The roles stay reserved until the stop receipt (`stop_receipt`).
-fn stop(chat: &mut ChatRecord, reason: String) -> Vec<Effect> {
-    // The finish callback reads the run's thread, result and key, so it is taken before they are cleared.
-    let finish = finish::effect(chat, &reason);
-    let run_key = chat.active.take().unwrap().start.manual_key;
-    chat.runtime.run = None;
-    chat.runtime.pending.clear();
-    std::iter::once(Effect::StopRun { run_key, reason }).chain(finish).collect()
 }
 pub(super) fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
     let run = chat.runtime.run.as_mut().unwrap();

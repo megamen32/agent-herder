@@ -2,7 +2,6 @@
 //! asks that must be admitted again, and the ask receipt the tick receives. No I/O here; the
 //! shell that reads tabs and admits runs is `tick_edge.rs`.
 use super::{
-    ask_delivery,
     ask_run::{self, RunView},
     cron,
     executor::{self, Step},
@@ -10,6 +9,7 @@ use super::{
     live::Voice,
     roles::Reservation,
     tick::{Effect, Intent, Observation, Receipt},
+    unknown_ask::{Decision, Failure, Recovery, Review},
     ChatRecord,
 };
 use crate::adapters::chatgpt::{
@@ -81,52 +81,20 @@ pub fn is_ask(effect: &Effect) -> bool {
     matches!(effect, Effect::AskSummarizer { .. } | Effect::AskLeader { .. })
 }
 
-/// Pure: a pending ask that may be admitted now: it was never admitted (usually because its
-/// session head was busy), or its last attempt ended known not sent and its pause is over (`ask_run::retry_due`).
-pub fn redrive_asks(pending: &[Intent], runs: &[RunView], now_ms: u64) -> Vec<Step> {
-    pending
-        .iter()
+/// Pure: work due for pending asks. Unknown delivery gets a read, not an enqueue.
+pub fn redrive_asks(pending: &[Intent], saved: Option<&Recovery>, runs: &[RunView], now_ms: u64) -> Vec<Step> {
+    pending.iter()
         .filter(|intent| intent.receipt.is_none() && is_ask(&intent.effect))
         .filter_map(|intent| {
-            let Some(latest) = ask_run::latest_attempt(runs, &intent.key) else {
-                return Some(executor::step(intent));
-            };
-            if latest.phase != ask_run::Phase::Ended {
-                return None;
-            }
-            if ask_delivery::delivery_of(latest.phase, &latest.dispatches) == ask_delivery::Delivery::Unknown {
-                if super::unknown_ask::gave_up(&latest.result) {
-                    return None;
-                }
-                let (absent, checked, state) = super::unknown_ask::look_state(&latest.result);
-                return match super::unknown_ask::decide(
-                    ask_run::attempt_of(latest),
-                    absent,
-                    checked.max(latest.updated_ms),
-                    state,
-                    now_ms,
-                ) {
-                    super::unknown_ask::Decision::Wait => None,
-                    super::unknown_ask::Decision::Look
-                    | super::unknown_ask::Decision::AskAgain
-                    | super::unknown_ask::Decision::GiveUp => match &intent.effect {
-                        Effect::AskSummarizer { session, prompt, .. } => Some(executor::reconcile(
-                            intent,
-                            session,
-                            super::ask_queue::Role::Summarizer,
-                            prompt,
-                        )),
-                        Effect::AskLeader { session, prompt, .. } => Some(executor::reconcile(
-                            intent,
-                            session,
-                            super::ask_queue::Role::Leader,
-                            prompt,
-                        )),
-                        _ => None,
-                    },
+            let step = executor::step(intent);
+            let latest = ask_run::latest_attempt(runs, &intent.key);
+            if let Some(recovery) = latest.and_then(|run| Recovery::for_attempt(saved, &intent.key, run)) {
+                return match step {
+                    Step::Enqueue(ask) if recovery.due(now_ms) == Decision::Look => Some(Step::Reconcile(ask)),
+                    _ => None,
                 };
             }
-            ask_run::retry_due(runs, &intent.key, now_ms).then(|| executor::step(intent))
+            ask_run::retry_due(runs, &intent.key, now_ms).then_some(step)
         })
         .collect()
 }
@@ -136,7 +104,7 @@ pub fn redrive(record: &ChatRecord, runs: &[RunView], now_ms: u64) -> Vec<Step> 
     if record.active.as_ref().is_some_and(|active| active.off_requested) {
         return Vec::new();
     }
-    redrive_asks(&record.runtime.pending, runs, now_ms)
+    redrive_asks(&record.runtime.pending, record.runtime.role_recovery.as_ref(), runs, now_ms)
 }
 
 /// Pure: the first pending ask whose run completed, as the tick receipt for this sweep.
@@ -145,6 +113,32 @@ pub fn pick_receipt(pending: &[Intent], runs: &[RunView]) -> Option<Receipt> {
         .iter()
         .filter(|intent| intent.receipt.is_none() && is_ask(&intent.effect))
         .find_map(|intent| ask_run::receipt_for(runs, &intent.key))
+}
+
+/// While a role delivery is being reconciled, the progress clock is not the executor's.
+pub fn role_review(record: &ChatRecord, runs: &[RunView]) -> (Review, Option<Receipt>) {
+    let saved = record.runtime.role_recovery.as_ref();
+    for intent in &record.runtime.pending {
+        let Step::Enqueue(ask) = executor::step(intent) else { continue };
+        let latest = ask_run::latest_attempt(runs, &ask.key);
+        if let Some(recovery) = latest.and_then(|run| Recovery::for_attempt(saved, &ask.key, run)) {
+            let receipt = recovery.answer.map(|body| Receipt { key: ask.key, body });
+            let review = recovery.failure.map_or(Review::Pending, |reason| Review::Failed(reason.reason(ask.role)));
+            return (review, receipt);
+        }
+        if saved.is_some_and(|recovery| recovery.key == ask.key) {
+            // A re-ask or its receipt still belongs to the role; don't revive the old
+            // executor deadline while the reply is open or being consumed.
+            let ended = latest.is_some_and(|run| run.phase == ask_run::Phase::Ended);
+            let review = if ended && ask_run::next_attempt(runs, &ask.key).is_none() {
+                Review::Failed(Failure::CouldNotAsk.reason(ask.role))
+            } else {
+                Review::Pending
+            };
+            return (review, None);
+        }
+    }
+    (Review::Normal, None)
 }
 
 /// Pure: maps one passive reading of a chat to the observation the tick consumes.
@@ -165,15 +159,22 @@ pub fn observe<'a>(
     declared: Option<super::declared::Brief<'a>>,
     now_ms: u64,
 ) -> Observation<'a> {
-    match reading {
+    let (review, recovered) = role_review(record, runs);
+    let observation = match reading {
         Ok(Some(snapshot)) => Observation::View {
             snapshot,
             status: status_of(&snapshot.messages),
             roles,
             others,
             callback,
-            receipt: pick_receipt(&record.runtime.pending, runs)
-                .or_else(|| leader_silent::receipt(&record.runtime, runs, status_of(&snapshot.messages), now_ms)),
+            receipt: recovered.or_else(|| pick_receipt(&record.runtime.pending, runs))
+                .or_else(|| {
+                    if review == Review::Normal {
+                        leader_silent::receipt(&record.runtime, runs, status_of(&snapshot.messages), now_ms)
+                    } else {
+                        None
+                    }
+                }),
             entry_cursor,
             declared,
         },
@@ -184,7 +185,8 @@ pub fn observe<'a>(
             jitter_ms,
         },
         Err(PassiveError::Transport | PassiveError::NoData | PassiveError::Duplicate | PassiveError::AccountChanged) => Observation::Missing,
-    }
+    };
+    if review == Review::Normal { observation } else { Observation::RoleReview(Box::new(observation), review) }
 }
 
 #[cfg(test)]
@@ -309,12 +311,12 @@ mod tests {
         };
         // Only a never-admitted ask, or one whose last attempt was known not sent, is admitted again.
         assert_eq!(
-            keys(redrive_asks(&pending, &runs, 0)),
+            keys(redrive_asks(&pending, None, &runs, 0)),
             vec!["ask-behind".to_string(), "ask-not-sent".to_string()],
         );
         // With no run at all, every unanswered ask is admitted again; answered asks and notices are not.
         assert_eq!(
-            keys(redrive_asks(&pending, &[], 0)),
+            keys(redrive_asks(&pending, None, &[], 0)),
             vec!["ask-behind", "ask-open", "ask-done", "ask-ended", "ask-not-sent", "ask-unknown"],
         );
     }
@@ -334,7 +336,7 @@ mod tests {
             ..run("done:1:0", ask_run::Phase::Ended, Value::Null)
         };
         assert_eq!(
-            redrive_asks(&pending, &[run], 60_000),
+            redrive_asks(&pending, None, &[run], 60_000),
             vec![Step::Reconcile(Ask {
                 key: "done:1:0".into(),
                 session: "leader".into(),
@@ -418,6 +420,7 @@ mod tests {
                     "view"
                 }
                 Observation::Missing => "missing",
+                Observation::RoleReview(_, _) => panic!("unexpected role recovery"),
                 Observation::RateLimited { base_ms, cap_ms, jitter_ms } => {
                     assert_eq!((base_ms, cap_ms, jitter_ms), (cron::RATE_BASE_MS, cron::RATE_CAP_MS, 7));
                     "rate"

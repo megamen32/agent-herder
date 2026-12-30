@@ -94,16 +94,6 @@ fn enqueue(intent: &Intent, session: &str, role: Role, prompt: &str) -> Step {
     })
 }
 
-/// Pure: inspect the role chat before deciding whether an unknown delivery may be repeated.
-pub(super) fn reconcile(intent: &Intent, session: &str, role: Role, prompt: &str) -> Step {
-    Step::Reconcile(Ask {
-        key: intent.key.clone(),
-        session: session.to_owned(),
-        role,
-        prompt: prompt.to_owned(),
-    })
-}
-
 /// A background request may run only when the stored backoff deadline has passed.
 pub fn gate(state: Backoff, now_ms: u64) -> Option<u64> {
     match backoff::poll(state, now_ms) {

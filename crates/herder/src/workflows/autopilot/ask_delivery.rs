@@ -92,20 +92,10 @@ pub fn warnings(chat: &str, pending: &[Intent], runs: &[RunView], now_ms: u64) -
                     ),
                 },
                 Delivery::Unknown | Delivery::Sent => {
-                    let recorded = latest.dispatches.iter().any(|entry| entry["last_error"].as_str() == Some(super::unknown_ask::RECORDED_UNKNOWN));
-                    if recorded {
-                        let (looks, _, _) = super::unknown_ask::look_state(&latest.result);
-                        format!(
-                            "chat {chat}: {} could not be asked ({});{} the executor keeps its DONE text",
-                            role_name(&intent.effect),
-                            super::unknown_ask::RECORDED_UNKNOWN,
-                            if looks == 0 { " checking the role chat" } else { " role-chat recovery is pending" }
-                        )
+                    if super::unknown_ask::Recovery::for_attempt(None, &intent.key, latest).is_some() {
+                        format!("chat {chat}: checking the {}'s chat after an unknown delivery outcome", role_name(&intent.effect))
                     } else {
-                        format!(
-                            "chat {chat}: ask {} ended with an unknown delivery outcome; not resent, reconcile by key",
-                            intent.key
-                        )
+                        format!("chat {chat}: ask {} ended with an unknown delivery outcome; not resent, reconcile by key", intent.key)
                     }
                 },
             })
