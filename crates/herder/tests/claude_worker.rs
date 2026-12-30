@@ -622,15 +622,12 @@ fn a_killed_turn_is_resumed_once_under_a_living_runner() {
     fs::remove_file(root.join("begun")).unwrap();
     send("twice");
     begun();
-    // The session's second turn already resumes from its own start; the
-    // resumed generation after the kill is told apart by its fresh pid.
-    let killed = kill_turn(&file);
-    assert_ne!(killed, first_cli, "a fresh turn must run its own CLI");
+    assert_ne!(kill_turn(&file), first_cli, "a fresh turn must run its own CLI");
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     loop {
         let resumed = row();
         let pid = resumed["process"]["pid"].as_u64().unwrap_or(0);
-        if pid != 0 && pid != killed {
+        if calls().matches("--resume").count() == 2 && pid != first_cli {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "the runner never resumed the killed turn");
@@ -644,14 +641,15 @@ fn a_killed_turn_is_resumed_once_under_a_living_runner() {
             break;
         }
         assert!(
-            calls().matches("--resume").count() <= 3,
+            calls().matches("--resume").count() <= 2,
             "the resumed turn was restarted after the second kill: {}",
             calls()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(status, "failed");
-    assert_eq!(calls().matches("--resume").count(), 3, "{}", calls());
+    assert_eq!(calls().matches("--resume").count(), 2, "{}", calls());
+}
 /// A first turn killed before the CLI wrote its conversation used to be
 /// unresumable: `--resume` found nothing. It now starts the conversation over.
 #[test]
