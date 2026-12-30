@@ -107,9 +107,19 @@ mod tests {
             "quoted owner words"
         );
         assert_eq!(owner_request_talk("Mail in herder (пастух), topic x"), "");
-        assert_eq!(owner_request_talk("Coordinator relay: owner said x"), "");
-        assert_eq!(owner_request_talk("\n  Coordinator relay: owner said x"), "");
-        assert_eq!(owner_request_talk("\u{00a0}Coordinator relay: owner said x"), "");
+        for (label, text, expected) in [
+            ("plain", "Coordinator relay: owner said x", ""),
+            ("newline", "\n  Coordinator relay: owner said x", ""),
+            ("tab", "\tCoordinator relay: owner said x", ""),
+            ("nbsp", "\u{00a0}Coordinator relay: owner said x", ""),
+            (
+                "case-sensitive",
+                "coordinator relay: owner said x",
+                "coordinator relay: owner said x",
+            ),
+        ] {
+            assert_eq!(owner_request_talk(text), expected, "{label}");
+        }
     }
 
     #[test]
