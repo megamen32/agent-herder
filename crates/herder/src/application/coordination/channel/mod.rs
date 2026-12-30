@@ -61,4 +61,6 @@ pub use wake::{
 };
 
 #[cfg(test)]
+pub(super) use task::TaskDecision;
+#[cfg(test)]
 mod tests;
