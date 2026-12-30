@@ -62,6 +62,37 @@ export function strengthText({ rank, of, effort, ours }: Strength) {
   return `Сила: ${rank}-е место из ${of}` + (differs ? ` (замер на ${efforts[effort] ?? effort}, у нас ${efforts[ours] ?? ours})` : "");
 }
 
+type Meter = { fill?: number; text: string; tone?: LimitMark["tone"] };
+
+/** Strength as a bar on one scale for all rows: the first place fills it, the last one leaves almost nothing. */
+export function strengthMeter(strength?: Strength): Meter {
+  if (!strength || !(strength.of > 0)) return { text: "нет оценки" };
+  const { rank, of } = strength;
+  return { fill: Math.min(100, Math.max(1, Math.round((of - rank + 1) / of * 100))), text: `${rank}-е место` };
+}
+
+/** What is left of the limit as a bar, and for how many items the week lasts. */
+export function leftMeter(limit?: Limit): Meter {
+  if (!limit || !Number.isFinite(limit.remainingPercent)) return { text: "неизвестно", tone: "neutral" };
+  const fill = Math.min(100, Math.max(0, Math.round(limit.remainingPercent)));
+  const items = limit.window === "weekly" && limit.itemPercent ? limit.remainingPercent / limit.itemPercent : 0;
+  return {
+    fill, tone: fill <= 5 ? "red" : fill <= 20 ? "amber" : "neutral",
+    text: `${fill} %${limit.window === "session" ? " сессии" : ""}` +
+      (items >= 1 ? `, ≈ ${items.toLocaleString("ru", { maximumSignificantDigits: 2 }).replace(/\s/g, " ")} дел` : ""),
+  };
+}
+
+function MeterRow({ label, meter, full }: { label: string; meter: Meter; full: string }) {
+  return <span className={`model-meter tone-${meter.tone ?? "neutral"}`} role="img" aria-label={full} title={full}>
+    <span>{label}</span>
+    <span className={meter.fill === undefined ? "model-meter-track model-meter-none" : "model-meter-track"}>
+      {meter.fill !== undefined && <span className="limit-bar-fill" style={{ width: `${meter.fill}%` }} />}
+    </span>
+    <span>{meter.text}</span>
+  </span>;
+}
+
 const placeless = "Дела не получает: не указано, где запускать";
 
 /** True when a model has no place to run and no note that explains why. */
@@ -162,20 +193,24 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
             reorder(index, target < 0 ? rows.length - 1 : target);
           }}>⠿</button>
         <span>{index + 1}. {versionedName(models, name)}
-          {Object.hasOwn(models.places, name) ? <>
-            {limit && Number.isFinite(limit.remainingPercent) && <small>{limitText(limit)}</small>}
-            {strength[name] && <small>{strengthText(strength[name])}</small>}
-          </> : needsPlace(models, name) ? <small>{placeless} <button type="button" className="worker-place-set"
+          {Object.hasOwn(models.places, name) ? null : needsPlace(models, name) ? <small>{placeless} <button type="button" className="worker-place-set"
             onClick={() => { change({ ...models, places: { ...models.places, [name]: { instance: "" } } }); focusPlace(name); }}>Указать</button></small>
             : <small>{models.notes?.[name]}</small>}
         </span>
         <input type="checkbox" role="switch" aria-label={`${name} во всех списках`} title="Во всех списках"
           checked={!off.includes(name)} onChange={() => change({ ...models, off: toggle(off, name) })} />
         <details className="worker-options"><summary aria-label={`Действия: ${name}`}>⋯</summary>
+          {strength[name] && <small>{strengthText(strength[name])}</small>}
+          {limit && <small>{limitText(limit)}</small>}
           {index > 0 && <label><input type="checkbox" aria-label={`${name} наравне с предыдущей`}
             checked={positions[index] === positions[index - 1]} onChange={() => join(index)} />наравне с предыдущей</label>}
           <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(pack(groups.map(group => remove(group, name))))}>× Убрать</button>
         </details>
+        {Object.hasOwn(models.places, name) && <div className="model-meters">
+          <MeterRow label="Сила" meter={strengthMeter(strength[name])}
+            full={strength[name] ? strengthText(strength[name]) : "Силу этой модели ещё не измеряли"} />
+          {limit && <MeterRow label="Осталось" meter={leftMeter(limit)} full={limitText(limit)} />}
+        </div>}
       </li>;
       })}</ol>
       {groups.some(group => group.length > 1) && <small>Из равных берётся та, чья подписка сильнее отстаёт по времени. Если все уже впереди него, решает порядок в списке</small>}
