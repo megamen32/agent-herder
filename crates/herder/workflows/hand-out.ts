@@ -26,7 +26,9 @@ const longestWait = 24 * 3600000;
 const rarest = 3600000;
 
 // `last`: the deadline has come, this read decides; nothing waits or repairs after it.
-type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string; last?: boolean };
+// `plain`: reads in a row that saw no checks at all — a repository that registers none would
+// otherwise hold the item for a whole day on the pending rule.
+type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string; last?: boolean; plain?: number };
 
 type Seen =
   | { kind: "woke"; nowMs: number }
@@ -62,7 +64,7 @@ export function advance(f: Follower, seen: Seen): Move {
   }
   if (seen.kind === "repaired") {
     if (seen.outcome !== "done") return { move: "finish", outcome: seen.outcome, result: seen.result };
-    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: interval } };
+    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, plain: 0, delayMs: interval } };
   }
   if ("error" in seen) {
     if (f.last) return finish(f.base, neverFinished, "not_done");
@@ -78,12 +80,18 @@ export function advance(f: Follower, seen: Seen): Move {
     if (f.repairs === 2 || f.last) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
     return { move: "repair", note: decision, next: { ...f, errors: 0 } };
   }
-  if (f.last && (seen.pull.conflict == null || checks.pending.length || (!checks.passed && !checks.failed.length))) {
+  // Two reads apart, a PR with no checks registered is green as it stands (30.12.2026,
+  // server-100: five items sat held ~12 h on such PRs, and the items after them never started).
+  if (!checks.pending.length && !checks.passed && !checks.failed.length) {
+    if (f.plain || f.last) return finish(f.base, "no checks run on this PR");
+    return { move: "sleep", next: { ...f, plain: 1, errors: 0, delayMs: interval } };
+  }
+  if (f.last && (seen.pull.conflict == null || checks.pending.length)) {
     return finish(f.base, neverFinished, "not_done");
   }
   if (seen.pull.conflict == null) return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
-  if (checks.pending.length || (!checks.passed && !checks.failed.length)) {
-    return { move: "sleep", next: { ...f, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, rarest) } };
+  if (checks.pending.length) {
+    return { move: "sleep", next: { ...f, plain: 0, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, rarest) } };
   }
   if (!checks.failed.length) return finish(f.base, "all checks green");
   const decision = checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`).join("\n");
@@ -92,13 +100,20 @@ export function advance(f: Follower, seen: Seen): Move {
 }
 
 type Held = { topic: string; id: string; me: string; run_id: string };
-export function deadRunNote(item: Held, run: any): string | undefined {
-  if (!item.me.startsWith("herder-hands-") || item.me !== `herder-hands-${item.run_id}`
-      || !["failed", "cancelled"].includes(run?.state)) return;
-  const error = run.error || run.result?.error || "no error recorded";
+// A completed run settles its items as it ends; one still held lost its answer on the way.
+const COMPLETED_GRACE_MS = 30 * 60000;
+// Pure: why a held item's run is dead and the item may go open again. Waiting runs wake
+// themselves and Interrupted ones resume on the tick, so neither counts as dead.
+export function deadRunNote(item: Held, run: any, nowMs = 0): string | undefined {
+  if (!item.me.startsWith("herder-hands-") || item.me !== `herder-hands-${item.run_id}`) return;
+  const state = run?.state;
+  const lost = state === "completed" && typeof run.updated_at_ms === "number"
+    && nowMs - run.updated_at_ms > COMPLETED_GRACE_MS;
+  if (!["failed", "cancelled"].includes(state) && !lost) return;
+  const error = run.error || run.result?.error || (lost ? "ended without an answer for this item" : "no error recorded");
   const text = typeof run.result === "string" ? run.result : JSON.stringify(run.result ?? "");
   const pr = text.match(/https:\/\/github\.com\/[^\s)]+\/pull\/\d+/)?.[0];
-  return `Hand-out run ${item.run_id} ended ${run.state}: ${error}${pr ? `; PR ${pr}` : ""}`;
+  return `Hand-out run ${item.run_id} ended ${state}: ${error}${pr ? `; PR ${pr}` : ""}`;
 }
 
 async function followChecks(answer: any, prompt: string, run: (text: string) => Promise<any>) {
@@ -491,7 +506,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
   for (const item of list.held ?? []) {
     try {
       const run = (await herder("workflow_status", { run_id: item.run_id }))?.run;
-      const note = deadRunNote(item, run);
+      const note = deadRunNote(item, run, await now());
       if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
     } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
   }
