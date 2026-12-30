@@ -605,7 +605,7 @@ mod tests {
             let channel = fold(&item("a", r#","size":"M""#));
             let answer = Answer { outcome: Ended::Lost, result: result.into(), again: 0, gpt_refused: false };
             let got = change(&channel.tasks["a"], &answer);
-            assert_eq!((got.state, got.size, got.assignee), (GoalState::Open, None, None), "{result}");
+            assert_eq!((got.state, got.size, got.assignee.as_deref()), (GoalState::Open, None, None), "{result}");
             assert!(got.note.contains("sign-in was refused"), "{}", got.note);
             assert_eq!(tried(&answer, &got), Try::Lost);
         }
