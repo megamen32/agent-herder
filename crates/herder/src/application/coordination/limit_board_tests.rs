@@ -351,3 +351,21 @@ fn raw_weekly_exhaustion_and_underflow_are_distinct_from_display_rounding() {
         json!({"window":"weekly","used_percent":40.,"reset_at":NOW+DAY}));
     assert_eq!(read_weekly(&duplicate, NOW), json!([]));
 }
+
+#[test]
+fn matching_week_of_two_accounts_never_guesses_a_token_estimate() {
+    let source = plans();
+    let reading = read_weekly(&source, NOW);
+    // Only one measured Codex row answered, but two configured names have the
+    // same renewal moment. The ordinary board may pick a name; left must not.
+    let names = vec![("first-fixture".into(), NOW + DAY), ("other-fixture".into(), NOW + DAY)];
+    let rates = json!([
+        {"accountId":"codex:first-fixture","models":[measured_rate("fixture-model",100.)]},
+        {"accountId":"codex:other-fixture","models":[measured_rate("fixture-model",999.)]}
+    ]);
+    let result = board_with_rates(&source, &limits(), &BTreeMap::new(), &names,
+        &Names::default(), NOW, &rates, &reading);
+    let subs = result["subscriptions"].as_array().unwrap();
+    assert!(subs.iter().any(|s| s["accountId"] == "codex:first-fixture" && s["known"] == true));
+    assert!(subs.iter().all(|s| s.get("left").is_none()));
+}

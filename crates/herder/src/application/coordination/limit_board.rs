@@ -253,6 +253,18 @@ fn same_read_week(read: &Value, provider: &str, id: &str, source: &Value, bars: 
         && row["resetAt"].as_i64() == Some(reset)).then_some(raw)
 }
 
+// The ordinary board may name a subscription by its matching renewal time.
+// A token estimate may use that derived ID only when the actual weekly bar
+// identifies precisely one known account, and the same one as the board.
+fn estimate_name_is_unique(known: Option<&str>, names: &[(String, i64)], bars: &[Value], now: i64) -> bool {
+    let Some(known) = known else { return true; };
+    let Some((_, reset)) = weekly_bar(bars, now) else { return false; };
+    let mut matching = names.iter().filter(|(name, end)| {
+        same_week(reset, std::iter::once((name.as_str(), *end))).is_some()
+    });
+    matching.next().is_some_and(|(name, _)| name == known) && matching.next().is_none()
+}
+
 fn round_two_significant(value: f64) -> Option<f64> {
     if !value.is_finite() || value < 0. {
         return None;
@@ -377,13 +389,15 @@ fn entries_with_rates(
             if bars.is_empty() && name.is_none() && row["name"].is_null() && useless {
                 continue;
             }
-            let whose = identify(own, provider, row, known_name(provider, row, names));
+            let known_account = known_name(provider, row, names);
+            let whose = identify(own, provider, row, known_account);
             let mut entry = json!({"id":format!("{provider}-{}", out.len() + 1),"title":title,"accountId":whose.id,
                 "account":whose.name(),"plan":name,"known":!bars.is_empty(),"windows":bars});
             if bars.is_empty() {
                 entry["reason"] = json!(reason(row));
             } else if let Some((rates, read)) = estimates {
                 if unavailable_reason(row).is_none()
+                    && estimate_name_is_unique(known_account, names, &bars, now)
                     && let Some(raw) = same_read_week(read, provider, id, row, &bars, now)
                     && let Some(left) = weekly_tokens(&entry, rates, now, raw)
                 {
