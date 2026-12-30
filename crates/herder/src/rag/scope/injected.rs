@@ -76,7 +76,7 @@ fn starts_with_envelope(text: &str, marker: &str) -> bool {
             || rest
                 .chars()
                 .next()
-                .is_some_and(|ch| ch.is_whitespace() || ch.is_ascii_punctuation())
+                .is_some_and(|ch| ch.is_whitespace() || !ch.is_alphanumeric())
     })
 }
 
