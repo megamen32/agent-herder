@@ -428,7 +428,7 @@ mod export_diagnostic_tests {
         );
         let request = catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None });
         let answer = refuse.call(&principal, request).await.unwrap();
-        assert_eq!(answer.is_error, None);
+        assert_eq!(answer.is_error, Some(false));
         let payload = answer.structured_content.unwrap();
         assert_eq!(payload["projects"], json!([]));
         assert_eq!(payload["complete"], json!(false));
