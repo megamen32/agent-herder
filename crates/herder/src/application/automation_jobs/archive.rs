@@ -156,8 +156,15 @@ impl Newest {
 
 /// The places of the archived jobs that are not in `live`, newest first; of two
 /// equally new ones, the one archived later.
-fn newest_places(at: &HashMap<String, Place>, by: Newest, live: &HashSet<&str>) -> Vec<Place> {
-    let mut places: Vec<_> = at.iter().filter(|(id, _)| !live.contains(id.as_str())).map(|(_, place)| place.clone()).collect();
+fn newest_places(
+    at: &HashMap<String, Place>,
+    by: Newest,
+    live: &HashSet<&str>,
+    time_matches: impl Fn(u64, u64) -> bool,
+) -> Vec<Place> {
+    let mut places: Vec<_> = at.iter().filter(|(id, place)| {
+        !live.contains(id.as_str()) && time_matches(place.created_at_ms, place.updated_at_ms)
+    }).map(|(_, place)| place.clone()).collect();
     places.sort_by_key(|place| std::cmp::Reverse((by.of(place.created_at_ms, place.updated_at_ms), place.offset)));
     places
 }
@@ -218,9 +225,15 @@ impl Index {
     }
 
     /// Where the archived jobs are, newest first, without those of `live`.
-    pub(super) fn newest(&mut self, store: &Path, by: Newest, live: &HashSet<&str>) -> io::Result<Option<Places>> {
+    pub(super) fn newest(
+        &mut self,
+        store: &Path,
+        by: Newest,
+        live: &HashSet<&str>,
+        time_matches: impl Fn(u64, u64) -> bool,
+    ) -> io::Result<Option<Places>> {
         let Some(file) = self.refresh(store)? else { return Ok(None) };
-        Ok(Some(Places { file, places: newest_places(&self.at, by, live) }))
+        Ok(Some(Places { file, places: newest_places(&self.at, by, live, time_matches) }))
     }
 }
 
@@ -287,9 +300,13 @@ mod tests {
             (Newest::Created, vec!["c", "x"], vec![0, 30, 10]),
             (Newest::Updated, vec!["a", "b", "c", "d"], vec![]),
         ] {
-            let places = newest_places(&at, by, &live.iter().copied().collect());
+            let places = newest_places(&at, by, &live.iter().copied().collect(), |_, _| true);
             assert_eq!(places.iter().map(|place| place.offset).collect::<Vec<_>>(), expected, "{by:?} {live:?}");
         }
+        let filtered = newest_places(&at, Newest::Updated, &HashSet::new(), |created, updated| {
+            created >= 2 && updated <= 7
+        });
+        assert_eq!(filtered.iter().map(|place| place.offset).collect::<Vec<_>>(), [30, 20, 0]);
     }
 
     #[test]

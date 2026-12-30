@@ -57,7 +57,11 @@ pub fn idle_seconds(chat: &ChatRecord, now_s: u64) -> Option<u64> {
     chat.runtime
         .run
         .as_ref()
-        .map(|run| now_s.saturating_sub(run.state.last_progress_at))
+        .map(|run| if super::text_runs::waiting_on_checks(chat, now_s) {
+            0
+        } else {
+            now_s.saturating_sub(run.state.last_progress_at)
+        })
 }
 
 /// Pure: the text of the callback that tells the owner a run was interrupted. The last result is cut

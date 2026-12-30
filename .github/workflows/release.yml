@@ -45,6 +45,7 @@ jobs:
   full-ci:
     needs: check
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     uses: ./.github/workflows/fleet-session.yml

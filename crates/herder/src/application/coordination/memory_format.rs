@@ -57,7 +57,9 @@ pub(super) fn parse_document(input: &str) -> Result<Document, &'static str> {
     let mut end = yaml_start;
     for line in lines {
         if strip_eol(line) == "---" {
-            let fields = serde_yaml_ng::from_str(&input[yaml_start..end])
+            let yaml = &input[yaml_start..end];
+            let fields = serde_yaml_ng::from_str(yaml)
+                .or_else(|_| serde_yaml_ng::from_str(&quote_plain_values(yaml)))
                 .map_err(|_| "invalid front matter")?;
             return Ok(Document {
                 fields,
@@ -67,6 +69,31 @@ pub(super) fn parse_document(input: &str) -> Result<Document, &'static str> {
         end += line.len();
     }
     Err("missing closing delimiter")
+}
+
+/// Agents write `description: rule: detail` by hand, which YAML refuses.
+/// Such a value is taken as the text it was meant to be.
+fn quote_plain_values(yaml: &str) -> String {
+    yaml.split('\n')
+        .map(|line| quote_plain_value(strip_eol(line)).unwrap_or_else(|| line.to_owned()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn quote_plain_value(line: &str) -> Option<String> {
+    let (key, value) = line.split_once(": ")?;
+    let name = key.trim_start();
+    let plain_key = !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    let value = value.trim();
+    let text = !value.starts_with(['"', '\'', '[', '{', '|', '>', '&', '*']);
+    // A comment behind a value is valid YAML and stays one.
+    let before = value.split(" #").next().unwrap_or(value).trim_end();
+    let broken = before.contains(": ")
+        || before.ends_with(':')
+        || before.starts_with(['`', '@', '%']);
+    let quoted = serde_json::to_string(value).ok()?;
+    (plain_key && text && broken).then(|| format!("{key}: {quoted}"))
 }
 
 fn strip_eol(line: &str) -> &str {

@@ -41,10 +41,12 @@ fn only_sends_past_the_grace_and_inside_the_window_are_reconciled() {
 /// `created_at` has no index, but intents are inserted roughly in its order:
 /// walk back from the newest row and stop at the first one that is `SLACK_SECS`
 /// older than the window. Rows with another time format never end the walk.
+/// `CROSS JOIN` and `+i.principal` keep the planner on the row ids: through the
+/// keys that start with the principal or the target it read every send.
 const RECENT_UNKNOWN: &str = "SELECT i.task_id, i.target FROM intents i
-     JOIN session_bindings b ON b.session_ref=i.target
+     CROSS JOIN session_bindings b ON b.session_ref=i.target
      WHERE i.rowid > COALESCE((SELECT rowid FROM intents WHERE created_at<?6 AND created_at GLOB '[0-9][0-9][0-9][0-9]-*' ORDER BY rowid DESC LIMIT 1), 0)
-       AND i.principal=?1 AND b.node_ref=?2 AND b.instance_id=?3
+       AND +i.principal=?1 AND b.node_ref=?2 AND b.instance_id=?3
        AND i.state IN ('admitted','unknown') AND NOT ({RENAME_METADATA})
        AND i.created_at>=?4 AND i.created_at<=?5
      ORDER BY i.created_at DESC LIMIT 256";
@@ -97,6 +99,29 @@ fn the_search_for_unknown_sends_does_not_read_the_old_ones() {
     db.progress_handler(1, Some(move || { seen.fetch_add(1, Ordering::Relaxed); false })).unwrap();
     let rows = recent_unknown(&db, "p", &instance, &oldest, &newest, &stamp(1_797_416_980 - WINDOW_SECS - SLACK_SECS).unwrap()).unwrap();
     assert_eq!(rows, [("e".into(), "s".into()), ("a".into(), "s".into())]);
+    let steps = steps.load(Ordering::Relaxed);
+    assert!(steps < 1000, "the query took {steps} steps over the whole store");
+}
+
+/// The same on the real tables and their keys: with them the planner walked
+/// every send of the principal instead of the newest rows (live 30.12: 16 % of
+/// all state.db reads).
+#[test]
+fn the_real_keys_do_not_lead_the_search_through_all_sends_of_the_principal() {
+    let db = crate::store::unfenced_schema();
+    crate::application::scoped_stop::registration::index_receipts(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO session_bindings VALUES('s','n','i','x');
+         WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<20000)
+         INSERT INTO intents SELECT 'old'||x,'old'||x,'p','s','old'||x,'','unknown',NULL,'2026-12-01T00:00:00Z','2026-12-01T00:00:00Z','' FROM n;
+         INSERT INTO intents SELECT 'a','a','p','s','a','','unknown',NULL,'2026-12-16T10:20:00Z','2026-12-16T10:20:00Z','';",
+    )
+    .unwrap();
+    let instance = InstanceRef { node: crate::domain::address::NodeRef("n".into()), instance_id: "i".into() };
+    let (oldest, newest) = window(1_797_416_980).unwrap();
+    let steps = crate::store::count_steps(&db);
+    let rows = recent_unknown(&db, "p", &instance, &oldest, &newest, &stamp(1_797_416_980 - WINDOW_SECS - SLACK_SECS).unwrap()).unwrap();
+    assert_eq!(rows, [("a".to_string(), "s".to_string())]);
     let steps = steps.load(Ordering::Relaxed);
     assert!(steps < 1000, "the query took {steps} steps over the whole store");
 }

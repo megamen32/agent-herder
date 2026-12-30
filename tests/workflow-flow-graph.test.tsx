@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { WorkflowStep } from "../src/web-ui/workflow-api.js";
+import { createWorkflowClient, type WorkflowStep } from "../src/web-ui/workflow-api.js";
+import { workflowChatCommand } from "../src/web-ui/workflow-chat.js";
 import { clipLabel, FLOW, flowNodes, layoutFlow, WorkflowInspection } from "../src/web-ui/workflow-screen.js";
 
 const step = (id: string, status: WorkflowStep["status"], kind: WorkflowStep["kind"] = "agent"): WorkflowStep => ({ id, kind, label: id, status });
@@ -16,7 +17,7 @@ describe("workflow flow graph", () => {
     { name: "declared flow drops the opaque code node", steps: [step("code", "unknown", "code"), step("a", "unknown")], run: undefined, ids: ["flow:start", "a", "flow:end"], current: undefined, end: "unknown" },
     { name: "declared flow keeps a lone code node", steps: [step("code", "unknown", "code")], run: undefined, ids: ["flow:start", "code", "flow:end"], current: undefined, end: "unknown" },
     { name: "running run marks the first unfinished step", steps: [step("a", "completed"), step("b", "pending"), step("c", "pending")], run: "running" as const, ids: ["flow:start", "a", "b", "c", "flow:end"], current: "b", end: "pending" },
-    { name: "active run with all calls done waits at the end", steps: [step("a", "completed")], run: "waiting" as const, ids: ["flow:start", "a", "flow:end"], current: "flow:end", end: "pending" },
+    { name: "active run with all calls done does not invent a current step", steps: [step("a", "completed")], run: "waiting" as const, ids: ["flow:start", "a", "flow:end"], current: undefined, end: "pending" },
     { name: "finished run has no current step", steps: [step("a", "completed")], run: "completed" as const, ids: ["flow:start", "a", "flow:end"], current: undefined, end: "completed" },
     { name: "run trace leaves events to the list view", steps: [step("call:0", "completed"), { ...step("event-0", "unknown", "code"), label: "log" }, { ...step("event-1", "unknown", "phase"), label: "phase" }], run: "completed" as const, ids: ["flow:start", "call:0", "flow:end"], current: undefined, end: "completed" },
     { name: "cancelled run ends as failed", steps: [], run: "cancelled" as const, ids: ["flow:start", "flow:end"], current: undefined, end: "failed" },
@@ -41,4 +42,40 @@ describe("workflow flow graph", () => {
     expect(html).toContain("workflow-flow-current");
     expect(html).toContain('href="/#/session/x"');
   });
+});
+
+it("shows the running step and all child sessions from a single graph read", async () => {
+  const calls: string[] = [];
+  const client = createWorkflowClient(async (input) => {
+    calls.push(String(input));
+    return Response.json({ graph: {
+      run_id: "run-1", workflow: "review", status: "waiting",
+      nodes: [{ id: "call:0", kind: "phase", status: "completed" }, { id: "call:1", kind: "agent.ask", status: "pending" }],
+      child_sessions: [
+        { session_ref: "session:early", harness: "codex", native_session_id: "thread-early", remote: false },
+        { session_ref: "session:remote", harness: "opencode", native_session_id: "thread-remote", remote: true },
+      ],
+    } });
+  });
+  const command = workflowChatCommand("/workflow run-1");
+  expect(command).toEqual({ runId: "run-1" });
+  const execution = await client.inspectRun(command!.runId!);
+  const html = renderToStaticMarkup(<WorkflowInspection execution={execution} includeDeclared={false} />);
+  expect(calls).toEqual(["/api/workflow-runs/run-1/graph"]);
+  expect(html).toMatch(/workflow-flow-current[^>]*>.*?agent\.ask.*?сейчас/);
+  expect(html).toContain("Текущий шаг: agent.ask");
+  expect(html).toContain("Дочерние сессии (2)");
+  expect(html).toContain('href="/#/session/codex%3Athread-early"');
+  expect(html).toContain("session:remote");
+  expect(html).not.toContain("opencode%3Athread-remote");
+});
+
+it.each([
+  ["/workflow", {}],
+  ["/workflow ..", {}],
+  ["/workflow id extra", {}],
+  ["/workflows", undefined],
+  ["please explain /workflow id", undefined],
+])("handles the local workflow command without consuming other messages: %s", (text, expected) => {
+  expect(workflowChatCommand(text)).toEqual(expected);
 });
