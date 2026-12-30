@@ -5,7 +5,7 @@ fn candidate(name: &str, score: Option<u32>, status: Status) -> Choice {
     Choice {
         name: name.into(),
         rating: score.map(|score| super::levels::Rating {
-            arena: score,
+            base: score,
             score,
             samples: 0,
         }),
@@ -108,5 +108,9 @@ fn past_mark_is_a_fallback_when_no_ready_place_exists() {
             candidate("B", Some(9_000), Status::PastMark),
         ],
     );
-    assert_eq!(plan.route.first().map(|place| place.instance.as_str()), Some("A"));
+    assert_eq!(
+        plan.route.first().map(|place| place.instance.as_str()),
+        Some("A")
+    );
+    assert_eq!(plan.route.len(), 2);
 }

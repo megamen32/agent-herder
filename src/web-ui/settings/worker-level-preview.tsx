@@ -1,7 +1,7 @@
 import React from "react";
 
-type Status = { reason: "ready" | "ownerReserve"; room: number | null } | { reason: "busy" | "pastMark" | "exhausted" };
-type Rating = { arena: number; score: number; samples: number };
+type Status = { reason: "ready" | "ownerReserve"; room: number | null } | { reason: "busy" | "paced" | "pastMark" | "exhausted" };
+type Rating = { base: number; score: number; samples: number };
 type Candidate = { name: string; rating: Rating | null; status: Status };
 export type Preview = {
   percent: number;
@@ -16,6 +16,7 @@ function statusText(status: Status) {
     case "ready": return status.room == null ? "без сравнения по лимиту"
       : `${(status.room / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 2 })} п. п. запаса до отметки после дела`;
     case "ownerReserve": return "короткое окно оставлено владельцу, запасной вариант";
+    case "paced": return "нет места по темпу аккаунта";
     case "pastMark": return "за отметкой времени";
     case "busy": return "нет свободного места";
     case "exhausted": return "лимит исчерпан";
@@ -37,7 +38,7 @@ export function WorkerLevelPreview({ plan }: { plan: Preview }) {
       {level.length > 1 && <strong>Равные: </strong>}
       {level.map(({ name, rating, status }, i) => <React.Fragment key={name}>
         {i > 0 && "; "}{name} ({rating ? <>{score(rating.score)}/100
-          {rating.samples > 0 && <>, Arena {score(rating.arena)} + результаты {rating.samples} дел</>}</>
+          {rating.samples > 0 && <>, исходная оценка {score(rating.base)} + результаты {rating.samples} дел</>}</>
           : "порядок из настроек"}; {statusText(status)})
       </React.Fragment>)}
     </li>)}</ol>

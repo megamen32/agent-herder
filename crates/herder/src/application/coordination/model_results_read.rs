@@ -109,6 +109,12 @@ fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<
     out
 }
 
+/// How often each model solved an item of each size at the first try, and how often not.
+pub fn tried(store: &ChannelStore, jobs: &JobRegistry) -> BTreeMap<(String, Size), (u32, u32)> {
+    super::model_results::tried(&read_rows(store, jobs).0)
+}
+
+/// Every try there is, with what could not be read.
 fn read_rows(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Row>, Vec<&'static str>) {
     let mut issues = Vec::new();
     let file = store.root().join("model-results.json");

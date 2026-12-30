@@ -23,14 +23,14 @@ pub struct BenchRow {
 
 #[derive(Default)]
 pub struct Scores {
-    pub arena: BTreeMap<String, u32>,
+    pub base: BTreeMap<String, u32>,
     pub bench: BTreeMap<(String, Size), Quality>,
 }
 
 impl Scores {
-    pub fn from_snapshot(arena: BTreeMap<String, u32>, bench: Vec<BenchRow>) -> Self {
+    pub fn from_snapshot(base: BTreeMap<String, u32>, bench: Vec<BenchRow>) -> Self {
         Self {
-            arena,
+            base,
             bench: bench
                 .into_iter()
                 .map(|row| ((row.model, row.size), row.quality))
@@ -39,7 +39,7 @@ impl Scores {
     }
 
     fn rating(&self, models: &WorkerModels, name: &str, size: Size) -> Option<Rating> {
-        let arena = *self.arena.get(name)?;
+        let base = *self.base.get(name)?;
         let model = models.places.get(name)?.model.as_deref()?;
         // Accounts of one model share its bench; different effort IDs do not.
         let quality = pick::every(models, model)
@@ -49,33 +49,33 @@ impl Scores {
                 samples: sum.samples.saturating_add(row.samples),
                 finished: sum.finished.saturating_add(row.finished),
             });
-        Some(adjust(arena, quality))
+        Some(adjust(base, quality))
     }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(super) struct Rating {
-    pub(super) arena: u32,
+    pub(super) base: u32,
     pub(super) score: u32,
     pub(super) samples: u32,
 }
 
-/// Keep 20 prior observations at the Arena index. From 20 real observations,
+/// Keep 20 prior observations at the coding index. From 20 real observations,
 /// let the local completion rate correct that index without a hard replacement.
-fn adjust(arena: u32, quality: Quality) -> Rating {
+fn adjust(base: u32, quality: Quality) -> Rating {
     if quality.samples < PERCENT_FROM {
         return Rating {
-            arena,
-            score: arena,
+            base,
+            score: base,
             samples: 0,
         };
     }
     let prior = u64::from(PERCENT_FROM);
     let count = u64::from(quality.samples) + prior;
-    let points = u64::from(arena) * prior
+    let points = u64::from(base) * prior
         + u64::from(quality.finished.min(quality.samples)) * u64::from(MAX_SCORE);
     Rating {
-        arena,
+        base,
         score: ((points + count / 2) / count) as u32,
         samples: quality.samples,
     }
@@ -88,6 +88,7 @@ pub enum Status {
     Ready(Option<i64>),
     OwnerReserve(Option<i64>),
     Busy,
+    Paced,
     PastMark,
     Exhausted,
 }
@@ -106,12 +107,14 @@ impl Status {
 
 /// Use the same projected position as account selection. A short-window guard
 /// or occupied slot is checked separately by the caller.
-pub fn status(standing: pick::Standing, available: bool) -> Status {
+pub fn status(standing: pick::Standing, available: bool, paced: bool) -> Status {
     let (exhausted, reserve, unknown, past, _) = standing;
     if exhausted {
         Status::Exhausted
     } else if !available {
         Status::Busy
+    } else if paced {
+        Status::Paced
     } else if !unknown && past > 0 {
         Status::PastMark
     } else {
@@ -197,6 +200,7 @@ pub(super) fn choose(percent: u32, choices: Vec<Choice>) -> Plan {
         winner: None,
         route: Vec::new(),
     };
+    let mut fallback = Vec::new();
     for (level, group) in groups.into_iter().enumerate() {
         let mut available = Vec::new();
         let mut description = Vec::new();
@@ -232,19 +236,31 @@ pub(super) fn choose(percent: u32, choices: Vec<Choice>) -> Plan {
             available.sort_by_key(|(room, _, _, _)| std::cmp::Reverse(*room));
         }
         for (_, index, place, status) in available {
-            result.winner.get_or_insert_with(|| Winner {
+            let winner = Winner {
                 name: description[index].name.clone(),
                 model: place.model.clone(),
                 level: level + 1,
                 status,
-            });
-            if !result.route.contains(&place) {
-                result.route.push(place);
+            };
+            if status == Status::PastMark {
+                fallback.push((place, winner));
+            } else {
+                append(&mut result, place, winner);
             }
         }
         result.levels.push(description);
     }
+    for (place, winner) in fallback {
+        append(&mut result, place, winner);
+    }
     result
+}
+
+fn append(plan: &mut Plan, place: Place, winner: Winner) {
+    if !plan.route.contains(&place) {
+        plan.winner.get_or_insert(winner);
+        plan.route.push(place);
+    }
 }
 
 /// Materialize only routes allowed by the item/project. The caller supplies
@@ -255,7 +271,7 @@ pub fn plan(
     topic: &str,
     size: Size,
     names: &[String],
-    planner: bool,
+    eligible: impl Fn(&Place) -> bool,
     state: impl Fn(&Place) -> Status,
     metered: impl Fn(&Place) -> bool,
 ) -> Plan {
@@ -270,7 +286,7 @@ pub fn plan(
         .iter()
         .filter_map(|name| {
             let mut places = project_route(models, topic, std::slice::from_ref(name));
-            places.retain(|place| !planner || place.members.is_empty());
+            places.retain(&eligible);
             if places.is_empty() {
                 return None;
             }
@@ -302,7 +318,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn enough_completed_work_corrects_arena_but_small_samples_do_not() {
+    fn enough_completed_work_corrects_index_but_small_samples_do_not() {
         assert_eq!(
             adjust(
                 8000,
@@ -322,13 +338,17 @@ mod tests {
             },
         );
         assert_eq!(
-            (corrected.score, corrected.arena, corrected.samples),
+            (corrected.score, corrected.base, corrected.samples),
             (6500, 8000, 20)
         );
     }
 
     #[test]
     fn mark_checks_fail_open_for_unknowns_but_skip_busy_and_exhausted_accounts() {
+        assert_eq!(
+            status((false, false, false, -1000, 0), true, true),
+            Status::Paced
+        );
         for (standing, available, wanted) in [
             (
                 (false, false, false, -4000, 0),
@@ -345,7 +365,7 @@ mod tests {
             ((false, false, true, 0, 0), false, Status::Busy),
             ((true, false, false, 0, 0), true, Status::Exhausted),
         ] {
-            assert_eq!(status(standing, available), wanted);
+            assert_eq!(status(standing, available, false), wanted);
         }
     }
 
@@ -381,7 +401,7 @@ mod tests {
             "p",
             Size::L,
             &super::super::for_item(&models, "p", Size::L),
-            false,
+            |_| true,
             |_| Status::Ready(None),
             |place| place.model.is_some(),
         );

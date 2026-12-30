@@ -83,7 +83,7 @@ async fn limits(State(store): State<Store>) -> Answer {
     let now = unix_now();
     let (strength, routing) = tokio::task::spawn_blocking(move || {
         let strength = strength::read(&root, &draft);
-        let routing = herder::application::coordination::hand_out::previews(&root, draft, raw, now, &strength);
+        let routing = herder::application::coordination::hand_out::previews(&root, draft, raw, now);
         (strength, routing)
     })
     .await
