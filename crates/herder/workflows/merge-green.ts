@@ -40,6 +40,10 @@ const urlOf = (p: Pull) => `https://github.com/${p.repo}/pull/${p.number}`;
 const forbids = /\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|не (сливать|вливать|мерж)/i;
 const bad = ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED", "ERROR"];
 const batchBranch = "merge-batch/";
+// Pure: the same checks are red on the base itself, so the PR is not to blame. A check of a called workflow has the
+// caller's name in front on one of the two sides: "Browser fixture (full tier) / Browser fixture".
+const last = (name: string) => name.split(" / ").at(-1)!;
+export const inherited = (red: string[], base: string[]) => red.length > 0 && red.every(name => base.some(one => last(one) === last(name)));
 const going = ["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"];
 export const failed = (p: Pull) => p.checks.filter(check => bad.includes(check.state));
 
@@ -202,6 +206,11 @@ done; true`;
 const open = `# open
 number=$(gh api "repos/$1/pulls" -f base="$2" -f head="$3" -f title="$4" -f body="$5" --jq .number) || { gh api -X DELETE "repos/$1/git/refs/heads/$3" --silent; exit 1; }
 gh api "repos/$1/issues/$number/labels" -f "labels[]=full-ci" --silent || true`;
+// The failed jobs of the base: of every workflow its newest run there that came to an end.
+const baseRed = `# base
+gh api "repos/$1/actions/runs?branch=$2&event=push&status=completed&per_page=50" --jq '[.workflow_runs[]|select(.conclusion=="success" or .conclusion=="failure")]|group_by(.workflow_id)[]|max_by(.created_at)|select(.conclusion=="failure")|.id' |
+while read -r run; do gh api "repos/$1/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]|select(.conclusion=="failure")|.name'; done`;
+const update = `gh api -X PUT "repos/$1/pulls/$2/update-branch" -f expected_head_sha="$3" 2>&1 || true`;
 const cancel = `# cancel
 repo=$1; shift; for run in "$@"; do gh api -X POST "repos/$repo/actions/runs/$run/cancel" --silent 2>/dev/null; done; true`;
 // A member with a commit newer than the batch stays open; its branch goes only once GitHub calls it merged.
@@ -299,6 +308,23 @@ export default async function main() {
     });
   };
 
+  // Red only where the base is red too: ci-repair has the base, nobody here is blamed. Once the base is whole again
+  // the PR is brought up to it, for a mere second run would test the broken base again.
+  const redBases = new Map<string, string[]>();
+  const spared = async (p: Pull, again: () => Promise<string>) => {
+    const key = keyOf(p), mark = `${key}@base`, base = `${p.repo} ${p.base}`;
+    if (!redBases.has(base)) redBases.set(base, (await shell(baseRed, p.repo, p.base).catch(() => "")).split("\n").filter(Boolean));
+    if (inherited(failed(p).map(check => check.name), redBases.get(base)!)) {
+      reruns[mark] = time;
+      (waiting[`${p.base} itself is red`] ??= []).push(key);
+      return true;
+    }
+    if (!reruns[mark]) return false;
+    delete reruns[mark];
+    await attempt(key, again);
+    return true;
+  };
+
   // Those of our PRs that nobody holds: their text and their reviews are read again before a batch takes or merges them.
   const fit = async (all: Pull[]) => {
     const good: Pull[] = [];
@@ -324,8 +350,9 @@ export default async function main() {
     }
     return said.join("; ");
   };
+  const insideOf = (batch: Pull) => pulls.filter(p => p.repo === batch.repo && members(batch).includes(p.number));
   const land = async (batch: Pull, said: string) => {
-    const inside = pulls.filter(p => p.repo === batch.repo && members(batch).includes(p.number));
+    const inside = insideOf(batch);
     // Somebody found the culprit and made it a draft: no second try and no halves.
     const known = inside.some(withdrawn);
     if (said === "red" && !known && !reruns[`${keyOf(batch)}@${batch.head}`]) {
@@ -358,6 +385,11 @@ export default async function main() {
   });
   for (const p of [...pulls].sort((a, b) => a.committedMs - b.committedMs)) {
     const key = keyOf(p), said = look(p, pulls, off, time);
+    if (said === "red" && await spared(p, async () => {
+      if (members(p).length) return rebuild(p, [await fit(insideOf(p))].filter(part => part.length));
+      await shell(update, p.repo, String(p.number), p.head);
+      return `${p.base} is whole again: brought up to date`;
+    })) continue;
     if (members(p).length && ["conflict", "red"].includes(said)) { await attempt(key, () => land(p, said)); continue; }
     if (said === "conflict") { await repair(p, `It conflicts with ${p.base}.`); continue; }
     if (said === "red") { await repair(p, `Failed checks: ${failed(p).map(check => check.name).join(", ")}.`); continue; }
@@ -384,7 +416,7 @@ export default async function main() {
         } catch { return false; }
       };
       if (p.checkedMs < time - stale || await beside()) {
-        const answer = await shell(`gh api -X PUT "repos/$1/pulls/$2/update-branch" -f expected_head_sha="$3" 2>&1 || true`, p.repo, String(p.number), p.head);
+        const answer = await shell(update, p.repo, String(p.number), p.head);
         if (/Updating/i.test(answer)) {
           reruns[`${key}@beside`] = time;
           return "brought up to date, checks run again";
