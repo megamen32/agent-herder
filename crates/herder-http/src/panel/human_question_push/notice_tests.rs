@@ -29,6 +29,7 @@ const SOURCE: &str = "codex:h:i";
 struct Owner {
     delivered: Mutex<Vec<String>>,
     reject_next: std::sync::atomic::AtomicBool,
+    wait_released: std::sync::atomic::AtomicBool,
 }
 impl ApplicationPort for Owner {
     fn call<'a>(&'a self, _: &'a herder::auth::identity::ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
@@ -37,6 +38,15 @@ impl ApplicationPort for Owner {
                 catalog::Request::Session(catalog::Session::Resolve { native_session_id, .. }) => {
                     Some(CallToolResult::structured(json!({"session_ref":"session:f","complete":true,"owner":{
                         "instance_ref":"fixture-instance","node_ref":"h","harness":"codex","native_session_id":native_session_id}})))
+                }
+                catalog::Request::Automation(catalog::Automation::WaitStatus { native_session_id, node_ref, .. }) => {
+                    let blocked = native_session_id == "w" && !self.wait_released.load(std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(node_ref.as_deref(), Some("h"));
+                    Some(CallToolResult::structured(json!({
+                        "version":1,"configured":true,"complete":true,"blocked":blocked,
+                        "reason":if blocked {"canonical_wait_active"} else {"no_canonical_wait"},
+                        "ruleRefs":if blocked {vec!["wait-rule:w"]} else {vec![]},
+                    })))
                 }
                 catalog::Request::Deliver(catalog::Deliver::Receipt { session_ref, request_key, .. }) => {
                     Some(CallToolResult::structured(json!({
@@ -178,7 +188,7 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     child["meta"] = json!({"parentSessionKey":"codex:lead"});
     let sessions = vec![
         session("p", "idle", "owner", t() + 20), session("f", "idle", "owner", t() + 20), session("lead", "idle", "owner", t() - 5000),
-        child, session("u", "idle", "unknown", t() + 20), session("s", "stopped", "owner", t() + 20), session("o", "idle", "owner", t() - 1000),
+        session("w", "idle", "owner", t() + 20), child, session("u", "idle", "unknown", t() + 20), session("s", "stopped", "owner", t() + 20), session("o", "idle", "owner", t() - 1000),
     ];
 
     // The first look takes the baseline: nothing waits yet.
@@ -208,7 +218,7 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     assert!(post("/api/owner-notices/extra", extra).await.unwrap().status().is_success());
     world.tick(&inbox, &sessions, t() + 20 + 180).await;
     let ends: Vec<_> = world.take().into_iter().filter(|l| l.1.starts_with("notice:")).collect();
-    assert_eq!(ends.len(), 2, "one end (the owner's), on two devices; none for the agent's, unknown, stopped or old: {ends:?}");
+    assert_eq!(ends.len(), 2, "one end on two devices; none for the waiting, agent, unknown, stopped or old sessions: {ends:?}");
     assert!(ends.iter().all(|l| l.2 == "PR merged, release next."), "{ends:?}");
 
     // An answer on one device closes it on the others.
@@ -258,6 +268,13 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     world.notices = open();
     world.tick(&inbox, &sessions, t() + 320).await;
     assert!(world.take().is_empty(), "restart repeats nothing");
+
+    // Releasing the canonical wait lets the owner hear the same turn once.
+    owner.wait_released.store(true, std::sync::atomic::Ordering::Relaxed);
+    world.tick(&inbox, &sessions, t() + 330).await;
+    let ends = world.take();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert!(ends.iter().all(|l| l.2 == "Done w."), "{ends:?}");
 
     // The agent's question rings after agent_minutes.
     world.tick(&inbox, &sessions, t() + 10 + 3600).await;
