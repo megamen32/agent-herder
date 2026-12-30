@@ -189,7 +189,7 @@ impl ApplicationPort for OwnerApp {
                 &request,
                 &self.policy,
                 &self.workspace,
-                |address| {
+                |address, _budget| {
                     let connection = self.interrupt.control.connection().clone();
                     std::thread::scope(|scope| {
                         scope
@@ -213,7 +213,7 @@ impl ApplicationPort for OwnerApp {
                             })?
                     })
                 },
-                |address| {
+                |address, _budget| {
                     let connection = self.interrupt.control.connection().clone();
                     let address = address.clone();
                     let session = thread_block_on(async move {

@@ -250,12 +250,12 @@ impl ApplicationPort for OwnerApp {
                 &request,
                 &self.policy,
                 &self.workspace,
-                |address| {
+                |address, budget| {
                     let thread = self
                         .interrupt
                         .create
                         .native_control()
-                        .read_snapshot_thread(address)?;
+                        .read_search_thread(address, budget)?;
                     let path = Path::new(
                         thread["path"]
                             .as_str()
@@ -269,11 +269,11 @@ impl ApplicationPort for OwnerApp {
                     .map_err(|_| ReadError("rollout unavailable".into()))?;
                     Ok((bytes, "jsonl"))
                 },
-                |address| {
+                |address, budget| {
                     self.interrupt
                         .create
                         .native_control()
-                        .read_snapshot_thread(address)
+                        .read_search_thread(address, budget)
                 },
             ) {
                 return Some(result);

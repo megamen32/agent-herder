@@ -144,6 +144,7 @@ pub mod adapters {
 }
 pub mod application {
     pub mod lock_blip;
+    pub mod session_search_budget;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod adapter_lease;
     pub mod autopilot_hold;
