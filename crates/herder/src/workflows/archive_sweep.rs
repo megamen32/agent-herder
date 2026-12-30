@@ -91,10 +91,11 @@ impl Sweep {
 
 fn snapshot(job: &JobRecord) -> Option<&Value> {
     // A completed workflow's result is arbitrary guest output. Only engine snapshots own sessions.
-    let saved = if job.state.terminal() {
-        job.metadata.as_ref()
-    } else {
-        job.result.as_ref()
+    let live = || job.result.as_ref().filter(|result| result["dispatch"].is_object());
+    let saved = match job.state {
+        JobState::Interrupted => live().or(job.metadata.as_ref()),
+        _ if job.state.terminal() => job.metadata.as_ref(),
+        _ => live(),
     }?;
     saved["dispatch"].is_object().then_some(saved)
 }
