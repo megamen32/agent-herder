@@ -1,58 +1,90 @@
 #!/bin/bash
-# Install the build lease from one herder release. Never touches a foreign file.
+# Keep the release payload independent of both a mutable checkout and a running herder.
 set -eu
+[ "$(uname -s)" = Linux ] || exit 0
 here=$(dirname "$(readlink -f "$0")")
-root=${BUILD_LEASE_INSTALL_ROOT:-$HOME/.local/share/agent-herder/build-lease}
-source=${BUILD_LEASE_SOURCE:-$here/build_lease.py}
-target=${BUILD_LEASE_INSTALL_DIR:-$root/current}
+root=$HOME/.local/share/agent-herder/build-lease
 settings=${BUILD_LEASE_SETTINGS:-$HOME/.config/agent-herder/herder.env}
-machine_config=${BUILD_LEASE_MACHINE_CONFIG:-$here/machines.json}
 host=${BUILD_LEASE_HOST:-$(hostname -s)}
+action=${1:-sync}
+runner=$root/active/build_lease.py
 
-value=${BUILD_LEASE_ENABLED:-}
-if [ -z "$value" ] && [ -f "$settings" ]; then
-  value=$(sed -n 's/^[[:space:]]*BUILD_LEASE_ENABLED[[:space:]]*=[[:space:]]*//p' "$settings" | tail -n 1 | tr -d '"' | tr -d "'")
+mkdir -p "$root"
+exec 9>"$root/.install.lock"
+flock -x -w 5 9
+
+# Stage a complete release before publishing it. The command paths do not change between releases.
+if [ "$action" = deploy ]; then
+  sha=${2:-}
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid build lease source SHA" >&2; exit 1; }
+  stage=$(mktemp -d "$root/.stage.XXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  mkdir -p "$root/releases"
+  release=$root/releases/$sha
+  if [ ! -d "$release" ]; then
+    install -m 755 "$here/build_lease.py" "$stage/build_lease.py"
+    install -m 644 "$here/machines.json" "$here/install.sh" "$stage/"
+    mv -T -- "$stage" "$release"
+    stage=$(mktemp -d "$root/.stage.XXXXXX")
+  fi
+  ln -s "releases/$sha" "$stage/active"
+  mv -Tf -- "$stage/active" "$root/active"
 fi
-value=${value:-1}
-allowed=yes
-if [ -f "$machine_config" ]; then
-  allowed=$(python3 - "$machine_config" "$host" <<'PY'
+
+active=no
+case "$action" in
+  deploy|sync)
+    # Unknown machines default to off. A missing or broken policy is reported to the rollout.
+    policy=$here/machines.json
+    [ ! -f "$root/active/machines.json" ] || policy=$root/active/machines.json
+    active=$(python3 - "$policy" "$settings" "$host" <<'PY'
 import json, sys
-with open(sys.argv[1]) as stream:
-    print("yes" if json.load(stream).get(sys.argv[2]) is True else "no")
+policy, settings, host = sys.argv[1:]
+with open(policy) as stream:
+    allowed = json.load(stream).get(host) is True
+value = ""
+try:
+    with open(settings) as stream:
+        for line in stream:
+            key, _, content = line.partition("=")
+            if key.strip() == "BUILD_LEASE_ENABLED":
+                value = content.strip().strip('"').strip("'").lower()
+except FileNotFoundError:
+    pass
+print("yes" if allowed and value not in {"0", "false", "no", "off"} else "no")
 PY
-  )
-fi
-active=yes
-case "$value" in 0|false|no|off|OFF|False|NO) active=no;; esac
-[ "$allowed" = yes ] || active=no
-[ "${1:-sync}" = remove ] && active=no
-
-if [ "$active" = yes ]; then
-  mkdir -p "$target"
-  cp "$source" "$target/build_lease.py"
-  chmod 755 "$target/build_lease.py"
-  runner=$target/build_lease.py
-else
-  runner=$root/disabled/build_lease.py
-fi
+    )
+    # Plain sync without a registered release is supported for a checkout's manual install.
+    [ -x "$runner" ] || runner=$here/build_lease.py
+    [ "$active" = no ] || [ -x "$runner" ]
+    ;;
+  remove) ;;
+  *) echo "unknown build lease install action: $action" >&2; exit 1;;
+esac
 
 owned() {
-  resolved=$(readlink -f "$1" 2>/dev/null || true)
-  case "$resolved" in
-    "$root"/*/build_lease.py|"$here"/build_lease.py) return 0;;
-    */deploy/build-keeper/build_lease.py|*/agents-projects/build-keeper/build_lease.py) return 0;;
+  [ -L "$1" ] || return 1
+  case "$(readlink "$1")" in
+    "$root/active/build_lease.py"|"$root/current/build_lease.py"|"$here/build_lease.py"|\
+    "$HOME/agents-projects/build-keeper/build_lease.py"|\
+    "$HOME/agents-projects/agent-herder/deploy/build-keeper/build_lease.py") return 0;;
     *) return 1;;
   esac
 }
 
-for path in "$HOME"/.local/bin/{cargo,go,npm,pnpm,yarn,npx} "$HOME"/bin/pytest; do
-  own=no; owned "$path" && own=yes || true
-  if [ "$active" = no ]; then
-    [ "$own" = no ] || rm -f "$path"
-  elif [ "$own" = no ] && { [ -e "$path" ] || [ -L "$path" ]; }; then
-    echo "left alone, not ours: $path"
-  else
-    mkdir -p "$(dirname "$path")" && ln -sfn "$runner" "$path"
+for path in "$HOME"/.local/bin/{cargo,go,npm,pnpm,yarn,npx,pytest} "$HOME"/bin/pytest; do
+  if owned "$path"; then
+    if [ "$active" = yes ] && [ "$(readlink "$path")" = "$runner" ]; then continue; fi
+    rm -- "$path"
+  elif [ -e "$path" ] || [ -L "$path" ]; then
+    [ "$active" = no ] || echo "left alone, not ours: $path"
+    continue
+  elif [ "$path" = "$HOME/bin/pytest" ]; then
+    # Migrate this old location if present, but install new wrappers only in .local/bin.
+    continue
+  fi
+  if [ "$active" = yes ]; then
+    mkdir -p "$(dirname "$path")"
+    ln -sT -- "$runner" "$path"
   fi
 done

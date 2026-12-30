@@ -117,6 +117,10 @@ def pack(binaries, web, version, sha, out, *, target=TARGET):
     shutil.copy(repo / "LICENSE", root / "LICENSE")
     shutil.copy(repo / "scripts/install.sh", root / "install.sh")
     shutil.copy(repo / "scripts/start-local.py", root / "start-local.py")
+    build_keeper = root / "build-keeper"
+    build_keeper.mkdir()
+    for name in ("install.sh", "build_lease.py", "machines.json"):
+        shutil.copy(repo / "deploy/build-keeper" / name, build_keeper / name)
     (root / "VERSION").write_text(version + "\n")
     (root / "SOURCE_SHA").write_text(sha + "\n")
     (root / "TARGET").write_text(target + "\n")

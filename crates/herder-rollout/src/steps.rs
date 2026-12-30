@@ -231,7 +231,12 @@ fn script(place: &Place, name: &str, args: &[String]) -> Res<Value> {
     let (_, out, err) = edge::output(edge::command("python3", &args).current_dir(place.sources()))?;
     match plan::answer(&out) {
         Value::Null => Err(format!("{name} gave no answer: {}", err.trim())),
-        said => Ok(said),
+        said => {
+            if let Some(warning) = said["build_lease_warning"].as_str() {
+                say(&format!("warning: {warning}"));
+            }
+            Ok(said)
+        }
     }
 }
 
@@ -257,9 +262,6 @@ pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
     if next == plan::Next::Finish {
         notes.extend(web_ui(place, &ready.sha));
         own_copy(place, &ready.sha);
-        if let Err(error) = install_build_lease(place) {
-            say(&format!("warning: the build lease was not installed: {error}"));
-        }
         notes.extend(move_listed(place, &ready.sha).unwrap_or_else(|e| vec![format!("the adapters of the list: {e}")]));
     }
     notes.iter().for_each(|n| say(&format!("attention: {n}")));
@@ -270,12 +272,6 @@ pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
     }
     say(&format!("now running: {}", running(place)?));
     Ok(notes.is_empty())
-}
-
-/// Build wrappers are an optional convenience. A broken install must leave the herder rollout green.
-fn install_build_lease(place: &Place) -> Res<()> {
-    let script = place.sources().join("deploy/build-keeper/install.sh");
-    edge::run("bash", &[&edge::text(&script), "sync"])
 }
 
 fn now() -> Res<u64> {

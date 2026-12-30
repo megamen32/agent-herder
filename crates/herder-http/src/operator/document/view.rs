@@ -171,7 +171,7 @@ impl Document {
             let private = secret(k);
             let mut s = summary(v.as_ref(), private);
             s["kind"] = json!(if private { "secret" } else { "value" });
-            let applied = v.is_none()
+            let applied = k == "BUILD_LEASE_ENABLED" || v.is_none()
                 || std::env::var(k).ok().as_deref() == v.as_ref().and_then(Value::as_str);
             record(
                 "herder.env",

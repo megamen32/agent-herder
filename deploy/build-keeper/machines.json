@@ -1,5 +1,8 @@
 {
   "roomhacker-server-100": true,
+  "server-100": true,
   "roomhacker-server-88": false,
+  "server-88": false,
+  "roomhacker-server-44": false,
   "server-44": false
 }

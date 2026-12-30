@@ -88,17 +88,19 @@ impl ProcessResourceApplication {
         let known = registered
             .unwrap_or_default()
             .into_iter()
-            .filter(|resource| resource.kind != ResourceKind::Deployment)
+            .filter(|resource| resource.kind != ResourceKind::Deployment && !resource.resource_ref().0.starts_with("build:"))
             .map(|resource| (resource.resource_ref().0.clone(), resource.external_ref))
             .collect();
         let live = held
             .unwrap_or_default()
             .into_iter()
+            // Older wrappers announced advisory leases; for builds only the book is authoritative.
+            .filter(|resource| !resource.starts_with("build:"))
             .filter_map(|resource| lease_queue::peek(leases, &resource, now).map(|lease| (resource, lease)))
             .collect();
         let mut resources = lease_queue::overview(known, live);
-        match super::build_lease::read(&super::build_lease::book_path(), Path::new("/proc")) {
-            Ok(builds) => super::build_lease::merge_resources(&mut resources, builds),
+        match super::build_lease::read(&self.build_book, Path::new("/proc")) {
+            Ok(builds) => resources.extend(builds),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => warnings.push(format!("build book: unreadable, {error}")),
         }

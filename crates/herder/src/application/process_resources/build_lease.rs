@@ -17,21 +17,26 @@ pub fn book_path() -> PathBuf {
 pub fn read(path: &Path, proc_root: &Path) -> io::Result<Vec<Value>> {
     let book: Value = serde_json::from_str(&fs::read_to_string(path)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let stats: std::collections::HashMap<_, _> = entries(&book)
+        .filter_map(|(entry, _)| {
+            let pid = entry["pid"].as_u64()?;
+            let stat = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+            Some((pid, stat))
+        })
+        .collect();
     Ok(rows(&book, |pid, born| {
-        process_is_live(proc_root, pid, born)
+        stats.get(&pid).is_some_and(|stat| live_stat(stat, born))
     }))
 }
 
+fn entries(book: &Value) -> impl Iterator<Item = (&Value, &'static str)> {
+    ["running", "waiting"].into_iter().flat_map(|status| {
+        book[status].as_array().into_iter().flatten().map(move |entry| (entry, status))
+    })
+}
+
 fn rows(book: &Value, live: impl Fn(u64, Option<&str>) -> bool) -> Vec<Value> {
-    [("running", "running"), ("waiting", "waiting")]
-        .into_iter()
-        .flat_map(|(part, status)| {
-            book[part]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(move |entry| (entry, status))
-        })
+    entries(book)
         .filter_map(|(entry, status)| {
             let pid = entry["pid"].as_u64()?;
             live(pid, entry["born"].as_str()).then(|| build_row(entry, status, pid))
@@ -48,12 +53,13 @@ fn build_row(entry: &Value, status: &str, pid: u64) -> Value {
     let who = format!("build-{host}-{pid}");
     let mut row = json!({
         "resource_ref": format!("build:{host}/{slot}"),
+        "kind": "build",
         "what": entry["what"],
         "status": status,
         "since": entry["since"],
         "who": who,
-        "memory": {"expected_gb": entry["gb"], "taken_gb": entry["used"].as_f64().unwrap_or(0.0)},
-        "cores": {"expected": entry["cores"], "taken": entry["used_cores"].as_f64().unwrap_or(0.0)},
+        "memory": {"expected_gb": entry["gb"], "taken_gb": usage(entry, status, "used")},
+        "cores": {"expected": entry["cores"], "taken": usage(entry, status, "used_cores")},
     });
     if status == "running" {
         row["holder"] = Value::String(who);
@@ -63,30 +69,18 @@ fn build_row(entry: &Value, status: &str, pid: u64) -> Value {
     row
 }
 
-pub(super) fn merge_resources(resources: &mut Vec<Value>, builds: Vec<Value>) {
-    for build in builds {
-        if let Some(existing) = resources.iter_mut().find(|row| row["resource_ref"] == build["resource_ref"]) {
-            for field in ["what", "status", "since", "holder", "waiting", "memory", "cores"] {
-                if !build[field].is_null() { existing[field] = build[field].clone(); }
-            }
-        } else {
-            resources.push(build);
-        }
-    }
+// The wrapper has already applied `learned` when it saved each row's estimate.
+fn usage(entry: &Value, status: &str, key: &str) -> Option<f64> {
+    if status == "waiting" { Some(0.0) } else { entry[key].as_f64() }
 }
 
-fn process_is_live(proc_root: &Path, pid: u64, born: Option<&str>) -> bool {
-    let stat = proc_root.join(pid.to_string()).join("stat");
-    let Ok(stat) = fs::read_to_string(stat) else {
+fn live_stat(stat: &str, born: Option<&str>) -> bool {
+    let Some((_, tail)) = stat.rsplit_once(')') else {
         return false;
     };
-    let Some(tail) = stat.rsplit(')').next() else {
-        return false;
-    };
-    if tail.split_whitespace().next() == Some("Z") {
-        return false;
-    }
-    born.is_none_or(|expected| tail.split_whitespace().nth(19) == Some(expected))
+    let mut fields = tail.split_whitespace();
+    !matches!(fields.next(), None | Some("Z" | "X" | "x"))
+        && fields.nth(18).is_some_and(|start| born.is_none_or(|expected| start == expected))
 }
 
 #[cfg(test)]
@@ -109,6 +103,8 @@ mod tests {
         );
         assert_eq!(rows[0]["cores"], json!({"expected": 8, "taken": 4.0}));
         assert_eq!(rows[1]["status"], "waiting");
+        assert_eq!(rows[1]["memory"]["taken_gb"], json!(0.0));
+        assert_eq!(usage(&json!({}), "running", "used"), None);
         assert_eq!(rows[1]["waiting"], "build-server-100-11");
     }
 
@@ -121,41 +117,11 @@ mod tests {
     }
 
     #[test]
-    fn matching_resource_ref_is_joined_not_duplicated() {
-        let mut shared = vec![json!({"resource_ref":"build:server-100/1", "what":"lease", "holder":"agent"})];
-        merge_resources(&mut shared, vec![json!({"resource_ref":"build:server-100/1", "what":"cargo", "status":"running", "memory":{"expected_gb":8}})]);
-        assert_eq!(shared.len(), 1);
-        assert_eq!(shared[0]["what"], "cargo");
-        assert_eq!(shared[0]["memory"]["expected_gb"], 8);
-    }
-
-    #[test]
-    fn real_proc_stat_line_with_born_is_visible() {
-        let directory = tempfile::tempdir().unwrap();
-        let proc = directory.path().join("123");
-        fs::create_dir_all(&proc).unwrap();
-        // /proc/PID/stat: command may itself contain closing parentheses; field 22 is starttime.
-        fs::write(proc.join("stat"), "123 (build (runner)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 98765 23\n").unwrap();
-        assert!(process_is_live(directory.path(), 123, Some("98765")));
-        assert!(!process_is_live(directory.path(), 123, Some("98764")));
-    }
-
-    #[test]
-    fn resource_book_read_shows_running_and_waiting_processes() {
-        let directory = tempfile::tempdir().unwrap();
-        let pid = std::process::id();
-        let path = directory.path().join("book.json");
-        fs::write(&path, json!({
-            "running": [{"pid": pid, "host": "server-100", "place": 1, "what": "cargo test", "since": 100, "gb": 8, "cores": 4}],
-            "waiting": [{"pid": pid, "host": "server-100", "what": "cargo check", "since": 110, "gb": 4, "cores": 2}],
-        }).to_string()).unwrap();
-        let result = read(&path, Path::new("/proc")).unwrap();
-        assert_eq!(
-            result
-                .iter()
-                .map(|row| row["status"].as_str())
-                .collect::<Vec<_>>(),
-            vec![Some("running"), Some("waiting")]
-        );
+    fn stat_parsing_rejects_recycled_and_zombie_pids() {
+        let stat = "123 (build (runner)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 98765 23";
+        assert!(live_stat(stat, Some("98765")));
+        assert!(!live_stat(stat, Some("98764")));
+        assert!(!live_stat(&stat.replace(" S ", " Z "), Some("98765")));
+        assert!(!live_stat("not a proc stat", None));
     }
 }

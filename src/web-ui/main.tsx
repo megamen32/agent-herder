@@ -26,7 +26,7 @@ import "./codex-theme.css";
 import "./interface-polish.css";
 import "./projects-screen.css";
 import { HumanQuestionInbox } from "./human-question-inbox.js";
-import { CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, legacyPagePath, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
+import { ResourcesPage, CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, legacyPagePath, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
 import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
@@ -43,7 +43,6 @@ import type {MeshAddress} from '../mesh/protocol.js';
 import { FleetCabinet } from "./fleet/FleetCabinet.js";
 import { RagSearchView } from "./rag-search-view.js";
 import { WorkflowScreen } from "./workflow-screen.js";
-import { ResourcesPage } from "./resources-page.js";
 import { shouldRestoreSessionLink } from "./workflow-policy.js";
 import { isLongVisibleMessage, readCollapseLongMessages, writeCollapseLongMessages } from "./message-collapse.js";
 import { ChatRead, waitingQuestion, turnRows, chatParts, activitySummary, MessageActivityRows, MessageAttachment, visibleMessageAttachment, groupMessagePartSegments } from "./message-activity.js";
@@ -63,7 +62,6 @@ import { readModelTimeline, writeModelTimeline, recordModelAt, modelAt, latestMo
 import type { UploadedImage } from "./composer-queue.js";
 import type { HarnessCapabilities, SessionMessageView } from "../types/index.js";
 import "./workspace.css";
-import "./resources-page.css";
 import "./session-inspector.css";
 import "./composer-goal.css";
 import "./navigation.css"; import "./design.css";
@@ -338,7 +336,6 @@ function App() {
   const automationDialogRef = React.useRef<HTMLDivElement>(null);
   const [showStatistics, setShowStatistics] = React.useState(() => readPage() === "statistics");
   const [showJobs, setShowJobs] = React.useState(() => readPage() === "jobs");
-  const [showResources, setShowResources] = React.useState(() => readPage() === "resources");
   const [workSection, setWorkSection] = React.useState<WorkSection>(() => screensOf(readPage()).work);
   const [showQuota, setShowQuota] = React.useState(() => readPage() === "quota");
   const [showSearch, setShowSearch] = React.useState(() => readPage() === "search");
@@ -843,7 +840,6 @@ function App() {
   const openCreateSession = () => {
     void creation.prepare(sessions, selectedCreationHostId, listSettings.cwd);
     setShowJobs(false);
-    setShowResources(false);
     setWorkSection(undefined);
     setShowStatistics(false);
     setShowQuota(false);
@@ -868,7 +864,7 @@ function App() {
   });
 
   const {statistics, statisticsLoading, statisticsError, statisticsDays, loadStatistics, changeStatisticsDays} = useStatistics(api, showStatistics);
-  const page = showSearch ? "search" : showProjects ? settingsTab : showFleet ? "machines" : workSection ? workSection : showJobs ? "jobs" : showResources ? "resources" : showStatistics ? "statistics" : showQuota ? "quota" : automationSettings || "chat";
+  const page = showSearch ? "search" : showProjects ? settingsTab : showFleet ? "machines" : workSection ? workSection : showJobs ? "jobs" : showStatistics ? "statistics" : showQuota ? "quota" : automationSettings || "chat";
   React.useEffect(()=>{
     if(!shouldRestoreSessionLink(page)){setRemoteSelection(undefined);return;}
     if(!linkedResolution)return;
@@ -906,7 +902,7 @@ function App() {
   const goTo = (next: HerderPage) => {
     const open = screensOf(next);
     setShowSearch(open.search); setShowFleet(open.fleet);
-    setShowJobs(open.jobs); setShowResources(open.resources); setWorkSection(open.work); setShowStatistics(open.statistics); setShowQuota(open.quota);
+    setShowJobs(open.jobs); setWorkSection(open.work); setShowStatistics(open.statistics); setShowQuota(open.quota);
     setShowProjects(open.settingsTab !== undefined); if (open.settingsTab) setSettingsTab(open.settingsTab);
     setAutomationSettings(open.automation);
     setShowCreateSession(false); setShowSessionSearch(false); setChatMenuOpen(false); setMobileView("chat");
@@ -1439,13 +1435,12 @@ function App() {
     setShowSearch(false);
     setShowFleet(false);
     setShowJobs(false);
-    setShowResources(false);
     setShowStatistics(false);
     setShowQuota(false);
     setAutomationSettings(undefined);
     setShowProjects(false);
   };
-   const openListed = (key: string, selected: SessionListSession) => { setWorkSection(undefined); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setShowResources(false);setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); setShowResources(false); selectSession(key, selected.hostId); setMobileView("chat"); }; const hasSessionFilters = scope !== "all" || listStatusFilter !== "all" || !listSettings.showAll || Boolean(sessionSearch || listSettings.hostId || listSettings.cwd || listSettings.project || listSettings.harness);
+  const openListed = (key: string, selected: SessionListSession) => { setWorkSection(undefined); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false);  selectSession(key, selected.hostId); setMobileView("chat"); }; const hasSessionFilters = scope !== "all" || listStatusFilter !== "all" || !listSettings.showAll || Boolean(sessionSearch || listSettings.hostId || listSettings.cwd || listSettings.project || listSettings.harness);
   return <main className={`oc-app ${dedicatedSection || mobileView === "chat" ? "mobile-chat-active" : "mobile-sessions-active"} ${(!showInspector || !activeKey || workSection || showStatistics || showJobs || showQuota || showSearch || showProjects || automationSettings || remoteSelection || showFleet || showCreateSession) ? "no-inspector" : ""} ${layout.chatListOpen && !dedicatedSection ? "" : "no-sessions"} ${dedicatedSection ? "section-only" : ""}`}>
     <CodexNavigation active={sectionOfPage(page)} chatsOpen={layout.chatListOpen} menuOpen={chatMenuOpen}
       onSection={(id) => id === "chat" ? showSessionList(true) : goTo(id)}
@@ -1458,9 +1453,8 @@ function App() {
 {showSearch && <PageFrame section="search"><RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} /></PageFrame>}
     {showFleet && <PageFrame section="machines"><FleetCabinet defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} onNewChat={openCreateSession} onOpenChat={(chat) => { goTo("chat"); selectSession(`${chat.harness}:${chat.nativeSessionId}`, chat.hostId); }} activityRows={activity.snapshot.confirmed} /></PageFrame>}
     {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} groupWork={groupThinkingTools} renderMessage={(message,elapsedMs)=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
-    {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : <ProgressScreen />}</PageFrame>}
-     {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
-     {showResources && <PageFrame section="resources"><ResourcesPage request={api} /></PageFrame>}
+    {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : workSection === "resources" ? <ResourcesPage request={api} /> : <ProgressScreen />}</PageFrame>}
+    {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
     {showQuota && <PageFrame section="quota"><ClaudeSigninPanel /><SubscriptionLimits request={api} /><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
     {showStatistics && <PageFrame section="statistics"><StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} /></PageFrame>}
     {!sectionPage && <section className="chat-pane" {...detailAttributes} style={remoteSelection?{display:'none'}:undefined}>
