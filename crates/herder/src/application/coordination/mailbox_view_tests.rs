@@ -16,6 +16,19 @@ fn seqs(view: &Value) -> Vec<u64> {
     posts.iter().map(|p| p["seq"].as_u64().unwrap()).collect()
 }
 
+#[test]
+fn compact_members_keeps_live_ids_and_counts_the_rest() {
+    let channel = fold(
+        r#"{"type":"join","from":"live","session":"codex:1"}
+{"type":"join","from":"idle"}
+{"type":"join","from":"empty","session":""}"#,
+    );
+    assert_eq!(
+        compact_members(channel.members.values()),
+        json!({"live":["live"],"other":2})
+    );
+}
+
 fn ask(me: Option<&str>, cursor: Option<u64>, limit: usize) -> Ask<'_> {
     Ask {
         me,

@@ -15,7 +15,7 @@ use super::mailbox_session::{canonical, rebind, wake_json};
 use super::mailbox_session::asleep;
 use super::channel::address::local_to;
 use super::letter_judge::judged;
-use super::mailbox_view::{Ask, needs_introduction, read_line, read_view};
+use super::mailbox_view::{Ask, compact_members, needs_introduction, read_line, read_view};
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
 #[cfg(unix)]
@@ -406,17 +406,20 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             let mut topics = Vec::new();
             for topic in store.topics().map_err(io)? {
                 let channel = store.read(&topic_path(store, &topic)?).map_err(io)?;
-                let mut row = json!({
+                let roles = mailbox_address::roles_json(&channel, ctx.now_ms);
+                let coordinator = roles
+                    .get("coordinator")
+                    .and_then(|role| role.get("holder"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let row = json!({
                     "topic": topic,
                     "lastSeq": channel.last_seq,
                     "lastAt": channel.posts.last().and_then(|post| post.at.clone()),
                     "members": channel.members.len(),
                     "unread": args.me.as_deref().map(|me| unread_for(&channel, me, ctx.now_ms).len()),
+                    "coordinator": coordinator,
                 });
-                let roles = mailbox_address::roles_json(&channel, ctx.now_ms);
-                if roles.as_object().is_some_and(|roles| !roles.is_empty()) {
-                    row["roles"] = roles;
-                }
                 topics.push(row);
             }
             Ok(json!({"topics": topics, "root": store.root(), "note": NOT_APPROVAL}))
@@ -445,12 +448,13 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             if let Some(me) = me {
                 let _ = bind_caller(store, &path, me, ctx, false);
             }
-            let (introduce, mut view, roles) = store
+            let (introduce, mut view, roles, compact) = store
                 .transact(&path, |channel| {
                     let introduce = needs_introduction(channel, me, args.help == Some(true));
                     let mut view = read_view(channel, ask, ctx.now_ms);
                     let line = read_line(channel, ask, &view, ctx.now_ms, &ctx.at);
                     let roles = mailbox_address::roles_json(channel, ctx.now_ms);
+                    let compact = compact_members(channel.members.values());
                     if let Some(me) = me {
                         view["wake"] = wake_json(channel, &args.topic, me);
                     }
@@ -460,7 +464,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                     {
                         view["freeWork"] = work;
                     }
-                    Outcome { line, result: (introduce, view, roles) }
+                    Outcome { line, result: (introduce, view, roles, compact) }
                 })
                 .map_err(io)?;
             if let Some(unknown) = unknown_tags(names.iter().map(String::as_str)) {
@@ -471,6 +475,9 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                 view["file"] = json!(path);
                 view["guide"] = json!(guide(&args.topic, None, &path.display().to_string()));
                 view["roles"] = roles;
+                if args.help != Some(true) {
+                    view["members"] = compact;
+                }
             } else if let Some(fields) = view.as_object_mut() {
                 fields.remove("members");
                 fields.insert("help".into(), json!("help:true shows the instructions and the members again"));
