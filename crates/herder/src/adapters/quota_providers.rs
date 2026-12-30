@@ -66,6 +66,15 @@ fn unknown(provider: &str) -> Value {
 fn pct(v: &Value) -> Option<f64> {
     v.as_f64().filter(|p| (0.0..=100.0).contains(p))
 }
+/// Z.AI names a window by a unit and how many of them: 3 is an hour, 6 a week.
+fn glm_window(row: &Value) -> Option<u64> {
+    let unit = match row["unit"].as_u64()? {
+        3 => 3_600,
+        6 => 604_800,
+        _ => return None,
+    };
+    Some(unit * row["number"].as_u64()?)
+}
 fn window(kind: &str, used: Option<f64>, reset: Option<i64>) -> Value {
     json!({"window":kind,"used_percent":used,"reset_at":reset})
 }
@@ -156,6 +165,7 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
                     row["nextResetTime"].as_i64().map(|ms| ms / 1000),
                 );
                 observed["remaining"] = json!(remaining.into_iter().flatten().next());
+                observed["limit_window_seconds"] = json!(glm_window(row));
                 for key in ["number", "currentValue", "usage"] {
                     if row[key].is_number() {
                         observed[key] = row[key].clone();
@@ -511,6 +521,13 @@ mod tests {
         ] {
             assert_eq!(source(provider, None).1, expected);
         }
+    }
+    #[test]
+    fn a_glm_window_is_named_by_its_unit_so_the_week_has_a_mark() {
+        let row = |unit: i64, number: i64| json!({"type":"CREDIT_LIMIT","unit":unit,"number":number,"percentage":3});
+        let g = normalize("glm", 200, &json!({"data":{"limits":[row(3, 5), row(6, 1), row(9, 1)]}}), 0);
+        let seconds: Vec<_> = g["windows"].as_array().unwrap().iter().map(|w| w["limit_window_seconds"].as_u64()).collect();
+        assert_eq!(seconds, [Some(18_000), Some(604_800), None]);
     }
     #[test]
     fn quota_windows_follow_official_fields() {
