@@ -36,7 +36,7 @@ permissions:
   contents: read
 
 # Fast tier (every PR): routing on ubuntu + arch-guard + cargo check/unit tests of affected crates. Full tier (push to main,
-# nightly, manual, a release, or a PR labelled `full-ci`): Rust core, native recovery, and the browser
+# nightly, manual, a release, or a PR labelled `full-ci`, as every batch of merge-green is): Rust core, native recovery, and the browser
 # fixture on main and releases. A green push to main becomes the dev build (dev-channel.yml), see docs/release-channels.md.
 concurrency:
   # A running check of main is never cancelled; of the pushes waiting behind it GitHub keeps only the newest, so merges
@@ -53,10 +53,34 @@ jobs:
     with:
       os: ubuntu-latest
 
+  tested:
+    # A batch of PRs that landed on an unmoved main has the files its own checks saw: only what was not tested then
+    # runs here (scripts/tested-tree.py). The builds always run, because they carry the commit.
+    name: What passed already on these files
+    if: github.event_name == 'push' && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      core: ${{ steps.marks.outputs.core }}
+      native: ${{ steps.marks.outputs.native }}
+      browser: ${{ steps.marks.outputs.browser }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: marks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/tested-tree.py "$GITHUB_REPOSITORY" "$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_OUTPUT"
+
   browser-full:
     # On a PR the browser workflow decides for itself, and it has its own nightly run.
     name: Browser fixture (full tier)
-    if: github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    needs: tested
+    if: needs.tested.outputs.browser != 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
     permissions:
       contents: read
       pull-requests: read
@@ -187,7 +211,8 @@ jobs:
     # Debug unit and integration tests run in parallel with the release build above.
     # One cargo invocation per crate builds the lib test binary and the integration tests together,
     # so dependencies compile once and linking overlaps.
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    needs: tested
+    if: needs.tested.outputs.core != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
     name: Rust core tests (herder-http, herder, cd-updater)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -245,13 +270,22 @@ jobs:
             --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration
           cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
             --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types wait_next_turn::idle_codex_wait_survives_restart_and_wakes_once_for_next_turn
+      - name: Remember which files passed
+        if: github.event_name == 'pull_request'
+        run: echo "TESTED_TREE=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_ENV" "$RUNNER_TEMP/tested-tree"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: tested-core-${{ env.TESTED_TREE }}
+          path: ${{ runner.temp }}/tested-tree
+          retention-days: 3
 
   rust-fast:
     # Fast tier for PRs: debug check + unit tests only for crates the diff touches
     # and the crates that depend on them (scripts/affected-crates.py). Two halves side by side:
     # the tests of `herder` itself, and the check of all its targets plus the other crates.
     name: Rust affected crates (fast, ${{ matrix.part }})
-    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -345,7 +379,8 @@ jobs:
           done
 
   native-recovery:
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    needs: tested
+    if: needs.tested.outputs.native != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -405,3 +440,12 @@ jobs:
           /usr/bin/python3 -uB tests/native/launch.py --ro-bind "$owner_bin" --ro-bind "$schema_dir" -- \
             /usr/bin/python3 -uB "$PWD/tests/native/opencode_recovery_stand.py" \
             --opencode "$opencode_bin" --core "$owner_bin" --schema-dir "$schema_dir"
+      - name: Remember which files passed
+        if: github.event_name == 'pull_request'
+        run: echo "TESTED_TREE=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_ENV" "$RUNNER_TEMP/tested-tree"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: tested-native-${{ env.TESTED_TREE }}
+          path: ${{ runner.temp }}/tested-tree
+          retention-days: 3

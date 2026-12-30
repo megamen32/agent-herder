@@ -198,8 +198,10 @@ start=$(gh api "repos/$repo/git/ref/heads/$base" --jq .object.sha) && gh api "re
 for one in "$@"; do
   gh api "repos/$repo/merges" -f base="$branch" -f head="\${one#*:}" -f commit_message="Merge #\${one%%:*}" --silent 2>/dev/null && echo "\${one%%:*}"
 done; true`;
+// The label asks for the repository's full checks: once for the whole batch. Where nobody knows it, it does nothing.
 const open = `# open
-gh api "repos/$1/pulls" -f base="$2" -f head="$3" -f title="$4" -f body="$5" --jq .html_url || { gh api -X DELETE "repos/$1/git/refs/heads/$3" --silent; exit 1; }`;
+number=$(gh api "repos/$1/pulls" -f base="$2" -f head="$3" -f title="$4" -f body="$5" --jq .number) || { gh api -X DELETE "repos/$1/git/refs/heads/$3" --silent; exit 1; }
+gh api "repos/$1/issues/$number/labels" -f "labels[]=full-ci" --silent || true`;
 const cancel = `# cancel
 repo=$1; shift; for run in "$@"; do gh api -X POST "repos/$repo/actions/runs/$run/cancel" --silent 2>/dev/null; done; true`;
 // A member with a commit newer than the batch stays open; its branch goes only once GitHub calls it merged.

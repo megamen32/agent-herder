@@ -48,6 +48,12 @@ class PlatformCI(unittest.TestCase):
             with self.subTest(event=event,ref=ref):
                 self.assertEqual(m.decide(event,ref,payload),(True,True,True))
 
+    def test_a_batch_asks_for_a_mac_only_by_its_files(self):
+        label=[{'name':'full-ci'}]
+        for pr,wanted in [({'labels':label},True),({'labels':label,'head':{'ref':'x'}},True),({'labels':[]},False),
+                          ({'labels':label,'head':{'ref':'merge-batch/1'}},False)]:
+            self.assertEqual(m.forced(pr),wanted)
+
     def test_architecture_policy(self):
         self.assertEqual(m.targets_for('push','refs/heads/main',{}),[m.ARM])
         self.assertEqual(m.targets_for('push','refs/heads/main',{},intel=True),[m.ARM,m.X86])
