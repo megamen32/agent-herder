@@ -172,6 +172,7 @@ impl NativeServer {
         let admission = CreateAdmission {
             isolation: isolation.clone(),
             node_slots: self.node_slots.clone(),
+            read_slots: self.node_read_slots.clone().filter(|_| read),
             label: AdmissionLabel {
                 owner: self.owner_label.clone(),
                 caller: match self.identity.caller() {
@@ -188,7 +189,7 @@ impl NativeServer {
         let queue_create = self.create_queue_app.is_some() && fresh_create;
         // Both admission paths now attach retries to the same reserved ticket.
         let slots = admission.try_acquire();
-        let (permit, node_permit) = match slots {
+        let (permit, node_permit, read_permit) = match slots {
             Ok(permits) => permits,
             Err(_) if queue_create => {
                 let Ok(preflight) = isolation.create_preflights.clone().try_acquire_owned() else {
@@ -285,7 +286,7 @@ impl NativeServer {
         let identity = self.identity.clone();
         let runtime = tokio::runtime::Handle::current();
         let mut active = ActiveRequest::new(
-            (permit, node_permit),
+            (permit, node_permit, read_permit),
             admission.label.clone(),
             isolation.clone(),
         );
