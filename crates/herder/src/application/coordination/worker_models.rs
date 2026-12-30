@@ -57,6 +57,10 @@ pub struct WorkerModels {
     pub archive_after_minutes: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub off: Vec<String>,
+    /// How many items run at once follows the time mark of each account (`hand_out::pace`), and
+    /// `parallel` counts only on models without a limit. False: `parallel` items in every project.
+    #[serde(default = "yes", skip_serializing_if = "is_enabled", rename = "byMark")]
+    pub by_mark: bool,
     #[serde(default = "default_parallel", skip_serializing_if = "is_default_parallel")]
     pub parallel: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountParallel")]
@@ -79,6 +83,12 @@ pub struct WorkerModels {
     /// Free models that classify an item before it is handed out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router: Option<Router>,
+    /// The order in which models and efforts are tried; without it the lists by size alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder: Option<Ladder>,
+    /// What the models did so far, in the working copy of a start only.
+    #[serde(skip)]
+    pub tried: BTreeMap<(String, Size), (u32, u32)>,
     /// Where the subscription of each model id stands, in the working copy of
     /// `ranked` only.
     #[serde(skip)]
@@ -87,6 +97,22 @@ pub struct WorkerModels {
     /// the file from the runtime settings; never written to it.
     #[serde(skip)]
     pub switched_off: SwitchedOff,
+}
+
+/// See `hand_out::ladder`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ladder {
+    /// True: look for the limit of every model. False: begin where the results say.
+    #[serde(default)]
+    pub measure: bool,
+    /// Models from the simplest one, each as the names of its efforts from the lowest.
+    #[serde(default)]
+    pub models: Vec<Vec<String>>,
+    /// Results from elsewhere, e.g. a bench: name, size, how often solved and not. They count
+    /// together with our own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub known: BTreeMap<String, BTreeMap<Size, (u32, u32)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +191,7 @@ impl Default for Project {
     }
 }
 
+fn yes() -> bool { true }
 fn is_enabled(value: &bool) -> bool { *value }
 fn is_zero(value: &u64) -> bool { *value == 0 }
 
@@ -185,7 +212,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, standings: BTreeMap::new(), switched_off: SwitchedOff::default() }
+        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), by_mark: true, parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, ladder: None, tried: BTreeMap::new(), standings: BTreeMap::new(), switched_off: SwitchedOff::default() }
     }
 }
 
@@ -266,7 +293,12 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
             (!kind.is_empty() && !about.is_empty()).then_some((kind, RouterKind { about, without }))
         }).collect(),
     });
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new(), switched_off: models.switched_off }
+    let ladder = models.ladder.map(|ladder| Ladder {
+        measure: ladder.measure,
+        known: ladder.known,
+        models: ladder.models.into_iter().map(names).filter(|efforts| !efforts.is_empty()).collect(),
+    }).filter(|ladder| !ladder.models.is_empty());
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), by_mark: models.by_mark, parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, ladder, tried: BTreeMap::new(), standings: BTreeMap::new(), switched_off: models.switched_off }
 }
 
 /// Whether a place runs on a GPT account: one that a `gpt/...` account names,
@@ -305,10 +337,19 @@ pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Ve
 /// From this share of its 5-hour window used an account is kept for the owner's own chats.
 const OWNERS_RESERVE: f64 = 70.;
 
+/// How far use is behind the mark of the time, in points: of the week, else of the tightest window.
+pub(super) fn lag(limit: &serde_json::Value, now: i64) -> Option<f64> {
+    use crate::domain::limit_period::behind;
+    let used = |left: f64, size: &serde_json::Value| 100. - left / size.as_f64().unwrap_or(1.).max(f64::MIN_POSITIVE);
+    match limit["weekLeft"].as_f64() {
+        Some(week) => behind(used(week, &limit["weekSize"]), limit["weekReset"].as_i64(), super::limit_board::week_period(limit), now),
+        None => behind(used(limit["remainingPercent"].as_f64()?, &limit["windowSize"]), limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), now),
+    }
+}
+
 /// Where a subscription stands (`pick::Standing`) after an item that costs
 /// `item` percent of a plan of size 1. Without the cost or the size: as it is now.
 fn standing(limit: &serde_json::Value, item: Option<f64>, plan: Option<f64>, now: i64) -> pick::Standing {
-    use crate::domain::limit_period::behind;
     let thousandths = |value: f64| (value * 1000.).round() as i64;
     let size = ["weekSize", "windowSize"].iter().find_map(|field| limit[field].as_f64()).filter(|size| *size > 0.);
     let large = -thousandths(size.or(plan).unwrap_or(0.));
@@ -316,11 +357,7 @@ fn standing(limit: &serde_json::Value, item: Option<f64>, plan: Option<f64>, now
     if left <= 0. { return (true, false, false, 0, large); }
     let kept = limit["sessionUsed"].as_f64().is_some_and(|used| used >= OWNERS_RESERVE)
         && limit["sessionReset"].as_i64().is_none_or(|reset| reset > now);
-    let used = |left: f64, size: &serde_json::Value| 100. - left / size.as_f64().unwrap_or(1.).max(f64::MIN_POSITIVE);
-    let lag = match limit["weekLeft"].as_f64() {
-        Some(week) => behind(used(week, &limit["weekSize"]), limit["weekReset"].as_i64(), super::limit_board::week_period(limit), now),
-        None => behind(used(left, &limit["windowSize"]), limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), now),
-    };
+    let lag = lag(limit, now);
     let cost = item.zip(size).map_or(0., |(item, size)| item / size);
     (false, kept, lag.is_none(), thousandths(lag.map_or(0., |lag| cost - lag)), large)
 }
@@ -362,12 +399,22 @@ pub fn for_item(models: &WorkerModels, topic: &str, size: Size) -> Vec<String> {
     let project = models.projects.get(topic);
     let own = project.and_then(|project| project.sizes.get(&size));
     let list = own.or_else(|| models.sizes.get(&size)).cloned().unwrap_or_default();
-    let without = project.map_or(&[][..], |project| &project.without);
-    let banned = |name: &String| {
-        let name = name.to_lowercase();
-        without.iter().any(|part| name.contains(&part.to_lowercase()))
-    };
-    list.into_iter().flat_map(Level::names).filter(|name| !models.off.contains(name) && !banned(name)).collect()
+    list.into_iter().flat_map(Level::names).filter(|name| takes_name(models, topic, name)).collect()
+}
+
+fn named_in(parts: &[String], name: &str) -> bool {
+    let name = name.to_lowercase();
+    parts.iter().any(|part| name.contains(&part.to_lowercase()))
+}
+
+fn takes_name(models: &WorkerModels, topic: &str, name: &str) -> bool {
+    !models.off.iter().any(|off| off == name) && !models.projects.get(topic).is_some_and(|project| named_in(&project.without, name))
+}
+
+/// Whether the project and the kind of the item take a model of the ladder.
+pub fn takes_kind(models: &WorkerModels, topic: &str, kind: Option<&str>, name: &str) -> bool {
+    let rule = kind.and_then(|kind| models.router.as_ref()?.kinds.get(kind));
+    takes_name(models, topic, name) && !rule.is_some_and(|rule| named_in(&rule.without, name))
 }
 
 /// The names left after the project and router kind rules. If a rule would leave
@@ -376,8 +423,7 @@ pub fn for_item_kind(models: &WorkerModels, topic: &str, size: Size, kind: Optio
     let usual = for_item(models, topic, size);
     let Some(rule) = kind.and_then(|kind| models.router.as_ref()?.kinds.get(kind)) else { return usual; };
     let filtered = usual.iter().filter(|name| {
-        let lower = name.to_lowercase();
-        !rule.without.iter().any(|part| lower.contains(&part.to_lowercase()))
+        !named_in(&rule.without, name)
     }).cloned().collect::<Vec<_>>();
     if filtered.is_empty() { usual } else { filtered }
 }
