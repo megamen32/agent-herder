@@ -20,6 +20,18 @@ pub(super) struct ObservedTurn {
 pub(super) struct CallbackObservation {
     pub turns: Vec<ObservedTurn>,
     pub index_enrichment: super::owner_reads::IndexEnrichment,
+    /// The newest turn has not ended yet, as far as this read could see.
+    pub open: bool,
+}
+
+/// How far back an earlier turn that ended is still reported: a restart, which
+/// forgets what it has read, must not replay a child's old turns.
+pub(super) const RECENT_TURNS_MS: u64 = 30 * 60_000;
+
+/// Pure: the read saw no ended newest turn. A running turn, or nothing at all
+/// right after an end-of-turn event (the store lags the event by a moment).
+pub(super) fn newest_open(turns: &[herder::application::scoped_stop::NativeTurn]) -> bool {
+    turns.last().is_none_or(|turn| !turn.status.terminal())
 }
 
 fn observed_native_turn(
@@ -75,17 +87,13 @@ impl BoundOwner {
         enrolled_turn: Option<&str>,
     ) -> Result<CallbackObservation, &'static str> {
         let Some(control) = &self.callback_control else {
-            let Some(turn) = self
+            let since = super::owner_callbacks::now().saturating_sub(RECENT_TURNS_MS);
+            let turns = self
                 .source
-                .callback_turn(&self.identity, session, enrolled_turn)?
-            else {
-                return Ok(CallbackObservation {
-                    turns: Vec::new(),
-                    index_enrichment: super::owner_reads::IndexEnrichment::Unavailable,
-                });
-            };
+                .callback_turn(&self.identity, session, enrolled_turn, since)?;
             return Ok(CallbackObservation {
-                turns: observed_native_turn(turn).into_iter().collect(),
+                open: newest_open(&turns),
+                turns: turns.into_iter().filter_map(observed_native_turn).collect(),
                 index_enrichment: super::owner_reads::IndexEnrichment::Unavailable,
             });
         };
@@ -126,6 +134,7 @@ impl BoundOwner {
         Ok(CallbackObservation {
             turns: terminal_turns(&thread, &retries),
             index_enrichment,
+            open: false,
         })
     }
 }
@@ -230,6 +239,27 @@ pub(super) fn terminal_turns(thread: &Value, retries: &HashSet<String>) -> Vec<O
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn newest_open_uses_the_last_turn_and_handles_all_terminal_statuses() {
+        use herder::application::scoped_stop::{NativeTurn, NativeTurnStatus};
+        let turn = |status| NativeTurn {
+            turn_id: "turn".into(),
+            status,
+            last_assistant: None,
+            failure: None,
+        };
+        assert!(newest_open(&[]));
+        assert!(newest_open(&[turn(NativeTurnStatus::Completed), turn(NativeTurnStatus::Running)]));
+        for status in [
+            NativeTurnStatus::Completed,
+            NativeTurnStatus::Failed,
+            NativeTurnStatus::Interrupted,
+            NativeTurnStatus::Cancelled,
+        ] {
+            assert!(!newest_open(&[turn(NativeTurnStatus::Completed), turn(status)]));
+        }
+    }
 
     #[test]
     fn native_opencode_answer_reaches_the_observed_turn() {

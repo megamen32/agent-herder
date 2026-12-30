@@ -129,7 +129,7 @@ async fn a_claude_web_address_of_a_mail_member_can_be_read() {
     let status = owners.clone().read("session_status", address, json!({})).await.expect("a state");
     assert_eq!((&status["status"], &status["model"]), (&json!("idle"), &json!("claude-opus-5-6")), "{status}");
     let now = Context::now("test".into()).unwrap().now_ms;
-    let plan = Waits { since_ms: now, news: false };
+    let plan = Waits { since_ms: now, news: false, gathered_ms: None };
     assert!(mailbox_cold::parse(&json!({})).0.holds(Some(&status), plan, now), "a plan waits for this chat: {status}");
     let page = owners.read("session_messages", address, json!({})).await.expect("texts");
     assert_eq!(page["page"]["messages"][0]["text"], "Answer t#1: yes", "{page}");
