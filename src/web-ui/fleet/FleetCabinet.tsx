@@ -154,14 +154,14 @@ export class SessionViewCache {
  }
  private run<T>(fn:()=>Promise<T>):Promise<T|undefined>{const p=this.writes.then(fn).catch(()=>undefined);this.writes=p;return p;}
  async get<T>(scope:string,address:CacheAddress):Promise<StoredCopy<T>|undefined>{
-  if(!scope||(this.allowedScope!==undefined&&this.allowedScope!==scope)||!this.settings().hours)return;
+  if(!scope||(this.allowedScope!==scope)||!this.settings().hours)return;
   try {
    const row=await this.store.read(this.key(scope,address));
    if(!row||row.scope!==scope)return;
    if(!liveCacheRow(row,this.settings(),this.now())){await this.prune();return;}
    if(row.bytes!==new TextEncoder().encode(row.json).length)return;
    const value=JSON.parse(row.json) as T;
-   if(this.allowedScope!==undefined&&this.allowedScope!==scope)return;
+   if(this.allowedScope!==scope)return;
    const now=this.now();
    if(this.store.touch)void this.store.touch(row.key,now).catch(()=>undefined);
    else await this.run(()=>this.store.commit({...row,accessedAt:now},this.settings(),now));
@@ -169,7 +169,7 @@ export class SessionViewCache {
   } catch { return undefined; }
  }
  put(scope:string,address:CacheAddress,value:unknown):Promise<unknown>{return this.run(async()=>{
-  if(!scope||(this.allowedScope!==undefined&&this.allowedScope!==scope)||!this.settings().hours)return;
+  if(!scope||(this.allowedScope!==scope)||!this.settings().hours)return;
   const json=JSON.stringify(value),bytes=new TextEncoder().encode(json).length;
   if(bytes>1024*1024)return;
   const key=this.key(scope,address),time=this.now();
