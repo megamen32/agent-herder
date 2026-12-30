@@ -311,7 +311,8 @@ const OWNERS_RESERVE: f64 = 70.;
 
 /// Where a model stands among equals, the smaller first: used up, a 5-hour
 /// window kept for the owner, unknown figures, and how far use lags behind
-/// the time of the period (`behind`, the larger first).
+/// the time of the period (`behind`, the larger first). Over the mark all are
+/// equal, so that the owner's order decides.
 fn standing(limit: &serde_json::Value, now: i64) -> (bool, bool, bool, f64) {
     use crate::domain::limit_period::behind;
     let Some(left) = limit["remainingPercent"].as_f64() else { return (false, false, true, 0.) };
@@ -323,7 +324,7 @@ fn standing(limit: &serde_json::Value, now: i64) -> (bool, bool, bool, f64) {
         Some(week) => behind(used(week, &limit["weekSize"]), limit["weekReset"].as_i64(), super::limit_board::week_period(limit), now),
         None => behind(used(left, &limit["windowSize"]), limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), now),
     };
-    (false, kept, lag.is_none(), lag.unwrap_or(0.))
+    (false, kept, lag.is_none(), lag.unwrap_or(0.).max(0.))
 }
 
 /// Sort only a working copy. Saving settings must retain the owner's tie order.
@@ -522,6 +523,9 @@ mod tests {
             ("unknown", json!({"other":week(0.9, 0., 1.),"gpt":{"remainingPercent":90}}), ["Other","Astra","Opus"]),
             ("stale", json!({"claude":with(week(0.5, 10., 1.), "weekReset", json!(NOW - 1)),"other":week(0.1, 50., 1.)}), ["Other","Astra","Opus"]),
             ("used up", json!({"gpt":with(week(0.9, 0., 1.), "remainingPercent", json!(0.)),"claude":week(0.1, 50., 1.)}), ["Opus","Other","Astra"]),
+            // Owner, 30.12: when all are over the mark, the one they put first, not the one least over.
+            ("all over the mark", json!({"gpt":week(0.1, 50., 1.),"claude":week(0.5, 55., 1.),"other":week(0.5, 51., 1.)}), ["Astra","Opus","Other"]),
+            ("one still under it", json!({"gpt":week(0.1, 50., 1.),"claude":week(0.5, 55., 1.),"other":week(0.5, 49., 1.)}), ["Other","Astra","Opus"]),
             // Both 10 points behind, with different speeds: the owner's order.
             ("tie", json!({"claude":week(0.5, 40., 1.),"gpt":week(0.25, 15., 1.)}), ["Astra","Opus","Other"]),
         ] {
