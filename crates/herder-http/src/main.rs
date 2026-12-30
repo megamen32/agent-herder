@@ -85,6 +85,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         herder::process::worker_cli::worker_main();
         return Ok(());
     }
+    if let Some(result) = herder::application::coordination::memory_cli::run(std::env::args_os().skip(1)) {
+        return Ok(result?);
+    }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
     let mut ownership = production::Ownership::default();
