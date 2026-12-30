@@ -4,7 +4,8 @@ use herder::{
     adapters::{
         ahap::AhapError,
         ahap_opencode::AhapOpenCode,
-        harness_files::{self, FileHarness},
+        codex::read::CodexReader,
+        harness_files::{self, FileHarness, codex_skills},
         opencode::{
             connection::OpenCodeConnection,
             extension_set,
@@ -12,18 +13,19 @@ use herder::{
         },
     },
     auth::identity::{Caller, ConnectionIdentity},
-    domain::extension_change::{plan_change, ExtensionChange},
-    domain::extensions::{plan_list, valid_project, ExtensionCaps, ExtensionKind, ListPlan},
+    domain::extension_change::{ExtensionAction, ExtensionChange, plan_change},
+    domain::extensions::{ExtensionCaps, ExtensionKind, ListPlan, plan_list, valid_project},
     mcp::catalog::{Discover, Request},
 };
 use rmcp::model::CallToolResult;
-use serde_json::{json, Value};
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
 pub enum Source<'a> {
     OpenCode(&'a OpenCodeConnection),
     Ahap(&'a Arc<AhapOpenCode>),
-    /// A harness whose only list is its own files on this host: Codex, ZCode.
+    Codex(&'a FileHarness, &'a Arc<Mutex<CodexReader>>),
+    /// A harness whose only list is its own files on this host.
     Files(&'a FileHarness),
     /// The owner has no way to ask its harness yet.
     None,
@@ -65,6 +67,25 @@ impl Source<'_> {
                 .await
                 .unwrap_or(Err("source_unavailable"))
             }
+            Self::Codex(files, reader) => {
+                let (files, kinds) = ((*files).clone(), kinds.to_vec());
+                let reader = Arc::clone(reader);
+                let project = project.map(str::to_owned);
+                blocking(move || {
+                    let project = project.as_deref();
+                    let mut rows = if kinds.contains(&ExtensionKind::Mcp) {
+                        harness_files::apply::list(&files, &[ExtensionKind::Mcp], project)?
+                    } else {
+                        vec![]
+                    };
+                    if kinds.contains(&ExtensionKind::Skill) {
+                        let mut reader = reader.lock().map_err(|_| "source_unavailable")?;
+                        rows.extend(codex_skills::list(&mut reader, project)?);
+                    }
+                    Ok(json!(rows))
+                })
+                .await
+            }
             Self::Files(files) => {
                 let (files, kinds) = ((*files).clone(), kinds.to_vec());
                 let project = project.map(str::to_owned);
@@ -72,7 +93,7 @@ impl Source<'_> {
                     harness_files::apply::list(&files, &kinds, project.as_deref())
                         .map(|rows| json!(rows))
                 })
-                    .await
+                .await
             }
             Self::None => Err("source_unavailable"),
         }
@@ -83,13 +104,49 @@ impl Source<'_> {
             Self::OpenCode(peer) => match extension_set::apply_many(peer, changes).await {
                 Ok(receipts) => receipts
                     .into_iter()
-                    .map(|receipt| Ok(json!(receipt)))
+                    .map(|result| {
+                        result
+                            .map(|receipt| json!(receipt))
+                            .map_err(Refusal::nothing_changed)
+                    })
                     .collect(),
                 Err(code) => changes
                     .iter()
                     .map(|_| Err(Refusal::nothing_changed(code)))
                     .collect(),
             },
+            Self::Ahap(adapter)
+                if changes[0].kind == ExtensionKind::Skill && is_switch(changes[0].change) =>
+            {
+                let adapter = Arc::clone(adapter);
+                let options = json!({"options":{"changes":changes}});
+                let admission = herder::mcp::transport::retain_admission();
+                let result = tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
+                    adapter.owner_read("applySkillSwitch", options)
+                })
+                .await;
+                match result {
+                    Ok(Ok(reply)) => skill_switch_results(changes, &reply),
+                    Ok(Err(AhapError::NotSubmitted(code))) => changes
+                        .iter()
+                        .map(|_| Err(Refusal::nothing_changed(code.as_str())))
+                        .collect(),
+                    Ok(Err(AhapError::Unsupported)) => changes
+                        .iter()
+                        .map(|_| Err(Refusal::nothing_changed("method_not_advertised")))
+                        .collect(),
+                    _ => changes
+                        .iter()
+                        .map(|_| {
+                            Err(Refusal {
+                                code: "config_confirmation_failed".into(),
+                                effect: "read_state",
+                            })
+                        })
+                        .collect(),
+                }
+            }
             Self::Ahap(adapter) => {
                 let adapter = Arc::clone(adapter);
                 let values = changes.to_vec();
@@ -114,7 +171,36 @@ impl Source<'_> {
                         .collect(),
                 }
             }
-            Self::Files(files) => {
+            Self::Codex(files, reader)
+                if changes[0].kind == ExtensionKind::Skill && is_switch(changes[0].change) =>
+            {
+                let reader = Arc::clone(reader);
+                let files = (*files).clone();
+                let values = changes.to_vec();
+                let admission = herder::mcp::transport::retain_admission();
+                match tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
+                    let mut reader = reader.lock().map_err(|_| "source_unavailable")?;
+                    codex_skills::switch(&mut reader, &files, &values)
+                })
+                .await
+                .unwrap_or(Err("source_unavailable"))
+                {
+                    Ok(results) => results
+                        .into_iter()
+                        .map(|result| {
+                            result
+                                .map(|receipt| json!(receipt))
+                                .map_err(Refusal::nothing_changed)
+                        })
+                        .collect(),
+                    Err(code) => changes
+                        .iter()
+                        .map(|_| Err(Refusal::nothing_changed(code)))
+                        .collect(),
+                }
+            }
+            Self::Files(files) | Self::Codex(files, _) => {
                 let (files, changes) = ((*files).clone(), changes.to_vec());
                 let for_write = changes.clone();
                 match blocking(move || {
@@ -122,7 +208,7 @@ impl Source<'_> {
                         receipts.into_iter().map(|receipt| json!(receipt)).collect()
                     })
                 })
-                    .await
+                .await
                 {
                     Ok(Value::Array(values)) => values.into_iter().map(Ok).collect(),
                     Ok(_) => changes
@@ -133,7 +219,7 @@ impl Source<'_> {
                         .iter()
                         .map(|_| Err(Refusal::nothing_changed(code)))
                         .collect(),
-            }
+                }
             }
             Self::None => changes
                 .iter()
@@ -213,6 +299,7 @@ fn changes(request: &Request) -> Option<Result<Vec<ExtensionChange>, &'static st
         change,
         kind,
         name,
+        names: extra,
         project,
         server,
         content,
@@ -222,28 +309,21 @@ fn changes(request: &Request) -> Option<Result<Vec<ExtensionChange>, &'static st
     else {
         return None;
     };
-    let mut names = vec![name.clone()];
-    if let Request::Discover(Discover::SetExtension {
-        names: Some(extra), ..
-    }) = request
-    {
-        names.extend(extra.iter().cloned());
-    }
-    names.dedup();
-    if names.len() > 256 {
-        return Some(Err("too_many_names"));
-    }
+    let names = match switch_names(name.as_deref(), extra.as_deref(), *change) {
+        Ok(names) => names,
+        Err(code) => return Some(Err(code)),
+    };
     Some(Ok(names
         .into_iter()
         .map(|name| ExtensionChange {
-        change: *change,
-        kind: *kind,
-            name,
-        project: project.clone(),
-        server: server.clone(),
-        content: content.clone(),
-        force: force.unwrap_or(false),
-    })
+            change: *change,
+            kind: *kind,
+            name: name.to_owned(),
+            project: project.clone(),
+            server: server.clone(),
+            content: content.clone(),
+            force: force.unwrap_or(false),
+        })
         .collect()))
 }
 
@@ -251,14 +331,86 @@ fn change(request: &Request) -> Option<ExtensionChange> {
     changes(request)?.ok()?.into_iter().next()
 }
 
+fn skill_switch_results(changes: &[ExtensionChange], reply: &Value) -> Vec<Result<Value, Refusal>> {
+    changes
+        .iter()
+        .map(|change| {
+            let row = reply
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["name"] == change.name.as_str());
+            if let Some(code) = row.and_then(|row| row["code"].as_str()) {
+                return Err(Refusal::nothing_changed(code));
+            }
+            row.and_then(|row| row.get("receipt"))
+                .cloned()
+                .ok_or_else(|| Refusal {
+                    code: "invalid_switch_receipt".into(),
+                    effect: "read_state",
+                })
+        })
+        .collect()
+}
+
+fn is_switch(action: ExtensionAction) -> bool {
+    matches!(action, ExtensionAction::Enable | ExtensionAction::Disable)
+}
+
+fn switch_names<'a>(
+    name: Option<&'a str>,
+    extra: Option<&'a [String]>,
+    action: ExtensionAction,
+) -> Result<Vec<&'a str>, &'static str> {
+    if extra.is_some_and(|extra| extra.is_empty()) || (extra.is_some() && !is_switch(action)) {
+        return Err("invalid_names");
+    }
+    if extra.is_some_and(|extra| extra.len() > 256) {
+        return Err("too_many_names");
+    }
+    let mut names = Vec::new();
+    for name in name
+        .into_iter()
+        .chain(extra.into_iter().flatten().map(String::as_str))
+    {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    match names.len() {
+        0 => Err("names_required"),
+        1..=256 => Ok(names),
+        _ => Err("too_many_names"),
+    }
+}
+
+fn present_names<'a>(changes: &'a [ExtensionChange], rows: &Value) -> Vec<&'a ExtensionChange> {
+    changes
+        .iter()
+        .filter(|change| {
+            rows.as_array().into_iter().flatten().any(|row| {
+                row["kind"].as_str() == Some(change.kind.key())
+                    && row["name"] == change.name.as_str()
+            })
+        })
+        .collect()
+}
+
 async fn set(
     policy: &OwnerPolicy,
     capabilities: &Value,
     source: Source<'_>,
     changes: &[ExtensionChange],
+    check_presence: bool,
 ) -> CallToolResult {
     let caps = ExtensionCaps::declared(capabilities);
-    let applied = if let Some(code) = changes
+    let batch = is_switch(changes[0].change);
+    let mut applied = if batch && caps.kind(changes[0].kind).is_none() {
+        changes
+            .iter()
+            .map(|_| Err(Refusal::nothing_changed("not_present")))
+            .collect()
+    } else if let Some(code) = changes
         .iter()
         .find_map(|change| plan_change(&caps, change).err())
     {
@@ -266,9 +418,50 @@ async fn set(
             .iter()
             .map(|_| Err(Refusal::nothing_changed(code)))
             .collect()
+    } else if batch
+        && check_presence
+        && !(changes[0].kind == ExtensionKind::Skill
+            && matches!(
+                source,
+                Source::Codex(..) | Source::OpenCode(..) | Source::Ahap(..)
+            ))
+    {
+        let first = &changes[0];
+        match source.read(&[first.kind], first.project.as_deref()).await {
+            Ok(rows) => {
+                let present: Vec<_> = present_names(changes, &rows).into_iter().cloned().collect();
+                let applied = if present.is_empty() {
+                    vec![]
+                } else {
+                    source.apply_many(&present).await
+                };
+                let mut by_name: std::collections::BTreeMap<_, _> = present
+                    .into_iter()
+                    .map(|change| change.name)
+                    .zip(applied)
+                    .collect();
+                changes
+                    .iter()
+                    .map(|change| {
+                        by_name
+                            .remove(&change.name)
+                            .unwrap_or_else(|| Err(Refusal::nothing_changed("not_present")))
+                    })
+                    .collect()
+            }
+            Err(code) => {
+                return CallToolResult::structured(json!({
+                    "instance_ref":policy.instance.instance_id,"harness":policy.harness,
+                    "node_ref":policy.instance.node.0,"error":code,
+                }));
+            }
+        }
     } else {
         source.apply_many(changes).await
     };
+    applied.resize_with(changes.len(), || {
+        Err(Refusal::nothing_changed("invalid_switch_receipt"))
+    });
     let named = |mut value: Value, change: &ExtensionChange| {
         value["instance_ref"] = json!(policy.instance.instance_id);
         value["harness"] = json!(policy.harness);
@@ -282,10 +475,16 @@ async fn set(
         .zip(changes)
         .map(|(result, change)| match result {
             Ok(receipt) => named(receipt, change),
-            Err(refusal) => named(json!({"code":refusal.code,"effect":refusal.effect}), change),
+            Err(refusal) => {
+                let mut row = json!({"code":refusal.code,"effect":refusal.effect});
+                if refusal.effect == "none" {
+                    row["changed"] = json!(false);
+                }
+                named(row, change)
+            }
         })
         .collect();
-    if results.len() == 1 {
+    if !batch && results.len() == 1 {
         let result = results.into_iter().next().unwrap();
         if result.get("code").is_some() {
             CallToolResult::structured_error(result)
@@ -294,7 +493,7 @@ async fn set(
         }
     } else {
         CallToolResult::structured(
-            json!({"instance_ref":policy.instance.instance_id,"harness":policy.harness,"results":results}),
+            json!({"instance_ref":policy.instance.instance_id,"harness":policy.harness,"node_ref":policy.instance.node.0,"results":results}),
         )
     }
 }
@@ -323,8 +522,16 @@ pub async fn call(
         return refuse("owner_profile_mismatch");
     }
     if let Some(changes) = changes(request) {
+        let check_presence = instance_ref.is_none()
+            || matches!(
+                request,
+                Request::Discover(Discover::SetExtension { names: Some(_), .. })
+            );
         return Some(match changes {
-            Ok(changes) => set(policy, capabilities, source, &changes).await,
+            Ok(changes) if instance_ref.is_none() && !is_switch(changes[0].change) => {
+                refuse("instance_ref_required").unwrap()
+            }
+            Ok(changes) => set(policy, capabilities, source, &changes, check_presence).await,
             Err(code) => refuse(code).unwrap(),
         });
     }

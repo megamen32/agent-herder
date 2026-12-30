@@ -30,7 +30,7 @@ impl OwnerApp {
         use herder::adapters::harness_files::{FileHarness, Harness, capabilities};
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
         let files = FileHarness::codex(self.code_home.clone(), home);
-        extensions::call(identity, request, &self.policy, &capabilities(Harness::Codex), extensions::Source::Files(&files)).await
+        extensions::call(identity, request, &self.policy, &capabilities(Harness::Codex), extensions::Source::Codex(&files, &self.messages)).await
     }
 }
 

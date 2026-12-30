@@ -3,9 +3,8 @@
 //! A file is replaced whole through a temporary file next to it, and only if nobody edited it
 //! meanwhile (`opencode::extension_files::Files`), so a worker never reads half a config.
 use super::{
-    capabilities,
+    FileHarness, capabilities,
     plan::{self, Seen, Step},
-    FileHarness,
 };
 use crate::{
     adapters::{
@@ -13,7 +12,7 @@ use crate::{
         opencode::extension_files::Files,
     },
     domain::{
-        extension_change::{plan_change, ExtensionChange},
+        extension_change::{ExtensionChange, plan_change},
         extensions::{ExtensionCaps, ExtensionKind, ExtensionScope},
     },
 };
@@ -58,12 +57,20 @@ fn skills(roots: &[PathBuf]) -> Vec<(PathBuf, String)> {
     found
 }
 
-fn seen(files: &FileHarness, project: Option<&str>) -> Result<Seen, &'static str> {
+fn seen(
+    files: &FileHarness,
+    project: Option<&str>,
+    include_skills: bool,
+) -> Result<Seen, &'static str> {
     let config = plan::config_path(files, project);
     Ok(Seen {
         text: read(&config)?,
         config,
-        skills: skills(&plan::skill_roots(files, project)),
+        skills: if include_skills {
+            skills(&plan::skill_roots(files, project))
+        } else {
+            vec![]
+        },
     })
 }
 
@@ -84,14 +91,14 @@ pub fn list(
     let mut rows = plan::rows(
         files.harness,
         ExtensionScope::Global,
-        &seen(files, None)?,
+        &seen(files, None, kinds.contains(&ExtensionKind::Skill))?,
         kinds,
     )?;
     if let Some(project) = project {
         rows.extend(plan::rows(
             files.harness,
             ExtensionScope::Project,
-            &seen(files, Some(project))?,
+            &seen(files, Some(project), kinds.contains(&ExtensionKind::Skill))?,
             kinds,
         )?);
     }
@@ -169,13 +176,13 @@ fn apply_one(
         Some(project) => plan::rows(
             files.harness,
             ExtensionScope::Project,
-            &seen(files, Some(project))?,
+            &seen(files, Some(project), change.kind == ExtensionKind::Skill)?,
             &[change.kind],
         ),
         None => plan::rows(
             files.harness,
             ExtensionScope::Global,
-            &seen(files, None)?,
+            &seen(files, None, change.kind == ExtensionKind::Skill)?,
             &[change.kind],
         ),
     }
@@ -231,24 +238,31 @@ pub fn apply_many(
     let _writer = WRITER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let config = plan::config_path(files, project);
-    let previous = read(&config)?.unwrap_or_default();
+    let config = plan::config_path(files, None);
+    let previous = read(&config)?;
     let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
     let enabled = first.change == crate::domain::extension_change::ExtensionAction::Enable;
-    let next = super::codex_toml::edit_skill_states(&previous, &names, enabled)
-        .map_err(|_| "config_unreadable")?;
+    let next = super::codex_toml::edit_skill_states(
+        previous.as_deref().unwrap_or_default(),
+        &names,
+        enabled,
+    )
+    .map_err(|_| "config_unreadable")?;
     if let Some(next) = next.as_deref() {
         backups
-            .write(&config, Some(&previous), next)
+            .write(&config, previous.as_deref(), next)
             .map_err(unwritable)?;
     }
-    let seen = seen(files, project)?;
+    let seen = seen(files, None, true)?;
     let rows = plan::rows(files.harness, first.scope(), &seen, &[first.kind]).unwrap_or_default();
     Ok(changes
         .iter()
         .map(|change| {
-            let before =
-                super::codex_toml::skill_disabled(&previous, &change.name).unwrap_or(false);
+            let before = super::codex_toml::skill_disabled(
+                previous.as_deref().unwrap_or_default(),
+                &change.name,
+            )
+            .unwrap_or(false);
             let after = super::codex_toml::skill_disabled(
                 seen.text.as_deref().unwrap_or_default(),
                 &change.name,
@@ -278,3 +292,36 @@ pub fn apply(
 #[cfg(test)]
 #[path = "apply_tests.rs"]
 mod tests;
+
+/// One atomic edit of Codex's user config, with the native list supplying legacy paths.
+pub(super) fn write_codex_skills(
+    files: &FileHarness,
+    names: &[String],
+    paths: &[&str],
+    enabled: bool,
+) -> Result<bool, &'static str> {
+    let _writer = WRITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = plan::config_path(files, None);
+    let previous = read(&path)?;
+    let next = super::codex_toml::edit_skill_config(
+        previous.as_deref().unwrap_or_default(),
+        names,
+        paths,
+        enabled,
+    )
+    .map_err(|_| "config_unreadable")?;
+    let Some(next) = next else {
+        return Ok(false);
+    };
+    let home = files
+        .home
+        .to_str()
+        .filter(|_| files.home.is_dir())
+        .ok_or("config_folder_unknown")?;
+    Files::new(home)
+        .write(&path, previous.as_deref(), &next)
+        .map_err(unwritable)?;
+    Ok(true)
+}

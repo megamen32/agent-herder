@@ -2,12 +2,12 @@
 //!
 //! People keep comments and settings herder does not know in this file, so only the
 //! one server changes; every other byte stays where it was.
-use super::{env_reference, shape, Server};
+use super::{Server, env_reference, shape};
 use crate::{
     adapters::opencode::extension_edit::{Edit, EditError},
     domain::extension_change::McpServer,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike};
 
 const SERVERS: &str = "mcp_servers";
@@ -167,12 +167,6 @@ pub fn servers(text: &str) -> Result<Vec<Server>, EditError> {
 
 fn skill_matches(table: &Table, name: &str) -> bool {
     table.get("name").and_then(Item::as_str) == Some(name)
-        || table
-            .get("path")
-            .and_then(Item::as_str)
-            .is_some_and(|path| {
-                path.trim_end_matches('/').ends_with(&format!("/{name}")) || path == name
-            })
 }
 
 /// Effective disabled state from Codex's own `[[skills.config]]` entries.
@@ -195,6 +189,16 @@ pub fn edit_skill_states(
     names: &[String],
     enabled: bool,
 ) -> Result<Option<String>, EditError> {
+    edit_skill_config(text, names, &[], enabled)
+}
+
+/// Native skill paths let us clear legacy path-keyed denies without guessing from a basename.
+pub(super) fn edit_skill_config(
+    text: &str,
+    names: &[String],
+    paths: &[&str],
+    enabled: bool,
+) -> Result<Option<String>, EditError> {
     let mut document = parse(text)?;
     if enabled {
         let Some(skills) = document.get_mut("skills").and_then(Item::as_table_like_mut) else {
@@ -206,7 +210,11 @@ pub fn edit_skill_states(
         let mut removed = false;
         for index in (0..config.len()).rev() {
             if let Some(table) = config.get(index)
-                && names.iter().any(|name| skill_matches(table, name))
+                && (names.iter().any(|name| skill_matches(table, name))
+                    || table
+                        .get("path")
+                        .and_then(Item::as_str)
+                        .is_some_and(|path| paths.contains(&path)))
                 && table.get("enabled").and_then(Item::as_bool) == Some(false)
             {
                 config.remove(index);
@@ -249,17 +257,16 @@ pub fn edit_skill_states(
     };
     let mut changed = false;
     for name in names {
-        let mut found = false;
-        for table in config.iter_mut() {
-            if skill_matches(table, name) {
-                found = true;
-                if table.get("enabled").and_then(Item::as_bool) != Some(false) {
-                    table.insert("enabled", Item::Value(false.into()));
-                    changed = true;
-                }
-            }
-        }
-        if !found {
+        // Codex uses the last matching named setting. Do not overwrite an existing
+        // enabled row: removing our later deny must restore the original bytes.
+        if config
+            .iter()
+            .filter(|table| skill_matches(table, name))
+            .last()
+            .and_then(|table| table.get("enabled"))
+            .and_then(Item::as_bool)
+            != Some(false)
+        {
             let mut table = Table::new();
             table.insert("name", Item::Value(name.as_str().into()));
             table.insert("enabled", Item::Value(false.into()));
