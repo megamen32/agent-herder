@@ -1,5 +1,5 @@
 //! Canonical word-search candidates and exact current registration proof.
-use super::{Record,DiscoveredSource,REGISTRY_LIMIT,supports_semantic,excluded,paths,valid_id,discovered,corpus_witness,corpus};
+use super::{Record,DiscoveredSource,REGISTRY_LIMIT,supports_semantic,excluded,paths,valid_id,discovered,corpus};
 use crate::{
     application::{scoped_stop::registration,target::SessionRegistry},
     domain::address::{InstanceRef,NodeRef,SessionAddress,SessionRef},
@@ -126,8 +126,7 @@ pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Discovery
         let project=workspace_project(db,&session)?;
         let record=Record{harness:harness.clone(),source:address.native_session_id.clone(),project,owner_profile:path.into(),
             principal:owner.owner.principal.clone(),address,session_ref:session};
-        let fingerprint=corpus_witness(&record,&owner.generation,&revision)?;
-        found.sources.push(discovered(record,&owner.generation,Some(fingerprint),partial)?);
+        found.sources.push(discovered(record,&owner.generation,&revision,partial)?);
     }
     Ok(found)
 }
