@@ -8,6 +8,7 @@ use super::model::Channel;
 use super::task::{Task, member_for, start_of, task_key};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use work_graph::Link;
 
 /// How hard an item is for whoever does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -65,12 +66,14 @@ fn waits_for(channel: &Channel, from: &str, key: &str) -> bool {
 /// The open items that `task` waits for. An unknown id and a circle hold
 /// nothing: a mistake in the plan must not stop the work.
 pub fn unmet<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let key = task_key(&task.id);
-    task.after
-        .iter()
-        .filter_map(|id| open(channel, id))
-        .filter(|before| !waits_for(channel, &before.id, &key))
-        .collect()
+    let links: Vec<Link> = channel.tasks.values().map(|candidate| Link {
+        id: task_key(&candidate.id),
+        parent: None,
+        after: candidate.after.iter().map(|id| task_key(id)).collect(),
+        closed: !candidate.goal.state.open(),
+    }).collect();
+    let unmet = work_graph::unmet(&links, &task_key(&task.id));
+    unmet.into_iter().filter_map(|link| channel.tasks.get(&task_key(&link.id))).collect()
 }
 
 /// Whether an open item waits for this one.

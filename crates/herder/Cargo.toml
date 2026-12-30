@@ -34,6 +34,7 @@ name = "herder_zcode_ahap"
 path = "src/bin/herder_zcode_ahap.rs"
 
 [dependencies]
+work-graph = { path = "../work-graph" }
 workflows-core = { path = "../workflows-core", features = ["quickjs"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 base64 = "0.22"
