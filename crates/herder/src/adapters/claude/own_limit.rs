@@ -17,12 +17,7 @@ pub(super) struct OwnLimit {
 pub(super) type Window = (&'static str, f64, i64);
 
 /// It needs an end in time, so a forgotten one never locks Claude for good.
-fn parse(section: &Value, now: i64) -> Option<OwnLimit> {
-    let row = &section["claude"];
-    parse_setting(section, now).0
-}
-
-fn parse_setting(section: &Value, now: i64) -> (Option<OwnLimit>, Vec<(String, String)>) {
+fn parse(section: &Value, now: i64) -> (Option<OwnLimit>, Vec<(String, String)>) {
     let row = &section["claude"];
     if !row.is_object() { return (None, Vec::new()); }
     let Some(value) = row.get("until") else { return (None, vec![("until".into(), "missing".into())]); };
@@ -71,7 +66,7 @@ pub(super) fn read(now: i64) -> Option<OwnLimit> {
     let path = settings::document_path()?;
     match settings::read_section(&path, "ownLimits") {
         Ok(section) => {
-            let (limit, invalid) = parse_setting(&section, now);
+            let (limit, invalid) = parse(&section, now);
             static SAID: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
             let mut said = SAID.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
             for (field, value) in invalid {
@@ -100,10 +95,10 @@ mod tests {
     #[test]
     fn a_setting_counts_only_with_an_end_ahead() {
         let row = |until: Value| json!({"claude":{"session":90,"until":until}});
-        assert_eq!(parse(&row(json!("1970-01-01T00:00:02Z")), 1999), Some(OwnLimit { until: 2000, ..of(90.0, 100.0) }));
-        assert_eq!(parse(&row(json!("1970-01-01T03:00:02+03:00")), 1999), Some(OwnLimit { until: 2000, ..of(90.0, 100.0) }));
+        assert_eq!(parse(&row(json!("1970-01-01T00:00:02Z")), 1999).0, Some(OwnLimit { until: 2000, ..of(90.0, 100.0) }));
+        assert_eq!(parse(&row(json!("1970-01-01T03:00:02+03:00")), 1999).0, Some(OwnLimit { until: 2000, ..of(90.0, 100.0) }));
         for (section, now) in [(row(json!("1970-01-01T00:00:02Z")), 2000), (row(Value::Null), 0), (row(json!("soon")), 0), (Value::Null, 0)] {
-            assert_eq!(parse(&section, now), None, "{section}");
+            assert_eq!(parse(&section, now).0, None, "{section}");
         }
     }
 
@@ -117,7 +112,7 @@ mod tests {
             (row(json!(0), json!(80), json!("1970-01-01T00:00:01Z")), 1999, None, vec![]),
             (row(json!(90), json!(80), Value::Null), 1999, None, vec![("until".into(), "null".into())]),
         ] {
-            let (limit, invalid) = parse_setting(&section, now);
+            let (limit, invalid) = parse(&section, now);
             assert_eq!(limit, expected, "{section}");
             assert_eq!(invalid, issues, "{section}");
         }
