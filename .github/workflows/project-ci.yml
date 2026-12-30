@@ -34,10 +34,10 @@ permissions:
 jobs:
   checks:
     name: Project checks
-    # A stranger's pull request never runs on the owner's own machine.
+    # A draft takes no machine, and a stranger's pull request never runs on the owner's own one.
     if: >-
-      !contains(inputs.runner, 'self-hosted') || github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+      !github.event.pull_request.draft && (!contains(inputs.runner, 'self-hosted') ||
+      github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ fromJSON(inputs.runner) }}
     timeout-minutes: ${{ inputs.minutes }}
     permissions:

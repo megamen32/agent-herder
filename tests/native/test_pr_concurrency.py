@@ -1,6 +1,8 @@
-"""A newer commit of a pull request ends the checks of the older one, so they do not hold runners."""
+"""A pull request takes runners only for what somebody waits for: its newest commit, and no draft."""
 import re
 from pathlib import Path
+
+import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 
@@ -31,3 +33,31 @@ def test_every_pr_workflow_cancels_its_older_runs():
     on_pr = [name for name, text in texts.items() if re.search(r"^  pull_request:", text, re.M)]
     assert on_pr
     assert [name for name in on_pr if not cancels_older_pr_runs(texts[name])] == []
+
+
+def runs_for_drafts(text: str) -> list[str]:
+    """Pure: the jobs that a draft would start, and the events missing to end its checks and to begin them again."""
+    flow = yaml.safe_load(text)
+    types = (flow[True]["pull_request"] or {}).get("types", [])
+    missing = [kind for kind in ("ready_for_review", "converted_to_draft") if kind not in types]
+    def starts(job: dict) -> bool:
+        rule = str(job.get("if", ""))
+        after_skipped = "needs" in job and "cancelled()" not in rule and "always()" not in rule
+        never_on_pr = re.search(r"event_name (== 'push'|!= 'pull_request' &&)", rule)
+        return not (after_skipped or never_on_pr or "!github.event.pull_request.draft" in rule)
+    return missing + [name for name, job in flow["jobs"].items() if starts(job)]
+
+
+def test_draft_rule():
+    flow = "on:\n  pull_request:\n    types: [%s]\njobs:\n  a:\n    if: %s\n  b:\n    needs: a\n"
+    kinds = "opened, ready_for_review, converted_to_draft"
+    assert runs_for_drafts(flow % (kinds, "x && !github.event.pull_request.draft")) == []
+    assert runs_for_drafts(flow % (kinds, "x")) == ["a"]
+    assert runs_for_drafts(flow % (kinds, "github.event_name == 'push'")) == []
+    assert runs_for_drafts(flow % ("opened", "x && !github.event.pull_request.draft")) == ["ready_for_review", "converted_to_draft"]
+
+
+def test_a_draft_takes_no_runner():
+    texts = {path.name: path.read_text() for path in WORKFLOWS.glob("*.yml")}
+    on_pr = {name: text for name, text in texts.items() if re.search(r"^  pull_request:", text, re.M)}
+    assert {name: found for name, text in on_pr.items() if (found := runs_for_drafts(text))} == {}
