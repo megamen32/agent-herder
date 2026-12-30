@@ -266,6 +266,16 @@ impl NativeServer {
                         json!({"code":code,"effect":"none","retry_after_ms":250,"holders":holders}),
                     ));
                 }
+                if code == "node_busy" {
+                    return Some(CallToolResult::structured_error(
+                        json!({
+                            "code": code,
+                            "effect": "none",
+                            "retry_after_ms": 250,
+                            "message": "the target connection is busy; retry the same request after retry_after_ms",
+                        }),
+                    ));
+                }
                 return Some(CallToolResult::structured_error(
                     json!({"code":code,"effect":"none"}),
                 ));
