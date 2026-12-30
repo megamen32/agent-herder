@@ -35,4 +35,7 @@ case "$(uname -s)" in
         done
         ;;
 esac
-printf '%s\n' "${answer:-'{}'}"
+if [ -z "$answer" ]; then
+    answer='{}'
+fi
+printf '%s\n' "$answer"
