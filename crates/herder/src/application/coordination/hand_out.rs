@@ -240,7 +240,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
 
 /// The text and check are the only parts whose edits invalidate a worker answer.
 pub(crate) fn brief_revision(text: &str, check: Option<&str>) -> String {
-    workflows_core::digest::digest(json!([text, check.unwrap_or_default()]).to_string().as_bytes())
+    let brief = serde_json::json!([text, check.unwrap_or_default()]);
+    workflows_core::digest::digest(brief.to_string().as_bytes())
 }
 
 #[test]

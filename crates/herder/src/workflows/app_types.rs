@@ -60,6 +60,43 @@ pub(crate) fn poll_matches(job: &JobRecord, key: &str, expected: &Value) -> bool
     true
 }
 
+#[test]
+fn a_revised_brief_only_accepts_a_poll_from_the_same_delivery() {
+    let key = "0:agent.ask";
+    let dispatch = |delivery_key: &str| {
+        json!({"native_session_id":"n", "session_ref":"s", "delivery_key":delivery_key})
+    };
+    for (current_revised, expected_revised) in [(true, false), (false, true), (true, true)] {
+        let mut current = dispatch("current");
+        if current_revised {
+            current["revised_brief"] = json!("updated brief");
+        }
+        let job = JobRecord {
+            id: "run".into(),
+            kind: "workflow".into(),
+            request_key: "request".into(),
+            state: JobState::Waiting,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            owner_session_id: None,
+            progress: 0,
+            status_message: None,
+            metadata: None,
+            error: None,
+            result: Some(json!({
+                "pending":[{"key":key}], "dispatch":{(key):current}, "journal":{}
+            })),
+        };
+        for (delivery_key, matches) in [("current", true), ("old", false)] {
+            let mut expected = dispatch(delivery_key);
+            if expected_revised {
+                expected["revised_brief"] = json!("updated brief");
+            }
+            assert_eq!(poll_matches(&job, key, &expected), matches, "{expected}");
+        }
+    }
+}
+
 pub(crate) fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
     let strip_ids = |text: &str| {
         text.split_whitespace()

@@ -48,20 +48,30 @@ fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
 }
 
 #[test]
-fn an_answer_for_a_previous_brief_releases_instead_of_closing() {
-    let file = r#"{"type":"task","id":"a","from":"lead","assignee":"w1","state":"active","size":"S","text":"do","check":"new check","note":"previous progress"}"#;
-    let channel = fold(file);
+fn an_answer_for_a_previous_brief_is_not_applied() {
     let version = hand_out::brief_revision("do", Some("old check"));
-    let answer = hand_out::Answer { outcome: hand_out::Ended::Done, result: "proof for the old check".into(), again: 0, gpt_refused: false, until: None };
-    let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
-    let line = answered(&channel, line, Some(&answer), Some(&version), 0);
-    let updated = fold(&format!("{file}\n{}", super::super::channel::render_entry(&super::super::channel::Entry::Task(line))));
-    let task = &updated.tasks["a"];
-    assert_eq!(task.goal.state, GoalState::Open);
-    assert_eq!(task.goal.check.as_deref(), Some("new check"));
-    assert_eq!(task.goal.note.as_deref(), Some("previous progress"));
-    assert_eq!(task.assignee, None);
-    assert_eq!(task.size, Some(Size::S));
+    for planned in ["", r#","level":"goal""#, r#","until":"after the move""#] {
+        let file = format!(r#"{{"type":"task","id":"a","from":"lead","assignee":"w1","state":"active","size":"S","text":"do","check":"new check","note":"previous progress"{planned}}}"#);
+        let channel = fold(&file);
+        for outcome in [hand_out::Ended::Done, hand_out::Ended::Lost] {
+            let answer = hand_out::Answer { outcome, result: "proof for the old check".into(), again: 0, gpt_refused: false, until: None };
+            let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
+            let line = answered(&channel, line, Some(&answer), Some(&version), 0);
+            let updated = fold(&format!("{file}\n{}", super::super::channel::render_entry(&super::super::channel::Entry::Task(line))));
+            let task = &updated.tasks["a"];
+            assert_eq!(task.goal.check.as_deref(), Some("new check"));
+            assert_eq!(task.size, Some(Size::S));
+            if outcome == hand_out::Ended::Lost {
+                assert_eq!(task.goal.state, GoalState::Blocked, "{planned}");
+                assert_eq!(task.assignee.as_deref(), Some("lead"));
+                assert!(task.goal.note.as_deref().unwrap().contains("may still be at it"));
+            } else {
+                assert_eq!(task.goal.state, GoalState::Open, "{planned}");
+                assert_eq!(task.goal.note.as_deref(), Some("previous progress"));
+                assert_eq!(task.assignee, None);
+            }
+        }
+    }
 }
 
 /// Through a reread of the file: nobody holds the item, it starts after the reset, and a GPT refusal is kept.

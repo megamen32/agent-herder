@@ -217,9 +217,22 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
     let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
+    // A lost worker may still be running; do not make its item available again.
+    let worker_lost = answer.outcome == hand_out::Ended::Lost;
+    // The edit can also land after the worker replied (for example during PR checks).
+    // Compare under the topic lock; release for a fresh hand-out, not as a failed try.
+    if !worker_lost && expected.is_some_and(|version| {
+        version != hand_out::brief_revision(&task.goal.text, task.goal.check.as_deref())
+    }) {
+        if task.goal.state != GoalState::Active {
+            return line;
+        }
+        let goal = GoalLine { state: Some(GoalState::Open), ..line.goal };
+        return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
+    }
     // An item put off `until` a condition is planned like a branch: the
     // planner's answer is a decision about it, not its proof.
-    if super::channel::tree::branch(channel, task) || task.until.is_some() {
+    if !worker_lost && (super::channel::tree::branch(channel, task) || task.until.is_some()) {
         let mut goal = line.goal;
         if task.goal.state == super::channel::GoalState::Active {
             goal.state = Some(super::channel::GoalState::Open);
@@ -229,15 +242,6 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
                 goal.note = Some(answer.result.clone());
             }
         }
-        return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
-    }
-    // The edit can also land after the worker replied (for example during PR checks).
-    // Compare under the topic lock; release for a fresh hand-out, not as a failed try.
-    if expected.is_some_and(|version| version != hand_out::brief_revision(&task.goal.text, task.goal.check.as_deref())) {
-        if task.goal.state != GoalState::Active {
-            return line;
-        }
-        let goal = GoalLine { state: Some(GoalState::Open), ..line.goal };
         return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
     }
     let change = hand_out::change(task, answer);

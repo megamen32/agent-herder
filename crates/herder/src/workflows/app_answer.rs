@@ -215,7 +215,7 @@ impl WorkflowApplication {
                     .unwrap_or(Value::String(completion.text.clone()))
             }
         };
-        let _ = self.jobs.update(id, |job| {
+        let saved = self.jobs.update(id, |job| {
             if !poll_matches(job, &call.key, dispatch) {
                 return;
             }
@@ -232,6 +232,13 @@ impl WorkflowApplication {
                 }
             }
         });
+        // Do not publish a hand-out answer before its brief revision is recorded.
+        // Another poll can retry after a transient write failure.
+        if brief.is_some()
+            && !matches!(saved, Ok(Some(job)) if poll_matches(&job, &call.key, dispatch))
+        {
+            return;
+        }
         let mut completed = journal.clone();
         stamp_journal(
             &mut completed,
