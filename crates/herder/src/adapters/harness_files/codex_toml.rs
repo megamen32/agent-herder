@@ -8,6 +8,7 @@ use crate::{
     domain::extension_change::McpServer,
 };
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike};
 
 const SERVERS: &str = "mcp_servers";
@@ -181,9 +182,45 @@ pub fn skill_disabled(text: &str, name: &str) -> Result<bool, EditError> {
     let Some(Item::ArrayOfTables(config)) = skills.get("config") else {
         return Ok(false);
     };
-    Ok(config.iter().any(|table| {
-        skill_matches(table, name) && table.get("enabled").and_then(Item::as_bool) == Some(false)
-    }))
+    Ok(named_skill_disabled(config, name))
+}
+
+fn named_skill_disabled(config: &ArrayOfTables, name: &str) -> bool {
+    config
+        .iter()
+        .filter(|table| skill_matches(table, name))
+        .last()
+        .is_some_and(denies_skill)
+}
+
+fn denies_skill(table: &Table) -> bool {
+    table.get("enabled").and_then(Item::as_bool) == Some(false)
+}
+
+/// Only trailing denies affect the selected names or paths. Leave any earlier
+/// rules shadowed by an allow intact, including when undoing an appended deny.
+fn trailing_skill_denies(config: &ArrayOfTables, names: &[String], paths: &[&str]) -> Vec<usize> {
+    let mut allowed_names = BTreeSet::new();
+    let mut allowed_paths = BTreeSet::new();
+    let mut indices = Vec::new();
+    for index in (0..config.len()).rev() {
+        let Some(table) = config.get(index) else {
+            continue;
+        };
+        let name = table.get("name").and_then(Item::as_str);
+        let path = table.get("path").and_then(Item::as_str);
+        if !denies_skill(table) {
+            allowed_names.extend(name);
+            allowed_paths.extend(path);
+        } else if name.is_some_and(|name| {
+            names.iter().any(|selected| selected.as_str() == name) && !allowed_names.contains(name)
+        }) || path
+            .is_some_and(|path| paths.contains(&path) && !allowed_paths.contains(path))
+        {
+            indices.push(index);
+        }
+    }
+    indices
 }
 
 /// Restore a flag changed by the legacy editor, or lift a manual deny in place.
@@ -207,29 +244,6 @@ pub(super) fn lift_skill_deny(table: &mut Table) -> bool {
     *value = true.into();
     *value.decor_mut() = decor;
     true
-}
-
-fn deny_skill_entry(table: &mut Table) -> Result<bool, EditError> {
-    let Some(item) = table.get_mut("enabled") else {
-        let mut flag = toml_edit::Value::from(false);
-        flag.decor_mut().set_suffix(SKILL_FLAG_WAS_UNSET);
-        table.insert("enabled", Item::Value(flag));
-        return Ok(true);
-    };
-    let flag = item.as_value_mut().ok_or(EditError::Unreadable)?;
-    if !flag.as_bool().ok_or(EditError::Unreadable)? {
-        return Ok(false);
-    }
-    // Keep the user's comment and remember just the flag we changed, not the table.
-    let mut decor = flag.decor().clone();
-    let suffix = decor
-        .suffix()
-        .and_then(toml_edit::RawString::as_str)
-        .unwrap_or_default();
-    decor.set_suffix(format!("{suffix}{SKILL_FLAG_WAS_TRUE}"));
-    *flag = false.into();
-    *flag.decor_mut() = decor;
-    Ok(true)
 }
 
 /// Switch several skills in the single Codex user config text.
@@ -256,8 +270,11 @@ pub(super) fn edit_skill_config(
         let Some(Item::ArrayOfTables(config)) = skills.get_mut("config") else {
             return Ok(None);
         };
-        let mut changed = false;
-        for index in (0..config.len()).rev() {
+        let indices = trailing_skill_denies(config, names, paths);
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        for index in indices {
             let Some(table) = config.get_mut(index) else {
                 continue;
             };
@@ -265,11 +282,6 @@ pub(super) fn edit_skill_config(
                 .get("path")
                 .and_then(Item::as_str)
                 .is_some_and(|path| paths.contains(&path));
-            if !(observed_path || names.iter().any(|name| skill_matches(table, name)))
-                || table.get("enabled").and_then(Item::as_bool) != Some(false)
-            {
-                continue;
-            }
             if table.len() == 2
                 && ((observed_path && table.get("name").is_none())
                     || (table.get("name").and_then(Item::as_str).is_some()
@@ -280,13 +292,9 @@ pub(super) fn edit_skill_config(
                             == Some(SKILL_DENY_MARKER)))
             {
                 config.remove(index);
-                changed = true;
             } else {
-                changed |= lift_skill_deny(table);
+                lift_skill_deny(table);
             }
-        }
-        if !changed {
-            return Ok(None);
         }
         if config.is_empty() {
             skills.remove("config");
@@ -327,12 +335,8 @@ pub(super) fn edit_skill_config(
     };
     let mut changed = false;
     for name in names {
-        let mut found = false;
-        for table in config.iter_mut().filter(|table| skill_matches(table, name)) {
-            found = true;
-            changed |= deny_skill_entry(table)?;
-        }
-        if !found {
+        // Append a deny after the existing rule so enabling can restore the old bytes.
+        if !named_skill_disabled(config, name) {
             let mut table = Table::new();
             table.decor_mut().set_suffix(SKILL_DENY_MARKER);
             table.insert("name", Item::Value(name.as_str().into()));

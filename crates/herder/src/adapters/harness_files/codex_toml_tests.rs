@@ -249,3 +249,18 @@ fn clears_only_legacy_denies_at_the_observed_paths() {
     assert!(!next.contains("path-a"));
     assert!(next.contains("path-b"));
 }
+
+#[test]
+fn the_last_matching_codex_skill_rule_wins() {
+    let original = concat!(
+        "[[skills.config]]\nname = 'one'\nenabled = false\n\n",
+        "[[skills.config]]\nname = 'one'\nenabled = true\n",
+    );
+    let names = ["one".into()];
+    assert!(!skill_disabled(original, "one").unwrap());
+    assert_eq!(edit_skill_states(original, &names, true), Ok(None));
+    let disabled = edit_skill_states(original, &names, false).unwrap().unwrap();
+    assert!(skill_disabled(&disabled, "one").unwrap());
+    assert_eq!(edit_skill_states(&disabled, &names, false), Ok(None));
+    assert_eq!(edit_skill_states(&disabled, &names, true).unwrap().as_deref(), Some(original));
+}

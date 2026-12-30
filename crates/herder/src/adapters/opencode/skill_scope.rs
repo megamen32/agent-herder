@@ -1,5 +1,5 @@
 //! OpenCode keeps the shared source visible to a project allow despite the user deny.
-use super::{connection::OpenCodeConnection, extension_edit, extensions};
+use super::{extension_edit, extensions};
 use crate::{
     adapters::{
         ahap_contract::{Extension, ExtensionReceipt},
@@ -104,7 +104,7 @@ impl Settings {
     }
 
     /// Global compatibility directories may not yet appear in the server's skill catalog.
-    fn read_shared(&self, rows: &mut Vec<Extension>, config: &Value) {
+    fn read_shared(&self, rows: &mut Vec<Extension>, config: &extensions::Config) {
         let roots = [
             self.home.join(".agents/skills"),
             self.home.join(".claude/skills"),
@@ -130,7 +130,7 @@ impl Settings {
                 {
                     continue;
                 }
-                let status = if extensions::skill_disabled_from_config(config, &name) {
+                let status = if config.skill_disabled(&name) {
                     "disabled"
                 } else {
                     "loaded"
@@ -176,8 +176,11 @@ fn config_file(folder: &Path, project: bool) -> PathBuf {
         .unwrap_or_else(|| folder.join("opencode.jsonc"))
 }
 
-pub(super) async fn annotate(config: &Value, mut rows: Vec<Extension>) -> Vec<Extension> {
-    let Some(settings) = Settings::from_config(config) else {
+pub(super) async fn annotate(
+    config: &extensions::Config,
+    mut rows: Vec<Extension>,
+) -> Vec<Extension> {
+    let Some(settings) = Settings::from_config(&config.value) else {
         return rows;
     };
     let config = config.clone();
