@@ -241,6 +241,10 @@ impl Bot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::{timeout, Duration};
 
     #[test]
     fn voice_audio_and_video_note_are_transcription_media() {
@@ -253,15 +257,6 @@ mod tests {
             &json!({"document":{"file_id":"x"}})
         ));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use tokio::time::{timeout, Duration};
 
     #[tokio::test]
     async fn closes_after_accepting_post_without_retrying() {
@@ -281,6 +276,7 @@ mod tests {
 
         let bot = Bot {
             conflict: Mutex::new(None),
+            channels: PathBuf::new(),
             base: format!("http://{address}"),
             token: "token".into(),
             client: reqwest::Client::new(),
@@ -321,6 +317,7 @@ mod tests {
 
         let bot = Bot {
             conflict: Mutex::new(None),
+            channels: PathBuf::new(),
             base: format!("http://{address}"),
             token: "token".into(),
             client: reqwest::Client::new(),
@@ -356,6 +353,7 @@ mod tests {
 
         let bot = Bot {
             conflict: Mutex::new(None),
+            channels: PathBuf::new(),
             base: format!("http://{address}"),
             token: "token".into(),
             client: reqwest::Client::new(),
