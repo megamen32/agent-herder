@@ -29,8 +29,8 @@ describe("the progress board inside herder", () => {
   });
   it("keeps the plan of the chosen project in the address", () => {
     expect(step("herder/plan", { topic: "vpn-panel", view: "row" })).toEqual({ kind: "plan", topic: "vpn-panel", view: "row" });
-    expect(planAddress("https://h/?page=unfinished#x", "vpn-panel")).toBe("https://h/?page=unfinished&plan=vpn-panel#x");
-    expect(planAddress("https://h/?page=unfinished&plan=a", "")).toBe("https://h/?page=unfinished");
+    expect(planAddress("https://h/unfinished#x", "vpn-panel")).toBe("https://h/unfinished?plan=vpn-panel#x");
+    expect(planAddress("https://h/unfinished?plan=a", "")).toBe("https://h/unfinished");
   });
   it("says when a sign-in is needed", () => {
     expect(failureText(401)).toContain("вход владельца");

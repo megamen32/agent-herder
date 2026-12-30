@@ -24,7 +24,7 @@ pub fn annotate(channel: &Channel, task: &Task, now_ms: i64, value: &mut Value) 
 
 /// Where the owner sees the plan of a topic drawn as a tree.
 pub fn plan_link(base: &str, topic: &str) -> String {
-    format!("{}/?page=unfinished&plan={topic}", base.trim_end_matches('/'))
+    format!("{}/unfinished?plan={topic}", base.trim_end_matches('/'))
 }
 
 /// The link in the answer of `goal_set`: only for a place in a tree.

@@ -497,7 +497,7 @@ export type BoardStep =
 
 const PALETTE = { "--panel": "--surface-1", "--ink": "--text", "--dim": "--muted", "--line": "--border", "--hot": "--accent", "--bad": "--status-error", "--ok": "--status-done", "--wait": "--status-waiting" };
 
-/** Адрес плана проекта: `?page=unfinished&plan=<проект>`. */
+/** Адрес плана проекта: `/unfinished?plan=<проект>`. */
 export function planAddress(href: string, topic: string): string {
   const url = new URL(href);
   if (topic) url.searchParams.set("plan", topic); else url.searchParams.delete("plan");
