@@ -7,6 +7,8 @@ MODELS = {
     "projects": {
         "films": {"onlyAccounts": ["gpt/two"], "folder": "/srv/movies", "parts": ["film_tools"]},
         "free": {"folder": "/srv/free"},
+        "no-one": {"exceptAccounts": ["gpt/one"]},
+        "no-two": {"exceptAccounts": ["gpt/two"]},
         "no-claude": {"onlyAccounts": ["claude/own"]},
     },
 }
@@ -35,6 +37,8 @@ class Guard(unittest.TestCase):
             ("/srv/movies-2", "", False),
             ("/srv/free", "", False),
             ("/w/no-claude", "", False),
+            ("/w/no-one", "", True),
+            ("/w/no-two", "", False),
             ("/", "", False),
         ]
         for cwd, remote, expected in cases:
@@ -46,6 +50,9 @@ class Guard(unittest.TestCase):
         text = refusal(*refused(MODELS, "codex-local", "/w/films", ""))
         for part in ("films", "gpt/two", "gpt/one", "OpenCode"):
             self.assertIn(part, text)
+        text = refusal(*refused(MODELS, "codex-local", "/w/no-one", ""))
+        self.assertIn("does not take gpt/one", text)
+        self.assertNotIn("takes only", text)
 
 
 if __name__ == "__main__":

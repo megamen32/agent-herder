@@ -100,3 +100,26 @@ fn any_read_starts_a_new_runner_after_any_read_that_timed_out() {
         assert!(answer.is_ok(), "{next}: {answer:?}");
     }
 }
+
+/// Live 30.12 03:51: on a busy server a read of chatgpt-maha-srv ran out of time, the next call had half a second left
+/// for the new runner, its handshake did not finish, and herder refused every later call until it was reconnected by hand.
+#[test]
+fn a_new_runner_that_did_not_start_in_time_is_tried_again_by_the_next_call() {
+    for next in ["getSessionMessages", "sendMessage"] {
+        let flag = "os.path.exists(os.path.dirname(os.environ['TRACE'])+'/";
+        let script = SCRIPT
+            .replace("elif m=='sendMessage':time.sleep(1);", "elif m=='sendMessage':")
+            .replace(" if m=='initialize':", &format!(" if {flag}slow'):sys.stdin.readline()\n if m=='initialize':"))
+            .replace(" else:v=[]", &format!(" elif {flag}healthy'):v=[]\n else:sys.stdin.readline();v=[]"));
+        let (f, mut client) = fixture(&script, Duration::from_secs(5));
+        client.timeout = Duration::from_millis(300);
+        assert!(client.call("getSessionMessages", json!({"id":"old"})).is_err());
+        fs::write(f.0.join("slow"), "").unwrap();
+        assert!(client.call("getSessionMessages", json!({"id":"old"})).is_err());
+        fs::remove_file(f.0.join("slow")).unwrap();
+        fs::write(f.0.join("healthy"), "").unwrap();
+        client.timeout = Duration::from_secs(5);
+        let answer = client.call(next, json!({"id":"ses","options":{"message":"x"}}));
+        assert!(answer.is_ok(), "{next}: {answer:?}");
+    }
+}

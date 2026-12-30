@@ -344,6 +344,7 @@ impl VectorIndex {
             self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),true,final_ids,prepared_at_ms.filter(|_|final_ids.is_some()&&target==desired).map(|time|(digest,time))).await?;
         }
         if state.committed!=target||state.pending.is_some(){return Err(RECONCILE);}
+        permit.recheck()?;
         Ok(changed.len()+deleted.len())
     }
 

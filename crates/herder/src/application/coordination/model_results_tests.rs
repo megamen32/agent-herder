@@ -1,0 +1,277 @@
+use super::model_results::*;
+use super::channel::Size;
+use serde_json::json;
+
+const MIN: u64 = 60_000;
+
+fn ask(run: &str, item: &str, model: &str, at: u64, said: Said) -> Dispatch {
+    Dispatch {
+        run: run.into(),
+        topic: "p".into(),
+        item: item.into(),
+        model: model.into(),
+        at_ms: at * MIN,
+        answered_ms: (said != Said::Waiting).then_some((at + 10) * MIN),
+        session: Some(format!("{run}-{item}-{at}")),
+        said,
+        end: End::Unknown,
+    }
+}
+
+/// The same ask in a run that saved how the item ended there.
+fn ends(end: End, asks: Vec<Dispatch>) -> Vec<Dispatch> {
+    asks.into_iter().map(|d| Dispatch { end, ..d }).collect()
+}
+
+fn sized(item: &str, at: u64, size: Size) -> Sized {
+    Sized { topic: "p".into(), item: item.into(), at_ms: at * MIN, size }
+}
+
+fn outcomes(rows: &[Row]) -> Vec<(String, Size, Outcome)> {
+    rows.iter().map(|r| (r.model.clone(), r.size, r.outcome)).collect()
+}
+
+#[test]
+fn events_and_runs_become_one_row_per_model_try() {
+    use Outcome::{First, GivenOn, Repaired};
+    use Said::{Done, Failed, Waiting};
+    let s = |item| sized(item, 0, Size::S);
+    for (name, asks, sizes, expected) in [
+        ("first answer", vec![ask("r1", "a", "glm", 1, Done)], vec![s("a")], vec![("glm", Size::S, First)]),
+        (
+            "a retry on the same model is one try, finished after repair",
+            vec![ask("r1", "a", "glm", 1, Said::NotDone), ask("r1", "a", "glm", 20, Done)],
+            vec![s("a")],
+            vec![("glm", Size::S, Repaired)],
+        ),
+        (
+            "a failed check repaired by the same model",
+            vec![ask("r1", "a", "glm", 1, Done), ask("r1", "a", "glm", 30, Done), ask("r1", "a", "glm", 60, Done)],
+            vec![s("a")],
+            vec![("glm", Size::S, Repaired)],
+        ),
+        (
+            "not done, raised to M and given to another model",
+            vec![ask("r1", "a", "glm", 1, Said::NotDone), ask("r1", "a", "glm", 20, Said::NotDone), ask("r2", "a", "gpt", 40, Done)],
+            vec![s("a"), sized("a", 30, Size::M)],
+            vec![("glm", Size::S, GivenOn), ("gpt", Size::M, First)],
+        ),
+        (
+            "the same model on a bigger size is a new try",
+            vec![ask("r1", "a", "gpt", 1, Said::NotDone), ask("r2", "a", "gpt", 40, Said::NotDone)],
+            vec![sized("a", 0, Size::M), sized("a", 30, Size::L)],
+            vec![("gpt", Size::M, GivenOn), ("gpt", Size::L, Outcome::NotDone)],
+        ),
+        (
+            "a cut is its own try and the retry after it starts afresh",
+            vec![ask("r1", "a", "glm", 1, Said::Cut), ask("r2", "a", "glm", 20, Done)],
+            vec![s("a")],
+            vec![("glm", Size::S, Outcome::Cut), ("glm", Size::S, First)],
+        ),
+        (
+            "a failure that is not a cut counts as not done",
+            vec![ask("r1", "a", "glm", 1, Failed)],
+            vec![s("a")],
+            vec![("glm", Size::S, Outcome::NotDone)],
+        ),
+        ("a try still waiting for its answer is left out", vec![ask("r1", "a", "glm", 1, Waiting)], vec![s("a")], vec![]),
+        ("an item without a size is left out", vec![ask("r1", "a", "glm", 1, Done)], vec![], vec![]),
+        (
+            "items are kept apart",
+            vec![ask("r1", "b", "gpt", 2, Done), ask("r1", "a", "glm", 1, Said::NotDone)],
+            vec![s("a"), sized("b", 0, Size::L)],
+            vec![("glm", Size::S, Outcome::NotDone), ("gpt", Size::L, First)],
+        ),
+    ] {
+        let rows = attempts(&asks, &sizes);
+        let expected: Vec<_> = expected.into_iter().map(|(m, s, o)| (m.to_owned(), s, o)).collect();
+        assert_eq!(outcomes(&rows), expected, "{name}");
+    }
+}
+
+#[test]
+fn the_last_try_of_an_item_in_a_run_counts_by_how_the_item_ended_there() {
+    use Said::{Done, NotDone};
+    let s = || vec![sized("a", 0, Size::S)];
+    for (name, asks, expected) in [
+        (
+            "said done, checks still pending: no row yet",
+            ends(End::Pending, vec![ask("r1", "a", "glm", 1, Done)]),
+            vec![],
+        ),
+        (
+            "said not done, run still going on: no row yet",
+            ends(End::Pending, vec![ask("r1", "a", "glm", 1, NotDone)]),
+            vec![],
+        ),
+        (
+            "done three times, then the checks failed: not a success",
+            ends(End::NotDone, vec![ask("r1", "a", "glm", 1, Done), ask("r1", "a", "glm", 30, Done), ask("r1", "a", "glm", 60, Done)]),
+            vec![("glm", Size::S, Outcome::NotDone)],
+        ),
+        (
+            "done and finished done stays the first answer",
+            ends(End::Done, vec![ask("r1", "a", "glm", 1, Done)]),
+            vec![("glm", Size::S, Outcome::First)],
+        ),
+        (
+            "done, a repair in between, finished done",
+            ends(End::Done, vec![ask("r1", "a", "glm", 1, Done), ask("r1", "a", "glm", 30, Done)]),
+            vec![("glm", Size::S, Outcome::Repaired)],
+        ),
+        (
+            "lost is not the model's failure",
+            ends(End::Cut, vec![ask("r1", "a", "glm", 1, Done)]),
+            vec![("glm", Size::S, Outcome::Cut)],
+        ),
+        (
+            "finished not done and tried again in a later run: given on",
+            [
+                ends(End::NotDone, vec![ask("r1", "a", "glm", 1, Done)]),
+                ends(End::Done, vec![ask("r2", "a", "gpt", 40, Done)]),
+            ]
+            .concat(),
+            vec![("glm", Size::S, Outcome::GivenOn), ("gpt", Size::S, Outcome::First)],
+        ),
+        (
+            "a lost run is its own try, also when the same model takes the item again",
+            [
+                ends(End::Cut, vec![ask("r1", "a", "glm", 1, Done)]),
+                ends(End::Done, vec![ask("r2", "a", "glm", 40, Done)]),
+            ]
+            .concat(),
+            vec![("glm", Size::S, Outcome::Cut), ("glm", Size::S, Outcome::First)],
+        ),
+        (
+            "said done, repaired by another model in the same run: given on",
+            ends(End::Done, vec![ask("r1", "a", "glm", 1, Done), ask("r1", "a", "gpt", 30, Done)]),
+            vec![("glm", Size::S, Outcome::GivenOn), ("gpt", Size::S, Outcome::First)],
+        ),
+        (
+            "an old run without a final outcome is read by its last ask",
+            ends(End::Unknown, vec![ask("r1", "a", "glm", 1, Done)]),
+            vec![("glm", Size::S, Outcome::First)],
+        ),
+    ] {
+        let expected: Vec<_> = expected.into_iter().map(|(m, s, o)| (m.to_owned(), s, o)).collect();
+        assert_eq!(outcomes(&attempts(&asks, &s())), expected, "{name}");
+    }
+}
+
+#[test]
+fn the_returned_value_of_a_finished_run_says_how_each_item_ended() {
+    let finals = json!([
+        {"id":"a","outcome":"done"}, {"id":"b","outcome":"not_done"}, {"id":"c","outcome":"lost"},
+        {"id":"d","outcome":"unsent"}, {"id":"e","outcome":"gone"}, {"id":"f","heldBy":"x"}
+    ]);
+    for (finals, ended, item, expected) in [
+        (Some(&finals), true, "a", End::Done),
+        (Some(&finals), true, " A ", End::Done),
+        (Some(&finals), true, "b", End::NotDone),
+        (Some(&finals), true, "c", End::Cut),
+        (Some(&finals), true, "d", End::Cut),
+        (Some(&finals), true, "e", End::Cut),
+        (Some(&finals), true, "f", End::Unknown),
+        (Some(&finals), true, "z", End::Unknown),
+        (Some(&finals), false, "a", End::Pending),
+        (None, false, "a", End::Pending),
+        (None, true, "a", End::Unknown),
+        (Some(&json!({"dispatch":{}})), true, "a", End::Unknown),
+    ] {
+        assert_eq!(end_of(finals, ended, item), expected, "{item} {ended}");
+    }
+    let run = json!({"dispatch": {"k1": {"hand_out_item":["p","a"],"model":"glm","dispatched_at":60000}}, "journal": {}});
+    assert_eq!(dispatches("run", &run, Some(&json!([{"id":"a","outcome":"not_done"}])), true)[0].end, End::NotDone);
+}
+
+#[test]
+fn a_try_spans_from_the_first_ask_to_the_last_answer_and_keeps_its_chats() {
+    let mut second = ask("r1", "a", "glm", 20, Said::Done);
+    second.session = Some("r1-a-1".into());
+    let rows = attempts(&[ask("r1", "a", "glm", 1, Said::NotDone), second], &[sized("a", 0, Size::S)]);
+    assert_eq!(rows[0].minutes, Some(29.0));
+    assert_eq!(rows[0].sessions, vec!["r1-a-1".to_owned()]);
+}
+
+#[test]
+fn journal_entries_say_how_an_ask_ended() {
+    for (journal, ended, expected) in [
+        (Some(json!({"ok":true,"value":{"outcome":"done","result":"x"}})), false, Said::Done),
+        (Some(json!({"ok":true,"value":{"outcome":"not_done","result":"x"}})), true, Said::NotDone),
+        (Some(json!({"settlement":{"result":{"ok":true,"value":{"outcome":"done"}}}})), true, Said::Done),
+        (Some(json!({"ok":false,"error":"Usage limit reached, try at 5pm"})), true, Said::Cut),
+        (Some(json!({"ok":false,"error":"herder restarted while waiting"})), true, Said::Cut),
+        (Some(json!({"ok":false,"error":"schema mismatch"})), true, Said::Failed),
+        (None, true, Said::Cut),
+        (None, false, Said::Waiting),
+    ] {
+        assert_eq!(said(journal.as_ref(), ended), expected, "{journal:?} {ended}");
+    }
+}
+
+#[test]
+fn only_asks_of_the_hand_out_are_read_from_a_run() {
+    let run = json!({
+        "dispatch": {
+            "k1": {"hand_out_item":["p","a"],"model":"glm","dispatched_at":60000,"last_activity_at":120000,"session_ref":"s1"},
+            "k2": {"model":"glm","dispatched_at":60000},
+            "k3": {"hand_out_item":["p","b"],"model":"gpt","dispatched_at":60000}
+        },
+        "journal": {"k1": {"ok":true,"value":{"outcome":"done","result":"r"}}}
+    });
+    let asks = dispatches("run", &run, None, true);
+    assert_eq!(asks.len(), 2);
+    let a = asks.iter().find(|d| d.item == "a").unwrap();
+    assert_eq!((a.said, a.answered_ms, a.session.as_deref()), (Said::Done, Some(120000), Some("s1")));
+    let b = asks.iter().find(|d| d.item == "b").unwrap();
+    assert_eq!((b.said, b.answered_ms), (Said::Cut, None));
+}
+
+#[test]
+fn the_cost_page_report_gives_each_chat_its_price() {
+    let report = json!({"jobs":[{"branches":[
+        {"session":"s1","models":{"a":{"apiUsd":0.5,"unpriced":false},"b":{"apiUsd":0.25,"unpriced":false}}},
+        {"session":"s2","models":{"a":{"apiUsd":1.0,"unpriced":true}}}
+    ]}]});
+    let costs = session_costs(&report);
+    assert_eq!(costs.get("s1"), Some(&0.75));
+    assert_eq!(costs.get("s2"), None);
+}
+
+fn row(model: &str, size: Size, outcome: Outcome, minutes: f64, session: &str) -> Row {
+    Row { model: model.into(), size, outcome, minutes: Some(minutes), sessions: vec![session.into()] }
+}
+
+#[test]
+fn rows_become_a_table_of_models_and_sizes() {
+    let mut rows = vec![
+        row("glm", Size::S, Outcome::First, 10., "a"),
+        row("glm", Size::S, Outcome::Repaired, 30., "b"),
+        row("glm", Size::S, Outcome::GivenOn, 20., "c"),
+        row("glm", Size::S, Outcome::Cut, 99., "d"),
+        row("gpt", Size::L, Outcome::NotDone, 50., "e"),
+    ];
+    let costs = [("a", 1.0), ("b", 3.0), ("d", 100.0)].into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    let table = table(&rows, &costs);
+    let glm = &table.cells[0];
+    assert_eq!((glm.model.as_str(), glm.size), ("glm", Size::S));
+    assert_eq!((glm.given, glm.first, glm.repaired, glm.given_on, glm.not_done, glm.cut), (4, 1, 1, 1, 0, 1));
+    assert_eq!(glm.minutes, Some(20.0), "a cut is not counted in the time");
+    assert_eq!(glm.usd, Some(2.0), "only priced tries, cut ones left out");
+    assert!(glm.sparse, "three counted tries are too few");
+    assert_eq!(glm.percent, None);
+    let gpt = &table.cells[1];
+    assert_eq!((gpt.model.as_str(), gpt.size, gpt.not_done, gpt.usd), ("gpt", Size::L, 1, None));
+
+    rows = (0..20).map(|n| row("glm", Size::M, if n < 15 { Outcome::First } else { Outcome::NotDone }, n as f64, "x")).collect();
+    rows.push(row("glm", Size::M, Outcome::Cut, 1., "x"));
+    let cell = &super::model_results::table(&rows, &Default::default()).cells[0];
+    assert!(!cell.sparse);
+    assert_eq!(cell.percent, Some(Percent { first: 75, repaired: 0, given_on: 0, not_done: 25 }));
+    assert_eq!(cell.minutes, Some(9.5));
+
+    rows.truncate(19);
+    let cell = &super::model_results::table(&rows, &Default::default()).cells[0];
+    assert_eq!(cell.percent, None, "no percentages below 20 tries");
+    assert!(!cell.sparse);
+}
