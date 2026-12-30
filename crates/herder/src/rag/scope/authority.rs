@@ -127,8 +127,12 @@ pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Discovery
 pub(super) fn owner_matches(expected:&super::SemanticOwner<'_>,address:&SessionAddress,denied:&[PathBuf])->Result<(),&'static str>{
     let path=expected.profile.ok_or("RAG current project unavailable")?;
     let owner=opened(path,denied)?;
+    opened_matches(&owner,expected,address)
+}
+
+fn opened_matches(owner:&scoped_profile::OpenedOwner,expected:&super::SemanticOwner<'_>,address:&SessionAddress)->Result<(),&'static str>{
     if owner.owner.principal!=expected.principal || owner.owner.kind!=expected.harness
-        || owner.generation!=expected.generation || instance(&owner)!=address.instance
+        || owner.generation!=expected.generation || instance(owner)!=address.instance
         || owner.database!=expected.db || owner.gate!=expected.gate
     {
         return Err("RAG owner authority changed");
@@ -172,3 +176,9 @@ pub(super) fn resolve_with<T>(path:&Path,harness:&str,source:&str,denied:&[PathB
     Ok((Record{harness:harness.into(),source:source.into(),project,owner_profile:path.to_path_buf(),
         principal:owner.owner.principal,address,session_ref},owner.generation,revision,value))
 }
+
+
+// Private metadata observation successor, deliberately not called by indexing.
+#[allow(dead_code)]
+#[path = "fresh_metadata.rs"]
+mod fresh_metadata;

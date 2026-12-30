@@ -3,14 +3,14 @@ use super::*;
 use crate::domain::address::NodeRef;
 use serde_json::json;
 
-fn instance() -> InstanceRef {
+pub(in super::super::super) fn instance() -> InstanceRef {
     InstanceRef {
         node: NodeRef("synthetic-node".into()),
         instance_id: "synthetic-instance".into(),
     }
 }
 
-fn fixture() -> Connection {
+pub(in super::super::super) fn fixture() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     // Fictional registration metadata only. No account, body/index or live
     // path. The relevant immutable unique key has the production shape.

@@ -53,6 +53,10 @@ pub(in super::super) enum CandidateIdentity {
 }
 
 impl PendingRegistrationCandidate {
+    pub(in super::super) fn registration(&self) -> &ExactRegistrationMetadata {
+        &self.metadata
+    }
+
     /// Compare only the metadata identity with the result of the ordinary
     /// fresh resolver. Its existing protected owner-profile, current store,
     /// canonical binding, revision and path checks are still indispensable.
@@ -209,4 +213,4 @@ fn check_reverse_binding(
 
 #[cfg(test)]
 #[path = "metadata_exact_tests.rs"]
-mod tests;
+pub(in super::super) mod tests;

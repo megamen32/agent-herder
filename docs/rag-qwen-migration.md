@@ -139,3 +139,5 @@ new session ID `herder-qdrant-gateway-canary-qwen1024-v1`. Do not run any live
 canary merely because mocked CLI fixtures pass.
 
 Private exact-key candidate preparation binds the pinned registration owner, generation, harness, address and project. Its identity comparison with a freshly resolved record is metadata-only, never a proof of the protected owner profile or revision. Beyond-page candidates stay pending; the existing bounded resolver may still deny them. No indexing call site or SourcePermit construction is changed.
+
+Private fresh exact-key observation now re-opens the existing protected owner profile, matches its expected owner/instance/generation/database/gate, pins the read-only authority store, repeats exact candidate proofs and checks the real registry binding plus current word-index schema/revision. The result is only an observed revision (not a permit); the existing bounded resolver and all production indexing call sites are unchanged.
