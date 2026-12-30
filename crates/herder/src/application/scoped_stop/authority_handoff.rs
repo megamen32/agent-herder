@@ -105,20 +105,7 @@ impl ScopedAuthority {
         if !scope_allowed(&tx, b, generation, &self.generation)? || plan.target != *b.address {
             return Ok(false);
         }
-        let mut n = tx.execute("UPDATE intents SET state='dispatching',updated_at=?6 WHERE intent_id=?1 AND principal=?2 AND target=?3 AND request_key=?4 AND payload_hash=?5 AND state='prepared' AND native_receipt IS NULL", params![b.intent_id,b.principal,b.target_ref,b.request_key,dispatch_payload_binding_with_sender(plan,message,sender),now]).map_err(|_|GateError::Store)?;
-        if n == 0 {
-            // A not_claimed refusal is a documented repeatable one (the attempt
-            // never reached the native call), but it leaves the intent in
-            // 'dispatching', from which the simple prepared->dispatching claim
-            // can never run again: the same key then answers not_claimed
-            // forever. Reclaim it while no dispatcher is live and no receipt
-            // exists; a handing_off row keeps the native call protected, and
-            // claims of rotated scopes are dead, so they retire here.
-            n = tx.execute("UPDATE intents SET state='dispatching',updated_at=?6 WHERE intent_id=?1 AND principal=?2 AND target=?3 AND request_key=?4 AND payload_hash=?5 AND state='dispatching' AND native_receipt IS NULL AND NOT EXISTS(SELECT 1 FROM humanstop_dispatches d WHERE d.intent_id=?1 AND (d.phase='handing_off' OR (d.phase='claimed' AND d.scope_generation=?7)))", params![b.intent_id,b.principal,b.target_ref,b.request_key,dispatch_payload_binding_with_sender(plan,message,sender),now,generation]).map_err(|_|GateError::Store)?;
-            if n == 1 {
-                tx.execute("UPDATE humanstop_dispatches SET phase='stopped',updated_at=?2 WHERE intent_id=?1 AND phase='claimed'",params![b.intent_id,now]).map_err(|_|GateError::Store)?;
-            }
-        }
+        let n = tx.execute("UPDATE intents SET state='dispatching',updated_at=?6 WHERE intent_id=?1 AND principal=?2 AND target=?3 AND request_key=?4 AND payload_hash=?5 AND state='prepared' AND native_receipt IS NULL", params![b.intent_id,b.principal,b.target_ref,b.request_key,dispatch_payload_binding_with_sender(plan,message,sender),now]).map_err(|_|GateError::Store)?;
         if n == 1 {
             tx.execute("INSERT INTO humanstop_dispatches(intent_id,scope_generation,phase,updated_at) VALUES (?1,?2,'claimed',?3)",params![b.intent_id,generation,now]).map_err(|_|GateError::Store)?;
         }
