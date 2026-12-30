@@ -18,8 +18,9 @@ pub(super) type Window = (&'static str, f64, i64);
 
 /// It needs an end in time, so a forgotten one never locks Claude for good.
 fn parse(section: &Value, now: i64) -> (Option<OwnLimit>, Vec<(String, String)>) {
-    let row = &section["claude"];
-    if !row.is_object() { return (None, Vec::new()); }
+    let Some(row) = section.get("claude") else { return (None, Vec::new()); };
+    if row.is_null() { return (None, Vec::new()); }
+    if !row.is_object() { return (None, vec![("claude".into(), row.to_string())]); }
     let Some(value) = row.get("until") else { return (None, vec![("until".into(), "missing".into())]); };
     let Some(until) = value.as_str().and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok()).map(|date| date.timestamp_millis()) else {
         return (None, vec![("until".into(), value.to_string())]);
@@ -71,7 +72,7 @@ pub(super) fn read(now: i64) -> Option<OwnLimit> {
             let mut said = SAID.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
             for (field, value) in invalid {
                 let line = format!("ownLimits.claude.{field}={value}");
-                if said.insert(line.clone()) { crate::qlog!("{line}: invalid; expected a percent from 1 to 100, or an RFC3339 date for until"); }
+                if said.insert(line.clone()) { crate::qlog!("{line}: invalid; expected ownLimits.claude to be an object with percent fields and an RFC3339 until date"); }
             }
             limit
         }
@@ -111,6 +112,10 @@ mod tests {
             (row(json!(90), json!(101), json!("1970-01-01T00:00:02Z")), 1999, Some(OwnLimit { until: 2000, ..of(90.0, 100.0) }), vec![("weekly".into(), "101".into())]),
             (row(json!(0), json!(80), json!("1970-01-01T00:00:01Z")), 1999, None, vec![]),
             (row(json!(90), json!(80), Value::Null), 1999, None, vec![("until".into(), "null".into())]),
+            (json!({"claude":90}), 1999, None, vec![("claude".into(), "90".into())]),
+            (json!({}), 1999, None, vec![]),
+            (json!({"claude":null}), 1999, None, vec![]),
+            (json!({"claude":{"session":90}}), 1999, None, vec![("until".into(), "missing".into())]),
         ] {
             let (limit, invalid) = parse(&section, now);
             assert_eq!(limit, expected, "{section}");
