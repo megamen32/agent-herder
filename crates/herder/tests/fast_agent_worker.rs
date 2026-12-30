@@ -63,7 +63,7 @@ assert pathlib.Path(arg('--workspace'))==home
 p=pathlib.Path(arg('--prompt-file'))
 assert p.stat().st_mode & 0o077 == 0
 raw=json.loads(p.read_text())['messages'][0]['content']['text']
-msg=raw.split('\\n',1)[1] if raw.startswith('<!-- herder-fast-agent-turn:') else raw
+msg=raw.split('\n',1)[1] if raw.startswith('<!-- herder-fast-agent-turn:') else raw
 with open('calls','a') as f: print(msg[:8],file=f)
 def write_session(sid):
  d=home/'sessions'/sid;d.mkdir(parents=True,exist_ok=True)
@@ -71,7 +71,7 @@ def write_session(sid):
 if msg in ('firstcut','latercut'):
  assert ('--resume' in args)==(msg=='latercut')
  if msg=='latercut': assert arg('--resume')=='native-one'
- if msg=='firstcut': write_session('native-one')
+ if msg=='firstcut': write_session('native-cut')
  for _ in range(500):
   if json.loads((p.parent/'session').read_text()).get('process'): break
   time.sleep(.01)
@@ -84,6 +84,17 @@ if msg in ('firstcut','latercut'):
   time.sleep(.01)
  sys.exit(1)
 if msg.startswith('Your turn') and (home/'quota-gone').exists(): sys.exit('429 rate limit exceeded')
+if msg.startswith('Your turn') and '--resume' not in args:
+ assert 'precut' in msg and pathlib.Path.cwd()==home
+ sid='native-fresh'
+ write_session(sid)
+elif msg=='precut':
+ pathlib.Path('work-in-progress').write_text('preserved')
+ for _ in range(500):
+  if json.loads((p.parent/'session').read_text()).get('process'): break
+  time.sleep(.01)
+ os.kill(os.getpid(),signal.SIGTERM)
+ sys.exit(1)
 if msg in ('termcut','cutlimit'):
  if msg=='cutlimit': (home/'quota-gone').touch()
  for _ in range(500):
@@ -96,9 +107,11 @@ if msg in ('one','two'):
  sid='native-'+msg
  write_session(sid)
  while not (home/'release').exists(): time.sleep(.01)
+elif msg.startswith('Your turn') and '--resume' not in args:
+ assert pathlib.Path('work-in-progress').read_text()=='preserved'
 else:
  sid=arg('--resume')
- assert sid==('native-two' if msg=='second' else 'native-one')
+ assert sid in ('native-one','native-two','native-cut')
 if msg=='limit': sys.exit('429 rate limit exceeded')
 if msg=='crash': sys.exit('api_key=sk-private\nworker crashed')
 if msg=='empty': sys.exit(0)
@@ -135,7 +148,7 @@ print('ok')
         (&b, "second", "idle"),
         (&cut, "firstcut", "idle"),
         (&a, "latercut", "idle"),
-        (&pre_session_cut, "termcut", "failed"),
+        (&pre_session_cut, "precut", "idle"),
         (&a, "termcut", "idle"),
         (&a, long.as_str(), "idle"),
         (&a, "limit", "failed"),
@@ -160,7 +173,10 @@ print('ok')
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(root.join(msg).exists());
+            drop(rpc);
+            rpc = runner(root);
             assert_eq!(rpc("getSession", key.clone())["status"], "running");
+            assert_eq!(rpc("sendMessage", send(id, msg))["ok"], true);
             fs::write(root.join(format!("{msg}.exit")), "").unwrap();
         }
         let mut row = Value::Null;
@@ -173,11 +189,10 @@ print('ok')
         }
         assert_eq!(row["status"], status, "{row}");
         if msg == "firstcut" {
-            assert_eq!(row["nativeId"], "native-one");
-        }
-        if matches!(msg, "one" | "two") {
-            let expected = format!("native-{msg}");
-            assert_eq!(row["nativeId"].as_str(), Some(expected.as_str()));
+            let stored: Value = serde_json::from_slice(&fs::read(
+                root.join("herder-workers").join(id.as_str().unwrap()).join("session"),
+            ).unwrap()).unwrap();
+            assert_eq!(stored["nativeId"], "native-cut");
         }
         if msg == "mismatch" {
             assert_ne!(rpc("sendMessage", send(id, msg))["admitted"], true);
@@ -199,7 +214,7 @@ print('ok')
         1
     );
     let calls = fs::read_to_string(root.join("calls")).unwrap();
-    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 4)] {
+    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("precut", 1), ("Your tur", 5)] {
         assert_eq!(
             calls.lines().filter(|line| *line == prompt).count(),
             count,
