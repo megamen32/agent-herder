@@ -227,7 +227,7 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
                 },
             };
             let Some(owners) = snapshot(&scan_bindings) else { break };
-            if !event && matches!(&request, Request::Full) {
+            if !event && matches!(&request, Request::Full | Request::InputPolling) {
                 session_copies.kick(owners.clone()).await;
             }
             let planner = state.clone();

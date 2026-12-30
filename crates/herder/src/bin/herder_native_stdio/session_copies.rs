@@ -1,23 +1,25 @@
-//! Archive finished conversation snapshots the owner has already observed.
-//! This pass never opens a browser, calls a harness, or requests an export.
+//! Archive authorized conversation snapshots for TRAZ without a manual export.
 use super::{owner_opencode::BoundOwner, owner_reads};
 use corpus::Corpus;
 use herder::{
     domain::address::{InstanceRef, SessionAddress, SessionRef},
     search::{index::canonical_session_ref, messages::IndexedMessage},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 #[path = "session_copies/corpus.rs"]
 mod corpus;
+#[path = "session_copies/observe.rs"]
+mod observe;
 
 const BATCH: usize = 256;
 const WRITE_BUDGET: usize = 8;
 
 #[derive(Default)]
 struct Sweep {
-    after: HashMap<(PathBuf, String), String>,
+    after: HashMap<(PathBuf, InstanceRef), String>,
+    observer: observe::Cursor,
 }
 
 #[derive(PartialEq, Eq)]
@@ -44,34 +46,82 @@ impl Worker {
             }
             None => Sweep::default(),
         };
-        self.0 = Some(tokio::task::spawn_blocking(move || {
-            sweep.run(&owners, &PathBuf::from(root));
-            sweep
+        let root = PathBuf::from(root);
+        self.0 = Some(tokio::spawn(async move {
+            let plan_owners = owners.clone();
+            let plan_root = root.clone();
+            let Ok((mut sweep, batches)) = tokio::task::spawn_blocking(move || {
+                // Refuse to read from adapters unless the destination is private
+                // and accessible to this owner.
+                let batches = match Corpus::open(&plan_root) {
+                    Ok(_) => Some(
+                        sweep
+                            .observer
+                            .plan(&plan_owners, chrono::Utc::now().timestamp() - 15 * 60),
+                    ),
+                    Err(error) => {
+                        corpus_unavailable(&error);
+                        None
+                    }
+                };
+                (sweep, batches)
+            })
+            .await
+            else {
+                return Sweep::default();
+            };
+            let Some(batches) = batches else { return sweep };
+            let refreshed = observe::refresh(batches).await;
+            tokio::task::spawn_blocking(move || {
+                sweep.run(&owners, &root, refreshed);
+                sweep
+            })
+            .await
+            .unwrap_or_default()
         }));
     }
 }
 
+fn corpus_unavailable(error: &std::io::Error) {
+    herder::application::log_queue::line(format!("session copies: corpus unavailable: {error}"));
+}
+
+fn report(owner: &BoundOwner, code: &'static str) {
+    herder::application::log_queue::line(format!(
+        "session copies: instance={} cause={code}",
+        owner.instance.instance_id
+    ));
+}
+
 impl Sweep {
-    fn run(&mut self, owners: &[Arc<BoundOwner>], root: &std::path::Path) {
+    fn run(
+        &mut self,
+        owners: &[Arc<BoundOwner>],
+        root: &std::path::Path,
+        refreshed: Vec<(Arc<BoundOwner>, Vec<SessionRef>)>,
+    ) {
         let corpus = match Corpus::open(root) {
             Ok(corpus) => corpus,
             Err(error) => {
-                herder::application::log_queue::line(format!(
-                    "session copies: corpus unavailable: {error}"
-                ));
+                corpus_unavailable(&error);
                 return;
             }
         };
+        for (owner, targets) in refreshed {
+            for target in targets {
+                match collect_refreshed(&owner, &corpus, &target) {
+                    Ok(()) | Err("unauthorized") => {}
+                    Err(code) => report(&owner, code),
+                }
+            }
+        }
         for owner in owners {
             let after = self
                 .after
-                .entry((owner.policy.db.clone(), owner.instance.instance_id.clone()))
+                .entry((owner.policy.db.clone(), owner.instance.clone()))
                 .or_default();
             if let Err(code) = collect(owner, &corpus, after) {
-                herder::application::log_queue::line(format!(
-                    "session copies: instance={} cause={code}",
-                    owner.instance.instance_id
-                ));
+                report(owner, code);
             }
         }
     }
@@ -180,10 +230,7 @@ fn collect(owner: &BoundOwner, corpus: &Corpus, after: &mut String) -> Result<()
                 Err(code) => {
                     // A broken source must not starve the rest of the corpus. The
                     // next sweep revisits it from durable evidence.
-                    herder::application::log_queue::line(format!(
-                        "session copies: instance={} cause={code}",
-                        owner.instance.instance_id
-                    ));
+                    report(owner, code);
                 }
             }
         }
@@ -194,6 +241,34 @@ fn collect(owner: &BoundOwner, corpus: &Corpus, after: &mut String) -> Result<()
     }
     if exhausted {
         after.clear();
+    }
+    Ok(())
+}
+
+fn collect_refreshed(
+    owner: &BoundOwner,
+    corpus: &Corpus,
+    session: &SessionRef,
+) -> Result<(), &'static str> {
+    let policy = &owner.policy;
+    let address = owner_reads::authorize(&owner.identity, policy, &owner.instance, session)?;
+    let address_key = canonical_session_ref(&address).map_err(|_| "invalid_source")?;
+    let observed = {
+        let db = owner_reads::read_store(policy)?;
+        revision(&db, &address_key).map_err(|_| "index_unavailable")?
+    };
+    if let Some(observed) = observed {
+        collect_one(
+            owner,
+            corpus,
+            corpus::Source {
+                address: &address,
+                session,
+                harness: &owner.harness,
+            },
+            &address_key,
+            &observed,
+        )?;
     }
     Ok(())
 }
@@ -229,7 +304,7 @@ fn collect_one(
             return Ok(false);
         }
         let rows = messages(&db, address_key).map_err(|_| "index_unavailable")?;
-        if !finished(&rows) {
+        if rows.is_empty() {
             return Ok(false);
         }
         let workspace =

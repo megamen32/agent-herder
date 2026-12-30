@@ -20,21 +20,34 @@ So a change of the wording counts only when it wins on many cases and on the mod
 ## Where the archive comes from
 
 The scheduled `agent-session-copy` collector retains native sessions on its
-configured hosts, including sessions no one explicitly exports. The Herder
-owner also copies finished conversations already observed in its v5 message
-index into the same private corpus. A copy is eligible when the latest indexed
-user/assistant message is a confirmed, nonempty final answer. The background
-pass does not open chat pages or read a provider to fill gaps. Thus unobserved
-turns, sources without finality evidence, and native tool records absent from
-the index still need a native collector or an adapter observation.
+configured hosts, including sessions no one explicitly exports. In the same
+corpus, the Herder owner periodically reads a bounded batch of registered
+sessions through its usual read grants, prioritizing recent deliveries without
+starving older sessions. Non-browser adapters use their normal message reader.
+ChatGPT uses a separate observation of already captured, confirmed stream
+events; the read never opens or claims a tab. Fresh observations and previously
+indexed conversations are archived without `session_export`.
+
+`meta.completion` is `confirmed` when the last user/assistant record is a
+confirmed final reply, otherwise `unconfirmed`. Sources that do not provide
+that evidence still get a copy; an unconfirmed revision will not replace the
+last confirmed one. Other browser adapters need a passive observation path or
+an existing message observation. Unregistered sessions are only covered where
+the native collector can read them. Captured streams can expire before they
+are read; use the native collector where possible to retain richer history.
 
 Both producers use `index.sqlite`. `herder` in its `harness` column denotes
 the normalized archive format; `meta.source` retains the actual harness,
 host, instance, native ID, Herder session reference and observation revision.
 `meta.coverage` distinguishes complete and partial indexed message histories;
 neither implies a complete native trace. `session_copy.py read CORPUS KEY`
-decompresses either format. TRAZ reads the normalized message records too;
-its existing masking and case-selection rules still apply. The private
+decompresses either format. Look up a copy by `session` (Herder reference) or
+`json_extract(meta, '$.source.address.native_session_id')` in `index.sqlite`.
+To find archived text by phrase even when the source index no longer has it,
+run `rg -zlF -- 'phrase' "$CORPUS/herder"` on the archive host; the first
+record in each matched file names its source and coverage. TRAZ reads the
+normalized message records too; its existing masking and case-selection rules
+still apply. The private
 corpus is not a new MCP resource and never includes raw text in the logs.
 
 On the owner that runs the corpus, set

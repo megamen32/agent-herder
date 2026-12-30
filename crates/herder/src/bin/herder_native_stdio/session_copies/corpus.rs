@@ -7,8 +7,8 @@ use herder::{
     domain::address::{SessionAddress, SessionRef},
     search::messages::IndexedMessage,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use serde_json::{Value, json};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde_json::{json, Value};
 use std::{
     fs::{self, File},
     io,
@@ -70,6 +70,7 @@ impl<'a> Snapshot<'a> {
                 "revision": self.revision.id,
             },
             "cwd": self.cwd,
+            "completion": if super::finished(self.rows) { "confirmed" } else { "unconfirmed" },
             "coverage": if self.revision.complete { "complete-indexed-messages" } else { "partial-indexed-messages" },
             "limitations": ["Only messages observed by Herder; native tool records and unobserved history may be absent."]
         })
@@ -157,8 +158,12 @@ impl Corpus {
 
     pub fn save(&self, key: &str, snapshot: Snapshot<'_>) -> io::Result<bool> {
         let metadata = snapshot.metadata();
-        let data = snapshot.encode(&metadata).map_err(io::Error::other)?;
         let mark = &snapshot.revision.id;
+        let confirmed = super::finished(snapshot.rows);
+        if !can_publish(&self.index, key, mark, confirmed).map_err(io::Error::other)? {
+            return Ok(false);
+        }
+        let data = snapshot.encode(&metadata).map_err(io::Error::other)?;
         let packed = ruzstd::encoding::compress_to_vec(
             data.as_slice(),
             ruzstd::encoding::CompressionLevel::Fastest,
@@ -177,13 +182,7 @@ impl Corpus {
         self.dir.sync_all()?;
         let tx = rusqlite::Transaction::new_unchecked(&self.index, TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
-        let old: Option<String> = tx
-            .query_row("SELECT mark FROM sessions WHERE key=?1", [key], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(io::Error::other)?;
-        if old.as_deref() == Some(mark.as_str()) {
+        if !can_publish(&tx, key, mark, confirmed).map_err(io::Error::other)? {
             return Ok(false);
         }
         tx.execute(
@@ -198,6 +197,20 @@ impl Corpus {
         tx.commit().map_err(io::Error::other)?;
         Ok(true)
     }
+}
+
+/// Older Herder copies predate `completion`, but were written only after a
+/// confirmed reply. Keep the last confirmed copy while a new turn is in flight.
+fn can_publish(db: &Connection, key: &str, mark: &str, confirmed: bool) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT mark IS NOT ?2
+          AND (?3 OR json_extract(meta, '$.completion') IS 'unconfirmed')
+         FROM sessions WHERE key=?1",
+        params![key, mark, confirmed],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(|result| result.unwrap_or(true))
 }
 
 #[cfg(test)]
@@ -352,8 +365,28 @@ mod tests {
         let key = snapshot().source.id();
         let corpus = Corpus::open(&dir.path().canonicalize().unwrap()).unwrap();
         assert!(!corpus.has(&key, &revision.id).unwrap());
+        let unconfirmed_revision = Revision {
+            id: "messages:v2:partial:later".into(),
+            complete: false,
+        };
+        let open_turn = || {
+            Snapshot::new(
+                Source {
+                    address: &address,
+                    session: &session,
+                    harness: "fast-agent",
+                },
+                &unconfirmed_revision,
+                &rows[..1],
+                None,
+                now,
+            )
+        };
+        assert!(corpus.save(&key, open_turn()).unwrap());
+        assert!(corpus.has(&key, &unconfirmed_revision.id).unwrap());
         assert!(super::super::finished(&rows));
         assert!(corpus.save(&key, snapshot()).unwrap());
+        assert!(!corpus.save(&key, open_turn()).unwrap());
         assert!(corpus.has(&key, &revision.id).unwrap());
         assert!(!corpus.save(&key, snapshot()).unwrap());
         let relative: String = corpus.index.query_row(

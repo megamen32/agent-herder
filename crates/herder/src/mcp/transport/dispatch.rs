@@ -5,6 +5,7 @@ fn internal_operation(request: &catalog::Request) -> &'static str {
     use catalog::{Deliver, Discover, Export, Request, Session, Sessions};
     match request {
         Request::Session(Session::Messages { .. }) => "session_messages",
+        Request::Session(Session::ObserveForArchive { .. }) => "session_archive_observation",
         Request::Session(Session::Recent { .. }) => "session_recent",
         Request::Session(Session::Context { .. }) => "session_context",
         Request::Session(Session::Search { .. }) => "session_search",
