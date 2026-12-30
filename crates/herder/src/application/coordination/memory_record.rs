@@ -1,11 +1,7 @@
-//! Project memory as lines of a topic file. Letters are a journal; a memory record is the present state:
-//! a later line with the same id replaces it, and the file keeps the history.
-//! What a record is tied to decides when to doubt it: knowledge of code to the fragments it describes, an
-//! owner's decision to the owner's words, an outside fact to a date or a check.
+//! Memory records and pure rules for replacing or confirming them.
 
-use super::decide::{Code, validate_member};
-use super::model::{Channel, Entry, MAX_TEXT_BYTES};
-use super::parse::render_entry;
+use super::channel::{validate_member, Code, MAX_TEXT_BYTES};
+use super::memory_format::valid_name;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ANCHORS: usize = 10;
@@ -33,7 +29,7 @@ pub struct Anchor {
     pub fragment: String,
 }
 
-/// One `memory` line. With `text` it sets the whole record; without it, it confirms that the record still
+/// A record edit. With `text` it sets the whole record; without it, it confirms that the record still
 /// holds for `anchors`, or removes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,20 +59,18 @@ pub struct MemoryLine {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
 }
 
 /// An anchor with every text of the fragment for which the record was confirmed, the newest last. Two
 /// branches with different texts then do not ask about the same record in turns.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bound {
     pub file: String,
     pub fragments: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Memory {
     pub id: String,
@@ -98,16 +92,23 @@ pub struct Memory {
     pub at: Option<String>,
 }
 
-/// Limits shared by tools and hand-written lines.
+/// Validate a tool edit before it is applied.
 pub fn check_memory_line(line: &MemoryLine) -> Result<(), Code> {
     validate_member(&line.from)?;
-    if line.id.is_empty() || line.id.len() > 128 || line.id.chars().any(char::is_control) {
+    if !valid_name(&line.id) {
         return Err("invalid_memory_id");
     }
-    if line.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
+    if line
+        .text
+        .as_ref()
+        .is_some_and(|text| text.trim().is_empty())
+    {
         return Err("empty_text");
     }
-    let long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > MAX_TEXT_BYTES);
+    let long = |text: &Option<String>| {
+        text.as_ref()
+            .is_some_and(|text| text.len() > MAX_TEXT_BYTES)
+    };
     if long(&line.text) || long(&line.source) || long(&line.check) {
         return Err("text_too_long");
     }
@@ -126,7 +127,11 @@ pub fn check_memory_line(line: &MemoryLine) -> Result<(), Code> {
             return Err("file_must_be_relative");
         }
     }
-    if line.until.as_ref().is_some_and(|until| chrono::DateTime::parse_from_rfc3339(until).is_err()) {
+    if line
+        .until
+        .as_ref()
+        .is_some_and(|until| chrono::DateTime::parse_from_rfc3339(until).is_err())
+    {
         return Err("invalid_until");
     }
     Ok(())
@@ -135,7 +140,10 @@ pub fn check_memory_line(line: &MemoryLine) -> Result<(), Code> {
 /// Lines two fragments share, indentation aside.
 fn shared_lines(one: &str, other: &str) -> usize {
     let lines = |text: &str| -> std::collections::HashSet<String> {
-        text.lines().map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect()
+        text.lines()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect()
     };
     lines(one).intersection(&lines(other)).count()
 }
@@ -151,7 +159,13 @@ fn confirmed(mut bounds: Vec<Bound>, given: Vec<Anchor>) -> Vec<Bound> {
     }
     let mut answered = vec![false; bounds.len()];
     for Anchor { file, fragment } in given {
-        let alike = |bound: &Bound| bound.fragments.iter().map(|known| shared_lines(known, &fragment)).max();
+        let alike = |bound: &Bound| {
+            bound
+                .fragments
+                .iter()
+                .map(|known| shared_lines(known, &fragment))
+                .max()
+        };
         let place = (0..answered.len())
             .rev()
             .filter(|at| !answered[*at] && bounds[*at].file == file)
@@ -162,13 +176,16 @@ fn confirmed(mut bounds: Vec<Bound>, given: Vec<Anchor>) -> Vec<Bound> {
                 bounds[at].fragments.retain(|known| *known != fragment);
                 bounds[at].fragments.push(fragment);
             }
-            None => bounds.push(Bound { file, fragments: vec![fragment] }),
+            None => bounds.push(Bound {
+                file,
+                fragments: vec![fragment],
+            }),
         }
     }
     bounds
 }
 
-/// The record after a line: `Ok(None)` when the line removes it.
+/// The record after an edit: `Ok(None)` when it is removed.
 pub fn next_memory(current: Option<&Memory>, line: MemoryLine) -> Result<Option<Memory>, Code> {
     let decided = current.filter(|memory| memory.kind == MemoryKind::Decision);
     let changes = line.removed || line.text.is_some();
@@ -183,10 +200,12 @@ pub fn next_memory(current: Option<&Memory>, line: MemoryLine) -> Result<Option<
         return current.map(|_| None).ok_or("memory_not_found");
     }
     if let Some(text) = line.text {
-        let kind = line.kind.or(current.map(|memory| memory.kind)).unwrap_or(match line.anchors.is_empty() {
-            true => MemoryKind::Fact,
-            false => MemoryKind::Code,
-        });
+        let kind = line.kind.or(current.map(|memory| memory.kind)).unwrap_or(
+            match line.anchors.is_empty() {
+                true => MemoryKind::Fact,
+                false => MemoryKind::Code,
+            },
+        );
         match kind {
             MemoryKind::Code if line.anchors.is_empty() => return Err("code_needs_anchors"),
             MemoryKind::Decision if line.source.is_none() => return Err("decision_needs_source"),
@@ -198,7 +217,14 @@ pub fn next_memory(current: Option<&Memory>, line: MemoryLine) -> Result<Option<
             text,
             kind,
             source: line.source,
-            anchors: line.anchors.into_iter().map(|a| Bound { file: a.file, fragments: vec![a.fragment] }).collect(),
+            anchors: line
+                .anchors
+                .into_iter()
+                .map(|a| Bound {
+                    file: a.file,
+                    fragments: vec![a.fragment],
+                })
+                .collect(),
             until: line.until,
             check: line.check,
             root: line.root,
@@ -217,13 +243,6 @@ pub fn next_memory(current: Option<&Memory>, line: MemoryLine) -> Result<Option<
     memory.commit = line.commit.or(memory.commit);
     memory.at = line.at.or(memory.at);
     Ok(Some(memory))
-}
-
-/// Decides a change: the record it leads to (none when removed) and the line to append.
-pub fn decide_memory(channel: &Channel, line: MemoryLine) -> Result<(Option<Memory>, String), Code> {
-    check_memory_line(&line)?;
-    let next = next_memory(channel.memory.get(&line.id), line.clone())?;
-    Ok((next, render_entry(&Entry::Memory(line))))
 }
 
 #[cfg(test)]
