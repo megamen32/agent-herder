@@ -53,6 +53,8 @@ pub struct WorkflowRepository {
     pub(crate) path: PathBuf,
     pub(crate) lock: Arc<Mutex<()>>,
     pub(crate) clock: WorkflowClock,
+    /// What this process knows of the file at `path`.
+    pub(in crate::workflows) store: Arc<Mutex<definition::store_cache::StoreCache>>,
 }
 
 /// The time the repository decides kinds and schedules with; tests pass their own.
