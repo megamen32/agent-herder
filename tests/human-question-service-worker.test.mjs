@@ -180,3 +180,17 @@ test('the end of a session opens its notice on the page, not a missing question'
  assert.equal(url.searchParams.get('notice'),'finished:s1:2');
  assert.equal(url.searchParams.get('question'),null);
 });
+
+test('opens the canonical session from the detailed phone notification and keeps the answer fallback', async()=>{
+ const f=fixture();
+ const url='/#/session/fast_agent%3Athread?hostId=machine';
+ await f.call('push',{data:{json:()=>({web_push:8030,kind:'question',id:'question:1',
+  notification:{title:'fast_agent/thread',body:'Продолжить?',navigate:url,questionFallback:'/questions?question=question%3A1'}})}});
+ const options=f.calls[0][2];
+ assert.equal(f.calls[0][1],'fast_agent/thread');
+ await f.call('notificationclick',{notification:{data:options.data,close(){}}});
+ assert.ok(f.calls.some(c=>c[0]==='navigate' && c[1]==='https://herder.example'+url));
+ await f.call('notificationclick',{action:'0',notification:{data:options.data,close(){}}});
+ assert.ok(f.calls.some(c=>c[0]==='navigate' && new URL(c[1]).pathname==='/questions' &&
+    new URL(c[1]).searchParams.get('question')==='question:1'));
+});

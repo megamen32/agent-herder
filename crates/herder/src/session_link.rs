@@ -1,7 +1,9 @@
 //! The owner-visible identity of a session, independent of how it is rendered.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub const DEFAULT_PUBLIC_BASE: &str = "https://agent.bezrabotnyi.com";
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SessionLink {
     pub label: String,
     pub url: String,
@@ -84,6 +86,33 @@ pub fn inventory_link(row: &serde_json::Value) -> Option<SessionLink> {
     )
 }
 
+/// Normalize bookmarks emitted by older notifications, never a native ID.
+pub fn opaque_reference(raw: &str) -> Option<String> {
+    let mut id = raw.strip_prefix("session:")?;
+    while let Some(rest) = id.strip_prefix("session:") {
+        id = rest;
+    }
+    (!id.is_empty() && id.len() <= 512 && !id.contains(|c: char| c == ':' || c.is_control()))
+        .then(|| format!("session:{id}"))
+}
+
+/// Project an authorized session_context result, keeping the opaque route.
+pub fn context_link(
+    base: &str,
+    reference: &str,
+    context: &serde_json::Value,
+) -> Option<SessionLink> {
+    if context["session_ref"].as_str()? != reference {
+        return None;
+    }
+    session_link(
+        base,
+        context["harness"].as_str()?,
+        context.pointer("/address/native_session_id")?.as_str()?,
+        SessionRoute::Reference(reference),
+    )
+}
+
 /// Only identifiers that actually name a session, not a goal member or workflow run.
 pub fn named_session_link(base: &str, name: &str) -> Option<SessionLink> {
     let (harness, id) = if name.starts_with("ses_") {
@@ -158,6 +187,23 @@ mod tests {
         .unwrap();
         assert_eq!(link.label, "fast_agent/native");
         assert_eq!(link.url, "/#/session/session%3Aabc");
+    }
+
+    #[test]
+    fn context_preserves_the_authorized_reference() {
+        let row = json!({"session_ref":"session:a","harness":"chatgpt","address":{"native_session_id":"native"}});
+        assert_eq!(
+            context_link("", "session:a", &row).unwrap().label,
+            "chatgpt/native"
+        );
+        assert!(context_link("", "session:b", &row).is_none());
+        assert_eq!(
+            opaque_reference("session:session:a").as_deref(),
+            Some("session:a")
+        );
+        for bad in ["session:", "native", "session:a:b", "session:a\n"] {
+            assert!(opaque_reference(bad).is_none());
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import React from "react";
 
+import { SessionLink, type SessionLinkData } from "./session-link.js";
 import { StateSeparationRows } from "./state-separation-rows.js";
 import "./hooks-section.css";
 
@@ -41,8 +42,7 @@ export function eventText(kind: HookKind): string {
 export interface HooksRefusal {
   at?: string;
   reason?: string;
-  sessionId?: string;
-  harness?: string;
+  link?: SessionLinkData;
 }
 
 export interface HooksPanelHook {
@@ -617,13 +617,10 @@ export function HooksPanel({
                 <td>{hooksFiredText(hook)}</td>
                 <td>
                   <span>{hooksLastRefusalText(hook)}</span>
-                  {/* The identifier of the session is a code of the
-                      implementation: it stays out of the way until the owner
-                      opens it. */}
-                  {hook.lastRefusal?.sessionId ? (
+                  {hook.lastRefusal?.link ? (
                     <details className="herder-settings-details">
                       <summary>Подробности отказа</summary>
-                      <span className="herder-settings-hint">Сессия: {hook.lastRefusal.sessionId}</span>
+                      <span className="herder-settings-hint"><SessionLink link={hook.lastRefusal.link}/></span>
                     </details>
                   ) : null}
                 </td>

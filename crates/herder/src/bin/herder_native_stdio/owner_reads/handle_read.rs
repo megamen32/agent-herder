@@ -220,7 +220,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let held = authority
                 .human_stop_held(identity, &[grant], &session, instance)
                 .map_err(|_| "scope_unavailable")?;
-            Ok(json!({"session_ref":session.0,"address":address,
+            Ok(json!({"session_ref":session.0,"address":address,"harness":policy.harness,
                 "requested_reference":session_ref,
                 "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
                 "instance_ref":instance.instance_id,"node_ref":instance.node.0,

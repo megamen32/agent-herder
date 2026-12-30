@@ -99,6 +99,7 @@ main.wide{max-width:none}.plan>.top{align-items:center;margin:24px 0 8px}.plan h
 <script>
 /* pure:start — данные на входе, вид на выходе; без сети, часов и DOM */
 const HANDS = "herder-hands-";
+const assigneeName = t => t.assigneeLink ? "" : (t.assigneeDisplayName ?? t.assignee ?? "");
 const STEPS = ["Взято", "Пишет код", "Проверки", "Готово"];
 const arr = x => Array.isArray(x) ? x : [];
 const firstLine = text => {
@@ -159,7 +160,7 @@ function view(tasks, waiting, running, failed, now, project) {
     /* Ветки плана показаны в «Плане»; вопрос ветки остаётся в «Ждёт вашего решения», работа планировщика — в «Сейчас в работе». */
     if ((t.level || t.need || ["branch", "decide"].includes(t.standing)) && !t.question?.text && !(held && asks.has(t.topic + "/" + t.id))) continue;
     if (!dealt && t.state !== "blocked") {
-      const who = t.assigneeLink ? "" : t.assignee, why = !who ? (t.assigneeLink ? "" : "исполнителя нет") : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
+      const who = assigneeName(t), why = !who ? (t.assigneeLink ? "" : "исполнителя нет") : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
       if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
     } else if (held && !t.needsOwner) {
       const ask = asks.get(t.topic + "/" + t.id);
@@ -173,7 +174,7 @@ function view(tasks, waiting, running, failed, now, project) {
     else if (t.state === "open") {
       const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
       const why = t.standing === "later" ? "отложено" : before.length ? "после: " + before.join(", ")
-        : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assigneeLink ? "сессию" : t.assignee || "исполнителя"));
+        : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assigneeLink ? "сессию" : assigneeName(t) || "исполнителя"));
       out.queue.push({ ...row(t), why });
     }
   }

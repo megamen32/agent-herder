@@ -1,6 +1,8 @@
 //! Agent calls that reach other machines: their nodes, instances and sessions
 //! join the listings, and a call that names one of them is carried out there.
 //! Calls arriving over meshd do not pass here, so nothing is forwarded twice.
+mod goal_session_links;
+
 use herder::{
     application::{fleet::meshd::neighbours::{Neighbour, shared}, session_children::activity_ms},
     mcp::{catalog::{FLAT, routed_action, routed_tool}, transport::OpenCodeCallerSession},
@@ -293,6 +295,10 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name == "goal_list" {
+            let result = self.own.call_tool(request, ctx.clone()).await?;
+            return Ok(goal_session_links::enrich(self.own.as_ref(), ctx, result).await);
+        }
         let Some(all) = shared() else { return self.own.call_tool(request, ctx).await };
         let args = request.arguments.clone().unwrap_or_default();
         let others = all.everyone().await;

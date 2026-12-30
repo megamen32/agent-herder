@@ -77,29 +77,16 @@ pub(super) fn notice_payload(n: &Notice, details: bool) -> Value {
             format!("{} · {title}", link.label)
         };
     }
-    let navigate = match (&session, n.kind) {
-        (Some(link), Kind::Finished) => link.url.as_str(),
-        _ => n.address.as_str(),
-    };
+    let navigate = session.as_ref().map_or(n.address.as_str(), |link| link.url.as_str());
     json!({"web_push":8030,"kind":kind,"id":id,"asked_at":rfc3339(n.at),"sessionLink":session,
-        "notification":{"title":title,"body":body,"navigate":navigate}})
+        "notification":{"title":title,"body":body,"navigate":navigate,"questionFallback":n.address}})
 }
 
 /// A question rings with the inbox's own message (its buttons); an unknown
 /// session's question carries the mark.
 pub(super) fn question_payload(n: &Notice, inbox: Option<&Value>, details: bool) -> Value {
-    let mut payload = inbox.cloned().unwrap_or_else(|| notice_payload(n, details));
-    if let Some(link) = details.then(|| super::super::owner_notices::views::notice_session_link(&n.session)).flatten()
-        && inbox.is_some()
-    {
-        let title = payload["notification"]["title"].as_str().unwrap_or_default();
-        payload["notification"]["title"] = json!(if title == link.label || link.label.split_once('/').is_some_and(|(_, id)| title == id) {
-            link.label.clone()
-        } else {
-            format!("{} · {title}", link.label)
-        });
-        payload["sessionLink"] = json!(link);
-    }
+    // Without an inbox row we cannot tell whether its content is safe on the lock screen.
+    let mut payload = inbox.cloned().unwrap_or_else(|| notice_payload(n, false));
     if details && n.text.starts_with(UNKNOWN_MARK) {
         let body = payload["notification"]["body"].as_str().unwrap_or("").to_owned();
         if !body.starts_with(UNKNOWN_MARK) {

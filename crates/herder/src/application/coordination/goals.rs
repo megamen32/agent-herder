@@ -591,11 +591,14 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 tasks.extend(items.into_iter().map(|task| {
                     let mut row = task_json(&channel, topic, task, ctx.now_ms);
                     let link = |name| crate::session_link::named_session_link(&ctx.public_base, name);
-                    if let Some(link) = task.assignee.as_deref().and_then(|name| {
-                        channel.members.get(name).and_then(|member| member.session.as_deref()).and_then(link)
-                            .or_else(|| link(name))
-                    }) {
-                        row["assigneeLink"] = json!(link);
+                    if let Some(name) = task.assignee.as_deref() {
+                        let address = channel.members.get(name).and_then(|member| member.session.as_deref()).unwrap_or(name);
+                        if let Some(reference) = crate::session_link::opaque_reference(address) {
+                            row["assigneeSessionRef"] = json!(reference);
+                            row["assigneeDisplayName"] = json!(if name == address { "" } else { name });
+                        } else if let Some(link) = link(address) {
+                            row["assigneeLink"] = json!(link);
+                        }
                     }
                     with_models(&folders, row, &models, topic, task, &slots)
                 }));

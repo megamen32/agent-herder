@@ -54,3 +54,11 @@ it.each([["opencode", "ses_sample"], ["codex", "thread"], ["fast_agent", "fast"]
     }
   }
 );
+
+it("does not print an opaque assignee address if its binding could not be read", () => {
+  const now = Date.parse("2026-12-31T02:00:00Z");
+  const task = {id:"item", topic:"project", title:"Work", at:new Date(now).toISOString(),
+    state:"active", assignee:"session:opaque", assigneeDisplayName:""};
+  expect(project.view([task], [], [], [], now, "").rest[0].why).not.toContain("session:opaque");
+  expect(project.waitItems([task], [], new Set(), now)[0].who).toBe("");
+});

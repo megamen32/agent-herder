@@ -74,6 +74,16 @@ pub(super) fn push_message(row: &Value, details: bool) -> Option<(String, Value)
     // formats `asked_at` as local time when it handles the push itself.
     let mut message = json!({"kind":"question","web_push":8030,"id":id,
         "notification":{"title":title,"body":question,"navigate":url}});
+    if let Some(link) = herder::session_link::inventory_link(&row["session"]) {
+        let native_id = row["session"]["nativeSessionId"].as_str().unwrap_or_default();
+        message["notification"]["title"] = json!(if title == native_id || title == link.label {
+            link.label.clone()
+        } else {
+            format!("{} · {title}", link.label)
+        });
+        message["notification"]["navigate"] = json!(link.url);
+        message["notification"]["questionFallback"] = json!(url);
+    }
     if let Some(at) = text(&row["asked_at"]).filter(|s| s.len() <= 64 && !s.chars().any(char::is_control)) {
         message["asked_at"] = json!(at);
     }
