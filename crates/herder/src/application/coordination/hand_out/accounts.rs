@@ -270,8 +270,8 @@ impl Slots {
         Ok(slots)
     }
 
-    /// The places an item may begin at: those behind the mark of the time, else the first one, in
-    /// the owner's order, whose account does nothing for the hand-out. An urgent item needs no mark.
+    /// The places an item may begin at: those behind the mark of the time. With none the item
+    /// waits, it never goes on to a place past its mark. An urgent item needs no mark.
     pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>, urgent: bool) -> Option<Vec<Place>> {
         let open = self.open(route)?;
         let Some(pace) = self.pace.as_ref().filter(|_| !urgent) else { return Some(open) };
@@ -281,8 +281,6 @@ impl Slots {
         let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
         let behind = only(&|model| pace.begins(model, keys(&self.limits, Some(model))));
         if modelled(&behind) || !modelled(&open) { return Some(behind); }
-        let idle = only(&|model| pace.idle(model, keys(&self.limits, Some(model))));
-        if modelled(&idle) { return Some(idle); }
         self.by_member(&behind).then_some(behind)
     }
 
@@ -439,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn a_start_goes_to_the_account_behind_the_mark_and_over_it_one_at_a_time() {
+    fn a_start_goes_to_the_account_behind_the_mark_and_past_it_the_item_waits() {
         use crate::domain::limit_period::WEEK_SECONDS;
         // Half of the week has passed; an item takes 4 percent.
         let model = |account: &str, used: f64| json!({"weekLeft": 100. - used, "weekSize": 1., "weekReset": WEEK_SECONDS / 2,
@@ -454,9 +452,9 @@ mod tests {
             first
         };
         for (a, b, urgent, wanted) in [
-            (45., 60., false, vec!["p/a", "p/a", "q/b"]),
-            (60., 45., false, vec!["q/b", "q/b", "p/a"]),
-            (60., 60., false, vec!["p/a", "q/b"]),
+            (45., 60., false, vec!["p/a", "p/a"]),
+            (60., 45., false, vec!["q/b", "q/b"]),
+            (60., 60., false, vec![]),
             (60., 60., true, vec!["p/a"; 5]),
         ] {
             assert_eq!(begun(a, b, urgent), wanted, "{a} {b} {urgent}");

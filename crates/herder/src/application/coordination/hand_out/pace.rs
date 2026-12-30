@@ -1,6 +1,6 @@
 //! How many items run at once: as many as bring the week of each account to the mark of the time
-//! (owner, 30.12.2026). Behind the mark more begin, near it fewer; past it one at a time, in the
-//! owner's order. What runs counts with its measured share, because the percentages lag behind.
+//! (owner, 30.12.2026). Behind the mark more begin, near it fewer; past it none: the item waits
+//! until the mark has moved on (owner, 30.12.2026). What runs counts with its measured share, because the percentages lag behind.
 
 use crate::application::coordination::worker_models::{WorkerModels, lag, pick};
 use serde_json::Value;
@@ -61,11 +61,6 @@ impl Pace {
             Some(Share { room: Some(room), .. }) => load.percent < *room,
             Some(Share { room: None, .. }) => load.items == 0,
         }
-    }
-
-    /// Whether nothing of the hand-out runs there.
-    pub fn idle<'a>(&self, model: &str, accounts: impl Iterator<Item = &'a String>) -> bool {
-        self.load(accounts, model).items == 0
     }
 
     pub fn charge<'a>(&mut self, model: &str, accounts: impl Iterator<Item = &'a String>) {
