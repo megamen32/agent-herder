@@ -215,6 +215,7 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
+    let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
     // An item put off `until` a condition is planned like a branch: the
     // planner's answer is a decision about it, not its proof.
     if super::channel::tree::branch(channel, task) || task.until.is_some() {
@@ -227,13 +228,13 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
                 goal.note = Some(answer.result.clone());
             }
         }
-        return TaskLine { goal, assignee: Some(String::new()), ..line };
+        return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
     }
     let change = hand_out::change(task, answer);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
-    let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
-    TaskLine { size: change.size, assignee: change.assignee, trial, without_gpt, goal, ..line }
+    let due = change.due.or(line.due);
+    TaskLine { size: change.size, assignee: change.assignee, due, trial, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -428,10 +429,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     at: &ctx.at,
                     new_id: &ctx.new_id,
                 };
-                let common = if hand_out::is_hands(&me) { lessons::common(store) } else { vec![] };
+                let fitting = if hand_out::is_hands(&me) {
+                    lessons::fitting(&topic, lessons::read(&topic), &lessons::read(lessons::COMMON))
+                } else { vec![] };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
-                        let line = lessons::taken(channel, &topic, line.clone(), &common, ctx.now_ms);
+                        let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
                         let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => {
@@ -534,7 +537,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
                 let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
                     .iter().filter_map(hand_out::refusal_letter).collect();
-                let common = lessons::common(store);
+                let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
                 let mut held = Vec::new();
                 for topic in &topics {
@@ -551,8 +554,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                         folders.find(models, topic, task.cwd.as_deref())
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
+                    let fitting = lessons::fitting(topic, lessons::read(topic), &common);
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), args.follows_checks.unwrap_or(false), &common, &mut slots));
+                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), args.follows_checks.unwrap_or(false), &fitting, &mut slots));
                 }
                 return Ok(json!({"start": start, "held": held, "letters": letters}));
             }

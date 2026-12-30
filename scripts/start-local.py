@@ -58,7 +58,7 @@ def setup(bundle, local):
     owner_home = private_dir(local / 'herder-owner-home')
     authority = owner_home / 'authority'
     profile = authority / 'profile.json'
-    code_home = private_dir(local / 'codex-home')
+    code_home = Path.home() / '.codex'
     workspace = private_dir(local / 'workspace')
     if not os.path.lexists(authority):
         # Never provision fake provider credentials or substitute a dummy
@@ -88,13 +88,20 @@ def setup(bundle, local):
                  'owner':{'kind':'codex','principal':f'local-{os.geteuid()}',
                           'node':socket.gethostname(),'instance':f'local-{uuid.uuid4().hex}',
                           'executable':str(executable),'code_home':str(code_home),
-                          'cwd':str(workspace),'restrict_cwd':True}}
+                           'cwd':str(workspace),'restrict_cwd':False,
+                           'codex_metadata_inventory':True}}
         # One writer holds the install-start lock; create once, never replace.
         with profile.open('x') as stream:
             json.dump(value,stream)
     value = private_json(profile)
     if any(value.get(key)!=expected_value for key,expected_value in expected.items()) or value.get('generation')!=seed['generation']:
         fail("Existing local profile refers to a different authority; it was not changed.")
+    owner = value.get('owner', {})
+    old_code_home = str(local / 'codex-home')
+    if (owner.get('code_home') == old_code_home and owner.get('restrict_cwd') is True
+            and owner.get('codex_metadata_inventory') is not True):
+        owner.update(code_home=str(code_home), restrict_cwd=False, codex_metadata_inventory=True)
+        profile.write_text(json.dumps({**value, 'owner': owner}))
     return profile, code_home
 
 
@@ -126,6 +133,10 @@ def run(home):
                    HERDER_LEASE_DIR=str(runtime['leases']),AGENT_HERDER_AUTOPILOT_STATE_DIR=str(runtime['autopilot']),
                    AGENT_HERDER_COORDINATION_DB=str(local/'coordination.db'),
                    AGENT_HERDER_OAUTH_STATE=str(local/'oauth.json'))
+        for key in ('AGENT_HERDER_MESHD_SOCKET', 'AGENT_HERDER_MESHD_SERVICE_SOCKET',
+                    'AGENT_HERDER_MESHD_ALLOWED_PEERS', 'AGENT_HERDER_MAIL_HOME'):
+            if key in os.environ:
+                env[key] = os.environ[key]
         address=f'127.0.0.1:{port}'
         print("Single-user local mode only: local processes can act as the owner. Never expose this port.",flush=True)
         log=local/'herder-http.log'

@@ -309,7 +309,13 @@ async fn panel(production: bool, delayed: bool, crash: bool, endpoint_crash: boo
             ready.store(true, Ordering::SeqCst);
         }
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            while store.load().unwrap().phase != Phase::PanelActive {
+            // The panel is published under the journal lock: on a busy machine a held lock means "not yet".
+            loop {
+                match store.load() {
+                    Ok(journal) if journal.phase == Phase::PanelActive => break,
+                    Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => panic!("journal: {error}"),
+                    _ => {}
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }).await.expect("original process did not bind restored OpenCode");
