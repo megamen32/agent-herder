@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapters::claude::own_limit;
+use crate::application::account_names;
 use std::os::unix::process::ExitStatusExt;
 pub(super) mod owned;
 use std::{
@@ -71,8 +72,25 @@ fn publish(line: &str) -> io::Result<()> {
         let mut value = value;
         fs::create_dir_all(path.parent().unwrap())?;
         atomic(&path, &value)?;
+        let settings = signed_in().and_then(|file| fs::read(file).ok()).unwrap_or_default();
+        if let Some(mail) = owner(&serde_json::from_slice(&settings).unwrap_or_default()) {
+            account_names::remember("claude", [("claude:claude".to_owned(), mail)].into());
+        }
     }
     Ok(())
+}
+/// Where Claude Code of this turn keeps whose login it uses.
+fn signed_in() -> Option<PathBuf> {
+    let home = env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).or_else(|| env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".claude.json"))
+}
+fn owner(settings: &Value) -> Option<String> {
+    account_names::email(settings["oauthAccount"]["emailAddress"].as_str()?)
+}
+#[test]
+fn the_login_of_a_turn_names_its_owner() {
+    assert_eq!(owner(&json!({"oauthAccount":{"emailAddress":"me@mail.example"}})).as_deref(), Some("me@mail.example"));
+    assert_eq!(owner(&json!({"oauthAccount":{}})), None);
 }
 
 #[derive(Default, Debug, PartialEq)]

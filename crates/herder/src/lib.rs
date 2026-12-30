@@ -178,6 +178,7 @@ pub mod application {
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
+    pub mod account_names;
     pub mod account_use;
     pub mod limit_history;
     pub mod limit_resets;
@@ -190,6 +191,7 @@ pub mod application {
     pub mod lease_queue;
     pub mod list;
     pub mod model_quotas;
+    pub mod limit_rates;
     pub mod models;
     pub mod plan_accounts;
     pub mod plan_credentials;
