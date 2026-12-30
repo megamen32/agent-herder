@@ -1,5 +1,6 @@
 //! Experimental request-authenticated HTTP transport. No authority or listener is
 //! configured here; the embedding owner must supply both over trusted channels.
+pub mod transcription;
 #[cfg(unix)]
 pub mod authority_channel;
 pub mod fleet_api;

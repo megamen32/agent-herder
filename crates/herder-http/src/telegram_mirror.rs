@@ -4,7 +4,7 @@ mod groups;
 mod notices;
 use crate::mailbox::Owners;
 use api::{Bot, NO_TOPIC};
-use herder::application::{coordination::channel::OUTCOME_UNKNOWN, session_mirror::*};
+use herder::application::{coordination::{channel::OUTCOME_UNKNOWN, channel_store::ChannelStore}, session_mirror::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -92,6 +92,10 @@ struct Pending {
     started: bool,
     #[serde(default)]
     blocked: bool,
+    #[serde(default)]
+    transcript: Option<String>,
+    #[serde(default)]
+    transcript_echoed: bool,
 }
 struct Store {
     path: PathBuf,
@@ -132,10 +136,7 @@ impl Store {
 }
 
 pub fn spawn(owners: Owners) {
-    let Some(root) = std::env::var_os("AGENT_HERDER_CHANNEL_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|h| h.join(".local/state/agent-herder/channels")))
-    else {
+    let Some(root) = ChannelStore::from_env().map(|store| store.root().to_owned()) else {
         return;
     };
     let owners = Arc::new(owners);
@@ -225,6 +226,7 @@ where
                     .timeout(Duration::from_secs(65))
                     .build()
                     .map_err(|_| io::ErrorKind::Other)?,
+                channels: root.clone(),
             };
             let jobs = settings
                 .sessions
@@ -283,6 +285,8 @@ async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
                         message: m.clone(),
                         started: false,
                         blocked: false,
+                        transcript: None,
+                        transcript_echoed: false,
                     });
                 } else {
                     let names = s
@@ -367,10 +371,11 @@ where
                     call("session_messages", json!({"session_ref":t.session_ref,"last":20})),
                 )
                 .await;
+                let read = matches!(page, Ok(Ok(_)));
                 if let Ok(Ok(v)) = page && let Some(native) = landed(t, &v["page"], body) {
                     return Ok(Some(native));
                 }
-                if !keep_looking(begun.elapsed()) {
+                if !keep_looking(begun.elapsed(), read) {
                     return Err(reason);
                 }
             }
@@ -411,9 +416,42 @@ where
         if t.last.is_some()
             && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key && !p.blocked)
         {
+            let mut p = p;
             let m = &p.message;
             let id = m["message_id"].as_i64().unwrap();
-            let body = if t.place.private {message(&t,m)} else {groups::body(&t,m)};
+            let mut enriched = m.clone();
+            if api::has_transcription_media(m) {
+                let text = match p.transcript.clone() {
+                    Some(text) => Ok(text),
+                    None => bot.media_text(m).await.and_then(|text| text.ok_or_else(|| "Не удалось получить текст записи: попробуйте отправить её ещё раз.".to_owned())),
+                };
+                let text = match text {
+                    Ok(text) => text,
+                    Err(reason) => {
+                        store.save(|st| st.pending.retain(|item| item.id != p.id))?;
+                        let _ = bot.reply(t.place, &reason, Some(id)).await;
+                        continue;
+                    }
+                };
+                if p.transcript.is_none() {
+                    store.save(|st| {
+                        if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                            item.transcript = Some(text.clone());
+                        }
+                    })?;
+                    p.transcript = Some(text.clone());
+                }
+                enriched["transcript"] = json!(text);
+                if !p.transcript_echoed {
+                    store.save(|st| {
+                        if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                            item.transcript_echoed = true;
+                        }
+                    })?;
+                    let _ = bot.reply(t.place, &format!("Услышал: {text}"), Some(id)).await;
+                }
+            }
+            let body = if t.place.private {message(&t,&enriched)} else {groups::body(&t,&enriched)};
             let body = if body.is_empty() {"📎".to_owned()} else {body};
             let outcome = hand_over(bot, store, &t, &p, &body, call).await;
             let unknown = matches!(&outcome, Err(e) if e == OUTCOME_UNKNOWN);
@@ -449,7 +487,11 @@ where
                 }
             })?;
             if let Some(text) = notice {
-                let _ = bot.send(t.place, &text).await;
+                if api::has_transcription_media(m) {
+                    let _ = bot.reply(t.place, &text, Some(id)).await;
+                } else {
+                    let _ = bot.send(t.place, &text).await;
+                }
             } else {
                 bot.react(t.place, id, "👌").await;
             }

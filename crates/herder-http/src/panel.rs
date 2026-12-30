@@ -6,7 +6,7 @@ mod autopilot;
 mod autostart;
 pub(crate) mod busy;
 mod actions;
-mod attachments;
+pub(crate) mod attachments;
 #[cfg(test)]
 mod attachment_delivery_tests;
 mod chats;
