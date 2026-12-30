@@ -2,6 +2,7 @@
 
 use super::ask::{Target, asked};
 use super::block::{final_block, says_done};
+use super::nudge::is_nudge;
 use super::output::{is_output, is_reminder};
 
 /// At most this many blocks run for one `@run` message; the answer after the last one ends the turn.
@@ -65,12 +66,12 @@ fn origin<'a>(messages: &[Message<'a>], remembered: Option<&RememberedAsk>) -> R
     for message in &mut users {
         if is_output(message.text) {
             rounds += 1;
-        } else if !is_reminder(message.text) {
-            return asked(message.text).map(|asked| (asked.target, rounds, is_reminder(last.text))).ok_or(Next::Off);
+        } else if !is_reminder(message.text) && !is_nudge(message.text) {
+            return asked(message.text).map(|asked| (asked.target, rounds, is_reminder(last.text) || is_nudge(last.text))).ok_or(Next::Off);
         }
     }
     if let Some(ask) = remembered && messages.iter().filter(|m| m.author == Author::User).all(|m| is_output(m.text) || is_reminder(m.text)) {
-        return Ok((ask.target.clone(), ask.rounds.max(rounds), is_reminder(last.text)));
+        return Ok((ask.target.clone(), ask.rounds.max(rounds), is_reminder(last.text) || is_nudge(last.text)));
     }
     Err(Next::Incomplete)
 }

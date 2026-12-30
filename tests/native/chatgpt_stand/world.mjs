@@ -5,7 +5,8 @@
 // drop-start (the start of a turn is lost: the chat and the prompt),
 // net-error (the next page of the site does not load, once: Chrome shows its own error page),
 // lost-reply (the site takes the question and answers it, but the page's request fails: Failed to fetch),
-// drop-notice (and the bridge says that it dropped events),
+// drop-notice (and the bridge says that it dropped events), drop-output-answer (the answer to a block output, and later
+// nudges, never appears),
 // long-turn (seconds the first words of an answer take: the page's query cache has nothing of a new chat until the turn ends),
 // stale (the page's query cache no longer gets new turns), old-reads (N: after the next send into a chat, the next N reads of its
 // data, the page's own and herder's, still give the messages from before that send, as the live site did 29.12), cut / cut-half (the site cuts the stream of an answer after
@@ -227,12 +228,18 @@ async function serve(q, s) {
     const answer = { id: randomUUID(), text: reply(text) };
     log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 600), reply: answer.text.slice(0, 90) });
     chats.get(id).push({ id: m.id, role: "user", text, time: Date.now() / 1000 });
+    s.writeHead(200, { "content-type": "text/event-stream" });
+    const line = d => s.write("data: " + (typeof d === "string" ? d : JSON.stringify(d)) + "\n\n");
+    if (flag("drop-output-answer") && (text.startsWith("[Output of your block]") || text.startsWith("[No answer to the message above."))) {
+      line({ type: "resume_conversation_token", conversation_id: id });
+      line({ type: "input_message", input_message: { id: m.id }, conversation_id: id });
+      line("[DONE]");
+      return s.end();
+    }
     if (flag("lost-reply")) {
       chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });
       return q.socket.end(BROKEN);
     }
-    s.writeHead(200, { "content-type": "text/event-stream" });
-    const line = d => s.write("data: " + (typeof d === "string" ? d : JSON.stringify(d)) + "\n\n");
     line({ type: "resume_conversation_token", conversation_id: id });
     line({ type: "input_message", input_message: { id: m.id }, conversation_id: id });
     const message = { id: answer.id, author: { role: "assistant" }, channel: "final", status: "in_progress", end_turn: null, content: { content_type: "text", parts: [""] } };
