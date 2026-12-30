@@ -14,9 +14,19 @@ const SCHEMA = {
   },
 };
 
-const interval = 3 * 60000;
+const ROUTER_SCHEMA = {
+  type: "object",
+  required: ["kind", "reason"],
+  properties: { kind: { type: "string", minLength: 1 }, reason: { type: "string", minLength: 1 } },
+};
 
-type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string };
+const interval = 3 * 60000;
+// Queued checks are waited for up to a day, read twice as seldom each time, at least once an hour.
+const longestWait = 24 * 3600000;
+const rarest = 3600000;
+
+// `last`: the deadline has come, this read decides; nothing waits or repairs after it.
+type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string; last?: boolean };
 
 type Seen =
   | { kind: "woke"; nowMs: number }
@@ -31,19 +41,20 @@ type Move =
   | { move: "finish"; outcome: string; result: string };
 
 const finish = (base: string, note: string, outcome = "done"): Move => ({ move: "finish", outcome, result: `${base}${note}` });
+const neverFinished = "the checks never finished: still pending after 24 hours";
 
 // Pure: what a follower does next after the clock moved, a check read or the
 // worker's repair. followChecks below only runs the returned action.
 export function advance(f: Follower, seen: Seen): Move {
   if (seen.kind === "woke") {
-    if (seen.nowMs >= f.deadlineMs) return finish(f.base, "checks were not followed: 90 minutes elapsed");
-    return { move: "read", next: f };
+    return { move: "read", next: seen.nowMs >= f.deadlineMs ? { ...f, last: true } : f };
   }
   if (seen.kind === "repaired") {
     if (seen.outcome !== "done") return { move: "finish", outcome: seen.outcome, result: seen.result };
     return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: interval } };
   }
   if ("error" in seen) {
+    if (f.last) return finish(f.base, neverFinished, "not_done");
     const errors = f.errors + 1;
     if (errors === 3) return finish(f.base, `checks were not followed: ${seen.error}`);
     return { move: "sleep", next: { ...f, errors, delayMs: interval } };
@@ -53,16 +64,19 @@ export function advance(f: Follower, seen: Seen): Move {
   if (state === "MERGED") return finish(f.base, "all checks green");
   if (seen.pull.conflict === true) {
     const decision = `The PR conflicts with ${seen.pull.base}: merge origin/${seen.pull.base} into the branch, keep both sides, push`;
-    if (f.repairs === 2) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
+    if (f.repairs === 2 || f.last) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
     return { move: "repair", note: decision, next: { ...f, errors: 0 } };
+  }
+  if (f.last && (seen.pull.conflict == null || checks.pending.length || (!checks.passed && !checks.failed.length))) {
+    return finish(f.base, neverFinished, "not_done");
   }
   if (seen.pull.conflict == null) return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
   if (checks.pending.length || (!checks.passed && !checks.failed.length)) {
-    return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
+    return { move: "sleep", next: { ...f, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, rarest) } };
   }
   if (!checks.failed.length) return finish(f.base, "all checks green");
   const decision = checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`).join("\n");
-  if (f.repairs === 2) return finish(f.base, `Failed checks:\n${decision}`, "not_done");
+  if (f.repairs === 2 || f.last) return finish(f.base, `Failed checks:\n${decision}`, "not_done");
   return { move: "repair", note: decision, next: { ...f, errors: 0 } };
 }
 
@@ -80,7 +94,7 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
   const pr = answer.pr;
   const minute = 60000;
   const started = await now();
-  let follower: Follower = { deadlineMs: started + 90 * minute, delayMs: 5 * minute, errors: 0, repairs: 0, base: `${answer.result}\n${pr}\n` };
+  let follower: Follower = { deadlineMs: started + longestWait, delayMs: 5 * minute, errors: 0, repairs: 0, base: `${answer.result}\n${pr}\n` };
   for (;;) {
     const remaining = follower.deadlineMs - await now();
     if (remaining > 0) await sleep(Math.min(follower.delayMs, remaining));
@@ -104,6 +118,18 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
   }
 }
 
+// Pure: the nonce of a letter to a member, at most 128 bytes for any item id. The mailbox
+// keeps nonces per writer, so the writer is not in it. A long or non-ASCII id keeps an
+// ASCII start and a hash of the whole id, so two ids with one start differ.
+export function letterNonce(id: string, givenMs: number, suffix: string): string {
+  const tail = `-${givenMs}${suffix ? `-${suffix}` : ""}`;
+  if (/^[\x21-\x7e]*$/.test(id) && id.length + tail.length <= 128) return `${id}${tail}`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < id.length; i++) hash = Math.imul(hash ^ id.charCodeAt(i), 0x01000193) >>> 0;
+  const mark = `~${hash.toString(16).padStart(8, "0")}`;
+  return `${id.replace(/[^\x21-\x7e]/g, "_").slice(0, 128 - tail.length - mark.length)}${mark}${tail}`;
+}
+
 type Part = { members: string[] } | { models: any[] };
 
 // The route in parts: a place of members of the mail alone, all models from the first one on together, so that a
@@ -125,6 +151,37 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const item = { topic, me: start.me, id: start.id };
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
+    let route = start.route;
+    if (start.router) {
+      try {
+        const judged = await ask<any>(start.router.prompt, {
+          route: start.router.models.map((place: any) => ({ ...place, cwd: start.folder, retries: 0 })),
+          schema: ROUTER_SCHEMA,
+          maxMs: 90000,
+          questions: false,
+        });
+        const saved = await call("goal_set", {
+          ...item,
+          state: "active",
+          assignee: start.me,
+          kindAnswer: `${judged.kind}: ${judged.reason}`,
+          kindBy: start.router.by,
+        });
+        const judgedRoute = saved.task?.route;
+        if (typeof saved.task?.kind !== "string" || !Array.isArray(judgedRoute)) {
+          await log(`router: ${start.id}: unknown kind; using usual route`);
+        } else {
+          const same = (a: any, b: any) => a.instance === b.instance && a.model === b.model && JSON.stringify(a.members) === JSON.stringify(b.members);
+          route = judgedRoute.filter((place: any) => start.route.some((original: any) => same(original, place)));
+          if (!route.length) {
+            await call("goal_set", { ...item, state: "open", assignee: "", note: "Router kind has no free place; the next pass tries again." });
+            return { id: start.id, outcome: "open" };
+          }
+        }
+      } catch (error) {
+        await log(`router: ${start.id}: ${String(error).slice(0, 180)}; using usual route`);
+      }
+    }
     let asked = 0;
     const run = (prompt: string, places: any[]) => {
       asked += 1;
@@ -146,15 +203,14 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       // Written in the member's name, so that herder sends no letter of its own: the one below is the only one.
       await call("goal_set", { topic, me: member, id: start.id, state: "open", assignee: member });
       const givenMs = await now();
-      const nonce = `${start.me}-${start.id}-${givenMs}`;
       let reminded = false;
-      const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: chosen.letter, nonce });
+      const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: chosen.letter, nonce: letterNonce(start.id, givenMs, "") });
       const watch = { topic, id: start.id, member, givenMs, letterTopic: chosen.pick.topic, letterSeq: sent.post?.seq, takeMs: args.takeMs, quietMs: args.quietMs };
       for (;;) {
         await sleep(args.lookMs ?? 60000);
         const seen = (await call("goal_list", { watch: { ...watch, reminded } })).watch;
         if (seen.step === "remind") {
-          await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: seen.text, nonce: `${nonce}-remind` });
+          await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: seen.text, nonce: letterNonce(start.id, givenMs, "remind") });
           reminded = true;
           continue;
         }
@@ -162,19 +218,22 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (seen.step === "gone") return { gone: true };
         await call("goal_set", { ...item, state: "active", assignee: start.me, note: seen.note });
         if (seen.step === "done") return { outcome: "done", result: seen.note, pr: seen.pr, member };
-        await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "log", text: seen.late, nonce: `${nonce}-late` });
+        await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "log", text: seen.late, nonce: letterNonce(start.id, givenMs, "late") });
         return { back: true, note: seen.note };
       }
     };
     let answer: any;
     let prompt = start.prompt;
-    try {
-      const all = parts(start.route);
+    // A GPT `cyber_policy` refusal: the item goes at once to the places that are not GPT (`start.away`),
+    // and herder keeps the mark, so no later start, repair or GPT account is asked again.
+    let refused = false;
+    const walk = async (route: any[]) => {
+      const all = parts(route);
       for (let n = 0; n < all.length && !answer; n++) {
         const part = all[n];
         if ("members" in part) {
           const said = await give(part.members, prompt);
-          if (said.gone) return { id: start.id, outcome: "gone" };
+          if (said.gone) return "gone";
           if (said.back) { prompt += `\n\nA member of the mail had this item before you: ${said.note}`; continue; }
           answer = said;
           // One repair goes to the same member by the same way, the next ones to the models after it.
@@ -195,13 +254,28 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, text => run(text, part.models));
         }
       }
+    };
+    try {
+      try {
+        if (await walk(route) === "gone") return { id: start.id, outcome: "gone" };
+      } catch (error) {
+        if (refused || !/cyber_policy/i.test(String(error))) throw error;
+        refused = true;
+        answer = undefined;
+        const said = String(error).slice(0, 600);
+        prompt += `\n\nA GPT model refused this item (cyber_policy); it is not asked on GPT again: ${said}`;
+        const away = start.away ?? [];
+        if (away.length && await walk(away) === "gone") return { id: start.id, outcome: "gone" };
+        if (!away.length) answer = { outcome: "refused", result: `GPT refused it (cyber_policy) and no model that is not GPT has a place; it waits: ${said}` };
+      }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
       answer = { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
     }
-    await call("goal_set", { ...item, answer: { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1) } });
+    const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}) };
+    await call("goal_set", { ...item, answer: told });
     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
