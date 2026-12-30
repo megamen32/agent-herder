@@ -1,8 +1,8 @@
 //! The native answer stream belongs to the same detached worker as the turn.
 //! Only one actor owns CLI stdin; typed IPC requests and native stdout are
 //! handled sequentially, and no user form is answered by generic text.
-use super::idle::{OutputPulse, supervise_until};
-use super::{CliExit, IdleLimit, Outcome, ended, event, observe_frame, only_lost_jobs};
+use super::idle::{supervise_until, OutputPulse};
+use super::{ended, event, observe_frame, only_lost_jobs, CliExit, IdleLimit, Outcome};
 use crate::adapters::claude::{
     native_questions::MAX_STREAM_FRAME,
     native_stream::{NativeStream, StreamEvent},
@@ -15,13 +15,14 @@ use std::{
     process::{Child, ChildStdout},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc,
+        mpsc, OnceLock,
     },
     thread,
     time::{Duration, Instant},
 };
 const MAX_FRAME: u64 = MAX_STREAM_FRAME as u64;
 const POLL: Duration = Duration::from_millis(50);
+const POST_RESULT_DRAIN: Duration = Duration::from_secs(60);
 
 pub(super) fn drive(
     mut child: Child,
@@ -67,15 +68,21 @@ pub(super) fn drive(
     let limit = IdleLimit::configured();
     let waiting_for_owner = AtomicBool::new(false);
     let cancel = AtomicBool::new(false);
+    let terminal_at = OnceLock::<Instant>::new();
+    let drain_expired = || {
+        terminal_at
+            .get()
+            .is_some_and(|at| at.elapsed() >= POST_RESULT_DRAIN)
+    };
     thread::scope(|threads| {
         // Supervise independently so a CLI that stops reading its input
         // cannot block timeout/stop handling in the native stream actor.
         let watch = threads.spawn(|| {
             supervise_until(
                 &mut child,
-                || stop.exists() || cancel.load(Relaxed),
+                || stop.exists() || cancel.load(Relaxed) || drain_expired(),
                 limit,
-                || pulse.take() || waiting_for_owner.load(Relaxed),
+                || pulse.take() || waiting_for_owner.load(Relaxed) || terminal_at.get().is_some(),
             )
         });
         let outcome = (|| -> io::Result<Outcome> {
@@ -160,6 +167,7 @@ pub(super) fn drive(
                             && !only_lost_jobs(&result, &value)
                         {
                             native.close();
+                            let _ = terminal_at.set(Instant::now());
                             waiting_for_owner.store(false, Relaxed);
                             terminal = true;
                         }
@@ -181,6 +189,8 @@ pub(super) fn drive(
             CliExit::Idle => Ok(limit.failure()),
             CliExit::Exited(status) => outcome.map(|result| ended(result, status)),
             CliExit::Stopped if stop.exists() => Ok(Outcome::Stopped),
+            // A valid terminal frame remains authoritative if only exit hooks hung.
+            CliExit::Stopped if drain_expired() => outcome,
             CliExit::Stopped => outcome.map(|result| match result {
                 Outcome::Answer(_) => Outcome::Unknown,
                 other => other,

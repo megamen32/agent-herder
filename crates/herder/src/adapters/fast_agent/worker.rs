@@ -12,6 +12,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "worker/activity.rs"]
+mod activity;
+
 pub const HARNESS: &str = "fast-agent";
 
 pub fn runner_args(args: &[String]) -> bool {
@@ -233,6 +236,7 @@ fn execute(
     if let Some(id) = previous {
         cmd.args(["--resume", id]);
     }
+    let started = chrono::Utc::now();
     let mut child = cmd
         .process_group(0)
         .stdin(Stdio::null())
@@ -242,6 +246,7 @@ fn execute(
     record_process(dir, row, &mut child)?;
     let limit = IdleLimit::configured();
     let mut previous_output = None;
+    let mut session_activity = activity::SessionActivity::new(&home, child.id(), started);
     let exit = supervise(&mut child, &stop, limit, || {
         let stamp = |meta: io::Result<fs::Metadata>| {
             meta.ok().map(|m| (m.len(), m.modified().ok()))
@@ -251,7 +256,9 @@ fn execute(
             stamp(stderr.metadata()),
             stamp(fs::metadata(&trajectory)),
         );
-        previous_output.replace(current) != Some(current)
+        let output_changed = previous_output.replace(current) != Some(current);
+        let session_changed = session_activity.poll();
+        output_changed || session_changed
     })?;
     let trace = load(&trajectory).unwrap_or_default();
     let _ = fs::remove_file(trajectory);
