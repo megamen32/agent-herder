@@ -67,6 +67,18 @@ fn array_permission(root: &CstRootNode, name: &str) -> Result<Option<bool>, Edit
     Ok(decision)
 }
 
+fn parse(text: &str) -> Result<CstRootNode, EditError> {
+    let options = ParseOptions {
+        allow_loose_object_property_names: false,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        ..ParseOptions::default()
+    };
+    CstRootNode::parse(text, &options).map_err(|_| EditError::Unreadable)
+}
+
 /// Whether OpenCode's effective permission denies loading this skill.
 pub fn skill_denied(text: &str, name: &str) -> Result<bool, EditError> {
     let root = parse(text)?;
@@ -253,15 +265,7 @@ pub fn edit_switched(
     edit: Edit,
     switch: Switch,
 ) -> Result<Option<String>, EditError> {
-    let options = ParseOptions {
-        allow_loose_object_property_names: false,
-        allow_missing_commas: false,
-        allow_single_quoted_strings: false,
-        allow_hexadecimal_numbers: false,
-        allow_unary_plus_numbers: false,
-        ..ParseOptions::default()
-    };
-    let root = CstRootNode::parse(text, &options).map_err(|_| EditError::Unreadable)?;
+    let root = parse(text)?;
     let object = root.object_value_or_create().ok_or(EditError::Unreadable)?;
     let found = find(&object, name);
     match (edit, found) {

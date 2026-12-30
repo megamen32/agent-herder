@@ -109,7 +109,7 @@ pub fn rows(
             }
             rows.push(Extension {
                 kind: ExtensionKind::Skill,
-                name: name.into_owned(),
+                name: name.to_string(),
                 scope,
                 status: if seen.text.as_deref().is_some_and(|text| {
                     codex_toml::skill_disabled(text, name.as_ref()).unwrap_or(false)

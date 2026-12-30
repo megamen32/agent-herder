@@ -124,7 +124,11 @@ impl Source<'_> {
                 })
                     .await
                 {
-                    Ok(values) => values.into_iter().map(Ok).collect(),
+                    Ok(Value::Array(values)) => values.into_iter().map(Ok).collect(),
+                    Ok(_) => changes
+                        .iter()
+                        .map(|_| Err(Refusal::nothing_changed("source_unavailable")))
+                        .collect(),
                     Err(code) => changes
                         .iter()
                         .map(|_| Err(Refusal::nothing_changed(code)))
