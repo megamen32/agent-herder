@@ -23,14 +23,25 @@ pub fn plain<'a>(models: &'a WorkerModels, provider: &str) -> Option<&'a str> {
 pub(super) fn named<'a>(models: &WorkerModels, model: &'a str) -> Option<&'a str> {
     let mut parts = model.splitn(3, '/');
     let (provider, alias, _) = (parts.next()?, parts.next()?, parts.next()?);
-    models.accounts.get(alias)?.contains_key(provider).then_some(alias)
+    let account = models.accounts.get(alias)?;
+    (account.contains_key(provider)
+        || models.account_providers.get(alias).is_some_and(|providers| providers.values().any(|id| id == provider)))
+        .then_some(alias)
 }
 
 /// The same model on another account, if that account has it under an own id.
 fn on(models: &WorkerModels, alias: &str, model: &str) -> Option<String> {
     let (provider, id) = model.split_once('/')?;
-    (models.accounts.get(alias)?.contains_key(provider) && plain(models, provider) != Some(alias) && named(models, model).is_none())
-        .then(|| format!("{provider}/{alias}/{id}"))
+    if !models.accounts.get(alias)?.contains_key(provider)
+        || plain(models, provider) == Some(alias)
+        || named(models, model).is_some()
+    {
+        return None;
+    }
+    if let Some(target) = models.account_providers.get(alias).and_then(|providers| providers.get(provider)) {
+        return Some(format!("{target}/{alias}/{id}"));
+    }
+    Some(format!("{provider}/{alias}/{id}"))
 }
 
 /// The other accounts of a model with their ids.
@@ -102,6 +113,19 @@ mod tests {
         for (model, expected) in [("pool/main/g", Some("main")), ("pool/g", None), ("other/main/g", None), ("pool/x/g", None)] {
             assert_eq!(named(&set, model), expected, "{model}");
         }
+    }
+
+    #[test]
+    fn an_account_can_use_its_own_opencode_provider_key() {
+        let set = tidy(serde_json::from_value(json!({
+            "accounts": {"zai": {"zai-coding-plan": "zai-coding-plan"}, "zhipu": {"zai-coding-plan": "zhipuai-coding-plan"}},
+            "accountProviders": {"zai": {"zai-coding-plan": "zai-coding-plan"}, "zhipu": {"zai-coding-plan": "zhipuai-coding-plan"}},
+            "accountPlaces": {"glm/zai": ["oc/zai-coding-plan"], "glm/zhipu": ["oc/zai-coding-plan"]},
+            "places": {"G": {"instance": "oc", "model": "zai-coding-plan/glm-5.3-flash"}}
+        })).unwrap());
+        assert_eq!(others(&set, "zai-coding-plan/glm-5.3-flash").collect::<Vec<_>>(),
+            [("zhipu", "zhipuai-coding-plan/zhipu/glm-5.3-flash".to_owned())]);
+        assert_eq!(named(&set, "zhipuai-coding-plan/zhipu/glm-5.3-flash"), Some("zhipu"));
     }
 
     #[test]

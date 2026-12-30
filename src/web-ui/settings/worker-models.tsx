@@ -15,6 +15,7 @@ type Project = { sizes: Lists; folder?: string; handOut?: boolean; planner?: boo
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
+  accountProviders?: Record<string, Record<string, string>>;
   accountPlaces?: Record<string, string[]>;
   accountParallel?: Record<string, number>;
   sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean;
@@ -277,7 +278,10 @@ export function Editor(props: Props) {
   const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
   const all = { ...knownProjects, ...projects };
-  const accounts = accountRows(props.limits, Object.keys(models.accountParallel ?? {}));
+  const accounts = accountRows(props.limits, [
+    ...Object.keys(models.accountParallel ?? {}),
+    ...Object.keys(models.accounts ?? {}),
+  ]);
   return <>
     <Cards {...props} />
     {accounts.length > 0 && <section className="card">

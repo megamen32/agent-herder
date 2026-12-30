@@ -44,6 +44,27 @@ fn pins_and_prices_follow_model_id() {
 }
 
 #[test]
+fn a_distinct_provider_key_keeps_its_named_account_in_quota_reads() {
+    let routes = Routes::with_config(json!({"providers": {
+        "zhipuai-coding-plan": {"models": {
+            "zhipu/glm-5.3-flash": {"modelID": "zhipuai-coding-plan/glm-5.3-flash"}
+        }}
+    }}));
+    let plan = json!({"provider":"glm","accounts":[
+        {"backend_id":"zhipu","plan_type":"Pro","windows":[{"window":"weekly","used_percent":10}]},
+        {"backend_id":"other","plan_type":"Pro","windows":[{"window":"weekly","used_percent":20}]}
+    ]});
+    let settings: WorkerModels = serde_json::from_value(json!({
+        "accounts": {"zhipu": {"zai-coding-plan": "zhipuai-coding-plan"}},
+        "accountProviders": {"zhipu": {"zai-coding-plan": "zhipuai-coding-plan"}},
+        "accountPlans": {"zhipu": "pro"}
+    })).unwrap();
+    let selected = routes.reachable(&plan, "zhipuai-coding-plan/zhipu/glm-5.3-flash", &BTreeMap::new(), &settings);
+    assert_eq!(selected["accounts"][0]["backend_id"], "zhipu");
+    assert_eq!(selected["accounts"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn effort_follows_the_model_settings_and_its_variant() {
     let config = json!({"providers":{"opencodex":{"models":{
         "gpt-6-luna":{"modelID":"main/gpt-6-luna","settings":{"reasoningEffort":"medium"}},
@@ -187,7 +208,13 @@ impl Routes {
         let pinned = settings
             .accounts
             .iter()
-            .find(|(_, map)| !prefix.is_empty() && map.get(base) == Some(&prefix))
+            .find(|(alias, map)| {
+                !prefix.is_empty()
+                    && (map.get(base) == Some(&prefix)
+                        || settings.account_providers.get(*alias).is_some_and(|providers| {
+                            providers.values().any(|target| target == &prefix)
+                        }))
+            })
             .and_then(|(alias, _)| Some((alias, settings.account_plans.get(alias)?.as_str())))
             .filter(|(_, plan)| !plan.is_empty());
         let mut result = plan.clone();

@@ -104,8 +104,9 @@ pub fn takes(models: &WorkerModels, topic: &str, instance: &str, model: Option<&
 /// Whether the project refuses this model id on an instance that serves its provider.
 pub fn refused_model(models: &WorkerModels, topic: &str, model: &str) -> bool {
     let provider = model.split('/').next();
+    let named = pick::named(models, model).is_some();
     models.account_places.values().flatten().filter_map(|place| place.split_once('/'))
-        .filter(|(_, start)| start.split('/').next() == provider)
+        .filter(|(_, start)| named || start.split('/').next() == provider)
         .any(|(instance, _)| !takes(models, topic, instance, Some(model)))
 }
 
