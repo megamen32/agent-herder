@@ -28,6 +28,9 @@ test.each([
   ["a fresh conflict", { mergeable: "CONFLICTING", updatedMs: time - 60000 }, "settling"],
   ["a red check", { checks: [green, red] }, "red"],
   ["a running check beside a red one", { checks: [red, { ...green, state: "QUEUED" }] }, "checks are running"],
+  ["checks that somebody cancelled two hours ago", { checks: [green, { ...red, state: "CANCELLED" }] }, "its checks were cancelled"],
+  ["cancelled and nobody came back for it", { committedMs: time - 5 * hour, updatedMs: time - 4 * hour, checkedMs: time - 4 * hour, checks: [{ ...red, state: "CANCELLED" }] }, "red"],
+  ["a real failure beside a cancelled one", { checks: [red, { ...red, state: "CANCELLED" }] }, "red"],
   ["everything skipped", { checks: [] }, "no checks"],
   ["only the review bot is content", { checks: [{ ...green, app: "status" }] }, "no checks"],
   ["GitHub does not know about conflicts yet", { mergeable: "UNKNOWN" }, "GitHub is still counting"],
@@ -56,6 +59,8 @@ test("only a line that begins with the ban counts", () => {
 test.each([
   ["red: run it again for free first", broken, [], {}, {}, "rerun"],
   ["still red after the rerun", broken, [], {}, { "megamen32/App#9@abc": 1 }, "repair"],
+  ["cancelled: a run costs nothing", { ...pull, checks: [{ ...red, state: "CANCELLED" }] }, [], {}, {}, "rerun"],
+  ["cancelled again: there is nothing to repair", { ...pull, checks: [{ ...red, state: "CANCELLED" }] }, [], {}, { "megamen32/App#9@abc": 1 }, "leave"],
   ["a conflict needs no rerun", conflict, [], {}, {}, "repair"],
   ["somebody is at it", conflict, [{ id: "pr-app-9", state: "active" }], {}, {}, "leave"],
   ["its worker was lost just now and may still be at it", conflict, [{ id: "pr-app-9", state: "blocked", at: new Date(time - hour).toISOString() }], {}, {}, "leave"],

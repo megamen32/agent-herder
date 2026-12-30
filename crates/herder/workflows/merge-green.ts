@@ -16,6 +16,7 @@ const topic = "ci-repair", me = "merge-green", owner = "megamen32";
 const offByDefault = ["ServersAdministartion", "bezhands", "gptadmin", "mesh-core"].map(name => `${owner}/${name}`);
 const minute = 60000, day = 1440 * minute;
 const settle = 5 * minute;   // reviewers answer a few minutes after the checks; the second look comes 5 later
+const stopped = 180 * minute; // checks are cancelled on purpose, to make room: they begin again only when nobody came back
 const quiet = 60 * minute;   // whoever opened it may be repairing it
 const stale = day;           // checks older than this are run again on top of the present base
 const old = 3 * day;         // older heads are sorted by somebody who reads them
@@ -46,6 +47,8 @@ const last = (name: string) => name.split(" / ").at(-1)!;
 export const inherited = (red: string[], base: string[]) => red.length > 0 && red.every(name => base.some(one => last(one) === last(name)));
 const going = ["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"];
 export const failed = (p: Pull) => p.checks.filter(check => bad.includes(check.state));
+// Pure: nothing failed, the checks were only stopped (30.12: a repair began on a PR whose checks a batch had replaced).
+const cut = (p: Pull) => failed(p).length > 0 && failed(p).every(check => check.state === "CANCELLED");
 
 const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].join("\n")) || p.labels.some(label => /\bhold\b/i.test(label));
 
@@ -68,6 +71,7 @@ export function look(p: Pull, all: Pull[], off: string[], time: number): "ready"
   const patience = members(p).length ? settle : quiet; // nobody repairs a batch by hand
   if (p.mergeable === "CONFLICTING") return since < patience ? "settling" : "conflict";
   if (p.checks.some(check => going.includes(check.state))) return "checks are running";
+  if (cut(p) && !members(p).length && since < stopped) return "its checks were cancelled";
   if (failed(p).length) return since < patience ? "settling" : "red";
   // A review bot's own status is no test, and neither is a run that skipped everything.
   if (!p.checks.some(check => check.app === "github-actions" && check.state === "SUCCESS")) return "no checks";
@@ -116,6 +120,7 @@ export function repairStep(p: Pull, items: Item[], tries: Counts, reruns: Counts
   const lost = item?.state === "blocked" && time - Date.parse(item.at ?? "") > 2 * 3600000;
   if (item && !lost && !["done", "cancelled"].includes(item.state)) return "leave";
   if (p.mergeable !== "CONFLICTING" && failed(p).some(check => check.run) && !reruns[`${keyOf(p)}@${p.head}`]) return "rerun";
+  if (p.mergeable !== "CONFLICTING" && cut(p)) return "leave";
   if ((tries[keyOf(p)] ?? 0) < 2) return "repair";
   return items.some(known => known.id === `${id}-stuck`) ? "leave" : "stuck";
 }
