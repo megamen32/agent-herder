@@ -34,7 +34,7 @@ real /health endpoint and displays the loopback address. With no provider instal
 still starts the Herder core: the shared list, mail, workflows and web pages remain
 available, and the provider is shown as `not_installed`. Install one harness you use
 (Codex, OpenCode, Claude, or an AHAP adapter) rather than installing all of them.
-Keep the terminal open; Ctrl-C stops only this cabinet. Local processes on this machine
+To select a non-Codex CLI, set `AGENT_HERDER_HARNESS` to its command name; set `AGENT_HERDER_HARNESS_EXECUTABLE` when it is not on `PATH`. Keep the terminal open; Ctrl-C stops only this cabinet. Local processes on this machine
 can act as the owner; do not expose this port or use this mode on a shared host. Re-run
 to update; existing profile/state are preserved, and a running cabinet is not restarted.
 For the stable release channel, see [release channels](docs/release-channels.md).

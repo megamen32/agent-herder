@@ -20,6 +20,47 @@ def fail(message):
     raise RuntimeError(message)
 
 
+def _resolved_executable(value):
+    if not value:
+        return None
+    try:
+        candidate = Path(value).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def select_harness(environ, lookup, resolve):
+    """Purely choose the requested provider; absence never blocks Herder core.
+
+    ``AGENT_HERDER_HARNESS`` is an optional command name.  An explicit
+    executable is useful for providers whose command is not on PATH.  The
+    legacy Codex variable remains supported for existing local profiles.
+    """
+    requested = environ.get('AGENT_HERDER_HARNESS', '').strip()
+    if requested == 'none':
+        return 'none', None
+    if not requested:
+        explicit = environ.get('AGENT_HERDER_CODEX_EXECUTABLE')
+        executable = resolve(explicit) if explicit else resolve(lookup('codex'))
+        return ('codex', executable) if executable else ('none', None)
+    explicit = environ.get('AGENT_HERDER_HARNESS_EXECUTABLE')
+    if not explicit and requested == 'codex':
+        explicit = environ.get('AGENT_HERDER_CODEX_EXECUTABLE')
+    executable = resolve(explicit) if explicit else resolve(lookup(requested))
+    return requested, executable
+
+
+def harness_status(kind, executable):
+    if kind == 'none':
+        return 'No harness installed; Herder core, coordination, workflows and pages are ready.'
+    if executable is None:
+        return f'Harness {kind} is not available; Herder core, coordination, workflows and pages are ready.'
+    return f'Harness {kind} selected; Herder core, coordination, workflows and pages are ready.'
+
+
 def trusted_dir(path):
     if path.resolve() != path or not path.is_dir():
         fail(f"Not a canonical directory: {path}")
@@ -61,16 +102,15 @@ def setup(bundle, local):
     if any(seed.get(key)!=value or not Path(value).is_file() or Path(value).is_symlink()
            for key,value in expected.items()) or not isinstance(seed.get('generation'),str) or not seed['generation']:
         fail("Incomplete owner authority. Its files were preserved; inspect before retrying.")
+    selected = select_harness(os.environ, shutil.which, _resolved_executable)
+    kind, executable = selected
+    # "none" is a core-only owner: it has the authority, coordination,
+    # workflow store and web cabinet, but no provider adapter. /bin/false
+    # is only a schema placeholder and is never launched as a harness. A
+    # requested but broken provider gets the same non-fatal placeholder and is
+    # reported as unavailable by the running cabinet.
+    executable = executable or Path('/bin/false')
     if not os.path.lexists(profile):
-        codex = os.environ.get('AGENT_HERDER_CODEX_EXECUTABLE') or shutil.which('codex')
-        if codex:
-            codex = Path(codex).resolve(strict=True)
-            if not codex.is_file() or not os.access(codex, os.X_OK):
-                fail("The selected Codex executable is unavailable.")
-        # "none" is a core-only owner: it has the authority, coordination,
-        # workflow store and web cabinet, but no provider adapter. /bin/false
-        # is only a schema placeholder and is never launched as a harness.
-        kind, executable = ('codex', codex) if codex else ('none', Path('/bin/false'))
         value = {**expected,'generation':seed['generation'],
                  'owner':{'kind':kind,'principal':f'local-{os.geteuid()}',
                           'node':socket.gethostname(),'instance':f'local-{uuid.uuid4().hex}',
@@ -151,10 +191,10 @@ def run(home):
                         fail(f"Cabinet did not become healthy. See {log}; the authority was preserved.")
                 print(f'Healthy local cabinet: http://{address}/',flush=True)
                 owner = private_json(profile).get('owner', {})
-                if owner.get('kind') == 'codex':
+                selected = None if owner.get('executable') == '/bin/false' else Path(owner.get('executable', ''))
+                if owner.get('kind') == 'codex' and selected is not None:
                     print(f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(code_home))} codex login',flush=True)
-                else:
-                    print('No harness installed; Herder core, coordination, workflows and pages are ready.',flush=True)
+                print(harness_status(owner.get('kind', 'none'), selected),flush=True)
                 print('Keep this terminal open; Ctrl-C stops this cabinet. Updates never stop active sessions.',flush=True)
                 return process.wait()
             finally:

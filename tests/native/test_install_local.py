@@ -1,4 +1,5 @@
 """One-command native startup over fake release and local HTTP, never a real harness."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,14 @@ import tempfile
 import time
 import unittest
 import urllib.request
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'scripts'))
 import release_channel as release
+_start_local_spec = importlib.util.spec_from_file_location('start_local', ROOT/'scripts/start-local.py')
+start_local = importlib.util.module_from_spec(_start_local_spec)
+_start_local_spec.loader.exec_module(start_local)
 
 
 @unittest.skipUnless(sys.platform=='linux' and os.uname().machine=='x86_64','Linux package')
@@ -101,6 +106,58 @@ server.serve_forever()
                 self.assertNotEqual(blocked.returncode,0)
                 self.assertNotIn('Healthy local cabinet:',blocked.stdout)
                 self.assertEqual(other.getsockname()[1],port)
+
+
+    def test_harness_selection_is_independent_for_each_provider(self):
+        fake = Path('/bin/true').resolve()
+        for kind in ('codex', 'opencode', 'claude', 'zcode', 'chatgpt', 'zai'):
+            with self.subTest(kind=kind):
+                selected = start_local.select_harness(
+                    {'AGENT_HERDER_HARNESS': kind,
+                     'AGENT_HERDER_HARNESS_EXECUTABLE': str(fake)},
+                    lambda _: None, lambda _: fake)
+                self.assertEqual(selected, (kind, fake))
+        self.assertEqual(
+            start_local.select_harness({'PATH': '/usr/bin:/bin'}, lambda _: None, lambda _: None),
+            ('none', None))
+        self.assertEqual(
+            start_local.select_harness(
+                {'AGENT_HERDER_HARNESS': 'opencode',
+                 'AGENT_HERDER_HARNESS_EXECUTABLE': '/missing/provider'},
+                lambda _: None, lambda _: None),
+            ('opencode', None))
+        self.assertIn('not available', start_local.harness_status('opencode', None))
+
+    def test_clean_profile_accepts_one_selected_harness_at_a_time(self):
+        with tempfile.TemporaryDirectory(prefix='herder-one-harness-', dir=Path.home()) as tmp:
+            root = Path(tmp)
+            bundle = root / 'bundle'
+            bootstrap = bundle / 'bin' / 'ahap-owner-bootstrap'
+            bootstrap.parent.mkdir(parents=True)
+            bootstrap.write_text("""#!/usr/bin/env python3
+import json,pathlib,sys
+authority=pathlib.Path(sys.argv[1])/'authority';authority.mkdir()
+for name in ('state.db','gate'): (authority/name).write_text('fixture')
+seed={'database':str(authority/'state.db'),'gate':str(authority/'gate'),'generation':'fixture'}
+(authority/'seed.json').write_text(json.dumps(seed))
+""")
+            bootstrap.chmod(0o700)
+            fake = Path('/bin/true').resolve()
+            for kind in ('codex', 'opencode', 'claude', 'zcode', 'chatgpt', 'zai'):
+                with self.subTest(kind=kind):
+                    local = root / kind
+                    local.mkdir(mode=0o700)
+                    with patch.dict(os.environ, {
+                        'AGENT_HERDER_HARNESS': kind,
+                        'AGENT_HERDER_HARNESS_EXECUTABLE': str(fake),
+                    }, clear=False):
+                        previous_umask = os.umask(0o077)
+                        try:
+                            profile, _ = start_local.setup(bundle, local)
+                        finally:
+                            os.umask(previous_umask)
+                    self.assertEqual(
+                        json.loads(profile.read_text())['owner']['kind'], kind)
 
     def test_install_start_without_any_harness(self):
         with tempfile.TemporaryDirectory(prefix='herder-no-harness-',dir=Path.home()) as tmp:
