@@ -3,7 +3,7 @@
 //! `/api/mcp` knows the live status, `/api/config` knows which file declares a
 //! server. The config carries headers, environment and command arguments: none of
 //! them may leave this module, only the program name or the URL origin does.
-use super::connection::OpenCodeConnection;
+use super::connection::{OpenCodeConnection, OpenCodeResponse};
 use crate::{
     adapters::ahap_contract::Extension,
     domain::extensions::{ExtensionKind, ExtensionScope},
@@ -297,15 +297,16 @@ pub(super) async fn get_config(
     peer: &OpenCodeConnection,
     project: Option<&str>,
 ) -> Result<Config, ExtensionReadError> {
-    let text = get_response(peer, "/api/config", project)
+    let bytes = get_response(peer, "/api/config", project)
         .await?
-        .text()
+        .bytes()
         .await
         .map_err(|_| ExtensionReadError::Unavailable)?;
-    let value = serde_json::from_str(&text).map_err(|_| ExtensionReadError::Unavailable)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| ExtensionReadError::Unavailable)?;
+    let value = serde_json::from_str(text).map_err(|_| ExtensionReadError::Unavailable)?;
     Ok(Config {
         value,
-        permissions: SkillPermissions::from_json(&text)?,
+        permissions: SkillPermissions::from_json(text)?,
     })
 }
 
@@ -325,7 +326,7 @@ async fn get_response(
     peer: &OpenCodeConnection,
     path: &str,
     project: Option<&str>,
-) -> Result<reqwest::Response, ExtensionReadError> {
+) -> Result<OpenCodeResponse, ExtensionReadError> {
     let mut query = Url::parse("http://localhost").expect("constant URL");
     if let Some(project) = project {
         query
