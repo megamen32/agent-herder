@@ -19,6 +19,7 @@ struct Turn {
     resolved: BTreeSet<String>,
 }
 type Shared = Arc<Mutex<Turn>>;
+const MAX_REGISTRY_ENTRIES: usize = 128;
 
 pub(in crate::adapters::claude) struct Registry {
     turns: Mutex<BTreeMap<(String,String),Shared>>,
@@ -52,7 +53,13 @@ impl Registry {
         if !Self::resumable(resumed_here,has_entry,entry_closed){return Ok(false);}
         turns.remove(&key);
         drop(turns);
-        self.resumed.lock().map_err(|_|io::ErrorKind::Other)?.insert(key);
+        let mut resumed = self.resumed.lock().map_err(|_|io::ErrorKind::Other)?;
+        if resumed.len() >= MAX_REGISTRY_ENTRIES {
+            if let Some(oldest) = resumed.iter().next().cloned() {
+                resumed.remove(&oldest);
+            }
+        }
+        resumed.insert(key);
         Ok(true)
     }
 
@@ -60,7 +67,7 @@ impl Registry {
         let mut turns=self.turns.lock().map_err(|_|io::ErrorKind::Other)?;
         // Preserve exact recently resolved receipts after child EOF. Only
         // evict closed entries at the bounded registry capacity.
-        if turns.len()>=128 {
+        if turns.len()>=MAX_REGISTRY_ENTRIES {
             if let Some(key)=turns.iter().find_map(|(key,entry)|
                 entry.lock().ok().filter(|row|row.channel.is_closed()).map(|_|key.clone())){
                 turns.remove(&key);
@@ -192,5 +199,19 @@ mod tests{
         ]{
             assert_eq!(Registry::resumable(resumed,entry,closed),expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod resumed_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn resumed_claims_are_bounded() {
+        let registry = Registry::new(Arc::new(|| {}));
+        for index in 0..(MAX_REGISTRY_ENTRIES + 1) {
+            assert!(registry.claim_resume("native", &format!("turn-{index}" )format!("turn-{index}")).unwrap());
+        }
+        assert_eq!(registry.resumed.lock().unwrap().len(), MAX_REGISTRY_ENTRIES);
     }
 }
