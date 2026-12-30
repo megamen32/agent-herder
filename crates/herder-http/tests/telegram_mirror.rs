@@ -143,7 +143,9 @@ async fn friends(opening: [Value; 2], menu: &str) {
                             tap(3,2),msg(4,-5,2,"/ask early"),
                             tap(5,1),tap(6,1),tap(6,1),
                             msg(7,-6,2,"/ask outside"),msg(8,2,2,"/ask private"),
-                            msg(9,-5,2,"ordinary"),
+                            msg(9,-5,2,"ordinary")
+                        ]),
+                        10 if log.iter().any(|v|v["text"].as_str().is_some_and(|t|t.starts_with("Группа подключена")))=>json!([
                             msg(10,-5,2,"/ask привет"),msg(10,-5,2,"/ask привет")
                         ]),
                         _=>json!([]),
@@ -162,8 +164,8 @@ async fn friends(opening: [Value; 2], menu: &str) {
         let result = match tool {
             "session_create" => {
                 log.push(args);
-                // The first tap meets a refusal: the owner is told, and the next tap works.
-                if log.len() == 1 { json!({"create":{"effect":"unknown"},"isError":true}) }
+                // A busy session is still starting the chain (30.12): one tap is enough all the same.
+                if log.len() == 1 { json!({"code":"create_pending","effect":"unknown","retry":"safe_same_key"}) }
                 else { json!({"create":{"session_ref":"session:child"}}) }
             }
             "deliver_message" => {
@@ -177,11 +179,11 @@ async fn friends(opening: [Value; 2], menu: &str) {
         };
         async move { Ok(result) }
     }));
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     task.abort();
     server.abort();
     let log = calls.lock().unwrap();
-    assert_eq!(log.len(), 3);
+    assert_eq!(log.len(), 3, "{log:?}");
     assert_eq!(log[0]["parent"], "session:a");
     let first = log[0]["prompt"].as_str().unwrap();
     assert!(first.contains("«Клуб»") && first.contains("вложенным ответом"), "{first}");
@@ -193,7 +195,7 @@ async fn friends(opening: [Value; 2], menu: &str) {
     let texts: Vec<_> = output.iter().map(|v| v["text"].as_str().unwrap()).collect();
     assert_eq!(texts.len(), 4, "{texts:?}");
     assert!(texts[0].contains(menu), "{texts:?}");
-    assert!(texts[1].starts_with("Не получилось"));
+    assert!(texts[1].starts_with("Подключаю: A."));
     assert!(texts[2].starts_with("Группа подключена: A."));
     assert_eq!(texts[3], "ответ");
     assert_eq!(output[3]["reply_parameters"]["message_id"], 10);

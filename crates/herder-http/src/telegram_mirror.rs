@@ -228,14 +228,13 @@ where
                 .sessions
                 .iter()
                 .map(|x| worker(&bot, &store, settings, x, &call));
-            tokio::select! {v=poll(&bot,&store,settings,&call)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
+            tokio::select! {v=poll(&bot,&store,settings)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
         };
         tokio::select! {new=watch=>active=new,_=work=>{herder::qlog!("telegram mirror: worker stopped");sleep(Duration::from_secs(5)).await;}}
     }
 }
 
-async fn poll<F,R>(bot: &Bot, store: &Store, s: &Settings, call:&F) -> io::Result<()>
-where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
+async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
     let mut username = None;
     loop {
         let offset = store.get().received;
@@ -268,7 +267,7 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
             };
             let mut pending = None;
             if !place.private {
-                pending = groups::handle(bot,store,s,call,u,&mut username).await?;
+                pending = groups::handle(bot,store,s,u,&mut username).await?;
             } else if allowed(place, m, s.owner, Access::Closed)
                 && m["message_id"].is_i64()
                 && m["forum_topic_created"].is_null()

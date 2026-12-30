@@ -15,6 +15,37 @@ pub(super) struct Menu {
     place: Place,
     message: i64,
     parents: Vec<String>,
+    /// The session the owner tapped; `link` works on it until the group has its chain.
+    #[serde(default)]
+    pick: Option<Pick>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Pick {
+    choice: usize,
+    /// The group's name, for the first message of the chain.
+    group: String,
+    attempt: u32,
+}
+
+/// A busy session starts a chain only after minutes, so the same request is asked again this long.
+const ATTEMPT: Duration = Duration::from_secs(180);
+const ATTEMPTS: u32 = 3;
+
+#[derive(Debug, PartialEq)]
+enum Next {
+    Ask,
+    /// The request came to nothing: a new one with its own key.
+    Anew,
+    GiveUp,
+}
+
+fn next(attempt: u32, waited: Duration) -> Next {
+    match (waited < ATTEMPT, attempt + 1 < ATTEMPTS) {
+        (true, _) => Next::Ask,
+        (false, true) => Next::Anew,
+        (false, false) => Next::GiveUp,
+    }
 }
 
 fn active(g: &Group, s: &Settings) -> bool {
@@ -35,8 +66,16 @@ where
 {
     let mut running = std::collections::HashSet::new();
     let mut jobs = FuturesUnordered::new();
+    let mut linking = std::collections::HashSet::new();
+    let mut links = FuturesUnordered::new();
     loop {
         let wake = store.wake.notified();
+        for menu in store.get().menus.into_iter().filter(|m| m.pick.is_some()) {
+            let key = (menu.place.chat, menu.place.topic, menu.message);
+            if linking.insert(key) {
+                links.push(async move { (key, link(bot, store, s, menu, call).await) });
+            }
+        }
         for g in store.get().groups.into_iter().filter(|g| active(g, s)) {
             if !running.insert(g.child.clone()) {
                 continue;
@@ -60,7 +99,7 @@ where
                 (g.child, result)
             });
         }
-        tokio::select! {_=wake=>{},Some((key,result))=jobs.next(),if !jobs.is_empty()=>{result?;running.remove(&key);}}
+        tokio::select! {_=wake=>{},Some((key,result))=jobs.next(),if !jobs.is_empty()=>{result?;running.remove(&key);},Some((key,result))=links.next(),if !links.is_empty()=>{result?;linking.remove(&key);}}
     }
 }
 
@@ -146,6 +185,7 @@ async fn offer(bot: &Bot, store: &Store, s: &Settings, p: Place, text: &str) -> 
                 place: p,
                 message,
                 parents: s.sessions.iter().map(|x| x.session_ref.clone()).collect(),
+                pick: None,
             });
         })?;
     }
@@ -170,16 +210,15 @@ fn opening(title: &str) -> String {
     )
 }
 
-async fn connect<F, R>(bot: &Bot, store: &Store, s: &Settings, call: &F, q: &Value) -> io::Result<()>
-where
-    F: Fn(&'static str, Value) -> R,
-    R: Future<Output = Result<Value, String>>,
-{
+/// A tap on a session. It is only written down here: starting the chain can take minutes,
+/// and until then every other message would wait.
+async fn connect(bot: &Bot, store: &Store, s: &Settings, q: &Value) -> io::Result<()> {
     let m = &q["message"];
     let Some(p) = place(m) else { return Ok(()) };
     if !allowed(p, q, s.owner, Access::Manage) {
         return Ok(());
     }
+    let _ = bot.call("answerCallbackQuery", json!({"callback_query_id":q["id"]})).await;
     let st = store.get();
     let Some(menu) = st
         .menus
@@ -197,59 +236,106 @@ where
         return Ok(());
     };
     let Some(chosen) = s.sessions.iter().find(|x| x.session_ref == *parent) else { return Ok(()) };
-    if st.groups.iter().any(|g| g.place == p) {
+    if menu.pick.is_some() || st.groups.iter().any(|g| g.place == p) {
         return Ok(());
     }
-    let title = m["chat"]["title"].as_str().unwrap_or_default();
-    let _ = bot.call("answerCallbackQuery", json!({"callback_query_id":q["id"]})).await;
-    let args = json!({"parent":parent,"prompt":opening(title),"on_complete":"none","request_key":format!("telegram-group-{}-{}-{}-{choice}",st.bot,p.chat,menu.message)});
-    let answer = timeout(Duration::from_secs(180), call("session_create", args)).await;
-    let answer = answer.ok().and_then(Result::ok).unwrap_or_default();
-    let Some(child) = created(&answer) else {
-        herder::qlog!("telegram mirror: a group got no session: {}", answer["diagnostic"]["code"]);
-        say(bot, p, "Не получилось подключить группу. Нажмите кнопку ещё раз или напишите /connect.").await;
-        return Ok(());
+    let group = m["chat"]["title"].as_str().unwrap_or_default().to_owned();
+    store.save(|st| {
+        if let Some(v) = st.menus.iter_mut().find(|v| v.place == p && v.message == menu.message) {
+            v.pick = Some(Pick { choice, group, attempt: 0 });
+        }
+    })?;
+    say(bot, p, &format!("Подключаю: {}. Это может занять несколько минут, я напишу, когда будет готово.", chosen.title)).await;
+    store.wake.notify_waiters();
+    Ok(())
+}
+
+/// Starts the chain of the tapped session and connects the group to it. The same request key
+/// never starts two, so it is asked again while the session is busy, also after a restart.
+async fn link<F, R>(bot: &Bot, store: &Store, s: &Settings, menu: Menu, call: &F) -> io::Result<()>
+where
+    F: Fn(&'static str, Value) -> R,
+    R: Future<Output = Result<Value, String>>,
+{
+    let p = menu.place;
+    let Some(mut pick) = menu.pick.clone() else { return Ok(()) };
+    let chosen = menu
+        .parents
+        .get(pick.choice)
+        .and_then(|parent| s.sessions.iter().find(|x| x.session_ref == *parent));
+    let forget = |st: &mut State| st.menus.retain(|v| v.place != p || v.message != menu.message);
+    let Some(chosen) = chosen else { return store.save(forget) };
+    let mut since = Instant::now();
+    let child = loop {
+        let key = format!("telegram-group-{}-{}-{}-{}-{}", store.get().bot, p.chat, menu.message, pick.choice, pick.attempt);
+        let args = json!({"parent":chosen.session_ref,"prompt":opening(&pick.group),"on_complete":"none","request_key":key});
+        let answer = timeout(ATTEMPT, call("session_create", args)).await;
+        let answer = answer.map_err(|_| "no answer in time".to_owned()).and_then(|v| v);
+        // `/disconnect` or a new `/connect` took this menu away.
+        if !store.get().menus.iter().any(|v| v.place == p && v.message == menu.message) {
+            return Ok(());
+        }
+        if let Some(child) = answer.as_ref().ok().and_then(created) {
+            break child.to_owned();
+        }
+        let why = answer.map_or_else(|e| e, |v| v["code"].as_str().unwrap_or("no code").to_owned());
+        herder::qlog!("telegram mirror: a group has no session yet: {why}");
+        match next(pick.attempt, since.elapsed()) {
+            Next::Ask => {}
+            Next::Anew => {
+                pick.attempt += 1;
+                since = Instant::now();
+                store.save(|st| {
+                    if let Some(v) = st.menus.iter_mut().find(|v| v.place == p && v.message == menu.message) {
+                        v.pick = Some(pick.clone());
+                    }
+                })?;
+            }
+            Next::GiveUp => {
+                store.save(forget)?;
+                say(bot, p, &format!("Не получилось подключить группу: {} не отвечает. Напишите /connect ещё раз чуть позже.", chosen.title)).await;
+                return Ok(());
+            }
+        }
+        sleep(Duration::from_secs(s.poll_seconds)).await;
     };
+    let st = store.get();
     if s.sessions.iter().any(|x| x.session_ref == child)
         || st.topics.iter().any(|t| t.session_ref == child)
     {
-        return Ok(());
+        return store.save(forget);
     }
     store.save(|st| {
         st.menus.retain(|v| v.place != p);
         st.groups.push(Group {
             place: p,
-            parent: parent.clone(),
-            child: child.into(),
+            parent: chosen.session_ref.clone(),
+            child: child.clone(),
             all: false,
             paused: false,
         });
         st.topics.push(Topic {
             place: p,
-            session_ref: child.into(),
+            session_ref: child,
             last: Some(String::new()),
             ..Default::default()
         });
     })?;
+    store.wake.notify_waiters();
     say(bot, p, &format!("Группа подключена: {}. Пишите /ask и вопрос, упоминайте бота или отвечайте на его сообщения.", chosen.title)).await;
     Ok(())
 }
 
-pub(super) async fn handle<F, R>(
+pub(super) async fn handle(
     bot: &Bot,
     store: &Store,
     s: &Settings,
-    call: &F,
     u: &Value,
     username: &mut Option<String>,
-) -> io::Result<Option<Pending>>
-where
-    F: Fn(&'static str, Value) -> R,
-    R: Future<Output = Result<Value, String>>,
-{
+) -> io::Result<Option<Pending>> {
     let q = &u["callback_query"];
     if !q.is_null() {
-        connect(bot, store, s, call, q).await?;
+        connect(bot, store, s, q).await?;
         return Ok(None);
     }
     let member = &u["my_chat_member"];
@@ -391,6 +477,17 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_chain_is_asked_for_again_then_anew_then_given_up() {
+        use super::{ATTEMPT, Next, next};
+        let soon = std::time::Duration::ZERO;
+        for (attempt, waited, expected) in
+            [(0, soon, Next::Ask), (0, ATTEMPT, Next::Anew), (2, soon, Next::Ask), (2, ATTEMPT, Next::GiveUp)]
+        {
+            assert_eq!(next(attempt, waited), expected, "{attempt} {waited:?}");
+        }
+    }
+
     #[test]
     fn only_coming_into_the_chat_is_joining() {
         let cases = [
