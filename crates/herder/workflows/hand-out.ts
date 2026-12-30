@@ -264,7 +264,8 @@ export async function reviewExports(fresh: Array<{ id: string; markdown: string 
       await log(`dot review: no answer: ${String(error).slice(0, 180)}`);
       return;
     }
-    const named = (said.exports ?? []).filter((one: any) => batch.some(freshOne => freshOne.id === one.id));
+    const named = (said.exports ?? []).filter((one: any, index: number, all: any[]) =>
+      batch.some(freshOne => freshOne.id === one.id) && all.findIndex(candidate => candidate.id === one.id) === index);
     const { faults, listed } = foldFaults(entry?.value ?? { faults: [] }, named.map((one: any) => ({ id: one.id, faults: one.faults ?? [] })), await now());
     try {
       await state.set("dot-review", { faults }, entry ? { expectedRevision: entry.revision } : {});
