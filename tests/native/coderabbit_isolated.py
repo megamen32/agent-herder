@@ -191,7 +191,11 @@ def exercise(root, http_bin, worker_bin, publisher_fixture, bootstrap, codex_elf
             return json.loads(payload)['result']
 
         def job(run):
-            return next(value for value in json.loads(jobs_file.read_text())['jobs'] if value['id'] == run)
+            row = next(value for value in json.loads(jobs_file.read_text())['jobs'] if value['id'] == run)
+            try:
+                return json.loads(jobs_file.with_suffix(f".run-{row['digest']}").read_text())
+            except FileNotFoundError:  # a newer step replaced the record between the two reads
+                return job(run)
 
         def finish(run, expected):
             result = wait_for(lambda: (value if (value := job(run))['state'] in {'completed', 'failed', 'cancelled'} else None))
