@@ -86,3 +86,5 @@ act as at a real refusal, and a new turn on a Claude Code worker ends with the
 same quota failure, so a workflow goes on to its next model. Running turns
 finish. Raise the number, or remove the entry, and Claude is used again. Herder
 cannot stop claude.ai itself: chats there go on answering.
+
+Invalid percentages or dates are ignored and recorded once in Herder's journal with their field and value.

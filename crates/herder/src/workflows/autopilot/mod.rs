@@ -352,5 +352,6 @@ mod chatgpt_e2e_tests;
 #[cfg(test)]
 mod chatgpt_chain_tests;
 pub(super) use facts::pull;
+pub(crate) use facts::read_pull_head;
 
 pub use bezbrowser::{InstanceSource, publish_running_source};

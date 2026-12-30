@@ -196,3 +196,34 @@ fn only_a_wake_refused_for_twenty_minutes_is_told() {
     assert_eq!([1, 2, 3, 4, 5].map(|n| tell_unreachable(&step(n))), [false, false, false, true, true]);
     assert!(!tell_unreachable(&Step::Record(Some("adapter_refused".into()))));
 }
+
+/// Addresses that all name one member — personal, an alias of it and the role
+/// it holds — wake that member once: one letter, one addressee.
+#[test]
+fn several_matching_addresses_wake_one_addressee_once() {
+    let people = [
+        JOIN,
+        r#"{"type":"address","from":"o","name":"btwo","kind":"alias","holder":"b","atMs":1}"#,
+        r#"{"type":"address","from":"o","name":"coordinator","kind":"role","holder":"b","untilMs":100000,"atMs":1}"#,
+    ];
+    let one = vec![("b".to_owned(), 1, vec!["a".to_owned()])];
+    let mixed = r#"{"from":"a","text":"x","to":["b","btwo","coordinator"]}"#;
+    assert_eq!(wakes(&[&people[..], &[mixed]].concat(), 0), one);
+    let twice = r#"{"from":"a","text":"x","to":["b","b"]}"#;
+    assert_eq!(wakes(&[JOIN, twice], 0), one, "a repeated address is one address");
+}
+
+/// A letter to a group arrives once per addressee; members that share a
+/// session get it once under one name.
+#[test]
+fn a_letter_to_a_group_arrives_once_per_addressee() {
+    let other = r#"{"type":"join","from":"c","session":"s-2"}"#;
+    let group = r#"{"from":"a","text":"x","to":["b","c"]}"#;
+    let each = vec![("b".to_owned(), 1, vec!["a".to_owned()]), ("c".to_owned(), 1, vec!["a".to_owned()])];
+    assert_eq!(wakes(&[JOIN, other, group], 0), each);
+    let doubled = r#"{"from":"a","text":"x","to":["b","c","b","c"]}"#;
+    assert_eq!(wakes(&[JOIN, other, doubled], 0), each, "repeats in the group change nothing");
+    let solo = vec![("b".to_owned(), 1, vec!["a".to_owned()])];
+    let shared = r#"{"type":"join","from":"c","session":"s-1"}"#;
+    assert_eq!(wakes(&[JOIN, shared, group], 0), solo, "one session, one wake");
+}

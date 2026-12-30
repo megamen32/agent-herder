@@ -16,7 +16,8 @@ macro_rules! receipt_session {
 pub(crate) fn index_receipts(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(concat!(
         "CREATE INDEX IF NOT EXISTS sqliteHerder_receipt_session ON intents(principal,target,",
-        receipt_session!(), ") WHERE native_receipt IS NOT NULL"
+        receipt_session!(), ") WHERE native_receipt IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS sqliteHerder_intent_target ON intents(target,updated_at)"
     ))
 }
 
