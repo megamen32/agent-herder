@@ -1,0 +1,147 @@
+name: PR 1965 2,000-item list measurement
+
+on:
+  push:
+    branches: [ci/shared-work-graph-crate-1965]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE: e9f546b865aea46e9a8b2e33f28616e0b7fa2df1
+  BASELINE: 420c0375533c623084911b1f8fa7393cb202661f
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      baseline: ${{ steps.compare.outputs.baseline }}
+      candidate: ${{ steps.compare.outputs.candidate }}
+      faster: ${{ steps.compare.outputs.faster }}
+      graph_tests: ${{ steps.compare.outputs.graph_tests }}
+      herder_tests: ${{ steps.compare.outputs.herder_tests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compile the same fixture against main and the PR
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/graph-list-target
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: |
+          set -euo pipefail
+          for version in baseline candidate; do
+            if [[ $version = baseline ]]; then sha=$BASELINE; else sha=$CANDIDATE; fi
+            folder="$RUNNER_TEMP/$version"
+            git worktree add --detach "$folder" "$sha"
+            coord="$folder/crates/herder/src/application/coordination"
+            cp scripts/verification/shared_graph_list_measurement.rs "$coord/"
+            printf '\n#[cfg(test)]\nmod shared_graph_list_measurement;\n' >> "$coord/mod.rs"
+            manifest="$folder/crates/herder/Cargo.toml"
+            cargo test --locked --manifest-path "$manifest" --lib --no-run --message-format=json > "$RUNNER_TEMP/build-$version.json"
+            executable=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="herder" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/build-$version.json")
+            cp "$executable" "$RUNNER_TEMP/bench-$version"
+          done
+      - name: Run the unchanged tests and compare list medians
+        id: compare
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/candidate"
+          cargo test --locked --manifest-path crates/work-graph/Cargo.toml | tee "$RUNNER_TEMP/graph-test.log"
+          "$RUNNER_TEMP/bench-candidate" channel::tree::tests channel::plan::tests coordination::hand_out coordination::mailbox::tests::tree_calls | tee "$RUNNER_TEMP/herder-test.log"
+
+          for pair in 'baseline candidate' 'candidate baseline' 'baseline candidate' 'candidate baseline' 'baseline candidate'; do
+            for version in $pair; do
+              LIST_SNAPSHOT="$RUNNER_TEMP/list-$version.json" "$RUNNER_TEMP/bench-$version" \
+                --exact application::coordination::shared_graph_list_measurement::measure_full_goal_list \
+                --ignored --nocapture | tee -a "$RUNNER_TEMP/list-$version.log"
+            done
+          done
+          cmp "$RUNNER_TEMP/list-baseline.json" "$RUNNER_TEMP/list-candidate.json"
+          python3 - <<'PY'
+          import os, pathlib, re, statistics
+
+          logs = pathlib.Path(os.environ["RUNNER_TEMP"])
+          rows = {}
+          for version in ("baseline", "candidate"):
+              values = [int(v) for v in re.findall(r"^LIST_US (\d+)$", (logs / f"list-{version}.log").read_text(), re.M)]
+              assert len(values) == 125, values
+              rows[version] = statistics.median(values)
+          for field in ("graph", "herder"):
+              text = (logs / f"{field}-test.log").read_text()
+              passed = int(re.search(r"test result: ok\. (\d+) passed", text)[1])
+              assert passed > 0, text
+              rows[f"{field}_tests"] = passed
+
+          outputs = {
+              "baseline": f"{rows['baseline'] / 1000:.3f}",
+              "candidate": f"{rows['candidate'] / 1000:.3f}",
+              "faster": str(rows["candidate"] <= rows["baseline"]).lower(),
+              "graph_tests": rows["graph_tests"],
+              "herder_tests": rows["herder_tests"],
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for name, value in outputs.items():
+                  print(f"{name}={value}", file=out)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("Full `goal_list`, 2,000 items, same Linux runner, median of 125 calls per revision:", file=summary)
+              print(f"- main `{os.environ['BASELINE']}`: **{outputs['baseline']} ms**", file=summary)
+              print(f"- PR `{os.environ['CANDIDATE']}`: **{outputs['candidate']} ms**", file=summary)
+              print(f"- Identical JSON; {rows['graph_tests']} graph tests and {rows['herder_tests']} unchanged Herder tests passed.", file=summary)
+          PY
+
+  publish:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Record this head's evidence and make it ready if it did not regress
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN_MS: ${{ needs.measure.outputs.baseline }}
+          PR_MS: ${{ needs.measure.outputs.candidate }}
+          NO_REGRESSION: ${{ needs.measure.outputs.faster }}
+          GRAPH_TESTS: ${{ needs.measure.outputs.graph_tests }}
+          HERDER_TESTS: ${{ needs.measure.outputs.herder_tests }}
+        run: |
+          set -euo pipefail
+          pr="repos/$GITHUB_REPOSITORY/pulls/1965"
+          marker='<!-- shared-work-graph-crate-benchmark:pending -->'
+          gh api "$pr" > pull.json
+          if [[ $(jq -r .head.sha pull.json) != "$CANDIDATE" ]]; then
+            echo "PR head changed; the figures don't apply."
+            exit 1
+          fi
+          cat > evidence.md <<EOF
+          <!-- shared-work-graph-crate-benchmark:$CANDIDATE -->
+          **2,000-item full \\`goal_list\\`** ([GitHub Checks]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)) — 40 branches, 1,960 work items, identical JSON output. Median of 125 warm calls per revision, in alternating order on one Ubuntu runner:
+
+          | Revision | Time per list |
+          | --- | ---: |
+          | main ($(cut -c1-12 <<< "$BASELINE")) | $MAIN_MS ms |
+          | PR ($(cut -c1-12 <<< "$CANDIDATE")) | $PR_MS ms |
+
+          Passed: $GRAPH_TESTS graph tests and $HERDER_TESTS unchanged Herder tree, plan, and hand-out/goal-list tests.
+          EOF
+          if jq -e --arg marker "$marker" '.body | contains($marker)' pull.json >/dev/null; then
+            jq -r --arg marker "$marker" --rawfile evidence evidence.md '.body | split($marker) | join($evidence)' pull.json > body.md
+            gh api "$pr" --method PATCH -F body=@body.md --jq '.html_url'
+          elif ! jq -e --arg marker "<!-- shared-work-graph-crate-benchmark:$CANDIDATE -->" '.body | contains($marker)' pull.json >/dev/null; then
+            echo "Expected PR marker missing."
+            exit 1
+          fi
+          if [[ $NO_REGRESSION != true ]]; then
+            echo "The candidate was slower than main. Leaving the PR draft."
+            exit 1
+          fi
+          gh api "$pr" > pull.json
+          [[ $(jq -r .head.sha pull.json) = "$CANDIDATE" ]]
+          if [[ $(jq -r .draft pull.json) = true ]]; then
+            gh pr ready 1965 --repo "$GITHUB_REPOSITORY"
+          fi
+          gh api "$pr" --jq '{head:.head.sha,draft,state,url:.html_url}'
