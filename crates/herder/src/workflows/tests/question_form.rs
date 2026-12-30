@@ -113,7 +113,9 @@ async fn without_a_leader_the_native_form_is_in_the_human_inbox_and_answers_in_p
     wait_until(&application, || question(&application, &id)["state"] == "human").await;
     let runs = application.list_runs(&principal(), None, Some("waiting"), Some(20)).unwrap();
     let row = runs.iter().find(|row| row["id"] == id).unwrap();
-    assert_eq!(row["human_questions"], json!([{"question_id":"q1","question":"red or blue?","options":["red","blue"],"native_form":true}]));
+    let mut questions=row["human_questions"].clone();
+    assert!(questions[0].as_object_mut().unwrap().remove("form_key").is_some());
+    assert_eq!(questions, json!([{"question_id":"q1","question":"red or blue?","options":["red","blue"],"native_form":true}]));
     assert!(child.settled.lock().unwrap().is_none());
     let answered = application.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Answer {
         instance_ref: None, run_id: id.clone(), question_id: "q1".into(), text: "blue".into()

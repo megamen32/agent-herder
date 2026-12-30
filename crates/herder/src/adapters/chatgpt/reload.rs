@@ -102,6 +102,12 @@ pub(crate) fn reload_js() -> String {
     format!("(()=>{{{RELOAD_GUARD_JS}\nreturn scheduleGuardedReload(() => reloadPageClear(document,globalThis.__bezbrowserChatgptNetworkStreams),setTimeout,() => location.reload());}})()")
 }
 
+/// A chat back from the archive: its page has no message box, so it holds no draft. A function of the chat's id that loads
+/// that page again, unless a box or an answer stream appears before the timer.
+pub(crate) fn boxless_reload_js() -> String {
+    format!("(id=>{{{RELOAD_GUARD_JS}\nreturn scheduleGuardedReload(() => location.pathname==='/c/'+id && !document.querySelector('#prompt-textarea,'+draftEditorSelector) && reloadStreamsClear(globalThis.__bezbrowserChatgptNetworkStreams),setTimeout,() => location.reload());}})")
+}
+
 /// Pure preliminary stream gate. The final page observation is still required before scheduling a reload.
 pub(crate) fn allowed(streams_open: Option<u64>) -> bool {
     streams_open.is_none_or(|open| open == 0)

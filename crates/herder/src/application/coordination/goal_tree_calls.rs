@@ -1,0 +1,126 @@
+use super::*;
+
+#[test]
+fn planner_workflow_with_fake_model() {
+    use crate::application::coordination::{timestamp, channel::tree::QUIET_MS};
+    for outcome in ["done", "not_done", "lost"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let settings = json!({"sizes":{"L":["large"],"S":["small"]},"places":{"large":{"instance":"oc"},"small":{"instance":"oc"}},"projects":{"t":{"folder":dir.path()}}});
+        std::fs::write(dir.path().join("worker-models.json"), settings.to_string()).unwrap();
+        let invoke = |ms: i64, name: &str, mut args: serde_json::Value| {
+            args["topic"] = json!("t");
+            let mut context = ctx(&format!("run-{ms}"));
+            context.at = timestamp(ms);
+            context.now_ms = ms;
+            call(&store, name, args, &context).unwrap()
+        };
+        let starts = |ms| invoke(ms, "goal_list", json!({"start": 4}))["start"].clone();
+        invoke(1,"goal_set",json!({"id":"d","me":"lead","level":"direction","size":"S","text":"Reach"}));
+        invoke(2,"goal_set",json!({"id":"last","me":"lead","parent":"d","text":"Previous"}));
+        invoke(3,"goal_set",json!({"id":"last","me":"lead","state":"done","note":"verified"}));
+        let batch = starts(4);
+        assert_eq!(batch.as_array().unwrap().len(), 1);
+        assert_eq!(batch[0]["planner"], true);
+        let me = &batch[0]["me"];
+        invoke(5,"goal_set",json!({"id":"d","me":me,"state":"active"}));
+        assert_eq!(starts(6), json!([]));
+        if outcome == "done" {
+            invoke(7,"goal_set",json!({"id":"next","me":me,"text":"Next","size":"S","parent":"d","check":"observed","gain":"owner"}));
+        }
+        invoke(8,"goal_set",json!({"id":"d","me":me,"answer":{"outcome":outcome,"result":"decision"}}));
+        let state = store.read(&store.topic_path("t").unwrap()).unwrap();
+        let branch = &state.tasks["d"];
+        assert_eq!(branch.goal.note.as_deref(), Some("decision"));
+        assert!(branch.assignee.is_none());
+        assert_eq!(serde_json::json!(branch.size), "S");
+        if outcome == "done" {
+            let next = starts(9);
+            assert_eq!(next.as_array().unwrap().len(), 1);
+            assert_eq!(next[0]["id"], "next");
+            invoke(10,"goal_set",json!({"id":"next","me":next[0]["me"],"state":"active"}));
+            assert_eq!(starts(11), json!([]));
+        } else {
+            assert_eq!(starts(7 + QUIET_MS), json!([]));
+            assert_eq!(starts(8 + QUIET_MS)[0]["id"], "d");
+        }
+    }
+}
+
+#[test]
+fn file_tree_and_update_one_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let set = |id: &str, mut args: serde_json::Value| {
+        args["topic"] = json!("t");
+        args["me"] = json!("a");
+        args["id"] = json!(id);
+        call(&store, "goal_set", args, &ctx(id)).unwrap()
+    };
+    set("g", json!({"text":"Grow","level":"goal","lead":"coordinator@t","measure":{"now":"1","target":"5"}}));
+    set("d", json!({"text":"Reach","level":"direction","parent":"g"}));
+    set("t", json!({"text":"Do","parent":"d"}));
+    set("s", json!({"text":"Try","parent":"t"}));
+    set("g", json!({"measure":{"now":"2"}}));
+    let list = call(&store,"goal_list",json!({"topic":"t"}), &ctx("read")).unwrap();
+    let item = |id: &str| list["tasks"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap();
+    assert_eq!(item("g")["measure"], json!({"now":"2","target":"5"}));
+    assert_eq!(item("s")["path"],json!(["g","d","t"]));
+    assert_eq!(item("t")["children"]["open"],1);
+    assert_eq!(item("g")["need"],"moving");
+    assert!(set("other",json!({"text":"other"}))["hint"].as_str().unwrap().contains("Reach"));
+    assert!(set("g", json!({"state":"cancelled"}))["hint"].as_str().unwrap().contains("open"));
+}
+
+#[test]
+fn brief_and_one_item_through_goal_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let set = |id: &str, mut args: serde_json::Value| {
+        args["topic"] = json!("t");
+        args["me"] = json!("a");
+        args["id"] = json!(id);
+        call(&store, "goal_set", args, &ctx(id)).unwrap()
+    };
+    set("g", json!({"text":"Grow","level":"goal"}));
+    set("d", json!({"text":"Reach\nlong text","level":"direction","parent":"g"}));
+    set("x", json!({"text":"Do","parent":"d"}));
+    let top = set("u", json!({"text":"Up","level":"goal","parent":"other/top"}));
+    assert!(top["hint"].as_null().is_some() || !top["hint"].as_str().unwrap().contains("no such item"));
+    let list = |args| call(&store, "goal_list", args, &ctx("read")).unwrap();
+    let old = list(json!({"topic":"t"}));
+    assert!(old["tasks"].as_array().unwrap().len() == 4 && old.get("harnesses").is_some());
+    let brief = list(json!({"brief":true}));
+    assert!(brief.get("tasks").is_none() && brief.get("harnesses").is_none());
+    let roots = brief["topics"][0]["tree"].as_array().unwrap();
+    let g = roots.iter().find(|n| n["id"] == "g").unwrap();
+    assert_eq!(g["under"][0]["title"], "Reach");
+    assert!(roots.iter().any(|n| n["id"] == "u"));
+    let one = list(json!({"topic":"t","id":"d"}));
+    assert_eq!(one["item"]["text"], "Reach\nlong text");
+    assert_eq!(one["children"][0]["id"], "x");
+    assert_eq!(call(&store, "goal_list", json!({"id":"d"}), &ctx("r")).unwrap_err(), "topic_or_cwd_required");
+}
+
+#[test]
+fn a_newcomer_gets_the_goal_and_its_direction_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let run = |name: &str, mut args: serde_json::Value| {
+        args["topic"] = json!("t");
+        call(&store, name, args, &ctx(name)).unwrap()
+    };
+    let join = |me: &str| run("mailbox_join", json!({"me": me, "session": format!("codex:{me}")}));
+    assert!(join("early")["tree"].is_null(), "no tree yet");
+    run("goal_set", json!({"id":"g","me":"o","text":"Grow","level":"goal"}));
+    run("goal_set", json!({"id":"d","me":"o","text":"Faster","level":"direction","parent":"g"}));
+    let first = join("b");
+    let lines = first["tree"].as_str().expect("two lines");
+    assert_eq!(lines.lines().count(), 2, "{lines}");
+    assert!(lines.contains("g: Grow") && lines.contains("d"), "{lines}");
+    assert!(join("b")["tree"].is_null(), "only once");
+    assert!(run("goal_list", json!({"me":"b"}))["tree"].is_null(), "told at the join already");
+    assert!(run("goal_list", json!({"me":"c"}))["tree"].is_string(), "first goal_list of another agent");
+    assert!(run("goal_list", json!({"me":"c"}))["tree"].is_null());
+    assert!(run("goal_list", json!({}))["tree"].is_null(), "nobody named, nobody told");
+}

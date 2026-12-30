@@ -48,6 +48,12 @@ fn read_page(v: &Value) -> bool {
     settled(v) && empty_composer(v) && v["href"].as_str().is_some_and(|href| href.starts_with("https://chatgpt.com/c/"))
 }
 
+/// A tab with no chat id to check against: herder's own finished chat (`tab_capacity::slots` says `Read` only for
+/// a chat page of ours) goes when it is quiet and its box is empty; anything else only as an untouched home page.
+fn unrouted(used: Use, v: &Value) -> bool {
+    if used == Use::Read { read_page(v) } else { home(v) }
+}
+
 /// A Dot page herder opened: the room lives on the server, so a quiet page with an empty composer
 /// loses nothing when closed. It never carries a draft marker. `may_go`: herder's own tab or a spare copy;
 /// the owner's only Dot tab is never one.
@@ -122,7 +128,7 @@ pub(in crate::adapters::browser) async fn one(
     let probe: Result<(bool, Value), RpcError> = async {
         let v = page.connection().evaluate(super::observation::READ).await.map_err(|_| RpcError::Unavailable)?;
         let Some(remote) = remote.as_deref() else {
-            return Ok((home(&v), v));
+            return Ok((unrouted(slot.used, &v), v));
         };
         if crate::adapters::chatgpt::dots::is_session(remote) {
             return Ok((dot_page(&v, remote, slot.herder || slot.used == Use::Spare), v));
@@ -259,6 +265,25 @@ mod tests {
             let mut v = probe(&href);
             v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
             assert_eq!(read_page(&v), closes, "{change}");
+        }
+    }
+
+    #[test]
+    fn table_herder_s_finished_chat_without_a_chat_id_closes_only_quiet_and_empty() {
+        let own = "https://chatgpt.com/c/local-chatgpt:300";
+        for (used, href, change, closes) in [
+            (Use::Read, own, json!({}), true),
+            (Use::Read, own, json!({"editors": [12]}), false),
+            (Use::Read, own, json!({"stop": [true]}), false),
+            (Use::Read, own, json!({"files": 1}), false),
+            (Use::Home, own, json!({}), false),
+            (Use::Foreign, own, json!({}), false),
+            (Use::Home, "https://chatgpt.com/", json!({}), true),
+            (Use::Home, "https://chatgpt.com/", json!({"marker": null, "editors": [5]}), false),
+        ] {
+            let mut v = probe(href);
+            v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert_eq!(unrouted(used, &v), closes, "{used:?} {href} {change}");
         }
     }
 

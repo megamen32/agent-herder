@@ -46,7 +46,7 @@ impl App {
                     questions.push(json!({"id":form.id,"kind":"user","source":herder::adapters::claude::HARNESS,"status":"pending","read_only":false,
                         "session":{"hostId":host_id,"harness":harness,"nativeSessionId":native},
                         "fields":form.fields.into_iter().map(|field|json!({
-                            "id":field.id,"question":field.question,"options":field.options,
+                            "id":field.id,"question":field.question,"options":field.options,"descriptions":field.descriptions,
                             "allow_free_text":false,"multi_select":field.multi_select
                         })).collect::<Vec<_>>()}));
                 }

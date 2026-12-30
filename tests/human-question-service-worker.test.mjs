@@ -29,10 +29,10 @@ test('notification contains no question or secret text and no arbitrary URL', as
 test('same origin deep link only; malformed IDs go to question inbox', async()=>{
  const f=fixture();
  await f.call('notificationclick',{notification:{data:{id:'q_123'},close(){}}});
- assert.equal(f.calls[0][1],'https://herder.example/?page=questions&question=q_123');
+ assert.equal(f.calls[0][1],'https://herder.example/questions?question=q_123');
  assert.equal(f.calls[1][0],'focus');
  await f.call('notificationclick',{notification:{data:{id:'https://evil.example/'},close(){}}});
- assert.equal(f.calls[2][1],'https://herder.example/?page=questions');
+ assert.equal(f.calls[2][1],'https://herder.example/questions');
 });
 
 test('malformed push payload still shows generic safe notification',async()=>{

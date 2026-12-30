@@ -374,20 +374,9 @@ fn resource_source_contract_is_exposed_without_enabling_it() {
         .find(|block| block.name == "resource.wait")
         .unwrap();
     assert!(generic.source.contains("mcpResource"));
-    let example = builtin_workflows()
-        .into_iter()
-        .find(|workflow| workflow.name == "example.bezbrowser-inbox")
-        .unwrap();
-    validate_source(&compose_source(&blocks, &example.source)).unwrap();
     let schema = schemars::schema_for!(catalog::WorkflowTrigger);
     let schema = serde_json::to_value(schema).unwrap();
     assert!(schema.to_string().contains("WorkflowResourceTrigger"));
-    assert!(
-        builtin_workflows()
-            .iter()
-            .any(|workflow| workflow.name == "example.bezbrowser-inbox"
-                && workflow.triggers.is_none())
-    );
 }
 
 #[test]

@@ -76,17 +76,20 @@ fn publish(line: &str) -> io::Result<()> {
 }
 
 #[derive(Default, Debug, PartialEq)]
-enum Outcome {
+pub(in crate::adapters) enum Outcome {
     #[default]
     Unknown,
     Answer(String),
     Quota(Option<i64>),
+    Failed(String),
     Stopped,
     /// Killed from outside before a result: the runner resumes the turn once.
     Cut,
+    /// The API refused the sign-in (401): the words of the CLI.
+    Auth(String),
 }
 
-fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
+pub(in crate::adapters) fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
     outcome(result, status.code(), status.signal())
 }
 
@@ -123,7 +126,7 @@ fn a_killed_cli_is_cut_and_a_crashed_one_unknown() {
 /// A CLI that lost background jobs with its former process first reports them,
 /// as an empty turn of its own. The answer to our prompt comes after it.
 fn only_lost_jobs(outcome: &Outcome, v: &Value) -> bool {
-    *outcome == Outcome::Unknown && v["origin"]["kind"] == "task-notification"
+    *outcome == Outcome::Unknown && crate::adapters::claude::native_questions::lost_jobs_report(v)
 }
 
 #[test]
@@ -143,8 +146,13 @@ fn a_report_of_lost_jobs_is_not_the_end_of_our_turn() {
 }
 
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
-    if v["session_id"].as_str().is_some_and(|s| s != id) || matches!(previous, Outcome::Quota(_)) {
+    if v["session_id"].as_str().is_some_and(|s| s != id)
+        || matches!(previous, Outcome::Quota(_) | Outcome::Auth(_))
+    {
         return previous;
+    }
+    if let Some(words) = refused_sign_in(v) {
+        return Outcome::Auth(words);
     }
     match v["type"].as_str() {
         Some("rate_limit_event") if v["rate_limit_info"]["status"] == "rejected" => {
@@ -159,7 +167,50 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
+/// The words of the CLI when the API refused its sign-in, from the assistant
+/// frame it makes up (`error: authentication_failed`) or the result frame.
+fn refused_sign_in(v: &Value) -> Option<String> {
+    let refused = v["api_error_status"] == 401 || v["error"] == "authentication_failed";
+    let words = match v["type"].as_str() {
+        Some("result") => v["result"].as_str().map(str::to_owned),
+        Some("assistant") => v["message"]["content"].as_array().map(|parts| {
+            parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(" ")
+        }),
+        _ => None,
+    };
+    refused.then(|| words.filter(|w| !w.trim().is_empty()).unwrap_or_else(|| "401".into()))
+}
+
+/// The failure a session keeps for a refused sign-in.
+fn sign_in_failure(words: &str) -> String {
+    json!({"kind":"auth","message":format!("auth: Claude Code sign-in refused: {words}")}).to_string()
+}
+
+/// Started in the home folder, leave out a foreign home profile as project settings.
+fn skip_project_settings(cwd: &Path, home: Option<&Path>, config: Option<&Path>) -> bool {
+    home == Some(cwd) && config != Some(cwd.join(".claude").as_path())
+}
+
+/// Claude Code resumes only a conversation it has written down: without a frame
+/// of this session or the transcript file there is nothing to continue.
+fn resumable(seen: bool, transcript: bool) -> bool {
+    seen && transcript
+}
+
+/// Where Claude Code keeps a conversation: <config>/projects/<cwd, / and . as ->/<id>.jsonl.
+fn transcript_path(config: &Path, cwd: &str, id: &str) -> PathBuf {
+    config.join("projects").join(cwd.replace(['/', '.'], "-")).join(format!("{id}.jsonl"))
+}
+
 fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
+    // A frame naming this session proves the CLI knows the conversation.
+    if v["session_id"].as_str() == Some(session)
+        && let Some(dir) = usage.parent()
+        && let Ok(seen) = dir.join("seen").try_exists()
+        && !seen
+    {
+        let _ = File::create(dir.join("seen"));
+    }
     if v["type"] == "rate_limit_event" {
         let _ = publish(line);
     }
@@ -180,13 +231,63 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
     }
 }
 
-fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
+/// The words the CLI gets: the message, or a nudge when the turn was cut.
+pub(in crate::adapters) fn prompt(row: &Value) -> &str {
+    if row["resumed"] == true {
+        "Your turn was cut off by a Herder restart. Continue where you left off."
+    } else {
+        row["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
+    }
+}
+
+/// Record the CLI before giving it work: the helper can die first.
+pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut std::process::Child) -> io::Result<()> {
+    let mut running = row.clone();
+    let observed=crate::process::capture_process(child.id(),"local").and_then(|identity|{
+        running["process"]=json!(identity);
+        atomic(&dir.join("session"),&running)
+    });
+    if observed.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    observed
+}
+
+/// Wait for the end or a stop, then take the CLI's whole process group down.
+pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Path) -> io::Result<std::process::ExitStatus> {
+    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    child.wait()
+}
+
+pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
     let messages = row["messages"].as_array().unwrap();
+    let cwd = PathBuf::from(info["cwd"].as_str().unwrap());
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    let fresh = !resumable(
+        dir.join("seen").exists(),
+        env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude"))
+        }).is_some_and(|config| transcript_path(&config, &cwd.to_string_lossy(), id).exists()),
+    );
     let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
     if stop.exists() {
         return Ok(Outcome::Stopped);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // Work that has begun goes on; a new turn is refused as the provider would do it.
+    let held = own_limit::read(now_ms).filter(|_| row["resumed"] != true).and_then(|own| {
+        own_limit::reached(own, &own_limit::of_plan(&cached_plan(None)?), now_ms)
+    });
+    if let Some((_, _, reset)) = held {
+        return Ok(Outcome::Quota(Some(reset / 1000)));
     }
     let mut command = Command::new(env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
     crate::child_env::strip_owner_credentials(&mut command);
@@ -208,6 +309,14 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     if owner.is_some() {
         command.args(["--input-format","stream-json","--permission-prompt-tool","stdio"]);
     }
+    let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+    if skip_project_settings(
+        &real(PathBuf::from(info["cwd"].as_str().unwrap())),
+        env::var_os("HOME").map(|home| real(home.into())).as_deref(),
+        env::var_os("CLAUDE_CONFIG_DIR").map(|config| real(config.into())).as_deref(),
+    ) {
+        command.args(["--setting-sources", "user,local"]);
+    }
     let mut child = command
         .current_dir(info["cwd"].as_str().unwrap())
         .args([
@@ -219,7 +328,7 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
             info["model"].as_str().unwrap(),
             "--permission-mode",
             mode,
-            if messages.len() == 1 && row["resumed"] != true {
+            if fresh {
                 "--session-id"
             } else {
                 "--resume"
@@ -239,22 +348,12 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    // Record the CLI before giving it work: the helper can die first.
-    let mut running = row.clone();
-    let observed=crate::process::capture_process(child.id(),"local").and_then(|identity|{
-        running["process"]=json!(identity);
-        atomic(&dir.join("session"),&running)
-    });
-    if let Err(error) = observed {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
+    record_process(dir, row, &mut child)?;
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
-    let prompt = if row["resumed"] == true {
-        "Your turn was cut off by a Herder restart. Continue where you left off."
+    let prompt = if row["resumed"] == true && !fresh {
+        prompt(row)
     } else {
         messages.last().unwrap()["text"].as_str().unwrap()
     }.to_owned();
@@ -282,13 +381,7 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
-        thread::sleep(Duration::from_millis(50));
-    }
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let status = child.wait()?;
+    let status = supervise(&mut child, &stop)?;
     // A detached descendant may still hold the pipe after a crash.
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
@@ -304,20 +397,13 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     Ok(ended(result, status))
 }
 
-pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
+type Execute = fn(&Path, &mut Value, &str, Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome>;
+pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
     let mut row = read(dir)?;
     if row["info"]["status"] != "running" {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    // Work that has begun goes on; a new turn is refused as the provider would do it.
-    let held = own_limit::read(now_ms).filter(|_| row["resumed"] != true).and_then(|own| {
-        own_limit::reached(own, &own_limit::of_plan(&cached_plan(None)?), now_ms)
-    });
-    let outcome = match held {
-        Some((_, _, reset)) => Outcome::Quota(Some(reset / 1000)),
-        None => execute(dir, &row, mode, owner).unwrap_or_default(),
-    };
+    let outcome = execute(dir, &mut row, mode, owner).unwrap_or_default();
     if outcome == Outcome::Cut {
         // The session stays running with a dead process: recovery takes it from here.
         return Ok(());
@@ -330,10 +416,18 @@ pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc:
             row["info"]["event"] = json!("completed");
             "idle"
         }
-        Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
+        Outcome::Auth(words) => {
+            row["info"]["failure"] = json!(sign_in_failure(&words));
+            "failed"
+        }
+        Outcome::Unknown if row["resumed"] == true => "failed",
         Outcome::Quota(reset) => {
             row["info"]["failure"] =
                 json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
+            "failed"
+        }
+        Outcome::Failed(text) => {
+            row["info"]["failure"] = json!(text);
             "failed"
         }
         Outcome::Unknown => {

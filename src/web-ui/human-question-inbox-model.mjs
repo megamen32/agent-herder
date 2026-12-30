@@ -1,12 +1,29 @@
 const stable = id => typeof id === "string" && /^[A-Za-z0-9._:-]{1,256}$/.test(id);
+export function claudeWebLink(q) {
+  if (q.source === 'claude' && q.read_only === true && q.kind === 'user' &&
+      typeof q.url === 'string' && /^https:\/\/claude\.ai\/code\/(cse_[a-zA-Z0-9]+|project\/chan_[a-zA-Z0-9]+\?thread=cmsg_[a-zA-Z0-9]+)$/.test(q.url) &&
+      commonFields({...q,read_only:false}).length) return q.url;
+}
 
 export function pendingQuestions(rows) {
   if (!Array.isArray(rows)) return [];
   const count = new Map();
   for (const q of rows) if (q && stable(q.id)) count.set(q.id, (count.get(q.id) ?? 0) + 1);
   return rows.filter(q => q && stable(q.id) && count.get(q.id) === 1 &&
-    q.status === "pending" && (q.source === "workflow" || q.source === "human_request" || q.source === "codex" || (q.source === "claude" && claudeFields(q).length>0)) &&
+    q.status === "pending" && (q.source === "workflow" || q.source === "human_request" || q.source === "codex" || (q.source === "claude" && claudeFields(q).length>0) ||
+      claudeWebLink(q) || (["opencode","goal","claude"].includes(q.source) && commonFields(q).length>0)) &&
     (q.kind === "user" || q.kind === "secret") && typeof q.read_only === "boolean");
+}
+export function commonFields(q) {
+  if (q.kind!=="user" || q.read_only || !Array.isArray(q.fields)) return [];
+  const ids=new Set();
+  for (const f of q.fields) {
+    if (!f || !safeFieldId(f.id) || ids.has(f.id) || typeof f.question!=="string" ||
+        typeof f.multi!=="boolean" || typeof f.allow_free_text!=="boolean" || !Array.isArray(f.options) ||
+        f.options.some(o=>!o || typeof o.label!=="string" || !o.label.trim())) return [];
+    ids.add(f.id);
+  }
+  return q.fields;
 }
 export function questionText(q) {
   if (q.kind === "secret") return "Защищённый вопрос. Откройте исходную сессию.";
