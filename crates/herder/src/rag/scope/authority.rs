@@ -50,12 +50,42 @@ pub fn registered_visible(db:&Connection,principal:&str,instance:&InstanceRef,ge
 pub(super) fn workspace_allowed(db:&Connection,session:&SessionRef,denied:&[PathBuf])->Result<bool,&'static str>{
     if denied.is_empty() { return Ok(true); }
     let state=registration::read_workspace(db,session).map_err(|_|"scope_unavailable")?;
-    Ok(state.workspace.as_ref().is_none_or(|workspace| {
-        registration::canonical_nested_workspace_path(&workspace.path).is_some_and(|path| {
-            let path=Path::new(&path);
-            !excluded(denied,path,path)
-        })
-    }))
+    Ok(allowed_workspace_project(state.workspace.as_ref(),denied).is_some())
+}
+
+fn allowed_workspace_project(workspace:Option<&registration::WorkspaceDeclaration>,denied:&[PathBuf])->Option<PathBuf>{
+    match workspace {
+        None=>Some(PathBuf::new()),
+        Some(workspace)=>registration::canonical_nested_workspace_path(&workspace.path)
+            .map(PathBuf::from).filter(|path| !excluded(denied,path,path)),
+    }
+}
+
+// A private observation carried only through one bounded SELECT-only
+// transaction, not a grant or a cache across resolver calls. With no
+// exclusions, keep the original later workspace read (and its errors).
+enum BoundedWorkspace<'a> {
+    Deferred,
+    Observed { db:&'a Connection, session:SessionRef, project:PathBuf },
+}
+
+fn bounded_workspace<'a>(db:&'a Connection,session:&SessionRef,denied:&[PathBuf])->Result<Option<BoundedWorkspace<'a>>,&'static str>{
+    if denied.is_empty() { return Ok(Some(BoundedWorkspace::Deferred)); }
+    if db.is_autocommit() { return Err("scope_unavailable"); }
+    let state=registration::read_workspace(db,session).map_err(|_|"scope_unavailable")?;
+    Ok(allowed_workspace_project(state.workspace.as_ref(),denied).map(|project|
+        BoundedWorkspace::Observed{db,session:session.clone(),project}))
+}
+
+impl BoundedWorkspace<'_> {
+    fn project(self,db:&Connection,session:&SessionRef)->Result<PathBuf,&'static str>{
+        match self {
+            Self::Deferred=>workspace_project(db,session),
+            Self::Observed{db:observed,session:registered,project}
+                if std::ptr::eq(db,observed) && !db.is_autocommit() && &registered==session=>Ok(project),
+            Self::Observed{..}=>Err("RAG scope changed"),
+        }
+    }
 }
 
 /// The project a session is filed under: its declared registration workspace,
@@ -171,18 +201,19 @@ fn verify_binding(store:&impl SessionRegistry,session:&SessionRef,address:&Sessi
     check_resolved_binding(resolved.as_ref(),address)
 }
 
-fn bounded_candidate(db:&Connection,store:&impl SessionRegistry,principal:&str,instance:&InstanceRef,
-    generation:&str,harness:&str,source:&str,denied:&[PathBuf])->Result<(SessionRef,SessionAddress),&'static str>{
+fn bounded_candidate<'a>(db:&'a Connection,store:&impl SessionRegistry,principal:&str,instance:&InstanceRef,
+    generation:&str,harness:&str,source:&str,denied:&[PathBuf])->Result<(SessionRef,SessionAddress,BoundedWorkspace<'a>),&'static str>{
     let (candidates,_)=registered_candidates(db,principal,instance,generation,REGISTRY_LIMIT).map_err(|_|"scope_unavailable")?;
     let proofs=registration::ListingProofs::load(db,principal,instance,generation,harness).map_err(|_|"scope_unavailable")?;
     let mut matched=None;
     for (session,native) in candidates {
         if native!=source { continue; }
-        if !proofs.member(&session).map_err(|_|"scope_unavailable")? || !workspace_allowed(db,&session,denied)? { continue; }
+        if !proofs.member(&session).map_err(|_|"scope_unavailable")? { continue; }
+        let Some(workspace)=bounded_workspace(db,&session,denied)? else { continue; };
         let address=SessionAddress{instance:instance.clone(),native_session_id:native};
         verify_binding(store,&session,&address)?;
         if matched.is_some() { return Err("RAG source identity mismatch"); }
-        matched=Some((session,address));
+        matched=Some((session,address,workspace));
     }
     let selected=matched.ok_or("RAG scope denied")?;
     drop(proofs);
@@ -197,11 +228,16 @@ struct CurrentRevision {
     project:PathBuf,
 }
 
+#[cfg(test)]
 fn current_revision(db:&Connection,session:&SessionRef,address:&SessionAddress)->Result<CurrentRevision,&'static str>{
+    current_revision_with_workspace(db,session,address,BoundedWorkspace::Deferred)
+}
+
+fn current_revision_with_workspace(db:&Connection,session:&SessionRef,address:&SessionAddress,workspace:BoundedWorkspace<'_>)->Result<CurrentRevision,&'static str>{
     corpus::schema_ready(db)?;
     let key=canonical_session_ref(address).map_err(|_|"scope_unavailable")?;
     let (revision,partial)=corpus::revision(db,&key)?.ok_or(corpus::NO_TEXT)?;
-    let project=workspace_project(db,session)?;
+    let project=workspace.project(db,session)?;
     Ok(CurrentRevision{key,revision,partial,project})
 }
 
@@ -227,9 +263,15 @@ impl ResolverStrategy<'_> {
     }
 }
 
+#[cfg(test)]
 fn read_selected<T>(db:&Connection,session_ref:SessionRef,address:SessionAddress,expected_project:Option<&Path>,
     with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(SessionRef,SessionAddress,CurrentRevision,T),&'static str>{
-    let current=current_revision(db,&session_ref,&address)?;
+    read_selected_with_workspace(db,session_ref,address,expected_project,BoundedWorkspace::Deferred,with)
+}
+
+fn read_selected_with_workspace<T>(db:&Connection,session_ref:SessionRef,address:SessionAddress,expected_project:Option<&Path>,
+    workspace:BoundedWorkspace<'_>,with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(SessionRef,SessionAddress,CurrentRevision,T),&'static str>{
+    let current=current_revision_with_workspace(db,&session_ref,&address,workspace)?;
     if expected_project.is_some_and(|project| project!=current.project.as_path()) {
         return Err("RAG scope changed");
     }
@@ -263,8 +305,8 @@ fn resolve_strategy<T>(path:&Path,harness:&str,source:&str,strategy:ResolverStra
         ResolverStrategy::Bounded{denied}=>{
             // Keep the production snapshot and bounded selection as before.
             db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
-            let (session_ref,address)=bounded_candidate(db,&store,&owner.owner.principal,&instance,&owner.generation,harness,source,denied)?;
-            read_selected(db,session_ref,address,None,with)?
+            let (session_ref,address,workspace)=bounded_candidate(db,&store,&owner.owner.principal,&instance,&owner.generation,harness,source,denied)?;
+            read_selected_with_workspace(db,session_ref,address,None,workspace,with)?
         }
         #[cfg(test)]
         ResolverStrategy::Exact{denied,pending,..}=>{

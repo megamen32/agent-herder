@@ -1,6 +1,7 @@
 use super::super::super::{
     authority::{
-        bounded_candidate, read_selected, registered_visible, resolve_exact_for_test, resolve_with,
+        bounded_candidate, bounded_workspace, read_selected, registered_visible,
+        resolve_exact_for_test, resolve_with,
     },
     corpus,
     metadata_paging::exact::tests::{fixture, instance},
@@ -85,16 +86,20 @@ fn first_page_and_beyond_page_require_identical_revision_evidence() {
             &[],
         )
     };
-    let (session, address_in_bound) = bounded("native-recent-2048").unwrap();
+    let (session, address_in_bound, workspace) = bounded("native-recent-2048").unwrap();
+    assert_eq!(workspace.project(&tx, &session).unwrap(), PathBuf::new());
     let shared = current_revision(&tx, &session, &address_in_bound).unwrap();
     assert_eq!(shared.revision, "fixture-revision");
-    assert_eq!(bounded("native-old"), Err("RAG scope denied"));
-    assert_eq!(bounded("native-foreign-owner"), Err("RAG scope denied"));
+    assert_eq!(bounded("native-old").err(), Some("RAG scope denied"));
     assert_eq!(
-        bounded("native-foreign-generation"),
-        Err("RAG scope denied")
+        bounded("native-foreign-owner").err(),
+        Some("RAG scope denied")
     );
-    assert_eq!(bounded("native-deleted"), Err("RAG scope denied"));
+    assert_eq!(
+        bounded("native-foreign-generation").err(),
+        Some("RAG scope denied")
+    );
+    assert_eq!(bounded("native-deleted").err(), Some("RAG scope denied"));
 
     for (native, partial) in [("native-recent-2048", false), ("native-old", true)] {
         let CandidatePreparation::PendingFreshResolution(candidate) =
@@ -267,4 +272,95 @@ fn current_schema_and_exact_revision_are_mandatory_even_with_binding() {
     .err()
     .unwrap();
     assert_eq!(missing_revision, corpus::NO_TEXT);
+}
+
+#[test]
+fn filtered_workspace_reuse_is_same_snapshot_and_session_only() {
+    let db = fixture();
+    db.execute_batch("PRAGMA query_only=OFF;").unwrap();
+    db.execute("INSERT INTO settings VALUES ('session:recent-2048','session.workspace.v1',?1,1,'fixture-time')",
+        [r#"{"node_ref":"synthetic-node","path":"/fixture/project/./nested","project_ref":null,"purpose":null}"#]).unwrap();
+    db.execute_batch("PRAGMA query_only=ON;").unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    let other = fixture();
+    let other_tx = other.unchecked_transaction().unwrap();
+    let registered = SessionRef("old".into());
+    let undeclared = SessionRef("no-such-fixture-workspace".into());
+    let allowed = [PathBuf::from("/fictional/not-project")];
+    let blocked = [PathBuf::from("/fixture/project")];
+    let registry = FixtureRegistry(&tx);
+    let instance = instance();
+    let bounded = |native: &str, denied: &[PathBuf]| {
+        bounded_candidate(
+            &tx,
+            &registry,
+            "synthetic-owner",
+            &instance,
+            "synthetic-generation",
+            "codex",
+            native,
+            denied,
+        )
+    };
+    let (session, address, workspace) = bounded("native-recent-2048", &allowed).unwrap();
+    assert_eq!(session, SessionRef("recent-2048".into()));
+    assert_eq!(address.native_session_id, "native-recent-2048");
+    assert_eq!(
+        workspace.project(&tx, &session).unwrap(),
+        PathBuf::from("/fixture/project/nested")
+    );
+    assert_eq!(
+        bounded("native-recent-2048", &blocked).err(),
+        Some("RAG scope denied")
+    );
+    for native in [
+        "native-old",
+        "native-foreign-owner",
+        "native-foreign-generation",
+        "native-deleted",
+    ] {
+        assert_eq!(bounded(native, &allowed).err(), Some("RAG scope denied"));
+    }
+    let witness = || {
+        bounded_workspace(&tx, &registered, &allowed)
+            .unwrap()
+            .unwrap()
+    };
+    // These are fictional metadata observations, never a SourcePermit.
+    assert_eq!(
+        witness().project(&tx, &registered).unwrap(),
+        PathBuf::from("/fixture/project/nested")
+    );
+    assert!(bounded_workspace(&tx, &registered, &blocked)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        witness().project(&tx, &undeclared),
+        Err("RAG scope changed")
+    );
+    assert_eq!(
+        witness().project(&other_tx, &registered),
+        Err("RAG scope changed")
+    );
+    // Legacy undeclared workspace is intentionally allowed, not invented.
+    assert_eq!(
+        bounded_workspace(&tx, &undeclared, &allowed)
+            .unwrap()
+            .unwrap()
+            .project(&tx, &undeclared)
+            .unwrap(),
+        PathBuf::new()
+    );
+    let outside = fixture();
+    assert_eq!(
+        bounded_workspace(&outside, &registered, &allowed).err(),
+        Some("scope_unavailable")
+    );
+    let unavailable = Connection::open_in_memory().unwrap();
+    let unavailable_tx = unavailable.unchecked_transaction().unwrap();
+    // A missing workspace table is different from a valid absent declaration.
+    assert_eq!(
+        bounded_workspace(&unavailable_tx, &registered, &allowed).err(),
+        Some("scope_unavailable")
+    );
 }
