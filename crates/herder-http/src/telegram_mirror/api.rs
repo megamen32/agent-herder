@@ -5,6 +5,8 @@ use std::time::Instant;
 
 /// The owner deleted the topic. Telegram has no code of its own for it.
 pub(super) const NO_TOPIC: i64 = -1;
+/// The request may have been accepted before the connection closed.
+pub(super) const UNKNOWN_OUTCOME: i64 = -2;
 
 pub(super) struct Bot {
     pub conflict: Mutex<Option<Instant>>,
@@ -27,6 +29,10 @@ impl Bot {
             }
             .await
             .map_err(reqwest::Error::without_url);
+            let retryable_connect_error = reply
+                .as_ref()
+                .err()
+                .is_some_and(reqwest::Error::is_connect);
             if let Ok(v) = reply {
                 if v["ok"] == true {
                     return Ok(v["result"].clone());
@@ -54,6 +60,14 @@ impl Bot {
                     }
                     code if code < 500 => return Err(code),
                     _ => {}
+                }
+            } else if method == "sendMessage" {
+                // A connect error means no HTTP request was established.  The
+                // request may still be retried safely.  Once the connection
+                // got far enough for request/response processing to begin,
+                // Telegram may have accepted the message already.
+                if !retryable_connect_error {
+                    return Err(UNKNOWN_OUTCOME);
                 }
             }
             sleep(Duration::from_secs(wait)).await;
@@ -135,5 +149,120 @@ impl Bot {
         Ok(vec![
             json!({"name":name,"mime_type":mime,"data_base64":STANDARD.encode(data)}),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn closes_after_accepting_post_without_retrying() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let n = stream.read(&mut request).await.unwrap();
+            if request[..n].starts_with(b"POST /bottoken/sendMessage ") {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            // Drop the accepted connection after observing the actual request line.
+        });
+
+        let bot = Bot {
+            conflict: Mutex::new(None),
+            base: format!("http://{address}"),
+            token: "token".into(),
+            client: reqwest::Client::new(),
+        };
+        let result = timeout(
+            Duration::from_millis(500),
+            bot.call("sendMessage", json!({"chat_id": 1, "text": "once"})),
+        )
+        .await
+        .expect("ambiguous close must return without retry");
+        assert_eq!(result, Err(UNKNOWN_OUTCOME));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_a_pre_send_transport_failure_for_non_send_calls() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if attempt == 0 {
+                    // Fail before reading the request, so no POST is accepted.
+                    drop(stream);
+                    continue;
+                }
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let body = br#"{"ok":true,"result":[]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.write_all(body).await.unwrap();
+            }
+        });
+
+        let bot = Bot {
+            conflict: Mutex::new(None),
+            base: format!("http://{address}"),
+            token: "token".into(),
+            client: reqwest::Client::new(),
+        };
+        let result = timeout(
+            Duration::from_secs(3),
+            bot.call("getUpdates", json!({})),
+        )
+        .await
+        .expect("pre-send failure should remain retryable");
+        assert_eq!(result, Ok(json!([])));
+    }
+
+    #[tokio::test]
+    async fn retries_send_message_when_connection_is_refused_before_post() {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            let listener = TcpListener::bind(address).await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let body = br#"{"ok":true,"result":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+
+        let bot = Bot {
+            conflict: Mutex::new(None),
+            base: format!("http://{address}"),
+            token: "token".into(),
+            client: reqwest::Client::new(),
+        };
+        let result = timeout(
+            Duration::from_secs(3),
+            bot.call("sendMessage", json!({"chat_id": 1, "text": "retry"})),
+        )
+        .await
+        .expect("connection refusal before POST should remain retryable");
+        assert_eq!(result, Ok(json!([])));
     }
 }

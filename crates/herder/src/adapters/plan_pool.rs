@@ -3,12 +3,11 @@
 //! published under opaque `backend_id`s, decisions are pure functions, the
 //! network happens only in `read`.
 use super::quota_providers::{READ_BUDGET, endpoint, fetch, client, read_provider};
+use crate::application::account_names;
 use crate::application::interface_quota::bounded_with;
 use crate::application::plan_credentials::{self, Credential};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-mod opencode_glm;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -29,7 +28,7 @@ pub fn account_row(cred: &Credential, reading: &Value) -> Value {
         "state": reading["state"], "error_class": reading["error_class"],
         "used_percent": reading["used_percent"], "reset_at": reading["reset_at"],
         "limit_reached": reading["limit_reached"], "allowed": reading["allowed"],
-        "windows": reading["windows"], "plan_type": reading["plan_type"],
+        "windows": reading["windows"], "plan_type": reading["plan_type"], "name": cred.label,
     })
 }
 
@@ -179,39 +178,35 @@ async fn read_one(provider: &'static str, cred: Credential, endpoint: &'static s
 /// The provider row with every store account read live. Fail open: a store
 /// that answers nothing leaves today's single-key row unchanged.
 pub async fn read(provider: &'static str, home: Option<&std::path::Path>) -> Value {
+    let mut primary = read_provider(provider, home).await;
     // Adapter identity dispatch stays at the adapter edge; plan_credentials
     // only assembles what the stores answered.
-    let (creds, regional) = match provider {
-        "glm" => {
-            let ((mut entries, regional), omni) = tokio::join!(
-                opencode_glm::read(), plan_credentials::omniroute_entries("glm"),
-            );
-            entries.extend(omni);
-            (plan_credentials::collect_glm(plan_credentials::herder_glm_key(), entries), regional)
-        }
+    let creds = match provider {
+        "glm" | "minimax" => plan_credentials::collect_keys(
+            super::quota_providers::own_key(provider),
+            &super::opencode_auth::accounts(provider, super::quota_providers::credential_file),
+            plan_credentials::omniroute_entries(provider).await,
+        ),
         "codex" => {
             let (omni, ocx) = tokio::join!(
                 plan_credentials::omniroute_entries("codex"),
                 plan_credentials::opencodex_entries(),
             );
-            (plan_credentials::with_chatgpt_accounts(plan_credentials::collect_codex(
+            plan_credentials::with_chatgpt_accounts(plan_credentials::collect_codex(
                 plan_credentials::codex_cli_entry(home),
                 omni,
                 ocx,
-            )), Default::default())
+            ))
         }
-        _ => Default::default(),
+        _ => Vec::new(),
     };
-    let primary_cred = creds.iter().find(|c| c.primary);
-    let mut primary = if let Some(cred) = primary_cred.filter(|c| regional.contains(&c.backend_id)) {
-        let mut row = read_one(provider, cred.clone(), opencode_glm::CHINA_QUOTA, now_ms()).await;
-        row["provider"] = json!(provider);
-        row
-    } else {
-        read_provider(provider, home).await
-    };
+    let mails = creds.iter().filter_map(|c| Some((format!("{provider}:{}", c.backend_id), c.email.clone()?)));
+    account_names::remember(&format!("{provider}/direct"), mails.collect());
     let extras: Vec<Credential> = creds.iter().filter(|c| !c.primary).cloned().collect();
-    let mut rows: Vec<Value> = primary_cred.into_iter().map(|cred| account_row(cred, &primary)).collect();
+    let mut rows: Vec<Value> = Vec::new();
+    if let Some(cred) = creds.iter().find(|c| c.primary) {
+        rows.push(account_row(cred, &primary));
+    }
     if extras.is_empty() {
         if let Some(row) = rows.first() {
             primary["backend_id"] = row["backend_id"].clone();
@@ -224,7 +219,6 @@ pub async fn read(provider: &'static str, home: Option<&std::path::Path>) -> Val
     let now = now_ms();
     let mut set = tokio::task::JoinSet::new();
     for cred in extras {
-        let endpoint = if regional.contains(&cred.backend_id) { opencode_glm::CHINA_QUOTA } else { endpoint };
         set.spawn(read_one(provider, cred, endpoint, now));
     }
     while let Some(joined) = set.join_next().await {
@@ -245,6 +239,8 @@ mod tests {
             token: format!("tok-{id}"),
             account: None,
             primary,
+            label: None,
+            email: Some("private@mail.example".into()),
         }
     }
 
@@ -260,7 +256,7 @@ mod tests {
         let cred = cred("a", true);
         let row = account_row(&cred, &reported("a", 10., false));
         let dump = serde_json::to_string(&row).unwrap();
-        assert!(!dump.contains("tok-a"));
+        assert!(!dump.contains("tok-a") && !dump.contains('@'));
         assert_eq!(row["backend_id"], "a");
         assert_eq!(row["used_percent"], 10.);
         let failed = account_row(&cred, &json!({"state": "unknown", "error_class": "auth"}));

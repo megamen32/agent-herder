@@ -120,6 +120,45 @@ class Installer(unittest.TestCase):
 
 
 class MacReleaseInstaller(unittest.TestCase):
+    def test_rollback_refuses_missing_or_incomplete_previous_release(self):
+        # No remote downloads or harnesses: the two symlinks model a retained
+        # release and a previously installed version that was cleaned up.
+        with tempfile.TemporaryDirectory() as directory:
+            tmp=Path(directory)
+            home=tmp/"home"
+            current=home/"releases/dev-current"
+            previous=home/"releases/dev-previous"
+            current.mkdir(parents=True)
+            (current/"VERSION").write_text("dev-current\n")
+            (home/"current").symlink_to("releases/dev-current")
+            (home/"previous").symlink_to("releases/dev-previous")
+            fake=tmp/"tools";fake.mkdir()
+            uname=fake/"uname"
+            uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo arm64;; *) exit 1;; esac\n')
+            uname.chmod(0o755)
+            env={"PATH":str(fake)+":"+os.environ["PATH"],"HOME":str(tmp),
+                 "AGENT_HERDER_HOME":str(home)}
+            def rollback():
+                return subprocess.run(["sh",str(ROOT/"scripts/install.sh"),"--rollback"],
+                    capture_output=True,text=True,env=env)
+            def assert_preserved():
+                result=rollback()
+                self.assertNotEqual(result.returncode,0,result.stdout+result.stderr)
+                self.assertIn("previous version",result.stderr)
+                self.assertEqual(os.readlink(home/"current"),"releases/dev-current")
+                self.assertEqual(os.readlink(home/"previous"),"releases/dev-previous")
+                self.assertEqual((home/"current/VERSION").read_text().strip(),"dev-current")
+            assert_preserved()
+            previous.mkdir()
+            assert_preserved()  # Directory alone is not a completed release.
+            (previous/"VERSION").write_text("different-version\n")
+            assert_preserved()
+            (previous/"VERSION").write_text("dev-previous\n")
+            result=rollback()
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertEqual((home/"current/VERSION").read_text().strip(),"dev-previous")
+            self.assertEqual(os.readlink(home/"previous"),"releases/dev-current")
+
     def test_exact_source_mac_bundle_and_stale_release_preservation(self):
         target="aarch64-apple-darwin"
         sha="a"*40
@@ -157,6 +196,21 @@ class MacReleaseInstaller(unittest.TestCase):
             self.assertIn("cannot download",install(ok=False))
             self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),sha)
             m.pack(binaries,web,"dev-b",newer,out,target=target)
+            # A misbound checksum can verify another downloaded file rather
+            # than the archive. Do not advance current on that partial proof.
+            checksum=out/(m.bundle_name(target,newer)+".sha256")
+            valid_checksum=checksum.read_bytes()
+            marker_digest=hashlib.sha256((out/"SOURCE_SHA").read_bytes()).hexdigest()
+            for invalid_checksum in (
+                f"{marker_digest}  SOURCE_SHA\n".encode(),
+                valid_checksum + f"{marker_digest}  SOURCE_SHA\n".encode(),
+                f"{'0'*64}  {m.bundle_name(target,newer)}\n".encode(),
+            ):
+                checksum.write_bytes(invalid_checksum)
+                self.assertIn("checksum",install(ok=False))
+                self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),sha)
+                self.assertEqual([p.name for p in home.glob(".*")],[])
+            checksum.write_bytes(valid_checksum)
             install()
             self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),newer)
             install("--rollback")

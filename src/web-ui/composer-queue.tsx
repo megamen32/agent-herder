@@ -1,4 +1,5 @@
 import * as React from 'react';
+import {SessionQuestions} from './session-questions.js';
 import {canDeleteOutboxEntry,canSteerOutboxEntry,isOutboxUnfinished,outboxStatusLabel,type OutboxEntry,type DeliveryMode,type MessageAdmissionDispatcher} from './composer-delivery.js';
 import {ComposerSendControl,QueueProcessingControl,VoiceComposerControl,isComposerSubmitShortcut} from './composer-controls.js';
 import {AutopilotGoalPanel,UnfinishedGoalLink} from './autopilot-goal-panel.js';
@@ -12,7 +13,9 @@ import {sessionKey as keyOf} from './session-list.js';
 import type {HerderSession} from './session-activity-panel.js';
 import type {HarnessCapabilities,SessionMessageView} from '../types/index.js';
 import './composer-queue.css';
-import {createFleetClient} from './fleet/client.js';
+import {LimitRing} from './quota-panel.js';
+import {createFleetClient, FleetClientError} from './fleet/client.js';
+import {readProblem} from './codex-navigation.js';
 import {machineName} from './session-sidebar.js';
 import {filterKnownProjectPaths} from './projects-settings.js';
 import type {FleetHost, FleetHarness} from '../mesh/fleet-contract.js';
@@ -81,6 +84,14 @@ export function hostOutbox<T extends Address>(entries: readonly T[], hostId?: st
 
 export const canEditQueuedEntry=(entry:OutboxEntry)=>entry.mode==='queue'&&entry.status==='ready'&&!entry.jobId&&!entry.nativeTurnId;
 
+/** What the row of a message says when it did not get through; undefined = nothing to say. */
+export function queueTrouble(entry:Pick<OutboxEntry,'status'|'error'>):string|undefined{
+  if(entry.status==='unknown')return 'Дошло ли сообщение, неизвестно.';
+  if(entry.status!=='failed')return undefined;
+  if(entry.error?.includes('owner_sso_required'))return 'Не отправлено: писать в чаты может только владелец.';
+  return `Не отправлено: ${entry.error&&/[а-яё]/i.test(entry.error)?entry.error:'сервер не принял сообщение.'}`;
+}
+
 export function ComposerQueue({entries,busy,pending,canSteer,onSteer,onCancel,onEdit,onCheck,onRetry,onDismiss}:{
   entries:OutboxEntry[];busy:ReadonlySet<string>;pending:(id:string)=>boolean;canSteer:(entry:OutboxEntry)=>boolean;
   onSteer:(id:string)=>void;onCancel:(id:string)=>void;onEdit:(id:string)=>void;onCheck:(entry:OutboxEntry)=>void;onRetry:(id:string)=>void;onDismiss:(id:string)=>void;
@@ -97,6 +108,7 @@ export function ComposerQueue({entries,busy,pending,canSteer,onSteer,onCancel,on
       {canDeleteOutboxEntry(entry)&&<button type="button" className="composer-queue-action" disabled={busy.has(entry.inputId)} aria-label="Отменить сообщение очереди" title="Отменить" onClick={()=>onCancel(entry.inputId)}><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M8 5V3h4v2M6 5l1 12h6l1-12M9 8v6M11 8v6"/></svg></button>}
       <button type="button" className="composer-queue-action" aria-label="Подробнее о сообщении очереди" aria-expanded={expanded.has(entry.inputId)} title="Подробнее" onClick={()=>toggle(entry.inputId)}>···</button>
     </div>
+    {queueTrouble(entry)&&!expanded.has(entry.inputId)&&<p className="composer-queue-trouble" role="status">{queueTrouble(entry)}{entry.status==='unknown'?<button type="button" onClick={()=>onCheck(entry)}>Проверить</button>:entry.nonRetryable!==true&&<button type="button" onClick={()=>onRetry(entry.inputId)}>Повторить</button>}</p>}
     {expanded.has(entry.inputId)&&<div className="composer-queue-details">
       <small>{outboxStatusLabel(entry.status)}</small><p>{entry.text}</p>
       {entry.images?.map(image=><img src={image.url} alt={image.fileName} key={image.id}/>)}
@@ -390,19 +402,25 @@ export const creationHost = (hosts:FleetHost[],{picked,saved,fallback}:{picked?:
   [picked,saved,fallback].map(id=>hosts.find(h=>h.hostId===id)).find(Boolean) ?? hosts[0];
 export const creationSummary = (host:FleetHost,agent:FleetHarness,cwd:string) =>
   `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'проект не выбран'}`;
+/** What a failed start means. The task goes out only into a created chat, so trying again never sends it twice. */
+export const startFailure = (error:unknown) => error instanceof FleetClientError && error.status>=400 && error.status<500
+  ? ['Чат не создан, задача не начата.',readProblem(error),'Текст сохранён здесь.'].filter(Boolean).join(' ')
+  : 'Ответ не пришёл, задача не отправлена. Текст сохранён здесь. В списке мог остаться пустой чат.';
 type ChatFolder = {cwd?:string|null; hostId?:string|null};
 /** Real project folders of one machine, the one worked in last first. A chat without a machine belongs to the local one. */
 export const recentProjects = (chats:readonly ChatFolder[],hostId:string,localHostId:string) =>
   [...new Set(filterKnownProjectPaths(chats.filter(chat=>(chat.hostId||localHostId)===hostId).map(chat=>(chat.cwd??'').replace(/(.)\/+$/,'$1'))))];
 /** Why «Начать» is grey, in words that say what to do. Nothing while it can be pressed. */
-export function whyNotStart(state:{loading:boolean;host:boolean;cwd:string;task:string;busy:boolean;locked:boolean}):string|undefined {
-  if(state.busy || state.locked) return undefined;
+export function whyNotStart(state:{loading:boolean;host:boolean;cwd:string;task:string;busy:boolean}):string|undefined {
+  if(state.busy) return undefined;
   if(!state.host) return state.loading ? 'Ищу свободного агента…' : undefined;
   if(!state.cwd.startsWith('/')) return 'Выберите проект: это папка, в которой агент будет работать.';
   return state.task.trim() ? undefined : 'Напишите, что нужно сделать.';
 }
 export function creationPreset(agents:FleetHarness[], projects:string[], saved?:Partial<CreationDraft>) {
-  return {harness: agents.find(id=>id===saved?.harness) ?? agents[0],
+  // The server names its agents in no fixed order; the same person gets the same one each time.
+  const known=(Object.keys(agentNames) as FleetHarness[]).find(id=>agents.includes(id)) ?? agents[0];
+  return {harness: agents.find(id=>id===saved?.harness) ?? known,
     cwd: projects.find(path=>path===saved?.cwd) ?? projects[0] ?? ''};
 }
 type Choice = CreationDraft & {hostId:string};
@@ -427,7 +445,7 @@ export function useCreateSession(api:CreationApi) {
   const [tier,setTier]=React.useState<Choice['serviceTier']>('normal');
   const [busy,setBusy]=React.useState(false);
   const [error,setError]=React.useState('');
-  const [locked,setLocked]=React.useState(false);
+  const [failed,setFailed]=React.useState(false);
   const gate=React.useRef(false), generation=React.useRef(0), edited=React.useRef(false);
   const chats=React.useRef<readonly ChatFolder[]>([]), local=React.useRef('');
   const chooseAgent=(id:FleetHarness, saved?:Choice)=>{
@@ -441,10 +459,10 @@ export function useCreateSession(api:CreationApi) {
     if(preset.harness) chooseAgent(preset.harness,saved);
   };
   const prepare=async(rows:readonly ChatFolder[],preferred?:string,folder?:string)=>{
-    if(locked || gate.current) return;
+    if(gate.current) return;
     const run=++generation.current;
     edited.current=false;
-    setError(''); setHost(undefined); setHosts([]); setAgent(undefined); chats.current=rows;
+    setError(''); setFailed(false); setHost(undefined); setHosts([]); setAgent(undefined); chats.current=rows;
     try {
       const [info,page]=await Promise.all([fleet.hosts(AbortSignal.timeout(10000),true),
         api<{sessions:ChatFolder[]}>('/api/fleet/chats?scope=all&limit=500',{signal:AbortSignal.timeout(10000)}).catch(()=>undefined)]);
@@ -485,7 +503,7 @@ export function useCreateSession(api:CreationApi) {
   const suggestions=query===undefined?[]:query.startsWith('/')?dirs:projects.map(path=>({path,name:projectName(path)}))
     .filter(p=>p.name.toLowerCase().includes(query.toLowerCase()));
   const pick=(path:string)=>{edited.current=true;setQuery(undefined);setCwd(path);};
-  const canStart=!!(host && agent && cwd.startsWith('/') && task.trim() && !busy && !locked);
+  const canStart=!!(host && agent && cwd.startsWith('/') && task.trim() && !busy);
   const createNewSession=async(open:(agent:string,id:string,host:string,task:string)=>void)=>{
     if(!canStart || !host || !agent)return;
     await runAutomationWrite(gate,async()=>{
@@ -493,25 +511,25 @@ export function useCreateSession(api:CreationApi) {
       const choice={hostId,harness:agent,cwd,model,serviceTier:tier};
       const payload=creationPayload(choice,new Date().toISOString(),inputId);
       if(!payload)return;
-      setBusy(true);setError('');
+      setBusy(true);setError('');setFailed(false);
       try {
         const receipt=await fleet.create({...payload,harness:agent,hostId,inputId});
-        if(receipt.state==='not_attempted'){setError('Чат не создан. Проверьте агента и проект и попробуйте снова.');return;}
+        if(receipt.state==='not_attempted'){setFailed(true);setError('Чат не создан, задача не начата. Выберите другого агента или проект и попробуйте ещё раз.');return;}
         const a=receipt.address;
         if(receipt.state!=='created'||receipt.inputId!==inputId||a?.hostId!==hostId||a.harness!==agent||!a.nativeSessionId)throw new Error();
         if(edited.current){
           try {localStorage.setItem(preferenceKey,JSON.stringify(choice));} catch { /* Preferences are optional. */ }
         }
         setTask('');setShowCreateSession(false);open(agent,a.nativeSessionId,hostId,task);
-      } catch {
-        setLocked(true);
-        setError('Ответ не получен. Скопируйте задачу и проверьте список чатов.');
+      } catch(problem) {
+        setFailed(true);
+        setError(startFailure(problem));
       } finally {setBusy(false);}
     });
   };
-  const reason=whyNotStart({loading:!error,host:!!(host&&agent),cwd,task,busy,locked});
+  const reason=whyNotStart({loading:!error,host:!!(host&&agent),cwd,task,busy});
   return {reason,showCreateSession,setShowCreateSession,prepare,createNewSession,task,setTask,host,hosts,chooseHost,agent,chooseAgent,
-    cwd,query,setQuery,setCwd,pick,suggestions,models,model,setModel,tier,setTier,busy,error,canStart,locked,setLocked,edited};
+    cwd,query,setQuery,setCwd,pick,suggestions,models,model,setModel,tier,setTier,busy,error,canStart,failed,edited};
 }
 
 function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
@@ -524,12 +542,12 @@ function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
   const openProjects=()=>{if(c.query===undefined)c.setQuery('');};
   return <div className="composer-create-panel">
     <textarea className="composer-create-task" autoFocus aria-label="Что нужно сделать?" placeholder="Что нужно сделать?" value={c.task} readOnly={c.busy} onChange={e=>c.setTask(e.target.value)}/>
-    <div className="composer-create-actions"><button type="submit" className="btn main composer-create-submit" disabled={!c.canStart}>{c.busy?'Начинаю…':'Начать'}</button>
-      <button type="button" className="btn" disabled={c.busy} onClick={()=>{c.setLocked(false);c.setShowCreateSession(false);}}>Отмена</button>
+    <div className="composer-create-actions"><button type="submit" className="btn main composer-create-submit" disabled={!c.canStart}>{c.busy?'Начинаю…':c.failed?'Попробовать ещё раз':'Начать'}</button>
+      <button type="button" className="btn" disabled={c.busy} onClick={()=>c.setShowCreateSession(false)}>Отмена</button>
       {c.reason && <span className="composer-create-reason" role="status">{c.reason}</span>}</div>
     {c.error && <div className="notice bad" role="alert">{c.error}</div>}
     {host && agent && <><div className="hint">{creationSummary(host,agent,cwd)} <button type="button" className="quiet-button" aria-expanded={expanded} onClick={()=>toggle(!expanded)}>{expanded?'Скрыть настройки':'Изменить'}</button></div>
-    {expanded && <fieldset className="composer-create-row" disabled={c.busy||c.locked} onChange={()=>{c.edited.current=true;}}>
+    {expanded && <fieldset className="composer-create-row" disabled={c.busy} onChange={()=>{c.edited.current=true;}}>
       <div className="cwd-picker" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))c.setQuery(undefined);}}>
         <label className="field">Проект<input value={c.query??projectName(cwd)} placeholder="Название или путь" autoComplete="off" onFocus={openProjects} onClick={openProjects} onChange={e=>{const value=e.target.value;c.setQuery(value);c.setCwd(value.startsWith('/')?value:'');}}/></label>
         {(!c.suggestions.length || !cwd) && <div className="hint">{cwd || 'Папка, в которой агент будет работать.'}</div>}
@@ -593,7 +611,7 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
   const {showCreateSession,setShowCreateSession} = creation;
   return <div className="composer-stack">
       {goalCommandUnavailable && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
-
+      {!showCreateSession && activeSession?.hostId && <SessionQuestions key={`${activeSession.hostId}:${activeKey}`} target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}}/>}
       <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
       {currentLocalTranscript && detailsVerified && !cachedDetails && details?.session && keyOf(details.session) === activeKey && details.session.hostId === currentLocalTranscript.scope.hostId && activeSession?.status !== "running" && <QuotaStopLine proof={currentLocalTranscript.quotaStop} status={details.session.status} held={details.session.meta?.humanStopHeld} timestamps={[...currentLocalTranscript.events.map(event=>integratorEventDisplay(event).message.timestamp),...details.messages.map(message=>message.timestamp)]} pending={sending || activeOutbox.length > 0 || scopedOutbox.some(entry => entry.sessionKey === activeKey && entry.createdAt >= (currentLocalTranscript.quotaStop?.observedAtMs ?? 0))}/> }<div className="activity-slot">{!showCreateSession && !readOnlySession && details && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
       {!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
@@ -639,6 +657,7 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
             {!modelOptionsLoading && modelOptionsHarness === modelSwitchHarness && modelOptions.length === 0 && <div className="composer-model-note">Сервер не вернул моделей для {modelSwitchHarness}.</div>}
             {modelOptions.map((model) => <button type="button" role="option" aria-selected={model === currentModelOption(activeSession?.model, modelOptions)} className={model === currentModelOption(activeSession?.model, modelOptions) ? "current" : ""} key={model} onClick={() => void changeSessionModel(model)} title={model}>{modelOptionLabel(model)}{modelOptions.filter(option => shortModelLabel(option) === shortModelLabel(model)).length > 1 && <small className="model-provider">{modelSourceLabel(model)}</small>}</button>)}
           </div>}
+          {!showCreateSession && <LimitRing model={composerModel} />}
           <VoiceComposerControl key={activeKey??"no-session"} sessionKey={activeKey??""} disabled={!activeKey||readOnlySession} onTranscript={appendVoiceTranscript} />
           {stopError && <span className="composer-stop-error" role="alert">{stopError}</span>}
           <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />

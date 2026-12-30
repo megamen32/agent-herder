@@ -144,3 +144,12 @@ jobs:
           path: ${{ runner.temp }}/browser-fixture
           if-no-files-found: ignore
           retention-days: 7
+      - name: Remember which files passed
+        if: github.event_name == 'pull_request' && steps.needed.outputs.run == 'true' && steps.needed.outputs.permission_ui == 'true'
+        run: echo "TESTED_TREE=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_ENV" "$RUNNER_TEMP/tested-tree"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request' && steps.needed.outputs.run == 'true' && steps.needed.outputs.permission_ui == 'true'
+        with:
+          name: tested-browser-${{ env.TESTED_TREE }}
+          path: ${{ runner.temp }}/tested-tree
+          retention-days: 3

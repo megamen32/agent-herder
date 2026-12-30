@@ -58,5 +58,6 @@ jobs:
     with:
       os: ${{ matrix.os }}
       macos_target: ${{ matrix.target }}
+      macos_archive: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'merge-batch/')) }}
       native_herder: ${{ needs.select.outputs.herder == 'true' }}
       native_watch: ${{ needs.select.outputs.watch == 'true' }}
