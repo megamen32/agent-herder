@@ -216,3 +216,40 @@ test('the working deputy holds the role once and gives it back with the work', a
   assert.equal(f.joins[1].release,true);
   assert.equal(f.deliveries.length,1);
 });
+
+const seen = (reading, time) => ({ ...reading, seen_at:new Date(time).toISOString() });
+
+test('the same reset used up again after an early hand-back gets a second deputy, report and role', async () => {
+  const f=setup(); f.answer='first\nNO_WORK_LEFT'; await main(); await main();
+  f.reading=seen({status:'ok'},f.time); await main();
+  assert.equal(f.rows.find(r=>r.key.includes('handover:')).value.phase,'done'); assert.equal(f.asks.length,1);
+  f.reading=seen(limited,f.time-minute); f.time+=minute; await main();
+  assert.equal(f.asks.length,1,'a rejection older than the clearance starts nothing');
+  f.answer='second report\nNO_WORK_LEFT'; f.reading=seen(limited,f.time); await main();
+  assert.equal(f.asks.length,2);
+  assert.equal(f.asks[1].options.session,undefined);
+  assert.doesNotMatch(f.asks[1].prompt,/Last report/);
+  await main(); assert.equal(f.joins.filter(j=>j.role==='deputy'&&!j.release).length,2);
+  f.time=reset; await main();
+  assert.equal(f.deliveries.length,2);
+  assert.notEqual(f.deliveries[0].request_key,f.deliveries[1].request_key);
+  assert.match(f.deliveries[1].message,/second report/);
+  await main(); assert.equal(f.deliveries.length,2);
+});
+
+test('only a finished hand-back can start again, and only by a newer rejection', () => {
+  const time=reset-30*minute, done={ reset, report:'last', rounds:2, phase:'done', endedAt:new Date(time-minute).toISOString().replace('Z','') };
+  for (const [item, reading, expected] of [
+    [done, seen(limited,time), 'start'], [done, seen(limited,time-minute), 'wait'], [done, limited, 'wait'],
+    [done, seen({status:'ok'},time), 'wait'], [{...done,endedAt:undefined}, seen(limited,time), 'start'],
+    [{...done,phase:'unknown'}, seen(limited,time), 'wait'], [{...done,phase:'returning'}, seen(limited,time), 'wait'],
+  ]) assert.equal(nextMove(item, reading, time), expected);
+  assert.equal(nextMove(done, seen(limited,time), reset-9*minute), 'wait');
+});
+
+test('a refused return keeps the time of its clearance, so a newer rejection still starts a deputy', async () => {
+  const f=setup(); await main(); f.reading=seen({status:'ok'},f.time); f.error={effect:'none'}; await main();
+  f.error=null; f.time+=minute; f.reading=seen(limited,f.time); await main();
+  assert.equal(f.deliveries.length,2); assert.equal(f.deliveries[0].request_key,f.deliveries[1].request_key);
+  await main(); assert.equal(f.asks.length,2);
+});

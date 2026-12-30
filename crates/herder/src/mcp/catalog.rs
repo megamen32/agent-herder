@@ -23,6 +23,9 @@ mod flat_rows_internal;
 mod flat_rows_retired;
 #[path = "catalog/routing.rs"]
 mod routing;
+#[path = "catalog/joins.rs"]
+mod joins;
+pub use joins::{JOINS, Join, Switch, joined};
 #[allow(dead_code)]
 #[path = "catalog/domain_schema.rs"]
 mod domain_schema;
@@ -36,6 +39,8 @@ mod process_workflow;
 mod automation_resources;
 #[path = "catalog/coordination.rs"]
 mod coordination;
+#[path = "catalog/goal_tree.rs"]
+mod goal_tree;
 pub use delivery::*;
 pub use flat::*;
 use flat_rows_a::*;
@@ -48,6 +53,7 @@ pub use session_requests::*;
 pub use process_workflow::*;
 pub use automation_resources::*;
 use coordination::*;
+use goal_tree::*;
 
 
 schema_as!(ResourceRef => String);

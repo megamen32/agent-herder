@@ -10,11 +10,11 @@ spec.loader.exec_module(m)
 
 class AdapterTestPlan(unittest.TestCase):
     def test_isolated_fast_agent_and_minimax_have_existing_targets(self):
-        plan=m.plan(['crates/herder/src/adapters/fast_agent_port/runtime.rs'])
+        plan=m.plan(['crates/herder/src/adapters/fast_agent/worker.rs'])
         self.assertEqual(plan['mode'],'shadow-focus')
         self.assertEqual(plan['modules'],['fast-agent'])
-        self.assertEqual(plan['integration_tests'],['fast_agent_ahap'])
-        self.assertEqual(plan['library_filters'],['adapters::fast_agent_port'])
+        self.assertEqual(plan['integration_tests'],['fast_agent_worker'])
+        self.assertEqual(plan['library_filters'],['adapters::fast_agent'])
         minimax=m.plan(['crates/herder/src/adapters/minimax_code/read/port.rs'])
         self.assertEqual(minimax['mode'],'shadow-focus')
         self.assertEqual(minimax['integration_tests'],['other_adapters_minimax'])

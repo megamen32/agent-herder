@@ -42,7 +42,7 @@ async fn cron_and_manual_admissions_are_disjoint() {
     let app = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
     let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
     app.workflows.save_source("sample", source, Some(0)).unwrap();
-    let mut file = app.workflows.read().unwrap();
+    let mut file = app.workflows.read_to_change().unwrap();
     let due = unix_ms();
     file.automations[0].next_fire_at_ms = Some(due);
     app.workflows.write(&file).unwrap();

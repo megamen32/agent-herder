@@ -313,3 +313,39 @@ fn the_owner_side_understands_what_a_full_profile_answers() {
         assert_eq!(crate::adapters::ahap::tab_limit::told(&frame), Some(details), "{count} tabs");
     }
 }
+
+/// Live 29.12: herder's own finished chats left at `/c/local-chatgpt:…` were never closed (no chat id parses from the route).
+#[test]
+fn table_herder_s_chat_without_a_chat_id_is_a_finished_chat_unless_a_live_draft_or_a_person_holds_it() {
+    let own = "https://chatgpt.com/c/local-chatgpt:300";
+    let sending = Draft { state: DraftState::Sending, ..draft("live", None) };
+    for (tab, memory, used, herder, evictable_now) in [
+        (json!({"tabId": 7, "url": own, "routeKey": "chatgpt:finished"}), vec![], Use::Read, true, true),
+        (json!({"tabId": 7, "url": own}), vec![("conversation/x", 7)], Use::Read, true, true),
+        (json!({"tabId": 7, "url": own}), vec![("readtab:7", 7)], Use::Read, true, true),
+        (json!({"tabId": 7, "url": own}), vec![("draft:live", 7)], Use::Reserved, true, false),
+        (json!({"tabId": 7, "url": own, "routeKey": "chatgpt:finished", "leased": true}), vec![], Use::Read, true, false),
+        (json!({"tabId": 7, "url": own}), vec![], Use::Home, false, true),
+        (json!({"tabId": 7, "url": "https://chatgpt.com/", "routeKey": "chatgpt:home"}), vec![], Use::Home, true, true),
+    ] {
+        let memory: BTreeMap<String, u64> = memory.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        let got = slots(&listing(vec![tab.clone()], vec![]), &memory, std::slice::from_ref(&sending), B, NOW);
+        assert_eq!((got[0].used, got[0].herder), (used, herder), "{tab} {memory:?}");
+        assert_eq!(evictable(&got[0]), evictable_now, "{tab} {memory:?}");
+    }
+}
+
+#[test]
+fn table_recorded_names_only_the_tabs_herder_s_records_use() {
+    let sending = Draft { state: DraftState::Sending, ..draft("live", None) };
+    let memory = BTreeMap::from([
+        ("anchor".to_owned(), 1u64),
+        ("conversation/x".to_owned(), 2),
+        ("readtab:3".to_owned(), 3),
+        ("draft:live".to_owned(), 4),
+        ("draft:gone".to_owned(), 5),
+        (format!("idle:{REMOTE}:answer"), 6),
+        (format!("evicted:{REMOTE}"), 7),
+    ]);
+    assert_eq!(recorded(&memory, &[sending]), HashSet::from([1, 2, 3, 4]));
+}

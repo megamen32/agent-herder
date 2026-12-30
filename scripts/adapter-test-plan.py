@@ -23,10 +23,10 @@ SHARED_CONTRACT_FILTERS=(
 # hermetic routine fixture and is deliberately absent from the fast mapping.
 FAMILIES={
     'fast-agent':{
-        'prefixes':('src/adapters/fast_agent/','src/adapters/fast_agent_port/'),
-        'files':('src/bin/herder_fast_agent_ahap.rs','tests/fast_agent_ahap.rs'),
-        'filters':('adapters::fast_agent_port',),
-        'tests':('fast_agent_ahap',),'isolated_candidate':True,
+        'prefixes':('src/adapters/fast_agent/',),
+        'files':('tests/fast_agent_worker.rs',),
+        'filters':('adapters::fast_agent',),
+        'tests':('fast_agent_worker',),'isolated_candidate':True,
     },
     'minimax-code':{
         'prefixes':('src/adapters/minimax_code/',),

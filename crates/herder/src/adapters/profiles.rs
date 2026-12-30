@@ -61,6 +61,8 @@ pub struct AdapterProfile {
     pub self_registering: bool,
     /// The shipped Rust runner serves this harness without a separate script.
     pub native_runner: bool,
+    /// Absolute paths its runner needs; it takes no other variable.
+    pub runner_paths: &'static [&'static str],
     /// The Rust runner writes under a lease that the owner claims at start.
     pub lease_writer: Option<LeaseWriter>,
     pub thread_binding: bool,
@@ -164,6 +166,16 @@ pub fn profile(name: &str) -> AdapterProfile {
         },
         "fast-agent" => P {
             session_keys: true,
+            registration: true,
+            self_registering: true,
+            native_runner: true,
+            runner_paths: &["FAST_AGENT_HOME", "FAST_AGENT_BIN"],
+            model_at_create: true,
+            reference: true,
+            ..P::default()
+        },
+        "fast-agent-archive" => P {
+            session_keys: true,
             extra_registration: true,
             reader: Reader::Yaml,
             reference: true,
@@ -264,7 +276,7 @@ fn admission_is_negotiated_for_the_bound_transport() {
 fn offline_sources_and_reader_aliases() {
     for (name, reader) in [
         ("qoder", Reader::Archive),
-        ("fast-agent", Reader::Yaml),
+        ("fast-agent-archive", Reader::Yaml),
         ("minimax", Reader::Store),
         ("minimax-code", Reader::Store),
         ("hermes", Reader::Mcp),

@@ -5,6 +5,7 @@ mod approval;
 mod files;
 mod record;
 mod recover;
+mod sends;
 mod store;
 mod types;
 #[cfg(test)]
@@ -28,5 +29,6 @@ const MAX_BYTES: usize = 64 * 1024;
 pub(super) const DEFAULT_ROOT: &str = ".local/state/agent-herder/browser-chat-drafts";
 pub(super) use files::*;
 pub(super) use record::*;
+pub(super) use sends::*;
 pub(super) use store::*;
 pub(super) use types::*;

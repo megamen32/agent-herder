@@ -57,6 +57,10 @@ pub(super) struct Turn {
     pub now: u64,
     pub interval: u64,
     pub max: u32,
+    /// The harness may continue an answer that has no report, offer or failure.
+    pub unmarked: bool,
+    /// Continuations of the same answer before the parent is asked.
+    pub stalls: u32,
 }
 
 pub(super) fn save(writer: &Writer, scope: &str, session: &str, s: &State, now: u64) -> Result<()> {
@@ -388,9 +392,10 @@ pub(super) fn admit(
         &hex(&Sha256::digest(answer.as_bytes())),
         &s.auto,
         turn.max,
-        !idle_only,
+        turn.unmarked && !idle_only,
     );
     let (plan, history) = policy::unless_old(plan, history, park::stale(park::last_sent_age(writer.connection(), &turn.session, turn.now)));
+    let (plan, history) = crate::domain::continue_rules::limit_stall(plan, history, turn.stalls);
     // A later Wait of the same input never replaces the result already settled for it.
     if !(plan == Plan::Wait && readiness_recorded(writer, &turn.session, intent)) {
         record_readiness(

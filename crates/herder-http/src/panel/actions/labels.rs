@@ -6,7 +6,7 @@ use std::{fs::{self,DirBuilder,File,OpenOptions},io::{self,Read,Write},os::unix:
 
 const MAX_RECORD:u64=16*1024;
 #[derive(Clone)]
-pub(super) struct LabelDirectory(pub PathBuf);
+pub(in crate::panel) struct LabelDirectory(pub PathBuf);
 #[derive(Default,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Label {
@@ -16,6 +16,9 @@ pub(super) struct Label {
     goal:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     stage:Option<String>,
+    /// The owner's choice on the row, «моя» `owner` or «не моя» `agent`; empty clears it. Wins over the rule.
+    #[serde(default,rename="startedBy",skip_serializing_if="Option::is_none")]
+    started_by:Option<String>,
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,22 +32,40 @@ pub(super) fn patch(body:&Value)->Result<Label,&'static str>{
         Ok(Some(text.to_owned()))
     }
     if !body.is_object(){return Err("invalid label")}
-    Ok(Label{project:field(body,"project",256)?,goal:field(body,"goal",1024)?,stage:field(body,"stage",256)?})
+    let started_by=field(body,"startedBy",16)?;
+    if started_by.as_deref().is_some_and(|v|!v.is_empty() && herder::application::started_by::parse_choice(v).is_none()){return Err("startedBy must be owner, agent or empty")}
+    Ok(Label{project:field(body,"project",256)?,goal:field(body,"goal",1024)?,stage:field(body,"stage",256)?,started_by})
 }
 fn merge(old:Label,patch:Label)->Label{
-    Label{project:patch.project.or(old.project),goal:patch.goal.or(old.goal),stage:patch.stage.or(old.stage)}
+    Label{project:patch.project.or(old.project),goal:patch.goal.or(old.goal),stage:patch.stage.or(old.stage),started_by:patch.started_by.or(old.started_by)}
 }
 fn key(host:&str,harness:&str,id:&str,target:&Value)->Option<String>{
     let owner=&target["owner"];
     owner["instance_ref"].as_str().filter(|x|!x.is_empty())?;
     target["session_ref"].as_str().filter(|x|!x.is_empty())?;
     if owner["node_ref"]!=host || owner["harness"]!=harness || owner["native_session_id"]!=id || target["complete"]!=true{return None}
+    Some(address_key(host,harness,id))
+}
+/// The file name of a session's label: its address only, so a verified
+/// reconnection can change its binding references without losing the label.
+pub(in crate::panel) fn address_key(host:&str,harness:&str,id:&str)->String{
     let mut hash=Sha256::new();
-    // A verified reconnection can change its binding references without losing the descriptive label.
     for value in [host,harness,id] {
         hash.update((value.len() as u64).to_be_bytes());hash.update(value.as_bytes());
     }
-    Some(hash.finalize().iter().map(|byte|format!("{byte:02x}")).collect())
+    hash.finalize().iter().map(|byte|format!("{byte:02x}")).collect()
+}
+/// The owner's choices on rows, read once per listing. A label that cannot be
+/// read is no choice: the rule's answer stays.
+pub(in crate::panel) fn choices(dir:&Path,keys:&[String])->std::collections::HashMap<String,herder::application::started_by::By>{
+    keys.iter().filter_map(|k|{
+        let label=read(dir,k).ok()?;
+        Some((k.clone(),herder::application::started_by::parse_choice(label.started_by.as_deref()?)?))
+    }).collect()
+}
+/// Where the labels live when the router names no directory.
+pub(in crate::panel) fn default_directory()->Option<PathBuf>{
+    super::super::attachments::directory().0?.parent().map(|p|p.join("session-labels"))
 }
 fn invalid()->io::Error{io::Error::other("untrusted label store")}
 fn private_dir(dir:&Path)->io::Result<fs::Metadata>{
@@ -81,7 +102,7 @@ fn save(dir:&Path,k:&str,patch:Label)->io::Result<Label>{
     };
     lock.lock()?;
     let label=merge(read(dir,k)?,patch);
-    let bytes=serde_json::to_vec(&Record{version:1,key:k.to_owned(),label:Label{project:label.project.clone(),goal:label.goal.clone(),stage:label.stage.clone()}}).map_err(io::Error::other)?;
+    let bytes=serde_json::to_vec(&Record{version:1,key:k.to_owned(),label:Label{project:label.project.clone(),goal:label.goal.clone(),stage:label.stage.clone(),started_by:label.started_by.clone()}}).map_err(io::Error::other)?;
     let tmp=dir.join(format!(".{}.tmp",uuid::Uuid::new_v4()));
     let result=(||{
         let mut file=OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
@@ -101,7 +122,7 @@ pub(super) async fn handle(panel:&Panel,dir:Option<PathBuf>,id:Option<&str>,harn
     let (_,target)=panel.target(&harness,Some(&host),&id).await?;
     let k=key(&host,&harness,&id,&target).ok_or_else(||error(StatusCode::CONFLICT,"unverified session"))?;
     let unavailable=||error(StatusCode::SERVICE_UNAVAILABLE,"session_labels_unavailable");
-    let dir=dir.or_else(||super::super::attachments::directory().0?.parent().map(|p|p.join("session-labels"))).ok_or_else(unavailable)?;
+    let dir=dir.or_else(default_directory).ok_or_else(unavailable)?;
     let writing=change.is_some();
     let label=tokio::task::spawn_blocking(move||match change{Some(p)=>save(&dir,&k,p),None=>read(&dir,&k)}).await.map_err(|_|unavailable())?.map_err(|_|unavailable())?;
     Ok(ok(if writing{json!({"ok":true,"renamed":false,"label":label,"renameError":"Нативное переименование не выполнялось."})}else{json!({"label":label})}))
@@ -116,6 +137,21 @@ mod tests {
         let next=merge(old,patch(&json!({"goal":""})).unwrap());
         assert_eq!(json!(next),json!({"project":"A","goal":""}));
         for value in [json!({"goal":null}),json!({"project":1}),json!({"stage":"a\u{0}b"}),json!({"goal":"x".repeat(1025)})]{assert!(patch(&value).is_err())}
+    }
+    #[test]
+    fn the_owner_choice_is_kept_cleared_and_read_back(){
+        let dir=tempfile::tempdir().unwrap();
+        let store=dir.path().join("labels");
+        let k=address_key("h","opencode","ses_1");
+        assert!(patch(&json!({"startedBy":"maybe"})).is_err());
+        save(&store,&k,patch(&json!({"startedBy":"agent","goal":"g"})).unwrap()).unwrap();
+        let other=address_key("h","opencode","ses_2");
+        let got=choices(&store,&[k.clone(),other]);
+        assert_eq!(got.get(&k),Some(&herder::application::started_by::By::Agent));
+        assert_eq!(got.len(),1);
+        save(&store,&k,patch(&json!({"startedBy":""})).unwrap()).unwrap();
+        assert!(choices(&store,std::slice::from_ref(&k)).is_empty(),"an empty choice is none");
+        assert_eq!(read(&store,&k).unwrap().goal.as_deref(),Some("g"));
     }
     #[test]
     fn reconnect_keeps_label_hash_after_current_binding_is_verified(){
