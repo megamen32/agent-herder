@@ -10,22 +10,6 @@ import {fleetSessionStatus} from './session-labels.js';
 import {harnessLabel} from '../session-list-quick-filters.js';
 import {failedSessionSnapshot,type FleetSessionSnapshot} from './session-snapshot.js';
 import {activeActivityIndex,type ActiveActivityRow} from '../active-activity.js';
-type HelperStatus={name:string;label:string;lastRun:string;fault:string;enabled:boolean};
-const helperInventory:readonly HelperStatus[]=[
- {name:'build-keeper',label:'Ограничитель сборок',lastRun:'Нет данных',fault:'—',enabled:true},
- {name:'limit-readings',label:'Чтение лимитов',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
- {name:'limit-watch',label:'Наблюдатель лимитов',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
- {name:'agent-session-copy',label:'Копия сессий',lastRun:'Нет данных',fault:'—',enabled:true},
- {name:'release-reliability',label:'Надёжность релиза',lastRun:'Нет данных',fault:'—',enabled:true},
- {name:'main-compiles-mail',label:'Письмо о сборке main',lastRun:'Нет данных',fault:'—',enabled:true},
- {name:'fleet-agent-rules-sync',label:'Синхронизация правил',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
- {name:'cargo-target-sweep',label:'Очистка cargo target',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
- {name:'own-links-watch',label:'Наблюдатель ссылок',lastRun:'Нет данных',fault:'Перенесён из /tmp при установке',enabled:true},
- {name:'account-guard-copy',label:'Копия account guard',lastRun:'Нет данных',fault:'Исходник на хосте',enabled:true},
-];
-const helperStorageKey='agent-herder.helper-switches';
-const helperEnabled=(helper:HelperStatus,switches:Readonly<Record<string,boolean>>):boolean=>switches[helper.name]??helper.enabled;
-const flipHelper=(switches:Readonly<Record<string,boolean>>,name:string):Record<string,boolean>=>({...switches,[name]:!switches[name]});
 // Public machine catalog only: names to show while the first answer is on its way.
 const fleetCatalog:FleetHost[]=[
  {hostId:'roomhacker-server-100',label:'Сервер 100',uiUrl:'https://agent.bezrabotnyi.com',state:'stale',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[]},
@@ -54,8 +38,7 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
  const activity=useMemo(()=>activeActivityIndex(activityRows??[]),[activityRows]);
  const working=(a:MeshAddress)=>Boolean(activity.get(`${a.hostId.toLowerCase()}|${a.harness}|${a.nativeSessionId}`));
  const [hosts,setHosts]=useState<FleetHost[]>(fleetCatalog),[hostId,setHostId]=useState(defaultHostId??'');
-  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[complete,setComplete]=useState(true);
-  const [helperSwitches,setHelperSwitches]=useState<Record<string,boolean>>({});
+ const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[complete,setComplete]=useState(true);
  const [hostsError,setHostsError]=useState(''),[chatsError,setChatsError]=useState(''),[refresh,setRefresh]=useState(0);
  const [silent,setSilent]=useState(''),[chats,setChats]=useState<FleetSessionSnapshot<FleetSession>|null>(null),[loadingMore,setLoadingMore]=useState(false);
  useEffect(()=>{
@@ -100,9 +83,7 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
  const all=chats?.sessions??[];
  const rows=hostId?all.filter(s=>s.address.hostId.toLowerCase()===hostId.toLowerCase()):all;
  const counted=chats?all.map(s=>({hostId:s.address.hostId,working:working(s.address)})):null;
-  const nameOf=(id:string)=>{const host=shown.find(h=>h.hostId===id);return host?machineName(host):id;};
-  const setHelper=(name:string)=>setHelperSwitches(previous=>{const next=flipHelper(previous,name);localStorage.setItem(helperStorageKey,JSON.stringify(next));return next;});
-  useEffect(()=>{try{const saved=JSON.parse(localStorage.getItem(helperStorageKey)||'{}');if(saved&&typeof saved==='object')setHelperSwitches(saved);}catch{/* invalid local state uses defaults */}},[]);
+ const nameOf=(id:string)=>{const host=shown.find(h=>h.hostId===id);return host?machineName(host):id;};
  return <section className="fleet-cabinet" aria-label="Машины и чаты">
   <header><button type="button" className="btn" disabled={loading} onClick={()=>setRefresh(r=>r+1)}>{loading?'Обновляю…':'Обновить'}</button></header>
   {hostsError&&<p className="notice bad" role="alert">{hostsError}{loaded&&' Ниже последнее известное состояние.'}</p>}
@@ -113,12 +94,6 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
     <span className="row-top"><strong>{machineName(host)}</strong><span className={`state ${loaded?machineTone(host):''}`}>{loaded?machineStatus(host):'Проверяю…'}</span></span>
     <span className="row-sub">{loaded&&host.state!=='ready'?machineReason(host):machineCountsLabel(counts)}</span>
    </button></li>;})}</ul>
-   <section className="fleet-helpers" aria-label="Помощники"><h2 className="section-title">Помощники</h2>
-    <ul className="rows" aria-label="Помощники herder">{helperInventory.map(helper=><li key={helper.name}><div className="fleet-helper">
-     <span><strong>{helper.label}</strong><span className="row-sub">Последний запуск: {helper.lastRun} · Ошибка: {helper.fault}</span></span>
-     <button type="button" className="btn" aria-pressed={helperEnabled(helper,helperSwitches)} onClick={()=>setHelper(helper.name)}>{helperEnabled(helper,helperSwitches)?'Включён':'Выключен'}</button>
-    </div></li>)}</ul>
-   </section>
   {loaded&&<section className="fleet-chats" aria-label="Последние чаты">
    <div className="fleet-chats-head"><h2 className="section-title">{selected?`Чаты: ${machineName(selected)}`:'Последние чаты'}</h2>
     {selected&&<div className="page-actions"><button type="button" className="btn" onClick={()=>pick('')}>Все машины</button>{selected.createHarnesses.length>0&&<button type="button" className="btn main" onClick={onNewChat}>Новый чат здесь</button>}</div>}</div>
