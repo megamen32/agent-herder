@@ -208,12 +208,12 @@ impl<'a> MemoryFiles<'a> {
     }
 
     fn brief_rows(&self) -> io::Result<Vec<BriefRow>> {
-        let mut index =
-            match Dir::project(self.root, self.project, false).and_then(|dir| dir.read(INDEX)) {
-                Ok(index) => index,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-                Err(e) => return Err(e),
-            };
+        let Some(dir) = optional(Dir::project(self.root, self.project, false))? else {
+            return Ok(vec![]);
+        };
+        let Some(mut index) = optional(dir.read(INDEX))? else {
+            return Ok(vec![]);
+        };
         let mut bytes = Vec::new();
         // The brief is an index, not a full-text search of the memory files.
         index.read_to_end(&mut bytes)?;
