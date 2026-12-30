@@ -11,7 +11,7 @@ export default async function main() {
   const queued = { passed: 0, failed: [], pending: ["ci"] } as any;
   const green = { passed: 2, failed: [], pending: [] } as any;
   const red = { passed: 0, failed: [{ name: "ci", detailsUrl: null }], pending: [] } as any;
-  const pull = (state: any, conflict: any, checks: any) =>
+  const pull = (state: any, conflict: any, checks: any): Seen =>
     ({ kind: "read", pull: { url: "u", state, draft: false, branch: "b", mergeable: "MERGEABLE", conflict, base: "main", checks } });
   const first: any = advance({ ...base }, pull("OPEN", false, noChecks));
   const second: any = advance({ ...base, plain: 1 }, pull("OPEN", false, noChecks));
