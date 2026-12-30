@@ -439,12 +439,13 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     );
     let root = root.to_owned();
     let models = models.clone();
-    let kept = plans.clone();
     let result = tokio::task::spawn_blocking(move || {
         let routes = inputs::Routes::read();
         let now_seconds = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs() as i64);
+        // One look that fails must not make an account unknown: the choice would then go to another one.
+        let plans = super::limit_board::with_last_known(super::limit_board::stamped(plans, now_seconds), &old["plans"], now_seconds);
         let mut history = BTreeMap::new();
         let mut limits = json!({});
         for plan in plans.as_array().into_iter().flatten() {
@@ -483,7 +484,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
             }
         }
         let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
-        json!({"checkedAt":now.to_rfc3339(),"limits":limits,"plans":super::limit_board::with_last_known(kept, &old["plans"], now_seconds)})
+        json!({"checkedAt":now.to_rfc3339(),"limits":limits,"plans":plans})
     })
     .await
     .unwrap_or_default();
