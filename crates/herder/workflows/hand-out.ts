@@ -152,6 +152,13 @@ export function parts(route: any[]): Part[] {
   return [...before.map(place => ({ members: place.members })), ...(models.length ? [{ models }] : [])];
 }
 
+// Pure: the kind of an item only takes places away. The order, the chosen account included, is that of the start.
+export function keptPlaces(route: any[], judged: any[]): any[] {
+  const key = (place: any) => JSON.stringify([place.instance ?? null, place.model ?? null, place.members ?? null]);
+  const allowed = new Set(judged.map(key));
+  return route.filter(place => allowed.has(key(place)));
+}
+
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.
 export default async function main(args: { takeMs?: number; quietMs?: number; lookMs?: number } = {}) {
   const call = (tool: string, args: unknown): Promise<any> => retry(5, async (attempt) => {
@@ -182,8 +189,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (typeof saved.task?.kind !== "string" || !Array.isArray(judgedRoute)) {
           await log(`router: ${start.id}: unknown kind; using usual route`);
         } else {
-          const same = (a: any, b: any) => a.instance === b.instance && a.model === b.model && JSON.stringify(a.members) === JSON.stringify(b.members);
-          route = judgedRoute.filter((place: any) => start.route.some((original: any) => same(original, place)));
+          route = keptPlaces(start.route, judgedRoute);
           if (!route.length) {
             await call("goal_set", { ...item, state: "open", assignee: "", note: "Router kind has no free place; the next pass tries again." });
             return { id: start.id, outcome: "open" };
