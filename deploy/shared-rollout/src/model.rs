@@ -241,7 +241,7 @@ mod tests {
             ("cluster", true),
             ("admin@pilot", true),
             ("", false),
-            ("bad\\ncontext", false),
+            ("bad\ncontext", false),
         ] {
             assert_eq!(kube_context(value), valid);
         }
