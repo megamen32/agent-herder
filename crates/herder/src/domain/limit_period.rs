@@ -139,7 +139,7 @@ pub fn caption(period: Option<Period>, now: i64) -> Option<String> {
         ));
     }
     Some(if period.length >= 2 * 86400 && period.length % 86400 == 0 {
-        let days = period.length / 86400;
+        let days = (period.length / 86400) as i64;
         format!("Сейчас: {}-й день из {days}", (passed / 86400 + 1).min(days))
     } else {
         format!("Сейчас: {} из {}", hours_minutes(passed as u64), hours_minutes(period.length))

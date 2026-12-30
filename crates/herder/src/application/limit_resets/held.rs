@@ -97,7 +97,7 @@ pub fn attach(plans: &mut Value, journal: &Journal, settings: &Settings, now: i6
             let known = accounts
                 .iter()
                 .copied()
-                .find(|known| known == id || same_key(known, id))
+                .find(|known| *known == id || same_key(known, id))
                 .or_else(|| (read == 1 && measured(row) && holding.len() == 1).then(|| holding[0]));
             // What an earlier look noted may no longer hold.
             for w in row["windows"].as_array_mut().into_iter().flatten() {
@@ -245,8 +245,8 @@ mod tests {
         cards.claims.insert(unit.key, Claim { state: State::Done, ..Claim::default() });
         let (unit, _) = next(&cards, "minimax", &on, "weekly", READ_AT).unwrap();
         assert_eq!((unit.key.as_str(), unit.due_ms / 1000), ("minimax/3281294#1", SECOND_SPEND));
-        // A window that refills by itself before the spend is left alone.
-        let mut both = plans(100, WEEK_BEFORE);
+        // A week that refills after the spend carries it; a window refilling by itself before is left alone.
+        let mut both = plans(100, WEEK_AFTER);
         both[0]["accounts"][0]["windows"].as_array_mut().unwrap().push(json!({"window":"interval","used_percent":2,"reset_at":READ_AT / 1000 + 3600}));
         attach(&mut both, &cards, &on, READ_AT / 1000);
         let windows = &both[0]["accounts"][0]["windows"];
