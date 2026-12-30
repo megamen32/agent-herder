@@ -1,13 +1,18 @@
 //! Everything that talks to git and GitHub. No checkout: only new commits and new files are downloaded.
 
 use crate::fingerprint::{mac, Matcher};
-use crate::plan::{excluded, objects, split_known, tips, Repo};
+use crate::plan::{excluded, objects, reference_changes, split_known, tips, Repo};
 use crate::report::Finding;
 use crate::shape::Shapes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Error, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Where a cache keeps the tips that were checked.
+const REFS: &str = "refs/leakwatch";
+/// Every check adds a pack or two, and git opens all of them for each look.
+const MOST_PACKS: usize = 50;
 
 /// One GitHub sign-in: a config folder of the `gh` program. Its token never passes through here.
 #[derive(Clone, Debug)]
@@ -84,13 +89,16 @@ impl Checker<'_> {
             return Ok((Vec::new(), now));
         }
         let fetch = ["fetch", "-q", "origin", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", "--stdin"];
-        let get = |ids: &[&str]| self.git(&dir, account, &fetch, Some(&ids.join("\n")));
-        get(&new)?;
+        // The checked tips are references of the cache: GitHub learns from them what is already here.
+        // Without them every push brought the whole history of commits and folders once more.
+        let held: BTreeSet<String> = self.git(&dir, account, &["for-each-ref", "--format=%(objectname)", REFS], None)?.lines().map(str::to_string).collect();
+        let get = |ids: &[&str]| {
+            let ids: Vec<&str> = ids.iter().filter(|id| !held.contains(**id)).copied().collect();
+            if ids.is_empty() { Ok(String::new()) } else { self.git(&dir, account, &fetch, Some(&ids.join("\n"))) }
+        };
         let (kept, replaced) = split_known(before, &now);
-        if !kept.is_empty() {
-            get(&kept)?;
-        }
-        let in_one_go = replaced.is_empty() || get(&replaced).is_ok();
+        get(&[&new[..], &kept[..]].concat())?;
+        let in_one_go = get(&replaced).is_ok();
         let gone = replaced.iter().filter(|t| !in_one_go && get(&[t]).is_err()).copied().collect();
         let known = excluded(kept, replaced, &gone);
         let range = new.iter().map(|t| t.to_string()).chain(known.iter().map(|t| format!("^{t}"))).collect::<Vec<_>>().join("\n");
@@ -133,6 +141,12 @@ impl Checker<'_> {
                 f
             })
             .collect();
+        self.git(&dir, account, &["update-ref", "--stdin"], Some(&reference_changes(REFS, &held, &now)))?;
+        let packs = std::fs::read_dir(dir.join("objects/pack"))?.flatten().filter(|file| file.path().extension().is_some_and(|end| end == "pack")).count();
+        if packs > MOST_PACKS {
+            // The check itself is done; if this fails the next one tries again.
+            self.git(&dir, account, &["repack", "-a", "-d", "-q"], None).err().iter().for_each(|e| eprintln!("{}: {e}", repo.name));
+        }
         Ok((findings, now))
     }
 
