@@ -52,7 +52,7 @@ button:disabled{cursor:default;opacity:.4}.picked,.picked:disabled{background:va
 .bar{position:relative;height:6px;margin:9px 6px 5px 0;border-radius:3px;background:var(--line)}.bar i{position:absolute;inset:0 auto 0 0;border-radius:3px;background:var(--ok)}
 .bar::after{content:"";position:absolute;top:-3px;left:var(--at);width:12px;height:12px;margin-left:-4px;border-radius:50%;background:var(--ok);border:2px solid var(--panel)}
 .ends{display:flex;justify-content:space-between;gap:12px}.ends span:first-child{white-space:nowrap}.ends span:last-child{text-align:right}
-.dots,.legend{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.dots .mark{margin:0}.legend{gap:6px 16px;font-size:14px;color:var(--dim);margin:0 0 12px}.legend span{display:inline-flex;gap:6px;align-items:center}.legend .mark{margin:0}
+.dots,.legend{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.dots .mark{margin:0}.legend{gap:6px 16px;font-size:14px;color:var(--dim);margin:0 0 12px}.legend span{display:inline-flex;gap:6px;align-items:center}.legend .mark{margin:0}.legend-count{border:0;background:transparent;color:inherit;font:inherit;display:inline-flex;gap:6px;align-items:center;padding:3px 4px;cursor:pointer;border-radius:5px}.legend-count:hover,.legend-count:focus-visible{background:var(--panel);color:var(--ink)}.legend-results{margin:0 0 10px;padding-left:22px;color:var(--ink)}
 .open>.gauge .two{display:block}.gauge b{color:var(--ink)}
 .more{margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
 .leaf{display:flex;gap:8px;align-items:flex-start;width:100%;min-height:28px;padding:3px 4px;border:0;background:none;text-align:left;font-size:14px;line-height:1.35}.leaf .warn{flex:none}
@@ -73,9 +73,9 @@ button:disabled{cursor:default;opacity:.4}.picked,.picked:disabled{background:va
 .down:not(.bare)>.goal::after,.down .limbs>li>.knot:not(:last-child)::after{content:"";position:absolute;left:100%;top:var(--stub,50%);width:18px;border-top:2px solid var(--limb)}
 .down .limbs>li>.twigs{margin-left:16px}.down .dots .rest,.down .dots:not(:has(.did)){display:none}}
 /* В ряд: цель сверху, направления столбцами; не поместились — ряд листается вбок. */
-.row{overflow-x:auto;padding:0 2px 10px}.row .goal{position:sticky;left:0;right:0;width:min(420px,100%);margin:0 auto}
-.row .limbs{display:flex;width:max-content;min-width:100%;padding:0;margin-top:22px}
-.row .limbs>li{flex:1 0 198px;width:198px;padding:22px 5px 0}
+.row{overflow-x:visible;padding:0 2px 10px}.row .goal{position:sticky;left:0;right:0;width:min(420px,100%);margin:0 auto}
+.row .limbs{display:flex;flex-wrap:wrap;width:100%;min-width:0;padding:0;margin-top:22px}
+.row .limbs>li{flex:1 1 198px;min-width:0;width:auto;padding:22px 5px 0}
 .row .limbs>li::before{left:0;right:0;top:0;bottom:auto;height:0;border-left:0;border-top:2px solid var(--limb)}
 .row .limbs>li:first-child::before{left:50%}.row .limbs>li:last-child::before{right:50%}
 .row .limbs>li::after,.row:not(.bare)>.goal::after{content:"";position:absolute;left:50%;top:0;width:0;height:22px;border-top:0;border-left:2px solid var(--limb)}.row:not(.bare)>.goal::after{top:100%;height:24px}
@@ -149,8 +149,9 @@ function view(tasks, waiting, running, failed, now, project) {
   const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
   const out = { asks: [], answered: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
-    const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
-    const dealt = held || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
+    const active = t.state === "active";
+    const held = active && String(t.assignee || "").startsWith(HANDS);
+    const dealt = active || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
     if (!out.topics.includes(t.topic)) out.topics.push(t.topic);
     if (project && t.topic !== project) continue;
     if (t.standing === "closed") continue;
@@ -160,12 +161,12 @@ function view(tasks, waiting, running, failed, now, project) {
     if (!dealt && t.state !== "blocked") {
       const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
       if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
-    } else if (held && !t.needsOwner) {
+    } else if (active && !t.needsOwner) {
       const ask = asks.get(t.topic + "/" + t.id);
       const fresh = now - Date.parse(t.at) < 5 * 60000;
       const [step, said, warn] = ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
         : following ? [2, "", false] : fresh ? [0, "", false] : [2, "запуск не найден, похоже, оборвался", true];
-      out.work.push({ ...row(t), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
+      out.work.push({ ...row(t), who: held ? "herder" : [t.assignee, t.session_id].filter(Boolean).join(" · "), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
     } else if (t.needsOwner && t.question?.text) out.asks.push({ ...row(t), question: t.question.text, options: arr(t.question.options) });
     else if (t.needsOwner) out.stuck.push({ ...row(t), why: "разбирает координатор проекта" });
     else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
@@ -197,7 +198,7 @@ function statusOf(t) {
   return t.state === "active" ? "в работе" : "в очереди";
 }
 /* Сначала ждёт владельца, потом застрявшее, потом то, что движется, потом отложенное. */
-const RANK = { "ждёт вас": 0, "решается следующий шаг": 1, "застряло": 1, "движется": 2, "в работе": 2, "в очереди": 2 };
+const RANK = { "ждёт вас": 0, "решается следующий шаг": 1, "застряло": 1, "движется": 2, "в работе": 1, "в очереди": 4 };
 const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") ? 3 : 4;
 function measureText(m) {
   if (!m || !["what", "start", "now", "target"].some(k => m[k])) return "";
@@ -265,7 +266,7 @@ function plan(tasks, project) {
   const node = t => {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
-    return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: rankOf(status), branch: !!(t.level || t.need || kids.length),
+    return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: Math.min(rankOf(status), ...kids.map(k => k.rank)), branch: !!(t.level || t.need || kids.length),
       limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: firstLine(t.note), kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
@@ -526,7 +527,18 @@ const tellHome = () => { if (home) notify("herder/plan", { topic: project, view:
 window.matchMedia("(min-width:760px)").addEventListener("change", () => draw());
 const planned = (box, nodes) => arr(nodes).forEach((n, i) => {
   const part = el("section", "plan"), legend = el("div", "legend"), top = el("div", "top");
-  legendOf(n).forEach(x => { const s = el("span"); s.append(mark(x.kind), x.word + " " + x.count); legend.append(s); });
+  legendOf(n).forEach(x => {
+    const s = el("button", "legend-count"); s.type = "button";
+    s.append(mark(x.kind), x.word + " " + x.count);
+    s.addEventListener("click", () => {
+      const matching = itemsOf(n).filter(k => k.kind === x.kind || (x.kind === "done" && k.kind === "done"));
+      const list = el("ul", "legend-results");
+      matching.forEach(k => { const li = el("li", "", [k.title || k.id, k.status].join(" · ")); list.append(li); });
+      const old = part.querySelector(".legend-results"); if (old) old.remove();
+      s.setAttribute("aria-expanded", "true"); part.insertBefore(list, part.querySelector(".tree"));
+    });
+    legend.append(s);
+  });
   top.append(el("h2", "", project ? "План" : "План: " + n.topic)); if (!i) top.append(viewsOf());
   part.append(top, legend, treeOf(n)); box.append(part);
 });
@@ -555,7 +567,7 @@ function draw() {
   section(box, "Вы ответили", v.answered, told);
   planned(box, plan(got.tasks, project));
   section(box, "Сейчас в работе", v.work, r => {
-    const li = line(r, [r.topic, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
+    const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
     if (!noRuns) {
       li.append(track(r));
       if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));

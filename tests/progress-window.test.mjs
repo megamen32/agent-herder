@@ -53,9 +53,10 @@ test("items that agents lead without a hand-out are named apart, and a stuck one
   const tasks = [task("mine", { state: "active", assignee: "dot" }), task("offered", { assignee: "dot" }),
     task("put-off", { assignee: "dot", standing: "later" }), task("broken", { state: "blocked", assignee: "dot" })];
   const seen = page.view(tasks, [], [], [], now, "");
-  assert.deepEqual(seen.rest.map(r => [r.id, r.why]), [["mine", "делает dot"], ["offered", "предложено dot"], ["put-off", "отложил dot"]]);
+  assert.deepEqual(seen.rest.map(r => [r.id, r.why]), [["offered", "предложено dot"], ["put-off", "отложил dot"]]);
+  assert.deepEqual(seen.work.map(r => r.id), ["mine"]);
   assert.deepEqual(seen.stuck.map(r => r.id), ["broken"]);
-  assert.equal(page.headline(seen), "0 дел в работе, 1 застряло");
+  assert.equal(page.headline(seen), "1 дело в работе, 1 застряло");
 });
 
 test("only what was finished today is listed, the newest first", () => {
@@ -160,7 +161,25 @@ test("Russian titles replace the worker text on the board, old items keep their 
   assert.deepEqual(done.map(r => [r.title, r.what]), [["Починить доску", ""], [undefined, "Old goal"]]);
 });
 
-const drawn = new Function(`${pure};return{plan,numberOf,gauge,kindOf,dotsOf,legendOf,brief}`)();
+test("session-held active items are counted in work regardless of assignee", () => {
+  const item = task("session-held", { state: "active", assignee: "codex", size: "M", session_id: "sess-1" });
+  const seen = page.view([item], [], [], [], now, "");
+  assert.equal(seen.work.length, 1);
+  assert.equal(seen.work[0].who, "codex · sess-1");
+  assert.equal(page.headline(seen), "1 дело в работе");
+});
+
+const drawn = new Function(`${pure};return{plan,numberOf,gauge,kindOf,dotsOf,legendOf,brief,rankOf}`)();
+
+test("work ranks ahead of queue, including branches that contain work", () => {
+  assert.ok(drawn.rankOf("в работе") < drawn.rankOf("в очереди"));
+  const roots = tree.plan([node("queue-branch", { level: "direction", title: "Queue" }),
+    node("work-branch", { level: "direction", title: "Work" }),
+    task("q", { parent: "queue-branch", size: "S" }),
+    task("w", { parent: "work-branch", state: "active", assignee: "codex" })], "t");
+  assert.deepEqual(roots.map(r => r.id), ["work-branch", "queue-branch"]);
+  assert.deepEqual(drawn.legendOf(roots[0]).map(x => [x.word, x.count]), [["в работе", 1]]);
+});
 
 test("a measure becomes a place on the way to its target, or no bar at all", () => {
   const at = (start, now, target) => drawn.gauge({ start, now, target })?.at;
