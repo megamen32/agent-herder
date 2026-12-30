@@ -121,7 +121,8 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
   React.useEffect(() => {
     writeAdvancedSearchPreferences(window.localStorage, { query, harnesses: selected, from, to, project });
     const url = new URL(window.location.href);
-    url.searchParams.set("page", "search");
+     url.pathname = "/search";
+     url.searchParams.delete("page");
     url.searchParams.set("q", query);
     url.searchParams.delete("harness");
     for (const harness of selected) url.searchParams.append("harness", harness);

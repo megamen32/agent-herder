@@ -1,4 +1,4 @@
-import { PageFrame } from "../codex-navigation.js";
+import { PageFrame, pagePath } from "../codex-navigation.js";
 import React from "react";
 
 import { ProjectsSettings } from "../projects-settings.js";
@@ -116,9 +116,9 @@ export function SettingsScreen({
         {current === 'settings' && <>
           <WorkerModelsSection />
           <div className="herder-settings-actions">
-            <a className="btn" href="?page=autopilot">Автопилот</a>
-            <a className="btn" href="?page=autocontinue">Автопродолжение</a>
-            <a className="btn" href="?page=launch-policy">Запуск чатов</a>
+            <a className="btn" href={pagePath("autopilot")}>Автопилот</a>
+            <a className="btn" href={pagePath("autocontinue")}>Автопродолжение</a>
+            <a className="btn" href={pagePath("launch-policy")}>Запуск чатов</a>
           </div>
           <details className="card"><summary>Подробности</summary>
             <LessonsSection /><DeepSeekPace /><IndexingSection />

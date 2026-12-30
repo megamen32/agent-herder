@@ -10,7 +10,7 @@ type Lists = Partial<Record<Size, Levels>>;
 function pack(groups: string[][]): Levels {
   return groups.filter(group => group.length).map(group => group.length === 1 ? group[0] : group);
 }
-type Project = { account?: string; sizes: Lists; folder?: string; handOut?: boolean; planner?: boolean; parallel?: number; without?: string[]; onlyAccounts?: string[]; parts?: string[] };
+type Project = { sizes: Lists; folder?: string; handOut?: boolean; planner?: boolean; parallel?: number; without?: string[]; onlyAccounts?: string[]; exceptAccounts?: string[]; parts?: string[] };
 // A place names an instance or members of the mail (Dots that take work by letter), never both.
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
@@ -123,8 +123,7 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
       <strong><small>{size}</small> {titles[size]}</strong>
       {own && (override ? <button type="button" onClick={() => update()}>Вернуть общий список</button> : <small>как у всех</small>)}
       <ol>{list.map((name, index) => {
-        const provider = models.places[name]?.model?.split('/')[0] ?? '';
-        const limit = own?.account && models.accounts?.[own.account]?.[provider] ? limits[`${own.account}/${name}`] : limits[name];
+        const limit = projectLimit(models, own, limits, name);
         return <li key={name}
         data-joined={positions[index] === positions[index - 1] || undefined}
         data-next={positions[index] === positions[index + 1] || undefined} className={off.includes(name) ? "worker-off" : undefined}>
@@ -217,20 +216,61 @@ export const accountTitle = (account: string) => {
   return [known[service] ?? service, ...name].join(" ");
 };
 
-function onlyAccounts({ name, project, accounts, update }: { name: string; project: Project; accounts: string[]; update: (patch: Partial<Project>) => void }) {
-  const only = project.onlyAccounts ?? [];
-  const shown = [...new Set([...accounts, ...only])];
-  if (!shown.length) return null;
-  return <details open={only.length > 0}><summary>{only.length ? `Только аккаунты: ${only.map(accountTitle).join(", ")}` : "Аккаунты: любые"}</summary>
-    <div className="worker-line">{shown.map(account => <label key={account}><input type="checkbox"
-      aria-label={`Только ${accountTitle(account)}: ${name}`} checked={only.includes(account)}
-      onChange={() => update({ onlyAccounts: toggle(only, account) })} />{accountTitle(account)}</label>)}
-      <label>Входит в проект<input aria-label={`Входит в проект: ${name}`} placeholder="Папки и репозитории через запятую"
-        defaultValue={project.parts?.join(", ") ?? ""}
-        onChange={event => update({ parts: event.target.value.split(",").map(item => item.trim()).filter(Boolean) })} /></label>
-    </div>
-    <small>Отмеченный аккаунт запрещает проекту остальные аккаунты того же сервиса во всех программах: чат не создастся, новое сообщение не уйдёт.</small>
-  </details>;
+const service = (account: string) => account.split("/")[0];
+const permits = (project: Project | undefined, account: string) => {
+  const only = (project?.onlyAccounts ?? []).filter(name => service(name) === service(account));
+  return !project?.exceptAccounts?.includes(account) && (!only.length || only.includes(account));
+};
+
+/** The limit of the account a project takes for this model: the usual one, else the first it permits. */
+export function projectLimit(models: Models, project: Project | undefined, limits: Record<string, Limit>, name: string): Limit | undefined {
+  const { model = "", instance = "" } = models.places[name] ?? {};
+  const start = `${instance}/${model.split("/")[0]}`;
+  const usual = Object.entries(models.accountPlaces ?? {}).find(([, places]) => places.includes(start))?.[0];
+  if (!usual || permits(project, usual)) return limits[name];
+  const other = Object.keys(models.accounts ?? {}).find(alias => limits[`${alias}/${name}`] && permits(project, `${service(usual)}/${alias}`));
+  return other ? limits[`${other}/${name}`] : limits[name];
+}
+
+/** The rule of one service as a value of the select, and back. */
+const ruleOf = (project: Project, name: string) => {
+  const own = (list?: string[]) => (list ?? []).filter(account => service(account) === name);
+  const only = own(project.onlyAccounts), except = own(project.exceptAccounts);
+  return only.length ? `only:${only.join(",")}` : except.length ? `except:${except.join(",")}` : "";
+};
+export function withRule(project: Project, name: string, rule: string): Partial<Project> {
+  const others = (list?: string[]) => (list ?? []).filter(account => service(account) !== name);
+  const [kind, accounts = ""] = rule.split(":");
+  const filled = (list: string[]) => list.length ? list : undefined;
+  const chosen = (wanted: string) => kind === wanted ? accounts.split(",") : [];
+  return { onlyAccounts: filled([...others(project.onlyAccounts), ...chosen("only")]),
+    exceptAccounts: filled([...others(project.exceptAccounts), ...chosen("except")]) };
+}
+const ruleText = (rule: string) => {
+  const [kind, accounts = ""] = rule.split(":");
+  const names = accounts.split(",").map(account => account.split("/").slice(1).join("/")).join(", ");
+  return kind === "only" ? `только ${names}` : kind === "except" ? `любой, кроме ${names}` : "любой, пастух выбирает по лимиту";
+};
+
+function accountRules({ name, project, accounts, update }: { name: string; project: Project; accounts: string[]; update: (patch: Partial<Project>) => void }) {
+  const known = [...new Set([...accounts, ...project.onlyAccounts ?? [], ...project.exceptAccounts ?? []])];
+  const services = [...new Set(known.map(service))].filter(name => known.filter(account => service(account) === name).length > 1);
+  if (!known.length) return null;
+  return <div className="worker-line">
+    {services.map(kind => {
+      const own = known.filter(account => service(account) === kind), rule = ruleOf(project, kind);
+      const rules = [...new Set(["", ...own.map(account => `only:${account}`), ...own.map(account => `except:${account}`), rule])];
+      const title = `Аккаунт ${accountTitle(kind)}`;
+      return <label key={kind}>{title}<select aria-label={`${title}: ${name}`} value={rule}
+        onChange={event => update(withRule(project, kind, event.target.value))}>
+        {rules.map(rule => <option key={rule} value={rule}>{ruleText(rule)}</option>)}
+      </select></label>;
+    })}
+    <label>Входит в проект<input aria-label={`Входит в проект: ${name}`} placeholder="Папки и репозитории через запятую"
+      defaultValue={project.parts?.join(", ") ?? ""}
+      onChange={event => update({ parts: event.target.value.split(",").map(item => item.trim()).filter(Boolean) })} /></label>
+    {services.some(kind => ruleOf(project, kind)) && <small>Действует во всех программах: с другим аккаунтом чат не создастся и сообщение не уйдёт.</small>}
+  </div>;
 }
 
 export function Editor(props: Props) {
@@ -287,18 +327,7 @@ export function Editor(props: Props) {
             checked={project.planner ?? models.planner ?? true} onChange={event => update({ planner: event.target.checked === (models.planner ?? true) ? undefined : event.target.checked })} /> Пастух сам ведёт план</label>
           {!ready && <small>Пока папка не указана, дела не раздаются.</small>}
         </div>
-        <label style={{ display: "grid", minWidth: 0 }}>Аккаунт GPT
-          <select style={{ width: "100%", minWidth: 0 }} aria-label={`Аккаунт GPT: ${name}`} value={project.account ?? ""}
-            onChange={event => update({ account: event.target.value || undefined })}>
-            <option value="">как обычно</option>
-            {Object.keys(models.accounts ?? {}).map(alias => {
-              const limit = props.limits[`${alias}/`];
-              const plan = models.accountPlans?.[alias] || Object.values(limit?.accounts ?? {})[0]?.name;
-              return <option key={alias} value={alias}>{alias} · {plan ?? "тариф неизвестен"} · {limitText(limit)}</option>;
-            })}
-          </select>
-        </label>
-        {onlyAccounts({ name, project, accounts: Object.keys(models.accountPlaces ?? {}), update })}
+        {accountRules({ name, project, accounts: Object.keys(models.accountPlaces ?? {}), update })}
         <details><summary>Свои модели</summary>
           <div className="worker-line">
             <label>Папка<input aria-label={`Папка: ${name}`} value={project.folder ?? ""} placeholder={found?.folder ?? ""}
