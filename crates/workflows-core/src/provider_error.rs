@@ -17,19 +17,21 @@ const TURN_FAILURE: &str = "turn reported an error:";
 
 /// The words the workflow runtime puts before a thrown error.
 const THROWN: &str = "Error: ";
-/// Pure: whether the work ended with a refused sign-in: the harness ended the turn with a
-/// failure naming the cause `auth`, or the ask died at once with the adapter's auth refusal
-/// (`kind` `auth`, thrown to the workflow as `Error: {...}`). A refusal read anywhere else
-/// (a quota line, a worker quoting it) is not the end of the work.
+/// A diagnostic safe to forward: never embed raw provider credential errors.
+pub const SIGN_IN_REFUSAL: &str = r#"{"kind":"auth","message":"Provider sign-in refused"}"#;
+
+/// A typed adapter/catalog fault; a bare HTTP status or free text is not enough.
+pub fn declared_sign_in_refusal(failure: &Value) -> bool {
+    failure["cause"] == "auth" || failure["kind"] == "auth" || failure["code"] == "auth"
+}
+
+/// Pure: whether the adapter reports a sign-in fault, not a worker quoting one.
 pub fn sign_in_refused(error: &str) -> bool {
-    let payload = error
-        .split_once(TURN_FAILURE)
-        .or_else(|| error.split_once(THROWN))
-        .map(|(_, failure)| failure)
-        .unwrap_or(error);
+    let payload = error.trim().strip_prefix(THROWN).unwrap_or(error.trim());
+    let payload = payload.split_once(TURN_FAILURE).map_or(payload, |(_, failure)| failure);
     serde_json::from_str::<Value>(payload.trim())
         .ok()
-        .is_some_and(|failure| failure["cause"] == "auth" || failure["kind"] == "auth")
+        .is_some_and(|failure| declared_sign_in_refusal(&failure))
 }
 
 pub fn has_status(error: &str, status: &str) -> bool {

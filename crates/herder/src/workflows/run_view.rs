@@ -34,6 +34,9 @@ pub(crate) fn create_effect_is_none(content: &Value) -> bool {
 
 pub(crate) fn create_error_text(content: &Value) -> Option<String> {
     let object = content.as_object()?;
+    if workflows_core::provider_error::declared_sign_in_refusal(content) {
+        return Some(workflows_core::provider_error::SIGN_IN_REFUSAL.into());
+    }
     let code = object.get("code").and_then(Value::as_str);
     let message = object.get("message").and_then(Value::as_str);
     let correction = object.get("correction").and_then(Value::as_str);

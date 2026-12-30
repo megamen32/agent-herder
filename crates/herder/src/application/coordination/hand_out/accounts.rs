@@ -32,54 +32,118 @@ fn nearly_used(account: &Value, now: i64) -> bool {
 /// How long a place whose provider refused the sign-in is passed over.
 pub(in crate::application::coordination) const REFUSED_MS: u64 = 3_600_000;
 
-/// A place whose provider refused the sign-in within the last hour: the first refusal, its item.
+/// Credential sharing is declared in worker-models' `accountPlaces`. With no
+/// declaration the harness instance is the scope; old rows may only name a model.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::application::coordination) enum SignInScope {
+    Account(String),
+    Instance(String),
+    LegacyModel(String),
+}
+
+impl SignInScope {
+    fn of(models: &WorkerModels, instance: Option<&str>, model: Option<&str>) -> Option<Self> {
+        match instance.filter(|id| !id.is_empty()) {
+            Some(id) => Some(super::worker_models::allowed::account(models, id, model)
+                .map_or_else(|| Self::Instance(id.into()), Self::Account)),
+            None => model.map(|id| Self::LegacyModel(id.into())),
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        match self {
+            Self::Account(name) | Self::Instance(name) | Self::LegacyModel(name) => name,
+        }
+    }
+}
+
+/// One sign-in fault episode; repeated refusals keep the first notice nonce.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::application::coordination) struct Refused {
-    pub instance: Option<String>,
-    pub model: String,
+    pub scope: SignInScope,
     pub topic: Option<String>,
     pub item: Option<String>,
     pub since_ms: u64,
+    pub(super) last_ms: u64,
 }
 
 impl Refused {
-    fn holds(&self, place: &Place) -> bool {
-        place.model.as_deref() == Some(self.model.as_str())
-            && self.instance.as_deref().is_none_or(|instance| instance == place.instance)
-    }
-
-    /// How the owner names the place: its instance and model.
-    pub fn place(&self) -> String {
-        self.instance.as_ref().map_or_else(|| self.model.clone(), |instance| format!("{instance}/{}", self.model))
+    fn holds(&self, models: &WorkerModels, place: &Place) -> bool {
+        if !place.members.is_empty() {
+            return false;
+        }
+        match &self.scope {
+            SignInScope::LegacyModel(model) => place.model.as_ref() == Some(model),
+            scope => SignInScope::of(models, Some(&place.instance), place.model.as_deref())
+                .as_ref() == Some(scope),
+        }
     }
 }
 
-/// Pure: the places that refused the sign-in in the last `REFUSED_MS` before `now_ms`, each once,
-/// with its first refusal. Asks record when they failed and why (workflows/app_ask_fail.rs).
-pub(in crate::application::coordination) fn refused<'a>(runs: impl Iterator<Item = &'a Value>, now_ms: u64) -> Vec<Refused> {
-    let mut places: BTreeMap<(Option<&str>, &str), Refused> = BTreeMap::new();
-    let rows = runs.flat_map(|run| run["dispatch"].as_object().into_iter().flat_map(|rows| rows.values()));
-    for row in rows {
-        let (Some(error), Some(model), Some(at)) = (row["last_error"].as_str(), row["model"].as_str(), row["failed_at"].as_u64()) else {
-            continue;
-        };
-        if now_ms.saturating_sub(at) >= REFUSED_MS || !workflows_core::provider_error::sign_in_refused(error) {
-            continue;
-        }
-        let instance = row["instance"].as_str().filter(|instance| !instance.is_empty());
-        let refusal = Refused {
-            instance: instance.map(str::to_owned),
-            model: model.to_owned(),
-            topic: row["hand_out_item"][0].as_str().map(str::to_owned),
-            item: row["hand_out_item"][1].as_str().map(str::to_owned),
-            since_ms: at,
-        };
-        let entry = places.entry((instance, model)).or_insert_with(|| refusal.clone());
-        if at < entry.since_ms {
-            *entry = refusal;
+/// Fold terminal auth faults and authenticated answers in order. A successful
+/// answer clears the pause only if it was dispatched after the refusal: a
+/// late answer from an old turn is not proof of a new sign-in.
+pub(in crate::application::coordination) fn refused<'a>(
+    runs: impl Iterator<Item = &'a Value>, models: &WorkerModels, now_ms: u64,
+) -> Vec<Refused> {
+    let mut events = Vec::new();
+    for run in runs {
+        for (key, row) in run["dispatch"].as_object().into_iter().flatten() {
+            let model = row["model"].as_str();
+            let instance = row["instance"].as_str().or_else(|| row["child_instance"].as_str());
+            let auth = row["failure_kind"].as_str().map_or_else(
+                || row["last_error"].as_str().is_some_and(workflows_core::provider_error::sign_in_refused),
+                |kind| kind == "sign_in",
+            );
+            if auth && let Some(at) = row["failed_at"].as_u64() {
+                events.push((at, true, row["hand_out_item"][0].as_str(), row["hand_out_item"][1].as_str(),
+                    instance, model));
+            }
+            if let Some(at) = row["dispatched_at"].as_u64()
+                && serde_json::from_value::<JournalValue>(run["journal"][key].clone()).is_ok_and(|v| v.is_ok())
+            {
+                events.push((at, false, None, None, instance, model));
+            }
         }
     }
-    places.into_values().collect()
+    // A same-millisecond answer cannot establish that it started after a refusal.
+    events.sort_unstable();
+    let mut places: BTreeMap<SignInScope, Refused> = BTreeMap::new();
+    for (at, auth, topic, item, instance, model) in events {
+        if at > now_ms {
+            continue;
+        }
+        let Some(scope) = SignInScope::of(models, instance, model) else { continue };
+        if !auth {
+            places.remove(&scope);
+            // Old, unscoped rows can only be cleared by a success on an equally
+            // unscoped row; don't clear faults of a different account.
+            continue;
+        }
+        let episode = places.entry(scope.clone()).or_insert_with(|| Refused {
+            scope: scope.clone(), topic: topic.map(str::to_owned), item: item.map(str::to_owned),
+            since_ms: at, last_ms: at,
+        });
+        if at - episode.last_ms >= REFUSED_MS || (episode.topic.is_none() && topic.is_some()) {
+            *episode = Refused {
+                scope, topic: topic.map(str::to_owned), item: item.map(str::to_owned),
+                since_ms: at, last_ms: at,
+            };
+        }
+        episode.last_ms = at;
+    }
+    places.into_values().filter(|episode| now_ms - episode.last_ms < REFUSED_MS).collect()
+}
+
+#[cfg(any(unix, test))]
+pub(super) fn sign_in_paused(
+    run: &Value, models: &WorkerModels, instance: &str, model: Option<&str>, now_ms: u64,
+) -> bool {
+    let scope = SignInScope::of(models, Some(instance), model);
+    refused(std::iter::once(run), models, now_ms).iter().any(|refusal| {
+        Some(&refusal.scope) == scope.as_ref()
+            || matches!(&refusal.scope, SignInScope::LegacyModel(id) if Some(id.as_str()) == model)
+    })
 }
 
 /// The last ask of an item in the live runs.
@@ -147,12 +211,13 @@ impl Slots {
     pub(in crate::application::coordination) fn read_refused(
         &mut self,
         jobs: Option<&crate::application::automation_jobs::JobRegistry>,
+        models: &WorkerModels,
         now: i64,
     ) -> std::io::Result<&[Refused]> {
         if let Some(jobs) = jobs {
             let live = jobs.live()?;
             let runs = live.iter().filter(|job| job.kind == "workflow").filter_map(|job| job.result.as_ref());
-            self.refused = refused(runs, u64::try_from(now).unwrap_or_default());
+            self.refused = refused(runs, models, u64::try_from(now).unwrap_or_default());
         }
         Ok(&self.refused)
     }
@@ -221,7 +286,7 @@ impl Slots {
     /// The places whose account has room and whose sign-in was not refused lately, in their order.
     /// An account at its parallel limit or with a nearly used short window has no room. Members of
     /// the mail have no account, but may all be busy, so models alone hold the item back.
-    pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>) -> Option<Vec<Place>> {
+    pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>, models: &WorkerModels) -> Option<Vec<Place>> {
         let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
         let had = modelled(&route);
         let left: Vec<Place> = route
@@ -232,7 +297,7 @@ impl Slots {
                     let account = &self.limits[model.unwrap_or_default()]["accounts"][id];
                     self.left.get(id) != Some(&0) && !nearly_used(account, self.now)
                 };
-                keys(&self.limits, model).all(room) && !self.refused.iter().any(|refusal| refusal.holds(place))
+                keys(&self.limits, model).all(room) && !self.refused.iter().any(|refusal| refusal.holds(models, place))
             })
             .collect();
         (!left.is_empty() && (modelled(&left) || !had)).then_some(left)
@@ -285,10 +350,10 @@ mod tests {
             (vec!["@dot", "p/a"], None),
             (vec!["@dot", "p/a", "q/c"], Some(vec!["@dot", "q/c"])),
         ] {
-            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{route:?}");
+            assert_eq!(slots.fitting(places(&route), &WorkerModels::default()), wanted.map(|w| places(&w)), "{route:?}");
         }
         slots.take(&places(&["@dot", "q/c"]));
-        assert_eq!(slots.fitting(places(&["@dot", "q/c"])), None);
+        assert_eq!(slots.fitting(places(&["@dot", "q/c"]), &WorkerModels::default()), None);
     }
 
     #[test]
@@ -305,24 +370,23 @@ mod tests {
             "e":{"model":"p/d","last_error":auth,"hand_out_item":["t","unstamped"]},
         }});
         let now = REFUSED_MS + 1_000;
-        let found = refused(std::iter::once(&run), now);
+        let found = refused(std::iter::once(&run), &WorkerModels::default(), now);
         assert_eq!(found, vec![Refused {
-            instance: Some("fixture".into()), model: "p/a".into(), topic: Some("t".into()),
-            item: Some("first".into()), since_ms: 2_000,
+            scope: SignInScope::Instance("fixture".into()), topic: Some("t".into()),
+            item: Some("first".into()), since_ms: 2_000, last_ms: 5_000,
         }]);
-        assert_eq!(found[0].place(), "fixture/p/a");
         let slots = Slots { refused: found, ..Slots::default() };
         for (route, wanted) in [
-            (vec!["p/a", "p/b"], Some(vec!["p/b"])),
+            (vec!["p/a", "p/b"], None),
             (vec!["p/a"], None),
             (vec!["@dot", "p/a"], None),
-            (vec!["p/c", "p/d"], Some(vec!["p/c", "p/d"])),
+            (vec!["p/c", "p/d"], None),
         ] {
-            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{route:?}");
+            assert_eq!(slots.fitting(places(&route), &WorkerModels::default()), wanted.map(|w| places(&w)), "{route:?}");
         }
         let other = Place { instance: "elsewhere".into(), model: Some("p/a".into()), members: vec![] };
-        assert_eq!(slots.fitting(vec![other.clone()]), Some(vec![other]));
-        assert!(refused(std::iter::once(&run), 2_000 + REFUSED_MS + 5_000).is_empty());
+        assert_eq!(slots.fitting(vec![other.clone()], &WorkerModels::default()), Some(vec![other]));
+        assert!(refused(std::iter::once(&run), &WorkerModels::default(), 2_000 + REFUSED_MS + 5_000).is_empty());
     }
 
     #[test]
@@ -338,17 +402,41 @@ mod tests {
             "old_answer":{"ok":true,"value":"done"},
             "other_failure":{"ok":false,"error":"quota"}
         }});
-        let paused = |run, now| Slots { refused: refused(std::iter::once(run), now), ..Slots::default() };
+        let models = WorkerModels::default();
+        let paused = |run: &Value, now| Slots { refused: refused(std::iter::once(run), &models, now), ..Slots::default() };
         let alternate = Place { instance: "alternate".into(), model: Some("p/a".into()), members: vec![] };
         let mut route = places(&["p/a", "p/b"]);
         route.push(alternate.clone());
-        assert_eq!(paused(&run, 300).fitting(route.clone()), Some(vec![alternate]));
-        assert_eq!(paused(&run, 300).fitting(places(&["p/b"])), None);
-        assert_eq!(paused(&run, 200 + REFUSED_MS).fitting(route.clone()), Some(route.clone()));
+        assert_eq!(paused(&run, 300).fitting(route.clone(), &models), Some(vec![alternate]));
+        assert_eq!(paused(&run, 300).fitting(places(&["p/b"]), &models), None);
+        assert_eq!(paused(&run, 200 + REFUSED_MS).fitting(route.clone(), &models), Some(route.clone()));
 
         run["dispatch"]["recovered"] = json!({"instance":"fixture","model":"p/b","dispatched_at":260});
         run["journal"]["recovered"] = json!({"ok":true,"value":"done"});
-        assert_eq!(paused(&run, 300).fitting(route.clone()), Some(route));
+        assert_eq!(paused(&run, 300).fitting(route.clone(), &models), Some(route));
+    }
+
+    #[test]
+    fn only_places_that_share_the_declared_account_are_paused() {
+        let models = WorkerModels {
+            account_places: BTreeMap::from([
+                ("provider/work".into(), vec!["first/work".into(), "second/work".into()]),
+                ("provider/other".into(), vec!["first/other".into()]),
+            ]),
+            ..WorkerModels::default()
+        };
+        let row = |model: &str, at: u64| json!({"instance":"first","model":model,
+            "failure_kind":"sign_in","failed_at":at,"hand_out_item":["project","item"]});
+        let run = json!({"dispatch": {
+            "first":row("work/one", 200), "repeated":row("work/two", 250),
+        }});
+        let fault = refused(std::iter::once(&run), &models, 300);
+        assert_eq!(fault.len(), 1);
+        assert_eq!(fault[0].scope, SignInScope::Account("provider/work".into()));
+        assert_eq!(fault[0].since_ms, 200);
+        assert!(sign_in_paused(&run, &models, "second", Some("work/three"), 300));
+        assert!(!sign_in_paused(&run, &models, "first", Some("other/three"), 300));
+        assert!(!sign_in_paused(&run, &models, "second", Some("work/three"), 250 + REFUSED_MS));
     }
 
     #[test]
@@ -395,7 +483,7 @@ mod tests {
         ] {
             let limits = json!({"p/a": {"accounts": {"one": first}}, "q/b": {"accounts": {"two": second}}});
             let slots = Slots { limits, now, ..Slots::default() };
-            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{name}");
+            assert_eq!(slots.fitting(places(&route), &WorkerModels::default()), wanted.map(|w| places(&w)), "{name}");
         }
     }
 

@@ -97,6 +97,16 @@ impl WorkflowApplication {
         let instance = remote_instance.unwrap_or(&host.instance_ref);
         let harness = harness.unwrap_or(if is_codex { manifest::DEFAULT } else { "" });
         let model = args["model"].as_str();
+        #[cfg(unix)]
+        if !mutating && archive_policy::item(original).is_some()
+            && !current["create_request"].is_object() && !current["session_ref"].is_string()
+            && crate::application::coordination::hand_out::sign_in_paused(&saved_result, instance, model, unix_ms())
+        {
+            // No create or send has been admitted for this step. Preserve the
+            // sign-in outcome if every remaining place shares the paused account.
+            unsent(workflows_core::provider_error::SIGN_IN_REFUSAL);
+            return;
+        }
         let cwd = args["cwd"]
             .as_str()
             .filter(|cwd| !cwd.is_empty())
@@ -228,9 +238,14 @@ impl WorkflowApplication {
                         let catalog::Request::Create(request) = &request else {
                             unreachable!("workflow child creation uses create")
                         };
-                        result["dispatch"][&call.key]["create_request"] =
-                            serde_json::to_value(request).unwrap_or(Value::Null);
-                        result["dispatch"][&call.key]["remote"] = json!(via_fleet);
+                        let dispatch = &mut result["dispatch"][&call.key];
+                        dispatch["create_request"] = serde_json::to_value(request).unwrap_or(Value::Null);
+                        dispatch["remote"] = json!(via_fleet);
+                        // A start may fail before there is a session to attach the fault to.
+                        dispatch["hand_out_item"] = json!(archive_policy::item(original));
+                        dispatch["child_instance"] = json!(instance);
+                        dispatch["instance"] = json!(remote_instance);
+                        dispatch["model"] = json!(model);
                         admitted = true;
                     }
                 })
@@ -450,6 +465,12 @@ impl WorkflowApplication {
                     .is_some_and(|value| value["effect"] == "none")
             {
                 self.confirm_repair_worker(&id, &call.key);
+            }
+            if no_effect && result.structured_content.as_ref().is_some_and(
+                workflows_core::provider_error::declared_sign_in_refusal,
+            ) {
+                unsent(workflows_core::provider_error::SIGN_IN_REFUSAL);
+                return;
             }
             let error = format!(
                 "deliver failed: {}",

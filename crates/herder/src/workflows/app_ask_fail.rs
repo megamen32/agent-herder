@@ -125,6 +125,7 @@ impl WorkflowApplication {
                     dispatch["slot"] = Value::Null;
                 }
                 dispatch["last_error"] = json!(error);
+                dispatch["failure_kind"] = json!(class);
                 // When the place failed: a refused sign-in passes the place over for a while.
                 dispatch["failed_at"] = json!(now);
                 dispatch["next_at"] = json!(next_at);
