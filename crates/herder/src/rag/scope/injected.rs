@@ -76,7 +76,7 @@ fn starts_with_envelope(text: &str, marker: &str) -> bool {
             || rest
                 .chars()
                 .next()
-                .is_some_and(|ch| ch.is_whitespace() || ch.is_ascii_punctuation())
+                .is_some_and(|ch| ch.is_whitespace() || !ch.is_alphanumeric())
     })
 }
 
@@ -140,6 +140,7 @@ mod tests {
             ("newline", "\n  Coordinator relay: owner said x", ""),
             ("tab", "\tCoordinator relay: owner said x", ""),
             ("nbsp", "\u{00a0}Coordinator relay: owner said x", ""),
+            ("unicode_punctuation", "Coordinator relay:— owner said x", ""),
             (
                 "case-sensitive",
                 "coordinator relay: owner said x",
