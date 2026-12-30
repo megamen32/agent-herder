@@ -165,12 +165,7 @@ pub fn circles(links: &[Link]) -> BTreeSet<String> {
                     .filter_map(|item| known.get(&key(item)))
                     .collect()
             } else {
-                link.parent
-                    .as_deref()
-                    .and_then(|item| known.get(&key(item)))
-                    .into_iter()
-                    .copied()
-                    .collect()
+                written_parent(&known, link).into_iter().collect()
             };
             for mut current in starts {
                 let mut seen = vec![key(&link.id)];

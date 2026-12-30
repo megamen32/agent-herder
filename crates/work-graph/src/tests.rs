@@ -70,6 +70,7 @@ fn children_follow_the_reverse_index_and_ignore_invalid_parent_edges() {
     assert!(children(&graph, "a").is_empty());
     assert!(path(&graph, &links[3]).is_empty());
     assert_eq!(ids(children(&graph, "b")), ["tail"]);
+    assert_eq!(ids(below(&graph, "b")), ["tail"]);
     assert_eq!(ids(path(&graph, &links[2])), ["b"]);
 }
 
