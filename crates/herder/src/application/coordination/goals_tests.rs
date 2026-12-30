@@ -67,6 +67,20 @@ fn a_quota_answer_frees_the_item_until_the_reset_unless_somebody_else_has_it() {
     }
 }
 
+#[test]
+fn a_gpt_refusal_is_kept_on_planned_items_too() {
+    for planned in [r#""level":"goal""#, r#""until":"after the move""#] {
+        for (refused, holder, kept) in [(true, "herder-hands-r0", true), (false, "herder-hands-r0", false), (true, "dot", false)] {
+            let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","state":"active","assignee":"{holder}",{planned}}}"#) + "\n";
+            let answer = hand_out::Answer { outcome: hand_out::Ended::Done, result: "why".into(), again: 0, gpt_refused: refused, until: None };
+            let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
+            let line = answered(&fold(&file), line, Some(&answer), 0);
+            let channel = fold(&(file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n"));
+            assert_eq!(channel.tasks["a"].without_gpt, kept, "{planned} {refused} {holder}");
+        }
+    }
+}
+
 /// OpenAI warned the owner after 24 `cyber_policy` refusals: an item GPT refused never goes to GPT again.
 #[test]
 fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_reread() {

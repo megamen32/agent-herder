@@ -183,7 +183,7 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
     return { heldBy: heldBy ?? null };
   });
   vi.stubGlobal("ask", async (prompt: string, options: any) => {
-    asked.push({ prompt, route: options.route });
+    asked.push({ prompt, route: options.route, releaseLongQuota: options.releaseLongQuota });
     const answer = answers.shift();
     if (answer instanceof Error) throw answer;
     return answer;
@@ -342,6 +342,12 @@ test("a long quota wait is an answer, so herder checks who holds the item", asyn
   const { result, sets } = await run(["a"], [Object.assign(new Error("quota"), { resetsAt: until })]);
   expect(result).toEqual([{ id: "a", outcome: "quota" }]);
   expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "quota", result: "glm", again: 0, until } });
+});
+
+// Any change of a branch counts as its planner's decision, so a planner waits for the reset inside its run.
+test.each([[false, true], [true, false]])("planner %s: a long quota wait gives the item back: %s", async (planner, releases) => {
+  const { asked } = await run(["a"], [{ outcome: "done", result: "ok" }], undefined, [], {}, { planner });
+  expect(asked[0].releaseLongQuota).toBe(releases);
 });
 
 test("a repair that meets the limit keeps the PR for the next worker", async () => {

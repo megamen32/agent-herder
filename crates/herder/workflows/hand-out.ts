@@ -194,10 +194,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
     }
     let asked = 0;
+    // Any change of a branch counts as its planner's decision, so a planner waits for the reset in its run.
     const run = (prompt: string, places: any[]) => {
       asked += 1;
       const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
-      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: true });
+      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
     const give = async (members: string[], prompt: string): Promise<any> => {
