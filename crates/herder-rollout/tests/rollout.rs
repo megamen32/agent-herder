@@ -18,6 +18,7 @@ name=$(basename "$0"); M=@M@
 echo "$name $*" >> "$M/calls"
 case "$name $*" in
   *"runs?"*) cat "$M/runs.json";;
+  *"/jobs?"*) cat "$M/jobs.json";;
   *"/artifacts?"*) cat "$M/artifacts.json";;
   *"artifacts/1/zip"*) cat "$M/ui.zip";;
   *"artifacts/2/zip"*)
@@ -184,6 +185,24 @@ impl Machine {
     fn json(&self, path: &str) -> Value {
         serde_json::from_slice(&fs::read(self.at(path)).unwrap()).unwrap()
     }
+}
+
+#[test]
+fn status_shows_linux_ready_while_macos_is_queued() {
+    let m = Machine::new();
+    let runs = json!({"workflow_runs": [{
+        "id": 9, "head_sha": NEW, "head_branch": "main",
+        "event": "push", "status": "in_progress", "conclusion": null
+    }]});
+    file(&m.at("runs.json"), runs.to_string().as_bytes());
+    let jobs = json!({"total_count": 2, "jobs": [
+        {"name": "Linux release", "labels": ["ubuntu-22.04"], "status": "completed", "conclusion": "success"},
+        {"name": "macOS checks", "labels": ["macos-15"], "status": "queued", "conclusion": null}
+    ]});
+    file(&m.at("jobs.json"), jobs.to_string().as_bytes());
+    let (code, said) = m.run(&["status"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("newest green main: {NEW}")), "{said}");
 }
 
 #[test]
