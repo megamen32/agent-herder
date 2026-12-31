@@ -4,6 +4,7 @@
 
 use crate::application::coordination::quota_targets::Targets;
 use crate::application::coordination::worker_models::{WorkerModels, lag, pick};
+use crate::domain::limit_period;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -47,10 +48,12 @@ pub(super) struct Pace {
 
 fn share(limit: &Value, units: Option<f64>, now: i64) -> Share {
     let size = limit["weekSize"].as_f64().filter(|size| *size > 0.).unwrap_or(1.);
-    let period = super::super::limit_board::week_period(limit).map_or(f64::INFINITY, |seconds| seconds as f64);
+    // The stretch the mark runs along: shorter while a held reset cuts the week.
+    let stretch = limit_period::period(limit["weekReset"].as_i64(), super::super::limit_board::week_period(limit), limit["weekSpendAt"].as_i64(), now)
+        .map_or(f64::INFINITY, |p| (p.end - p.start) as f64);
     let week = limit["weekLeft"].is_number().then(|| lag(limit, now)).flatten();
     let units = units.unwrap_or(UNMEASURED);
-    Share { room: week.map(|behind| behind + 100. * AHEAD_S / period), item: units / size, units, accounts: BTreeMap::new() }
+    Share { room: week.map(|behind| behind + 100. * AHEAD_S / stretch), item: units / size, units, accounts: BTreeMap::new() }
 }
 
 impl Pace {
@@ -102,14 +105,17 @@ impl Pace {
     /// Whether the model may begin one more item by the mark.
     pub fn begins<'a>(&self, model: &str, accounts: impl Iterator<Item = &'a String>) -> bool {
         let share = self.shares.get(model);
+        let route_accounts: Vec<_> = accounts.collect();
         if let Some(share) = share.filter(|s| !s.accounts.is_empty()) {
-            return share.accounts.iter().all(|(id, account)| {
+            let selected: Vec<_> = share.accounts.iter().filter(|(id, _)| route_accounts.iter().any(|route_id| route_id.as_str() == id.as_str())).collect();
+            if selected.is_empty() { return true; }
+            return selected.into_iter().all(|(id, account)| {
                 let load = self.running.get(id).copied().unwrap_or_default();
                 account.room.map_or(load.items == 0, |room| load.units / account.size < room)
             });
         }
         if !self.by_mark { return true; }
-        let load = self.load(accounts, model);
+        let load = self.load(route_accounts.into_iter(), model);
         match share {
             None => load.items < self.free,
             Some(Share { room: Some(room), .. }) => load.percent < *room,
@@ -164,6 +170,26 @@ mod tests {
         ] {
             assert_eq!(begun(used, model), wanted, "{used} {model}");
         }
+    }
+
+    #[test]
+    fn a_held_reset_cuts_the_week_so_more_items_begin() {
+        // The week began 12 h ago, 23 % used; the provider resets in 6.5 days, a held reset in a day.
+        let mut limit = json!({"weekLeft": 77. * 5., "weekSize": 5., "weekReset": 561_600, "itemPercent": 1., "accounts": {"x": {}}});
+        let begun = |limit: &Value| {
+            let limits = json!({"p/a": limit});
+            let mut pace = Pace::new(&WorkerModels::default(), &limits, 0);
+            let keys = ["x".to_owned()];
+            (0..50).take_while(|_| {
+                let begins = pace.begins("p/a", keys.iter());
+                if begins { pace.charge("p/a", keys.iter()); }
+                begins
+            }).count()
+        };
+        assert_eq!(begun(&limit), 0);
+        limit["weekSpendAt"] = json!(86_400);
+        // A third of the 1.5 days left is gone, and an hour is a bigger share of them: 14, not 11.
+        assert_eq!(begun(&limit), 14);
     }
 
     #[test]
