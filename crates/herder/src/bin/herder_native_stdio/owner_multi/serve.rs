@@ -139,7 +139,7 @@ fn build_one(
     let harness = profile.owner.kind.clone();
     let instance = profile.owner.instance.clone();
     let native_opencode = owner_launch::has_native_opencode_binding(&profile.owner);
-    let result = if profile.owner.is_extra_harness() {
+    let result = if profile.adapter_offline_at_launch() || profile.owner.is_extra_harness() {
         super::super::owner_unavailable::build(profile, registry.clone())
     } else if profile.owner.has_native_codex_binding() {
         owner_launch::build_with_registry(profile, registry.clone())
@@ -197,7 +197,7 @@ async fn assemble(
             || profile.owner.has_native_codex_binding()
             || owner_launch::has_native_opencode_binding(&profile.owner);
         if &profile.owner.principal != principal
-            || (!native_binding && !profile.owner.has_ahap_runner())
+            || (!native_binding && !profile.owner.has_ahap_runner() && !profile.adapter_offline_at_launch())
             || !instances.insert(profile.owner.instance.clone())
         {
             return Err(
