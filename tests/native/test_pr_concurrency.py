@@ -37,8 +37,10 @@ def jobs_of_a_draft(text: str) -> list[str]:
     """Pure: the first jobs of a PR workflow (those that need no other) that start although the PR is a draft."""
     jobs = re.split(r"^  (?=[\w-]+:\n)", text.split("\njobs:\n", 1)[1], flags=re.M)[1:]
     conditions = {job.split(":", 1)[0]: re.search(r"^    if: (.+)$", job, re.M) for job in jobs if "\n    needs:" not in job}
-    never = ("pull_request.draft", "event_name == 'push'", "github.event_name != 'pull_request' &&", "(github.event_name != 'pull_request' || contains(")
-    return [name for name, found in conditions.items() if not found or not any(part in found[1] for part in never)]
+    never = ("pull_request.draft", "github.event_name != 'pull_request' &&", "(github.event_name != 'pull_request' || contains(")
+    return [name for name, found in conditions.items()
+            if not found or (not found[1].startswith("github.event_name == 'push'")
+                             and not any(part in found[1] for part in never))]
 
 
 def test_a_draft_takes_one_machine_until_it_is_ready():
@@ -51,3 +53,11 @@ def test_a_draft_takes_one_machine_until_it_is_ready():
     # Its matrix has one part for a draft: compile and unit tests of the changed crates.
     assert """&& '["draft"]' ||""" in on_pr["fleet-session.yml"]
     assert [name for name, text in on_pr.items() if "ready_for_review" not in text] == []
+
+
+def test_a_new_integration_push_replaces_only_its_own_run():
+    text = (WORKFLOWS / "fleet-session.yml").read_text()
+    block = text.split("\nconcurrency:\n", 1)[1].split("\njobs:", 1)[0]
+    assert "github.ref" in block.split("cancel-in-progress:", 1)[0]
+    assert "github.ref == 'refs/heads/integration'" in block.split("cancel-in-progress:", 1)[1]
+    assert "github.ref == 'refs/heads/main'" not in block.split("cancel-in-progress:", 1)[1]

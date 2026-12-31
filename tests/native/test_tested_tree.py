@@ -1,4 +1,4 @@
-"""What passed in a PR on the same files does not run again on main; everything the full tier has runs on a batch."""
+"""What passed in a PR on the same files does not run again on main; integration runs the full tier on the joined tree."""
 import importlib.util
 import re
 from pathlib import Path
@@ -42,5 +42,11 @@ def test_every_lane_leaves_its_mark_and_asks_for_it():
         assert condition.endswith(" && !cancelled()") and f"needs.tested.outputs.{lane} != 'true'" in condition
 
 
-def test_the_fast_tier_runs_on_a_batch_too():
-    assert re.search(r"^    if: (.+)$", job(FLOW, "rust-fast"), re.M)[1] == "github.event_name == 'pull_request'"
+def test_preflight_runs_fast_checks_but_not_full_lanes():
+    condition = re.search(r"^    if: (.+)$", job(FLOW, "rust-fast"), re.M)[1]
+    assert "github.event_name == 'pull_request'" in condition
+    assert "github.event_name == 'push' && github.ref == 'refs/heads/integration-preflight'" in condition
+    for name in ("rust-core-tests", "native-recovery", "browser-full"):
+        condition = re.search(r"^    if: (.+)$", job(FLOW, name), re.M)[1]
+        assert "github.ref != 'refs/heads/integration-preflight'" in condition
+        assert "needs.tested.outputs.integration != 'true'" in condition

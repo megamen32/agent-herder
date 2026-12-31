@@ -54,8 +54,6 @@ def forced(pr):
     if not any(row.get('name')=='full-ci' for row in pr.get('labels',())):
         return False
     head = pr.get('head') or {}
-    if head.get('ref','').startswith('merge-batch/'):
-        return False
     # Match the hand-built batch marker from merge-green on same-repo branches.
     # A fork cannot opt out by editing its PR body.
     head_repo = (head.get('repo') or {}).get('full_name')
@@ -64,8 +62,8 @@ def forced(pr):
     return not bool(head_repo and head_repo == base_repo and joined)
 
 
-def archive_for(event, payload):
-    return event != 'pull_request' or forced(payload.get('pull_request',{}))
+def archive_for(event, payload, ref=""):
+    return ref != "refs/heads/integration" and (event != 'pull_request' or forced(payload.get('pull_request',{})))
 
 
 def targets_for(event,ref,payload,*,intel=False):
@@ -123,7 +121,9 @@ def plan(event, ref, payload, *, cwd=None):
             return FULL,[ARM,X86]
         if not all(isinstance(value,str) and SHA.fullmatch(value) for value in (base,head)):
             return FULL,[ARM,X86]
-        if event == 'pull_request':
+        if ref == "refs/heads/integration":
+            base = git('merge-base', 'origin/main', head, cwd=cwd).decode().strip()
+        elif event == 'pull_request':
             base=git('merge-base',base,head,cwd=cwd).decode().strip()
         paths=[os.fsdecode(p) for p in git('diff','--name-only','--no-renames','-z',base,head,cwd=cwd).split(b'\0') if p]
         if not paths:
@@ -178,7 +178,7 @@ def main():
             payload=json.load(file)
         event=os.environ['GITHUB_EVENT_NAME']
         (mac,herder,watch),targets=plan(event,os.environ['GITHUB_REF'],payload)
-        archive=archive_for(event,payload)
+        archive=archive_for(event,payload,os.environ['GITHUB_REF'])
     except (OSError,ValueError,KeyError,TypeError):
         mac,herder,watch=FULL
         targets=[ARM,X86]

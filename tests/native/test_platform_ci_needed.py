@@ -57,7 +57,6 @@ class PlatformCI(unittest.TestCase):
             ({'labels':label},True),
             ({'labels':label,'head':{'ref':'x'}},True),
             ({'labels':[]},False),
-            ({'labels':label,'head':{'ref':'merge-batch/1'}},False),
             (hand,False),
             ({**hand,'head':{'ref':'agent/thread','repo':{'full_name':'fork/project'}}},True),
             ({**hand,'body':'Mentions Joins: #12 in prose'},True),
@@ -66,6 +65,7 @@ class PlatformCI(unittest.TestCase):
                 self.assertEqual(m.forced(pr),wanted)
                 self.assertEqual(m.archive_for('pull_request',{'pull_request':pr}),wanted)
         self.assertTrue(m.archive_for('push',{}))
+        self.assertFalse(m.archive_for('push', {}, 'refs/heads/integration'))
 
     def test_architecture_policy(self):
         self.assertEqual(m.targets_for('push','refs/heads/main',{}),[m.ARM])
