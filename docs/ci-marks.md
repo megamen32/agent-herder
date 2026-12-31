@@ -95,6 +95,16 @@ A move over many PRs has no single file to freeze: 47 lines in herder-http decid
 
 This replaces hand-kept shrinking allowlists. `scripts/arch-guard/allowlist.txt` is the first candidate to become counted marks (section 12, later stage; arch-guard's other limits stay).
 
+## 3a. Marks for what is to grow or change
+
+Three of the four kinds guard old code. Wishes about the future use the fourth kind and two forms of it:
+
+- **Change what exists**: `change` at the place that must work differently, with `done=test:` stating the new behaviour. Nothing is forbidden; the item is open the day the mark lands on main.
+- **Build what does not exist yet**: there is no code to put a mark on, so the mark stands on the test from the future itself: a switched-off test of the wished behaviour with `CI-MARK change <id> size=… done=test:<itself> -- what is wanted`. The wish cannot be lost, because it is a test in the repository, and it is done when the test is switched on and passes.
+- **Grow, piece by piece**: a counted mark that looks up instead of down: `grow = '<regex>'` with `target = N` (e.g. adapters that declare capabilities: 2 of 7). A PR that lowers the count is red; the count against the target is the progress; at the target the mark fires and is removed. It is the mirror of `count` and uses the same code.
+
+A new thing that replaces an old one is named by the old one's `to=`; the edit warning (section 8) sends the agent there. So "develop here" needs no mark of its own.
+
 ## 4. How a mark looks at the future
 
 Two different things were mixed under "срок". They are separate keys.
