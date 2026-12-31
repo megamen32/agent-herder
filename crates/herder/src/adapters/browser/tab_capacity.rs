@@ -249,18 +249,25 @@ pub(super) fn slots(
                     })
                     .map(|(_, at)| *at)
             });
-            let sent = remote.is_some_and(|remote| drafts.iter().any(|d| d.remote_id.as_deref() == Some(remote)));
+            // The saved binding proves ownership of this particular tab, not another tab
+            // a person has opened on the same conversation. It survives a lost route label.
+            let target = format!("bezbrowser-tab-{id}");
+            let bound_here = remote.is_some_and(|remote| drafts.iter().any(|d| {
+                d.state == DraftState::Admitted && d.remote_id.as_deref() == Some(remote)
+                    && d.target_id.as_deref() == Some(target.as_str())
+            }));
+            slot.herder |= clean && bound_here;
             if !clean {
                 slot.herder = false;
             } else if memory.get("anchor") == Some(&id) {
                 slot = Slot { used: Use::Anchor, herder: true, ..slot };
             } else if remote.is_some() {
-                slot = match (read, sent) {
-                    (Some(read_at), _) => Slot { used: Use::Read, herder: true, read_at, ..slot },
-                    (None, true) => Slot { used: Use::Unread, herder: true, ..slot },
-                    (None, false) if slot.herder => Slot { used: Use::Unread, ..slot },
-                    (None, false) => slot,
-                };
+                if slot.herder {
+                    slot = match read {
+                        Some(read_at) => Slot { used: Use::Read, read_at, ..slot },
+                        None => Slot { used: Use::Unread, ..slot },
+                    };
+                }
             } else if slot.herder && slot.route.starts_with("/c/") && !holds_live_draft(memory, drafts, id) {
                 // Herder's own chat at a route no chat id parses from (`/c/local-chatgpt:…`, live 29.12): it was kept as a
                 // home or a reservation forever. It goes like a finished chat; the page probe keeps it while it answers or

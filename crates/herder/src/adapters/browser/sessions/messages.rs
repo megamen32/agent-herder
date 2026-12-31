@@ -57,7 +57,11 @@ impl Sessions {
             SessionId::Draft(key) => {
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 if let Some(remote) = &draft.remote_id {
-                    return self.messages_for_remote(config, remote, id, limit).await;
+                    let read = self.messages_for_remote(config, remote, id, limit).await;
+                    if let Ok(rows) = &read && !self.text_running(remote) {
+                        super::completed::router_tab::close_after_answer(config, &draft, rows).await;
+                    }
+                    return read;
                 }
                 self.anchor.verify_scope(config).await?;
                 if draft.state == DraftState::Pending {

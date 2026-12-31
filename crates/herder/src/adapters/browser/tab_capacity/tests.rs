@@ -82,7 +82,7 @@ fn table_listing_classifies_every_tab_from_herder_records() {
             (5, Use::Home, Lease::Free, false, 0, "/", ""),
             (6, Use::Foreign, Lease::Free, false, 0, "/c/manual", ""),
             (7, Use::Unread, Lease::Expired, true, 0, "/c/forgotten", ""),
-            (8, Use::Unread, Lease::Live, true, 0, path_other.as_str(), ""),
+            (8, Use::Foreign, Lease::Live, false, 0, path_other.as_str(), ""),
             (9, Use::Home, Lease::Free, false, 0, "/", ""),
         ]
     );
@@ -348,4 +348,17 @@ fn table_recorded_names_only_the_tabs_herder_s_records_use() {
         (format!("evicted:{REMOTE}"), 7),
     ]);
     assert_eq!(recorded(&memory, &[sending]), HashSet::from([1, 2, 3, 4]));
+}
+
+#[test]
+fn an_unlabelled_classifier_tab_is_owned_but_a_manual_copy_is_not() {
+    let drafts = [Draft { target_id: Some("bezbrowser-tab-10".into()), ..draft("router", Some(REMOTE)) }];
+    let listing = listing(
+        [10, 11].map(|id| json!({"tabId":id, "url":format!("https://chatgpt.com/c/{REMOTE}")})).to_vec(),
+        vec![],
+    );
+    let memory = BTreeMap::from([(format!("idle:{REMOTE}:answer"), 300)]);
+    let tabs = slots(&listing, &memory, &drafts, B, NOW);
+    assert_eq!(tabs.iter().map(|tab| (tab.used, tab.herder)).collect::<Vec<_>>(),
+        [(Use::Read, true), (Use::Foreign, false)]);
 }
