@@ -41,6 +41,7 @@ impl NativeServer {
             waiters: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
             create_preflights: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
             registry_reads: Arc::new(Semaphore::new(2)),
+            coordination_reads: Arc::new(Semaphore::new(2)),
             workflow_saves: Arc::new(Semaphore::new(1)),
             workflow_controls: Arc::new(Semaphore::new(4)),
             stop_holds: Arc::new(Semaphore::new(1)),

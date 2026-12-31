@@ -169,6 +169,7 @@ struct OwnerIsolation {
     waiters: Arc<Semaphore>,
     create_preflights: Arc<Semaphore>,
     registry_reads: Arc<Semaphore>,
+    coordination_reads: Arc<Semaphore>,
     workflow_saves: Arc<Semaphore>,
     workflow_controls: Arc<Semaphore>,
     stop_holds: Arc<Semaphore>,
