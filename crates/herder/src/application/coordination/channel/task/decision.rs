@@ -73,7 +73,7 @@ fn check_letter(topic: &str, task: &Task, by: &str) -> String {
         text.map_or(String::new(), |text| format!("\n{name}: {text}"))
     };
     format!(
-        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nIf the result does not hold: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
+        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nThis is a claim: check it yourself. When the result does not hold: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
         id = task.id,
         text = start_of(&task.goal.text),
         proof = said("Proof given", &task.goal.note),

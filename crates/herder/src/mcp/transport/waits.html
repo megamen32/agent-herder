@@ -243,6 +243,9 @@ function drawWaits(box, map, { el, mark, opened, appendSession, phone, answer, s
   const otherCards = () => {
     cards("Встали", map.stuck);
     cards("Без видимых связей", map.loose || []);
+  };
+  if (!chains.length) {
+    otherCards();
     if (!seen.size) box.append(el("p", "dim", "Никто никого не ждёт."));
     return () => {};
   }
@@ -256,8 +259,7 @@ function drawWaits(box, map, { el, mark, opened, appendSession, phone, answer, s
     el("p", "wait-direction", "Нажмите на дело, чтобы подсветить, чего оно ждёт и кто ждёт его."));
   if (phone) box.append(el("p", "wait-direction", "Длинную цепочку можно прокрутить вправо."));
   box.append(outer);
-  cards("Встали", map.stuck);
-  cards("Без видимых связей", map.loose || []);
+  otherCards();
   const saved = waitSelection.get(opened);
   let chain = chains.find(c => c.holder.id === saved?.chain) || chains[0];
   let focus = chain.boxes.some(b => b.id === saved?.focus) ? saved.focus : null;
