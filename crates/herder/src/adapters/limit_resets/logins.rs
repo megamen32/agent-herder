@@ -232,7 +232,6 @@ fn claude_folders(listed: Option<&str>, single: Option<&str>, home: Option<&str>
     if !named.is_empty() { return named; }
     home.map(|home| PathBuf::from(home).join(".claude")).into_iter().collect()
 }
-}
 
 fn minimax_login() -> Option<Login> {
     let path = PathBuf::from(std::env::var_os("HOME")?).join(".minimax/auth/prod/en/mcode-public/auth.json");
