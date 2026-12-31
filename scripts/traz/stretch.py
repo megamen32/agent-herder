@@ -161,7 +161,7 @@ def opencode(rows):
                 if e: yield e
 
 
-READERS = {'claude': claude, 'codex': codex, 'codex-history': codex_history, 'opencode': opencode, 'zcode': opencode}
+READERS = {'claude': claude, 'codex': codex, 'codex-history': codex_history, 'opencode': opencode, 'zcode': opencode, 'herder': opencode}
 
 
 def trouble(events):
@@ -225,7 +225,7 @@ def load(harness, path):
 def family(model):
     """Habits are shared inside a family more than between families."""
     known = re.search(r'claude|opus|sonnet|haiku|fable|gpt|codex|glm|minimax|deepseek|qwen|kimi|gemini', model.lower())
-    name = known[0] if known else 'other'
+    name = known[0] if known else ('other' if model else 'unknown')
     return {'opus': 'claude', 'sonnet': 'claude', 'haiku': 'claude', 'fable': 'claude', 'codex': 'gpt'}.get(name, name)
 
 
@@ -247,7 +247,10 @@ def look(job):
 def main():
     out, count = sys.argv[2], int(sys.argv[3]); os.makedirs(out, mode=0o700, exist_ok=True)
     db = sqlite3.connect('file:' + ROOT + 'index.sqlite?mode=ro', uri=True)
-    rows = db.execute('select harness,host,key,path,meta,stored_bytes from sessions where stored_bytes between 15000 and 4000000').fetchall()
+    rows = db.execute("select harness,host,key,path,meta,stored_bytes from sessions "
+                      "where (harness<>'herder' and stored_bytes between 15000 and 4000000) "
+                      "or (harness='herder' and stored_bytes <= 4000000 "
+                      "and coalesce(json_extract(meta, '$.message_count'), 12) >= 12)").fetchall()
     dice = random.Random(29); dice.shuffle(rows)
     groups = collections.defaultdict(list)
     # The newest month first: rules for models nobody runs any more are worth little.

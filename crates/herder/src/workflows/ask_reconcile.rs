@@ -4,7 +4,7 @@
 use super::super::*;
 use std::collections::HashSet;
 
-const LATEST_LIMITATION: &str =
+pub(in crate::workflows) const LATEST_LIMITATION: &str =
     "Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории.";
 const SOURCE: &str = "message_page_after_baseline";
 const READ_MS: u64 = 15_000;

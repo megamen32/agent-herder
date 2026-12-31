@@ -1,10 +1,14 @@
 use super::{PROFILES, home};
-use crate::application::coordination::{memory_files, memory_fs::Dir};
+use crate::application::coordination::{
+    memory_files::{self, Checkout},
+    memory_fs::Dir,
+};
 use std::{
     fs,
     io::{self, Write},
     os::unix::{ffi::OsStrExt, fs::symlink},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 /// Claude replaces each non-ASCII-alphanumeric UTF-16 code unit. Long paths
@@ -75,71 +79,116 @@ fn existing(path: &Path) -> io::Result<Existing> {
 
 // Explicitly never recurse into memory. rmdir checks emptiness atomically,
 // and symlink refuses to overwrite a path created after that check.
-fn apply(path: &Path, target: &Path) -> io::Result<&'static str> {
+fn apply(path: &Path, target: &Path) -> io::Result<(bool, &'static str)> {
     let dir = path.parent().expect("memory has a project directory");
     fs::create_dir_all(dir)?;
     let link = || match symlink(target, path) {
-        Ok(()) => Ok("linked"),
+        Ok(()) => Ok((true, "linked")),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let action = decide(existing(path)?, target);
             if action == Action::AlreadyLinked {
-                Ok("already linked")
+                Ok((true, "already linked"))
             } else {
-                Ok("kept: a different entry appeared")
+                Ok((false, "kept: a different entry appeared"))
             }
         }
         Err(error) => Err(error),
     };
     match decide(existing(path)?, target) {
         Action::Link => link(),
-        Action::AlreadyLinked => Ok("already linked"),
-        Action::Keep => Ok("kept: existing file or different link"),
+        Action::AlreadyLinked => Ok((true, "already linked")),
+        Action::Keep => Ok((false, "kept: existing file or different link")),
         Action::ReplaceIfEmpty => match fs::remove_dir(path) {
             Ok(()) => link(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => link(),
             Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                Ok("kept: directory not empty")
+                Ok((false, "kept: directory not empty"))
             }
             Err(error) => Err(error),
         },
     }
 }
 
-pub(super) fn run(cwd: &Path, out: &mut impl Write) -> io::Result<()> {
-    let cwd = cwd.canonicalize()?;
-    if !cwd.is_dir() {
-        return Err(io::Error::other("--cwd must be a directory"));
+pub(super) struct LinkPlan {
+    target: PathBuf,
+    keys: std::collections::BTreeSet<String>,
+}
+
+impl LinkPlan {
+    pub(super) fn prepare(root: &Path, checkout: &Checkout) -> io::Result<Self> {
+        let keys = [&checkout.primary, &checkout.current]
+            .into_iter()
+            .map(|dir| {
+                let canonical = dir.canonicalize()?;
+                let path = std::str::from_utf8(canonical.as_os_str().as_bytes())
+                    .map_err(|_| io::Error::other("Claude project path is not UTF-8"))?;
+                Ok(claude_key(path))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            target: root.canonicalize()?.join(&checkout.project),
+            keys,
+        })
     }
-    let project = memory_files::project(&cwd)
-        .ok_or_else(|| io::Error::other("could not identify the shared-memory project"))?;
-    let home = home()?;
-    let root = memory_files::root()?;
-    let _dir = Dir::project(&root, &project, true)?;
-    let target = root.canonicalize()?.join(project);
-    let checkout = memory_files::checkout_root(&cwd).unwrap_or(cwd);
-    let primary = memory_files::primary_checkout(&checkout).unwrap_or_else(|| checkout.clone());
-    // Claude may key auto-memory by the main checkout or the opened worktree,
-    // depending on the profile/version. Either key points at the same memory.
-    let mut keys = std::collections::BTreeSet::new();
-    for dir in [primary, checkout] {
-        let canonical = dir.canonicalize()?;
-        let path = std::str::from_utf8(canonical.as_os_str().as_bytes())
-            .map_err(|_| io::Error::other("Claude project path is not UTF-8"))?;
-        keys.insert(claude_key(path));
-    }
-    let mut failure = None;
-    for profile in PROFILES {
-        for key in &keys {
-            let path = home.join(profile).join("projects").join(key).join("memory");
-            match apply(&path, &target) {
-                Ok(status) => {
-                    writeln!(out, "{} -> {}: {status}", path.display(), target.display())?
+
+    pub(super) fn apply(
+        &self,
+        root: &Path,
+        checkout: &Checkout,
+        profile: &Path,
+        deadline: Option<Instant>,
+        out: &mut impl Write,
+    ) -> io::Result<bool> {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "memory link timed out",
+            ));
+        }
+        let _dir = Dir::project(root, &checkout.project, true)?;
+        // Claude may key auto-memory by the main checkout or the opened worktree.
+        // Only omit the project brief when neither key can miss the shared index.
+        let mut linked = true;
+        let mut failure = None;
+        for key in &self.keys {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "memory link timed out",
+                ));
+            }
+            let path = profile.join("projects").join(key).join("memory");
+            match apply(&path, &self.target) {
+                Ok((shared, status)) => {
+                    linked &= shared;
+                    writeln!(
+                        out,
+                        "{} -> {}: {status}",
+                        path.display(),
+                        self.target.display()
+                    )?;
                 }
                 Err(error) => {
                     writeln!(out, "{}: {error}", path.display())?;
                     failure = Some(error);
                 }
             }
+        }
+        failure.map_or(Ok(linked), Err)
+    }
+}
+
+pub(super) fn run(cwd: &Path, out: &mut impl Write) -> io::Result<()> {
+    let checkout = Checkout::resolve(cwd)?;
+    let home = home()?;
+    let root = memory_files::root()?;
+    // The CLI can initialize an as-yet missing memory root.
+    let _dir = Dir::project(&root, &checkout.project, true)?;
+    let plan = LinkPlan::prepare(&root, &checkout)?;
+    let mut failure = None;
+    for profile in PROFILES {
+        if let Err(error) = plan.apply(&root, &checkout, &home.join(profile), None, out) {
+            failure = Some(error);
         }
     }
     failure.map_or(Ok(()), Err)

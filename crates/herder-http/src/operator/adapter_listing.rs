@@ -2,7 +2,7 @@
 //! AHAP initialize response. Pure: instance rows in, JSON out. The core never branches on
 //! harness names; a harness gets a capability only when its own declaration says so.
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 /// Control keys the UI reads (`HarnessCapabilities` in `src/types/common.ts`).
@@ -46,18 +46,18 @@ pub(super) fn browser_features(declared: &Value) -> Option<Value> {
     Some(json!({ "chatCreation": chat_creation }))
 }
 
-/// One UI row. A harness is listed only when its owner answered discovery, so it
-/// is active and ready: the UI loads model catalogs only for active adapters.
+/// One UI row. Answering discovery does not mean an adapter has started.
 /// `capabilities` stays null when the owner did not declare any, which the UI
 /// reads as "unknown" and hides capability-gated controls for.
-pub(super) fn adapter_row(harness: &str, declared: Option<&Value>) -> Value {
+fn adapter_row(harness: &str, declared: Option<&Value>, status: &str) -> Value {
+    let active = status == "active";
     let mut row = json!({
         "id": harness,
         "name": harness,
-        "status": "active",
-        "enabled": true,
-        "active": true,
-        "ready": true,
+        "status": status,
+        "enabled": status != "not_installed",
+        "active": active,
+        "ready": active,
         "capabilities": declared.and_then(control_capabilities),
     });
     if let Some(features) = declared.and_then(browser_features) {
@@ -66,21 +66,41 @@ pub(super) fn adapter_row(harness: &str, declared: Option<&Value>) -> Value {
     row
 }
 
-/// Per harness, the first instance row that carries a declared capabilities object wins.
+/// Per harness, prefer a live instance, then an unavailable one, then an
+/// uninstalled one. For equally available instances, keep the first declaration.
 /// Rows without a harness are skipped.
-pub(super) fn harness_declarations(instances: &[Value]) -> BTreeMap<&str, Option<&Value>> {
+pub(super) fn harness_declarations(
+    instances: &[Value],
+) -> BTreeMap<&str, (&'static str, Option<&Value>)> {
     instances
         .iter()
         .filter_map(|instance| {
             let harness = instance["harness"].as_str()?;
-            let declared = instance.get("capabilities").filter(|value| value.is_object());
-            Some((harness, declared))
+            let declared = instance
+                .get("capabilities")
+                .filter(|value| value.is_object());
+            let status = match instance["availability"].as_str() {
+                Some("not_installed") => (0, "not_installed"),
+                Some("unavailable") => (1, "unavailable"),
+                _ => (2, "active"),
+            };
+            Some((harness, status, declared))
         })
-        .fold(BTreeMap::new(), |mut acc, (harness, declared)| {
-            let slot: &mut Option<&Value> = acc.entry(harness).or_default();
-            *slot = slot.or(declared);
-            acc
-        })
+        .fold(
+            BTreeMap::<_, ((u8, _), Option<&Value>)>::new(),
+            |mut acc, (harness, status, declared)| {
+                let (current, value) = acc.entry(harness).or_insert((status, declared));
+                if status.0 > current.0 {
+                    (*current, *value) = (status, declared);
+                } else if status == *current {
+                    *value = value.or(declared);
+                }
+                acc
+            },
+        )
+        .into_iter()
+        .map(|(harness, ((_, status), declared))| (harness, (status, declared)))
+        .collect()
 }
 
 /// Body of `GET /api/adapters`. Event sources are not ported: the Rust owner has no
@@ -88,7 +108,7 @@ pub(super) fn harness_declarations(instances: &[Value]) -> BTreeMap<&str, Option
 pub(super) fn listing(instances: &[Value]) -> Value {
     let rows: Vec<Value> = harness_declarations(instances)
         .into_iter()
-        .map(|(harness, declared)| adapter_row(harness, declared))
+        .map(|(harness, (status, declared))| adapter_row(harness, declared, status))
         .collect();
     json!({
         "adapters": rows,
@@ -145,7 +165,7 @@ mod tests {
 
     #[test]
     fn undeclared_adapter_row_reports_null_capabilities() {
-        let row = adapter_row("codex", None);
+        let row = adapter_row("codex", None, "active");
         assert_eq!(row["id"], "codex");
         assert_eq!(row["capabilities"], Value::Null);
         assert!(row.get("browserFeatures").is_none());
@@ -157,7 +177,7 @@ mod tests {
             "controlCapabilities": {"imageInput": true, "fileInput": true, "steer": false},
             "browserFeatures": {"chatCreation": false}
         });
-        let row = adapter_row("fixture", Some(&declared));
+        let row = adapter_row("fixture", Some(&declared), "active");
         assert_eq!(
             row["capabilities"],
             json!({"imageInput": true, "fileInput": true, "steer": false})
@@ -179,9 +199,9 @@ mod tests {
         let found = harness_declarations(&instances);
         let keys: Vec<&str> = found.keys().copied().collect();
         assert_eq!(keys, vec!["a", "b", "c"]);
-        assert_eq!(found["a"], None);
-        assert_eq!(found["b"], Some(&declared));
-        assert_eq!(found["c"], None);
+        assert_eq!(found["a"], ("active", None));
+        assert_eq!(found["b"], ("active", Some(&declared)));
+        assert_eq!(found["c"], ("active", None));
     }
 
     #[test]
@@ -206,8 +226,31 @@ mod tests {
     }
 
     #[test]
+    fn missing_and_broken_rows_do_not_hide_an_active_instance() {
+        let listing = listing(&[
+            json!({"harness":"a","availability":"not_installed"}),
+            json!({"harness":"b","availability":"unavailable"}),
+            json!({"harness":"c","availability":"not_installed"}),
+            json!({"harness":"c","capabilities":{"controlCapabilities":{"steer":true}}}),
+        ]);
+        assert_eq!(listing["adapters"][0]["status"], "not_installed");
+        assert_eq!(listing["adapters"][0]["ready"], false);
+        assert_eq!(listing["adapters"][1]["status"], "unavailable");
+        assert_eq!(listing["adapters"][1]["active"], false);
+        assert_eq!(listing["adapters"][2]["ready"], true);
+        assert_eq!(listing["adapters"][2]["capabilities"]["steer"], true);
+    }
+
+    #[test]
     fn discovered_harnesses_are_active_so_the_ui_loads_their_models() {
-        let row = adapter_row("opencode", None);
-        assert_eq!((row["active"].clone(), row["ready"].clone(), row["status"].clone()), (json!(true), json!(true), json!("active")));
+        let row = adapter_row("opencode", None, "active");
+        assert_eq!(
+            (
+                row["active"].clone(),
+                row["ready"].clone(),
+                row["status"].clone()
+            ),
+            (json!(true), json!(true), json!("active"))
+        );
     }
 }
