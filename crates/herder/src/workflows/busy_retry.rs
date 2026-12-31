@@ -1,18 +1,18 @@
-//! A delivery refused with an explicit no-effect busy result sent nothing.
-//! It is waited out and the same session delivery is tried again; an unknown outcome is not.
+//! A start or delivery explicitly refused as busy sent nothing.
+//! Wait before retrying it; never retry an unknown outcome here.
 
 use serde_json::Value;
 
 /// Admission refusals of the MCP transport (`mcp/transport/admission.rs`, `dispatch.rs`).
 const BUSY: [&str; 4] = ["node_busy", "owner_busy", "owner_queue_full", "scope_busy"];
-/// How long a busy node is waited out, from the first try of the start.
+/// How long a busy node is waited out, from the first attempt.
 pub(super) const WINDOW_MS: u64 = 5 * 60_000;
 const FIRST_PAUSE_MS: u64 = 5_000;
 const LONGEST_PAUSE_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Busy {
-    /// Try the same start again after this pause.
+    /// Try the same start or delivery again after this pause.
     Wait(u64),
     /// Still busy after the window: nothing was sent, give the place up.
     GiveUp,
