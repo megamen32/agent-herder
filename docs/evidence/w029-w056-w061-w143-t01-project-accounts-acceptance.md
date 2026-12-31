@@ -72,6 +72,33 @@ T01 (Ж1:959, `agent-herder/hand-out-by-plan-share`).
 но это сообщение не подтверждает покрытие, а наличие `PUT` в коде не
 подтверждает авторизованное сохранение.
 
+В отдельном контуре той же сборки проверен HTTP-путь, которым пользуется
+автосохранение формы. Синтетическая учётная запись владельца прошла
+настроенный для пробы `forward-auth`, а запрос без неё получил `401`.
+Авторизованные `GET → PUT → GET /api/settings/worker-models` вернули
+`200 → 200 → 200`: до сохранения у `example-project` не было списка
+разрешённых аккаунтов; после сохранения и повторного чтения —
+`onlyAccounts: ["gpt/allowed"]`. У `other-project` правило
+`exceptAccounts: ["gpt/disallowed"]` и остальные настройки проекта не
+изменились. Это проверка API с тестовой авторизацией, не действие через
+браузер владельца и не проверка боевого SSO.
+
+Для положительного контроля W056 та же сборка с подставным AHAP OpenCode
+v2 приняла два `session_create` с явно заданной `fixture/allowed`. У папок
+`example-project` и `second-path` один `git-common-dir`; в журнале
+AHAP два вызова `createSession` с разными `cwd`, но с одной моделью.
+Записи проверок `tasks/get` завершены, журнал намерений сопоставляет
+им два разных нативных ID:
+
+| Рабочая копия | Состояние | Нативная квитанция | Аккаунт по сопоставлению пробы |
+| --- | --- | --- | --- |
+| `example-project` | `admitted` | `ses259ff413fde3` | `gpt/allowed` |
+| `second-path` | `admitted` | `sesdb8cd4295319` | `gpt/allowed` |
+
+Это доказывает запуск с явно выбранным разрешённым аккаунтом в двух
+тестовых рабочих копиях, а не автоматический выбор настоящего аккаунта
+GPT или запуск исполнителя. Боевой процесс не перезапускался.
+
 ## T01: живой список не задаёт требуемый сценарий
 
 У `agent-herder` нет своего списка сложных дел; общий порядок в снимке:
@@ -114,5 +141,10 @@ MiniMax нет.
 Для отказов — `mapped-primary-v3-receipt.json`,
 `mapped-worktree-v3-receipt.json`, `mapped-resume-v1-receipt.json`; для
 обхода — `durable-intents.json`; для маршрутов —
-`isolated-route-readback-receipt.json`. Настройки и дампы сессий в репозиторий
-не переносились.
+`isolated-route-readback-receipt.json`. Дополнительные артефакты на той же
+машине: `~/.cache/owner-audit-project-accounts-positive-pv40syxh/settings-round-trip.json`
+(сохранение и повторное чтение настроек), а в
+`~/.cache/owner-audit-project-accounts-positive-rbxeclbg/` — `positive-summary.json`
+(оба пути, модель и нативные ID), `allowed-{primary,linked}-receipt.json`
+(итоговые квитанции), `processes.json` (боевой PID до и после пробы).
+Настройки и дампы сессий в репозиторий не переносились.
