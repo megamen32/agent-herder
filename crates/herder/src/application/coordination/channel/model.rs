@@ -2,7 +2,6 @@ use super::address::{Address, AddressLine};
 use super::goal::{Goal, GoalLine};
 use super::tag::Tag;
 use super::task::{Task, TaskLine};
-use super::memory::{Memory, MemoryLine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,8 +35,8 @@ pub enum Entry {
     Answer(Answer),
     Join(Member),
     Goal(GoalLine),
+    PersonalGoal(super::personal::PersonalLine),
     Task(TaskLine),
-    Memory(MemoryLine),
     /// Who holds a role or carries an alias, folded by `address`.
     Address(AddressLine),
     Read {
@@ -244,7 +243,7 @@ pub struct Channel {
     #[serde(skip)]
     pub later: BTreeMap<String, BTreeSet<u64>>,
     pub questions: BTreeMap<String, Question>,
-    /// The current goal of each member that set one.
+    /// Personal goals; legacy slots are keyed by member, new ones by personal::key.
     pub goals: BTreeMap<String, Goal>,
     /// The shared to-do items by `task_key`.
     pub tasks: BTreeMap<String, Task>,
@@ -252,8 +251,6 @@ pub struct Channel {
     pub children: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip)]
     pub unchanged: BTreeMap<String, u32>,
-    /// Project memory by record id.
-    pub memory: BTreeMap<String, Memory>,
     /// Roles and aliases by normal name.
     pub addresses: BTreeMap<String, Address>,
     #[serde(skip)]

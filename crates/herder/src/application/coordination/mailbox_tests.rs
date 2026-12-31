@@ -148,6 +148,7 @@ fn file_round_trip_survives_hand_edits() {
     let listed = call(&store, "mailbox_list", json!({"me":"b"}), &ctx("l")).unwrap();
     assert_eq!(listed["topics"][0]["topic"], "t");
     assert_eq!(listed["topics"][0]["unread"], 0);
+    assert_eq!(listed["topics"][0]["coordinator"], Value::Null);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -177,13 +178,14 @@ fn mailbox_list_counts_members_without_their_ids() {
     assert_eq!(row["lastSeq"], 1);
     assert!(row["lastAt"].is_string(), "{row}");
     assert_eq!(row["unread"], 1);
-    assert_eq!(row["roles"]["coordinator"]["holder"], "b");
+    assert_eq!(row["coordinator"], "b");
+    assert!(row["roles"].is_null(), "the default list has one coordinator, not a role roster: {row}");
 }
 
 #[test]
 fn schema_valid_nulls_are_accepted() {
     let args = json!({"topic":"t","me":"a","text":"x","to":null,"replyTo":null,"nonce":null});
-    assert!(decode::<PostArgs>(args).is_ok());
+    assert!(refusal::arguments::<PostArgs>(args).is_ok());
 }
 
 #[test]
@@ -202,7 +204,7 @@ fn the_sender_learns_who_will_be_woken() {
 /// A saturated disk holds one fsync for minutes (seen live: goal_set wrote its line in 3 s and answered after
 /// 106 s, with the topic locked). The line is readable at once, so the caller does not wait for the disk.
 #[test]
-fn a_letter_a_goal_and_a_record_do_not_wait_for_the_disk() {
+fn a_letter_and_a_goal_do_not_wait_for_the_disk() {
     use crate::application::coordination::channel_store::WAITED;
     let directory = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(directory.path());
@@ -214,12 +216,11 @@ fn a_letter_a_goal_and_a_record_do_not_wait_for_the_disk() {
     let calls = [
         ("mailbox_post", json!({"topic":"t","me":"a","text":"письмо"})),
         ("goal_set", json!({"topic":"t","me":"a","text":"цель"})),
-        ("project_memory_write", json!({"topic":"t","me":"a","kind":"fact","text":"факт","check":"true"})),
     ];
     for (name, args) in calls {
         assert_eq!(waited(name, args), 0, "{name}");
     }
-    assert_eq!(std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap().lines().count(), 3);
+    assert_eq!(std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap().lines().count(), 2);
     // The secret is made once, and every topic link is derived from it: it waits.
     let before = WAITED.get();
     store.link_secret("secret").unwrap();
@@ -277,6 +278,8 @@ fn reading_is_short_and_a_writer_learns_who_sleeps() {
         args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         run("mailbox_post", args)
     };
+    run("mailbox_join", json!({"topic":"t","me":"a"}));
+    run("mailbox_join", json!({"topic":"t","me":"c"}));
     let sent = say("a", "one", json!({"to":["b","ghost","a"]}));
     let sleepers = |sent: &Value| -> Vec<String> {
         let rows = sent["asleep"].as_array().cloned().unwrap_or_default();
@@ -289,10 +292,13 @@ fn reading_is_short_and_a_writer_learns_who_sleeps() {
     assert!(sent["wakesMeaning"].as_str().unwrap().contains("will try"));
 
     let first = read(json!({"topic":"t","me":"c"}));
-    assert!(first["guide"].is_string() && first["members"].is_array());
+    assert!(first["guide"].is_string());
+    assert_eq!(first["members"], json!({"live":["b"],"other":2}), "{first}");
     let later = read(json!({"topic":"t","me":"c"}));
     assert!(later["guide"].is_null() && later["members"].is_null(), "{later}");
-    assert!(read(json!({"topic":"t","me":"c","help":true}))["guide"].is_string());
+    let help = read(json!({"topic":"t","me":"c","help":true}));
+    assert!(help["guide"].is_string() && help["members"].is_array(), "{help}");
+    assert_eq!(help["members"].as_array().unwrap().len(), 3);
     for noise in ["id", "nonce", "via"] {
         assert!(first["posts"][0].get(noise).is_none(), "{noise} is of no use to a reader");
     }

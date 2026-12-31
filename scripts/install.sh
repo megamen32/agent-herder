@@ -6,7 +6,8 @@
 #   install.sh --channel stable  follow released versions (the default)
 #   install.sh                   update on the channel chosen earlier
 #   install.sh --rollback        go back to the version installed before this one
-#   install.sh --start-local     install/update and run a private local cabinet (foreground)
+#   install.sh --start-local     install/update and run the local cabinet (foreground)
+#   install.sh --autostart       install/update and run it as a user service
 #
 #   install.sh --enable-helper ID  also enable and start one already configured Linux helper
 #   install.sh --helpers-from DIR  register helpers from an already verified, durable release
@@ -14,7 +15,12 @@
 # Releases go under AGENT_HERDER_HOME (default ~/.local/share/agent-herder). On Linux,
 # register the bundled user helper units. Do not restart running units, touch legacy
 # schedules, or enable a helper unless explicitly requested.
+# --start-local works without any harness; install only the provider CLI or AHAP adapter you use.
+# It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
+# and the links `current` and `previous`; optional --start-local uses a separate persistent owner
+# directory. It never starts, stops or restarts any existing service.
 set -eu
+umask 077
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
@@ -124,6 +130,7 @@ main() {
     start_local=
     enable_helper=
     helpers_from=
+    autostart=
     while [ $# -gt 0 ]; do
         case "$1" in
             --channel) [ $# -ge 2 ] || fail "--channel needs stable or dev"; channel=$2; shift 2 ;;
@@ -131,6 +138,7 @@ main() {
             --start-local) start_local=1; shift ;;
             --helpers-from) [ $# -ge 2 ] && [ -n "$2" ] || fail "--helpers-from needs a release directory"; helpers_from=$2; shift 2 ;;
             --enable-helper) [ $# -ge 2 ] && [ -n "$2" ] || fail "--enable-helper needs an ID"; enable_helper=$2; shift 2 ;;
+            --autostart) autostart=1; shift ;;
             *) fail "unknown option '$1'" ;;
         esac
     done
@@ -156,6 +164,13 @@ main() {
         [ -L "$home/previous" ] || fail "no previous version to go back to"
         now=$(readlink "$home/current")
         back=$(readlink "$home/previous")
+        # A retained symlink is not a retained release. Refuse a cleaned or
+        # incomplete previous version before changing either link.
+        case "$back" in releases/*) version=${back#releases/} ;; *) fail "invalid previous version; installed version is unchanged" ;; esac
+        case "$version" in ''|.*|*[!A-Za-z0-9._-]*) fail "invalid previous version; installed version is unchanged" ;; esac
+        [ -d "$home/$back" ] && [ -f "$home/$back/VERSION" ] &&
+            [ "$(cat "$home/$back/VERSION")" = "$version" ] ||
+            fail "previous version is missing or incomplete; installed version is unchanged"
         point current "$back"
         point previous "$now"
         [ -n "$mac_target" ] || install_helpers "$home/current" ""
@@ -189,6 +204,19 @@ main() {
         curl -fsSL --retry 3 -o "$tmp/$file" "$url/$file" ||
             fail "cannot download $url/$file; the installed version is unchanged"
     done
+    if [ -n "$mac_target" ]; then
+        # The checksum must bind this source-qualified archive, not another
+        # downloaded file (for example the channel's SOURCE_SHA marker).
+        python3 -c '
+import os, re, sys
+with open(sys.argv[1], "rb") as stream:
+    payload = stream.read(513)
+parts = payload.split()
+sys.exit(0 if len(payload) <= 512 and len(parts) == 2
+    and re.fullmatch(rb"[0-9a-f]{64}", parts[0])
+    and parts[1] == os.fsencode(sys.argv[2]) else 1)
+' "$tmp/$bundle.sha256" "$bundle" || fail "checksum does not name the expected macOS archive; installed version is unchanged"
+    fi
     if command -v sha256sum >/dev/null; then
         (cd "$tmp" && sha256sum -c --quiet "$bundle.sha256") || fail "checksum mismatch; the installed version is unchanged"
     else
@@ -226,6 +254,11 @@ main() {
         install_helpers "$home/current" "$enable_helper"
     elif [ -n "$enable_helper" ]; then
         fail "--enable-helper requires Linux user systemd"
+    if [ -n "$autostart" ]; then
+        [ -f "$home/current/platform_service.py" ] || fail "this release predates --autostart; install the current release first"
+        command -v python3 >/dev/null || fail "python3 is required for --autostart"
+        python3 "$home/current/platform_service.py" install "$home"
+    fi
     fi
     if [ -n "$start_local" ]; then
         [ -f "$home/current/start-local.py" ] || fail "this release predates --start-local; binaries are installed, see README.md"

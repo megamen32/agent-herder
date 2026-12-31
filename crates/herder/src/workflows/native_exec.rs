@@ -37,6 +37,14 @@ pub struct ExecOptions {
     pub env: BTreeMap<String, String>,
     pub timeout_ms: Option<u64>,
     pub max_output_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_cut: Option<ExecOnCut>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecOnCut {
+    Repeat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +119,7 @@ pub(super) fn finish_cancellation(job: &mut super::JobRecord) {
                 job.state = state;
                 job.progress = 100;
                 job.error = None;
+                retain_terminal_journal(job);
                 job.result = result;
                 job.status_message = Some("workflow completed".into());
                 return;
@@ -118,6 +127,7 @@ pub(super) fn finish_cancellation(job: &mut super::JobRecord) {
             super::JobState::Failed => {
                 job.state = state;
                 job.error = error;
+                retain_terminal_journal(job);
                 if let Some(result) = result {
                     job.result = Some(result);
                 } else if let Some(result) = job.result.as_mut() {
@@ -134,8 +144,19 @@ pub(super) fn finish_cancellation(job: &mut super::JobRecord) {
             }
         }
     }
+    retain_terminal_journal(job);
     job.state = super::JobState::Cancelled;
     job.status_message = Some("workflow cancelled".into());
+}
+
+/// Older cancelling runs already have a terminal snapshot; do not replace it.
+fn retain_terminal_journal(job: &mut super::JobRecord) {
+    if let Some(journal) = job.result.as_ref().and_then(|result| result.get("journal")) {
+        let metadata = job.metadata.get_or_insert_with(|| json!({}));
+        if metadata.get("journal").is_none() {
+            metadata["journal"] = journal.clone();
+        }
+    }
 }
 
 pub fn principal(identity: &ConnectionIdentity) -> Option<&str> {
@@ -172,6 +193,8 @@ fn cancellation_receipt(descriptor: PreparedExec, status: &Value) -> ExecJournal
 }
 
 mod application;
+mod cut;
+pub(super) use self::cut::pending_exec_args;
 mod tick;
 pub(super) use self::tick::ExecTick;
 use self::tick::*;

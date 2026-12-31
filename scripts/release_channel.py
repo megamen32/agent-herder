@@ -140,6 +140,7 @@ def pack(binaries, web, version, sha, out, *, target=TARGET):
     shutil.copy(repo / "scripts/start-local.py", root / "start-local.py")
     if target == TARGET:
         pack_helpers(repo, root / "helpers")
+    shutil.copy(repo / "scripts/platform_service.py", root / "platform_service.py")
     (root / "VERSION").write_text(version + "\n")
     (root / "SOURCE_SHA").write_text(sha + "\n")
     (root / "TARGET").write_text(target + "\n")
