@@ -40,11 +40,11 @@ pub(super) fn dated(current: Option<&Task>, line: TaskLine, now_ms: i64) -> Task
     if explicit_owner_date || state != GoalState::Open || !off || !says || asks || due.and_then(parse_due).is_some_and(|due| due > now_ms) {
         return line;
     }
-    let assignee = line.assignee.or_else(|| line.goal.state.map(|_| String::new()));
     let due_by = current.and_then(|task| task.due_by);
     if due_by == Some(super::DueBy::AgentAdvisory) && !line.date_from_goal_set {
         return line;
     }
+    let assignee = line.assignee.or_else(|| line.goal.state.map(|_| String::new()));
     TaskLine { due: Some(day_after(now_ms, PUT_OFF_DAYS)), due_by, assignee, ..line }
 }
 
