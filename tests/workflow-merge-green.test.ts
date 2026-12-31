@@ -167,7 +167,7 @@ test("day-old checks run again on the present base before the merge", async () =
 
 test.each([
   ["the same folder", ["crates/a/x.ts"], ["crates/a/list.txt"], false], ["other folders", ["crates/a/x.ts"], ["crates/b/y.ts"], true],
-  ["only texts", ["docs/a.md", "WISHES.md"], ["docs/b.md", "WISHES.md"], true], ["nothing new", ["a/x.ts"], [], true],
+  ["only texts", ["docs/a.md", "AGENTS.md"], ["docs/b.md", "AGENTS.md"], true], ["nothing new", ["a/x.ts"], [], true],
 ] as [string, string[], string[], boolean][])("main changed %s: apart", (_, ours, theirs, is) => expect(apart(ours, theirs)).toBe(is));
 
 test("green apart, red together: main changed the same folder, so the checks run once more on top of it", async () => {
