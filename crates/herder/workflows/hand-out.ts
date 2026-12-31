@@ -199,6 +199,25 @@ export function failure(error: any): string {
 
 type Part = { members: string[] } | { models: any[] };
 
+type Place = { instance?: string; model?: string; members?: string[] };
+
+// Keep the chosen accounts in order. A move is safe only when the old and new
+// places left over for that model can be paired unambiguously.
+export function currentPlaces(old: Place[], now: { heldBy?: string; task?: { route?: Place[] } } | undefined): Place[] {
+  if (now?.heldBy || !Array.isArray(now?.task?.route)) return old;
+  const models = now.task.route.filter(place => place?.instance && !place.members?.length);
+  const exact = old.map(place => models.find(candidate => candidate.instance === place.instance && candidate.model === place.model));
+  const unclaimed = models.filter(candidate => !exact.includes(candidate));
+  const next = old.flatMap((place, i) => {
+    const same = exact[i];
+    if (same) return [same];
+    if (!place.model || old.some((other, j) => i !== j && !exact[j] && other.model === place.model)) return [];
+    const moves = unclaimed.filter(candidate => candidate.model === place.model);
+    return moves.length === 1 ? moves : [];
+  });
+  return next.length ? next : old;
+}
+
 // The review of the fresh Dot exports of a run: one cheap ask reads every export once and names its
 // concrete faults; the pure code below counts faults across runs and keeps one short list of the
 // repeated ones with their export sources. The counts live in workflow state key `dot-review`; the
@@ -222,7 +241,7 @@ export const REVIEW_SCHEMA = {
 // The free judge reads the exports; the everyday reviewer takes over when it has no place.
 const REVIEW_ROUTE = [
   { instance: "free", model: "judge", retries: 2 },
-  { instance: "opencode-noticeplace-local", model: "opencodex/gpt-6-luna", retries: 2 },
+  { instance: "fast-agent-local", model: "opencodex/gpt-6-luna", retries: 2 },
 ];
 
 // Pure: one short name for one kind of fault, so runs count the same fault together.
@@ -233,14 +252,16 @@ export const faultKey = (fault: string) =>
 // forgotten, the most seen stay; sources keep the first exports that showed the fault.
 export function foldFaults(previous: ReviewState, batch: Array<{ id: string; faults: string[] }>, nowMs: number) {
   const known = new Map(previous.faults.map(one => [one.fault, { ...one, sources: [...one.sources] }]));
-  for (const { id, faults } of batch) for (const said of faults ?? []) {
-    const fault = faultKey(said);
-    if (!fault) continue;
-    const one = known.get(fault) ?? { fault, seen: 0, sources: [], lastMs: nowMs };
-    one.seen += 1;
-    one.lastMs = nowMs;
-    if (!one.sources.includes(id) && one.sources.length < 4) one.sources.push(id);
-    known.set(fault, one);
+  for (const { id, faults } of batch) {
+    const unique = new Set((faults ?? []).map(faultKey));
+    for (const fault of unique) {
+      if (!fault) continue;
+      const one = known.get(fault) ?? { fault, seen: 0, sources: [], lastMs: nowMs };
+      one.seen += 1;
+      one.lastMs = nowMs;
+      if (!one.sources.includes(id) && one.sources.length < 4) one.sources.push(id);
+      known.set(fault, one);
+    }
   }
   const faults = [...known.values()]
     .filter(one => one.seen >= REPEATED_FROM || nowMs - one.lastMs < FORGET_AFTER)
@@ -273,7 +294,8 @@ export async function reviewExports(fresh: Array<{ id: string; markdown: string 
       await log(`dot review: no answer: ${String(error).slice(0, 180)}`);
       return;
     }
-    const named = (said.exports ?? []).filter((one: any) => batch.some(freshOne => freshOne.id === one.id));
+    const named = (said.exports ?? []).filter((one: any, index: number, all: any[]) =>
+      batch.some(freshOne => freshOne.id === one.id) && all.findIndex(candidate => candidate.id === one.id) === index);
     const { faults, listed } = foldFaults(entry?.value ?? { faults: [] }, named.map((one: any) => ({ id: one.id, faults: one.faults ?? [] })), await now());
     try {
       await state.set("dot-review", { faults }, entry ? { expectedRevision: entry.revision } : {});
@@ -357,13 +379,21 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     }
     let asked = 0;
     // Any change of a branch counts as its planner's decision, so a planner waits for the reset in its run.
-    const run = (prompt: string, places: any[]) => {
-      asked += 1;
-      const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
-      const options = { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner };
-      return start.native_only
-        ? step(nativeStep, s => s.ask<any>(prompt, { ...options, onlyUnsent: true }))
-        : ask<any>(prompt + HERE, options);
+    const runner = (places: Place[]) => {
+      let current = places;
+      return async (prompt: string) => {
+        asked += 1;
+        if (asked > 1 || start.router) {
+          // Active is an open state: the holder gets the current route even when nothing changes.
+          try { current = currentPlaces(current, await call("goal_set", { ...item, state: "active" })); }
+          catch (_) { /* Keep the last known route when refresh fails. */ }
+        }
+        const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
+        const options = { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner };
+        return start.native_only
+          ? step(nativeStep, s => s.ask<any>(prompt, { ...options, onlyUnsent: true }))
+          : ask<any>(prompt + HERE, options);
+      };
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
     const give = async (members: string[], prompt: string): Promise<any> => {
@@ -446,8 +476,9 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           if (said.back) { prompt += `\n\nA member of the mail had this item before you: ${said.note}`; continue; }
           answer = said;
         } else {
-          answer = await run(prompt, part.models);
-          if (!start.planner && answer.outcome === "not_done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
+          const run = runner(part.models);
+          answer = await run(prompt);
+          if (!start.planner && answer.outcome === "not_done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result);
         }
       }
     };
@@ -456,11 +487,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (start.native_only) {
           // The native route already has the ladder first. Try the next place only
           // if Herder proved that it never sent the job to the previous one.
-          answer = await run(prompt, route);
+          answer = await runner(route)(prompt);
         } else {
           // One model and effort after the other, each from the same beginning, until one solves it.
           for (const [n, step] of steps.entries()) {
-            const said = await run(prompt + (n ? AFRESH : ""), step);
+            const said = await runner(step)(prompt + (n ? AFRESH : ""));
             if (said.outcome === "done") { answer = said; break; }
           }
           if (steps.length && !answer) {

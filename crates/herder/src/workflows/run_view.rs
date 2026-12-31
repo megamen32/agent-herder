@@ -190,6 +190,24 @@ fn human_questions(job: &JobRecord) -> Vec<Value> {
     }).collect()
 }
 
+fn model_answers(saved: &Value) -> Vec<Value> {
+    saved["dispatch"].as_object().into_iter().flatten().filter_map(|(key, ask)| {
+        let actual = ask["actual_model"].as_str()?;
+        Some(json!({"ask":key,"requested_model":ask["model"],"actual_model":actual}))
+    }).collect()
+}
+
+#[test]
+fn the_run_exposes_actual_and_requested_models_without_exposing_dispatch() {
+    assert_eq!(
+        model_answers(&json!({"dispatch":{
+            "first":{"model":"opencode/deepseek","actual_model":"zai/glm","prompt":"private"},
+            "waiting":{"model":"opencode/deepseek"}
+        }})),
+        vec![json!({"ask":"first","requested_model":"opencode/deepseek","actual_model":"zai/glm"})],
+    );
+}
+
 pub(crate) fn run_view(job: &JobRecord) -> Value {
     let project = |value: &Value, keys: &[&str]| -> Value {
         value.as_object().map_or(Value::Null, |object| {
@@ -232,6 +250,9 @@ pub(crate) fn run_view(job: &JobRecord) -> Value {
         "owner_session_id": job.owner_session_id, "progress": job.progress,
         "status_message": job.status_message, "result": result, "metadata": metadata,
         "human_questions": human_questions(job),
+        "model_answers": model_answers(if job.state.terminal() {
+            job.metadata.as_ref().filter(|v| v["dispatch"].is_object()).or(job.result.as_ref())
+        } else { job.result.as_ref() }.unwrap_or(&Value::Null)),
         "error": job.error,
     });
     redact_sensitive_json(&mut value, None);

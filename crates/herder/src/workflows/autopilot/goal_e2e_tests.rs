@@ -8,7 +8,7 @@ fn context(now: u64) -> mailbox::Context {
     mailbox::Context {
         now_ms: now as i64,
         at: iso(now),
-        new_id: "m-1".into(),
+        new_id: format!("m-{now}"),
         new_key: "key".into(),
         via: "test".into(),
         session: None,
@@ -86,7 +86,7 @@ fn a_goal_runs_without_a_summarizer_and_the_leader_checks_the_claim() {
 /// The agent names its next goal while the leader still reviews the previous one: the verdict is about
 /// what the leader saw, so the new goal stays open.
 #[test]
-fn a_verdict_does_not_close_a_goal_named_during_the_review() {
+fn a_verdict_closes_only_the_goal_reviewed_even_if_a_new_one_was_named() {
     let directory = tempfile::tempdir().unwrap();
     let herder = Arc::new(Herder::default());
     let callbacks = Arc::new(Callbacks::default());
@@ -99,7 +99,7 @@ fn a_verdict_does_not_close_a_goal_named_during_the_review() {
     tick(&application, &herder, T0);
     herder.put(WORK, "user", GOAL_COMMAND, T0 + 10_000, false, "running");
     tick_with(&application, &herder, Some(&channels), T0 + 10_050);
-    set("страница целей", "done", T0 + 10_060);
+    let own = set("страница целей", "active", T0 + 10_060);
     herder.put(WORK, "assistant", "Всё готово.", T0 + 10_100, true, "idle");
 
     let mut leader = VecDeque::from([DONE.to_owned()]);
@@ -119,7 +119,12 @@ fn a_verdict_does_not_close_a_goal_named_during_the_review() {
     }
     assert_eq!((asked.len(), callbacks.attempts.lock().unwrap().len()), (1, 1), "the run ended with one review");
     let list = mailbox::call(&channels, "goal_list", json!({"topic": "agent-herder", "all": true}), &context(now)).unwrap();
-    assert_eq!((&list["goals"][0]["text"], &list["goals"][0]["state"]), (&json!("следующая цель"), &json!("active")), "{list}");
+    let next = list["goals"].as_array().unwrap().iter().find(|row| row["text"] == "следующая цель").unwrap();
+    assert_eq!(next["state"], "active", "{list}");
+    let reviewed = list["goals"].as_array().unwrap().iter().find(|row| row["text"] == "страница целей").unwrap();
+    assert!(own["goal"]["id"].is_string());
+    assert_eq!(reviewed["id"], own["goal"]["id"]);
+    assert_eq!(reviewed["state"], "done", "{list}");
 }
 
 /// The owner pages newest first and the goal's answer comes after enough messages to push the command off

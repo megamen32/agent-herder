@@ -47,7 +47,7 @@ const chatsPerRun = 5, answerIn = 40 * 60000;
 const perAsk = 6;    // works of one repository read in one chat
 const perLetter = 8; // works in one item; its text may have 16 KiB
 const route = [
-  { instance: "opencode-noticeplace-local", model: "opencodex/gpt-6-luna", retries: 2 },
+  { instance: "fast-agent-local", model: "opencodex/gpt-6-luna", retries: 2 },
   { instance: "claude-code-local", model: "haiku", retries: 2 },
 ];
 const schema = { type: "object", additionalProperties: false, required: ["works"], properties: { works: { type: "array", items: {

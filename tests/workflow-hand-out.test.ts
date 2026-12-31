@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { isoTime, afterLook, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
+import main, { isoTime, afterLook, currentPlaces, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
@@ -132,21 +132,27 @@ test("a planner's refusal is recorded without an immediate retry", async () => {
   expect(asked).toHaveLength(1);
   expect(sets[1].answer.outcome).toBe("not_done");
 });
+type RunOptions = Record<string, unknown> & { routeReads?: (Record<string, unknown> | Error)[] };
+
 /** Runs the workflow on one topic; `answers` are what the models say, an Error is an ask that failed. */
-async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, holders: any[] = [], statuses: Record<string, any> = {}, over: Record<string, unknown> = {}) {
+async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, holders: any[] = [], statuses: Record<string, any> = {}, { routeReads, ...over }: RunOptions = {}) {
   const sets: any[] = [];
   const asked: any[] = [];
-  const lists: any[] = [];
   const start = ids.map((id) => ({ id, planner: false, topic: "p", me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p", ...over }));
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
-    if (tool === "goal_list") { lists.push(args); return { start, held: holders }; }
+    if (tool === "goal_list") return { start, held: holders };
     if (tool === "workflow_status") {
       const status = statuses[args.run_id];
       if (status instanceof Error) throw status;
       return { run: status };
     }
     sets.push(args);
+    if (tool === "goal_set" && args.state === "active" && asked.length) {
+      const current = routeReads?.shift();
+      if (current instanceof Error) throw current;
+      if (current) return current;
+    }
     return { heldBy: heldBy ?? null };
   });
   vi.stubGlobal("ask", async (prompt: string, options: any) => {
@@ -155,8 +161,40 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
     if (answer instanceof Error) throw answer;
     return answer;
   });
-  return { result: await main(), sets, asked, lists };
+  return { result: await main(), sets, asked };
 }
+
+const place = (instance: string, model = "glm") => ({ instance, model });
+const atRoute = (...route: Parameters<typeof currentPlaces>[0]) => ({ task: { state: "active", route } });
+
+test("currentPlaces keeps old order and account choices, ignoring mail and new models", () => {
+  const a = place("a"), b = place("b"), old = place("old", "gpt");
+  const chat = { instance: "chat" }, moved = place("new", "gpt");
+  expect(currentPlaces([a, old, chat, b, place("gone", "missing")], atRoute(
+    { members: ["dot"] }, b, moved, chat, a, place("extra", "unrequested"),
+  ))).toEqual([a, moved, chat, b]);
+  expect(currentPlaces([a, b], atRoute(b, place("new")))).toEqual([place("new"), b]);
+  expect(currentPlaces([a, b], atRoute(b, place("new"), place("other")))).toEqual([b]);
+});
+
+test("currentPlaces keeps the previous places when there is no usable route", () => {
+  const old = [place("old")];
+  for (const receipt of [{}, { ...atRoute(place("new")), heldBy: "someone" }, atRoute(), atRoute(place("other", "different"))]) {
+    expect(currentPlaces(old, receipt)).toBe(old);
+  }
+});
+
+test.each([
+  ["uses the new instance after a move", atRoute(place("fast-agent-local")), "fast-agent-local"],
+  ["keeps the previous instance when the read fails", new Error("route read failed"), "old"],
+] as const)("a follow-up ask %s", async (_case, receipt, expected) => {
+  const { asked, sets } = await run(["a"], [{ outcome: "not_done", result: "first" }, { outcome: "done", result: "fixed" }], undefined, [], {}, {
+    route: [place("old")], routeReads: [receipt],
+  });
+  expect(asked.map(one => one.route[0].instance)).toEqual(["old", expected]);
+  const take = { topic: "p", me: "herder-hands-1", id: "a", state: "active" };
+  expect(sets.slice(0, -1)).toEqual([take, take]);
+});
 
 test("a failed hand-out names what every tried place answered", () => {
   const error = (tried?: string[]) => Object.assign(new Error("last"), { tried });
@@ -209,6 +247,7 @@ test("an item is taken, tried twice in its folder and answered", async () => {
   expect(asked[1].prompt).toContain("tests fail");
   expect(sets).toEqual([
     { topic: "p", me: "herder-hands-1", id: "a", state: "active" },
+    { topic: "p", me: "herder-hands-1", id: "a", state: "active" },
     { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "PR 8", again: 1 } },
   ]);
 });
@@ -227,10 +266,13 @@ test("a GPT cyber_policy refusal moves the item at once to the places that are n
   const route = [{ instance: "oc", model: "openai/luna" }, { instance: "codex-maha", model: "luna" }, { instance: "oc", model: "zai/glm" }];
   const away = [{ instance: "oc", model: "zai/glm" }];
   const refusal = new Error(`Codex turn reported an error: {"class":"cyber_policy","message":"flagged"}`);
-  const { sets, asked } = await run(["a"], [refusal, { outcome: "done", result: "fixed" }], undefined, [], {}, { route, away });
+  const { sets, asked } = await run(["a"], [refusal, { outcome: "done", result: "fixed" }], undefined, [], {}, {
+    route, away, routeReads: [atRoute(...route.slice(0, 2), place("fast-agent-local", "zai/glm"))],
+  });
   expect(asked.map(a => a.route.map((p: any) => p.model))).toEqual([["openai/luna", "luna", "zai/glm"], ["zai/glm"]]);
+  expect(asked[1].route[0].instance).toBe("fast-agent-local");
   expect(asked[1].prompt).toContain("cyber_policy");
-  expect(sets[1].answer).toEqual({ outcome: "done", result: "fixed", again: 1, gptRefused: true });
+  expect(sets.at(-1)?.answer).toEqual({ outcome: "done", result: "fixed", again: 1, gptRefused: true });
 });
 
 test("the free router keeps security away from GPT and leaves plain work on GPT", async () => {
@@ -377,13 +419,19 @@ async function member(looks: any[], answers: any[] = []) {
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     calls.push([tool, args]);
     if (tool === "goal_list" && args.start) return { start };
-    if (tool === "goal_list" && args.hand) return { hand: { seen: [{ id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }], pick: { id: "pro100-dot", topic: "roadmap" }, letter: "Fix it\n\nHow to answer" } };
+    if (tool === "goal_list" && args.hand) return { hand: { seen: [{ id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }], pick: { id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }, letter: "Fix it\n\nHow to answer" } };
     if (tool === "goal_list" && args.watch) return { watch: looks.shift() };
     if (tool === "session_messages") throw new Error("unreadable");
     if (tool === "mailbox_post") return { post: { seq: 4 } };
     return { heldBy: null };
   });
-  vi.stubGlobal("ask", async (prompt: string, options: any) => { asked.push({ prompt, route: options.route }); return answers.shift(); });
+  vi.stubGlobal("artifact", async () => {});
+  vi.stubGlobal("state", { list: async () => [], set: async () => {} });
+  vi.stubGlobal("ask", async (prompt: string, options: any) => {
+    if (options.schema.properties.exports) return { exports: [] };
+    asked.push({ prompt, route: options.route });
+    return answers.shift();
+  });
   const result = await main({ lookMs: 1000 });
   return { result, calls, asked };
 }
@@ -400,6 +448,10 @@ test("a quiet Dot gets one reminder and the next look remembers it", async () =>
 test("a Dot takes the item by one letter and closes it", async () => {
   const { result, calls, asked } = await member([{ step: "wait" }, { step: "done", note: "checked" }]);
   expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
+  expect(result).toEqual([{
+    id: "a", outcome: "done", dotActionExports: ["dot-actions-p-a-pro100-dot-1"],
+    dotActionExport: "dot-actions-p-a-pro100-dot-1", dotSession: "chatgpt:x",
+  }]);
   expect(asked).toEqual([]);
   const writes = calls.filter(([tool, args]) => tool === "goal_set" || tool === "mailbox_post").map(([tool, args]) => [tool, args]);
   expect(writes).toEqual([
@@ -416,7 +468,7 @@ test("a Dot takes the item by one letter and closes it", async () => {
 test("a silent Dot gives the item back and the model hears what it reported", async () => {
   const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 10 minutes.", late: "went on" }],
     [{ outcome: "done", result: "fixed" }]);
-  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
+  expect(result).toEqual([{ id: "a", outcome: "done", dotActionExports: ["dot-actions-p-a-pro100-dot-1"] }]);
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
