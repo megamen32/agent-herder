@@ -67,7 +67,6 @@ pub fn parse_line(line: &str) -> Parsed {
             !answer.from.trim().is_empty() && answer.text.len() <= MAX_TEXT_BYTES
         }
         Entry::Goal(goal) => check_goal_line(goal).is_ok(),
-        Entry::PersonalGoal(line) => personal::valid(line),
         Entry::Task(task) => check_task_line(task).is_ok(),
         Entry::Address(line) => valid_line(line),
         Entry::Share { .. } => true,

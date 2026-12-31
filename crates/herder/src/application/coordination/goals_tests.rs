@@ -25,15 +25,15 @@ fn open_goals_come_first_and_closed_ones_on_request() {
 
 #[test]
 fn page_quotes_what_agents_wrote() {
-    let text = goals_text("t", "L", &topic(), false, &Listing::default(), 0);
+    let text = goals_text("t", "L", &topic(), false, &Listing::default());
     for part in [
-        "new (legacy:new) [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
+        "new [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
         "To do, 1 left:\n> [in_progress] x\n> [cancelled] y\n",
         "Closed: 1. With them: L/goals?all=1",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default(), 0).contains("(no open goals)"));
+    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default()).contains("(no open goals)"));
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn items_that_need_somebody_come_first() {
     assert_eq!(areas_json("t", &channel), [json!({"topic": "t", "member": "dot", "areas": ["*"]})]);
     let item = task_json(&channel, "t", &channel.tasks["pay"], 0);
     assert_eq!((&item["needsOwner"], &item["state"]), (&json!(true), &json!("open")));
-    let page = goals_text("t", "L", &channel, false, &Listing::default(), 0);
+    let page = goals_text("t", "L", &channel, false, &Listing::default());
     for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {
         assert!(page.contains(part), "{part}: {page}");
     }

@@ -129,7 +129,7 @@ mod tests {
         let topics = [("t".to_owned(), fold(t)), ("u".to_owned(), fold(other))];
         assert_eq!(items(&topics, "b", "session:1"), [
             "- t/new [done]: second\n  Result: in PR 5",
-            "- u/legacy:alias [in work]: ship",
+            "- u/own goal [in work]: ship",
             "- t/old [in work]: first",
         ]);
     }

@@ -87,8 +87,8 @@ fn moved(goal: &Goal) -> i64 {
 impl Work {
     pub fn of(topic: &str, channel: &Channel) -> Self {
         let mut work = Self::default();
-        let mut sign_at = |address: String, signs: Signs| {
-            let known = work.signs.entry(address).or_default();
+        let mut sign = |id: &str, signs: Signs| {
+            let known = work.signs.entry(key(channel, id)).or_default();
             *known = std::mem::take(known).join(&signs);
         };
         let own = channel.goals.values().map(|goal| {
@@ -102,7 +102,6 @@ impl Work {
                 false => Signs { closed: Some((at, topic.to_owned())), ..Signs::default() },
             });
         }
-        let mut sign = |id: &str, signs| sign_at(key(channel, id), signs);
         for task in channel.tasks.values() {
             let (author, at) = (&task.goal.from, moved(&task.goal));
             // Closing names the closer; an item left without anybody may be anyone's.
