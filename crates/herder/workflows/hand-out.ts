@@ -191,6 +191,11 @@ export function dotActionExport(context: any, actions: any[], result: any): { id
 }
 
 // Pure: the last error and, when several places were tried, what each of them answered.
+// Pure: an uncertain receipt means the worker may already be running; do not hand the item to another worker.
+export function receiptUnknown(error: unknown): boolean {
+  return /^prompt delivery outcome unknown:/i.test(String(error));
+}
+
 export function failure(error: any): string {
   const last = String(error).slice(0, 600);
   const tried: string[] = error?.tried ?? [];
@@ -484,6 +489,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
+      // A receipt deadline after dispatch is not a lost worker: keep its assignment and do not start a duplicate.
+      if (receiptUnknown(error)) {
+        await call("goal_set", { ...item, state: "active", assignee: start.me, note: `Worker receipt is unknown; kept assigned: ${failure(error)}` });
+        return { id: start.id, outcome: "kept" };
+      }
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
       answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
