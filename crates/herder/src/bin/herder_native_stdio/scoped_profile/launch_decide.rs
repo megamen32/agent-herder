@@ -4,6 +4,7 @@ use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LaunchMode {
+    CoreOnly,
     Reader,
     ThreadNative,
     BrowserNative,
@@ -12,6 +13,25 @@ pub(super) enum LaunchMode {
     NativeRunner,
     Scripted,
     Reject,
+}
+
+pub(super) fn core_profile_valid(owner: &super::OwnerProfile, stdio: bool) -> bool {
+    !stdio
+        && owner.executable.as_os_str().is_empty()
+        && owner.code_home.as_os_str().is_empty()
+        && owner.ahap_script.is_none()
+        && owner.ahap_base_url.is_none()
+        && owner.ahap_env.is_empty()
+        && owner.adapter_backend.is_none()
+        && owner.native_exec.is_none()
+        && owner.caller_session.is_none()
+        && owner.existing_sessions.is_empty()
+        && !owner.codex_metadata_inventory
+        && !owner.fresh_remote_codex_authority
+        && owner.codex_recovery.is_none()
+        && owner.codex_autopilot.is_none()
+        && owner.opencode_recovery.is_none()
+        && owner.browser_recovery.is_none()
 }
 
 pub(super) fn callback_prefix_valid(prefix: Option<&str>) -> bool {

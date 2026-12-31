@@ -139,7 +139,7 @@ fn build_one(
     let harness = profile.owner.kind.clone();
     let instance = profile.owner.instance.clone();
     let native_opencode = owner_launch::has_native_opencode_binding(&profile.owner);
-    let result = if profile.owner.is_extra_harness() {
+    let result = if profile.owner.is_core_only() || profile.owner.is_extra_harness() {
         super::super::owner_unavailable::build(profile, registry.clone())
     } else if profile.owner.has_native_codex_binding() {
         owner_launch::build_with_registry(profile, registry.clone())
@@ -193,7 +193,8 @@ async fn assemble(
     let mut instances = HashSet::new();
     // Validate the complete set before starting any adapter.
     for profile in &profiles {
-        let native_binding = profile.owner.is_extra_harness()
+        let native_binding = profile.owner.is_core_only()
+            || profile.owner.is_extra_harness()
             || profile.owner.has_native_codex_binding()
             || owner_launch::has_native_opencode_binding(&profile.owner);
         if &profile.owner.principal != principal

@@ -19,13 +19,13 @@ Linux x86_64（glibc 2.35+）无需 Docker 或本地编译。下载通过完整 
 curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev
 ```
 
-安装 Python 3 和 Codex CLI 后，可以一条命令安装并启动个人本地控制台：
+安装 Python 3 后，可以一条命令安装并启动个人本地控制台：
 
 ```sh
 curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev --start-local
 ```
 
-启动器创建独立的受保护所有者配置和 Codex 目录，等待 /health 成功后显示本地地址。保持终端打开，Ctrl-C 只停止该控制台。若需要登录 Codex，请执行打印的一次性登录命令。本地进程可以代表所有者操作，不要向外网开放端口或在共享主机上使用该模式。重新运行可更新版本并保留配置和数据，不会重启正在运行的控制台。[发布渠道](docs/release-channels.md)。
+启动器创建受保护的所有者配置，等待 `/health` 成功后显示本地地址。未安装 Codex 时，控制台无需连接任何代理即可启动。要稍后连接 Codex，请停止控制台，将 `codex` 加入 `PATH` 或通过 `AGENT_HERDER_CODEX_EXECUTABLE` 指定其路径，然后重新运行命令。如需登录，请执行打印的命令。保持终端打开，Ctrl-C 只停止该控制台。本地进程可以代表所有者操作，不要向外网开放端口或在共享主机上使用该模式。重新运行可更新版本并保留配置和数据，不会重启正在运行的控制台。[发布渠道](docs/release-channels.md)。
 
 ### 从源码构建
 

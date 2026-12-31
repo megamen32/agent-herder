@@ -59,6 +59,10 @@ fn open_bound_owner(
 ) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     let (authority, profile, raw) = open_profile(path)?;
     let mut owner = profile.owner.ok_or_else(invalid)?;
+    let core_only = owner.is_core_only();
+    if core_only && !launch_decide::core_profile_valid(&owner, stdio) {
+        return Err(invalid().into());
+    }
     let raw_limit = std::env::var("HERDER_OWNER_REQUEST_LIMIT").ok();
     owner.request_limit = launch_decide::request_limit(
         raw_limit.as_deref(),
@@ -96,27 +100,32 @@ fn open_bound_owner(
         &owner.principal,
         &owner.node,
         &owner.instance,
-        owner.executable.is_absolute(),
-        owner.code_home.is_absolute(),
+        core_only || owner.executable.is_absolute(),
+        core_only || owner.code_home.is_absolute(),
         owner.cwd.is_absolute(),
     ) {
         return Err(invalid().into());
     }
     let caps = adapter(&owner.kind);
-    let mode = launch_decide::launch_mode(
-        caps.reader,
-        caps.thread_binding,
-        caps.browser,
-        caps.http_binding,
-        caps.lease_writer.is_some(),
-        caps.native_runner,
-        caps.native_queue,
-        caps.web_inventory,
-        owner.ahap_script.is_some(),
-        owner.ahap_base_url.is_some(),
-        owner.ahap_env.is_empty(),
-    );
+    let mode = if core_only {
+        launch_decide::LaunchMode::CoreOnly
+    } else {
+        launch_decide::launch_mode(
+            caps.reader,
+            caps.thread_binding,
+            caps.browser,
+            caps.http_binding,
+            caps.lease_writer.is_some(),
+            caps.native_runner,
+            caps.native_queue,
+            caps.web_inventory,
+            owner.ahap_script.is_some(),
+            owner.ahap_base_url.is_some(),
+            owner.ahap_env.is_empty(),
+        )
+    };
     match mode {
+        launch_decide::LaunchMode::CoreOnly => {}
         launch_decide::LaunchMode::Reader => {
             if !launch_decide::reader_profile_valid(
                 caps.reader,

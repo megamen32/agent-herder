@@ -63,7 +63,7 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/insta
 hidden.vbs hold-wsl.cmd`; `-WindowStyle Hidden` для PowerShell не
 используется, потому что он может на мгновение показать окно.
 
-В версиях с поддержкой `--start-local` добавьте этот флаг к той же команде, если на личной машине установлены Python 3 и Codex CLI. Она запускает новый локальный кабинет только на 127.0.0.1:18787 (можно задать `AGENT_HERDER_LOCAL_PORT`), проверяет /health и оставляет процесс на переднем плане. Состояние хранится в `AGENT_HERDER_HOME/local`, вне каталогов releases. Первый вход в Codex выполняется самим владельцем по напечатанной команде. Не включайте такой локальный режим на многопользовательских машинах: локальные процессы имеют доступ владельца.
+В версиях с поддержкой `--start-local` добавьте этот флаг к той же команде, если на личной машине установлен Python 3. Она запускает новый локальный кабинет только на 127.0.0.1:18787 (можно задать `AGENT_HERDER_LOCAL_PORT`), проверяет /health и оставляет процесс на переднем плане. Состояние хранится в `AGENT_HERDER_HOME/local`, вне каталогов releases. Если Codex отсутствует, Herder запускается без адаптера. Когда Codex появится в `PATH` или будет задан через `AGENT_HERDER_CODEX_EXECUTABLE`, следующий запуск создаст профиль Codex на той же базе и сохранит исходный профиль кабинета. Первый вход в Codex выполняется самим владельцем по напечатанной команде. Не включайте такой локальный режим на многопользовательских машинах: локальные процессы имеют доступ владельца.
 
 После публикации стабильного тега:
 
@@ -105,7 +105,7 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/in
 - `.github/workflows/dev-channel.yml` — публикация `dev` после зелёного `main`. Тег `dev` стоит на месте, меняются только файлы релиза; коммит сборки указан в тексте релиза и в `SOURCE_SHA`.
 - `.github/workflows/release.yml` — выпуск версии.
 - `scripts/release_channel.py` — правила (чистые функции) и упаковка; `scripts/install.sh` — установка. Тест обоих: `tests/native/test_release_channel.py`.
-- `scripts/start-local.py` использует реальный `~/.codex`, включает `codex_metadata_inventory`, передаёт переменные meshd/mail и сохраняет локальную authority. `scripts/platform_service.py` ставит LaunchAgent на macOS, systemd user unit и скрытую задачу входа Windows в WSL; dry-run проверяется в `tests/native/test_platform_service.py`.
+- `scripts/start-local.py` сохраняет локальную authority и передаёт переменные meshd/mail даже без адаптера. Для профиля Codex он использует реальный `~/.codex` и включает `codex_metadata_inventory`. `scripts/platform_service.py` ставит LaunchAgent на macOS, systemd user unit и скрытую задачу входа Windows в WSL; dry-run проверяется в `tests/native/test_platform_service.py`.
 - `.github/workflows/main-compiles.yml` — сразу после мержа, вне общей очереди: собирается ли `main`. Если нет, `scripts/main_compiles_mail.py` (на server-100 по таймеру `deploy/systemd/main-compiles-mail.timer` раз в 3 минуты) пишет в тему почты `agents` и будит сессию автора последнего мержа. Поставить: скрипт в `~/.local/lib/main-compiles-mail/`, оба юнита в `~/.config/systemd/user/`, `systemctl --user enable --now main-compiles-mail.timer`. Тест: `tests/native/test_main_compiles_mail.py`.
 - `scripts/release_reliability.py` — раздел о надёжности; тест `tests/native/test_release_reliability.py`.
 

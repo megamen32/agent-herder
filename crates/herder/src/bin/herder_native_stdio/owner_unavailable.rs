@@ -230,7 +230,12 @@ pub(super) fn build(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,
 ) -> Result<BoundOwner, Box<dyn std::error::Error>> {
-    build_with_reason(opened, registry, "adapter_startup_unavailable".into())
+    let reason = if opened.owner.is_core_only() {
+        "no_adapter_configured"
+    } else {
+        "adapter_startup_unavailable"
+    };
+    build_with_reason(opened, registry, reason.into())
 }
 
 pub(super) fn build_with_reason(
@@ -255,6 +260,7 @@ pub(super) fn build_with_reason(
         None => (super::owner_policy::models::Reader::new(model_source), None),
     };
     let adapter_available = messages.is_some();
+    let host_exec = opened.owner_host_exec && !opened.owner.is_core_only();
     let harness = opened.owner.kind;
     let principal = PrincipalId(opened.owner.principal);
     let identity = ConnectionIdentity::new(
@@ -289,9 +295,7 @@ pub(super) fn build_with_reason(
     let native_exec = super::owner_exec::open_or_degrade(
         (
             opened.owner.native_exec.clone(),
-            opened
-                .owner_host_exec
-                .then_some(opened.owner.cwd.as_path()),
+            host_exec.then_some(opened.owner.cwd.as_path()),
         ),
         runtime.as_ref(),
         &policy,

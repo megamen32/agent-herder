@@ -21,13 +21,13 @@ Linux x86_64 (glibc 2.35+), no Docker or local build required. Install the lates
 curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev
 ```
 
-With Python 3 and the Codex CLI installed, install and start your own private local cabinet in one command:
+With Python 3 installed, install and start your own private local cabinet in one command:
 
 ```sh
 curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev --start-local
 ```
 
-This creates a fresh protected owner authority and isolated Codex home, waits for the real /health endpoint and displays the loopback address. Keep the terminal open; Ctrl-C stops only this cabinet. Follow the printed Codex login command once if authentication is needed. Local processes on this machine can act as the owner; do not expose this port or use this mode on a shared host. Re-run to update; existing profile/state are preserved, and a running cabinet is not restarted. For the stable release channel, see [release channels](docs/release-channels.md).
+This creates a protected owner profile, waits for `/health`, and displays the loopback address. The cabinet starts without any harness if Codex isn't installed. To connect Codex later, stop the cabinet and run the same command with `codex` on `PATH` or `AGENT_HERDER_CODEX_EXECUTABLE` set to its executable. Follow the printed login command if needed. Keep the terminal open; Ctrl-C stops only this cabinet. Local processes on this machine can act as the owner; do not expose this port or use this mode on a shared host. Re-run to update; existing profile/state are preserved, and a running cabinet is not restarted. For the stable release channel, see [release channels](docs/release-channels.md).
 
 ### Build from source
 

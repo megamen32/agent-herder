@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -43,21 +44,38 @@ def private_json(path):
     return json.loads(path.read_text())
 
 
+def write_profile(path, value, *, replace=False):
+    # A stopped launcher cannot leave a partial profile at the final path.
+    fd, pending = tempfile.mkstemp(prefix='.profile-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Setup runs under the local cabinet's exclusive start lock.
+        if not replace and os.path.lexists(path):
+            raise FileExistsError(path)
+        os.replace(pending, path)
+    finally:
+        Path(pending).unlink(missing_ok=True)
+
+
 def setup(bundle, local):
     owner_home = private_dir(local / 'herder-owner-home')
     authority = owner_home / 'authority'
     profile = authority / 'profile.json'
     code_home = Path.home() / '.codex'
     workspace = private_dir(local / 'workspace')
+    executable = None
+    if not os.path.lexists(profile):
+        selected = os.environ.get('AGENT_HERDER_CODEX_EXECUTABLE') or shutil.which('codex')
+        if selected:
+            executable = Path(selected).resolve(strict=True)
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                fail("The selected Codex executable is unavailable.")
+        else:
+            profile = authority / 'core-profile.json'
     if not os.path.lexists(authority):
-        # Never provision fake provider credentials or substitute a dummy
-        # executable. A native Codex installation is an explicit prerequisite.
-        executable = os.environ.get('AGENT_HERDER_CODEX_EXECUTABLE') or shutil.which('codex')
-        if not executable:
-            fail("Install the Codex CLI, then rerun --start-local; the Herder binaries are already installed.")
-        executable = Path(executable).resolve(strict=True)
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            fail("The selected Codex executable is unavailable.")
         subprocess.run([str(bundle/'bin/ahap-owner-bootstrap'),str(owner_home)], check=True,
                        stdout=subprocess.DEVNULL)
     trusted_dir(authority)
@@ -67,30 +85,24 @@ def setup(bundle, local):
            for key,value in expected.items()) or not isinstance(seed.get('generation'),str) or not seed['generation']:
         fail("Incomplete owner authority. Its files were preserved; inspect before retrying.")
     if not os.path.lexists(profile):
-        executable = os.environ.get('AGENT_HERDER_CODEX_EXECUTABLE') or shutil.which('codex')
-        if not executable:
-            fail("Install Codex before completing the owner profile. The authority seed is preserved.")
-        executable = Path(executable).resolve(strict=True)
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            fail("The selected Codex executable is unavailable.")
-        value = {**expected,'generation':seed['generation'],
-                 'owner':{'kind':'codex','principal':f'local-{os.geteuid()}',
-                          'node':socket.gethostname(),'instance':f'local-{uuid.uuid4().hex}',
-                          'executable':str(executable),'code_home':str(code_home),
-                           'cwd':str(workspace),'restrict_cwd':False,
-                           'codex_metadata_inventory':True}}
-        # One writer holds the install-start lock; create once, never replace.
-        with profile.open('x') as stream:
-            json.dump(value,stream)
+        owner = {'kind':'herder-core','principal':f'local-{os.geteuid()}',
+                 'node':socket.gethostname(),'instance':f'local-{uuid.uuid4().hex}',
+                 'cwd':str(workspace)}
+        if executable is not None:
+            owner.update(kind='codex', executable=str(executable), code_home=str(code_home),
+                         restrict_cwd=False, codex_metadata_inventory=True)
+        write_profile(profile, {**expected,'generation':seed['generation'],'owner':owner})
     value = private_json(profile)
     if any(value.get(key)!=expected_value for key,expected_value in expected.items()) or value.get('generation')!=seed['generation']:
         fail("Existing local profile refers to a different authority; it was not changed.")
     owner = value.get('owner', {})
+    if owner.get('kind', 'codex') != 'codex':
+        return profile, None
     old_code_home = str(local / 'codex-home')
     if (owner.get('code_home') == old_code_home and owner.get('restrict_cwd') is True
             and owner.get('codex_metadata_inventory') is not True):
         owner.update(code_home=str(code_home), restrict_cwd=False, codex_metadata_inventory=True)
-        profile.write_text(json.dumps({**value, 'owner': owner}))
+        write_profile(profile, {**value, 'owner': owner}, replace=True)
     return profile, code_home
 
 
@@ -118,10 +130,12 @@ def run(home):
         profile,code_home=setup(bundle,local)
         runtime={name:private_dir(local/name) for name in ('home','tmp','leases','autopilot')}
         env={key:os.environ[key] for key in ('PATH','LANG','LC_ALL','TERM') if key in os.environ}
-        env.update(HOME=str(runtime['home']),TMPDIR=str(runtime['tmp']),CODEX_HOME=str(code_home),
+        env.update(HOME=str(runtime['home']),TMPDIR=str(runtime['tmp']),
                    HERDER_LEASE_DIR=str(runtime['leases']),AGENT_HERDER_AUTOPILOT_STATE_DIR=str(runtime['autopilot']),
                    AGENT_HERDER_COORDINATION_DB=str(local/'coordination.db'),
                    AGENT_HERDER_OAUTH_STATE=str(local/'oauth.json'))
+        if code_home is not None:
+            env['CODEX_HOME'] = str(code_home)
         for key in ('AGENT_HERDER_MESHD_SOCKET', 'AGENT_HERDER_MESHD_SERVICE_SOCKET',
                     'AGENT_HERDER_MESHD_ALLOWED_PEERS', 'AGENT_HERDER_MAIL_HOME'):
             if key in os.environ:
@@ -163,7 +177,10 @@ def run(home):
                     else:
                         fail(f"Cabinet did not become healthy. See {log}; the authority was preserved.")
                 print(f'Healthy local cabinet: http://{address}/',flush=True)
-                print(f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(code_home))} codex login',flush=True)
+                if code_home is not None:
+                    print(f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(code_home))} codex login',flush=True)
+                else:
+                    print('No harness configured. To connect Codex, stop this cabinet and rerun with Codex on PATH.',flush=True)
                 print('Keep this terminal open; Ctrl-C stops this cabinet. Updates never stop active sessions.',flush=True)
                 return process.wait()
             finally:
