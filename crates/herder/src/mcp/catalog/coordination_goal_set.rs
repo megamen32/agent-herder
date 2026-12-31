@@ -32,8 +32,7 @@ pub(super) struct GoalSet {
     title: Option<String>,
     /// Shared item: hand it to this member. Empty string: to nobody.
     assignee: Option<String>,
-    /// What the owner said, in quotes, after you asked about an assignee on an
-    /// account or model your project bans: without it such an item is not filed.
+    /// The owner's word, in quotes, that lets a held assignee through.
     owner_said: Option<String>,
     /// Shared item: it waits for the owner. Pass question instead, it says for
     /// what; without one only the project's coordinator hears of it.

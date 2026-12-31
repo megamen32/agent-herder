@@ -279,10 +279,9 @@ pub(super) struct MailboxPost {
     tag: Option<String>,
     /// Any random string; the same nonce from the same id writes once.
     nonce: Option<String>,
-    /// Your working folder. A project that bans accounts or models holds a letter to a
-    /// member on a banned or unknown one until the owner agrees.
+    /// Your working folder: it names the project whose mail border judges the letter.
     cwd: Option<String>,
-    /// What the owner said, in quotes, after you asked about such a letter: it goes out with the quote.
+    /// The owner's word, in quotes, that lets a held letter go.
     owner_said: Option<String>,
 }
 #[derive(JsonSchema)]
