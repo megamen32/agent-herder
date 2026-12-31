@@ -1,0 +1,44 @@
+name: Hand-out owner unavailable baseline
+
+on:
+  push:
+    branches: [verify/hand-out-goes-on-while-an-owner-is-down-baseline]
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+      AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/herder -> ../../target-rust-core
+          shared-key: rust-core-tests
+          save-if: false
+      - name: Run only the hand-out regression against main plus the test
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/hand-out.XXXXXX")"
+          log="$TMPDIR/baseline.log"
+          status=0
+          cargo test --locked --manifest-path crates/herder/Cargo.toml --lib \
+            workflows::tests::retry_catalog_fallback::workflow_catalog_refusal_retries_or_uses_explicit_fallback \
+            -- --exact 2>&1 | tee "$log" || status=$?
+          if [ "$status" != 101 ] || ! grep -F 'owner_adapter_unavailable:' "$log" || ! grep -Eq 'right: Completed' "$log"; then
+            echo 'Expected this scenario to fail its completion assertion on main.'
+            exit 1
+          fi
+          echo 'Baseline reproduced: owner_adapter_unavailable did not advance to the next worker.'
