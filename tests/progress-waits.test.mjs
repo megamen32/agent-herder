@@ -225,3 +225,28 @@ test("observed chat title wins over declared purpose without displaying raw sess
   assert.equal(byId["opaque:parent"].title,"Parent purpose");
   assert.ok(Object.values(byId).every(i => !i.title.includes("opaque:")));
 });
+
+test("admitted external waits have typed non-session targets and no payloads", () => {
+  const edge={waiter:"opaque:owner",target:"opaque:child",queued:1,in_flight:0,waiter_label:{title:"Actual owner chat"}};
+  const rows=[{session_ref:"opaque:child",callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges:[edge]}}];
+  const timer={kind:"timer",waiter:"opaque:owner",target_ref:"opaque:target",due_unix_ms:now+3600000,raw:"private-canary"};
+  const workflow={kind:"workflow_run",waiter:"opaque:owner",target_ref:"opaque:target",private:"private-canary"};
+  const other={kind:"workflow_run",waiter:"opaque:other",target_ref:"opaque:target",waiter_label:{title:"Second chat",project:"test"}};
+  const graph=page.waitItems([],[],new Set(),now,rows,[],[],[timer,timer,workflow,other,
+    {...timer,kind:"process"}, {...timer,due_unix_ms:"bad"}, {...workflow,target_ref:""}, {...workflow,waiter:""}]);
+  const owner=graph.find(i=>i.id==="opaque:owner"), second=graph.find(i=>i.id==="opaque:other");
+  const targets=graph.filter(i=>i.key.startsWith("external-wait/"));
+  assert.equal(targets.length,2);
+  assert.equal(graph.filter(i=>i.key.startsWith("callback-session/")).length,3);
+  assert.equal(owner.title,"Actual owner chat");
+  assert.equal(second.title,"Second chat");
+  assert.equal(second.topic,"test");
+  assert.equal(owner.after.length,3);
+  assert.equal(second.after.length,1);
+  assert.equal(targets.filter(i=>i.title==="Таймер").length,1);
+  assert.equal(targets.filter(i=>i.title==="Выполнение workflow").length,1);
+  assert.ok(targets.find(i=>i.title==="Таймер").note.length>0);
+  assert.ok(targets.every(i=>i.kind==="later"||i.kind==="open"));
+  assert.ok(!JSON.stringify(graph).includes("private-canary"));
+  assert.ok(!targets.some(i=>i.title.includes("opaque:")));
+});
