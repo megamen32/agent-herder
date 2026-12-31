@@ -190,7 +190,7 @@ fn native_search_with_metadata(
         policy,
         &policy.instance,
         workspace,
-        &|_, params| {
+        &|_, params| -> Result<Value, ReadError> {
             let id = params["id"]
                 .as_str()
                 .ok_or_else(|| ReadError("missing native id".into()))?;

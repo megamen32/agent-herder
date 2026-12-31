@@ -455,7 +455,7 @@ mod tests {
             (History { unread: 2, reading: 1, ..whole() }, Source::Account, false, None, false, 2),
         ] {
             let mut value = json!({"has_more":false});
-            describe(&mut value, &history, window, source, truncated, failure);
+            describe(&mut value, &history, window, source, truncated, failure, false);
             assert_eq!(value["complete"], complete, "{value}");
             assert_eq!(value["limitations"].as_array().unwrap().len(), notes, "{value}");
         }
