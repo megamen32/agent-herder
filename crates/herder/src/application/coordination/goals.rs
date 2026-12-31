@@ -69,6 +69,7 @@ struct SetArgs {
     question: Option<OwnerAsk>,
     choice: Option<Choice>,
     say: Option<String>,
+    retell: Option<super::channel::retell::Edit>,
     due: Option<String>,
     after: Option<Vec<String>>,
     until: Option<String>,
@@ -429,6 +430,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     Some(kind) => (Some(kind), args.kind_by, args.kind_reason),
                     None => judged.map_or((None, None, None), |(kind, reason)| (Some(kind), Some(args.kind_by.unwrap_or_else(|| "router".into())), Some(reason))),
                 };
+                let proposal = matches!(&args.retell, Some(super::channel::retell::Edit::Propose { .. }));
+                let retelling = args.retell.is_some();
                 let line = TaskLine {
                     id: args.id.unwrap_or_default(),
                     parent: args.parent,
@@ -442,6 +445,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     question: args.question,
                     choice: args.choice.filter(|choice| !choice.answer.trim().is_empty()),
                     owner_said: args.say,
+                    retell: args.retell,
+                    understanding: None,
                     due: args.due,
                     after: args.after,
                     until: args.until,
@@ -465,7 +470,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     at: &ctx.at,
                     new_id: &ctx.new_id,
                 };
-                let fitting = if hand_out::is_hands(&me) {
+                let fitting = if !retelling && hand_out::is_hands(&me) {
                     lessons::fitting(&topic, lessons::read(&topic), &lessons::read(lessons::COMMON))
                 } else { vec![] };
                 let (task, plan, decided) = store
@@ -491,13 +496,14 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     // find. An address that is known already stays.
                     let _ = super::mailbox::bind_caller(store, &path, &me, &caller, true);
                 }
-                let task = if decided.task.size.is_some() && decided.task.goal.state.open() {
+                let task = if !retelling && decided.task.size.is_some() && decided.task.goal.state.open() {
                     with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task, &Default::default())
                 } else { task };
                 let hint = follow_hint(&decided.task).filter(|_| follows);
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({
                     "task": task,
+                    "retellJudge": (proposal && decided.line.is_some()).then(|| super::channel::retell::judge(&decided.task)).flatten(),
                     "told": decided.told,
                     "wake": wake,
                     "hint": hint.or(plan).or_else(|| owner_hint(&decided.task)).or_else(|| missing_context(&decided.task).map(Into::into)),
@@ -509,7 +515,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.retell.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required".into());
             }
             let (goal, changed) = store

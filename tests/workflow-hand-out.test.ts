@@ -115,6 +115,61 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
   return { result: await main(), sets, asked };
 }
 
+test("ten workers get a persisted sentence before the work turn, with a warning and an owner correction", async () => {
+  const ids = Array.from({ length: 10 }, (_, n) => "m" + n);
+  const tasks = new Map<string, any>(), warned = new Set<string>(), worked = new Set<string>();
+  const start = ids.map(id => ({
+    id, planner: false, topic: "t", me: "herder-hands-1", folder: "/srv/t", prompt: "work " + id,
+    route: [{ instance: "oc", model: "glm" }], retell: { prompt: "retell " + id, instruction: "Read the current sentence." },
+  }));
+  vi.stubGlobal("retry", (_: number, fn: (n: number) => unknown) => fn(1));
+  vi.stubGlobal("herder", async (tool: string, args: any) => {
+    const id = args.id;
+    if (tool === "goal_list" && args.start) return { start };
+    if (tool === "goal_list") {
+      if (id === "m0") {
+        expect(warned.has(id)).toBe(true);
+        tasks.set(id, { sentence: "three rows", revision: 2, corrected: true });
+      }
+      return { item: { understanding: tasks.get(id) } };
+    }
+    if (args.retell?.kind === "propose") {
+      expect(worked.has(id)).toBe(false);
+      tasks.set(id, { sentence: args.retell.sentence, revision: 1 });
+      return { task: { understanding: tasks.get(id) }, ...(id === "m0" ? { retellJudge: "judge " + id } : {}) };
+    }
+    if (args.retell?.kind === "warn") {
+      expect(worked.has(id)).toBe(false);
+      expect(args.retell).toMatchObject({ revision: 1, mismatch: "two instead of three" });
+      warned.add(id);
+    }
+    return {};
+  });
+  vi.stubGlobal("ask", async (prompt: string, options: any) => {
+    const [, id] = prompt.split(/\s+/, 2);
+    if (prompt.startsWith("retell ")) return { sentence: "two rows" };
+    if (prompt.startsWith("judge ")) {
+      expect(options.route).toEqual([{ instance: "free", model: "judge", retries: 0 }]);
+      return { mismatch: "two instead of three" };
+    }
+    expect(tasks.has(id)).toBe(true);
+    expect(prompt).toContain("Expected result: " + (id === "m0" ? "three rows" : "two rows"));
+    worked.add(id);
+    return { outcome: "done", result: "checked" };
+  });
+  expect(await main()).toHaveLength(10);
+  expect([...warned]).toEqual(["m0"]);
+  expect(worked.size).toBe(10);
+});
+
+test("a retelling timeout does not block the work", async () => {
+  const { asked, result } = await run(["a"], [new Error("retell timed out"), { outcome: "done", result: "checked" }], undefined, [], {}, {
+    retell: { prompt: "only retell", instruction: "Read the current sentence." },
+  });
+  expect(asked.map(a => a.prompt.split("\n")[0])).toEqual(["only retell", "do a"]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
+});
+
 const place = (instance: string, model = "glm") => ({ instance, model });
 const atRoute = (...route: Parameters<typeof currentPlaces>[0]) => ({ task: { state: "active", route } });
 

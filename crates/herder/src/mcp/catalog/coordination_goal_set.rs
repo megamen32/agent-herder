@@ -45,6 +45,8 @@ pub(super) struct GoalSet {
     /// with `me: "owner"` only. The branch then needs a decision at once and its
     /// lead is told. Agents never pass it: an owner's answer to a question is choice.
     say: Option<String>,
+    /// A hand-out retelling, a warning on that revision, or the owner’s correction.
+    retell: Option<crate::application::coordination::channel::retell::Edit>,
     /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.

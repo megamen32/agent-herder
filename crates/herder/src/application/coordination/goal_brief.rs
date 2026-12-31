@@ -68,6 +68,9 @@ pub fn node(channel: &Channel, task: &Task, now_ms: i64) -> Value {
     if let Some(measure) = &task.measure {
         value.insert("measure".into(), json!(measure));
     }
+    if let Some(saved) = &task.understanding {
+        value.insert("expectedResult".into(), json!(saved.sentence));
+    }
     if let Some(decision) = first(&task.goal.note) {
         value.insert("decision".into(), json!(decision));
     }

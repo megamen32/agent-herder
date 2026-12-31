@@ -304,6 +304,11 @@ export function keptPlaces(route: any[], judged: any[]): any[] {
   return route.filter(place => allowed.has(key(place)));
 }
 
+// Only workflow effects here: Rust supplies eligibility, prompts, validation,
+// the revision fence and the author's letter.
+const sentenceSchema = { type: "object", properties: { sentence: { type: "string" } }, required: ["sentence"] };
+const mismatchSchema = { type: "object", properties: { mismatch: { type: "string" } }, required: ["mismatch"] };
+
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.
 export default async function main(args: { takeMs?: number; quietMs?: number; lookMs?: number } = {}) {
   const call = (tool: string, args: unknown): Promise<any> => retry(5, async (attempt) => {
@@ -348,6 +353,35 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
     }
     let asked = 0;
+    let prepared = false;
+    let understanding = taken.task?.understanding;
+    const prepare = async (prompt: string, target: { route: any[] } | { session: string }) => {
+      if (!start.retell) return prompt;
+      if (!prepared && !understanding && start.retell.prompt) {
+        prepared = true;
+        try {
+          const retold = await ask<any>(start.retell.prompt, { ...target, schema: sentenceSchema, schemaRetries: 0, maxMs: 20000, questions: false });
+          const saved = await herder("goal_set", { ...item, retell: { kind: "propose", sentence: retold.sentence } });
+          understanding = (saved.task ?? saved.item)?.understanding;
+          if (saved.retellJudge && understanding) {
+            const judged = await ask<any>(saved.retellJudge, {
+              route: [{ instance: "free", model: "judge", retries: 0 }],
+              schema: mismatchSchema, schemaRetries: 0, maxMs: 15000, questions: false,
+            });
+            if (judged.mismatch?.trim()) await herder("goal_set", {
+              ...item, retell: { kind: "warn", revision: understanding.revision, mismatch: judged.mismatch },
+            });
+          }
+        } catch (error) {
+          await log(`retell: ${start.id}: pre-work step unavailable; continuing: ${String(error).slice(0, 180)}`);
+        }
+      }
+      try {
+        const { item: latest } = await herder("goal_list", { topic, id: start.id });
+        understanding = latest?.understanding ?? understanding;
+      } catch (_) { /* Keep the last read sentence; the worker reads it again. */ }
+      return prompt + "\n\n" + start.retell.instruction + (understanding ? "\nExpected result: " + understanding.sentence : "");
+    };
     // Any change of a branch counts as its planner's decision, so a planner waits for the reset in its run.
     const runner = (places: Place[]) => {
       let current = places;
@@ -359,7 +393,8 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           catch (_) { /* Keep the last known route when refresh fails. */ }
         }
         const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
-        return ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
+        const ready = await prepare(prompt, { route: route.slice(0, 1).map(place => ({ ...place, retries: 0 })) });
+        return ask<any>(ready + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
       };
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
@@ -373,6 +408,15 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       const chosen = (await call("goal_list", { hand: { ...hand, rooms } })).hand;
       if (!chosen.pick) return { back: true, note: `No member of ${members.join(", ")} was free: ${chosen.seen.map((s: any) => `${s.id} ${s.why}`).join("; ")}.` };
       const member = chosen.pick.id;
+      let letter = chosen.letter;
+      if (start.retell) {
+        // The member retells in its own session before receiving the work.
+        if (chosen.pick.session) letter = await prepare(letter, { session: chosen.pick.session });
+        else {
+          await log(`retell: ${start.id}: no session for ${member}; continuing`);
+          letter += "\n\n" + start.retell.instruction;
+        }
+      }
       asked += 1;
       const actions: any[] = [];
       const record = (kind: string, detail: unknown, atMs?: number) => actions.push({ kind, detail: String(detail ?? ""), atMs });
@@ -381,8 +425,8 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       record("goal_set active", `item=${start.id}; assignee=${member}`);
       const givenMs = await now();
       let reminded = false;
-      const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: chosen.letter, nonce: letterNonce(start.id, givenMs, "") });
-      record("mailbox_post assignment", chosen.letter, givenMs);
+      const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: letter, nonce: letterNonce(start.id, givenMs, "") });
+      record("mailbox_post assignment", letter, givenMs);
       const exportResult = async (result: any) => {
         const exported = dotActionExport({
           topic,
