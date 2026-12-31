@@ -468,6 +468,11 @@ async fn serve_http<S: ServerHandler + 'static>(
         .clone()
         .map(|sso| browser_cache_identity::routes(fleet.clone(), sso))
         .unwrap_or_default();
+    if let Some(store) = herder::application::coordination::channel_store::ChannelStore::from_env() {
+        tokio::spawn(herder::application::coordination::worker_models::coding_rating::maintain(
+            store.root().to_owned(),
+        ));
+    }
     let mut routes = Router::new()
         .merge(helpers)
         .merge(cache_identity)
