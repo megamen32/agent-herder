@@ -207,6 +207,7 @@ async fn a_goal_is_seen_by_project_name_without_a_letter() {
     assert_eq!(listed["goals"][0]["text"], "ship goals");
     assert_eq!(listed["goals"][0]["todos"].as_array().unwrap().len(), 3);
     assert_eq!(listed["goals"][0]["left"], 2);
+    let goal_id = listed["goals"][0]["id"].as_str().unwrap();
     let mail = call(
         "mailbox_read",
         serde_json::json!({"topic": "agent-herder", "me": "codex-1"}),
@@ -227,12 +228,15 @@ async fn a_goal_is_seen_by_project_name_without_a_letter() {
     let link = link.replace("https://agent.bezrabotnyi.com", &base);
     let path = store.topic_path("agent-herder").unwrap();
     let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
-    let line = "{\"type\":\"goal\",\"from\":\"opencode-1\",\"state\":\"blocked\",\"note\":\"no access\"}\n";
+    let line = format!(
+        "{{\"type\":\"personal_goal\",\"id\":\"{goal_id}\",\"from\":\"opencode-1\",\"state\":\"blocked\",\"note\":\"no access\"}}\n"
+    );
     std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
     let (status, text) = get(&format!("{link}/goals"), &[]).await;
     assert_eq!(status, 200);
+    let blocked = format!("opencode-1 ({goal_id}) [blocked]");
     for part in [
-        "opencode-1 [blocked]",
+        blocked.as_str(),
         "> ship goals",
         "> no access",
         "> [pending] deploy",
