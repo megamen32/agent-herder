@@ -170,7 +170,7 @@ test("day-old checks run again on the present base before the merge", async () =
 
 test.each([
   ["the same folder", ["crates/a/x.ts"], ["crates/a/list.txt"], false], ["other folders", ["crates/a/x.ts"], ["crates/b/y.ts"], true],
-  ["only texts", ["docs/a.md", "WISHES.md"], ["docs/b.md", "WISHES.md"], true], ["nothing new", ["a/x.ts"], [], true],
+  ["only texts", ["docs/a.md", "AGENTS.md"], ["docs/b.md", "AGENTS.md"], true], ["nothing new", ["a/x.ts"], [], true],
 ] as [string, string[], string[], boolean][])("main changed %s: apart", (_, ours, theirs, is) => expect(apart(ours, theirs)).toBe(is));
 
 test("green apart, red together: main changed the same folder, so the checks run once more on top of it", async () => {
@@ -226,6 +226,7 @@ test("a cheap worker only proposes to close, the stronger look is asked once", a
   await main();
   await main();
   expect(sets).toMatchObject([{ topic: "pr-second-look", id: "close-pr-app-9", size: "S", text: expect.stringContaining("main has it since abc") }]);
+  expect(sets[0].text).toContain('goal_list with {"topic":"app"}');
   expect(calls).toEqual([]);
 });
 
