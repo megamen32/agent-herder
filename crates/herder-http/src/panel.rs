@@ -120,9 +120,10 @@ impl Panel {
         native.retain(|_, value| !value.is_null());
         native.insert("id".into(), json!(id));
         // Who started it is herder's answer, not the harness's: keep it beside the native fields.
-        if let Some(started) = row.get("startedBy").filter(|v| v.is_object()) {
-            native.insert("startedBy".into(), started.clone());
-        }
+        native.insert(
+            "startedBy".into(),
+            herder::application::started_by::listing_answer(row),
+        );
         native.insert("harness".into(), json!(harness));
         native.insert("hostId".into(), json!(host));
         if let Some(parent) = parent_key(row, harness) {

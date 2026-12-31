@@ -2,7 +2,7 @@
 //! join the listings, and a call that names one of them is carried out there.
 //! Calls arriving over meshd do not pass here, so nothing is forwarded twice.
 use herder::{
-    application::{fleet::meshd::neighbours::{Neighbour, shared}, session_children::activity_ms},
+    application::{fleet::meshd::neighbours::{Neighbour, shared}, session_children::activity_ms, started_by::listing_answer},
     mcp::{catalog::{FLAT, routed_action, routed_tool}, transport::OpenCodeCallerSession},
 };
 use rmcp::{
@@ -115,6 +115,12 @@ impl Shape {
     }
 }
 
+fn with_starters(rows: &mut [Value]) {
+    for row in rows.iter_mut().filter(|row| row.is_object()) {
+        row["startedBy"] = listing_answer(row);
+    }
+}
+
 fn newest_first(rows: &mut [Value]) {
     rows.sort_by_key(|row| std::cmp::Reverse(activity_ms(&row["lastActivity"])));
 }
@@ -159,6 +165,7 @@ fn join(mut page: Value, field: &str, others: &[&Neighbour], shape: &Shape) -> V
             omitted += all.len().saturating_sub(limit);
             all.truncate(limit);
         }
+        with_starters(&mut all);
         if omitted > 0 {
             page["omitted"] = json!(page["omitted"].as_u64().unwrap_or(0) + omitted as u64);
             page["omitted_hint"] = json!("pass node_ref and a larger limit to see more of one machine");
@@ -197,6 +204,11 @@ fn answer(name: &str, host: Option<&str>, reply: Result<Value, &'static str>, lo
     match reply {
         Ok(mut value) => {
             let refused = refused(name, &value);
+            if name == "session_list"
+                && let Some(rows) = value.get_mut("sessions").and_then(Value::as_array_mut)
+            {
+                with_starters(rows);
+            }
             if let Some(fields) = value.as_object_mut() {
                 fields.insert("node_ref".into(), json!(host));
                 if lost_callback {
