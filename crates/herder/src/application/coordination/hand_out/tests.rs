@@ -363,3 +363,24 @@ fn a_lost_auth_refusal_reopens_the_item_for_another_place() {
     let got = change(&channel.tasks["a"], &answer);
     assert_eq!((got.state, got.assignee.as_deref()), (GoalState::Blocked, Some("lead")));
 }
+
+#[test]
+fn one_letter_per_refused_place_to_the_coordinator() {
+    let refusal = |topic: Option<&str>, item: Option<&str>| Refused {
+        instance: Some("oc".into()), model: "p/flash".into(), topic: topic.map(str::to_owned),
+        item: item.map(str::to_owned), since_ms: 7, rate: false,
+    };
+    for (given, wanted) in [
+        (refusal(Some("t"), Some("a")), Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-oc/p/flash-7"))),
+        (refusal(Some("t"), None), Some(("t", "oc/p/flash: sign-in refused.", "sign-in-refused-oc/p/flash-7"))),
+        (refusal(None, Some("a")), None),
+        (Refused { rate: true, ..refusal(Some("t"), Some("a")) }, None),
+    ] {
+        let letter = refusal_letter(&given);
+        assert_eq!(letter.as_ref().map(|l| l.topic.as_str()), wanted.map(|w| w.0));
+        if let (Some(letter), Some((_, start, nonce))) = (letter, wanted) {
+            assert!(letter.text.starts_with(start), "{}", letter.text);
+            assert_eq!((letter.me.as_str(), letter.to, letter.nonce.as_str()), (REFUSALS, vec!["coordinator".to_owned()], nonce));
+        }
+    }
+}

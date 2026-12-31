@@ -5,7 +5,7 @@ import test from "node:test";
 
 const pureOf = name => readFileSync(new URL(`../crates/herder/src/mcp/transport/${name}`, import.meta.url), "utf8")
   .split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const page = new Function(`${pureOf("progress.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,goingOf}`)();
+const page = new Function(`${pureOf("progress-view.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,goingOf}`)();
 
 const now = Date.parse("2026-12-30T02:00:00Z"), at = "2026-12-30T01:30:00Z";
 const task = (id, more) => ({ id, topic: "t", text: id, title: id, at, state: "open", ...more });

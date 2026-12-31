@@ -37,6 +37,8 @@ struct Answer {
     choice: Option<Value>,
     #[serde(default)]
     say: Option<String>,
+    #[cfg(unix)]
+    settings: Option<herder::application::coordination::item_inspector::Settings>,
 }
 
 /// The tool call of a read, if the board may make it.
@@ -46,7 +48,7 @@ fn read_call(read: &Read) -> Option<(String, Value)> {
     (known && arguments.is_object()).then(|| (read.tool.clone(), arguments))
 }
 
-/// Exactly one of the two; anything else the page sends is dropped.
+/// Exactly one owner action; anything else the page sends is dropped.
 fn answer_call(answer: Answer) -> Option<(String, Value)> {
     let said = match (answer.choice, answer.say) {
         (Some(choice), None) => ("choice", choice),
@@ -85,16 +87,49 @@ async fn call<S: ServerHandler + 'static>(
     serde_json::from_slice(&bytes).ok().and_then(result).map(Json).ok_or_else(unanswered)
 }
 
+#[cfg(unix)]
+async fn save_settings(
+    topic: String, id: String, settings: herder::application::coordination::item_inspector::Settings,
+) -> Result<Json<Value>, Error> {
+    use herder::application::coordination::{channel_store::ChannelStore, item_inspector, mailbox_home};
+    let raw = std::env::var(mailbox_home::VARIABLE).ok();
+    // Never fork the shared list by writing settings to a non-owning machine.
+    if mailbox_home::home(raw.as_deref()).ok().flatten().is_some() {
+        return Ok(Json(json!({"isError":true,"structuredContent":{"code":"item_settings_at_mail_home"}})));
+    }
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE, "coordination_unavailable");
+    let store = ChannelStore::from_env().ok_or_else(unavailable)?;
+    let now = super::active::now_ms();
+    let saved = tokio::task::spawn_blocking(move || item_inspector::save(&store, &topic, &id, settings, now))
+        .await.map_err(|_| unavailable())?;
+    Ok(Json(match saved {
+        Ok(data) => json!({"isError":false,"structuredContent":data}),
+        Err(code) => json!({"isError":true,"structuredContent":{"code":code}}),
+    }))
+}
+
 pub fn routes<S: ServerHandler + 'static>(
     mcp: Service<S>,
     sso: Option<Arc<crate::oauth::OAuthService>>,
 ) -> Router {
     let answering = mcp.clone();
+    #[cfg(unix)]
+    let settings_require_sign_in = sso.is_some();
     let route = get(move |headers: HeaderMap, Query(read): Query<Read>| async move {
         let request = read_call(&read).ok_or_else(|| error(StatusCode::BAD_REQUEST, "progress_call_unknown"))?;
         call(mcp, headers, request).await
     })
     .post(move |headers: HeaderMap, Json(answer): Json<Answer>| async move {
+        #[cfg(unix)]
+        if let Some(settings) = answer.settings {
+            if !settings_require_sign_in {
+                return Err(error(StatusCode::UNAUTHORIZED, "owner_sign_in_required"));
+            }
+            if answer.choice.is_some() || answer.say.is_some() {
+                return Err(error(StatusCode::BAD_REQUEST, "progress_answer_unknown"));
+            }
+            return save_settings(answer.topic, answer.id, settings).await;
+        }
         let request = answer_call(answer).ok_or_else(|| error(StatusCode::BAD_REQUEST, "progress_answer_unknown"))?;
         call(answering, headers, request).await
     });

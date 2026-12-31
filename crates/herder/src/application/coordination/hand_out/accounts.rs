@@ -274,7 +274,7 @@ impl Slots {
     }
 
     /// Whether an item in work only waits for the merge of its PR and so takes no place.
-    pub(super) fn only_waits(&self, topic: &str, task: &Task) -> bool {
+    pub(in crate::application::coordination) fn only_waits(&self, topic: &str, task: &Task) -> bool {
         self.answered.contains(&(topic.to_owned(), key(&task.id)))
     }
 
@@ -334,13 +334,20 @@ impl Slots {
         Ok(slots)
     }
 
-    #[cfg(test)]
-    fn fitting(&self, route: Vec<Place>, models: &WorkerModels, urgent: bool) -> Option<Vec<Place>> {
+    pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>, models: &WorkerModels, urgent: bool) -> Option<Vec<Place>> {
         let eligible = route.clone();
         let route = route.into_iter()
             .filter(|place| self.available(models, place) && (urgent || self.by_pace(place)))
             .collect();
         self.select(route, || eligible)
+    }
+
+    /// Call with the open route only when a normal start was held back by pacing.
+    pub(in crate::application::coordination) fn past_mark(&self, open: &[Place]) -> bool {
+        self.pace.as_ref().is_some_and(|pace| open.iter().any(|place| {
+            let model = place.model.as_deref().unwrap_or(&place.instance);
+            place.members.is_empty() && pace.has_mark(model) && !pace.begins(model, keys(&self.limits, Some(model)))
+        }))
     }
 
     fn available(&self, models: &WorkerModels, place: &Place) -> bool {

@@ -16,6 +16,7 @@ mod routing_preview;
 pub use routing_preview::previews;
 mod ladder;
 mod pace;
+pub(super) mod selected;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, RouteContext, Slots};
 #[cfg(unix)]
@@ -285,9 +286,10 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if planner && *planning { return None; }
         let size = if planner { Size::L } else { task.size? };
         let names = names(models, topic, task, size);
-        let steps = if planner { vec![] } else { steps(models, topic, task) };
+        let pinned = !planner && task.worker_model.is_some();
+        let steps = if planner || pinned { vec![] } else { steps(models, topic, task) };
         let names = every_name(&steps, names);
-        let mut candidates = route(models, topic, task, &names);
+        let mut candidates = selected::route(models, topic, task, None, pinned, &names);
         if planner { candidates.retain(|place| place.members.is_empty()); }
         if candidates.is_empty() { return None; }
         let folder = resolve(models, topic, task).or_else(|| {
@@ -296,7 +298,11 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let plan = slots.plan(models, topic, size, &names, RouteContext {
             planner: planner || task.native_only, urgent: task.urgent, folder: Some(&folder),
         });
-        let route = slots.select(plan.route, || in_folder(models, candidates, &folder))?;
+        let route = if pinned {
+            slots.fitting(in_folder(models, candidates, &folder), models, task.urgent)?
+        } else {
+            slots.select(plan.route, || in_folder(models, candidates, &folder))?
+        };
         let by_member = slots.by_member(&route);
         if full && !by_member { return None; }
         slots.take(&route);
@@ -306,7 +312,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         }).filter(|places| !places.is_empty()).collect();
         *planning |= planner;
         let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
-        let router = if !planner && task.kind.is_none() {
+        let router = if !planner && !pinned && task.kind.is_none() {
             let prompt = router_prompt(models, task);
             let configured = models.router.as_ref();
             configured.zip(prompt).and_then(|(router, prompt)| {

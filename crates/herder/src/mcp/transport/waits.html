@@ -138,7 +138,7 @@ function placeWaits(boxes, high, gap = 12) {
 }
 /* pure:end */
 /* Рисует карту в box. ui: el, mark и opened доски, phone — узкий экран, answer — перейти к вопросу. */
-function drawWaits(box, map, { el, mark, opened, phone, answer }) {
+function drawWaits(box, map, { el, mark, opened, phone, answer, settings }) {
   const LEAF = 168, ROOT = 210, GAP = 28, later = [];
   const line = (i, root, holds, also) => {
     const row = el("span", "line"), words = el("span", "", i.title);
@@ -150,7 +150,15 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   };
   const more = (b, i) => {
     const part = el("div");
-    if (b.items.length > 1) part.append(el("p", "", i.title));
+    if (b.items.length > 1) {
+      if (settings && i.topic && i.id) {
+        const button = el("button", "item-settings-link", i.title);
+        button.type = "button";
+        button.title = "Открыть настройки задачи";
+        button.addEventListener("click", () => settings(i, button));
+        part.append(button);
+      } else part.append(el("p", "", i.title));
+    }
     [i.topic && [i.topic, i.who && (i.kind === "active" ? "делает " : "за ") + i.who].filter(Boolean).join(" · "), i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
     if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
     return part;
@@ -166,7 +174,11 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     b.items.forEach(i => told.append(more(b, i)));
     face.type = "button";
     const show = () => { const open = opened.has(key); told.hidden = !open; e.classList.toggle("open", open); face.setAttribute("aria-expanded", String(open)); };
-    face.addEventListener("click", () => { if (!opened.delete(key)) opened.add(key); show(); });
+    face.addEventListener("click", () => {
+      if (!opened.delete(key)) opened.add(key);
+      show();
+      if (settings && b.items.length === 1 && first.topic && first.id) settings(first, face);
+    });
     e.append(face, told); show();
     return e;
   };

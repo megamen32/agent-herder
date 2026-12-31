@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
+const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress-view.html", import.meta.url), "utf8");
+const renderHtml = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
 const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
 const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once,about,trouble}`)();
 
@@ -243,6 +244,57 @@ test("the plan is shown as soon as the list is read, before the slow runs", asyn
   assert.deepEqual(seen, ["list", "show", "runs", "show"]);
 });
 
+test("the web item's settings display allowed models and save the selected model and force checkbox", async () => {
+  const part = readFileSync(new URL("../crates/herder/src/mcp/transport/item-inspector.html", import.meta.url), "utf8");
+  const inspector = new Function(part.split("<script>")[1].split("</script>")[0] + ";return createItemInspector")();
+  function el(tag, cls, text) {
+    return { tag, cls, tagName: tag.toUpperCase(), textContent: text, children: [], events: {},
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = nodes; },
+      setAttribute() {}, focus() {}, scrollIntoView() {},
+      addEventListener(name, fn) { this.events[name] = fn; } };
+  }
+  const mount = el("section"), calls = [];
+  const task = { topic: "t", id: "i", title: "Задача" };
+  let observed = { size: "S", running: true, reason: "time_mark", model: null, models: ["Wanted"], urgent: false };
+  const call = async (name, args) => {
+    calls.push([name, args]);
+    if (name === "goal_list") return { data: { inspector: observed } };
+    observed = { ...observed, ...args.settings };
+    return { data: { saved: true, running: observed.running } };
+  };
+  const controller = inspector(el, mount, call, () => {});
+  const board = readFileSync(new URL("../crates/herder/src/mcp/transport/progress-board.html", import.meta.url), "utf8");
+  const rows = board.slice(board.indexOf("const showSettings"), board.indexOf("const link"));
+  const plan = board.slice(board.indexOf("const knot"), board.indexOf("const treeOf"));
+  const render = new Function("el", "inspector", `
+    const home = true, mark = () => "", dotsOf = () => ({ did: 0, rest: [] });
+    const sayTo = () => "", toggles = () => {};
+    ${rows}${plan}
+    return { line, knot, twigs };
+  `)(el, controller);
+  const all = node => typeof node === "object" ? [node, ...node.children.flatMap(all)] : [];
+  const open = card => all(card).find(n => n.title === "Открыть настройки задачи");
+  const n = { ...task, kind: "open", status: "в очереди", kids: [] };
+  for (const card of [render.knot(n, ""), render.twigs("p", [n]), render.knot({ ...n, branch: true }, " goal")]) {
+    assert.equal(typeof open(card)?.events.click, "function");
+  }
+  await open(render.line({ ...task, finished: true }, "")).events.click();
+  const nodes = all(mount);
+  assert.match(nodes.map(n => n.textContent).join(" "), /отметку времени/);
+  assert.match(nodes.map(n => n.textContent).join(" "), /следующего запуска/);
+  assert.deepEqual(nodes.filter(n => n.tag === "option").map(n => n.textContent), ["Выбирает пастух", "Wanted"]);
+  nodes.find(n => n.tag === "select").value = "Wanted";
+  nodes.find(n => n.type === "checkbox").checked = true;
+  await nodes.find(n => n.tag === "form").events.submit({ preventDefault() {} });
+  assert.deepEqual(calls, [
+    ["goal_list", { topic: "t", id: "i", inspector: true }],
+    ["goal_set", { topic: "t", id: "i", settings: { model: "Wanted", urgent: true } }],
+    ["goal_list", { topic: "t", id: "i", inspector: true }],
+  ]);
+  assert.ok(all(mount).some(n => n.textContent === "Сохранено."));
+});
+
 test("blocked handoff tells the owner who handles it, not machine names or raw notes", () => {
   const blocked = (id, kind, more) => task(id, { state: "blocked", blockedHandler: { kind, name: "internal-session-id" },
     title: "Проверить поиск", note: "session_not_found", ...more });
@@ -267,9 +319,9 @@ function renderedCards() {
     tag, textContent: "", children: [],
     append(...children) { this.children.push(...children); },
   }) };
-  const make = html.match(/^const el = .*;$/m)[0];
-  const line = html.slice(html.indexOf("\nconst line = (r, right) =>"), html.indexOf("\nconst link = url =>"));
-  const decide = html.slice(html.indexOf("\nconst decide = r =>"), html.indexOf("\nconst told = r =>"));
+  const make = renderHtml.match(/^const el = .*;$/m)[0];
+  const line = renderHtml.slice(renderHtml.indexOf("\nconst line = (r, right) =>"), renderHtml.indexOf("\nconst link = url =>"));
+  const decide = renderHtml.slice(renderHtml.indexOf("\nconst decide = r =>"), renderHtml.indexOf("\nconst told = r =>"));
   return new Function("document", "about", `${make};const forms=new Map(), choices=()=>{};${line}${decide};return{line,decide}`)(document, page.about);
 }
 const visible = node => [node.textContent, ...node.children.flatMap(visible)].filter(Boolean);

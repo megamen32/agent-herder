@@ -71,6 +71,10 @@ impl Pace {
         }
     }
 
+    pub(super) fn has_mark(&self, model: &str) -> bool {
+        self.shares.get(model).is_some_and(|share| share.room.is_some())
+    }
+
     pub fn charge<'a>(&mut self, model: &str, accounts: impl Iterator<Item = &'a String>) {
         let item = self.shares.get(model).map_or(0., |share| share.item);
         let mut keys: Vec<_> = accounts.cloned().collect();
@@ -101,6 +105,8 @@ mod tests {
         let limits = json!({"p/a": {"weekLeft": (100. - used) * 5., "weekSize": 5., "weekReset": half, "itemPercent": 1., "accounts": {"x": {}}},
             "p/dark": {"accounts": {"y": {}}}});
         let mut pace = Pace::new(&WorkerModels { parallel: 3, ..WorkerModels::default() }, &limits, 0);
+        assert!(pace.has_mark("p/a"));
+        assert!(!pace.has_mark("p/dark"));
         let accounts = |model: &str| limits[model]["accounts"].as_object().map(|rows| rows.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
         let keys = accounts(model);
         (0..50).take_while(|_| {
