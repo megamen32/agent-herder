@@ -262,6 +262,29 @@ fn trace_lines(root: &Path) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_executable_does_not_stop_other_owners() {
+    let dir = tempfile::Builder::new()
+        .prefix("refused-executable-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (db, gate) = seed(&root);
+    let good = runner(&root, "good", None);
+    let link = root.join("refused.sh");
+    std::os::unix::fs::symlink(&good.0, &link).unwrap();
+    let bad = profile(&root, &db, &gate, "bad", "bad", "local", &(link, good.1.clone()));
+    let healthy = profile(&root, &db, &gate, "good", "good", "local", &good);
+    fs::create_dir(root.join("pids")).unwrap();
+    let list = write_list(&root, &[&bad, &healthy]);
+    let herder = spawn(&root, &[&bad, &healthy], &list, "http://127.0.0.1:1");
+    wait_for(&root, "good current", || is_current(&root, "good", &good.0).then_some(()));
+    let refused = wait_for(&root, "bad failed", || row(&root, "bad").filter(|r| r["state"] == "failed"));
+    assert_eq!(refused["reason"], "adapter_executable_untrusted");
+    assert!(runners(&herder.base).await.contains(&("good".into(), good.0.display().to_string())));
+    assert!(pid_of(&root, "bad").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runners_change_without_a_restart() {
     let dir = tempfile::Builder::new()
         .prefix("adapter-refresh-")
