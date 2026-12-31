@@ -87,9 +87,11 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, conflicts = [] as string[], touches = {} as { [number: string]: string[] }, baseRed = [] as string[], queuedRuns = ["500", "500", "500", "stopped"] as string[] } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, conflicts = [] as string[], touches = {} as { [number: string]: string[] }, baseRed = [] as string[], queuedRuns = ["500", "500", "500", "stopped"] as string[], integrated = [] as string[], initialReruns = {}, jointScopes = {} } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [], searchScripts: string[] = [];
+  saved.set("reruns", initialReruns);
+  saved.set("jointScopes", jointScopes);
   if (seen) saved.set("seen", Object.fromEntries(pulls.map(p => [keyOf(p), p.head]))); // the look before found them ready too
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("state", { get: async (k: string) => saved.get(k) ?? null, set: async (k: string, v: any) => saved.set(k, v) });
@@ -99,9 +101,10 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
   vi.stubGlobal("ask", () => { throw Error("no model is asked"); });
   vi.stubGlobal("herder", async (tool: string, args: any) => { if (tool === "goal_list") return { tasks }; sets.push(args); return {}; });
   vi.stubGlobal("exec", async ({ argv, maxOutputBytes = 0 }: any) => {
-    if (maxOutputBytes > 65536) throw Error("native execution arguments exceed or violate trusted policy");
+    if (maxOutputBytes > 65536 || argv.length > 256) throw Error("native execution arguments exceed or violate trusted policy");
     const script: string = argv[2], done = (stdout: string, exitCode = 0) => ({ exitCode, stdout, stderr: "HTTP 405", timedOut: false, truncated: false });
     expect(script).toMatch(/^export HOME=~\n/);
+    expect(script).not.toContain("${deleteRef}");
     if (script.includes("search(")) { // two PRs a page
       searchScripts.push(script);
       if (hiccups-- > 0) return done("", 1);
@@ -112,7 +115,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     if (script.includes("/pulls/$2/files") && script.includes("--paginate")) return done((touches[argv[5]] ?? []).join("\n"));
     if (script.includes("# base\n")) return done(baseRed.join("\n"));
     if (script.startsWith("export HOME=~\nours=")) return files ? done(JSON.stringify(files)) : done("", 1);
-    const verb = /# (batch|open|cancel|landed|close|queued)\n/.exec(script)?.[1] ?? ["/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
+    const verb = /# (batch|open|cancel|landed|close|queued|integrated|drop ref)\n/.exec(script)?.[1] ?? ["/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
     calls.push([verb, ...argv.slice(4)]);
     if (verb === refuse) return done("", 1);
     if (verb === "batch") return done(argv.slice(8).map((one: string) => {
@@ -120,7 +123,8 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
       return conflicts.includes(n) ? `conflict:${n}` : n;
     }).join("\n"));
     if (verb === "queued") return done(queuedRuns.shift() ?? "");
-    if (verb === refuse) return done("", 1);
+    if (verb === "open") return done("51\n");
+    if (verb === "integrated") return done(argv.slice(6).filter((head: string) => integrated.includes(head)).join("\n"));
     return done(verb === "update-branch" ? update : "");
   });
   return { saved, calls, sets, searchScripts };
@@ -397,7 +401,7 @@ test("if the old check starts during the build no published batch or cancellatio
   const prior = { ...batch, checks: [queued], batchHeads: { 1: "h1", 2: "h2", 3: "h3", 4: "h4" } };
   const { calls } = world([prior, ...nine.slice(0, 4).map(cancelled), ...nine.slice(4)], { queuedRuns: ["500", ""] });
   await main();
-  expect(calls.map(call => call[0])).toEqual(["queued", "batch", "queued", "refs/heads"]);
+  expect(calls.map(call => call[0])).toEqual(["queued", "batch", "queued", "drop ref"]);
 });
 
 test("a published successor is reconciled on the next look if the old batch has not started", async () => {
@@ -407,6 +411,73 @@ test("a published successor is reconciled on the next look if the old batch has 
   await main();
   expect(calls.map(call => call[0])).toEqual(["queued", "close", "cancel"]);
   expect(script(calls, "cancel")).toEqual([["megamen32/App", "5:h5"]]);
+});
+
+test("a predecessor starting after publication leaves only the original batch and member jobs", async () => {
+  const prior = { ...batch, checks: [queued], batchHeads: { 1: "h1", 2: "h2", 3: "h3", 4: "h4" } };
+  const pulls = [prior, ...nine.slice(0, 4).map(cancelled), ...nine.slice(4)];
+  const { calls } = world(pulls, { queuedRuns: ["500", "500", ""] });
+  await main();
+  expect(script(calls, "close")).toEqual([["megamen32/App", "51", expect.stringContaining("merge-batch/")]]);
+  expect(script(calls, "cancel")).toEqual([]);
+});
+
+test("reconciliation drops a duplicate when the predecessor has started", async () => {
+  const prior = { ...batch, checks: [queued], batchHeads: { 1: "h1", 2: "h2", 3: "h3", 4: "h4" } };
+  const successor = { ...prior, branch: "merge-batch/new", number: 51, replaces: 50, batchHeads: { ...prior.batchHeads, 5: "h5" } };
+  const { calls } = world([prior, successor, ...nine.slice(0, 4).map(cancelled), nine[4]], { queuedRuns: [""] });
+  await main();
+  expect(script(calls, "close")).toEqual([["megamen32/App", "51", "merge-batch/new"]]);
+  expect(script(calls, "cancel")).toEqual([]);
+});
+
+test("large joins and cancellations fit the native argument cap without limiting the batch", async () => {
+  const waiters = Array.from({ length: 270 }, (_, i) => waitingPull(i + 100));
+  const { calls } = world(waiters);
+  await main();
+  expect(script(calls, "batch").flatMap(call => call.slice(4))).toEqual(waiters.map(p => `${p.number}:${p.head}`));
+  expect(script(calls, "open")).toHaveLength(1);
+  expect(script(calls, "cancel").flatMap(call => call.slice(1))).toEqual(waiters.map(p => `${p.number}:${p.head}`));
+});
+
+test("a failed rebuild returns cancelled member checks to their PRs", async () => {
+  const prior = { ...batch, mergeable: "CONFLICTING" };
+  const { calls } = world([prior, ...nine.slice(0, 4).map(cancelled)], { refuse: "batch" });
+  await main();
+  expect(script(calls, "open")).toEqual([]);
+  expect(script(calls, "gh run rerun")).toHaveLength(4);
+});
+
+test.each([true, false])("a missing member is counted only if its exact head is on the base (%s)", async alreadyMerged => {
+  const successor = { ...batch, batchHeads: { 4: "h4", 5: "h5" } };
+  const { calls } = world([successor, cancelled(nine[4])], { integrated: alreadyMerged ? ["h4"] : [] });
+  await main();
+  expect(script(calls, "/merge")).toHaveLength(alreadyMerged ? 1 : 0);
+});
+
+test("a finished joint repair cannot pin the same head forever", async () => {
+  const p = { ...pull, number: 71 };
+  const { calls, saved } = world([p], {
+    tasks: [{ id: "pr-app-71", state: "done" }],
+    initialReruns: { "megamen32/App#71@joint@abc": time - 60000 },
+  });
+  await main();
+  expect(script(calls, "/merge")).toHaveLength(1);
+  expect(saved.get("reruns")["megamen32/App#71@joint@abc"]).toBeUndefined();
+});
+
+test.each([true, false])("an active repair holds the same head only while its conflict scope is open (%s)", async batchOpen => {
+  const p = { ...pull, number: 71 };
+  const joined = { ...pull, number: 51, checks: [queued] };
+  const key = "megamen32/App#71@joint@abc";
+  const { calls, saved } = world(batchOpen ? [p, joined] : [p], {
+    tasks: [{ id: "pr-app-71", state: "active" }],
+    initialReruns: { [key]: time - 60000 },
+    jointScopes: { [key]: { [keyOf(joined)]: "" } },
+  });
+  await main();
+  expect(script(calls, "/merge")).toHaveLength(batchOpen ? 0 : 1);
+  expect(Boolean(saved.get("reruns")[key])).toBe(batchOpen);
 });
 
 test("a PR with an unanswered P1 stays out of the batch", async () => {
