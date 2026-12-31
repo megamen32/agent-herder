@@ -74,7 +74,9 @@ class Needed(unittest.TestCase):
         for f in ("tests/native/web_ui_rag_search.mjs", "tests/native/web_ui_jobs_statistics.mjs",
                   "src/web-ui/rag-search-view.tsx", "src/web-ui/scheduled-tasks.tsx", "src/web-ui/quota-panel.tsx"):
             self.assertTrue(m.permission_needed([f], []), f)
-        for f in ("src/web-ui/rag-search-view.tsx", "src/web-ui/scheduled-tasks.tsx", "src/web-ui/quota-panel.tsx"):
+        for f in ("src/web-ui/rag-search-view.tsx", "src/web-ui/scheduled-tasks.tsx", "src/web-ui/quota-panel.tsx",
+                  "src/web-ui/statistics-page.css", "src/web-ui/codex-navigation.tsx"):
+            self.assertTrue(m.permission_needed([f], []), f)
             self.assertFalse(m.needed([f], []), f)
         workflow=(ROOT / ".github/workflows/fleet-session-browser.yml").read_text()
         for fixture in ("web_ui_rag_search.mjs", "web_ui_jobs_statistics.mjs"):
