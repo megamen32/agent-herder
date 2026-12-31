@@ -3,6 +3,7 @@ import { type Disk, type Inventory, type Machine, MACHINES, KINDS, candidateKind
 import { DiskBrowser, type RequestDisk } from "./browse.js";
 import { DiskReview, type Marks } from "./review.js";
 import { DiskCopies } from "./copies.js";
+import { DiskWarnings } from "./snapshot-warnings.js";
 import { copyDestination, type CopyNavigation, type CopyReport, type Scope } from "./copies-model.js";
 import "./disks.css";
 
@@ -72,6 +73,7 @@ function MachineDisks({ host, request, marks, copiesView, location, clearLocatio
       </select>
     </div>}
     {disk?.measured ? <>
+      <DiskWarnings rubbish={disk.rubbish} />
       <DiskBrowser key={root} host={host} measured={disk.measured} groups={disk.rubbish?.groups ?? []}
         request={request} marks={marks} copiesView={copiesView} jump={jump} />
       <Candidates disk={disk} />

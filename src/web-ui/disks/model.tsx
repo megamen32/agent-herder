@@ -17,7 +17,7 @@ export type Group = { kind: string; items: DiskItem[] };
 export type Disk = {
   root?: string;
   measured: Measured | null;
-  rubbish?: { groups: Group[] } | null;
+  rubbish?: { groups: Group[]; in_use_gib?: number | null; unsaved_work?: DiskItem[] } | null;
 };
 export type Inventory = { host: Machine; disks: Disk[] };
 export type Level = { host: Machine; measured: Measured; folder: Folder };

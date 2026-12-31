@@ -1,6 +1,7 @@
 //! Translate the read-only disk_usage contract without touching the filesystem.
+use super::upstream_host;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Problem {
@@ -96,6 +97,10 @@ struct Disk {
 #[derive(Deserialize, Serialize)]
 struct Candidates {
     groups: Vec<Group>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_use_gib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsaved_work: Vec<Item>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -125,7 +130,7 @@ pub(super) fn project(
     local_free: Option<u64>,
 ) -> Result<Value, Problem> {
     let snapshot: Snapshot = serde_json::from_value(data).map_err(|_| Problem::Malformed)?;
-    if snapshot.host != host {
+    if snapshot.host != upstream_host(host) {
         return Err(Problem::Malformed);
     }
     if let Some(path) = path {
@@ -148,8 +153,14 @@ pub(super) fn project(
     disks.retain_mut(|disk| {
         if let Some(measured) = &mut disk.measured {
             set_local_free(measured, local_free);
+            if let Some(rubbish) = &mut disk.rubbish {
+                rubbish.unsaved_work.retain(|item| {
+                    local_path(&item.path) && within_root(&item.path, &measured.root)
+                });
+            }
             local_path(&measured.root)
         } else {
+            disk.rubbish = None;
             disk.root.as_deref().is_some_and(local_path)
         }
     });
@@ -213,7 +224,7 @@ mod tests {
 
     #[test]
     fn folder_cannot_be_substituted_and_its_rows_stay_on_the_requested_level() {
-        let snapshot = json!({"host":"mac-mini",
+        let snapshot = json!({"host":"mac-intel-node",
             "measured":{"root":"/disk","hours_ago":1,"unreadable_folders":0},
             "folder":{"path":"/disk/data","gib":5.0,"other_gib":1.0,"children":[
                 {"path":"/disk/data/src","idle_days":1,"gib":4.0},

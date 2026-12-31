@@ -6,6 +6,7 @@ import {
   type DiskItem, type Folder, candidateKind, diskProblem, diskUrl, idle, kindOf, listAction,
   mapItems, nameOf, parentOf, rectangles, share, size, sortedItems,
 } from "../src/web-ui/disks/model.js";
+import { snapshotWarnings } from "../src/web-ui/disks/snapshot-warnings.js";
 
 const file: DiskItem = { path: "/fixture/a zip.tar", gib: 20, idle_days: 11, dir: false };
 const dir: DiskItem = { path: "/fixture/target", gib: 50, idle_days: 1 };
@@ -21,6 +22,15 @@ test("sorts by size without mutating the snapshot and only walks up inside the d
   expect(parentOf("/fixture", "/fixture")).toBeUndefined();
   expect(parentOf("/fixture2/a", "/fixture")).toBeUndefined();
   expect(parentOf("/fixture", "/")).toBe("/");
+});
+
+test("shows positive in-use measurements and distinct paths with unsaved work", () => {
+  expect(snapshotWarnings({ groups: [], in_use_gib: 25 / 1024, unsaved_work: [dir, dir] })).toEqual({
+    active: "25 МиБ занимали файлы и папки, которые использовались на момент снимка.",
+    work: [dir.path],
+  });
+  expect(snapshotWarnings({ groups: [], in_use_gib: 0 })).toEqual({ active: undefined, work: [] });
+  expect(snapshotWarnings(undefined)).toEqual({ active: undefined, work: [] });
 });
 
 test("groups snapshot candidates without guessing equality or treating backups as safe to remove", () => {

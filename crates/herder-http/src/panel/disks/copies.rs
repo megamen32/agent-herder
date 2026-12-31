@@ -1,13 +1,13 @@
 //! Bounded, opt-in content comparison delegated to GrepMesh, never a cleanup estimate.
-use super::{error, local_path, snapshot::within_root, Error, Source, MAC, SERVER};
+use super::{Error, MAC, SERVER, Source, error, local_path, snapshot::within_root, upstream_host};
 use axum::{
-    extract::State,
-    http::{header, StatusCode},
-    response::IntoResponse,
     Json,
+    extract::State,
+    http::{StatusCode, header},
+    response::IntoResponse,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const PATH: &str = "/api/disks/copies";
@@ -105,7 +105,7 @@ fn valid(scopes: &[Scope]) -> bool {
 fn arguments(scope: &Scope) -> Value {
     // The local GrepMesh service accepts absolute roots within its allowlist.
     // Always set paths too, to bound the actual search to this exact folder.
-    json!({"hosts":[scope.host],"roots":[scope.path],"paths":[scope.path],"max_files":MAX_FILES})
+    json!({"hosts":[upstream_host(&scope.host)],"roots":[scope.path],"paths":[scope.path],"max_files":MAX_FILES})
 }
 
 fn checked_sample(scope: &Scope, sample: Option<Sample>) -> (Status, Vec<File>) {
@@ -115,7 +115,8 @@ fn checked_sample(scope: &Scope, sample: Option<Sample>) -> (Status, Vec<File>) 
     let [host] = sample.host_status.as_slice() else {
         return (Status::Unavailable, vec![]);
     };
-    if host.host_id != scope.host
+    let upstream = upstream_host(&scope.host);
+    if host.host_id != upstream
         || !matches!(host.state.as_str(), "ok" | "partial")
         || sample.files.len() > MAX_FILES
     {
@@ -123,7 +124,7 @@ fn checked_sample(scope: &Scope, sample: Option<Sample>) -> (Status, Vec<File>) 
     }
     let before = sample.files.len();
     sample.files.retain(|file| {
-        file.host_id == scope.host
+        file.host_id == upstream
             && file.path != scope.path
             && local_path(&file.path)
             && within_root(&file.path, &scope.path)
@@ -178,7 +179,10 @@ fn report(samples: Vec<(Scope, Option<Sample>)>) -> Report {
     for (scope, sample) in samples {
         let (status, files) = checked_sample(&scope, sample);
         for file in files {
-            let id = (file.host_id, file.physical_file_id.unwrap_or_default());
+            let id = (
+                scope.host.clone(),
+                file.physical_file_id.unwrap_or_default(),
+            );
             paths
                 .entry((id.0.clone(), file.path.clone()))
                 .or_default()

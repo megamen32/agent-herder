@@ -26,6 +26,12 @@ const PATH: &str = "/api/disks";
 const SERVER: &str = "server-100";
 const MAC: &str = "mac-mini";
 
+fn upstream_host(host: &str) -> &str {
+    // The panel id is already used in durable review rows. Only the GrepMesh
+    // boundary uses the machine's registered federation id.
+    if host == MAC { "mac-intel-node" } else { host }
+}
+
 #[derive(Clone)]
 struct Source {
     http: reqwest::Client,
@@ -90,7 +96,7 @@ impl DiskQuery {
     }
 
     fn arguments(&self) -> Value {
-        let mut arguments = json!({"host": self.host, "limit": 4});
+        let mut arguments = json!({"host": upstream_host(&self.host), "limit": 4});
         if let Some(path) = &self.path {
             arguments["path"] = json!(path);
             arguments["limit"] = json!(80);

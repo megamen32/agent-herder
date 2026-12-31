@@ -114,7 +114,7 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
           return route.fulfill({ json: { host, disks: [{ measured, rubbish: { groups: [
             { kind: 'archive', items: [rootChildren[4]] },
             { kind: 'build_output', items: [rootChildren[1]] },
-          ] } }] } });
+          ], in_use_gib: 25 / 1024, unsaved_work: [rootChildren[5]] } }] } });
         });
 
         const faults = [];
@@ -130,6 +130,16 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         const map = page.getByRole('region', { name: 'Карта размеров' });
         const row = list.getByRole('button', { name: /workspace/ });
         const tile = map.getByRole('button', { name: /workspace/ });
+        const warnings = page.getByRole('complementary', { name: 'Предупреждения по снимку' });
+        await warnings.getByText('25 МиБ занимали файлы и папки, которые использовались на момент снимка.').waitFor({ timeout: 5000 });
+        await warnings.getByText('Git: есть работа, которую можно потерять').click();
+        await warnings.getByText('/worktrees', { exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        if (process.env.DISK_PICTURES) {
+          await warnings.evaluate(element => element.scrollIntoView({ block: 'center' }));
+          await page.screenshot({ path: path.join(process.env.DISK_PICTURES, `${width}-warnings-${theme}.png`) });
+        }
+        await warnings.getByText('Git: есть работа, которую можно потерять').click();
         await row.waitFor().catch(async error => {
           throw new Error(`${error.message}\n${faults.join('\n')}\n${JSON.stringify(requests)}\n${(await page.locator('body').innerText()).slice(0, 1700)}`);
         });

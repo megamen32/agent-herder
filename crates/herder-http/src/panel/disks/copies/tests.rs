@@ -1,5 +1,5 @@
 use super::*;
-use axum::{routing::post, Router};
+use axum::{Router, routing::post};
 
 fn scope(host: &str, path: &str) -> Scope {
     Scope {
@@ -32,6 +32,19 @@ fn comparison_scope_must_be_explicit_distinct_and_local() {
 }
 
 #[test]
+fn uses_registered_mac_id_only_at_the_grepmesh_boundary() {
+    assert_eq!(upstream_host(MAC), "mac-intel-node");
+    assert_eq!(upstream_host(SERVER), SERVER);
+    let mac = scope(MAC, "/fixture");
+    assert_eq!(arguments(&mac)["hosts"], json!(["mac-intel-node"]));
+    assert!(!valid(&[scope("mac-intel-node", "/fixture")]));
+    let aliased = sample(MAC, vec![file(MAC, "/fixture/a", "1:2", "b")]);
+    let (status, files) = checked_sample(&mac, Some(serde_json::from_value(aliased).unwrap()));
+    assert!(matches!(status, Status::Unavailable));
+    assert!(files.is_empty());
+}
+
+#[test]
 fn same_host_aliases_are_one_file_and_different_hosts_are_distinct() {
     let a = sample(
         SERVER,
@@ -43,10 +56,10 @@ fn same_host_aliases_are_one_file_and_different_hosts_are_distinct() {
         ],
     );
     let b = sample(
-        MAC,
+        "mac-intel-node",
         vec![
-            file(MAC, "/a/backup", "1:2", "b"),
-            file(MAC, "/a/other", "1:4", "d"),
+            file("mac-intel-node", "/a/backup", "1:2", "b"),
+            file("mac-intel-node", "/a/other", "1:4", "d"),
         ],
     );
     let report = report(vec![
@@ -128,7 +141,7 @@ async fn api_compares_explicit_folders_and_keeps_good_results_when_peer_is_unava
             let args = &call["params"]["arguments"];
             assert_eq!(args["paths"], args["roots"]);
             assert_eq!(args["max_files"], 100);
-            if args["hosts"] == json!([MAC]) {
+            if args["hosts"] == json!(["mac-intel-node"]) {
                 assert_eq!(args["paths"], json!(["/remote"]));
                 return Json(json!({"jsonrpc":"2.0","id":1,"error":{"message":"unknown host"}}));
             }
