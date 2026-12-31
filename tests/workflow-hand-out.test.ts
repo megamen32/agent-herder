@@ -2,7 +2,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import main, { isoTime, afterLook, currentPlaces, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
-beforeEach(() => vi.stubGlobal("log", async () => {}));
+beforeEach(() => {
+  vi.stubGlobal("log", async () => {});
+  vi.stubGlobal("now", async () => 0);
+});
 
 const pr = "https://github.com/team/project/pull/8";
 const done = { outcome: "done", result: "pushed", pr };
@@ -60,6 +63,14 @@ test.each([
   expect(answer.result).toContain(note);
   // While GitHub compiles, the item takes no place of the hand-out.
   expect(sets.some(set => set.state === "open" && set.assignee === "" && set.due)).toBe(checked === "nothing");
+});
+
+test("a draft with no checks releases the item after one confirming read", async () => {
+  const { answer, asked, git, sleep } = await follow([checks(0), checks(0)], false, [{ ...done, checked: "nothing" }]);
+  expect(git).toHaveBeenCalledTimes(2);
+  expect(sleep.mock.calls.map(([ms]) => ms / minutes)).toEqual([5, 10]);
+  expect(asked).toHaveLength(1);
+  expect(answer).toMatchObject({ outcome: "unchecked", result: expect.stringContaining("no answer") });
 });
 
 test("an item that others wait for ends with the merge, without a model", async () => {

@@ -78,13 +78,20 @@ export function verdict(pull: Pick<GitPull, "state" | "checks">): "green" | "red
 const AFRESH = "\n\nAn earlier try of another model did not solve this. Begin anew from the newest main branch in a fresh worktree; leave its branch and PR alone and do not read them.";
 
 type Held = { topic: string; id: string; me: string; run_id: string };
-export function deadRunNote(item: Held, run: any): string | undefined {
-  if (!item.me.startsWith("herder-hands-") || item.me !== `herder-hands-${item.run_id}`
-      || !["failed", "cancelled"].includes(run?.state)) return;
-  const error = run.error || run.result?.error || "no error recorded";
+// A completed run settles its items as it ends; one still held lost its answer on the way.
+const COMPLETED_GRACE_MS = 30 * 60000;
+// Pure: why a held item's run is dead and the item may go open again. Waiting runs wake
+// themselves and Interrupted ones resume on the tick, so neither counts as dead.
+export function deadRunNote(item: Held, run: any, nowMs = 0): string | undefined {
+  if (!item.me.startsWith("herder-hands-") || item.me !== `herder-hands-${item.run_id}`) return;
+  const state = run?.state;
+  const lost = state === "completed" && typeof run.updated_at_ms === "number"
+    && nowMs - run.updated_at_ms > COMPLETED_GRACE_MS;
+  if (!["failed", "cancelled"].includes(state) && !lost) return;
+  const error = run.error || run.result?.error || (lost ? "ended without an answer for this item" : "no error recorded");
   const text = typeof run.result === "string" ? run.result : JSON.stringify(run.result ?? "");
   const pr = text.match(/https:\/\/github\.com\/[^\s)]+\/pull\/\d+/)?.[0];
-  return `Hand-out run ${item.run_id} ended ${run.state}: ${error}${pr ? `; PR ${pr}` : ""}`;
+  return `Hand-out run ${item.run_id} ended ${state}: ${error}${pr ? `; PR ${pr}` : ""}`;
 }
 
 async function merged(url: string): Promise<string> {
@@ -544,7 +551,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
   for (const item of list.held ?? []) {
     try {
       const run = (await herder("workflow_status", { run_id: item.run_id }))?.run;
-      const note = deadRunNote(item, run);
+      const note = deadRunNote(item, run, await now());
       if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
     } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
   }
