@@ -44,8 +44,8 @@ pub enum Next<'a> {
     Wait,
     /// The block that ends the answer `key` runs on `target`.
     Run { key: &'a str, script: &'a str, target: Target },
-    /// Watch the PR's head without running a block.
-    Checks { key: &'a str, url: String },
+    /// Watch the PR's head without running a block: it is read on `target`, as the blocks would run.
+    Checks { key: &'a str, url: String, target: Target },
     /// The answer ends neither with a block nor with `DONE:`: it is reminded once.
     Remind,
     /// The work is over: `DONE:`, a second answer without a block, or the last round.
@@ -89,7 +89,7 @@ pub fn next<'a>(messages: &[Message<'a>], remembered: Option<&RememberedAsk>) ->
         return Next::Wait;
     }
     if let Some(url) = super::checks::request(answer.text) {
-        return Next::Checks { key: answer.id, url };
+        return Next::Checks { key: answer.id, url, target };
     }
     match final_block(answer.text) {
         Some(_) if rounds >= MAX_ROUNDS => Next::End,
@@ -133,7 +133,7 @@ mod tests {
             ("the ask has no answer yet", vec![user("u1", ASK)], Next::Wait),
             ("the answer is still written", vec![user("u1", ASK), writing], Next::Wait),
             ("an explicit wait", vec![user("u1", ASK), answer("a1", "WAIT: checks owner/repo#12")],
-                Next::Checks { key: "a1", url: "https://github.com/owner/repo/pull/12".into() }),
+                Next::Checks { key: "a1", url: "https://github.com/owner/repo/pull/12".into(), target: target() }),
             ("an unfinished wait", vec![user("u1", ASK), Message { finished: false, ..answer("a1", "WAIT: checks owner/repo#12") }], Next::Wait),
             ("an answer with a block", vec![user("u1", ASK), answer("a1", BLOCK)], run("a1")),
             ("the output has no answer yet", vec![user("u1", ASK), answer("a1", BLOCK), user("u2", output)], Next::Wait),
@@ -204,5 +204,9 @@ mod tests {
         assert_eq!(next(&rows, Some(&remembered)), Next::End);
         let owner = vec![user("owner", "другое"), answer("a", BLOCK)];
         assert_eq!(next(&owner, Some(&remembered)), Next::Off);
+        // A wait on a page that lost its ask is read on the host of the remembered ask.
+        let wait = vec![user("o5", output), answer("a6", "WAIT: checks owner/repo#12")];
+        assert_eq!(next(&wait, Some(&remembered)),
+            Next::Checks { key: "a6", url: "https://github.com/owner/repo/pull/12".into(), target: target() });
     }
 }
