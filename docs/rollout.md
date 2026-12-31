@@ -12,6 +12,23 @@ Releases from #1879 on (c838472f and later) read the index, so `back` to one of 
 keeps every run and writes full jobs again on the next change. Do not go back
 behind #1879 while the index is in use.
 
+## Rolling back standalone AHAP workflows
+
+A binary from before #2158 does not run standalone AHAP workflows. On that
+version, saved schedules do not fire and in-flight runs are **held**: the
+owner registry may show `interrupted`, but retains the run ID and the original
+turn receipt. Keep the same owner instance, database, workflow definition and
+job files (including the index siblings), and AHAP runner home. Do not start a
+replacement run or resend the prompt. After restoring an AHAP-workflow-capable
+version, check the original run ID and the schedule; the workflow engine
+reconciles the existing receipt rather than sending the turn again.
+
+A held workflow does not keep a provider process alive. If the restart would
+kill a turn whose result the runner cannot recover, let that turn finish
+before switching versions. Use the same state on rollback; do not restore
+a pre-turn copy of the stores. Keep #2158's existing rollback procedure until
+the two-binary CI test passes and the rollout path is accepted.
+
 `herder-rollout` (`crates/herder-rollout`) installs a finished main on the server it is started on. Anybody who
 leads the work can run it as the ordinary user; nothing has to be prepared by hand.
 

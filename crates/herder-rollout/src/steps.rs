@@ -253,7 +253,11 @@ pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
     log.last_words.iter().for_each(|l| say(&format!("the old version: {l}")));
     let mut notes = plan::attention(&result, &missing, log.panics);
     notes.extend(plan::harmed(&before, &jobs(&ready.jobs)));
-    let next = plan::next(&result, &missing, running(place)? == ready.sha);
+    let installed = running(place)?;
+    let next = plan::next(&result, &missing, installed == ready.sha);
+    if result["state"] != "completed" && installed == ready.previous {
+        say(AHAP_ROLLBACK_HOLD);
+    }
     if next == plan::Next::Finish {
         notes.extend(web_ui(place, &ready.sha));
         own_copy(place, &ready.sha);
@@ -332,8 +336,11 @@ fn own_copy(place: &Place, sha: &str) {
     }
 }
 
+const AHAP_ROLLBACK_HOLD: &str = "note: a rollback to a version without AHAP workflow support holds those runs and schedules until a compatible version returns; keep the same stores and do not resubmit held runs";
+
 pub fn back(place: &Place) -> Res<bool> {
     let launch = plan::launch(&edge::read(&place.dropin())?)?;
+    say(AHAP_ROLLBACK_HOLD);
     let args = ["--catalog", &edge::text(&place.catalog()), "--port", &launch.port, "rollback", "--apply"];
     let result = script(place, "dev-release.py", &args.map(str::to_owned))?;
     let good = result["state"] == "green";
