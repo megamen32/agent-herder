@@ -478,16 +478,18 @@ impl Page {
         Ok(Value::Array(rows))
     }
 
+    /// `before_click`: called with the chat's prompts once the page listed them, before anything is typed.
     pub(super) async fn submit(
         &mut self,
         remote: Option<&str>,
         text: &str,
         files: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
+        before_click: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
         match self {
             Self::ChatGpt(page) => {
-                page.submit_guarded(remote, text, files, recovery)
+                page.submit_guarded(remote, text, files, recovery, before_click)
                     .await
             }
             Self::DeepSeek(_) if !files.is_empty() || recovery.is_some() => {
