@@ -279,7 +279,7 @@ impl WaitAutomationApplication {
                 let outcome =
                     pending::inspect(&writer, &human, &address, key, s.generation != generation)?;
                 match pending::superseded(outcome, displaced) {
-                    Ask(_) if !displaced && s.generation == generation => {
+                    Ask(_) if s.generation == generation => {
                         question::ask(
                             &questions,
                             &human,
@@ -290,7 +290,7 @@ impl WaitAutomationApplication {
                         s.due = now.saturating_add(interval);
                         return save(&writer, &s);
                     }
-                    Rejected | Ask(_) => {
+                    HeldByManual | Rejected | Ask(_) => {
                         if !s.escalated {
                             warn("stall_delivery_unconfirmed");
                         }
@@ -519,7 +519,7 @@ impl WaitAutomationApplication {
                         question::ask(
                             &questions,
                             &human,
-                            &input.0,
+                            &format!("stall-limit:{}", input.0),
                             "ChatGPT не продвинулся после трёх попыток продолжения. Как продолжить работу?",
                         )?;
                         return save(&writer, &next);

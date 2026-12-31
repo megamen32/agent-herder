@@ -6,6 +6,7 @@ pub(super) enum Outcome {
     Resume,
     Count,
     Rejected,
+    HeldByManual,
     Ask(&'static str),
 }
 
@@ -18,7 +19,7 @@ pub(super) fn superseded(outcome: Outcome, displaced: bool) -> Outcome {
         (true, Outcome::Resume) => Outcome::Ask(
             "Появился другой ввод. Продолжение остановленного ответа не отправлено. Как поступить?",
         ),
-        (true, Outcome::Count | Outcome::Rejected | Outcome::Ask(_)) => Outcome::Unclaimed,
+        (true, Outcome::Count | Outcome::Rejected | Outcome::HeldByManual) => Outcome::Unclaimed,
         (_, other) => other,
     }
 }
@@ -38,8 +39,13 @@ fn watchdog_escalation_guards() {
     assert_eq!(superseded(Outcome::Count, true), Outcome::Unclaimed);
     assert_eq!(superseded(Outcome::Rejected, true), Outcome::Unclaimed);
     assert_eq!(superseded(Outcome::Rejected, false), Outcome::Rejected);
-    assert_eq!(superseded(Outcome::Ask("uncertain"), true), Outcome::Unclaimed);
-    assert_eq!(superseded(Outcome::Ask("uncertain"), false), Outcome::Ask("uncertain"));
+    assert_eq!(superseded(Outcome::HeldByManual, true), Outcome::Unclaimed);
+    for displaced in [true, false] {
+        assert_eq!(
+            superseded(Outcome::Ask("uncertain"), displaced),
+            Outcome::Ask("uncertain")
+        );
+    }
 }
 
 fn decide_pending(
@@ -52,6 +58,7 @@ fn decide_pending(
     match (interrupt, delivery) {
         (None, None) => Unclaimed,
         (Some("not_sent"), None) => Count,
+        (Some("manual"), None) => HeldByManual,
         (Some("acknowledged"), None) if changed => Ask(
             "После остановки ChatGPT человек изменил разрешение на работу. Старое продолжение отменено. Как поступить?",
         ),
@@ -76,14 +83,18 @@ pub(super) fn inspect(
     changed: bool,
 ) -> Result<Outcome> {
     let c = writer.connection();
-    // The fence commits with reserve even when a prior manual stop owns the
-    // outcome. Only the absence of both records proves we never reserved.
+    // A fence without an automatic interrupt is normally inconclusive. An exact
+    // prior manual stop explains the missing automatic effect: leave it alone.
     let interrupt: Option<String> = c
         .query_row(
-            "SELECT COALESCE(json_extract(i.value_json,'$.state'),'unknown') FROM settings f
-         LEFT JOIN settings i ON i.scope='stall:interrupt' AND i.setting_key=f.setting_key
-         WHERE f.scope='stall:fence' AND f.setting_key=?1",
-            [key],
+            "SELECT CASE WHEN i.setting_key IS NULL AND EXISTS (
+                SELECT 1 FROM humanstop_interrupts m WHERE m.session_ref=?2
+                  AND m.intent_id=json_extract(f.value_json,'$[4]')
+             ) THEN 'manual' ELSE COALESCE(json_extract(i.value_json,'$.state'),'unknown') END
+             FROM settings f
+             LEFT JOIN settings i ON i.scope='stall:interrupt' AND i.setting_key=f.setting_key
+             WHERE f.scope='stall:fence' AND f.setting_key=?1",
+            rusqlite::params![key, human.session_ref],
             |r| r.get(0),
         )
         .optional()
@@ -113,6 +124,10 @@ pub(super) fn inspect(
 #[test]
 fn watchdog_pending_outcomes_require_evidence() {
     use Outcome::*;
+    assert_eq!(
+        decide_pending(Some("manual"), None, false, false),
+        HeldByManual
+    );
     for (state, receipt, changed, expected) in [
         (None, false, false, Some(Resume)),
         (None, false, true, None),

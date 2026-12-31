@@ -2,12 +2,11 @@
 """Smoke herder's ChatGPT model selection against the fake ChatGPT picker.
 
 The fixture page renders the picker that model-picker.js reads (fixture_model_picker.mjs,
-enabled by --model-picker). Over the AHAP browser surface, one draft gets three sends:
-an unlisted model that herder must not find (fail open: the send goes on with the
-page's current choice), then a send with no model, where herder selects its default
-"6.2 Sol Instant", then one that names a level above it. The fixture must record each submitted model, and herder must read
-the model back on the assistant message. Usage mirrors browser_adapter_smoke.py;
---output must not exist.
+enabled by --model-picker). One draft sends with an unlisted model (fail open:
+use the page's current choice), then with an explicit reasoning level, then with
+no override (keep the explicit choice). A fresh draft with no choice uses Instant.
+The fixture records every submitted model and herder reads it back on the reply.
+Usage mirrors browser_adapter_smoke.py; --output must not exist.
 """
 import argparse
 import json
@@ -24,7 +23,6 @@ sys.path.insert(0, str(HERE))
 from ahap_opencode_stand import persist_evidence
 from browser_adapter_smoke import INSTANCE, NODE, JsonLines, exact, private_env
 
-WANTED = "6.2 Sol Instant"  # DEFAULT_MODEL in crates/herder/src/adapters/chatgpt/native/model.rs
 WANTED_SLUG = "gpt-6-2-sol-instant"
 UNLISTED = "9.9 Nova"
 RAISED = "6.2 Sol Thinking"
@@ -71,16 +69,20 @@ def run(bins, output):
             session = rpc.call("createSession", {"options": {"name": "Model picker draft", "cwd": str(home)}})["id"]
             record["session"] = session
             send(rpc, session, "picker-unlisted", PROMPT, UNLISTED)
-            record["phase"] = "ahap send with the default model"
-            send(rpc, session, "picker-default", PROMPT + " again")
             record["phase"] = "ahap send with a level above the default"
-            send(rpc, session, "picker-raised", PROMPT + " once more", RAISED)
+            send(rpc, session, "picker-raised", PROMPT + " again", RAISED)
+            record["phase"] = "ahap follow-up with the saved model"
+            send(rpc, session, "picker-follow-up", PROMPT + " once more")
+            record["phase"] = "ahap send in a fresh session with the default model"
+            fresh = rpc.call("createSession", {"options": {"name": "Default model draft", "cwd": str(home)}})["id"]
+            send(rpc, fresh, "picker-default", PROMPT)
             snapshot = fixture.call("snapshot")
-            exact([s.get("model") for s in snapshot["sends"]], [PAGE_DEFAULT_SLUG, WANTED_SLUG, RAISED_SLUG],
+            expected = [PAGE_DEFAULT_SLUG, RAISED_SLUG, RAISED_SLUG]
+            exact([s.get("model") for s in snapshot["sends"]], [*expected, WANTED_SLUG],
                   "model recorded by the fixture for each submit")
             record["phase"] = "herder reads the assistant model back"
-            exact(assistant_models(rpc, session), [PAGE_DEFAULT_SLUG, WANTED_SLUG, RAISED_SLUG],
-                  "herder message model per assistant reply")
+            exact(assistant_models(rpc, session), expected, "herder message model per assistant reply")
+            exact(assistant_models(rpc, fresh), [WANTED_SLUG], "herder message model in the fresh session")
             exact(snapshot["unexpected"], [], "unexpected browser requests")
             record.update(status="PASS", phase="complete", sends=[s.get("model") for s in snapshot["sends"]])
         except Exception as error:
