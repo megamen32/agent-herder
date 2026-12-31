@@ -218,6 +218,13 @@ methods![
         Messages, Option<Vec<SessionMessageView>>
     ),
     (
+        "getArchiveObservation",
+        "ahap_get_archive_observation",
+        Optional,
+        Read,
+        Id, ArchiveObservation
+    ),
+    (
         "listHistory",
         "ahap_list_history",
         Optional,
@@ -272,6 +279,13 @@ methods![
         Optional,
         Mutation,
         ApplyExtension, ExtensionReceipt
+    ),
+    (
+        "applySkillSwitch",
+        "ahap_apply_skill_switch",
+        Optional,
+        Mutation,
+        ApplySkillSwitch, Vec<SkillSwitchResult>
     ),
     (
         "invalidateHistory",

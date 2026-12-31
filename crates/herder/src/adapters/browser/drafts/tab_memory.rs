@@ -6,6 +6,22 @@ pub(super) struct TabMemory {
     binding: String,
 }
 
+/// How many notes of closed tabs are kept while the records are full. Such a note only saves a send one look for the chat;
+/// kept for ever they filled the records and pushed out those of open tabs (live 30.12).
+const NOTES: usize = 128;
+
+/// Pure: what full records forget first; among equals the smallest value, which is the oldest tab or time.
+fn forget_order(route: &str, notes: usize) -> u8 {
+    match route.split([':', '/']).next().unwrap_or_default() {
+        "evicted" if notes > NOTES => 0,
+        "readtab" => 1,
+        "idle" => 2,
+        "draft" => 4,
+        "evicted" => 5,
+        _ => 3,
+    }
+}
+
 fn update_entries(mut entries: BTreeMap<String, u64>, route: &str, tab: u64) -> BTreeMap<String, u64> {
     if let Some((prefix, answer)) = route.rsplit_once(':').filter(|(p, _)| p.starts_with("idle:")) {
         entries.retain(|key, _| !key.starts_with(&format!("{prefix}:")));
@@ -13,7 +29,9 @@ fn update_entries(mut entries: BTreeMap<String, u64>, route: &str, tab: u64) -> 
     }
     entries.insert(route.to_owned(), tab);
     while entries.len() > 512 {
-        let victim = entries.keys().find(|key| key.as_str() != route && key.as_str() != "anchor" && !key.starts_with("evicted:")).cloned();
+        let notes = entries.keys().filter(|key| key.starts_with("evicted:")).count();
+        let victim = entries.iter().filter(|(key, _)| key.as_str() != route && key.as_str() != "anchor")
+            .min_by_key(|(key, value)| (forget_order(key, notes), **value)).map(|(key, _)| key.clone());
         if let Some(victim) = victim { entries.remove(&victim); } else { break; }
     }
     entries
@@ -110,6 +128,28 @@ mod tests {
         let mut map=super::update_entries(Default::default(),"evicted:chat",7);
         for i in 0..520 { map=super::update_entries(map,&format!("route:{i}"),i); }
         assert_eq!(map.get("evicted:chat"),Some(&7));
+    }
+    /// chatgpt-pro100-srv, 30.12: 882 notes of closed tabs filled the records, so every new record pushed all others out,
+    /// and herder no longer knew the blank tabs and drafts of its own.
+    #[test]
+    fn notes_of_closed_tabs_never_push_out_the_records_of_open_ones() {
+        let full = (0..882).map(|i| (format!("evicted:{i:040}"), i)).chain([("anchor".to_owned(), 900)]).collect();
+        let map = super::update_entries(full, "draft:a", 901);
+        let map = super::update_entries(map, "readtab:902", 902);
+        let map = super::update_entries(map, "evicted:last", 903);
+        for (route, tab) in [("anchor", 900), ("draft:a", 901), ("readtab:902", 902), ("evicted:last", 903)] {
+            assert_eq!(map.get(route), Some(&tab), "{route}");
+        }
+        assert!(map.len() <= 512);
+        assert!(map.contains_key(&format!("evicted:{:040}", 881)) && !map.contains_key(&format!("evicted:{:040}", 0)), "the oldest notes go first");
+    }
+
+    #[test]
+    fn records_of_tabs_only_read_go_before_drafts_and_chats() {
+        let mut map: BTreeMap<String, u64> = [("draft:a".to_owned(), 1), ("conversation/a".to_owned(), 2)].into();
+        for id in 10..600 { map = super::update_entries(map, &format!("readtab:{id}"), id); }
+        assert_eq!((map.get("draft:a"), map.get("conversation/a")), (Some(&1), Some(&2)));
+        assert!(map.contains_key("readtab:599") && !map.contains_key("readtab:10"), "the oldest read tab goes first");
     }
     #[test]
     fn completed_turn_replaces_previous_answer_and_send_revokes_eligibility() {

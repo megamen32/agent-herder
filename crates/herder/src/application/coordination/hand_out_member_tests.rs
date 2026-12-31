@@ -23,14 +23,14 @@ fn table_the_first_free_member_of_the_place() {
     for (case, roadmap, agents, rooms, wanted) in [
         ("both bound, the first is free", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("joined without a session wakes nobody", "{\"type\":\"join\",\"from\":\"pro100-dot\"}\n".to_owned(), join("maha-dot", "chatgpt:b"), json!({}), [Some(ASLEEP), None]),
-        ("an open item anywhere keeps it busy", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), join("maha-dot", "chatgpt:b"), json!({}), [Some(BUSY), None]),
-        ("one asked for over an hour ago is still its next work", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(-31))), join("maha-dot", "chatgpt:b"), json!({}), [Some(BUSY), None]),
+        ("an open item anywhere keeps it busy", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
+        ("one asked for over an hour ago is still its next work", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(-31))), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("one asked for over a day ago and never answered does not", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(-1411))), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("one without a time does not either", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", ""), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("waiting for another item or a date", join("pro100-dot", "chatgpt:a") + &item("first", "lead", "open", "")
             + &item("x", "pro100-dot", "open", r#","after":["first"]"#), join("maha-dot", "chatgpt:b")
             + &item("y", "maha-dot", "open", r#","due":"2030-01-01""#), json!({}), [None, None]),
-        ("so does an active one", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b") + &item("y", "pro100-dot", "active", ""), json!({}), [Some(BUSY), None]),
+        ("so does an active one", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b") + &item("y", "pro100-dot", "active", ""), json!({}), [None, None]),
         ("a closed one does not", join("pro100-dot", "chatgpt:a") + &item("z", "pro100-dot", "done", r#","note":"PR""#), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("the owner took the room", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b"), json!({"pro100-dot": taken_room}), [Some(TAKEN), None]),
         ("an unreadable room holds nothing", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b"), json!({"pro100-dot": {"code":"source_unavailable"}}), [None, None]),
@@ -58,10 +58,10 @@ fn the_letter_asks_first_and_says_how_to_answer_right_after() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "Fix hand_out.rs startable", "{text}");
     assert!(lines[3].starts_with(r#"How to answer: when you start, goal_set {"topic":"plan","me":"pro100-dot","id":"dot-hand-out","state":"active"}"#), "{text}");
-    for part in ["\"done\"", "\"blocked\"", "PR address", "write 'not run' for Rust tests, CI compiles", "ALL check runs of the head", "Work in /srv/p on server-100, through GPT Admin (shell:server-100), and follow", "Failed checks:\nbuild"] {
+    for part in ["\"done\"", "\"blocked\"", "PR address", "with the ordinary command from PATH (`cargo test`)", "ALL check runs of the head", "Work in /srv/p on server-100, through GPT Admin (shell:server-100), and follow", "Failed checks:\nbuild"] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    for part in [WORK_PART, LIST_PART, ANSWER_PART] {
+    for part in [WORK_PART, LIST_PART, ANSWER_PART, "Never compile", "no Rust compiler"] {
         assert!(!text.contains(part), "{part}: {text}");
     }
 }
@@ -73,11 +73,11 @@ fn table_what_the_item_says_about_the_member() {
     let reply = |minute: i64| format!("{{\"from\":\"pro100-dot\",\"text\":\"on it\",\"replyTo\":1,\"at\":\"{}\"}}\n", at(minute));
     let letter = "{\"from\":\"herder-hands-r\",\"text\":\"Fix\",\"to\":[\"pro100-dot\"]}\n".to_owned();
     for (case, file, letters, now, wanted) in [
-        ("just asked", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 19, Step::Wait),
-        ("not taken in 20 minutes", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 20, back("pro100-dot did not take it within 20 minutes.")),
+        ("just asked", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 9, Step::Wait),
+        ("not taken in 10 minutes", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 10, back("pro100-dot did not take it within 10 minutes.")),
         ("an answer to the letter counts as taken", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 54, Step::Wait),
         ("then 90 minutes of nothing", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 100, back("pro100-dot took it, then nothing moved for 90 minutes.")),
-        ("an answer to another letter does not count", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 20, back("pro100-dot did not take it within 20 minutes.")),
+        ("an answer to another letter does not count", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 10, back("pro100-dot did not take it within 10 minutes.")),
         ("active in time", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 49, Step::Wait),
         ("halfway", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 50,
             Step::Remind { text: "Finish a.\nAnswer done or blocked with what stops you.".into() }),
@@ -99,6 +99,31 @@ fn table_what_the_item_says_about_the_member() {
 }
 
 #[test]
+fn the_taken_dot_is_reminded_once_and_then_handed_over_at_ninety() {
+    let late = "The item a went on to another worker; you need not answer it.".to_owned();
+    let reply = |minute: i64| format!("{{\"from\":\"pro100-dot\",\"text\":\"on it\",\"replyTo\":1,\"at\":\"{}\"}}\n", at(minute));
+    let file = item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0)));
+    let letters = fold(&("{\"from\":\"herder-hands-r\",\"text\":\"Fix\",\"to\":[\"pro100-dot\"]}\n".to_owned() + &reply(10)));
+    let channel = fold(&file);
+    let mut reminded = false;
+    let mut reminds = 0;
+    for (case, now, wanted) in [
+        ("the answer took it; 44 of silence still waits", 54, Step::Wait),
+        ("45 of silence: the one reminder", 55, Step::Remind { text: "Finish a.\nAnswer done or blocked with what stops you.".into() }),
+        ("the reminder sent; no second one", 56, Step::Wait),
+        ("56 minutes of silence left; still no second one", 99, Step::Wait),
+        ("90 of silence: handed over once, reminder or not", 100,
+            Step::Back { note: "pro100-dot took it, then nothing moved for 90 minutes.".into(), late: late.clone() }),
+    ] {
+        let given = Given { member: "pro100-dot", given_ms: 0, letter_seq: Some(1), take_ms: TAKE_MS, quiet_ms: QUIET_MS, reminded };
+        let got = step(channel.tasks.get("a"), &letters, &given, now * MIN);
+        if matches!(got, Step::Remind { .. }) { reminds += 1; reminded = true; }
+        assert_eq!(got, wanted, "{case}");
+    }
+    assert_eq!(reminds, 1, "exactly one reminder in the whole timeline");
+}
+
+#[test]
 fn only_a_github_pull_address_is_a_pr() {
     for (text, wanted) in [
         ("PR https://github.com/o/r/pull/3", Some("https://github.com/o/r/pull/3")),
@@ -109,4 +134,18 @@ fn only_a_github_pull_address_is_a_pr() {
     ] {
         assert_eq!(pr(text).as_deref(), wanted, "{text}");
     }
+}
+
+#[test]
+fn a_member_holds_six_items_and_the_least_loaded_counts_its_room() {
+    let dots = ["pro100-dot".to_owned(), "maha-dot".to_owned()];
+    let held = |dot: &str, n: usize| (0..n).map(|i| item(&format!("{dot}-{i}"), dot, "active", "")).collect::<String>();
+    let channels = vec![("p".to_owned(), fold(&(join("pro100-dot", "chatgpt:a") + &join("maha-dot", "chatgpt:b")
+        + &held("pro100-dot", EACH) + &held("maha-dot", EACH - 4))))];
+    let got = seen(&dots, &channels, &Map::new(), 0);
+    assert_eq!(got.iter().map(|seen| (seen.why, seen.held)).collect::<Vec<_>>(), [(Some(BUSY), EACH), (None, EACH - 4)]);
+    assert_eq!(room(&got), 4);
+    assert_eq!(pick(&got).unwrap().id, "maha-dot");
+    let channels = vec![("p".to_owned(), fold(&(join("pro100-dot", "chatgpt:a") + &join("maha-dot", "chatgpt:b") + &held("pro100-dot", 1))))];
+    assert_eq!(pick(&seen(&dots, &channels, &Map::new(), 0)).unwrap().id, "maha-dot", "the one with less to do");
 }

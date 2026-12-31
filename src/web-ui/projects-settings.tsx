@@ -22,6 +22,7 @@ import {
 } from "./launch-policy-settings.js";
 import { conflictingModelEntries, modelMatchesEntry, routeModelViolation } from "../project-model-gate.js";
 import { modelRouteLabel } from "./model-route-label.js";
+import { humanModelName } from "./quota-panel.js";
 import {
   MODEL_STATUS_WORDS,
   MODEL_VERDICT_LABELS,
@@ -271,14 +272,6 @@ const MODEL_PROVIDER_NAMES: Record<string, string> = {
   codex: "Codex",
 };
 
-const MODEL_WORD_NAMES: Record<string, string> = {
-  gpt: "GPT", minimax: "MiniMax", m3: "M3", "m4": "M4", m2: "M2", "m3.1": "M3.1", "m2.5": "M2.5",
-  claude: "Claude", sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", gemini: "Gemini",
-  qwen: "Qwen", glm: "GLM", kimi: "Kimi", deepseek: "DeepSeek", combo: "Combo",
-  flash: "Flash", pro: "Pro", mini: "Mini", nano: "Nano", turbo: "Turbo", sol: "Sol",
-  luna: "Luna", code: "Code", mmcode: "mmcode", codex: "Codex",
-};
-
 /** The name of the provider of a model route: `omniroute` becomes `OmniRoute`. */
 export function humanProviderName(modelId: string): string {
   const provider = modelId.trim().split("/")[0] ?? "";
@@ -288,19 +281,11 @@ export function humanProviderName(modelId: string): string {
   return provider.split(/[-_]+/).filter(Boolean).map((part) => part[0]!.toUpperCase() + part.slice(1)).join(" ");
 }
 
-/** The readable name of a model: `minimax-combo-m3.1` becomes `MiniMax Combo M3.1`. */
-export function humanModelName(modelId: string): string {
-  const trimmed = modelId.trim();
-  if (!trimmed) return "";
-  const parts = trimmed.split("/").filter(Boolean);
-  const tail = parts.length > 1 ? parts.slice(1).join(" / ") : parts[0] ?? trimmed;
-  return tail.split(/[-_\s]+/).filter(Boolean).map((word) => MODEL_WORD_NAMES[word.toLowerCase()] ?? word).join(" ");
-}
-
 /** The route of a model in words: `OmniRoute · MiniMax Combo M3.1`. */
 export function modelRouteTitle(modelId: string): string {
   const provider = humanProviderName(modelId);
-  const model = humanModelName(modelId);
+  const parts = modelId.trim().split("/").filter(Boolean);
+  const model = parts.length ? [...parts.slice(1, -1), humanModelName(parts.at(-1)!)].join(" / ") : "";
   if (provider && model) return `${provider} · ${model}`;
   return provider || model || modelId;
 }

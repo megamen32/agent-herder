@@ -60,7 +60,16 @@ pub(super) fn opencode_observation(
         )),
         None => Ok(None),
     };
+    let opencode_answer_model = match (turn_id, &outcome, final_message) {
+        (Some(_), Ok(Some(_)), Some(message)) => message.model.as_ref().zip(message.completed)
+            .map(|(model, completed)| herder::workflows::OpenCodeAnswerModel {
+                model: model.clone(),
+                completed_ms: completed as u64,
+            }),
+        _ => None,
+    };
     AskObservation {
+        opencode_answer_model,
         native_question: None,
         activity,
         last_assistant,

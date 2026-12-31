@@ -66,28 +66,9 @@ fn given(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// Whether walking up from `start` by the written parents reaches `key`.
-fn reaches(channel: &Channel, start: &Task, key: &str) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut next = Some(start);
-    while let Some(task) = next {
-        let at = task_key(&task.id);
-        if at == key {
-            return true;
-        }
-        if !seen.insert(at) {
-            return false;
-        }
-        next = given(&task.parent).and_then(|id| named(channel, id));
-    }
-    false
-}
-
 /// The item it serves: a known one that does not serve it back.
 pub fn parent_of<'a>(channel: &'a Channel, task: &Task) -> Option<&'a Task> {
-    let parent = named(channel, given(&task.parent)?)?;
-    if parent.parent.is_none() { return Some(parent); }
-    (!reaches(channel, parent, &task_key(&task.id))).then_some(parent)
+    work_graph::parent_of(channel, task)
 }
 
 /// The goal of another topic that a goal names as `parent` (`topic/id`). It
@@ -103,14 +84,7 @@ pub fn above_topic(task: &Task) -> Option<(&str, &str)> {
 
 /// The items above it, the root first.
 pub fn path<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let mut up = Vec::new();
-    let mut next = parent_of(channel, task);
-    while let Some(parent) = next {
-        up.push(parent);
-        next = parent_of(channel, parent);
-    }
-    up.reverse();
-    up
+    work_graph::path(channel, task)
 }
 
 /// Maintain the reverse links on replay, including moves and cleared parents.
@@ -135,20 +109,12 @@ pub(in crate::application::coordination) fn record(channel: &mut Channel, key: S
 
 /// The items right under it, open or closed.
 pub fn children<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let key = task_key(&task.id);
-    channel.children.get(&key).into_iter().flatten().filter_map(|id| channel.tasks.get(id))
-        .filter(|child| parent_of(channel, child).is_some()).collect()
+    work_graph::children(channel, &task.id)
 }
 
 /// Everything under it, at any depth.
 pub(super) fn below<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let mut all = Vec::new();
-    let mut next = children(channel, task);
-    while let Some(child) = next.pop() {
-        next.extend(children(channel, child));
-        all.push(child);
-    }
-    all
+    work_graph::below(channel, &task.id)
 }
 
 /// A branch is planned, never handed out as work.
@@ -185,12 +151,17 @@ fn ms(at: &Option<String>) -> Option<i64> {
 /// Whether an open item right under a branch is stuck, and whether it is a
 /// branch that needs a decision of its own.
 fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, bool) {
+    // A blocked item already has a reviewer (or a question on the
+    // board). Do not start a parallel planner for the same blockage.
+    if child.goal.state == GoalState::Blocked {
+        return (false, false);
+    }
     if branch(channel, child) {
         let need = need(channel, child, now_ms);
         return (need == Need::Owner, matches!(need, Need::Decide { .. }));
     }
     // The same as `leaf(..)` without reading the others.
-    let waits = child.needs_owner || super::remind::come(child, now_ms) || child.goal.state == GoalState::Blocked;
+    let waits = child.needs_owner || super::remind::come(child, now_ms);
     let look = child.goal.state == GoalState::Open && look_at(child).is_some_and(|at| at <= now_ms);
     (waits, look && !waits)
 }
@@ -241,7 +212,8 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     } else {
         None
     };
-    let quiet = own.max(last_below).is_some_and(|at| now_ms - at >= QUIET_MS);
+    let quiet = !open.iter().any(|child| child.goal.state == GoalState::Blocked)
+        && own.max(last_below).is_some_and(|at| now_ms - at >= QUIET_MS);
     match reason {
         Some(reason) if !decided => Need::Decide { reason },
         _ if quiet && !deciding => Need::Decide { reason: QUIET },

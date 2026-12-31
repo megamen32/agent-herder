@@ -169,6 +169,7 @@ struct OwnerIsolation {
     waiters: Arc<Semaphore>,
     create_preflights: Arc<Semaphore>,
     registry_reads: Arc<Semaphore>,
+    coordination_reads: Arc<Semaphore>,
     workflow_saves: Arc<Semaphore>,
     workflow_controls: Arc<Semaphore>,
     stop_holds: Arc<Semaphore>,
@@ -182,6 +183,8 @@ pub const MAX_OWNER_REQUEST_LIMIT: usize = super::limits::MAX_CONFIGURED_LIMIT;
 pub(crate) struct CreateAdmission {
     isolation: Arc<OwnerIsolation>,
     node_slots: Option<Arc<Semaphore>>,
+    /// Set for a read: the share of the node slots that reads may hold.
+    read_slots: Option<Arc<Semaphore>>,
     label: AdmissionLabel,
 }
 
@@ -192,7 +195,8 @@ struct AdmissionLabel {
     method: String,
 }
 
-type Permits = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+/// Owner slot, node slot, and for a read its share of the node slots.
+type Permits = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>);
 
 pub(crate) struct ActiveRequest {
     isolation: Arc<OwnerIsolation>,
@@ -242,6 +246,7 @@ pub struct NativeServer {
     application: Option<Arc<dyn ApplicationPort>>,
     isolation: Option<Arc<OwnerIsolation>>,
     node_slots: Option<Arc<tokio::sync::Semaphore>>,
+    node_read_slots: Option<Arc<tokio::sync::Semaphore>>,
     node_list_slots: Option<Arc<tokio::sync::Semaphore>>,
     create_queue_app: Option<Arc<dyn ApplicationPort>>,
     owner_label: Option<Arc<str>>,
@@ -265,6 +270,7 @@ impl Default for NativeServer {
             application: None,
             isolation: None,
             node_slots: None,
+            node_read_slots: None,
             node_list_slots: None,
             create_queue_app: None,
             owner_label: None,

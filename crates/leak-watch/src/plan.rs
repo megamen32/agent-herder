@@ -77,6 +77,12 @@ pub fn excluded<'a>(kept: Vec<&'a str>, replaced: Vec<&'a str>, gone: &BTreeSet<
     kept.into_iter().chain(replaced.into_iter().filter(|t| !gone.contains(t))).collect()
 }
 
+/// Input of `git update-ref --stdin` that turns the tips a cache holds into the tips checked now.
+pub fn reference_changes(folder: &str, held: &BTreeSet<String>, now: &BTreeSet<String>) -> String {
+    let made = now.difference(held).map(|tip| format!("create {folder}/{tip} {tip}\n"));
+    made.chain(held.difference(now).map(|tip| format!("delete {folder}/{tip}\n"))).collect()
+}
+
 /// `git rev-list --objects-edge-aggressive --missing=print`: objects with their path, and objects still to download.
 /// Lines with `-` are commits that were already checked.
 pub fn objects(rev_list: &str) -> (Vec<(String, String)>, Vec<String>) {
@@ -126,6 +132,18 @@ mod tests {
         assert_eq!((&kept, &replaced), (&vec!["a"], &vec!["b", "c"]));
         for (gone, left) in [(vec![], vec!["a", "b", "c"]), (vec!["b"], vec!["a", "c"]), (vec!["b", "c"], vec!["a"])] {
             assert_eq!(excluded(kept.clone(), replaced.clone(), &gone.into_iter().collect()), left);
+        }
+    }
+
+    #[test]
+    fn a_cache_refers_to_the_tips_checked_last() {
+        let set = |ids: &[&str]| ids.iter().map(|t| t.to_string()).collect::<BTreeSet<_>>();
+        for (held, now, input) in [
+            (set(&[]), set(&["a", "b"]), "create r/a a\ncreate r/b b\n"),
+            (set(&["a", "b"]), set(&["b", "c"]), "create r/c c\ndelete r/a\n"),
+            (set(&["a"]), set(&["a"]), ""),
+        ] {
+            assert_eq!(reference_changes("r", &held, &now), input);
         }
     }
 

@@ -110,7 +110,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "human_request_create",
         tool: "human_request",
         action: Some("create"),
-        description: "Create a durable request for a human answer.",
+        description: "Create a durable request for a human answer. Need the owner's choice: ask with this tool in plain Russian, with options (up to six, the advised one first). A worker of a hand-out asks its lead, not the owner.",
         read_only: false,
     },
     Flat {
@@ -166,7 +166,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_list",
         tool: "mailbox_list",
         action: None,
-        description: "List shared mailbox topics with member counts (ids come from mailbox_read), last letter time and unread counts for me; roles show who the coordinator of each project is, its term and the letters waiting for it.",
+        description: "List shared mailbox topics with member counts (ids come from mailbox_read), last letter time, unread counts for me and the current coordinator; use mailbox_read with help:true for the full roster.",
         read_only: true,
     },
     Flat {
@@ -187,7 +187,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_set",
         tool: "goal_set",
         action: None,
-        description: "Personal goal: me, topic (or cwd), text, check, todos at start/on change. Updates only supplied fields; todos replaces the list, new text starts a new goal; no wake. Shared item: me, topic, state open, text, check and area (notifies its member); whenever filing an item include title (plain Russian, one line, up to 80 characters for the owner); add due for later. Take id/state active; finish state done + proof in note. Wait via follow:true on an item (or new one with assignee); closing wakes registered followers. Hand-out: goal_list first; size S/M/L, after dependencies. Final item: no size, assignee=me, follow:true, check wake.on. Plan tree: parent, level goal/direction, lead, measure (docs/goal-tree.md). Read skill://via-herder/SKILL.md.",
+        description: "Personal: new text adds a goal; goalId selects one to update or close. Updates only supplied fields; todos replaces the list. Shared: use id; file with state open and a one-line Russian title (80 chars max). Take with state active, finish with state done and proof in note. Use due for later, follow:true for a wake on close. See skill://via-herder/SKILL.md and docs/goal-tree.md.",
         read_only: false,
     },
     Flat {

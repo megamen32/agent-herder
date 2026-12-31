@@ -17,6 +17,7 @@ use std::{
     process::Command,
 };
 
+mod provider_rows;
 mod worktrees;
 pub(crate) use worktrees::decode_worktree_path;
 use worktrees::worktrees;
@@ -61,7 +62,12 @@ fn rows(models: &WorkerModels, provider: &str, base: &Value) -> io::Result<Vec<(
     if current.values().any(|row| !row.is_object()) {
         return Err(invalid());
     }
-    let accounts: Vec<_> = models.accounts.iter().filter_map(|(alias, map)| Some((alias.as_str(), map.get(provider)?.as_str()))).collect();
+    let accounts: Vec<_> = models.accounts.iter().filter_map(|(alias, map)| {
+        map.get(provider)
+            .filter(|_| models.account_providers.get(alias).and_then(|providers| providers.get(provider))
+                .is_none_or(|target| target == provider))
+            .map(|prefix| (alias.as_str(), prefix.as_str()))
+    }).collect();
     let aliases: Vec<_> = accounts.iter().map(|(alias, _)| *alias).collect();
     let owners: Vec<_> = accounts.iter().map(|(_, prefix)| *prefix).chain(["main"]).collect();
     let usual = pick::plain(models, provider);
@@ -95,9 +101,11 @@ fn rows(models: &WorkerModels, provider: &str, base: &Value) -> io::Result<Vec<(
 /// What the settings of a project add: rows of accounts it does not take are
 /// switched off, and if the usual model is one of them, the same model on an
 /// account it takes stands in.
-fn hidden(models: &WorkerModels, topic: &str, config: &Value) -> Option<Value> {
-    let served: BTreeSet<_> = models.accounts.values().flat_map(|map| map.keys()).collect();
-    let refused = |model: &str| allowed::refused_model(models, topic, model);
+fn hidden(models: &WorkerModels, topics: &[String], config: &Value) -> Option<Value> {
+    let served: BTreeSet<_> = models.accounts.values().flat_map(|map| map.keys())
+        .chain(models.account_providers.values().flat_map(|map| map.values()))
+        .collect();
+    let refused = |model: &str| topics.iter().any(|topic| allowed::refused_model(models, topic, model));
     let mut tree = json!({});
     for provider in served {
         let keys = config["providers"][provider]["models"].as_object().into_iter().flat_map(|rows| rows.keys());
@@ -301,7 +309,8 @@ fn providers(global: &Path, models: &WorkerModels, problems: &mut Vec<String>) -
     let plain = |s: &String| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     for (alias, map) in &models.accounts {
         for (provider, _) in map.iter().filter(|(provider, prefix)| {
-            ![alias, provider, prefix].into_iter().all(plain) || !config["providers"][provider.as_str()]["models"].is_object()
+            let target = models.account_providers.get(alias).and_then(|map| map.get(*provider)).unwrap_or(provider);
+            ![alias, provider, prefix, target].into_iter().all(plain) || !config["providers"][target.as_str()]["models"].is_object()
         }) {
             problems.push(format!("{alias}: провайдер {provider} не настроен"));
         }
@@ -320,12 +329,46 @@ fn providers(global: &Path, models: &WorkerModels, problems: &mut Vec<String>) -
             }
         }
     }
+    let explicit: BTreeSet<_> = models.account_providers.values().flat_map(|map| map.iter())
+        .filter_map(|(logical, target)| (logical != target).then_some((logical.as_str(), target.as_str())))
+        .collect();
+    for (logical, provider) in explicit {
+        let Some(target) = providers.object_value(provider).and_then(|provider| provider.object_value("models")) else {
+            problems.push(format!("{logical}: провайдер {provider} не настроен"));
+            continue;
+        };
+        for (key, row) in provider_rows::rows(models, logical, provider, &config["providers"][provider])? {
+            match row {
+                Some(row) => put(&target, &key, &row),
+                None => target.get(&key).into_iter().for_each(|prop| prop.remove()),
+            }
+        }
+    }
     if replace(global, Some(&text), &root.to_string()).is_err() {
         problems.push("Не удалось записать общие настройки OpenCode".into());
     }
     root.to_serde_value().ok_or_else(invalid)
 }
+/// The folders to look after, each with all projects whose rules hold there:
+/// those of the projects, then all others people open in OpenCode.
+fn places(models: &WorkerModels, known: &Value, folders: &[String], paths: impl Fn(&str) -> Vec<PathBuf>) -> Vec<(Vec<String>, Option<String>)> {
+    let own: Vec<_> = models.projects.iter().map(|(topic, project)| {
+        let folder = project.folder.as_deref().or_else(|| known[topic]["folder"].as_str());
+        let others = folder.map(|folder| allowed::owners(models, &paths(folder))).unwrap_or_default();
+        let topics = [topic.clone()].into_iter().chain(others.into_iter().filter(|other| other != topic));
+        (topics.collect(), folder.map(str::to_owned))
+    }).collect();
+    let others: Vec<_> = folders.iter()
+        .filter(|folder| !own.iter().any(|(_, known): &(Vec<String>, _)| known.as_ref() == Some(*folder)))
+        .map(|folder| (allowed::owners(models, &paths(folder)), Some(folder.clone())))
+        .collect();
+    [own, others].concat()
+}
+#[cfg(test)]
 fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Option<String> {
+    sync_folders(global, models, known, &[])
+}
+fn sync_folders(global: &Path, models: &WorkerModels, known: &Value, folders: &[String]) -> Option<String> {
     if models.accounts.is_empty() {
         return None;
     }
@@ -335,15 +378,11 @@ fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Option<String> {
         problems.push("Не удалось прочитать общие настройки OpenCode".into());
         return Some(problems.join("; "));
     };
-    for (topic, project) in &models.projects {
-        let pin = hidden(models, topic, &config);
+    for (topics, folder) in &places(models, known, folders, allowed::paths) {
+        let topic = topics.join(", ");
+        let pin = hidden(models, topics, &config);
         let pin = pin.as_ref();
-        let folder = project
-            .folder
-            .as_deref()
-            .or_else(|| known[topic]["folder"].as_str())
-            .map(Path::new);
-        let Some(folder) = folder.filter(|p| p.is_dir()) else {
+        let Some(folder) = folder.as_deref().map(Path::new).filter(|p| p.is_dir()) else {
             if pin.is_some() {
                 problems.push(format!("{topic}: папка проекта не найдена"));
             }
@@ -443,10 +482,11 @@ fn update(store: &ChannelStore, models: &WorkerModels) -> Option<String> {
     }
     let global =
         path("OPENCODE_CONFIG_DIR", ".config/opencode", "opencode.jsonc").unwrap_or_default();
-    sync(
+    sync_folders(
         &global,
         models,
         &known_projects(store, models).unwrap_or_default(),
+        &super::unfinished::project_folders(),
     )
 }
 pub fn initialize(store: &ChannelStore) -> io::Result<()> {
@@ -542,11 +582,27 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_a_project_and_its_worktrees_follow_its_rule() {
+        let mut models = two("app", Path::new("/w/app"), json!({"exceptAccounts":["x/b"],"parts":["tools","lib"]}));
+        models.projects.insert("free".into(), Project::default());
+        // `lib` is a project of its own and a part of `app`: both rules hold.
+        models.projects.insert("lib".into(), Project { folder: Some("/w/lib".into()), except_accounts: vec!["x/c".into()], ..Project::default() });
+        let folders = ["/w/app", "/w/tools", "/trees/fix", "/w/other"].map(str::to_owned);
+        let paths = |folder: &str| if folder == "/trees/fix" { vec!["/w/app".into()] } else { vec![folder.into()] };
+        let found = places(&models, &json!({"free":{"folder":"/w/free"}}), &folders, paths);
+        let at = |topics: &[&str], folder: &str| (topics.iter().map(|topic| topic.to_string()).collect::<Vec<_>>(), Some(folder.to_owned()));
+        assert_eq!(found, [at(&["app"], "/w/app"), at(&["free"], "/w/free"), at(&["lib", "app"], "/w/lib"),
+            at(&["app"], "/w/tools"), at(&["app"], "/trees/fix"), at(&[], "/w/other")]);
+        let config = json!({"providers":{"p":{"models":{"g":{},"b/g":{}}}}});
+        assert_eq!(hidden(&models, &["lib".into(), "app".into()], &config), hidden(&models, &["app".into()], &config));
+    }
+
+    #[test]
     fn a_refused_default_model_moves_to_an_account_the_project_takes() {
         for (usual, refused, expected) in [("p/b/g", "x/b", json!("p/g")), ("p/g", "x/a", json!("p/b/g")), ("p/g", "x/b", json!(null)), ("q/g", "x/a", json!(null))] {
             let models = two("app", Path::new("/w"), json!({"exceptAccounts":[refused]}));
             let config = json!({"model":usual,"providers":{"p":{"models":{"g":{},"b/g":{}}}}});
-            assert_eq!(hidden(&models, "app", &config).unwrap()["model"], expected, "{usual} {refused}");
+            assert_eq!(hidden(&models, &["app".into()], &config).unwrap()["model"], expected, "{usual} {refused}");
         }
     }
 

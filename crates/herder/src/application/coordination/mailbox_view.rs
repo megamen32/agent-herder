@@ -2,7 +2,7 @@
 //! in, the letters out. Reports and logs that do not call for the reader are
 //! counted in one line instead of being shown.
 
-use super::channel::{Channel, Post, Tag, calls_for, decide_read, events_after, unread_for};
+use super::channel::{Channel, Member, Post, Tag, calls_for, decide_read, events_after, unread_for};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -108,6 +108,20 @@ fn letter_json(post: &Post) -> Value {
     letter
 }
 
+/// Keeps only participants whose mailbox has a live herder session. The rest
+/// remain available as a count; `help:true` is the explicit full-roster path.
+pub fn compact_members<'a>(members: impl IntoIterator<Item = &'a Member>) -> Value {
+    let mut live = Vec::new();
+    let mut total = 0;
+    for member in members {
+        total += 1;
+        if member.session.as_deref().is_some_and(|session| !session.is_empty()) {
+            live.push(member.from.clone());
+        }
+    }
+    json!({"live": live, "other": total - live.len()})
+}
+
 /// Letters after `cursor`, else the unread ones for `me`, else the newest
 /// ones. Paged reads go oldest first, so a long backlog is never marked read
 /// before it was shown.
@@ -178,10 +192,16 @@ fn read_mark(channel: &Channel, me: &str) -> u64 {
 pub fn read_line(channel: &Channel, ask: Ask<'_>, view: &Value, now_ms: i64, at: &str) -> Option<String> {
     let me = ask.me?;
     let concerns = |post: &Post| post.to.is_empty() || calls_for(channel, post, me);
+    let page_start = view["posts"].as_array()
+        .and_then(|posts| posts.first())
+        .and_then(|post| post["seq"].as_u64());
+    let skipped_unread = ask.newest && page_start.is_some_and(|first| {
+        unread_for(channel, me, now_ms).into_iter().any(|post| post.seq < first && concerns(post))
+    });
     let jumped = ask.cursor.is_some_and(|cursor| {
         unread_for(channel, me, now_ms).into_iter().any(|post| post.seq <= cursor && concerns(post))
     });
-    if jumped || !ask.tags.is_empty() {
+    if jumped || skipped_unread || !ask.tags.is_empty() {
         return None;
     }
     decide_read(channel, me, view["cursor"].as_u64(), at)
