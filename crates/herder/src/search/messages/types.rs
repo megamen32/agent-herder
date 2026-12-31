@@ -31,8 +31,8 @@ impl IndexUpdate {
     }
 }
 
-pub(crate) const COMPLETE_REVISION: &str = "messages:v2:complete:";
-pub(super) const PARTIAL_REVISION: &str = "messages:v2:partial:";
+pub(crate) const COMPLETE_REVISION: &str = "messages:v3:complete:";
+pub(super) const PARTIAL_REVISION: &str = "messages:v3:partial:";
 pub(super) const OPAQUE_REVISION: &str = "opaque:v1:";
 pub(crate) const QUERY_LIMIT_CODE: &str = "search_query_limit_exceeded";
 

@@ -1,6 +1,13 @@
 use super::{OwnerProfile, ScopedAuthority};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdapterStartup {
+    Ready,
+    NotInstalled,
+    NeedsConfiguration,
+}
+
 #[derive(Clone)]
 pub struct OpenedOwner {
     pub authority: ScopedAuthority,
@@ -11,6 +18,8 @@ pub struct OpenedOwner {
     pub generation: String,
     pub(crate) profile_path: Option<PathBuf>,
     pub(crate) owner_host_exec: bool,
+    pub(crate) adapter_startup: Option<AdapterStartup>,
+    pub(crate) local_cabinet: bool,
     pub codex_http_start: Option<herder::application::adapter_lease::Journal>,
     /// Fingerprint of the profile file as it was read (see owner_refresh::fingerprint).
     pub fingerprint: Option<String>,
@@ -34,9 +43,15 @@ impl OpenedOwner {
             generation,
             profile_path: None,
             owner_host_exec: false,
+            adapter_startup: None,
+            local_cabinet: false,
             codex_http_start: None,
             fingerprint: None,
         }
+    }
+
+    pub(crate) fn adapter_offline_at_launch(&self) -> bool {
+        matches!(self.adapter_startup, Some(AdapterStartup::NotInstalled | AdapterStartup::NeedsConfiguration))
     }
 
     pub(super) fn with_fingerprint(mut self, fingerprint: Option<String>) -> Self {

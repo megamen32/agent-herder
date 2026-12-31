@@ -78,10 +78,10 @@ async function getJson<T>(path: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-/** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). */
-export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null };
+/** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). `endAt`: the reset the mark counts to when a held free reset comes before the provider's one; `note`: why one is left to burn. */
+export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null; endAt?: number | null; note?: string | null };
 export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
-export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[] };
+export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; left?: Array<{ model: string; tokens: number }> };
 type Band = { low: number; high: number };
 type ModelRate = {
   model: string; level: "good" | "rough" | "none"; estimated: boolean; accuracy: string; steps: number;
@@ -89,7 +89,7 @@ type ModelRate = {
   ratioTo?: string | null; ratio?: number | null; ratioInterval?: Band | null;
 };
 /** One subscription of crates/herder/src/application/limit_rates.rs. `timeline`: pieces of [time, percent], cut at each reset. */
-export type AccountRates = { account: string; title: string; steps: number; days: number; outsideUse: number; models: ModelRate[]; timeline?: Array<Array<[number, number]>> };
+export type AccountRates = { account: string; accountId?: string; title: string; steps: number; days: number; outsideUse: number; models: ModelRate[]; timeline?: Array<Array<[number, number]>> };
 /** The answer of /api/settings/worker-models/subscriptions (application/coordination/limit_board.rs). */
 export type LimitBoard = { headline: string; subscriptions: Subscription[]; modelRates?: AccountRates[]; checkedAt?: string | null };
 
@@ -110,6 +110,21 @@ const share = (value: number) => Math.min(100, Math.max(0, value));
 
 const numberRu = (value: number, digits = 1) => value.toLocaleString("ru-RU", { maximumFractionDigits: digits });
 const tokensShort = (value: number) => value >= 1e9 ? `${numberRu(value / 1e9)} млрд` : `${numberRu(value / 1e6, value < 1e7 ? 1 : 0)} млн`;
+const leftRows = (s: Subscription) => s.known && Array.isArray(s.left) ? s.left.filter(row => row && typeof row.model === "string" && !!row.model.trim() && Number.isFinite(row.tokens) && row.tokens >= 0) : [];
+export const leftScale = (subs: readonly Subscription[]) => subs.flatMap(leftRows).reduce((max, row) => Math.max(max, row.tokens), 0) || 1;
+const leftCount = (tokens: number, compact = true) => tokens > 0 && tokens < 1 ? "< 1 токена" : `${compact && tokens >= 1e6 ? tokensShort(tokens) : numberRu(tokens, 0)} токенов`;
+const leftDetails = "Оценка по прошлому расходу недельного лимита; не учитывает окно 5 ч.";
+export function LimitTokensLeft({ sub, scale }: { sub: Subscription; scale: number }) {
+  const rows = leftRows(sub);
+  if (!rows.length) return sub.known ? <div className="limit-left-unknown" title={leftDetails}>Нет оценки остатка токенов</div> : null;
+  return <div className="limit-left" title={leftDetails}>
+    <small>Примерно осталось до сброса недели</small>
+    {rows.map(({ model, tokens }) => <div key={model} className="limit-left-row">
+      <div className="limit-left-label"><span>{humanModelName(model)}</span><b>{leftCount(tokens)}</b></div>
+      <div className="limit-left-track" role="img" aria-label={`${humanModelName(model)}: примерно ${leftCount(tokens, false)}; ${leftDetails}`}><div className="limit-left-fill" style={{ width: `${share(tokens / scale * 100)}%` }} /></div>
+    </div>)}
+  </div>;
+}
 const span = (band: Band | null | undefined, unit = "") => band ? ` (от ${unit}${numberRu(band.low)} до ${unit}${numberRu(band.high)})` : "";
 const DAY = 86_400_000;
 
@@ -137,29 +152,32 @@ export function RateTimeline({ pieces, title }: { pieces: Array<Array<[number, n
   </figure>;
 }
 
-export function ModelLimitSection({ accounts }: { accounts?: AccountRates[] }) {
-  const shown = accounts?.filter(account => account.models?.length) ?? [];
-  if (!shown.length) return null;
+function RateDetails({ account }: { account: AccountRates }) {
+  const known = account.models.filter(rate => rate.level !== "none" && rate.tokensPerPercent);
+  const unknown = account.models.filter(rate => !known.includes(rate));
+  return <details className="qp-rate-details"><summary>Подробности</summary>
+    {known.map(rate => <div className="qp-model-limit-row" key={rate.model}>
+      <div className="row-top"><span>{humanModelName(rate.model)}</span><span className="qp-muted">{rate.accuracy}</span></div>
+      <p>1 % недели = {tokensShort(rate.tokensPerPercent ?? 0)} токенов{rate.ratio && rate.ratioTo ? <>. За те же токены берёт в {numberRu(rate.ratio)} раза больше, чем {humanModelName(rate.ratioTo)}</> : null}</p>
+      <p>1 % недели = ${numberRu(rate.dollarsPerPercent ?? 0)} по ценам API{span(rate.dollarsPerPercentInterval, "$")}{rate.ratio ? `, отношение ${numberRu(rate.ratio)}${span(rate.ratioInterval)}` : ""}.</p>
+    </div>)}
+    {unknown.length > 0 && <p className="qp-muted">{known.length ? "Мало данных: " : "Данных пока мало: "}{unknown.map(rate => humanModelName(rate.model)).join(", ")}.</p>}
+    {account.outsideUse >= 0.05 && <p className="qp-muted">Часть лимита тратится мимо пастуха (около {Math.round(account.outsideUse * 100)} %), поэтому цифры примерные.</p>}
+    <p>Посчитано по {account.steps} изменениям процента за {account.days} дней. У каждого запроса записана его модель, поэтому параллельные чаты счёту не мешают.{known.some(rate => rate.estimated) ? " «По цене» значит, что сама модель не измерена и взята общая цифра аккаунта." : ""}</p>
+    <RateTimeline pieces={account.timeline ?? []} title={account.title} />
+  </details>;
+}
+export function ModelLimitSection({ accounts, subscriptions = [] }: { accounts?: AccountRates[]; subscriptions?: Subscription[] }) {
+  const shown = accounts?.filter(account => account.models?.length) ?? [], subs = subscriptions.filter(sub => sub.known), scale = leftScale(subs);
+  const attached = (a: AccountRates) => !!a.accountId && shown.filter(r => r.accountId === a.accountId).length === 1 && subscriptions.filter(s => s.accountId === a.accountId).length === 1 && subs.some(s => s.accountId === a.accountId);
+  if (!shown.length && !subs.length) return null;
   return <div className="qp-model-limits">
-    <h2 className="section-title">Сколько лимита берёт модель</h2>
-    {shown.map(account => {
-      const known = account.models.filter(rate => rate.level !== "none" && rate.tokensPerPercent);
-      const unknown = account.models.filter(rate => !known.includes(rate));
-      return <div className="qp-model-limit-account" key={account.account}>
-        <strong>{account.title}</strong>
-        {known.map(rate => <div className="qp-model-limit-row" key={rate.model}>
-          <div className="row-top"><span>{humanModelName(rate.model)}</span><span className="qp-muted">{rate.accuracy}</span></div>
-          <p>1 % недели = {tokensShort(rate.tokensPerPercent ?? 0)} токенов{rate.ratio && rate.ratioTo ? <>. За те же токены берёт в {numberRu(rate.ratio)} раза больше, чем {humanModelName(rate.ratioTo)}</> : null}</p>
-        </div>)}
-        {unknown.length > 0 && <p className="qp-muted">{known.length ? "Мало данных: " : "Данных пока мало: "}{unknown.map(rate => humanModelName(rate.model)).join(", ")}.</p>}
-        {account.outsideUse >= 0.05 && <p className="qp-muted">Часть лимита тратится мимо пастуха (около {Math.round(account.outsideUse * 100)} %), поэтому цифры примерные.</p>}
-        <details className="qp-rate-details"><summary>Подробности</summary>
-          {known.map(rate => <p key={rate.model}>{humanModelName(rate.model)}: 1 % недели = ${numberRu(rate.dollarsPerPercent ?? 0)} по ценам API{span(rate.dollarsPerPercentInterval, "$")}{rate.ratio ? `, отношение ${numberRu(rate.ratio)}${span(rate.ratioInterval)}` : ""}.</p>)}
-          <p>Посчитано по {account.steps} изменениям процента за {account.days} дней. У каждого запроса записана его модель, поэтому параллельные чаты счёту не мешают.{known.some(rate => rate.estimated) ? " «По цене» значит, что сама модель не измерена и взята общая цифра аккаунта." : ""}</p>
-          <RateTimeline pieces={account.timeline ?? []} title={account.title} />
-        </details>
-      </div>;
+    <h2 className="section-title">Остаток токенов по моделям</h2>
+    {subs.map(sub => {
+      const details = shown.find(a => a.accountId === sub.accountId && attached(a));
+      return <div className="qp-model-limit-account" key={sub.id}><strong>{subscriptionName(sub)}</strong><LimitTokensLeft sub={sub} scale={scale} />{details && <RateDetails account={details} />}</div>;
     })}
+    {shown.filter(a => !attached(a)).map(a => <div className="qp-model-limit-account" key={a.account}><strong>{a.title}</strong><RateDetails account={a} /></div>)}
   </div>;
 }
 
@@ -174,7 +192,8 @@ export function LimitBar({ window: w, now = new Date() }: { window: LimitWindow;
       {passed != null && <span className="limit-bar-mark" role="img" aria-label={w.aria || w.caption || `Прошло ${Math.round(passed)} % периода`} style={{ left: `${passed}%` }} />}
     </div>
     {passed != null && w.caption && <small className="limit-bar-caption" aria-hidden="true" style={{ marginLeft: `${passed}%`, transform: `translateX(-${passed}%)` }}>{w.caption}</small>}
-    {w.resetAt ? <small className="limit-bar-reset">{resetText(w.resetAt, now)}</small> : null}
+    {w.note ? <small className="limit-bar-reset">{w.note}</small> : null}
+    {(w.endAt ?? w.resetAt) ? <small className="limit-bar-reset">{resetText(w.endAt ?? w.resetAt ?? 0, now)}</small> : null}
   </div>;
 }
 
@@ -210,14 +229,16 @@ export function peekPlace(anchor: Box, size: Size, view: Size, side: "right" | "
 export function LimitPeekBody({ board, accounts = [], now = new Date() }: { board?: LimitBoard | null; accounts?: readonly AccountName[]; now?: Date }) {
   if (board === undefined) return <p role="status">Читаю лимиты…</p>;
   if (!board) return <p>Лимиты сейчас не прочитать.</p>;
+  const scale = leftScale(board.subscriptions);
   return <>{board.subscriptions.map(sub => <div className="limit-peek-sub" key={sub.id}>
     <div className="limit-peek-name"><strong>{subscriptionName(sub)}</strong><small>{accountMail(accounts, sub.accountId)}</small></div>
     {sub.windows.length ? sub.windows.map(w => <div className={`limit-peek-row tone-${w.tone ?? "neutral"}`} key={w.name}>
       <span>{w.name}</span>
       <div className="limit-bar-track"><div className="limit-bar-fill" style={{ width: `${share(w.usedPercent)}%` }} />{w.passedPercent != null && <span className="limit-bar-mark" style={{ left: `${share(w.passedPercent)}%` }} />}</div>
       <b>{Math.round(w.usedPercent)} %</b>
-      <small>{w.resetAt ? peekReset(w.resetAt, now) : ""}</small>
+      <small>{(w.endAt ?? w.resetAt) ? peekReset(w.endAt ?? w.resetAt ?? 0, now) : ""}</small>
     </div>) : <small>{sub.reason ?? "Остаток неизвестен"}</small>}
+    <LimitTokensLeft sub={sub} scale={scale} />
   </div>)}
   <small className="limit-peek-legend">Черта на полоске: сколько времени уже прошло.</small></>;
 }
@@ -312,7 +333,7 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
           <AccountOwner account={accounts.find(account => account.id === s.accountId)} onSaved={() => setSaved(count => count + 1)} />
           {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
         </div>)}
-        <ModelLimitSection accounts={board.modelRates} />
+        <ModelLimitSection accounts={board.modelRates} subscriptions={board.subscriptions} />
       </>}
   </section>;
 }

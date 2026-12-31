@@ -129,7 +129,7 @@ fn only_news_is_told() {
         (json!({"from":"fixer","id":"e","todos":[{"text":"x"}]}), vec![], ""),
         (json!({"from":"fixer","id":"e","state":"active"}), vec![], ""),
         (json!({"from":"fixer","id":"e","note":"half"}), both(), "not over yet"),
-        (json!({"from":"fixer","id":"e","state":"blocked","note":"no disk"}), both(), "stuck"),
+        (json!({"from":"fixer","id":"e","state":"blocked","note":"no disk"}), vec![], ""),
         (json!({"from":"fixer","id":"e","state":"cancelled"}), both(), "may not have happened"),
         (json!({"from":"fixer","id":"e","state":"done","note":"ok"}), both(), "is over"),
         (json!({"from":"b","id":"e","state":"done","note":"saw it"}), vec!["waits".into()], "is over"),
