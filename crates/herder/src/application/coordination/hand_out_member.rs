@@ -84,10 +84,12 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
 
 const HOW: &str = "How to answer: when you start,";
 
-/// The letter that hands a member its next piece of work. It never waits: the
-/// model that judges letters read 19 of 42 as "nobody is blocked" on 31.12.
-pub fn asks_for_work(post: &Post) -> bool {
-    post.from.starts_with("herder-hands-") && post.text.contains(HOW)
+const STOP: &str = " went on to another worker; stop working on it now.";
+
+/// Offers and stop notices from hand-out cannot wait for the letter judge.
+pub fn needs_immediate_delivery(post: &Post) -> bool {
+    post.from.starts_with("herder-hands-")
+        && (post.text.contains(HOW) || (post.text.starts_with("The item ") && post.text.ends_with(STOP)))
 }
 
 /// The one letter: the request first, how to answer right after it, then
@@ -142,21 +144,22 @@ fn pr(text: &str) -> Option<String> {
 }
 
 /// Pure: what the item and the member's answers to the letter say now.
-/// `active` or any answer to the letter counts as taken.
+/// A claim (including a legacy open self-assignment) or a reply counts as taken.
 pub fn step(task: Option<&Task>, letters: &Channel, given: &Given<'_>, now_ms: i64) -> Step {
     let member = given.member;
     let Some(task) = task.filter(|task| task.assignee.as_deref() == Some(member)) else { return Step::Gone };
     let said = task.goal.note.clone().unwrap_or_default();
-    let late = format!("The item {} went on to another worker; you need not answer it.", task.id);
+    let late = format!("The item {}{STOP}", task.id);
     let back = |note: String| Step::Back { note, late: late.clone() };
     let replies = letters.posts.iter().filter(|post| post.from == member && given.letter_seq.is_some() && post.reply_to == given.letter_seq);
     let answered = replies.filter_map(|post| super::channel::parse_due(post.at.as_deref()?)).max();
     match task.goal.state {
         GoalState::Done => Step::Done { pr: pr(&said), note: said },
         GoalState::Blocked | GoalState::Cancelled => back(format!("{member} could not do it: {said}")),
-        // An assignee plus an open state is already a take. The hand-out writes
-        // exactly that pair before sending the letter, so a missing reply must
-        // not release the item to a second worker at the take deadline.
+        GoalState::Open if !task.self_assigned && answered.is_none() => {
+            let minutes = given.take_ms / 60_000;
+            if now_ms - given.given_ms >= given.take_ms { back(format!("{member} did not take it within {minutes} minutes.")) } else { Step::Wait }
+        }
         GoalState::Open | GoalState::Active => {
             let last = (now_ms - quiet_for(task, now_ms)).max(answered.unwrap_or(i64::MIN)).max(given.given_ms);
             if now_ms - last < given.quiet_ms {

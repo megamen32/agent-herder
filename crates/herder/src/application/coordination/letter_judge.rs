@@ -10,7 +10,7 @@ use super::{
     channel_store::ChannelStore,
     first_answer::Model,
     first_facts::short,
-    hand_out_member::asks_for_work,
+    hand_out_member::needs_immediate_delivery,
     mailbox::Context,
 };
 use std::time::Duration;
@@ -51,7 +51,7 @@ pub fn judged(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) -> 
     let plain = |post: &Post| {
         post.tag == Some(Tag::Important)
             && !HERDER.contains(&post.from.as_str())
-            && !asks_for_work(post)
+            && !needs_immediate_delivery(post)
             && !answers(post)
             && !insists(channel, post)
     };
@@ -133,6 +133,13 @@ mod tests {
         ] {
             assert_eq!(asks(&lines), judged, "{lines:?}");
         }
+    }
+
+    #[test]
+    fn hand_out_stop_notices_bypass_the_letter_judge() {
+        let channel = fold(r#"{"from":"herder-hands-r","to":["dot"],"tag":"important","text":"The item a went on to another worker; stop working on it now."}"#);
+        assert_eq!(channel.posts.len(), 1);
+        assert!(judged(&channel, &channel.posts.iter().collect::<Vec<_>>(), |_| false).is_empty());
     }
 
     #[test]

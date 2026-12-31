@@ -109,10 +109,36 @@ fn a_held_item_is_not_taken_by_accident() {
 }
 
 #[test]
+fn explicit_self_assignment_activates_but_an_offer_does_not() {
+    let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "one", None) });
+    let (file, _) = after(&file, line("herder-hands-r", "x", Some(GoalState::Active)));
+    let (file, offered) = after(&file, TaskLine {
+        assignee: Some("pro100-dot".into()),
+        ..line("herder-hands-r", "x", Some(GoalState::Open))
+    });
+    assert_eq!((offered.task.goal.state, offered.asked), (GoalState::Open, None));
+    for (state, wanted) in [
+        (None, GoalState::Active),
+        (Some(GoalState::Open), GoalState::Active),
+        (Some(GoalState::Active), GoalState::Active),
+        (Some(GoalState::Blocked), GoalState::Blocked),
+        (Some(GoalState::Done), GoalState::Done),
+        (Some(GoalState::Cancelled), GoalState::Cancelled),
+    ] {
+        let (taken_file, taken) = after(&file, TaskLine {
+            assignee: Some("pro100-dot".into()),
+            ..if wanted == GoalState::Done { done("pro100-dot", "x") } else { line("pro100-dot", "x", state) }
+        });
+        assert_eq!(taken.task.goal.state, wanted, "{state:?}");
+        assert_eq!(fold(&taken_file).tasks["x"], taken.task);
+    }
+}
+
+#[test]
 fn a_late_answer_does_not_touch_an_item_the_hand_out_took_back() {
     let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "one", None) });
     let (file, _) = after(&file, line("herder-hands-r", "x", Some(GoalState::Active)));
-    let given = TaskLine { assignee: Some("pro100-dot".into()), ..line("pro100-dot", "x", Some(GoalState::Open)) };
+    let given = TaskLine { assignee: Some("pro100-dot".into()), ..line("herder-hands-r", "x", Some(GoalState::Open)) };
     let (file, given) = after(&file, given);
     assert_eq!((given.task.assignee.as_deref(), given.asked.as_deref()), (Some("pro100-dot"), None), "given without a letter of its own");
     let back = TaskLine { assignee: Some("herder-hands-r".into()), ..line("herder-hands-r", "x", Some(GoalState::Active)) };
@@ -120,7 +146,8 @@ fn a_late_answer_does_not_touch_an_item_the_hand_out_took_back() {
     assert_eq!(back.task.assignee.as_deref(), Some("herder-hands-r"), "taken back while the member holds it");
     let mut said = line("pro100-dot", "x", None);
     said.goal.note = Some("half".into());
-    for late in [done("pro100-dot", "x"), line("pro100-dot", "x", Some(GoalState::Blocked)), said] {
+    let reclaim = TaskLine { assignee: Some("pro100-dot".into()), ..line("pro100-dot", "x", Some(GoalState::Open)) };
+    for late in [done("pro100-dot", "x"), line("pro100-dot", "x", Some(GoalState::Blocked)), said, reclaim] {
         let (_, late) = after(&file, late);
         assert_eq!((late.held_by.as_deref(), late.line), (Some("herder-hands-r"), None));
     }

@@ -126,6 +126,9 @@ pub struct Task {
     pub area: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// Legacy open self-assignments are evidence of a take, not just an offer.
+    #[serde(skip)]
+    pub self_assigned: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_owner: bool,
     /// What the owner is asked.
@@ -282,12 +285,18 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let holder = current.and_then(|task| task.assignee.clone());
     let assignee = match (&line.assignee, asked) {
         (Some(_), _) => given(&line.assignee).map(Into::into),
-        (None, Some(GoalState::Active)) => Some(from),
+        (None, Some(GoalState::Active)) => Some(from.clone()),
         // Who puts work off knows it best and is asked first when it is due.
-        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from),
-        (None, Some(_)) => holder.or(Some(from)),
+        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from.clone()),
+        (None, Some(_)) => holder.or_else(|| Some(from.clone())),
         (None, None) => holder,
     };
+    let self_assigned = goal.state == GoalState::Open
+        && assignee.is_some()
+        && match &line.assignee {
+            Some(_) => assignee.as_deref() == Some(from.as_str()),
+            None => current.is_some_and(|task| task.self_assigned && task.assignee == assignee),
+        };
     let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
     let kept = |new: &Option<String>, old: Option<String>| match new {
         Some(_) => given(new).map(Into::into),
@@ -315,6 +324,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         lead: kept(&line.lead, current.and_then(|task| task.lead.clone())),
         measure: super::measure::next_measure(current, line.measure),
         assignee,
+        self_assigned,
         tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
@@ -364,11 +374,17 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
     let task = current.filter(|task| standing(channel, task, now_ms) != Standing::Free)?;
     let working = matches!(task.goal.state, GoalState::Active | GoalState::Blocked);
     let moves = matches!(line.goal.state, Some(GoalState::Active | GoalState::Open));
-    let taking = moves && line.assignee.is_none();
+    let self_assignment = line.assignee.as_ref() == Some(&line.goal.from)
+        && !super::super::hand_out::is_hands(&line.goal.from);
+    let implicit = line.assignee.is_none() || self_assignment;
+    let taking = moves && implicit
+        || (line.goal.state == Some(GoalState::Open)
+            && given(&line.assignee).is_some()
+            && super::super::hand_out::is_hands(&line.goal.from));
     // A worker of the hand-out holds it for its run: a late answer of the one
     // it was taken back from neither closes nor changes it.
     let says = line.goal.state.is_some() || line.goal.note.is_some();
-    let hands = |holder: &str| super::super::hand_out::is_hands(holder) && says && line.assignee.is_none();
+    let hands = |holder: &str| super::super::hand_out::is_hands(holder) && says && implicit;
     task.assignee
         .as_deref()
         .filter(|holder| working && (taking || hands(holder)) && *holder != line.goal.from)
@@ -461,11 +477,18 @@ pub fn decide_task(
     let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
-    let line = if line.question.is_some() || line.choice.is_some() {
+    let mut line = if line.question.is_some() || line.choice.is_some() {
         owner_ask::settled(current, line, clock.now_ms)
     } else {
         follow::as_follower(current, line)
     };
+    // Explicitly taking a runnable item is a claim, even with no state or
+    // with an old client sending "open". Keep explicit results intact.
+    if matches!(line.goal.state, None | Some(GoalState::Open))
+        && line.assignee.as_ref() == Some(&line.goal.from)
+    {
+        line.goal.state = Some(GoalState::Active);
+    }
     let (mut line, defaulted_due) = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;
@@ -529,10 +552,14 @@ pub fn decide_task(
     // An edit may free an item whose assignee was not told of it yet.
     let held = known.is_some_and(|task| standing(channel, task, clock.now_ms) == Standing::After);
     let blocked = next.goal.state == GoalState::Blocked;
+    // A hand-out offer uses its own brief in a separate, nonce-keyed letter.
+    let hand_out_offer = next.goal.state == GoalState::Open
+        && known.is_some_and(|task| task.assignee.as_ref() == Some(&from))
+        && super::super::hand_out::is_hands(&from);
     let asked = next
         .assignee
         .clone()
-        .filter(|to| ordinary && !blocked && *to != from && next.goal.state.open())
+        .filter(|to| ordinary && !blocked && !hand_out_offer && *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
         .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));

@@ -68,16 +68,16 @@ fn the_letter_asks_first_and_says_how_to_answer_right_after() {
 
 #[test]
 fn table_what_the_item_says_about_the_member() {
-    let late = "The item a went on to another worker; you need not answer it.".to_owned();
+    let late = "The item a went on to another worker; stop working on it now.".to_owned();
     let back = |note: &str| Step::Back { note: note.into(), late: late.clone() };
     let reply = |minute: i64| format!("{{\"from\":\"pro100-dot\",\"text\":\"on it\",\"replyTo\":1,\"at\":\"{}\"}}\n", at(minute));
     let letter = "{\"from\":\"herder-hands-r\",\"text\":\"Fix\",\"to\":[\"pro100-dot\"]}\n".to_owned();
     for (case, file, letters, now, wanted) in [
         ("just asked", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 9, Step::Wait),
-        ("state=open with assignee is taken at the deadline", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 10, Step::Wait),
+        ("no take at the deadline", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 10, back("pro100-dot did not take it within 10 minutes.")),
         ("an answer to the letter counts as taken", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 54, Step::Wait),
         ("then 90 minutes of nothing", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 100, back("pro100-dot took it, then nothing moved for 90 minutes.")),
-        ("state=open remains taken even with unrelated reply", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 10, Step::Wait),
+        ("an unrelated reply does not count", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 10, back("pro100-dot did not take it within 10 minutes.")),
         ("active in time", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 49, Step::Wait),
         ("halfway", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 50,
             Step::Remind { text: "Finish a.\nAnswer done or blocked with what stops you.".into() }),
@@ -99,8 +99,27 @@ fn table_what_the_item_says_about_the_member() {
 }
 
 #[test]
+fn recorded_december_31_open_self_assignment_does_not_hand_back() {
+    // Server-100 agent-herder.jsonl, with unrelated fields omitted.
+    // The old workflow also wrote offers in the member's name. These
+    // indistinguishable legacy lines must not cause duplicate work.
+    let channel = fold(concat!(
+        r#"{"type":"task","id":"pr-never-queues-alone","from":"agent-herder-coordinator","text":"Keep PRs from queuing alone","at":"2026-12-31T15:11:56.140Z"}"#, "\n",
+        r#"{"type":"task","id":"pr-never-queues-alone","from":"herder-hands-job-1e26b0c8","state":"active","at":"2026-12-31T15:38:40.286Z"}"#, "\n",
+        r#"{"type":"task","id":"pr-never-queues-alone","from":"pro100-dot","assignee":"pro100-dot","state":"open","at":"2026-12-31T15:39:20.727Z"}"#, "\n",
+    ));
+    let letters = fold(r#"{"type":"post","from":"herder-hands-job-1e26b0c8","to":["pro100-dot"],"text":"Keep PRs from queuing alone","at":"2026-12-31T15:39:30.775Z","nonce":"pr-never-queues-alone-1798731566449"}"#);
+    let given = Given {
+        member: "pro100-dot", given_ms: 1798731566449, letter_seq: Some(1),
+        take_ms: TAKE_MS, quiet_ms: QUIET_MS, reminded: false,
+    };
+    let false_hand_back = super::super::channel::parse_due("2026-12-31T15:49:50.155Z").unwrap();
+    assert_eq!(step(channel.tasks.get("pr-never-queues-alone"), &letters, &given, false_hand_back), Step::Wait);
+}
+
+#[test]
 fn the_taken_dot_is_reminded_once_and_then_handed_over_at_ninety() {
-    let late = "The item a went on to another worker; you need not answer it.".to_owned();
+    let late = "The item a went on to another worker; stop working on it now.".to_owned();
     let reply = |minute: i64| format!("{{\"from\":\"pro100-dot\",\"text\":\"on it\",\"replyTo\":1,\"at\":\"{}\"}}\n", at(minute));
     let file = item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0)));
     let letters = fold(&("{\"from\":\"herder-hands-r\",\"text\":\"Fix\",\"to\":[\"pro100-dot\"]}\n".to_owned() + &reply(10)));
