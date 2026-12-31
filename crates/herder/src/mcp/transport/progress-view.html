@@ -1,0 +1,229 @@
+<script>
+/* pure:start — данные на входе, вид на выходе; без сети, часов и DOM */
+const HANDS = "herder-hands-";
+const STEPS = ["Взято", "Пишет код", "Проверки", "Готово"];
+const arr = x => Array.isArray(x) ? x : [];
+const firstLine = text => {
+  const line = String(text || "").split("\n").find(l => l.trim())?.replace(/^(Goal|Цель):\s*/i, "").trim() || "";
+  if (line.length <= 220) return line;
+  const cut = line.slice(0, 220), at = cut.lastIndexOf(" ");
+  return at > 0 ? cut.slice(0, at) : cut;
+};
+const askOf = p => {
+  const text = p?.kind === "agent.ask" ? String(p.args?.prompt || "") : "";
+  const m = /^(\S+): you (?:do this one item|decide the next step of this one branch) of the shared list "([^"]+)"/.exec(text);
+  if (!m) return null;
+  const repair = /\n(PR conflict|Failed checks):\n/.test(text.slice(-6000));
+  return { key: m[2] + "/" + m[1], model: [p.args.model, p.args.instance].find(Boolean) || "", repair,
+    again: text.includes("\n\nThe previous try did not finish it: "), pr: repair ? prOf(text.slice(-6000)) : "" };
+};
+const prOf = text => (String(text || "").match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g) || []).pop() || "";
+const workflowOf = run => run.metadata?.workflow_name || run.metadata?.workflow || "без названия";
+const REASONS = [["off for this project", "раздача выключена для проекта"], ["No folder", "не указана папка проекта"],
+  ["Folder not found", "папка проекта не найдена"], ["No model", "нет доступной модели"]];
+const reasonOf = text => text ? (REASONS.find(([en]) => String(text).includes(en)) || [0, String(text)])[1] : "";
+function ago(ms) {
+  const m = Math.max(0, Math.floor(ms / 60000));
+  return m < 1 ? "только что" : m < 60 ? m + " мин" : m < 1440 ? Math.floor(m / 60) + " ч " + m % 60 + " мин" : Math.floor(m / 1440) + " дн";
+}
+function plural(n, one, few, many) {
+  const d = n % 10, h = n % 100;
+  return n + " " + (d === 1 && h !== 11 ? one : d > 1 && d < 5 && (h < 12 || h > 14) ? few : many);
+}
+/* Рядом с вопросом владельцу стоит только русское пояснение: описания для исполнителей английские. */
+const about = r => [r.topic, /[а-яё]/i.test(r.what || "") ? r.what : /[а-яё]/i.test(r.title || "") ? "" : r.id, "ждёт " + r.age].filter(Boolean).join(" · ");
+const blockedText = t => ({
+  follower: "Разбирает агент, который следит за делом. С вас ничего не нужно.",
+  planner: "Разбирает планировщик направления. С вас ничего не нужно.",
+  coordinator: "Разбирает координатор проекта. С вас ничего не нужно.",
+})[t.blockedHandler?.kind] || "";
+const itemLabel = t => t.title ? { title: t.title, what: "" } : { what: firstLine(t.text) };
+function view(tasks, waiting, running, failed, now, project) {
+  const live = [...arr(waiting), ...arr(running)];
+  const asks = new Map(), others = new Map();
+  let following = 0;
+  for (const run of live) {
+    const mine = workflowOf(run) === "hand-out";
+    if (!mine) others.set(run.id, { name: workflowOf(run), age: ago(now - run.created_at_ms) });
+    else for (const p of arr(run.metadata?.pending)) {
+      const ask = askOf(p);
+      if (ask) asks.set(ask.key, { ...ask, since: run.created_at_ms });
+      else if (p.kind !== "agent.ask") following++;
+    }
+  }
+  if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
+  const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id)), byKey = keyed(all);
+  const serves = t => { const up = arr(t.path).at(-1); return up ? titleOf(byKey.get(keyOf(t.topic, up))) || up : ""; };
+  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
+  const out = { asks: [], answered: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
+  for (const t of all) {
+    const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
+    const dealt = held || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
+    if (!out.topics.includes(t.topic)) out.topics.push(t.topic);
+    if (project && t.topic !== project) continue;
+    if (t.standing === "closed") continue;
+    if (t.answered?.text && now - Date.parse(t.at) < 864e5) out.answered.push({ ...row(t), question: t.answered.text, options: arr(t.answered.options), answer: t.answered.answer, known: true });
+    if (t.state === "blocked" && t.blockedHandler) {
+      const item = { ...row(t), note: "", plain: true };
+      if (t.blockedHandler.kind === "owner" && t.question?.text) out.asks.push({ ...item, question: t.question.text, options: arr(t.question.options) });
+      else out.stuck.push({ ...item, why: blockedText(t) });
+      continue;
+    }
+    /* Ветки плана показаны в «Плане»; вопрос ветки остаётся в «Ждёт вашего решения», работа планировщика — в «Сейчас в работе». */
+    if ((t.level || t.need || ["branch", "decide"].includes(t.standing)) && !t.question?.text && !(held && asks.has(t.topic + "/" + t.id))) continue;
+    if (!dealt && t.state !== "blocked") {
+      const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
+      if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
+    } else if (held && !t.needsOwner) {
+      const ask = asks.get(t.topic + "/" + t.id);
+      const fresh = now - Date.parse(t.at) < 5 * 60000;
+      const [step, said, warn] = ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
+        : following ? [2, "", false] : fresh ? [0, "", false] : [2, "запуск не найден, похоже, оборвался", true];
+      out.work.push({ ...row(t), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
+    } else if (t.needsOwner && t.question?.text) out.asks.push({ ...row(t), question: t.question.text, options: arr(t.question.options) });
+    else if (t.needsOwner) out.stuck.push({ ...row(t), why: "разбирает координатор проекта" });
+    else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
+    else if (t.state === "open") {
+      const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
+      const why = t.standing === "later" ? "отложено" : before.length ? "после: " + before.join(", ")
+        : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assignee || "исполнителя"));
+      out.queue.push({ ...row(t), why });
+    }
+  }
+  out.failed = arr(failed).filter(r => now - r.updated_at_ms < 864e5)
+    .map(r => ({ name: workflowOf(r), age: ago(now - r.updated_at_ms), error: firstLine(r.error) }));
+  return out;
+}
+/* План: цель, направления под ней, дела и их части на любой глубине. */
+const keyOf = (topic, id) => topic + "/" + String(id || "").trim().toLowerCase();
+const keyed = tasks => new Map(arr(tasks).map(t => [keyOf(t.topic, t.id), t]));
+const titleOf = t => t ? String(t.title || "").trim() || firstLine(t.text) : "";
+const dateOf = due => { const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(due || "")); return m ? m[3] + "." + m[2] + "." + m[1] : ""; };
+const NEED = { owner: "ждёт вас", decide: "решается следующий шаг", moving: "движется", closed: "цель достигнута" };
+const later = t => dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено";
+function statusOf(t) {
+  if (t.blockedHandler) return t.blockedHandler.kind === "owner" ? "ждёт вас" : "застряло";
+  if (t.need === "later") return later(t);
+  if (t.need) return t.state === "cancelled" ? "остановлено" : NEED[t.need] || NEED.moving;
+  if (t.needsOwner) return "ждёт вас";
+  if (t.state === "blocked") return "застряло";
+  if (t.state === "done") return "готово";
+  if (t.standing === "later") return later(t);
+  return t.state === "active" ? "в работе" : "в очереди";
+}
+/* Сначала ждёт владельца, потом застрявшее, потом то, что движется, потом отложенное. */
+const RANK = { "ждёт вас": 0, "решается следующий шаг": 1, "застряло": 1, "движется": 2, "в работе": 2, "в очереди": 2 };
+const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") ? 3 : 4;
+function measureText(m) {
+  if (!m || !["what", "start", "now", "target"].some(k => m[k])) return "";
+  const part = k => String(m[k] || "").trim() || "?";
+  const [was, is, aim] = [part("start"), part("now"), part("target")];
+  const body = was === is ? `сейчас ${is}, цель ${aim}` : `было ${was}, сейчас ${is}, цель ${aim}`;
+  return (m.what ? String(m.what).trim() + ": " : "") + body;
+}
+/* «6 из 10», «8–9 из 10», «90 %», «до 2 часов»: доля или число; без цифр мерить нечем. */
+function numberOf(text) {
+  const plain = String(text || "").replace(/(\d)[\s\u00a0](?=\d{3}(?!\d))/g, "$1");
+  const m = /(\d+(?:[.,]\d+)?)(?:\s*[–-]\s*(\d+(?:[.,]\d+)?))?\s*(?:(?:из|\/)\s*(\d+)|(%))?/.exec(plain);
+  if (!m) return null;
+  const n = x => Number(x.replace(",", ".")), value = m[2] ? (n(m[1]) + n(m[2])) / 2 : n(m[1]);
+  const whole = m[4] ? 100 : Number(m[3]) || 0;
+  return { value: whole ? value / whole : value, share: whole > 0 };
+}
+const brief = text => { const s = String(text || "").trim().replace(/^(.*?\d.*?),\s.*$/, "$1").split(/[(;]/)[0].trim(); return s.length > 90 ? s.slice(0, 89).trimEnd() + "…" : s; };
+/* Где замер стоит на пути от начала к цели, 0..1; null, если этого не сосчитать. */
+function gauge(m) {
+  if (!m || !["start", "now", "target"].some(k => m[k])) return null;
+  const [a, b, c] = [m.start, m.now, m.target].map(numberOf);
+  const same = a && b && c && a.share === c.share && b.share === c.share && a.value !== c.value;
+  const at = same ? Math.min(1, Math.max(0, (b.value - a.value) / (c.value - a.value))) : null;
+  return { what: String(m.what || "").trim(), start: brief(m.start), now: brief(m.now), target: brief(m.target), at };
+}
+const KIND = { "ждёт вас": "ask", "застряло": "stuck", "решается следующий шаг": "think", "движется": "active", "в работе": "active", "готово": "done", "цель достигнута": "done" };
+const kindOf = status => KIND[status] || (status.startsWith("отложено") || status === "остановлено" ? "later" : "open");
+const WORDS = { ask: "ждёт вас", stuck: "застряло", active: "в работе", open: "в очереди", later: "отложено", done: "готово" };
+/* Дела под веткой на любой глубине; сами направления не дела. */
+const itemsOf = n => n.kids.flatMap(k => [...(k.limb ? [] : [k]), ...itemsOf(k)]);
+const doneOf = n => n.done + n.kids.reduce((sum, k) => sum + doneOf(k), 0);
+/* Точка на каждое дело: сперва готовые, потом живые в порядке важности. */
+function dotsOf(n) {
+  const kinds = itemsOf(n).map(k => k.kind), did = doneOf(n) + kinds.filter(k => k === "done").length;
+  return { did, rest: Object.keys(WORDS).filter(k => k !== "done").flatMap(k => kinds.filter(x => x === k)) };
+}
+const viewOf = (chosen, width) => ["row", "down"].includes(chosen) ? chosen : width < 760 ? "down" : "row";
+function legendOf(n) {
+  const { did, rest } = dotsOf(n);
+  return Object.entries(WORDS).map(([kind, word]) => ({ kind, word, count: kind === "done" ? did : rest.filter(k => k === kind).length })).filter(x => x.count);
+}
+function countsText(c) {
+  if (!c) return "";
+  return [["active", "в работе"], ["open", "в очереди"], ["done", "готово"], ["stuck", "застряло"]].filter(([k]) => Number(c[k]) > 0).map(([k, word]) => word + " " + c[k]).join(", ");
+}
+/* Как у пастуха: неизвестный родитель или круг ничего не держат. */
+function plan(tasks, project) {
+  const shown = arr(tasks).filter(t => (!project || t.topic === project) && t.standing !== "closed");
+  const byKey = keyed(shown);
+  const up = t => t.parent ? byKey.get(keyOf(t.topic, t.parent)) : undefined;
+  const parentOf = t => {
+    const parent = up(t), self = keyOf(t.topic, t.id), seen = new Set();
+    for (let at = parent; at && !seen.has(keyOf(at.topic, at.id)); at = up(at)) {
+      if (keyOf(at.topic, at.id) === self) return null;
+      seen.add(keyOf(at.topic, at.id));
+    }
+    return parent || null;
+  };
+  const under = new Map();
+  for (const t of shown) {
+    const parent = parentOf(t);
+    if (parent) under.set(keyOf(parent.topic, parent.id), [...(under.get(keyOf(parent.topic, parent.id)) || []), t]);
+  }
+  const node = t => {
+    const key = keyOf(t.topic, t.id), status = statusOf(t);
+    const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
+    return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: rankOf(status), branch: !!(t.level || t.need || kids.length),
+      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
+  };
+  const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
+  return roots.length ? roots : null;
+}
+/* Нажатое сразу считается отвеченным: сервер подтвердит следующим чтением. */
+const askKey = r => JSON.stringify([r.topic, r.id, r.question]);
+function settle(v, picks) {
+  const known = new Set(v.answered.map(askKey)), pick = r => picks.get(askKey(r)), fresh = r => pick(r)?.at === r.at;
+  return { ...v, asks: v.asks.filter(r => !fresh(r)),
+    answered: [...v.asks.filter(r => fresh(r) && !known.has(askKey(r))).map(r => ({ ...r, answer: pick(r).answer })),
+      ...v.answered.map(r => fresh(r) ? { ...r, answer: pick(r).answer } : r)] };
+}
+function headline(v) {
+  const parts = v.asks.length ? [plural(v.asks.length, "решение", "решения", "решений") + " за вами"] : [];
+  parts.push(plural(v.work.length, "дело", "дела", "дел") + " в работе");
+  if (v.queue.length) parts.push(v.queue.length + " в очереди");
+  if (v.stuck.length) parts.push(plural(v.stuck.length, "застряло", "застряли", "застряли"));
+  return parts.join(", ");
+}
+function doneToday(tasks, midnight) {
+  return arr(tasks).filter(t => t.state === "done" && Date.parse(t.at) >= midnight)
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+    .map(t => ({ id: t.id, topic: t.topic, ...itemLabel(t), pr: prOf(t.note), at: Date.parse(t.at) }));
+}
+/* Один промах чтения ничего не меняет для человека: говорим, только когда данные правда устарели. */
+function trouble(failed, stamp, now) {
+  if (!failed) return "";
+  if (!stamp) return "Пастух пока не отвечает. Дела появятся сами, обновлять страницу не нужно.";
+  const minutes = Math.floor((now - stamp) / 60000);
+  return minutes < 5 ? "" : `Пастух не отвечает уже ${plural(minutes, "минуту", "минуты", "минут")}. Показаны последние данные, страница спрашивает снова сама.`;
+}
+/* Несколько хозяев сценариев: пастух не выбирает сам, а называет их в отказе. */
+const hostsOf = answer => arr(answer?.candidates).map(c => c.instance_ref).filter(Boolean);
+/* Один запуск могут назвать оба хозяина. */
+const once = runs => [...new Map(runs.map(run => [run.id, run])).values()];
+/* Ответ инструмента приходит структурой или её же текстом. */
+function dataOf(result) {
+  if (result?.structuredContent) return result.structuredContent;
+  const text = arr(result?.content).find(c => c.type === "text")?.text;
+  try { return JSON.parse(text); } catch { return { message: text }; }
+}
+/* Список дел читается за секунду, запуски десятки секунд: показываем после каждого шага. */
+async function pass(list, runs, show) { await list(); show(); await runs(); show(); }
+/* pure:end */
+</script>

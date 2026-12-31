@@ -1,4 +1,4 @@
-use super::super::channel::fold;
+use super::super::{channel::fold, worker_models::WorkerModels};
 use super::*;
 
 fn topic() -> Channel {

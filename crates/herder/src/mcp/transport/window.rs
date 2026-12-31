@@ -8,7 +8,13 @@ pub const TOOL: &str = "progress_show";
 /// Clients may cache the page by its address: change the number with a page they must reload.
 pub const URI: &str = "ui://agent-herder/progress-5.html";
 pub const MIME: &str = "text/html;profile=mcp-app";
-pub const PAGE: &str = concat!(include_str!("progress.html"), include_str!("waits.html"));
+pub const PAGE: &str = concat!(
+    include_str!("progress.html"),
+    include_str!("progress-view.html"),
+    include_str!("item-inspector.html"),
+    include_str!("progress-board.html"),
+    include_str!("waits.html")
+);
 
 fn meta(value: Value) -> MetaObject {
     MetaObject(value.as_object().cloned().unwrap_or_default())
