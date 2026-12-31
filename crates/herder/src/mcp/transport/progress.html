@@ -607,7 +607,7 @@ function fresh() {
 /* «Кто кого ждёт» рисует waits.html; места карточек считаются, когда они уже на странице. */
 function drawMap(box, v) {
   const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
-  const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks), project);
+  const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks, got.questions), project);
   $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
   if (got.callbacksComplete !== true) $("head").textContent += " · callback: неполные данные";
   const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
@@ -624,8 +624,14 @@ async function read(name, tool, input, take) {
     const { failed, data } = await call(tool, input);
     if (failed) throw new Error(data?.message || data?.code || "отказ");
     got[name] = arr(data?.[take]); delete bad[name];
-    if (tool === "goal_list") everywhere = arr(data.topics);
-  } catch (e) { bad[name] = e.message; }
+    if (tool === "goal_list") {
+      everywhere = arr(data.topics);
+      got.questions = arr(data.waitQuestions);
+    }
+  } catch (e) {
+    bad[name] = e.message;
+    if (tool === "goal_list") got.questions = [];
+  }
 }
 /* Replace the snapshot even on a refusal: never display old waits as live. */
 async function readCallbacks() {
@@ -662,7 +668,8 @@ async function refresh() {
   if (busy || document.hidden) return;
   busy = true;
   const list = async () => {
-    await read("tasks", "goal_list", { brief: false }, "tasks");
+    await read("tasks", "goal_list", waits ? { brief: false, waitQuestions:true } : { brief: false }, "tasks");
+    if (waits && bad.tasks) await read("tasks", "goal_list", { brief: false }, "tasks");
     if (!bad.tasks) stamp = Date.now();
     else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
   };

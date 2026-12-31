@@ -62,7 +62,31 @@ function callbackItems(rows) {
   }
   return [...nodes.values()];
 }
-function waitItems(tasks, going, lost, now, callbackRows = []) {
+/* Only the bounded outstanding question projection from goal_list. */
+function questionItems(rows) {
+  const members = new Map(), valid = s => typeof s === "string" && s.length > 0 && s.length <= 160 && !/[\x00-\x1f\x7f]/.test(s);
+  function member(topic, name) {
+    const key = "mail-member/" + encodeURIComponent(topic) + "/" + encodeURIComponent(name);
+    if (!members.has(key)) members.set(key, {key,id:name || "Ответчик не указан",topic,title:name || "Ответчик не указан",kind:"open",said:"",note:"",who:"",still:"",question:"",questions:[],until:"",after:[],heard:[]});
+    return members.get(key);
+  }
+  for (const q of arr(rows).slice(0,200)) {
+    if (!valid(q?.topic) || !valid(q?.from) || !valid(q?.question) || !Array.isArray(q.to)) continue;
+    const targets = q.to.filter(t => valid(t) && t !== q.from);
+    if (q.to.length && !targets.length) continue;
+    const waiter = member(q.topic,q.from);
+    const date = typeof q.at === "string" && Number.isFinite(Date.parse(q.at)) ? "С " + dateOf(q.at) + ": " : "";
+    waiter.questions.push(date + q.question);
+    waiter.said = "ожидает ответа" + (waiter.questions.length > 1 ? " (" + waiter.questions.length + ")" : "");
+
+    for (const t of targets.length ? targets : [""]) {
+      const holder = member(q.topic,t);
+      if (!waiter.after.includes(holder.key)) waiter.after.push(holder.key);
+    }
+  }
+  return [...members.values()];
+}
+function waitItems(tasks, going, lost, now, callbackRows = [], questions = []) {
   const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
   const short = text => { const s = text.split(/(?<=[^\d\s]{2})[.:;]\s/)[0]; return s.length > 80 ? s.slice(0, 79).trimEnd() + "…" : s; };
   const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
@@ -85,7 +109,7 @@ function waitItems(tasks, going, lost, now, callbackRows = []) {
     items.push({ key: CHECKS, id: "", topic: "", title: "Очередь проверок GitHub", note: "", who: "", kind: "active", said: "На проверке: " + plural(going.length, "изменение", "изменения", "изменений"), still: "", question: "", until: "", after: [], heard: [] });
     for (const i of items) if (held.includes(i.key)) i.after.push(CHECKS);
   }
-  return [...items, ...callbackItems(callbackRows)];
+  return [...items, ...callbackItems(callbackRows), ...questionItems(questions)];
 }
 /* Связки: кто держит слева, кто ждёт правее; круг разрывается и помечается. */
 function waitGraph(items) {
@@ -207,6 +231,13 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     const part = el("div");
     if (b.items.length > 1) part.append(el("p", "", i.title));
     [i.topic, i.who, i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    for (const q of arr(i.questions).slice(0,2)) part.append(el("p", "what", q));
+    if (arr(i.questions).length > 2) {
+      const details = el("details");
+      details.append(el("summary", "", "Ещё " + (i.questions.length - 2)));
+      for (const q of i.questions.slice(2)) details.append(el("p", "what", q));
+      part.append(details);
+    }
     if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
     return part;
   };

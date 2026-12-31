@@ -189,7 +189,7 @@ test("the wait map uses unanswered question rows and shares the holder node acro
   ];
   const map = page.waitMap(page.waitItems([], [], new Set(), now, [], questions), "");
   assert.equal(map.waiting, 3);
-  const chain = map.few.find(c => c.boxes.some(b => names(b) === "charlie"));
+  const chain = map.big.find(c => c.boxes.some(b => names(b) === "charlie"));
   assert.deepEqual(shape([chain]), [[["charlie",0,2],["bob",1,1],["alice",2,0]]]);
   assert.ok(JSON.stringify(map).includes("Can you check?"));
   assert.ok(!JSON.stringify(map).includes("continuation"));

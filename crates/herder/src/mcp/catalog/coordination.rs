@@ -447,6 +447,8 @@ pub(super) struct GoalList {
     /// What each model did with the items of the hand-out, per size: the
     /// table of the page «Сколько стоили дела».
     results: Option<bool>,
+    /// Optional newest unanswered mailbox questions for the progress map (first line only).
+    wait_questions: Option<bool>,
 }
 
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {
