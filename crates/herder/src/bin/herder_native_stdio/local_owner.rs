@@ -80,6 +80,7 @@ pub async fn server(
 ) -> Result<(ScopedTaskServer, impl Send + Sync), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
     let message_prefix = opened.owner.callback_message_prefix.clone();
+    use herder::application::scoped_stop::mcp_task_server::node_list_slots::{NODE_READ_SLOTS, NODE_SLOTS};
     let list_slots = herder::application::scoped_stop::mcp_task_server::node_list_slots::configured_node_list_slots(opened.owner.session_list_node_slots.as_ref());
     let fallback = opened.clone();
     let result = if opened.adapter_offline_at_launch() || opened.owner.is_extra_harness() {
@@ -101,7 +102,10 @@ pub async fn server(
     };
     binding
         .server
-        .set_node_slots(Arc::new(tokio::sync::Semaphore::new(8)));
+        .set_node_slots(Arc::new(tokio::sync::Semaphore::new(NODE_SLOTS)));
+    binding
+        .server
+        .set_node_read_slots(Arc::new(tokio::sync::Semaphore::new(NODE_READ_SLOTS)));
     binding
         .server
         .set_node_list_slots(Arc::new(tokio::sync::Semaphore::new(list_slots)));

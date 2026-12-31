@@ -23,14 +23,14 @@ fn table_the_first_free_member_of_the_place() {
     for (case, roadmap, agents, rooms, wanted) in [
         ("both bound, the first is free", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("joined without a session wakes nobody", "{\"type\":\"join\",\"from\":\"pro100-dot\"}\n".to_owned(), join("maha-dot", "chatgpt:b"), json!({}), [Some(ASLEEP), None]),
-        ("an open item anywhere keeps it busy", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), join("maha-dot", "chatgpt:b"), json!({}), [Some(BUSY), None]),
-        ("one asked for over an hour ago is still its next work", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(-31))), join("maha-dot", "chatgpt:b"), json!({}), [Some(BUSY), None]),
+        ("an open item anywhere keeps it busy", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
+        ("one asked for over an hour ago is still its next work", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(-31))), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("one asked for over a day ago and never answered does not", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(-1411))), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("one without a time does not either", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", ""), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("waiting for another item or a date", join("pro100-dot", "chatgpt:a") + &item("first", "lead", "open", "")
             + &item("x", "pro100-dot", "open", r#","after":["first"]"#), join("maha-dot", "chatgpt:b")
             + &item("y", "maha-dot", "open", r#","due":"2030-01-01""#), json!({}), [None, None]),
-        ("so does an active one", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b") + &item("y", "pro100-dot", "active", ""), json!({}), [Some(BUSY), None]),
+        ("so does an active one", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b") + &item("y", "pro100-dot", "active", ""), json!({}), [None, None]),
         ("a closed one does not", join("pro100-dot", "chatgpt:a") + &item("z", "pro100-dot", "done", r#","note":"PR""#), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("the owner took the room", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b"), json!({"pro100-dot": taken_room}), [Some(TAKEN), None]),
         ("an unreadable room holds nothing", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b"), json!({"pro100-dot": {"code":"source_unavailable"}}), [None, None]),
@@ -109,4 +109,18 @@ fn only_a_github_pull_address_is_a_pr() {
     ] {
         assert_eq!(pr(text).as_deref(), wanted, "{text}");
     }
+}
+
+#[test]
+fn a_member_holds_six_items_and_the_least_loaded_counts_its_room() {
+    let dots = ["pro100-dot".to_owned(), "maha-dot".to_owned()];
+    let held = |dot: &str, n: usize| (0..n).map(|i| item(&format!("{dot}-{i}"), dot, "active", "")).collect::<String>();
+    let channels = vec![("p".to_owned(), fold(&(join("pro100-dot", "chatgpt:a") + &join("maha-dot", "chatgpt:b")
+        + &held("pro100-dot", EACH) + &held("maha-dot", EACH - 4))))];
+    let got = seen(&dots, &channels, &Map::new(), 0);
+    assert_eq!(got.iter().map(|seen| (seen.why, seen.held)).collect::<Vec<_>>(), [(Some(BUSY), EACH), (None, EACH - 4)]);
+    assert_eq!(room(&got), 4);
+    assert_eq!(pick(&got).unwrap().id, "maha-dot");
+    let channels = vec![("p".to_owned(), fold(&(join("pro100-dot", "chatgpt:a") + &join("maha-dot", "chatgpt:b") + &held("pro100-dot", 1))))];
+    assert_eq!(pick(&seen(&dots, &channels, &Map::new(), 0)).unwrap().id, "maha-dot", "the one with less to do");
 }

@@ -2,6 +2,12 @@ use super::*;
 
 impl CreateAdmission {
     pub(super) fn try_acquire(&self) -> Result<Permits, &'static str> {
+        let read = self
+            .read_slots
+            .clone()
+            .map(|slots| slots.try_acquire_owned())
+            .transpose()
+            .map_err(|_| "node_busy")?;
         let node = self
             .node_slots
             .clone()
@@ -14,7 +20,7 @@ impl CreateAdmission {
             .clone()
             .try_acquire_owned()
             .map_err(|_| "owner_busy")?;
-        Ok((owner, node))
+        Ok((owner, node, read))
     }
     pub(crate) fn reserve(
         &self,
@@ -53,6 +59,10 @@ impl CreateAdmission {
     }
 
     pub(super) async fn acquire_permits(&self) -> Permits {
+        let read = match &self.read_slots {
+            Some(slots) => Some(slots.clone().acquire_owned().await.expect("read slots stay open")),
+            None => None,
+        };
         loop {
             let owner = self
                 .isolation
@@ -62,10 +72,10 @@ impl CreateAdmission {
                 .await
                 .expect("owner slots stay open");
             let Some(node) = &self.node_slots else {
-                return (owner, None);
+                return (owner, None, read);
             };
             if let Ok(permit) = node.clone().try_acquire_owned() {
-                return (owner, Some(permit));
+                return (owner, Some(permit), read);
             }
             drop(owner);
             let node = node
@@ -74,7 +84,7 @@ impl CreateAdmission {
                 .await
                 .expect("node slots stay open");
             if let Ok(owner) = self.isolation.slots.clone().try_acquire_owned() {
-                return (owner, Some(node));
+                return (owner, Some(node), read);
             }
             drop(node);
         }
