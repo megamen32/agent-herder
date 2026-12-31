@@ -41,8 +41,10 @@ function callbackItems(rows) {
   const labelValue = (s, max) => valid(s) && s.length <= max ? s : "";
   const node = (ref, label) => {
     if (!nodes.has(ref)) nodes.set(ref, { key: "callback-session/" + encodeURIComponent(ref), id: ref, topic: "", title: "Сессия без названия", note: "", who: "", kind: "open", said: "callback", still: "", question: "", until: "", after: [], heard: [] });
-    const item = nodes.get(ref), purpose = labelValue(label?.purpose, 120), project = labelValue(label?.project, 160);
-    if (purpose) item.title = purpose;
+    const item = nodes.get(ref), title = labelValue(label?.title,120), purpose = labelValue(label?.purpose, 120), project = labelValue(label?.project, 160);
+    if (title && title !== ref && !(!/\s/.test(title) && (/^(?:session:|[\da-f-]{16,}$)/i.test(title) || title.includes("::")))) {
+      item.title = title; item.observedTitle = true;
+    } else if (purpose && !item.observedTitle) item.title = purpose;
     if (project && !project.includes("/") && !project.includes(String.fromCharCode(92))) item.topic = project;
     return item;
   };
@@ -257,6 +259,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   const line = (i, also) => {
     const row = el("span", "line"), words = el("span", "", i.title);
     row.append(mark(i.kind), el("span", "sr", WORDS[i.kind]));
+    if (i.key.startsWith("callback-session/") && i.topic) words.append(el("small", "still", i.topic));
     if (i.said) words.append(el("small", "", i.said));
     [i.loop && "ждут друг друга по кругу", i.still,
       also > 1 && "ждёт ещё " + (also - 1)].filter(Boolean).forEach(t => words.append(el("small", "still", t)));

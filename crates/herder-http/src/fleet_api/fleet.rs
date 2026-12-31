@@ -106,15 +106,24 @@ fn valid_callback_ref(reference: &str) -> bool {
 // paths, extra fields, and contradictory labels instead of guessing a title.
 fn record_wait_label(labels: &mut BTreeMap<String, Option<Value>>, reference: &str, raw: &Value) {
     let mut label = json!({});
-    for key in ["project", "purpose"] {
+    for key in ["project", "purpose", "title"] {
         if let Some(value) = raw[key].as_str().filter(|v| !v.is_empty() && v.len() <= 480
-            && !v.chars().any(char::is_control) && (key != "project" || (v.len() <= 160 && !v.contains(['/', '\\'])))) {
+            && !v.chars().any(char::is_control)
+            && (key != "project" || (v.len() <= 160 && !v.contains(['/', '\\'])))
+            && (key != "title" || (*v != reference && herder::domain::session_title::session_title(Some(v),None,reference)
+                != herder::domain::session_title::session_title(None,None,reference)))) {
             label[key] = json!(value);
         }
     }
     if label == json!({}) { return; }
     labels.entry(reference.into()).and_modify(|previous| {
-        if previous.as_ref() != Some(&label) { *previous = None; }
+        let Some(old) = previous.as_mut().and_then(Value::as_object_mut) else {return};
+        // An older scoped owner may not have supplied an optional title.
+        // Conflicting asserted values are not a basis for a displayed name.
+        let incoming = label.as_object().unwrap();
+        if incoming.iter().any(|(key,value)| old.get(key).is_some_and(|prior| prior != value)) {
+            *previous = None;
+        } else {old.extend(incoming.clone());}
     }).or_insert(Some(label));
 }
 
