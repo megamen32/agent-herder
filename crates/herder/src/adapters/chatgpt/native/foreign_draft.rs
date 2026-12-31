@@ -65,10 +65,9 @@ impl ChatGptReader {
         text: &str,
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
-        before_click: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
+        mut before_click: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use {crate::adapters::browser::Refusal, BrowserSubmitError::Refused};
-        let mut before_click = before_click;
         let mut sent = self.submit_guarded_with_attempt(conversation_id, text, attachments, recovery, None, before_click.as_deref_mut()).await;
         let Some(id) = conversation_id else { return sent };
         let mut taken = None;

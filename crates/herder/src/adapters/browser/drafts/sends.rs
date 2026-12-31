@@ -34,19 +34,34 @@ pub(in super::super) struct SendRecord {
 pub(in super::super) struct Mark {
     /// The ids of the prompts the chat showed before the click.
     pub(in super::super) before: Vec<String>,
-    /// The hash of the text sent, as the page shows a text back.
+    /// The hashes of the text sent, as the page may show it back: as it is, and as the site's editor rewrote its markup.
     pub(in super::super) text: String,
+    /// Empty when the text has no soft form, and in the rows written before it was kept.
+    #[serde(default)]
+    pub(in super::super) soft: String,
 }
 
 impl Mark {
     pub(in super::super) fn new(before: &[String], text: &str) -> Self {
-        Self { before: before.to_vec(), text: text_hash(text) }
+        use crate::adapters::chatgpt::network_events::{normalize, soft_form};
+        let soft = soft_form(text);
+        Self {
+            before: before.to_vec(),
+            text: text_hash(&normalize(text)),
+            soft: (!soft.is_empty()).then(|| text_hash(&soft)).unwrap_or_default(),
+        }
+    }
+
+    /// Pure: the page shows `text` as the one sent, by the rule of the live receipt (`same_text`).
+    fn shows(&self, text: &str) -> bool {
+        use crate::adapters::chatgpt::network_events::{normalize, soft_form};
+        text_hash(&normalize(text)) == self.text || (!self.soft.is_empty() && text_hash(&soft_form(text)) == self.soft)
     }
 }
 
-/// Pure: the hash of a text as the page shows it back, its whitespace folded.
+/// Pure: the hash of one text.
 fn text_hash(text: &str) -> String {
-    payload_hash(&crate::adapters::chatgpt::network_events::normalize(text), &[])
+    payload_hash(text, &[])
 }
 
 /// What one read of the chat says about a marked send.
@@ -73,7 +88,7 @@ pub(in super::super) fn landed(mark: &Mark, rows: &serde_json::Value, busy: bool
         .filter(|row| row["role"] == "user")
         .filter_map(|row| Some((row["id"].as_str().filter(|id| !known(id))?, row["text"].as_str()?)))
         .collect();
-    match fresh.iter().find(|(_, text)| text_hash(text) == mark.text) {
+    match fresh.iter().find(|(_, text)| mark.shows(text)) {
         Some((id, _)) => Landed::There((*id).to_owned()),
         None if fresh.is_empty() && !busy => Landed::Absent,
         None => Landed::Unknown,
@@ -195,7 +210,8 @@ mod tests {
             landed(&Mark::new(&["prior".to_owned()], "hello"), &serde_json::json!(rows), busy)
         };
         // The prompt landed, whatever the page made of the whitespace.
-        assert_eq!(read(&[("prior", "user", "PRIOR"), ("answer-0", "assistant", "an answer"), ("native-1", "user", "hello\nthere")], false), There("native-1".into()));
+        let folded = serde_json::json!([{"id":"prior","role":"user","text":"PRIOR"}, {"id":"native-1","role":"user","text":"hello\nthere"}]);
+        assert_eq!(landed(&Mark::new(&["prior".to_owned()], " hello  there "), &folded, false), There("native-1".into()));
         // Nothing landed, nothing else came, the chat is not writing: proven lost.
         assert_eq!(read(&[("prior", "user", "PRIOR"), ("answer-0", "assistant", "an answer")], false), Absent);
         // An older prompt with the same text is not the send.
@@ -204,6 +220,33 @@ mod tests {
         assert_eq!(read(&[("prior", "user", "PRIOR")], true), Unknown);
         assert_eq!(read(&[("prior", "user", "PRIOR"), ("other", "user", "typed by a person")], false), Unknown);
         assert_eq!(read(&[("older", "user", "hello")], false), Unknown);
+    }
+
+    /// The site's editor escapes the markup of what we typed and writes a link's address twice: the live receipt takes
+    /// that as our text, and so does the read that settles a crashed send.
+    #[test]
+    fn a_prompt_the_editor_rewrote_settles_the_send() {
+        let mark = Mark::new(&["prior".to_owned()], "код `x = 1` и *звёздочки* и https://example.com/a?b=1");
+        let rows = |text: &str| {
+            serde_json::json!([{"id":"prior","role":"user","text":"PRIOR"}, {"id":"native-1","role":"user","text":text}])
+        };
+        let theirs = "код \\`x = 1\\` и \\*звёздочки\\* и [https://example.com/a?b=1](https://example.com/a?b=1)";
+        assert_eq!(landed(&mark, &rows(theirs), false), Landed::There("native-1".into()));
+        assert_eq!(landed(&mark, &rows(&theirs.replace("x = 1", "y = 2")), false), Landed::Unknown, "other words are another prompt");
+    }
+
+    /// What settles a crashed send is the rule of the live receipt (`same_text`), over hashes: every pair of its table,
+    /// both ways. A row written before the soft form was kept matches the text as it is, and nothing else.
+    #[test]
+    fn the_marked_text_is_matched_by_the_rule_of_the_live_receipt() {
+        use crate::adapters::chatgpt::network_events::{SAME_TEXT_CASES, normalize};
+        for (a, b, same) in SAME_TEXT_CASES {
+            for (ours, theirs) in [(a, b), (b, a)] {
+                assert_eq!(Mark::new(&["prior".to_owned()], ours).shows(theirs), same, "{ours:?} / {theirs:?}");
+            }
+        }
+        let kept: Mark = serde_json::from_value(serde_json::json!({"before":["prior"],"text":text_hash(&normalize("a *b*"))})).unwrap();
+        assert!(kept.shows(" a  *b* ") && !kept.shows("a \\*b\\*"), "a row without the soft form keeps the text as it is");
     }
 
     #[test]

@@ -5,24 +5,23 @@ use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSink
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 
 const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
-/// What the page says when it kills the runner: right after its click, before the receipt.
-const DIED: &str = "the runner died at its click";
 
 /// One message of the fake chat.
 struct Said { id: String, role: &'static str, text: String }
 
 /// A ChatGPT page with one open chat that already holds a prompt and its answer. A click lands the next prompt (`landing`;
-/// none: the page lost it) and shows its receipt. With `dies_at_click` the runner dies right after its click.
+/// none: the page lost it) and shows its receipt, except for click number `unreceipted` (0: none), the send whose runner
+/// died at its click: that one could not have come back on its own.
 struct Chat {
     clicks: AtomicUsize,
     route: String,
     said: Mutex<Vec<Said>>,
     landing: Mutex<Option<String>>,
-    dies_at_click: bool,
+    unreceipted: usize,
 }
 
 impl Chat {
-    fn new(route: String, landing: Option<&str>, dies_at_click: bool) -> Self {
+    fn new(route: String, landing: Option<&str>, unreceipted: usize) -> Self {
         Self {
             clicks: AtomicUsize::new(0),
             route,
@@ -31,7 +30,7 @@ impl Chat {
                 Said { id: "answer-0".into(), role: "assistant", text: "an answer".into() },
             ]),
             landing: Mutex::new(landing.map(Into::into)),
-            dies_at_click,
+            unreceipted,
         }
     }
 
@@ -40,8 +39,12 @@ impl Chat {
         if let Some(text) = self.landing.lock().unwrap().take() {
             self.said.lock().unwrap().push(Said { id: format!("native-{n}"), role: "user", text });
         }
-        if self.dies_at_click { panic!("{DIED}"); }
         json!(true)
+    }
+
+    /// Resolves once the page served its click.
+    async fn clicked(&self) {
+        while self.clicks.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
     }
 
     /// What a read of the chat shows.
@@ -66,6 +69,10 @@ impl BrowserMcp for Chat {
             }),
             "browser_tab_claim" => json!({"lease":{"leaseId":"claim"}}),
             "browser_tab_release" => Value::Null,
+            // The ring of the page's events: empty, the receipt is read from the page itself.
+            "browser_script_events" => json!({"events":[],"next":0}),
+            // The sweep of the scripts of closed tabs (a background task): none to delete.
+            "browser_script_list" => json!({"value":[]}),
             "browser_cdp" if args["method"] == "Runtime.evaluate" => {
                 let expr = args["params"]["expression"].as_str().unwrap();
                 if expr.contains("__herderCdpInsertTextTicket") && !expr.starts_with("/* herder.chatgpt.") {
@@ -78,7 +85,10 @@ impl BrowserMcp for Chat {
                     else if expr.contains("herder.chatgpt.baseline") { json!(self.baseline()) }
                     else if expr.contains("herder.chatgpt.click") { self.click() }
                     else if expr.contains("herder.chatgpt.receipt") {
-                        json!({"id":REMOTE,"messageId":format!("native-{}", self.clicks.load(Ordering::SeqCst))})
+                        let clicks = self.clicks.load(Ordering::SeqCst);
+                        // Not there yet: a read the runner would retry, for as long as it lives.
+                        if clicks == self.unreceipted { json!({"id":REMOTE,"messageId":null}) }
+                        else { json!({"id":REMOTE,"messageId":format!("native-{clicks}")}) }
                     }
                     else { json!(true) };
                 json!({"result":{"value":value}})
@@ -140,7 +150,7 @@ fn a_send_whose_answer_was_lost_is_found_after_a_restart_and_never_sent_twice() 
 async fn lost_answer() {
     let home = tempfile::tempdir().unwrap();
     let route = DraftStore::target_binding("chatgpt", &"a".repeat(64), "fixture", "node", "instance", &format!("conversation/{REMOTE}"));
-    let browser = Arc::new(Chat::new(format!("chatgpt:{route}"), Some("hello"), false));
+    let browser = Arc::new(Chat::new(format!("chatgpt:{route}"), Some("hello"), 0));
 
     let mut first = started(chat_config(home.path(), browser.clone())).await;
     let lost = call(&mut first, "sendMessage", &send("lost-answer", "hello")).await.unwrap();
@@ -187,14 +197,18 @@ fn a_send_whose_runner_died_before_its_prompt_landed_is_not_found_and_sent_again
 }
 
 async fn died_at_click(landed: bool) {
-    use std::{future::FutureExt, panic::AssertUnwindSafe};
     let home = tempfile::tempdir().unwrap();
     let route = DraftStore::target_binding("chatgpt", &"a".repeat(64), "fixture", "node", "instance", &format!("conversation/{REMOTE}"));
-    let browser = Arc::new(Chat::new(format!("chatgpt:{route}"), landed.then_some("hello"), true));
+    let browser = Arc::new(Chat::new(format!("chatgpt:{route}"), landed.then_some("hello"), 1));
 
     let mut first = started(chat_config(home.path(), browser.clone())).await;
-    let death = AssertUnwindSafe(call(&mut first, "sendMessage", &send("died", "hello"))).catch_unwind().await;
-    assert_eq!(death.err().and_then(|payload| payload.downcast::<&str>().ok().copied()), Some(DIED));
+    let dying = send("died", "hello");
+    // The death: the page clicked, and the runner's call is dropped at its first breath after it. A crash comes the
+    // same way: nothing after the click runs, and the journal stays as it was written before the click.
+    tokio::select! {
+        sent = call(&mut first, "sendMessage", &dying) => panic!("the send came back, the runner did not die: {sent:?}"),
+        _ = browser.clicked() => {}
+    }
     assert_eq!(browser.clicks.load(Ordering::SeqCst), 1);
     drop(first); // no shutdown: the runner is gone with its receipt unread
 

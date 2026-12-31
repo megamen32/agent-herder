@@ -1,5 +1,6 @@
-//! The effect edge of the send journal: `getMessageAdmission` reads it without a browser, and a send writes it around its
-//! click. Every journal failure falls back to what the runner did before it had one.
+//! The effect edge of the send journal: `getMessageAdmission` reads it without a browser (only a send whose runner died
+//! around its click is settled by one read of its chat), and a send writes it around its click. Every journal failure
+//! falls back to what the runner did before it had one.
 use super::super::{
     BrowserAttachment, Config, Provider,
     drafts::{Landed, Mark, Resend, SendRecord, SendState, admission, before_send, payload_hash},
@@ -28,7 +29,7 @@ pub(super) async fn lookup(config: &Config, params: &Value) -> Result<Value, Rpc
     let Ok(record) = Sessions::store(config).sent(id, input) else {
         return Ok(json!({"state":"unknown","pending":true}));
     };
-    let record = settle(config, id, input, record).await;
+    let record = settle(config, id, record).await;
     let settled = match (&record, Sessions::draft_receipt(config, id, input)) {
         (Some(SendRecord { state: SendState::Accepted, .. }), _) | (_, None) => record,
         (_, Some(message)) => Some(SendRecord {
@@ -42,7 +43,7 @@ pub(super) async fn lookup(config: &Config, params: &Value) -> Result<Value, Rpc
 pub(super) async fn journaled(config: &Config, params: &Value) -> Option<Value> {
     let id = session_id(params).ok()?;
     let (text, key, files) = send_options(config.provider, &params["options"]).ok()?;
-    let prior = settle(config, id, key, Sessions::store(config).sent(id, key).ok()??).await;
+    let prior = settle(config, id, Sessions::store(config).sent(id, key).ok()?).await;
     let mut result = json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
     let fields = match before_send(prior.as_ref(), &payload(text, &files)) {
         Resend::Fresh => return None,
@@ -56,8 +57,9 @@ pub(super) async fn journaled(config: &Config, params: &Value) -> Option<Value> 
 
 /// A send still `Sending` whose click was marked is settled by one read of its chat. A chat that cannot be read, or
 /// says nothing sure, leaves the record as it was: unknown, and never a second click.
-async fn settle(config: &Config, id: &str, input: &str, record: SendRecord) -> SendRecord {
-    let Some(mark) = record.mark.as_ref().filter(|_| record.state == SendState::Sending) else { return record };
+async fn settle(config: &Config, id: &str, record: Option<SendRecord>) -> Option<SendRecord> {
+    let record = record?;
+    let Some(mark) = record.mark.as_ref().filter(|_| record.state == SendState::Sending) else { return Some(record) };
     let read = async {
         let mut sessions = Sessions::for_request(config, id, false).await?;
         let landed = sessions.landed(config, id, mark).await;
@@ -68,10 +70,10 @@ async fn settle(config: &Config, id: &str, input: &str, record: SendRecord) -> S
     let settled = match read {
         Ok(Landed::There(message)) => SendRecord { state: SendState::Accepted, message: Some(message), mark: None, ..record },
         Ok(Landed::Absent) => SendRecord { state: SendState::NotSubmitted, message: None, mark: None, ..record },
-        Ok(Landed::Unknown) | Err(_) => return record,
+        Ok(Landed::Unknown) | Err(_) => return Some(record),
     };
     Journal::put(config, &settled);
-    settled
+    Some(settled)
 }
 
 /// The journal row of one send in flight.

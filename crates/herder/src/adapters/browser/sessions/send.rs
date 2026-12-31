@@ -287,6 +287,8 @@ impl Sessions {
     }
 
     /// One read of the chat for a send whose click was marked and whose receipt never came: what the chat shows, decided.
+    /// Only the page's own answer: a refused read stays a refusal, for rows made up from what a stream carried may lack
+    /// the very prompt in question, and "it is not there" sends again.
     pub(in crate::adapters::browser) async fn landed(
         &mut self,
         config: &Config,
@@ -294,8 +296,9 @@ impl Sessions {
         mark: &super::super::drafts::Mark,
     ) -> Result<super::super::drafts::Landed, RpcError> {
         let (remote, _) = self.bound_route(config.provider, id)?.ok_or(RpcError::Missing)?;
-        let rows = self.messages_for_remote(config, &remote, id, 200).await?;
-        let busy = self.read_activity(config, &remote, None).await? != BrowserActivity::Idle;
+        let remote = remote.as_str();
+        let rows = self.read_messages_for_remote(config, (remote, remote), id, 200).await?;
+        let busy = self.read_activity(config, remote, None).await? != BrowserActivity::Idle;
         Ok(super::super::drafts::landed(mark, &rows, busy))
     }
 }
