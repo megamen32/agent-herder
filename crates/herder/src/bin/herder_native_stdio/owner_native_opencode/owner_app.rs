@@ -13,7 +13,6 @@ pub(super) struct OwnerApp {
     pub(super) deliver: Arc<dyn ApplicationPort>,
     pub(super) interrupt: Arc<NativeControl>,
     pub(super) waits: Arc<WaitAutomationApplication>,
-    pub(super) workflows: Arc<WorkflowApplication>,
 }
 
 impl OwnerApp {
