@@ -60,12 +60,14 @@ pub(super) async fn journaled(config: &Config, params: &Value) -> Option<Value> 
 async fn settle(config: &Config, id: &str, record: Option<SendRecord>) -> Option<SendRecord> {
     let record = record?;
     let Some(mark) = record.mark.as_ref().filter(|_| record.state == SendState::Sending) else { return Some(record) };
-    let read = async {
+    // On the heap: in a debug build this read is a large state machine, and inline it made the runner's dispatch future
+    // overflow the stack of a test that drives a connection on an ordinary thread.
+    let read = Box::pin(async {
         let mut sessions = Sessions::for_request(config, id, false).await?;
         let landed = sessions.landed(config, id, mark).await;
         sessions.close().await;
         landed
-    }
+    })
     .await;
     let settled = match read {
         Ok(Landed::There(message)) => SendRecord { state: SendState::Accepted, message: Some(message), mark: None, ..record },
