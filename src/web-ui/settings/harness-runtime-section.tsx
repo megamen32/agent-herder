@@ -1,4 +1,5 @@
 import React from "react";
+import { SwitchedOffLine } from "../switched-off.js";
 
 /**
  * The runtime switches of every harness: what may poll its site and what may
@@ -351,6 +352,15 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
             {view?.releaseOccupancyEnabled ? "Выключить захват ресурсов" : "Включить захват ресурсов"}
           </button>
         </div>
+      </section>
+
+      <section className="herder-settings-block" aria-label="Выключенные аккаунты и харнессы">
+        <h2>Выключенные аккаунты и харнессы</h2>
+        <p className="herder-settings-hint">
+          Выключенное никуда не пропадает: профиль, вход и чаты остаются. Пастух перестаёт показывать
+          аккаунт в лимитах и раздавать дела его харнессу. Те же кнопки стоят на странице лимитов.
+        </p>
+        <SwitchedOffLine />
       </section>
 
       <section className="herder-settings-block" aria-label="Харнессы">

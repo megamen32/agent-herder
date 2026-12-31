@@ -131,11 +131,29 @@ fn every_named_key_is_listed_and_only_its_owner_sees_the_mail() {
         emails: BTreeMap::from([("glm/direct".into(), BTreeMap::from([("glm:key-1".into(), "me@mail.example".into())]))]),
         aliases: BTreeMap::from([("glm:key-1".into(), "Главный".into())]),
     };
-    let page = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, NOW);
+    let page = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, &SwitchedOff::default(), NOW);
     let rows: Vec<_> = page["subscriptions"].as_array().unwrap().iter().map(|s| (s["account"].as_str(), s["reason"].as_str())).collect();
     assert_eq!(rows, [(Some("Главный"), None), (Some("small"), Some("Ключ больше не подходит"))]);
     assert!(!page.to_string().contains('@'));
     assert_eq!(accounts(&plans, &[], &own, NOW)[0], json!({"id":"glm:key-1","title":"GLM","name":"big","alias":"Главный","email":"me@mail.example"}));
+}
+
+#[test]
+fn a_switched_off_account_leaves_the_bars_and_the_line_on_top() {
+    let plans = json!([{"provider":"codex","accounts":[
+        {"backend_id":"key-main","plan_type":"pro","windows":[{"window":"weekly","used_percent":96,"reset_at":NOW + DAY}]},
+        {"backend_id":"key-side","plan_type":"prolite","windows":[{"window":"weekly","used_percent":10,"reset_at":NOW + DAY}]}]}]);
+    let own = Names { aliases: BTreeMap::from([("codex:key-main".into(), "Главный".into())]), ..Names::default() };
+    let on = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, &SwitchedOff::default(), NOW);
+    assert_eq!(on["subscriptions"].as_array().unwrap().len(), 2);
+    assert!(on["headline"].as_str().unwrap().contains("Главный") && on["off"].as_array().unwrap().is_empty());
+    let off = SwitchedOff::read(Some(&json!({ "accounts": ["codex:key-main"] })));
+    let page = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, &off, NOW);
+    let rows: Vec<_> = page["subscriptions"].as_array().unwrap().iter().map(|s| s["accountId"].as_str().unwrap()).collect();
+    assert_eq!(rows, ["codex:key-side"]);
+    assert_eq!(page["off"], json!([{"id":"codex:key-main","title":"ChatGPT","account":"Главный"}]));
+    let line = page["headline"].as_str().unwrap();
+    assert!(!line.contains("Главный"));
 }
 
 #[test]

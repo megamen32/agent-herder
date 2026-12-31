@@ -121,10 +121,19 @@ async fn subscriptions(State(store): State<Store>) -> Answer {
     let (names, own) = tokio::task::spawn_blocking(move || (limit_history::account_names(&state), account_names::load(&state)))
         .await
         .unwrap_or_default();
-    let mut board = limit_board::board_with_rates(&snapshot["plans"], &snapshot["limits"],
+let mut board = limit_board::board_with_rates(&snapshot["plans"], &snapshot["limits"],
         &models.account_plans, &names, &own, now, &snapshot["modelRates"], &snapshot["readWeekly"]);
+    // Keep switched-off accounts out while retaining the newer rate-aware board.
+    if let Some(subscriptions) = board["subscriptions"].as_array_mut() {
+        subscriptions.retain(|subscription| !models.switched_off.account(subscription["accountId"].as_str().unwrap_or_default()));
+    }
+    let off_board = limit_board::board(&snapshot["plans"], &snapshot["limits"], &models.account_plans, &names, &own, &models.switched_off, now);
+    board["headline"] = off_board["headline"].clone();
+    board["off"] = off_board["off"].clone();
     board["checkedAt"] = snapshot["checkedAt"].clone();
-    board["modelRates"] = limit_board::named_rates(snapshot["modelRates"].clone(), &board["subscriptions"]);
+    // The measured rates of a switched-off account leave with its bars.
+    let rates: Vec<Value> = snapshot["modelRates"].as_array().into_iter().flatten().filter(|rate| !models.switched_off.account(rate["accountId"].as_str().unwrap_or_default())).cloned().collect();
+    board["modelRates"] = limit_board::named_rates(Value::Array(rates), &board["subscriptions"]);
     Ok(Json(board))
 }
 

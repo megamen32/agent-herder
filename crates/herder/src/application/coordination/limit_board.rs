@@ -2,6 +2,7 @@
 //! bar per window with the mark of time passed, and one line on top. Pure:
 //! the plan readings, the cached limits and `now` are arguments.
 use crate::application::account_names::{Account, Names, identify};
+use crate::application::switched_off::SwitchedOff;
 use crate::domain::limit_period::{AHEAD_POINTS, mark, period_genitive, same_week, window_length};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -476,10 +477,15 @@ pub fn headline(subs: &[Value]) -> String {
     }
 }
 
-/// The answer of the page: every subscription and the line on top.
-pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], own: &Names, now: i64) -> Value {
-    let subs: Vec<Value> = entries(plans, limits, account_plans, names, own, now).into_iter().map(|(entry, _)| entry).collect();
-    json!({"headline":headline(&subs),"subscriptions":subs})
+/// The answer of the page: every subscription and the line on top. An account
+/// the owner switched off on the site is named apart, to switch it on again.
+pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], own: &Names, off: &SwitchedOff, now: i64) -> Value {
+    let (subs, gone): (Vec<_>, Vec<_>) = entries(plans, limits, account_plans, names, own, now)
+        .into_iter()
+        .partition(|(entry, _)| !off.account(&entry["accountId"].as_str().unwrap_or_default()));
+    let subs: Vec<Value> = subs.into_iter().map(|(entry, _)| entry).collect();
+    let gone: Vec<Value> = gone.into_iter().map(|(entry, whose)| json!({"id":whose.id,"title":entry["title"],"account":whose.name()})).collect();
+    json!({"headline":headline(&subs),"subscriptions":subs,"off":gone})
 }
 
 /// Same public board, with optional estimates joined only to actual weekly

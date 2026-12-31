@@ -7,6 +7,7 @@ import {
   profileView,
   type SigninProfile,
 } from "./claude-signin-model.mjs";
+import { SwitchButton, useSwitchedOff } from "./switched-off.js";
 
 const ENDPOINT = "/api/settings/claude-signin";
 
@@ -55,6 +56,7 @@ function ProfileRow({ profile, now, onChange }: { profile: SigninProfile; now: n
     <div className="row-top">
       <strong>{profileName(profile.id)}</strong>
       <span className={`state ${state.tone}`}>{state.text}</span>
+      <SwitchButton kind="account" id={`claude:${profile.id}`} />
     </div>
     {limits && <p className="row-sub">{limits.text}</p>}
     {limits?.last && <p className="row-sub">{limits.last}</p>}
@@ -72,6 +74,7 @@ export function ClaudeSigninPanel() {
   const [profiles, setProfiles] = React.useState<SigninProfile[] | null>(null);
   const [now, setNow] = React.useState(Date.now());
   const [error, setError] = React.useState<string | null>(null);
+  const off = useSwitchedOff();
   const load = React.useCallback(async () => {
     try {
       const response = await fetch(ENDPOINT, { cache: "no-store" });
@@ -83,7 +86,8 @@ export function ClaudeSigninPanel() {
       setError("Не удалось узнать, где выполнен вход в Claude.");
     }
   }, []);
-  React.useEffect(() => { void load(); }, [load]);
+  // A profile switched off on the site leaves the card at once.
+  React.useEffect(() => { void load(); }, [load, off]);
   const delay = profiles ? pollDelay(profiles) : 0;
   React.useEffect(() => {
     if (!delay) return;
