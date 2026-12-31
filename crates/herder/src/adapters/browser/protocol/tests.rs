@@ -469,6 +469,7 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
     use std::sync::{Arc, Mutex};
     const CHAT: &str = "6b26a218-9318-83eb-be97-1b9b22e4ae43";
+    const BOUND: &str = "c0010000-0000-4000-8000-000000000001";
     struct Browser(Mutex<Vec<String>>);
     impl BrowserMcp for Browser {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
@@ -477,7 +478,7 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
             Ok(match tool {
                 "browser_script_events" => {
                     let dot = format!("{}~{}", "a".repeat(64), "b".repeat(32));
-                    let rows = json!([{"id": CHAT, "title": "Разбор счетов", "at": "2026-12-24T10:00:00Z", "origin": null}, {"dot": dot, "title": "Точка", "primary": true}]);
+                    let rows = json!([{"id": CHAT, "title": "Разбор счетов", "at": "2026-12-24T10:00:00Z", "origin": null}, {"id": BOUND, "title": "Сверка расходов"}, {"dot": dot, "title": "Точка", "primary": true}]);
                     json!({"events": [{"name": "ready", "data": {}}, {"name": "chats", "ts": 1, "data": {"chats": rows}}], "next": 2})
                 }
                 "browser_tabs" => json!({"tabs": [], "leases": []}),
@@ -492,9 +493,15 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     cfg.bezbrowser_namespace = Some("fixture".into());
     cfg.bezbrowser = Some(browser.clone());
     cfg.home = home.path().into();
+    let drafts = super::super::sessions::Sessions::store(&cfg);
+    let draft = drafts.create("Initial prompt").unwrap();
+    drafts.begin(&draft.id).unwrap();
+    drafts.bind(&draft.id, BOUND, "input-1", "bezbrowser-tab-2").unwrap();
+    let draft_id = format!("chatgpt::{}", draft.id.replacen(':', "%3A", 1));
     let frames = [
         ("initialize", json!({"harness":"chatgpt","ahapVersion":"0.1"})),
         ("init", json!({})),
+        ("listSessions", json!({})),
         ("listSessions", json!({"options": {"inventory": true}})),
         ("getSession", json!({"id": format!("chatgpt::{CHAT}")})),
         ("shutdown", json!({})),
@@ -504,16 +511,20 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     let mut output = Vec::new();
     serve(cfg, input.as_bytes(), &mut output).await.unwrap();
     let answers: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    let listed: Vec<_> = answers[2]["result"].as_array().unwrap_or_else(|| panic!("{answers:?}")).iter().map(|row| (row["id"].as_str().unwrap(), row["title"].as_str().unwrap())).collect();
+    let listed: Vec<_> = answers[3]["result"].as_array().unwrap_or_else(|| panic!("{answers:?}")).iter().map(|row| (row["id"].as_str().unwrap(), row["title"].as_str().unwrap())).collect();
     let dot = format!("chatgpt::dot_{}_{}", "a".repeat(64), "b".repeat(32));
     assert_eq!(listed, [(format!("chatgpt::{CHAT}").as_str(), "Разбор счетов"), (dot.as_str(), "Dot")]);
-    let row = &answers[3]["result"];
+    let row = &answers[4]["result"];
     assert_eq!((row["title"].as_str(), row["status"].as_str(), row["lastActivity"].as_str()), (Some("Разбор счетов"), Some("unknown"), Some("2026-12-24T10:00:00.000Z")), "{answers:?}");
     assert_eq!(row["meta"]["noOpenTab"], true);
     // Herder did not create them: the account's own chat is a person's, so is the Dot.
-    let signs: Vec<_> = answers[2]["result"].as_array().unwrap().iter().map(|row| row["meta"]["startSign"].as_str()).collect();
+    let signs: Vec<_> = answers[3]["result"].as_array().unwrap().iter().map(|row| row["meta"]["startSign"].as_str()).collect();
     assert_eq!(signs, [Some("client_chat"), Some("dot")], "{answers:?}");
     assert_eq!(row["meta"]["startSign"], "client_chat");
+    let rows = answers[2]["result"].as_array().unwrap_or_else(|| panic!("{answers:?}"));
+    let bound = rows.iter().filter(|row| row["id"] == draft_id).collect::<Vec<_>>();
+    assert_eq!(bound.len(), 1, "{rows:?}");
+    assert_eq!(bound[0]["title"], "Сверка расходов");
     let calls = browser.0.lock().unwrap();
     assert!(calls.iter().all(|call| call == "browser_script_events:" || call == "browser_tabs:list"), "no tab, no request: {calls:?}");
 }
