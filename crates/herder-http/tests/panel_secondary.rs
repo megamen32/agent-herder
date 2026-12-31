@@ -311,6 +311,11 @@ async fn api(
                 json!({"data":data,"cursor":{}})
             }
         },
+        // OpenCode lists a session as running while its question form waits.
+        "/api/session/active" if mode.load(Ordering::SeqCst) >= 3 => {
+            json!({"data":{"ses_Page49":{"type":"running"}}})
+        }
+        "/api/session/active" => json!({"data":{}}),
         path if path.starts_with("/api/session/ses_") && !path[13..].contains('/') => {
             let mut r = row;
             r["id"] = json!(path.rsplit('/').next().unwrap());

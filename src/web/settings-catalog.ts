@@ -311,10 +311,10 @@ export const DEFAULT_PROFILES: readonly SettingsProfile[] = [
   {
     id: "profile/opencode",
     humanName: "Профиль OpenCode",
-    action: "Среда opencode через комбо-модель.",
+    action: "Среда opencode через нативный маршрут OCX.",
     scope: { kind: "mesh" },
     harness: "opencode",
-    model: "omniroute/minimax-combo-m3.1",
+    model: "opencodex/gpt-6-luna",
   },
 ];
 
