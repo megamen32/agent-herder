@@ -1,7 +1,7 @@
 name: Architecture guard
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, closed]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, edited, closed]
 
 # A newer commit ends the check of the older one instead of queueing behind it.
 concurrency:
@@ -28,5 +28,9 @@ jobs:
           REMOVE_AFTER_OK: ${{ contains(github.event.pull_request.labels.*.name, 'expired-ok') && '1' || '0' }}
         run: |
           python3 -m pip install --quiet pytest
-          python3 -m pytest -q tests/native/test_check_remove_after.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_ci_docs_only.py tests/native/test_full_build_once.py tests/native/test_tested_tree.py tests/native/test_traz.py
+          python3 -m pytest -q tests/native/test_check_remove_after.py tests/native/test_check_replaced_code.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_ci_docs_only.py tests/native/test_full_build_once.py tests/native/test_tested_tree.py tests/native/test_traz.py
           python3 scripts/check_remove_after.py
+      - name: Check replaced code
+        uses: ./.github/actions/replaced-code-check
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
