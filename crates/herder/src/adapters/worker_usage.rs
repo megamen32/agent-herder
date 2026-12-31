@@ -1,6 +1,7 @@
 //! Read-only local usage inputs for the worker model settings.
 pub(crate) mod codex;
 pub mod jobs;
+pub(crate) mod hand_out_rating;
 mod routes;
 use super::quota_providers::model_plan;
 use crate::application::router_quota::{backend_id, path};

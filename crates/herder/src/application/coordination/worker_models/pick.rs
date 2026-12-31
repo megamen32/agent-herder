@@ -94,18 +94,8 @@ pub(super) fn accounts(models: &WorkerModels, topic: &str, place: &Place) -> Vec
     ids.into_iter().map(|id| Place { model: Some(id), ..place.clone() }).collect()
 }
 
-pub(super) fn standing(models: &WorkerModels, model: &str) -> Standing {
+pub(in crate::application::coordination) fn standing(models: &WorkerModels, model: &str) -> Standing {
     models.standings.get(model).copied().unwrap_or(UNKNOWN)
-}
-
-/// Where the place of a name stands in this project, by the account it would
-/// take. All that are past the mark are equal: there the owner's order of the
-/// names decides, which accounts do not have.
-pub(super) fn standing_of(models: &WorkerModels, topic: &str, name: &str) -> (bool, bool, bool, i64) {
-    let (used_up, kept, unknown, past, _) =
-    models.places.get(name).and_then(|place| accounts(models, topic, place).into_iter().next())
-        .and_then(|place| Some(standing(models, place.model.as_deref()?))).unwrap_or(UNKNOWN);
-    (used_up, kept, unknown, past.min(0))
 }
 
 #[cfg(test)]

@@ -5,7 +5,8 @@
 
 use super::channel::Size;
 use super::channel_store::ChannelStore;
-use super::model_results::{Dispatch, Said, Sized, attempts, dispatches};
+use super::model_results::{Dispatch, Said, Sized, attempts, dispatches, table_with_costs};
+use super::worker_models::levels::{BenchRow, Quality};
 #[path = "model_result_costs.rs"]
 mod costs;
 use crate::application::automation_jobs::{JobRecord, JobRegistry};
@@ -150,6 +151,33 @@ fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized
     (asks, sizes, issues)
 }
 
+const QUALITY_FILE: &str = "model-results-quality.json";
+
+pub(super) fn cached_quality(root: &Path) -> Vec<BenchRow> {
+    serde_json::from_value(crate::adapters::worker_usage::load(&root.join(QUALITY_FILE))).unwrap_or_default()
+}
+
+/// Refresh at most hourly on the start path, without fetching prices or plans.
+/// The results page and the start path share the same bounded history reader.
+pub(super) fn quality(store: &ChannelStore, jobs: Option<&JobRegistry>) -> Vec<BenchRow> {
+    use crate::adapters::worker_usage::{fresh, save};
+    let root = store.root();
+    let file = root.join(QUALITY_FILE);
+    let Some(jobs) = jobs.filter(|_| !fresh(&file, 3600)) else { return cached_quality(root); };
+    let lock = fs::OpenOptions::new().create(true).append(true).open(root.join("model-results-quality.lock"));
+    let Ok(lock) = lock else { return cached_quality(root); };
+    if lock.try_lock().is_err() || fresh(&file, 3600) { return cached_quality(root); }
+    let (asks, sizes, _) = inputs(store, jobs);
+    let rows = attempts(&asks, &sizes);
+    let summary: Vec<_> = table_with_costs(&rows, |_, _| None).cells.into_iter().map(|cell| BenchRow {
+        model: cell.model,
+        size: cell.size,
+        quality: Quality { samples: cell.given - cell.cut, finished: cell.first + cell.repaired },
+    }).collect();
+    save(&file, &json!(summary));
+    summary
+}
+
 /// The table of results per model, with what could not be read.
 pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
     let (mut asks, sizes, mut issues) = inputs(store, jobs);
@@ -165,7 +193,7 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
     }
     let rows = attempts(&asks, &sizes);
     let routes = crate::adapters::worker_usage::Routes::read();
-    let cells = super::model_results::table_with_costs(&rows, |session, model| {
+    let cells = table_with_costs(&rows, |session, model| {
         costs.price(session, model, &routes.resolve(model).1)
     }).cells;
     json!({"cells": cells, "issues": issues})

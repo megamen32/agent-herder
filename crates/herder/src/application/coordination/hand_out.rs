@@ -10,10 +10,16 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 mod accounts;
+#[cfg(unix)]
+mod routing_preview;
+#[cfg(unix)]
+pub use routing_preview::previews;
 mod ladder;
 mod pace;
 pub(super) use pace::fair;
-pub(super) use accounts::{Refused, Slots};
+pub(super) use accounts::{Refused, RouteContext, Slots};
+#[cfg(unix)]
+pub(super) use routing_preview::load_scores;
 #[cfg(test)]
 use accounts::SignInScope;
 
@@ -260,13 +266,18 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let members_free = slots.members_free();
     let mut start = |(_, task, planner): (&String, &Task, bool), full: bool| {
         if planner && planning { return None; }
-        let names = names(models, topic, task, if planner { Size::L } else { task.size? });
+        let size = if planner { Size::L } else { task.size? };
+        let names = names(models, topic, task, size);
         let steps = if planner { vec![] } else { steps(models, topic, task) };
-        let mut route = worker_models::project_route(models, topic, &every_name(&steps, names));
-        if planner { route.retain(|place| place.members.is_empty()); }
-        if route.is_empty() { return None; }
+        let names = every_name(&steps, names);
+        let mut candidates = worker_models::project_route(models, topic, &names);
+        if planner { candidates.retain(|place| place.members.is_empty()); }
+        if candidates.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
-        let route = slots.fitting(in_folder(models, route, &folder), models, task.urgent)?;
+        let plan = slots.plan(models, topic, size, &names, RouteContext {
+            planner, urgent: task.urgent, folder: Some(&folder),
+        });
+        let route = slots.select(plan.route, || in_folder(models, candidates, &folder))?;
         let by_member = slots.by_member(&route);
         if full && !by_member { return None; }
         slots.take(&route);

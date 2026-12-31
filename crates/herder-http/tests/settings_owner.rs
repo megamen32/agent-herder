@@ -144,7 +144,7 @@ async fn mounted_owner_settings() {
     assert_eq!(response.status(), 200);
     let snapshot = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(snapshot["limits"], json!({}));
-    assert_eq!(snapshot["strength"], json!({"Luna":{"rank":66,"of":81,"effort":"low","ours":null}}));
+    assert_eq!(snapshot["strength"], json!({"Luna":{"rank":66,"of":81,"coding":0,"effort":"low","ours":null}}));
     assert!(snapshot["checkedAt"].is_string());
     assert_eq!(client.get(&limits).send().await.unwrap().json::<serde_json::Value>().await.unwrap(), snapshot);
 

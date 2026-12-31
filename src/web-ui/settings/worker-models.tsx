@@ -1,4 +1,5 @@
 import React from "react";
+import { WorkerLevelPreview, type Preview } from "./worker-level-preview.js";
 import { humanModelName, LimitBar, type LimitMark } from "../quota-panel.js";
 
 const endpoint = "/api/settings/worker-models";
@@ -7,10 +8,7 @@ type Size = keyof typeof titles;
 type Levels = (string | string[])[];
 type Lists = Partial<Record<Size, Levels>>;
 
-function pack(groups: string[][]): Levels {
-  return groups.filter(group => group.length).map(group => group.length === 1 ? group[0] : group);
-}
-type Project = { sizes: Lists; folder?: string; handOut?: boolean; planner?: boolean; parallel?: number; without?: string[]; onlyAccounts?: string[]; exceptAccounts?: string[]; parts?: string[] };
+type Project = { sizes: Lists; equalPercent?: number; folder?: string; handOut?: boolean; planner?: boolean; parallel?: number; without?: string[]; onlyAccounts?: string[]; exceptAccounts?: string[]; parts?: string[] };
 // A place names an instance or members of the mail (Dots that take work by letter), never both.
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
@@ -18,7 +16,7 @@ type Models = {
   accountProviders?: Record<string, Record<string, string>>;
   accountPlaces?: Record<string, string[]>;
   accountParallel?: Record<string, number>;
-  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean; byMark?: boolean;
+  sizes: Lists; equalPercent?: number; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean; byMark?: boolean;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
@@ -28,7 +26,7 @@ type Account = { unavailable?: Limit["accountUnavailable"]; name?: string; repor
 type Limit = { accountUnavailable?: "auth" | "no_active_plan" | "insufficient_balance" | null; remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
-type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
+type Props = { routing?: Record<string, Partial<Record<Size, Preview>>>; knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
 
 export function move(list: string[], from: number, to: number) {
   if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) return list;
@@ -119,35 +117,17 @@ function focusPlace(name: string) {
   });
 }
 
-export function Cards({ models, limits, strength = {}, change, project }: Props & { project?: string }) {
+export function Cards({ models, limits, strength = {}, routing, change, project }: Props & { project?: string }) {
   const own: Project | undefined = project === undefined ? undefined : models.projects[project] ?? { sizes: {} };
   const off = models.off ?? [];
   return <div className="worker-models-grid">{(Object.keys(titles) as Size[]).map(size => {
     const override = own?.sizes[size];
     const levels = override ?? models.sizes[size] ?? [];
-    const groups = levels.map(level => [level].flat());
-    const list = groups.flat();
-    const positions = groups.flatMap((group, i) => group.map(() => i));
-    function join(index: number) {
-      const i = positions[index];
-      const next = groups.slice();
-      if (i === positions[index - 1]) {
-        const cut = index - positions.indexOf(i);
-        next.splice(i, 1, groups[i].slice(0, cut), groups[i].slice(cut));
-      } else next.splice(i - 1, 2, groups[i - 1].concat(groups[i]));
-      update(pack(next));
-    }
+    const list = levels.flat();
+    const preview = (routing?.[project ?? ""] ?? routing?.[""])?.[size];
     function reorder(from: number, to: number) {
       const moved = move(list, from, to);
-      if (moved === list) return;
-      const ids = positions.filter((_, index) => index !== from);
-      ids.splice(to, 0, to > 0 && ids[to - 1] === ids[to] ? ids[to] : -1);
-      const next: string[][] = [];
-      moved.forEach((name, index) => {
-        if (ids[index] !== ids[index - 1]) next.push([]);
-        next[next.length - 1].push(name);
-      });
-      update(pack(next));
+      if (moved !== list) update(moved);
     }
     const choices = available(models, list);
     function update(next?: Levels) {
@@ -162,11 +142,10 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
     return <div className="worker-card" key={size}>
       <strong><small>{size}</small> {titles[size]}</strong>
       {own && (override ? <button type="button" onClick={() => update()}>Вернуть общий список</button> : <small>как у всех</small>)}
+      {preview && <WorkerLevelPreview plan={preview} />}
       <ol>{list.map((name, index) => {
         const limit = projectLimit(models, own, limits, name);
-        return <li key={name}
-        data-joined={positions[index] === positions[index - 1] || undefined}
-        data-next={positions[index] === positions[index + 1] || undefined} className={off.includes(name) ? "worker-off" : undefined}>
+        return <li key={name} className={off.includes(name) ? "worker-off" : undefined}>
         <button type="button" className="worker-grip" aria-label={`Переместить ${name}`} title="Перетащите или нажмите ↑ либо ↓"
           onKeyDown={event => {
             if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
@@ -204,9 +183,7 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
         <details className="worker-options"><summary aria-label={`Действия: ${name}`}>⋯</summary>
           {strength[name] && <small>{strengthText(strength[name])}</small>}
           {limit && <small>{limitText(limit)}</small>}
-          {index > 0 && <label><input type="checkbox" aria-label={`${name} наравне с предыдущей`}
-            checked={positions[index] === positions[index - 1]} onChange={() => join(index)} />наравне с предыдущей</label>}
-          <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(pack(groups.map(group => remove(group, name))))}>× Убрать</button>
+          <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(remove(list, name))}>× Убрать</button>
         </details>
         {Object.hasOwn(models.places, name) && <div className="model-meters">
           <MeterRow label="Сила" meter={strengthMeter(strength[name])}
@@ -215,9 +192,8 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
         </div>}
       </li>;
       })}</ol>
-      {groups.some(group => group.length > 1) && <small>Из равных берётся та, чья подписка сильнее отстаёт по времени. Если все уже впереди него, решает порядок в списке</small>}
       <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
-        onChange={event => update([...levels, event.target.value])}>
+        onChange={event => update([...list, event.target.value])}>
         <option value="" disabled>Добавить модель</option>
         {choices.map(name => <option key={name} value={name}>{versionedName(models, name)}</option>)}
       </select>
@@ -353,6 +329,12 @@ export function Editor(props: Props) {
       })}
     </section>}
     <details className="card"><summary>Настройки проектов и архива</summary>
+    <label>Допуск равенства моделей, % <input type="number" min="0" max="100" step="1" defaultValue={models.equalPercent ?? ""} placeholder="10"
+      aria-label="Общий допуск равенства моделей"
+      onChange={event => {
+        const input = event.target;
+        if (input.validity.valid) change({ ...models, equalPercent: input.value ? input.valueAsNumber : undefined });
+      }} /></label>
     <label>Убирать законченные чаты в архив: <select aria-label="Убирать законченные чаты в архив"
       value={models.archiveAfterMinutes ?? 0}
       onChange={event => change({ ...models, archiveAfterMinutes: Number(event.target.value) })}>
@@ -395,6 +377,12 @@ export function Editor(props: Props) {
                 const input = event.target;
                 if (input.validity.valid) update({ parallel: input.value ? input.valueAsNumber : undefined });
               }} onBlur={event => { event.target.value = String(project.parallel ?? ""); }} /></label>
+            <label>Допуск равенства моделей, % <input type="number" min="0" max="100" step="1"
+              aria-label={`Допуск равенства моделей: ${name}`} defaultValue={project.equalPercent ?? ""} placeholder={String(models.equalPercent ?? 10)}
+              onChange={event => {
+                const input = event.target;
+                if (input.validity.valid) update({ equalPercent: input.value ? input.valueAsNumber : undefined });
+              }} /></label>
             <label>Не использовать<input placeholder="Названия через запятую" defaultValue={project.without?.join(", ") ?? ""}
               onChange={event => update({ without: event.target.value.split(",").map(item => item.trim()).filter(Boolean) })} /></label>
           </div>
@@ -487,6 +475,7 @@ export function WorkerModelsSection() {
   const [knownProjects, setKnownProjects] = React.useState<KnownProjects>({});
   const [models, setModels] = React.useState<Models>();
   const [limits, setLimits] = React.useState<Props["limits"]>({});
+  const [routing, setRouting] = React.useState<Props["routing"]>({});
   const [strength, setStrength] = React.useState<Props["strength"]>({});
   const [problem, setProblem] = React.useState<string>();
   const [state, setState] = React.useState<State>("idle");
@@ -505,23 +494,27 @@ export function WorkerModelsSection() {
   const settled = !!models && (state === "idle" || state === "saved");
   React.useEffect(() => {
     if (!settled) return;
+    let active = true;
     void fetch(`${endpoint}/limits`).then(async response => {
       if (!response.ok) return;
       const answer = await response.json();
+      if (!active) return;
       setLimits(answer.limits ?? {});
+      setRouting(answer.routing ?? {});
       setStrength(answer.strength ?? {});
     }).catch(() => {});
+    return () => { active = false; };
   }, [settled]);
   return <section className="worker-models" aria-label="Кому раздавать дела">
-    <p className="hint">Сначала пастух пробует верхнюю модель. Перетащите её за ручку или нажмите ↑ и ↓. Изменения сохраняются автоматически.</p>
+    <p className="hint">Пастух сам строит уровни силы. Порядок в списке задаёт места без оценки или лимита; перетащите их за ручку или нажмите ↑ и ↓. Изменения сохраняются автоматически.</p>
     <details><summary>Как выбирается модель</summary>
-    <p><a href="https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset" target="_blank" rel="noreferrer">Место в рейтинге Arena для агентов</a>, меньше значит сильнее.</p>
+    <p>Для уровней берётся <a href="https://llmbenchmark.ai/rankings/vibe-coding" target="_blank" rel="noreferrer">Vibe Coding Index (0–100)</a> или оценка из настроек, не баллы Arena. Модели сравниваются с сильнейшей в своём уровне. Из равных идёт та, у которой больше запаса до отметки времени; допуск 0% сохраняет строгий порядок по силе.</p>
     <p>Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
     </details>
     {problem && (state === "idle" || state === "saved") && <p role="alert">{problem}</p>}
     {models && <>
       <SaveStatus state={state} retry={() => save(models)} />
-      <Editor knownProjects={knownProjects} models={models} limits={limits} strength={strength} change={next => { setModels(next); save(next); }} />
+      <Editor knownProjects={knownProjects} models={models} limits={limits} strength={strength} routing={routing} change={next => { setModels(next); save(next); }} />
     </>}
   </section>;
 }
