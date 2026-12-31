@@ -322,7 +322,7 @@ async fn put_off_work_returns_to_its_author_and_then_to_a_newcomer() {
 }
 
 #[test]
-fn goal_set_needs_a_review_date_and_goal_list_keeps_it_until_the_day() {
+fn goal_set_defaults_a_review_date_and_goal_list_brings_work_back_on_its_day() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path());
     let mut context = Context::now("mcp:test".into()).unwrap();
@@ -331,24 +331,44 @@ fn goal_set_needs_a_review_date_and_goal_list_keeps_it_until_the_day() {
     context.now_ms = at(&context.at);
     let call = |context: &Context, name: &str, mut args: serde_json::Value| {
         args["topic"] = "herder".into();
-        mailbox::call_with_jobs(&store, name, args, context, None)
+        mailbox::call_with_jobs(&store, name, args, context, None).unwrap()
+    };
+    let get = |context: &Context, id: &str| {
+        let list = call(context, "goal_list", serde_json::json!({}));
+        list["tasks"].as_array().unwrap().iter().find(|task| task["id"] == id)
+            .unwrap_or_else(|| panic!("{id} is missing: {list}")).clone()
     };
     let mut item = serde_json::json!({
-        "me": "author", "id": "deferred", "state": "open", "text": "Write the report",
+        "me": "author", "id": "default-date", "state": "open", "text": "Write the report",
         "until": "the numbers arrive", "note": "The data is not ready"
     });
-    let list = |context: &Context| call(context, "goal_list", serde_json::json!({})).unwrap()["tasks"].clone();
-    let refusal = call(&context, "goal_set", item.clone()).unwrap_err();
-    assert_eq!(refusal.code, "due_required");
-    assert!(refusal.message.contains("YYYY-MM-DD"), "{refusal:?}");
-    assert_eq!(list(&context), serde_json::json!([]), "a rejected edit wrote nothing");
+    let default_due = "2027-01-07T07:00:00Z";
+    let saved = call(&context, "goal_set", item.clone());
+    assert_eq!(saved["changed"], true);
+    assert_eq!(saved["task"]["due"], default_due);
+    let hint = saved["hint"].as_str().unwrap();
+    assert!(hint.contains(default_due) && hint.contains("Pass `due`"), "{hint}");
+
+    item["id"] = serde_json::json!("explicit-date");
     item["due"] = serde_json::json!("2027-01-01");
-    assert_eq!(call(&context, "goal_set", item).unwrap()["task"]["due"], "2027-01-01");
-    assert_eq!(list(&context)[0]["due"], "2027-01-01");
-    assert_eq!(list(&context)[0]["standing"], "later");
-    context.at = "2027-01-01T00:00:00Z".into();
-    context.now_ms = at(&context.at);
-    assert_eq!(list(&context)[0]["standing"], "decide");
+    let saved = call(&context, "goal_set", item);
+    assert_eq!(saved["task"]["due"], "2027-01-01");
+    assert!(!saved["hint"].as_str().unwrap_or_default().contains("one week ahead"), "{saved}");
+
+    for (id, due, day) in [
+        ("default-date", default_due, default_due),
+        ("explicit-date", "2027-01-01", "2027-01-01T00:00:00Z"),
+    ] {
+        let listed = get(&context, id);
+        assert_eq!(listed["due"], due);
+        assert_eq!(listed["standing"], "later");
+        let mut review = Context::now("mcp:test".into()).unwrap();
+        review.now_ms = at(day) - 1;
+        assert_eq!(get(&review, id)["standing"], "later");
+        review.at = day.into();
+        review.now_ms = at(day);
+        assert_eq!(get(&review, id)["standing"], "decide");
+    }
 }
 
 /// A plan is items that name what goes before them: whoever waits is woken

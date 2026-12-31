@@ -82,7 +82,7 @@ pub fn prompt(c: &Channel, topic: &str, task: &Task, now: i64) -> String {
     if let Some(until) = task.until.as_deref() {
         let _ = writeln!(
             text,
-            "{id} was put off until: {until}. Reason given: {}. Check whether this holds now. It holds: start it with goal_set until \"\", due \"\", state open and assignee \"\". It does not: set state open, a new due date and a fresh reason in note. Only the owner can know: ask the owner with question.",
+            "{id} was put off until: {until}. Reason given: {}. Check whether this holds now. It holds: start it with goal_set until \"\", state open and assignee \"\". It does not: put it off again with a fresh reason in note (and due if you know when). Only the owner can know: ask the owner with question.",
             task.goal.note.as_deref().unwrap_or("none")
         );
     }
@@ -97,7 +97,7 @@ Do not write code or open PRs. You may call goal_set on this branch and its desc
 2. Close the branch with proof only if its own check holds. Closed children alone prove nothing.
 3. Otherwise file one to five items with parent, size, check and gain. Drop obsolete work. If items closed without progress, change approach.
 4. Decide reversible matters yourself. Ask the owner only before deleting data, spending money, changing keys or messaging real customers. Use question in plain Russian on the item that needs it.
-5. Or defer with state open and a future due date; give the reason and optionally a condition in until. As lead, record your decision in the branch note. As planner answer outcome done with the decision in result, or not_done with the reason. The decision (the note, or the result) begins with one plain Russian sentence for the owner, no ids or code names; details may follow after a line break, in English."#
+5. Or defer with due, or until a condition in words (until), and explain why. As lead, record your decision in the branch note. As planner answer outcome done with the decision in result, or not_done with the reason. The decision (the note, or the result) begins with one plain Russian sentence for the owner, no ids or code names; details may follow after a line break, in English."#
     );
     let mut rows = tree::below(c, task);
     if task.level.as_deref() == Some("goal") {

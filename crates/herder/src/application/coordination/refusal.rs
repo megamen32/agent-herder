@@ -62,7 +62,6 @@ pub fn explain(code: &str) -> &'static str {
         "invalid_title" => "title is empty, longer than 80 characters or has control characters.",
         "invalid_task_id" => "id is not a valid item id: use 1 to 128 bytes without whitespace or control characters.",
         "invalid_level" => "level must be \"goal\" or \"direction\".",
-        "due_required" => "Set due to a future date (YYYY-MM-DD) or an RFC 3339 timestamp with a time zone.",
         "invalid_due" => "due is not a date herder reads: give an RFC 3339 moment (2026-12-31T09:00:00Z) or a day (2026-12-31).",
         "invalid_after" => "after has more than 32 ids or one that is not a valid id: give at most 32 item ids.",
         "invalid_until" => "until is not accepted: for an item it is a plain condition of up to 200 bytes, for a memory record an RFC 3339 time.",
