@@ -26,7 +26,6 @@ export type Result = { by: string; task: string; state: string; opinion: string;
 export type Problem = { title: string; why: string; fix: string; weight: 1 | 2 | 3; from: number[] };
 
 const minute = 60000, home = "agents-projects/focus-group";
-const folder = `/home/roomhacker/${home}`;
 export const defaultPeople = (textRoute: AskStep[], visualRoute: AskStep[]): Person[] => [
   { name: "boss", who: "a busy owner of a small business, no programmer, wants a result in two minutes and hates jargon", route: textRoute },
   { name: "phone", who: "somebody who opened the product on a phone on the way home", phone: true, sees: true, route: visualRoute },
@@ -133,6 +132,7 @@ curl -sS --max-time 100 --unix-socket "$1/hands.sock" -d @- "http://hands/$2"`;
 
 export default async function main(args: Args) {
   if (!args?.url) throw Error("url is missing");
+  const folder = `${(await shell(exec, 'printf %s "$HOME"', [])).trim()}/${home}`;
   const visualRoute = args.visualRoute ?? [{ cwd: folder, retries: 2 }];
   const textRoute = args.textRoute ?? visualRoute;
   const group = args.people ?? defaultPeople(textRoute, visualRoute), turns = args.turns ?? 8;

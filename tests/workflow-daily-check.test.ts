@@ -17,7 +17,9 @@ test('one item per open fault, independent probes and a letter even on recovery'
   vi.stubGlobal('mcp', mesh);
   vi.stubGlobal('herder', async (name: string, args: any) => {
     if (name === 'session_list' && broken) throw Error('timeout');
-    if (name === 'goal_list') return {tasks};
+    if (name === 'goal_list') return {tasks: args.all ? tasks : []};
+    if (name === 'workflow_runs' && args.name === 'memory-tidy-daily' && args.state === 'completed' && args.limit === 1)
+      return {runs:[{result:{projects:{example:{reviewed:2}}}}]};
     if (name === 'goal_set') tasks.push({...args,from:args.me,at:new Date(time).toISOString()});
     if (name === 'mailbox_post') letters.push(args);
     if (name === 'workflow_list') return {workflows:[]};
@@ -33,7 +35,8 @@ test('one item per open fault, independent probes and a letter even on recovery'
   tasks.length = 0;
   broken = false;
   time += 86400000;
-  await main();
+  const result = await main();
+  expect(result.memory).toEqual({example:{reviewed:2}});
   expect(tasks).toHaveLength(0);
   expect(mesh).toHaveBeenCalledTimes(9);
   expect(letters).toHaveLength(3);

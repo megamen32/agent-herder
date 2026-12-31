@@ -81,7 +81,6 @@ crates/herder-http/src/panel/human_questions/common.rs	Some("claude")=>claude_an
 crates/herder-http/src/panel/human_questions/common.rs	Some("codex")=>{
 crates/herder-http/src/panel/human_questions/common.rs	Some("opencode")=>{
 crates/herder-http/src/panel/human_questions/forms.rs	json!({"id":format!("opencode:{scope}:{key}"),"source":"opencode","status":"pending","kind":"user","read_only":false,
-crates/herder-http/src/panel/inspect/verdict.rs	let restricted = ask.harness == "opencode" && restricted_project(&ask.cwd);
 crates/herder-http/src/preflight.rs	if registered_only || matches!(harness, "codex" | "claude" | "zcode") {
 crates/herder-http/src/preflight.rs	if registered_only || matches!(harness, "codex" | "claude" | "zcode") {
 crates/herder-http/src/preflight.rs	if registered_only || matches!(harness, "codex" | "claude" | "zcode") {

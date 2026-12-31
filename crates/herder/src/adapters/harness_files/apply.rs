@@ -3,8 +3,9 @@
 //! A file is replaced whole through a temporary file next to it, and only if nobody edited it
 //! meanwhile (`opencode::extension_files::Files`), so a worker never reads half a config.
 use super::{
-    FileHarness, capabilities,
+    capabilities,
     plan::{self, Seen, Step},
+    FileHarness,
 };
 use crate::{
     adapters::{
@@ -12,7 +13,7 @@ use crate::{
         opencode::extension_files::Files,
     },
     domain::{
-        extension_change::{ExtensionChange, plan_change},
+        extension_change::{plan_change, ExtensionAction, ExtensionChange},
         extensions::{ExtensionCaps, ExtensionKind, ExtensionScope},
     },
 };
@@ -101,6 +102,9 @@ pub fn list(
             &seen(files, Some(project), kinds.contains(&ExtensionKind::Skill))?,
             kinds,
         )?);
+    }
+    if files.harness == super::Harness::Codex && kinds.contains(&ExtensionKind::Skill) {
+        super::codex_scope::store(files).annotate(&mut rows)?;
     }
     Ok(rows)
 }
@@ -197,7 +201,7 @@ fn apply_one(
     ))
 }
 
-/// Applies a skill switch with one config read and one atomic replacement.
+/// Journal project policies independently; batch unmanaged Codex toggles into one atomic edit.
 pub fn apply_many(
     files: &FileHarness,
     changes: &[ExtensionChange],
@@ -214,68 +218,129 @@ pub fn apply_many(
             return Err("one_kind_and_scope_per_call");
         }
     }
-    if files.harness != super::Harness::Codex
-        || first.kind != ExtensionKind::Skill
-        || !matches!(
-            first.change,
-            crate::domain::extension_change::ExtensionAction::Enable
-                | crate::domain::extension_change::ExtensionAction::Disable
-        )
-    {
+    use ExtensionAction::{Disable, Enable, ProjectOnly};
+    if files.harness != super::Harness::Codex || first.kind != ExtensionKind::Skill {
         return changes
             .iter()
             .map(|change| apply_one(files, change))
             .collect();
     }
-    let project = first.project.as_deref();
-    project_folder(project)?;
+    let store = super::codex_scope::store(files);
+    let managed = changes
+        .iter()
+        .map(|change| match change.change {
+            ProjectOnly => Ok(true),
+            Enable | Disable if change.project.is_none() => store.has_policy(&change.name),
+            _ => Ok(false),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if first.project.is_none()
+        && matches!(first.change, Enable | Disable)
+        && changes.iter().all(|change| change.change == first.change)
+        && !managed.iter().any(|managed| *managed)
+    {
+        return switch_unmanaged_codex_skills(files, changes);
+    }
+    changes
+        .iter()
+        .zip(managed)
+        .map(|(change, managed)| {
+            if managed {
+                return super::codex_scope::switch(files, change)?.ok_or("invalid_switch_receipt");
+            }
+            if matches!(change.change, Enable | Disable) {
+                if change.project.is_none() {
+                    return switch_unmanaged_codex_skills(files, std::slice::from_ref(change))?
+                        .into_iter()
+                        .next()
+                        .ok_or("invalid_switch_receipt");
+                }
+                return switch_legacy_skill(files, change);
+            }
+            apply_one(files, change)
+        })
+        .collect()
+}
+
+// The native name rules preserve the original entries and don't need a project journal.
+fn switch_unmanaged_codex_skills(
+    files: &FileHarness,
+    changes: &[ExtensionChange],
+) -> Result<Vec<ExtensionReceipt>, &'static str> {
+    let first = changes.first().ok_or("names_required")?;
     let home = files
         .home
         .to_str()
         .filter(|_| files.home.is_dir())
         .ok_or("config_folder_unknown")?;
-    let backups = Files::new(home);
-    let _writer = WRITER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let config = plan::config_path(files, None);
     let previous = read(&config)?;
-    let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
-    let enabled = first.change == crate::domain::extension_change::ExtensionAction::Enable;
+    let names: Vec<_> = changes.iter().map(|change| change.name.clone()).collect();
+    let before = previous.as_deref().unwrap_or_default();
     let next = super::codex_toml::edit_skill_states(
-        previous.as_deref().unwrap_or_default(),
+        before,
         &names,
-        enabled,
+        first.change == ExtensionAction::Enable,
     )
     .map_err(|_| "config_unreadable")?;
-    if let Some(next) = next.as_deref() {
-        backups
+    if let Some(next) = &next {
+        Files::new(home)
             .write(&config, previous.as_deref(), next)
             .map_err(unwritable)?;
     }
-    let seen = seen(files, None, true)?;
-    let rows = plan::rows(files.harness, first.scope(), &seen, &[first.kind]).unwrap_or_default();
+    let seen = seen(files, None, true);
+    let rows = seen
+        .and_then(|seen| plan::rows(files.harness, first.scope(), &seen, &[first.kind]))
+        .unwrap_or_default();
+    let after = next.as_deref().unwrap_or(before);
     Ok(changes
         .iter()
         .map(|change| {
-            let before = super::codex_toml::skill_disabled(
-                previous.as_deref().unwrap_or_default(),
-                &change.name,
-            )
-            .unwrap_or(false);
-            let after = super::codex_toml::skill_disabled(
-                seen.text.as_deref().unwrap_or_default(),
-                &change.name,
-            )
-            .unwrap_or(false);
+            let disabled = |text| {
+                super::codex_toml::skill_disabled(text, &change.name).unwrap_or(false)
+            };
             plan::receipt(
                 change,
-                before != after,
+                disabled(before) != disabled(after),
                 &rows,
                 next.as_ref().map(|_| config.to_string_lossy().into_owned()),
             )
         })
         .collect())
+}
+
+// Explicit enable of a pre-existing deny, or an old project-scoped switch.
+fn switch_legacy_skill(
+    files: &FileHarness,
+    change: &ExtensionChange,
+) -> Result<ExtensionReceipt, &'static str> {
+    let project = change.project.as_deref();
+    project_folder(project)?;
+    let home = files.home.to_str().ok_or("config_folder_unknown")?;
+    let config = plan::config_path(files, project);
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = read(&config)?;
+    let enabled = change.change == ExtensionAction::Enable;
+    let next = super::codex_toml::edit_skill_states(
+        previous.as_deref().unwrap_or_default(),
+        std::slice::from_ref(&change.name),
+        enabled,
+    )
+    .map_err(|_| "config_unreadable")?;
+    if let Some(next) = &next {
+        Files::new(home)
+            .write(&config, previous.as_deref(), next)
+            .map_err(unwritable)?;
+    }
+    let mut receipt = plan::receipt(change, next.is_some(), &[], None);
+    receipt.outcome = if enabled {
+        crate::adapters::ahap_contract::ExtensionOutcome::Working
+    } else {
+        crate::adapters::ahap_contract::ExtensionOutcome::Disabled
+    };
+    receipt.status = Some(if enabled { "loaded" } else { "disabled" }.into());
+    Ok(receipt)
 }
 
 /// An error means that nothing was changed.

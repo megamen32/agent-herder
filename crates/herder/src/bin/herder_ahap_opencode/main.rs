@@ -37,6 +37,7 @@ const METHODS: &[&str] = &[
     "respondPermission",
     "setPermissions",
     "getSessionMessages",
+    "observeTurn",
     "getFirstUserMessage",
     "getNativeMessageLinkage",
     "getTranscript",
@@ -429,6 +430,14 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
             Err(_) if reader.confirms_missing_session(id).await => Ok(Value::Null),
             Err(_) => Err(FAILED),
         },
+        "observeTurn" => {
+            let evidence = reader.read_workflow_evidence(&addr, c.params.turn_id.as_deref()).await;
+            serde_json::to_value(wire::ObserveTurnResult {
+                session_id: id.into(),
+                turn_id: c.params.turn_id.clone(),
+                observation: evidence.observation(c.params.last_message_id.as_deref()),
+            }).map_err(|_| FAILED)
+        }
         "getRawTranscript" => match reader.raw_transcript(&addr).await {
             Ok((bytes, _)) => archive(&bytes, format!("{}{path}", peer.endpoint().as_str().trim_end_matches('/'))),
             Err(_) => Ok(Value::Null),

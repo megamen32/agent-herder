@@ -10,7 +10,7 @@ pub mod connection;
 pub(crate) mod manifest;
 mod decode;
 pub mod stdio;
-pub use manifest::local_extensions;
+pub use manifest::{local_extensions, local_project_model_restrictions};
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Fault {

@@ -50,6 +50,11 @@ pub(crate) fn quota_model(model: &str) -> Option<&str> {
     quota_provider(provider).then_some(id)
 }
 
+/// Whether legacy model-launch verdicts must check the project's restrictions.
+pub fn local_project_model_restrictions(name: &str) -> bool {
+    declarations(name)["projectModelRestrictions"].as_bool().unwrap_or(false)
+}
+
 /// The part of a local manifest that callers of a native owner need: whether it
 /// can create a chat and what it can attach.
 pub fn local_extensions(name: &str) -> Value {
@@ -63,6 +68,9 @@ pub fn local_extensions(name: &str) -> Value {
 #[test]
 fn local_port_contracts() {
     assert_eq!(declarations(CREATE_MODEL_OWNER)["idleContinuation"], true);
+    assert!(local_project_model_restrictions(CREATE_MODEL_OWNER));
+    assert!(!local_project_model_restrictions(DEFAULT));
+    assert!(!local_project_model_restrictions("external"));
     assert_eq!(callback_owner("openchamber"), "opencode");
     assert_eq!(callback_owner("other"), "other");
     for id in ["chatgpt", "opencode", "codex", "claude"] {

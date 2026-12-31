@@ -19,6 +19,11 @@
 `args.account`. Рецепты не подставляют аккаунт другой установки.
 У `daily-check` можно задать `args.ownerInstance`
 для области проверок и `args.mcpClientConfig` для отдельной пробы `tools/list`.
+Для `unfinished-review` перед обновлением сохраните прежний маршрут в состоянии
+`reviewRoute`: `opencode-noticeplace-local` (`opencodex/gpt-6-luna`), затем
+`claude-code-local` (`haiku`), по две попытки на шаг. Ручной запуск может
+переопределить маршрут через `args.reviewRoute`. Без настройки используется
+инстанс, на котором запущен рецепт.
 
 Кабинет показывает управление очередью по `controlCapabilities.queueProcessing`.
 На запись HTTP ещё раз сверяет декларацию точного владельца сессии, а не

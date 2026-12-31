@@ -37,7 +37,7 @@ fn web_declares_its_cloud_parent() {
 pub(super) mod worker;
 #[cfg(test)]
 pub(crate) use web::limit::observation as limit_observation;
-pub(crate) use web::{cost_pages, has_routines, web_dirs};
+pub(crate) use web::{cost_pages, has_routines, spawn_usage, web_dirs};
 // The SDK owns a persistent query, canUseTool callbacks and per-input replay
 // receipts. A spawned CLI child proves neither admission nor turn ownership.
 pub(crate) fn cli_selected(sdk: Option<&str>) -> bool {

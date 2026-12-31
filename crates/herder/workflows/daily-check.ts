@@ -139,18 +139,23 @@ export default async function main(args: { ownerInstance?: string; mcpClientConf
     else if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
   else notes.push('No MCP client config: skipped the direct tools/list probe.');
-  for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
+  for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic,all:true}, search_sessions:{query:me}})) {
     await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults, told) => {
       const start = Number(await now());
       const select = name === 'goal_list' ? {tasks:[{
-        id:true, from:true, state:true, standing:true, at:true, note:true, due:true, needsOwner:true,
+        id:true, from:true, state:true, standing:true, at:true, note:true, due:true, needsOwner:true, after:true,
       }]} as WorkflowReadSelection : {};
       const result = parsed(await herder(name,args,{select}));
       const ms = metrics[name+'Ms'] = Number(await now()) - start;
       if (ms > 5000) faults[name] = `${name}: ${ms} ms (>5000)`;
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
-        const old = tasks!.filter(t => !['branch','decide','closed'].includes(t.standing) && t.at <= iso(since));
+        // The item clock does not advance when the last prerequisite closes.
+        const cutoff = iso(since);
+        const recentlyClosed = new Set<string>(result.tasks.filter((t:any) =>
+          ['done','cancelled'].includes(t.state) && t.at > cutoff).map((t:any) => t.id.trim().toLowerCase()));
+        const old = tasks!.filter(t => !['branch','decide','closed','after','later'].includes(t.standing)
+          && t.at <= cutoff && !(t.state === 'open' && t.after?.some((id:string) => recentlyClosed.has(id.trim().toLowerCase()))));
         waiting = old.filter(t => documentedWait(t,time));
         const stale = old.filter(t => !waiting.includes(t));
         metrics.stale = stale.length;
@@ -182,14 +187,17 @@ export default async function main(args: { ownerInstance?: string; mcpClientConf
     [metrics.cpuPercent, metrics.rssKiB, metrics.uptimeSec] = values;
   });
   const runs = async (args: any) => parsed(await herder('workflow_runs',{...instanceScope,...args})).runs;
+  // Include memory-tidy counts in the saved result, not the repair queue or letter.
+  const memory = (await runs({name:'memory-tidy-daily',state:'completed',limit:1}).catch(() => []))[0]?.result?.projects ?? {};
   await probe('runs', 'herder workflow_runs', async (faults) => {
     const recent: any[] = [];
     for (const state of ['failed','running','queued']) {
       const updated_until_ms = state === 'failed' ? undefined : time-3600000;
       recent.push(...await runs({state,limit:500,view:'summary',updated_since_ms:since,updated_until_ms}));
     }
-    const failed = recent.filter(r => r.state === 'failed');
-    const stuck = recent.filter(r => r.state === 'running' || r.state === 'queued');
+    const monitored = recent.filter((r:any) => (r.metadata?.workflow_name ?? r.metadata?.workflow) !== 'memory-tidy-daily');
+    const failed = monitored.filter((r:any) => r.state === 'failed');
+    const stuck = monitored.filter((r:any) => ['running','queued'].includes(r.state) && r.updated_at_ms <= time-3600000);
     metrics.failed = failed.length;
     metrics.stuck = stuck.length;
     const saved = new Set<string>(parsed(await herder('workflow_list',instanceScope,{select:{workflows:[{name:true}]}})).workflows.map((w:any) => w.name));
@@ -320,5 +328,5 @@ export default async function main(args: { ownerInstance?: string; mcpClientConf
   // One letter a run: a second run of the same day has other figures.
   await herder('mailbox_post',{topic,me,to:['coordinator@agent-herder'],tag:'question',nonce:`${me}:${iso(time)}`,text});
   await state.set(date,metrics);
-  return {date,metrics,faults,notes};
+  return {date,metrics,faults,notes,memory};
 }

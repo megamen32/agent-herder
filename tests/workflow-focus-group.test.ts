@@ -73,6 +73,7 @@ function installWorld(failAll = false) {
   vi.stubGlobal("now", async () => 123);
   vi.stubGlobal("exec", async ({ argv, stdin }: any) => {
     const script = argv[2];
+    if (script.endsWith('printf %s "$HOME"')) return { exitCode: 0, stdout: "/home/fixture", stderr: "", timedOut: false };
     const endpoint = argv.at(-1);
     if (endpoint === "open") {
       const input = JSON.parse(stdin);
@@ -99,6 +100,7 @@ test("one failed tester and failed merge still produce report and an L item", as
   expect(world.steps).toEqual(["tester-boss", "tester-broken"]);
   expect(world.artifacts).toHaveLength(1);
   expect(world.goals).toMatchObject([["goal_set", { topic: "focus-group", size: "L", state: "open" }]]);
+  expect(result.dir).toBe("/home/fixture/agents-projects/focus-group/runs/r123");
   expect(result.complaints).toBe(1);
 });
 
