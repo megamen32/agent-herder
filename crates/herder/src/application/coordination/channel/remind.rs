@@ -27,7 +27,7 @@ pub(super) fn come(task: &Task, now_ms: i64) -> bool {
 }
 
 /// The line with a day when it puts work off without one that is still ahead.
-pub(super) fn dated(current: Option<&Task>, line: TaskLine, now_ms: i64) -> TaskLine {
+pub(super) fn dated(current: Option<&Task>, line: TaskLine, now_ms: i64) -> (TaskLine, bool) {
     let state = line.goal.state.or(current.map(|task| task.goal.state)).unwrap_or(GoalState::Open);
     let words = line.until.as_deref().or(current.and_then(|task| task.until.as_deref()));
     let remind = line.remind.unwrap_or(current.is_some_and(|task| task.remind));
@@ -36,10 +36,10 @@ pub(super) fn dated(current: Option<&Task>, line: TaskLine, now_ms: i64) -> Task
     let asks = line.needs_owner.or(current.map(|task| task.needs_owner)).unwrap_or_default();
     let due = line.due.as_deref().or(current.and_then(|task| task.due.as_deref()));
     if state != GoalState::Open || !off || !says || asks || due.and_then(parse_due).is_some_and(|due| due > now_ms) {
-        return line;
+        return (line, false);
     }
     let assignee = line.assignee.or_else(|| line.goal.state.map(|_| String::new()));
-    TaskLine { due: Some(day_after(now_ms, PUT_OFF_DAYS)), assignee, ..line }
+    (TaskLine { due: Some(day_after(now_ms, PUT_OFF_DAYS)), assignee, ..line }, true)
 }
 
 /// The question that brings it back to the owner.

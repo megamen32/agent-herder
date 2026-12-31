@@ -135,11 +135,11 @@ mod tests {
     fn valid_parts_have_safe_unique_ids_and_bounded_timeouts() {
         let mut part = builtins().remove(0);
         assert!(!verify(&part));
-        part.id = "memory-brief".into();
+        part.id = "example".into();
         part.command = vec!["/usr/bin/true".into()];
         assert!(verify(&part));
         let (parts, warnings) = catalogue(vec![part.clone(), part]);
-        assert_eq!(parts.last().unwrap().id, "memory-brief");
+        assert_eq!(parts.last().unwrap().id, "example");
         assert_eq!(warnings.len(), 1);
         assert_eq!(
             directory(Path::new("/home/test")),

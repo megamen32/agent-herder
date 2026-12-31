@@ -492,9 +492,9 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), note: `Waits, nothing to do until then: ${answer.result}` });
       return { id: start.id, outcome: "waits" };
     }
-    const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
+    const told = { outcome: answer.outcome, result: answer.result, ...(answer.checked ? { checked: answer.checked } : {}), again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
     await call("goal_set", { ...item, answer: told });
-    // The item is closed; the checks of its PR only say how good the model was.
+    // The worker is released; PR checks also tell the lesson how this model did.
     const red = steps.length && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
     return {
       id: start.id,

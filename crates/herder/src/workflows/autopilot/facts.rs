@@ -151,7 +151,8 @@ async fn read_pull_head(url: &str, gh: &Path) -> Result<Value, String> {
         return Err("invalid PR address: expected https://github.com/OWNER/REPO/pull/N".into());
     }
     let command = tokio::process::Command::new(gh)
-        .args(["pr", "view", url, "--json", checks::GH_FIELDS])
+        .args(["pr", "view", url, "--json"])
+        .arg(format!("{},mergeCommit", checks::GH_FIELDS))
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -249,12 +250,17 @@ mod tests {
         assert!(pull(url, &gh).await.unwrap_err().contains("gh"));
         crate::local_owner::test_support::write_executable(&gh, r#"#!/bin/sh
 if [ "$1 $2 $3 $4" = 'pr view https://github.com/a/b/pull/12 --json' ]; then
-  echo '{"state":"OPEN","headRefName":"topic"}'
+  case ",$5," in
+    *,mergeCommit,*) echo '{"state":"MERGED","headRefName":"topic","mergeCommit":{"oid":"merged-sha"}}' ;;
+    *) echo 'mergeCommit not requested' >&2; exit 1 ;;
+  esac
 else
   echo 'not signed in' >&2; exit 1
 fi
 "#);
-        assert_eq!(pull(url, &gh).await.unwrap()["branch"], "topic");
+        let fact = pull(url, &gh).await.unwrap();
+        assert_eq!(fact["branch"], "topic");
+        assert_eq!(fact["mergeCommit"], "merged-sha");
         assert!(pull("https://github.com/a/b/pull/1", &gh).await.unwrap_err().contains("not signed in"));
         for invalid in ["https://example.com/a/b/pull/1", "https://github.com/a/b/pull/0", "https://github.com/a/b/pull/1/files"] {
             assert!(pull(invalid, &gh).await.unwrap_err().contains("invalid"));

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { isoTime, afterLook, currentPlaces, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
+import main, { isoTime, currentPlaces, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
@@ -48,8 +48,8 @@ test.each([
   expect(sets.some(set => set.state === "open" && set.assignee === "" && set.due)).toBe(checked === "nothing");
 });
 
-test("without a PR the original answer passes straight through", async () => {
-  const answer = { outcome: "done", result: "checked" };
+test("without a PR the Rust delivery decision still gets the worker's check classification", async () => {
+  const answer = { outcome: "done", result: "Code committed locally as 711d459.", checked: "tests" };
   expect((await run(["a"], [answer])).sets[1].answer).toEqual({ ...answer, again: 0 });
 });
 
