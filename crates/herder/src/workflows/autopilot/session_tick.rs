@@ -129,7 +129,8 @@ pub async fn run_account(
                 Ok(Some(snapshot))
             }
         };
-        let goal = goals.get(chat);
+        let run = known.and_then(|record| record.runtime.run.as_ref());
+        let goal = goals.get(chat).and_then(|goals| declared::for_run(goals, run));
         let seen = match &reading {
             Ok(Some(snapshot)) if facts::due(known, snapshot) => {
                 facts::collect(row.and_then(|row| row.cwd.as_deref()), &facts::claimed_text(snapshot, goal.map(|declared| &declared.goal))).await
@@ -137,7 +138,7 @@ pub async fn run_account(
             _ => None,
         };
         let read_ok = matches!(reading, Ok(Some(_)));
-        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &reading, Brief { goal: goal.map(|declared| &declared.goal), facts: seen.as_ref() }, &runs, at_ms, now_ms).await?;
+        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &reading, Brief { goal: goal.map(|declared| &declared.goal), topic: goal.map(|declared| declared.topic.as_str()), facts: seen.as_ref() }, &runs, at_ms, now_ms).await?;
         warnings.extend(chat_warnings);
         if ran && read_ok && !row.is_some_and(|row| row.stopped) && report_first_turn(app, definition, account, chat, page, &status)? {
             // The report is owed by the record now: this settle sends it without waiting for the next minute.
@@ -172,7 +173,7 @@ async fn settle(
     now_ms: u64,
 ) -> Result<(bool, Vec<String>), String> {
     let edge = WorkflowEdge { application: app, selected: definition.clone(), profile: &account.profile, chat };
-    let edges = SessionChat { app, port: port.clone(), identity: identity.clone(), session_ref: chat.to_owned(), workflow: chat_run::CHAT_RUN };
+    let edges = SessionChat { app, edge: &edge, port: port.clone(), identity: identity.clone(), session_ref: chat.to_owned(), workflow: chat_run::CHAT_RUN };
     let (record, _): (ChatRecord, _) = edge.load(&account.profile, chat).map_err(|error| error.to_string())?;
     // A message is history when it is not later than the baseline: the entry cursor is the boundary of
     // those, so only a command created after the baseline starts a run (`baseline::boundary_before`
@@ -187,7 +188,7 @@ async fn settle(
         .into_iter()
         .map(|key| format!("autopilot chat {chat}: callback {key} not confirmed after its attempts; dropped"))
         .collect();
-    let redriven = live::execute(&edges, &tick_loop::redrive(&record, runs, now_ms)).await;
+    let redriven = live::execute_at(&edges, &tick_loop::redrive(&record, runs, now_ms), now_ms).await;
     warnings.extend(redriven.into_iter().filter_map(Result::err).map(|reason| format!("chat {chat}: {reason}")));
     let roles = account.chat_reservation(chat);
     let others = tick_edge::other_reservations(&app.workflows, &edge::key(&account.profile, chat)).map_err(|error| error.to_string())?;
@@ -202,7 +203,9 @@ async fn settle(
         let now_s = now_ms / 1000;
         warnings.extend(visibility::blocked_warning(chat, &after));
         warnings.extend(first_turn::warning(&after));
-        warnings.extend(visibility::phase_warning(chat, &after, now_s, visibility::ask_open(&after)));
+        if tick_loop::role_review(&after, runs).0 == super::unknown_ask::Review::Normal {
+            warnings.extend(visibility::phase_warning(chat, &after, now_s, visibility::ask_open(&after)));
+        }
         warnings.extend(visibility::last_stop_warning(chat, &after, now_s));
         warnings.extend(ask_delivery::warnings(chat, &after.runtime.pending, runs, now_ms));
     }
