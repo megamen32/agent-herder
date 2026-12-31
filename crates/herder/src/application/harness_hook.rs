@@ -1,4 +1,5 @@
 //! One hook entry point; local effects are bounded and the plan is pure.
+mod hand_out_watch;
 mod plan;
 mod process;
 pub mod settings;
@@ -34,6 +35,9 @@ pub async fn run(text: &str) -> Value {
     let Ok(input) = serde_json::from_str::<Value>(text) else {
         return json!({});
     };
+    if input["agent_herder_hand_out_watch"] == 1 {
+        return hand_out_watch::answer(&input);
+    }
     if input["agent_herder_hook_probe"] == 1 {
         return json!({"agent_herder_hook_protocol":1});
     }

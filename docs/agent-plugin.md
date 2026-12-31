@@ -32,6 +32,11 @@ OpenCode 2 has a plugin of its own, one file without anything around it: copy
 questions and hides keys in failed calls and in scripts of code mode too. The path of the
 file under `plugins` in `opencode.json` is not enough: a configured path must be a directory. OpenCode 1 is not covered.
 
+The same OpenCode 2 plugin delegates check-watcher admission for Herder hand-out
+chats to the running Herder binary. The binary and the installed copy of this plugin
+must both contain the change; the Herder binary rollout alone does not update the
+OpenCode plugin. See the [CI watch acceptance note](hand-out-background-wake-baseline.md).
+
 Checked 28.12.2026 on Codex 0.170 and 0.180, Claude Code 2.1.358 and OpenCode 2.6.7 with a made-up model behind them.
 What the harnesses do not allow:
 
