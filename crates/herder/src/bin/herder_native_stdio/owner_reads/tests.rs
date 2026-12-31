@@ -378,8 +378,10 @@ fn callback_wait_graph_uses_persisted_authorized_receipts() {
     })).unwrap().request, |_, _| panic!("callback listing must not call native harness")));
     assert_eq!(listing["sessions"], json!([
         {"session_ref":"child","callback_wait_graph":child["callback_wait_graph"]},
+        // The global graph joins three bounded sources. If any source is incomplete,
+        // none of its returned rows may certify the combined graph as complete.
         {"session_ref":"parent","callback_wait_graph":{"scope":"authorized_child_instance",
-            "complete":true,"edges":[{"waiter":"child","target":"parent","queued":1,"in_flight":0}]}}
+            "complete":false,"edges":[{"waiter":"child","target":"parent","queued":1,"in_flight":0}]}}
     ]));
     assert_eq!(listing["complete"], false);
     assert!(!listing.to_string().contains("foreign"));

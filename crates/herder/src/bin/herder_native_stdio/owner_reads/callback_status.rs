@@ -391,6 +391,25 @@ fn scoped_wait_sources_merge_distinct_pair_and_only_authorized_projection_fields
 }
 
 #[test]
+fn combined_wait_source_completeness_cannot_certify_any_row_from_a_partial_snapshot() {
+    let pending = scoped_listing(&[
+        json!({"child":"c","parent":"p","state":"queued","finished":false}),
+        json!({"child":"p","parent":"c","state":"queued","finished":false}),
+    ], |_| true);
+    let armed = json!({"scope":"authorized_armed_session_waits","complete":true,"edges":[],"external_waits":[]});
+    for complete in [true, false] {
+        let merged = merge_wait_sources(pending.clone(), vec![], complete, armed.clone());
+        assert_eq!(merged["complete"], complete);
+        let rows = merged["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["callback_wait_graph"]["complete"], complete);
+            assert_eq!(row["callback_wait_graph"]["edges"].as_array().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
 fn wait_label_uses_declared_project_leaf_and_bounded_purpose_not_native_id() {
     let workspace = catalog::SessionWorkspace {
         node_ref: "private-node".into(), path: "/private/worktree".into(),
