@@ -14,12 +14,53 @@ use herder::application::{
     },
     limit_history,
 };
+use herder_http::primary::Primary;
 use serde_json::{json, Value};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
 
 type Store = Option<ChannelStore>;
 type Answer = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
-pub(super) fn routes(store: Store) -> Router {
+#[derive(Clone)]
+struct ItemCosts {
+    server: Primary,
+    cached: Arc<Mutex<Option<(Instant, Value)>>>,
+}
+
+impl ItemCosts {
+    async fn read(&self) -> Value {
+        // Pricing old runs is optional and may be slow. Refresh once, giving the
+        // board a small time budget; if it expires the result is cached for the next read.
+        let Ok(mut cached) = self.cached.clone().try_lock_owned() else {
+            return Value::Null;
+        };
+        if let Some((at, costs)) = cached.as_ref()
+            && at.elapsed() < Duration::from_secs(180)
+        {
+            return costs.clone();
+        }
+        let Ok(request) = herder::mcp::catalog::dispatch("goal_list", json!({"results": true})) else {
+            return Value::Null;
+        };
+        let server = self.server.clone();
+        let refresh = tokio::spawn(async move {
+            let costs = server.panel_call(request).await
+                .filter(|reply| reply.is_error != Some(true))
+                .and_then(|reply| reply.structured_content)
+                .map_or(Value::Null, |value| value["results"]["finishedMediumUsd"].clone());
+            *cached = Some((Instant::now(), costs.clone()));
+            costs
+        });
+        tokio::time::timeout(Duration::from_millis(300), refresh).await
+            .ok().and_then(Result::ok).unwrap_or(Value::Null)
+    }
+}
+
+pub(super) fn routes(store: Store, server: Primary) -> Router {
     if let Some(store) = &store {
         let initial_problem = herder::adapters::worker_accounts::initialize(store)
             .err()
@@ -43,10 +84,13 @@ pub(super) fn routes(store: Store) -> Router {
             }
         });
     }
+    let costs = ItemCosts { server, cached: Arc::new(Mutex::new(None)) };
     Router::new()
         .route("/api/settings/worker-models", get(read).put(write))
         .route("/api/settings/worker-models/limits", get(limits))
-        .route("/api/settings/worker-models/subscriptions", get(subscriptions))
+        .route("/api/settings/worker-models/subscriptions", get(move |State(store): State<Store>| {
+            subscriptions(store, costs.clone())
+        }))
         .route("/api/settings/worker-models/lessons", get(lessons))
         .with_state(store)
 }
@@ -113,17 +157,23 @@ async fn limits(State(store): State<Store>) -> Answer {
 
 /// Every subscription with one bar per window for the page «Лимиты». Plans
 /// are read at most every 3 minutes: the cached snapshot serves in between.
-async fn subscriptions(State(store): State<Store>) -> Answer {
+async fn subscriptions(store: Store, costs: ItemCosts) -> Answer {
     let store = store.ok_or_else(unavailable)?;
     let (models, _) = file::read(&store);
     let snapshot = worker_limits::snapshot(store.root(), &models).await;
-    let now = unix_now();
+    let medium_costs = if snapshot["modelRates"].as_array().is_some_and(|rates| !rates.is_empty()) {
+        costs.read().await
+    } else {
+        Value::Null
+    };
     let state = store.root().parent().unwrap_or(store.root()).to_owned();
     let (names, own) = tokio::task::spawn_blocking(move || (limit_history::account_names(&state), account_names::load(&state)))
         .await
         .unwrap_or_default();
-let mut board = limit_board::board_with_rates(&snapshot["plans"], &snapshot["limits"],
-        &models.account_plans, &names, &own, now, &snapshot["modelRates"], &snapshot["readWeekly"]);
+    let mut board = limit_board::board_with_rates(&snapshot["plans"], &snapshot["limits"],
+        &models.account_plans, &names, &own, now, limit_board::WeeklyEstimates {
+            rates: &snapshot["modelRates"], read: &snapshot["readWeekly"], medium_costs: &medium_costs,
+        });
     // Keep switched-off accounts out while retaining the newer rate-aware board.
     if let Some(subscriptions) = board["subscriptions"].as_array_mut() {
         subscriptions.retain(|subscription| !models.switched_off.account(subscription["accountId"].as_str().unwrap_or_default()));

@@ -5,7 +5,7 @@
 
 use super::channel::Size;
 use super::channel_store::ChannelStore;
-use super::model_results::{Dispatch, Said, Sized, attempts, dispatches, table_with_costs};
+use super::model_results::{Dispatch, Said, Sized, attempts, dispatches, finished_medium_costs, table_with_costs};
 use super::worker_models::levels::{BenchRow, Quality};
 #[path = "model_result_costs.rs"]
 mod costs;
@@ -193,8 +193,10 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
     }
     let rows = attempts(&asks, &sizes);
     let routes = crate::adapters::worker_usage::Routes::read();
-    let cells = table_with_costs(&rows, |session, model| {
-        costs.price(session, model, &routes.resolve(model).1)
-    }).cells;
-    json!({"cells": cells, "issues": issues})
+    let price = |session: &str, model: &str| costs.price(session, model, &routes.resolve(model).1);
+    json!({
+        "cells": table_with_costs(&rows, &price).cells,
+        "finishedMediumUsd": finished_medium_costs(&rows, &price),
+        "issues": issues,
+    })
 }

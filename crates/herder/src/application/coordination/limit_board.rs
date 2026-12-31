@@ -280,7 +280,7 @@ fn round_two_significant(value: f64) -> Option<f64> {
 
 /// The measured weekly estimate for one already identified subscription.
 /// Never infer a missing rate, join by display name, or merge model versions.
-fn weekly_tokens(sub: &Value, rates: &Value, now: i64, raw_used: f64) -> Option<Value> {
+fn weekly_tokens(sub: &Value, rates: &Value, now: i64, raw_used: f64, medium_costs: &Value) -> Option<Value> {
     if sub["known"] != true {
         return None;
     }
@@ -316,7 +316,18 @@ fn weekly_tokens(sub: &Value, rates: &Value, now: i64, raw_used: f64) -> Option<
             return None;
         }
         let tokens = round_two_significant(value)?;
-        Some(json!({"model":name,"tokens":tokens}))
+        let mut estimate = json!({"model":name,"tokens":tokens});
+        if let (Some(dollars), Some(cost)) =
+            (model["dollarsPerPercent"].as_f64(), medium_costs[name].as_f64())
+            && dollars > 0. && cost > 0.
+        {
+            let items = (dollars * remaining / cost).floor();
+            // The API is read by browsers; do not emit inexact integers.
+            if (0. ..=9_007_199_254_740_991.).contains(&items) {
+                estimate["items"] = json!(items as u64);
+            }
+        }
+        Some(estimate)
     }).collect();
     (!estimates.is_empty()).then(|| json!(estimates))
 }
@@ -368,7 +379,7 @@ fn entries_with_rates(
     names: &[(String, i64)],
     own: &Names,
     now: i64,
-    estimates: Option<(&Value, &Value)>,
+    estimates: Option<WeeklyEstimates<'_>>,
 ) -> Vec<(Value, Account)> {
     let known = plan_names(limits);
     let mut out = Vec::new();
@@ -396,11 +407,11 @@ fn entries_with_rates(
                 "account":whose.name(),"plan":name,"known":!bars.is_empty(),"windows":bars});
             if bars.is_empty() {
                 entry["reason"] = json!(reason(row));
-            } else if let Some((rates, read)) = estimates {
+            } else if let Some(WeeklyEstimates { rates, read, medium_costs }) = estimates {
                 if unavailable_reason(row).is_none()
                     && estimate_name_is_unique(known_account, names, &bars, now)
                     && let Some(raw) = same_read_week(read, provider, id, row, &bars, now)
-                    && let Some(left) = weekly_tokens(&entry, rates, now, raw)
+                    && let Some(left) = weekly_tokens(&entry, rates, now, raw, medium_costs)
                 {
                     entry["left"] = left;
                 }
@@ -488,12 +499,19 @@ pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, Str
     json!({"headline":headline(&subs),"subscriptions":subs,"off":gone})
 }
 
+#[derive(Clone, Copy)]
+pub struct WeeklyEstimates<'a> {
+    pub rates: &'a Value,
+    pub read: &'a Value,
+    pub medium_costs: &'a Value,
+}
+
 /// Same public board, with optional estimates joined only to actual weekly
 /// read evidence. Duplicate resolved account IDs cannot choose a rate.
 pub fn board_with_rates(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>,
-    names: &[(String, i64)], own: &Names, now: i64, rates: &Value, read: &Value) -> Value {
+    names: &[(String, i64)], own: &Names, now: i64, estimates: WeeklyEstimates<'_>) -> Value {
     let mut subs: Vec<Value> = entries_with_rates(plans, limits, account_plans, names, own, now,
-        Some((rates, read))).into_iter().map(|(entry, _)| entry).collect();
+        Some(estimates)).into_iter().map(|(entry, _)| entry).collect();
     let mut counts = BTreeMap::new();
     for account in subs.iter().filter_map(|sub| sub["accountId"].as_str()) {
         *counts.entry(account.to_owned()).or_insert(0usize) += 1;
