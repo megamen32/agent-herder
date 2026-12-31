@@ -3,7 +3,7 @@
 //! only the decisions: which member is free, the one letter it gets, and what
 //! the item says about its work. The workflow `hand-out` posts and waits.
 
-use super::channel::{Channel, GoalState, HOLD_MS, Standing, Task, quiet_for, standing};
+use super::channel::{Channel, GoalState, HOLD_MS, Post, Standing, Task, quiet_for, standing};
 use super::hand_out::{ANSWER_PART, LIST_PART, WORK_PART};
 use super::take;
 use serde::Serialize;
@@ -82,12 +82,20 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
     }).collect()
 }
 
+const HOW: &str = "How to answer: when you start,";
+
+/// The letter that hands a member its next piece of work. It never waits: the
+/// model that judges letters read 19 of 42 as "nobody is blocked" on 31.12.
+pub fn asks_for_work(post: &Post) -> bool {
+    post.from.starts_with("herder-hands-") && post.text.contains(HOW)
+}
+
 /// The one letter: the request first, how to answer right after it, then
 /// what every worker is told. What stands low in a letter gets lost.
 pub fn letter(task: &Task, topic: &str, member: &str, prompt: &str, folder: &str) -> String {
     let at = |state: &str| format!(r#"goal_set {{"topic":"{topic}","me":"{member}","id":"{}","state":"{state}"}}"#, task.id);
     let how = format!(
-        "How to answer: when you start, {}. When you end, the same with \"state\":\"done\", or \"blocked\" if you cannot, and in note the result and the PR address. On server-100 build and test with the ordinary command from PATH (`cargo test`): it takes its share of the machine by itself and waits when there is no room. Look at ALL check runs of the head.",
+        "{HOW} {}. When you end, the same with \"state\":\"done\", or \"blocked\" if you cannot, and in note the result and the PR address. On server-100 build and test with the ordinary command from PATH (`cargo test`): it takes its share of the machine by itself and waits when there is no room. Look at ALL check runs of the head.",
         at("active"),
     );
     let rest = prompt
