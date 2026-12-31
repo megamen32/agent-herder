@@ -490,6 +490,7 @@ struct TranscriptState {
     sent: Vec<(String,String)>,
     baseline_reads: usize,
     later_reads: usize,
+    receipt_looks: usize,
     stops: usize,
     goal_answers: Vec<Value>,
     letters: usize,
@@ -558,6 +559,16 @@ impl ApplicationPort for MissingReceiptChat {
                 catalog::Request::Deliver(catalog::Deliver::Receipt { session_ref, reconcile, .. }) => {
                     assert_eq!(session_ref, SESSION);
                     assert!(reconcile);
+                    if matches!(self.case, EvidenceCase::LateRead) {
+                        let first = {
+                            let mut state = self.state.lock().unwrap();
+                            state.receipt_looks += 1;
+                            state.receipt_looks == 1
+                        };
+                        if first {
+                            tokio::time::sleep(Duration::from_millis(550)).await;
+                        }
+                    }
                     Some(CallToolResult::structured(json!({"found":false})))
                 }
                 catalog::Request::Session(catalog::Session::Messages { session_ref, cursor, .. }) => {
@@ -578,10 +589,10 @@ impl ApplicationPort for MissingReceiptChat {
                             let answered = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms() as i64)
                                 .unwrap().to_rfc3339();
                             state.rows.push(json!({"role":"assistant","id":"new-answer","text":r#"{"outcome":"done","result":"the original worker finished","checked":"no_code"}"#,
-                                "timestamp":answered,"endTurn":true,"completionStatus":"finished_successfully"}));
+                                "timestamp":answered,"phase":"stop","nativeParentMessageId":"new-prompt"}));
                         }
                     }
-                    let ended = if state.sent.is_empty() || matches!(self.case, EvidenceCase::PendingAnswer) { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };
+                    let ended = if state.sent.is_empty() || matches!(self.case, EvidenceCase::PendingAnswer | EvidenceCase::LateRead) { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };
                     // Actual legacy owner's latest-window shape, intentionally
                     // complete=false (older history is not claimed complete).
                     Some(CallToolResult::structured(json!({
@@ -668,7 +679,7 @@ async fn ask_keeps_worker_after_answered_missing_receipt_and_temporary_read_fail
     application.attach_reads(child.clone());
     let source = include_str!("../../../workflows/hand-out.ts").replace(
         "schema: SCHEMA, maxMs:",
-        "schema: SCHEMA, timeoutMs: 1, maxMs:",
+        "schema: SCHEMA, timeoutMs: 500, maxMs:",
     );
     let run = application.start_run("late-receipt-worker-kept".into(), source, Value::Null).unwrap();
     let done = terminal_with_ticks(&application, &run.id).await;
