@@ -71,7 +71,8 @@ impl BrowserMcp for ActivityBrowser {
                     json!({"owner":options["owner"],"documentId":options["documentId"],
                         "deadlineMs":options["deadlineMs"],"available":true,"cleaned":true,
                         "next":1,"events":events,"state":null})
-                } else if expression.contains("location.pathname") && !expression.starts_with("/* herder.chatgpt.") && self.anchor_activity_error {
+                } else if expression == "({origin:location.origin,path:location.pathname,href:location.href})" {
+                    // Tab 2 owns the conversation in both the bound-draft and writer cleanup fixtures.
                     let path = if args["tabId"] == 2 { format!("/c/{TEST_REMOTE}") } else { "/".into() };
                     json!({"origin":"https://chatgpt.com","href":format!("https://chatgpt.com{path}"),"path":path})
                 } else if expression.contains("herder.chatgpt.activity") {
