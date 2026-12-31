@@ -63,7 +63,7 @@ The server instructions say in one line that what the owner wants or puts off go
 
 ## Wishes
 
-The tree replaces the files `WISHES.md` (owner, 30.12.2026). What the files did better is kept as a rule for the item: the first line of `text` is the owner's own words with the date and, where there is one, the link to the message; `gain: owner` is only for what the owner asked for. An agent's own idea begins with «Предложение агента <name>» and is never shown as the owner's wish. A standing requirement ("always do it so") is not work: it goes into the project's `AGENTS.md`.
+The shared goal tree is the only list of wishes (owner, 30.12.2026). File a wish in the same turn with `goal_set` in the project topic under the direction it serves. Start `text` with the owner's own words and include the date and a link to the message when available. Set `gain: owner` only for what the owner asked for. Begin an agent proposal with «Предложение агента <name>». When putting work off, set a `due` date; if the owner put it off, set `remind: true` as well. A standing requirement goes into the project's `AGENTS.md`, not the work queue.
 
 ## Above the projects
 

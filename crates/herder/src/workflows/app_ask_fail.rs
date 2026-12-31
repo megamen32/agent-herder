@@ -500,7 +500,10 @@ impl WorkflowApplication {
             }
         }
         let worth = changed && activity_worth_saving(&expected, observed.terminal_turn, unix_ms());
-        if worth || dispatch["read_retry_started_at"].is_number() {
+        if worth || dispatch["read_retry_started_at"].is_number() || dispatch["owner_read_interrupted"] == true {
+            dispatch["read_retry_started_at"] = Value::Null;
+            dispatch["read_retry_at"] = Value::Null;
+            dispatch["owner_read_interrupted"] = Value::Null;
             let _ = self.jobs.update(id, |job| {
                 if poll_matches(job, key, &expected)
                     && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
@@ -520,6 +523,7 @@ impl WorkflowApplication {
                     }
                     stored["read_retry_started_at"] = Value::Null;
                     stored["read_retry_at"] = Value::Null;
+                    stored["owner_read_interrupted"] = Value::Null;
                 }
             });
         }

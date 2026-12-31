@@ -74,7 +74,7 @@ fn a_closed_account_with_a_plan_stays_listed() {
 
 #[test]
 fn one_line_on_top_in_plain_words() {
-    let bar = |used: f64, reset: i64| mark(used, Some(NOW + reset), Some(crate::domain::limit_period::WEEK_SECONDS), NOW);
+    let bar = |used: f64, reset: i64| mark(used, period(Some(NOW + reset), Some(crate::domain::limit_period::WEEK_SECONDS), None, NOW), NOW);
     let sub = |title: &str, bars: Vec<Value>| json!({"title":title,"account":null,"windows":bars});
     for (subs, expected) in [
         (vec![sub("Claude", vec![bar(50., DAY / 2)])], "Claude отстаёт: прошло 93 % недели, потрачено 50 %"),
@@ -82,7 +82,7 @@ fn one_line_on_top_in_plain_words() {
             "GLM опережает время: прошло 29 % недели, потрачено 70 %"),
         (vec![sub("GLM", vec![bar(45., 7 * DAY / 2)])], "GLM идёт вровень со временем: прошло 50 % недели, потрачено 45 %"),
         (vec![sub("Claude", vec![bar(96., DAY)])], "Claude: лимит почти исчерпан, потрачено 96 % недели"),
-        (vec![sub("Claude", vec![mark(10., None, None, NOW)])], "Сколько времени прошло, неизвестно: подписки не сообщили дату сброса"),
+        (vec![sub("Claude", vec![mark(10., None, NOW)])], "Сколько времени прошло, неизвестно: подписки не сообщили дату сброса"),
         (vec![], "Подписки пока не прочитаны"),
     ] {
         assert_eq!(headline(&subs), expected);
@@ -96,6 +96,11 @@ fn accounts_on_the_settings_page_carry_their_weekly_mark() {
     assert_eq!(limit["accounts"]["a"]["weekMark"]["passedPercent"], 92.9);
     assert_eq!(limit["accounts"]["a"]["weekMark"]["usedPercent"], 50.);
     assert!(limit["accounts"]["b"]["weekMark"].is_null());
+    // A held reset herder spends tomorrow cuts the week of account `c` short of its date: 2 of 3 days, not 2 of 7.
+    let mut limit = json!({"accounts":{"c":{"weekLeft":50,"weekReset":NOW + 5 * DAY,"weekSpendAt":NOW + DAY}}});
+    with_account_marks(&mut limit, NOW);
+    assert_eq!(limit["accounts"]["c"]["weekMark"]["passedPercent"], 66.7);
+    assert_eq!(limit["accounts"]["c"]["weekMark"]["endAt"], NOW + DAY);
 }
 
 #[test]
