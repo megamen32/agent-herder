@@ -106,21 +106,14 @@ fn all_sessions(home: &Path) -> Result<Vec<StoreSession>, &'static str> {
         )
 }
 
-fn read_store(
-    home: &Path,
+fn select_sessions(
+    all: Vec<StoreSession>,
     cwd: Option<&str>,
     archived: Option<bool>,
     updated_since_ms: Option<i64>,
     cursor: Option<&str>,
     limit: usize,
-) -> Result<(Vec<StoreSession>, bool), &'static str> {
-    if !(1..=200).contains(&limit) || cursor.is_some_and(|id| id.is_empty() || id.len() > 512) {
-        return Err("invalid_inventory_filter");
-    }
-    if updated_since_ms.is_some_and(|ms| ms < 0) {
-        return Err("invalid_inventory_filter");
-    }
-    let all = all_sessions(home)?;
+) -> (Vec<StoreSession>, bool) {
     let filtered = all.into_iter().filter(|session| {
         cwd.is_none_or(|cwd| session.cwd == cwd)
             && archived.is_none_or(|archived| session.archived == archived)
@@ -136,7 +129,24 @@ fn read_store(
         }
         sessions.push(session);
     }
-    Ok((sessions, more))
+    (sessions, more)
+}
+
+fn read_store(
+    home: &Path,
+    cwd: Option<&str>,
+    archived: Option<bool>,
+    updated_since_ms: Option<i64>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<StoreSession>, bool), &'static str> {
+    if !(1..=200).contains(&limit) || cursor.is_some_and(|id| id.is_empty() || id.len() > 512) {
+        return Err("invalid_inventory_filter");
+    }
+    if updated_since_ms.is_some_and(|ms| ms < 0) {
+        return Err("invalid_inventory_filter");
+    }
+    Ok(select_sessions(all_sessions(home)?, cwd, archived, updated_since_ms, cursor, limit))
 }
 
 fn session_row(session: &StoreSession) -> Value {
@@ -390,7 +400,29 @@ fn resolve_status(
 
 #[cfg(test)]
 mod status_tests {
-    use super::resolve_status;
+    use super::{resolve_status, select_sessions, store_path, StoreSession};
+    use std::path::Path;
+
+    fn session(id: &str, cwd: &str, updated: i64, archived: bool) -> StoreSession {
+        StoreSession { native_session_id: id.into(), cwd: cwd.into(), title: None,
+            status: "idle".into(), updated_at_ms: updated, archived }
+    }
+
+    #[test]
+    fn store_path_is_under_zcode_v2() {
+        assert_eq!(store_path(Path::new("/home/u")), Path::new("/home/u/.zcode/v2/tasks-index.sqlite"));
+    }
+
+    #[test]
+    fn session_selection_obeys_boundaries_cursor_and_pagination() {
+        let sessions = vec![session("c", "/a", 20, false), session("b", "/a", 10, false), session("a", "/b", 10, true)];
+        let (page, more) = select_sessions(sessions.clone(), Some("/a"), Some(false), Some(10), Some("c"), 1);
+        assert_eq!(page.iter().map(|s| s.native_session_id.as_str()).collect::<Vec<_>>(), vec!["b"]);
+        assert!(!more);
+        let (page, more) = select_sessions(sessions, None, None, None, None, 2);
+        assert_eq!(page.len(), 2);
+        assert!(more);
+    }
 
     #[test]
     fn status_source_and_active_turn_precedence() {

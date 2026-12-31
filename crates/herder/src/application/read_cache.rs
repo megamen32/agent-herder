@@ -126,6 +126,12 @@ pub fn settings_period(section: &str, key: &str, default: u64, min: u64, max: u6
     Duration::from_secs(period_seconds(&section, key, default, min, max))
 }
 
+/// Whether a changed file can be cheaply reconciled by comparing its probe.
+/// Periodic and event-driven refreshes always perform the complete read.
+fn should_probe(same_file: bool, event: bool, due: bool) -> bool {
+    !same_file && !event && !due
+}
+
 impl<V: Clone + PartialEq> Memo<V> {
     /// Read `key` through `read` only when its files changed, an event
     /// invalidated it, or `period` passed since its last full read.
@@ -215,8 +221,7 @@ impl<V: Clone + PartialEq> Memo<V> {
             state.event_changes += 1;
         }
         let mut probed = None;
-        if !same_file
-            && !event
+        if should_probe(same_file, event, due)
             && let Some(probe) = probe
         {
             probed = probe();
@@ -247,6 +252,17 @@ impl<V: Clone + PartialEq> Memo<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_decision_requires_changed_file_without_event_or_due_reconcile() {
+        for (same_file, event, due, expected) in [
+            (false, false, false, true), (true, false, false, false),
+            (false, true, false, false), (false, false, true, false),
+            (true, true, true, false),
+        ] {
+            assert_eq!(should_probe(same_file, event, due), expected);
+        }
+    }
 
     #[test]
     fn period_uses_section_or_default_and_stays_in_range() {

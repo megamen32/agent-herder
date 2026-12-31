@@ -358,7 +358,7 @@ fn native_fact(
     }
     native_memo().get(
         &native_key(path, id, tail_relevant(raw)),
-        &[path.to_owned()],
+        &sqlite_files(path),
         period,
         now,
         || load_native_fact(path, id, raw),
