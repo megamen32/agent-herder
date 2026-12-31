@@ -154,11 +154,11 @@ fn a_member_holds_six_items_and_the_least_loaded_counts_its_room() {
 fn offer_uses_the_last_wake_of_the_bound_session_even_during_retry() {
     let a = join("maha-dot", "chatgpt:a");
     let b = join("pro100-dot", "chatgpt:b");
-    let wake = |minute, failed: Option<&str>, unconfirmed| format!("{}\n", json!({
+    let wake = |minute: i64, failed: Option<&str>, unconfirmed: bool| format!("{}\n", json!({
         "type":"wake", "from":"maha-dot", "upTo":0, "atMs":minute * MIN,
         "failed":failed, "unconfirmed":unconfirmed
     }));
-    let retry = |minute, session: &str| format!("{}\n", json!({
+    let retry = |minute: i64, session: &str| format!("{}\n", json!({
         "type":"wake_attempt", "from":"maha-dot", "session":session,
         "atMs":minute * MIN, "failed":"node_busy"
     }));
@@ -176,6 +176,8 @@ fn offer_uses_the_last_wake_of_the_bound_session_even_during_retry() {
         ("last failure even when not capacity", a.clone() + &wake(6, Some("source_unavailable"), false), b.clone(), true),
         ("later success here", a.clone() + &busy + &ok, b.clone(), false),
         ("later success elsewhere", a.clone() + &busy, b.clone() + &a + &ok, false),
+        ("retry later than success elsewhere", a.clone() + &retrying, b.clone() + &a + &ok, true),
+        ("same time conflict fails open", a.clone() + &retrying, b.clone() + &a + &wake(7, None, false), false),
         ("unknown outcome is not a failure", a.clone() + &busy + &wake(6, None, true), b.clone(), false),
         ("previous room", a.clone() + &busy + &rebound, b.clone(), false),
         ("late failure of previous room", a.clone() + &rebound + &retrying, b.clone(), false),
@@ -205,7 +207,7 @@ fn the_latest_room_answer_can_send_the_offer_to_the_next_model() {
         ("only an owner message", vec![answer("user", "All threads are busy")], false),
         ("quoted incident is not current status", vec![answer("assistant", "The logs said all threads are busy.")], false),
         ("question", vec![answer("assistant", "All threads are busy?")], false),
-        ("Russian report", vec![answer("assistant", "Все пять потоков заняты.")], true),
+        ("Russian report", vec![answer("assistant", "**Все пять потоков заняты.**")], true),
     ] {
         let rooms = json!({"maha-dot":{"page":{"messages":messages}}});
         let got = seen(&["maha-dot".into()], &channels, rooms.as_object().unwrap(), 30 * MIN);

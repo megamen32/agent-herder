@@ -59,6 +59,7 @@ pub fn parse_line(line: &str) -> Parsed {
         Entry::Handover { from, .. }
         | Entry::Read { from, .. }
         | Entry::Wake { from, .. }
+        | Entry::WakeAttempt { from, .. }
         | Entry::Later { from, .. }
         | Entry::Edit(super::model::Edit { from, .. })
         | Entry::Delete(super::model::Target { from, .. })
@@ -251,9 +252,16 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             let seen = channel.read.entry(from).or_default();
             *seen = (*seen).max(up_to.min(channel.last_seq));
         }
+        Entry::WakeAttempt { from, session, at_ms, .. } => {
+            observe_wake(channel, &from, &session, at_ms, true);
+        }
         Entry::Wake {
-            from, up_to, at_ms, given, unconfirmed, failed,
+            from, up_to, at_ms, given, unconfirmed, failed, session,
         } => {
+            let session = session.or_else(|| channel.members.get(&from)?.session.clone());
+            if let Some(session) = session {
+                observe_wake(channel, &from, &session, at_ms, failed.is_some());
+            }
             let up_to = up_to.min(channel.last_seq);
             let sure = failed.is_none() && !unconfirmed;
             fold_wake(channel, &from, up_to, at_ms, &given, sure);
@@ -284,6 +292,14 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
         }
     }
     true
+}
+
+fn observe_wake(channel: &mut Channel, from: &str, session: &str, at: i64, failed: bool) {
+    let last = channel.wake_attempts.entry(from.to_owned()).or_default()
+        .entry(super::session::canonical(session)).or_default();
+    if at >= last.0 {
+        *last = (at, failed);
+    }
 }
 
 /// One file line for an entry, without the trailing newline. `v` marks the

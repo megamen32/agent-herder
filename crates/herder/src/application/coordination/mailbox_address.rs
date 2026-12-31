@@ -269,6 +269,7 @@ pub fn forward_outcome(channel: &Channel, forward: &Forward, now_ms: i64, at: &s
                     at_ms: now_ms,
                     failed: None,
                     unconfirmed: false,
+                    session: None,
                     given: vec![post.seq],
                 })
             });

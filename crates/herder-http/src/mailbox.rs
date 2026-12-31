@@ -338,6 +338,9 @@ impl Waker {
         match step {
             Step::Retry(next) => {
                 self.pending.insert(id, next);
+                if let Err(reason) = outcome {
+                    mailbox_wake::record_retry(store, &due, reason, now_ms)?;
+                }
             }
             Step::Record(failed) => {
                 self.pending.remove(&id);
