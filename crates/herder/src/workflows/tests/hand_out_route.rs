@@ -203,6 +203,7 @@ fn a_fixture_of_exports_lists_a_repeated_fault_with_its_sources() {
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-one-dot-1"));
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-two-dot-1"));
                     Ok(json!({"exports": [
+                        {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty", "result left empty"]},
                         {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty"]},
                         {"id": "dot-actions-plan-two-dot-1", "faults": ["result left empty", "pr named late"]},
                     ]}))

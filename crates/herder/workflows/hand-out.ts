@@ -252,14 +252,16 @@ export const faultKey = (fault: string) =>
 // forgotten, the most seen stay; sources keep the first exports that showed the fault.
 export function foldFaults(previous: ReviewState, batch: Array<{ id: string; faults: string[] }>, nowMs: number) {
   const known = new Map(previous.faults.map(one => [one.fault, { ...one, sources: [...one.sources] }]));
-  for (const { id, faults } of batch) for (const said of faults ?? []) {
-    const fault = faultKey(said);
-    if (!fault) continue;
-    const one = known.get(fault) ?? { fault, seen: 0, sources: [], lastMs: nowMs };
-    one.seen += 1;
-    one.lastMs = nowMs;
-    if (!one.sources.includes(id) && one.sources.length < 4) one.sources.push(id);
-    known.set(fault, one);
+  for (const { id, faults } of batch) {
+    const unique = new Set((faults ?? []).map(faultKey));
+    for (const fault of unique) {
+      if (!fault) continue;
+      const one = known.get(fault) ?? { fault, seen: 0, sources: [], lastMs: nowMs };
+      one.seen += 1;
+      one.lastMs = nowMs;
+      if (!one.sources.includes(id) && one.sources.length < 4) one.sources.push(id);
+      known.set(fault, one);
+    }
   }
   const faults = [...known.values()]
     .filter(one => one.seen >= REPEATED_FROM || nowMs - one.lastMs < FORGET_AFTER)
@@ -292,7 +294,8 @@ export async function reviewExports(fresh: Array<{ id: string; markdown: string 
       await log(`dot review: no answer: ${String(error).slice(0, 180)}`);
       return;
     }
-    const named = (said.exports ?? []).filter((one: any) => batch.some(freshOne => freshOne.id === one.id));
+    const named = (said.exports ?? []).filter((one: any, index: number, all: any[]) =>
+      batch.some(freshOne => freshOne.id === one.id) && all.findIndex(candidate => candidate.id === one.id) === index);
     const { faults, listed } = foldFaults(entry?.value ?? { faults: [] }, named.map((one: any) => ({ id: one.id, faults: one.faults ?? [] })), await now());
     try {
       await state.set("dot-review", { faults }, entry ? { expectedRevision: entry.revision } : {});
