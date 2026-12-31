@@ -358,7 +358,7 @@ pub(super) struct GoalAnswer {
     result: String,
     /// How many times you had to ask the worker again.
     again: Option<u32>,
-    /// The PR address the work ended in; it goes on the item and into the closing letter.
+    /// The PR address the work ended in.
     pr: Option<String>,
 }
 #[derive(JsonSchema)]
@@ -446,9 +446,7 @@ pub(super) struct GoalList {
     /// For the hand-out: what an item given to a member says now.
     /// {topic, id, member, givenMs, letterTopic, letterSeq?, takeMs?, quietMs?}
     watch: Option<serde_json::Value>,
-    /// For the hand-out: whether an answer that says done without a PR left
-    /// code on a branch or commit; when it did, `answer` holds the note the
-    /// worker is asked once more with. {outcome, result, pr?}
+    /// For the hand-out: the answer to check {outcome, result, pr?}; the reply's `answer` is the note to ask again with.
     answer: Option<serde_json::Value>,
     /// What each model did with the items of the hand-out, per size: the
     /// table of the page «Сколько стоили дела».
