@@ -5,7 +5,7 @@
 .unfinished-degraded p { margin: 2px 0; }
 .unfinished-filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding-bottom: var(--space-3); border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
 .unfinished-harnesses { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-.unfinished-work button { min-height: 32px; padding: 4px 10px; border-radius: var(--radius-s); background: transparent; color: var(--text-2); font-size: var(--text-sm); cursor: pointer; }
+.unfinished-work button { min-height: 32px; padding: 4px 10px; border-radius: var(--radius-s); font-size: var(--text-sm); cursor: pointer; }
 .unfinished-work button:hover { background: var(--surface-hover); }
 .unfinished-harnesses button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); }
 .unfinished-harnesses small { color: var(--muted); font-size: var(--text-xs); }

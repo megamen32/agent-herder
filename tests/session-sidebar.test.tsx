@@ -6,12 +6,12 @@ import type {ActiveActivityRow} from '../src/web-ui/active-activity.js';
 import type {SessionListSession} from '../src/web-ui/session-list.js';
 
 describe('sidebar row (focused renderer; expected2s/max20s)', () => {
- it('uses separate open and pin buttons and one compact identity line', () => {
+ it('uses a session link and a separate pin button with one compact identity line', () => {
   const html=renderToStaticMarkup(<SessionSidebarRow session={{id:'native',hostId:'roomhacker-server-100',harness:'codex',title:'Long task title',cwd:'/launch',status:'running',lastActivity:'2026-10-13T12:00:00Z'}} title="Long task title" selected={false} pinned={true} canPin={true} statusClass="running" onSelect={()=>{}} onPin={()=>{}} />);
-  expect(html.match(/<button/g)).toHaveLength(2);
+  expect(html).toMatch(/<a href="\/#\/session\/codex%3Anative\?hostId=roomhacker-server-100"[^>]*>[\s\S]*?<\/a><button type="button" class="session-pin"/);
+  expect(html.match(/<button\b/g)).toHaveLength(1);
   expect(html).toContain('Codex · Сервер 100');expect(html).toContain('session-identity');
   expect(html).toContain('aria-pressed="true"');expect(html).toContain('Открепить сессию: Long task title');
-  expect(html).not.toMatch(/<button[^>]*>[\s\S]*<button[\s\S]*<\/button>[\s\S]*<\/button>/);
   expect(html).not.toContain('/api/');
  });
  it('disables pin before verified host/account metadata is available', () => {

@@ -1,4 +1,5 @@
 import { SessionLink, type SessionLinkData } from "./session-link.js";
+import {sessionAddress} from './session-sidebar.js';
 import * as React from "react";
 import { readAdvancedSearchPreferences, writeAdvancedSearchPreferences, type SearchHarness } from "./search-preferences.js";
 
@@ -244,7 +245,7 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
     } catch (reason) { const message = reason instanceof Error ? reason.message : "Поиск не выполнен"; setError(streamStarted ? ragSearchWarning(evidence, message) : message); }
     finally { setBusy(false); setSearchStage(null); }
   };
-  const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title && hit.title !== hit.session_id && hit.title !== hit.link?.label ? hit.title : "Чат без названия"}</button></h3><SessionLink link={hit.link}/><p>{highlightSearchText(hit.text, query).map((part, partIndex) => part.match ? <mark key={partIndex}>{part.text}</mark> : part.text)}</p>{hit.directory && <small>Машина: {hit.directory.split(/[\\/]/).filter(Boolean).at(-1)}</small>}</article>);
+  const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : ""}</time></div><h3><a className="rag-result-open" href={hit.link?.url || "/" + sessionAddress(`${hit.harness}:${hit.session_id}`)} onClick={event => { if (onOpenSession && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); onOpenSession(hit.harness, hit.session_id); } }}>{hit.title && hit.title !== hit.session_id && hit.title !== hit.link?.label ? hit.title : "Чат без названия"}</a></h3><SessionLink link={hit.link}/><p>{highlightSearchText(hit.text, query).map((part, partIndex) => part.match ? <mark key={partIndex}>{part.text}</mark> : part.text)}</p>{hit.directory && <small>Машина: {hit.directory.split(/[\\/]/).filter(Boolean).at(-1)}</small>}</article>);
   const exactPending = busy && searchStage === "exact" && !searchEvidence?.exact;
   const semanticPending = busy && searchStage !== null && !searchEvidence?.semantic;
 

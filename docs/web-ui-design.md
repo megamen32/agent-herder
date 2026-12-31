@@ -18,7 +18,7 @@ Every page of the web UI (`src/web-ui`) uses the same parts. Read this before yo
 | State | `.state.ok`, `.state.wait`, `.state.bad`: a coloured dot plus a word, never colour alone |
 | Message | `.notice`, `.notice.bad`, `.notice.wait` |
 | Nothing to show | `.empty`: what would be here and what to do |
-| Button | `.btn`; one `.btn.main` per page at most; `.btn.danger` for deletion |
+| Button | native `<button>` with the shared quiet surface; `.btn` for the standard size, `.btn.main` for the one primary action, `.btn.danger` for destructive actions |
 | Tabs, choice of one | `.tabs`, `.pick` |
 | Input with label | `.field`, explanation in `.hint` |
 
@@ -37,6 +37,13 @@ Every page of the web UI (`src/web-ui`) uses the same parts. Read this before yo
 - A missing value is a dashed line with a word («нет оценки»), never an empty place.
 - Ask of every element what it gives the user. No answer: remove it. Details go under «Подробности».
 - A model is always named with its version, by `humanModelName`.
+
+## Actions at rest
+
+- A button must already look pressable before hover, focus or touch, even when it only has an icon. Use the shared soft accent surface and accent ink in `design.css`; the pairs in `tokens.css` meet WCAG AA in both themes. Do not clear the background and border in a feature stylesheet.
+- Keep one strong primary action on the screen. Destructive actions use the danger colour. Keep a visible keyboard focus ring; a hover effect is not a substitute.
+- In dense lists, make the small action itself recognisable, not the whole row. Session and page destinations are links, not buttons. A native disclosure with a visible marker can stay a disclosure.
+- The rendered-button fixture checks all routes at 1440 and 390 px in both themes, including the embedded work board. Run `node tests/native/web_ui_button_surfaces.mjs` against the Vite bundle with the same Playwright environment as the other browser fixtures.
 
 ## Words
 

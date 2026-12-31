@@ -25,6 +25,9 @@
   --accent-strong: #ff9076;
   --accent-soft: rgba(255, 122, 92, .14);
   --on-accent: #1e0f0a;
+  --button-bg: #362721;
+  --button-hover: #493127;
+  --button-ink: #ffb39e;
   --send-bg: var(--accent);
   --send-fg: var(--on-accent);
 
@@ -76,6 +79,9 @@
   --accent-strong: #a42c15;
   --accent-soft: rgba(194, 55, 29, .1);
   --on-accent: #ffffff;
+  --button-bg: #f9eae4;
+  --button-hover: #f4dbd1;
+  --button-ink: #8d2917;
 
   --status-running: #1d7a49;
   --status-waiting: #8a5a00;

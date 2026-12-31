@@ -5,11 +5,10 @@
 .session-list .session-copy .session-identity { display:block; color:var(--muted); font-size:var(--text-xs); line-height:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin:1px 0 0; }
 /* The goal of a working session: it says what the session is busy with. */
 .session-list .session-copy .session-goal { display:block; color:var(--text); font-size:var(--text-xs); line-height:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin:1px 0 0; opacity:.85; }
-.session-pin { border:0; background:transparent; color:var(--muted); flex:0 0 32px; width:32px; height:32px; padding:0; display:grid; place-items:center; border-radius:8px; opacity:0; cursor:pointer; }
+.session-pin { border:0; flex:0 0 32px; width:32px; height:32px; padding:0; display:grid; place-items:center; border-radius:8px; cursor:pointer; }
 .session-pin:disabled { cursor:wait; }
-.session-row-actions:hover .session-pin, .session-row-actions:focus-within .session-pin, .session-row-actions.is-pinned .session-pin { opacity:1; }
 .session-pin:hover, .session-pin:focus-visible { background:var(--surface-hover); color:var(--text); }
-.session-pin[aria-pressed="true"] { color:var(--accent); }
+.session-pin[aria-pressed="true"] { box-shadow:inset 0 -2px var(--accent); }
 .session-pin-error { color:var(--status-error); font-size:var(--text-xs); padding:4px 20px; }
 .session-context-tooltip { position:fixed; z-index:2500; width:340px; max-width:calc(100vw - 24px); max-height:calc(100vh - 24px); overflow:hidden; box-sizing:border-box; padding:14px 16px; border:1px solid var(--border); background:var(--surface-3); color:var(--text); border-radius:12px; box-shadow:0 10px 28px #0005; pointer-events:none; font-size:var(--text-xs); line-height:1.5; }
 .session-context-tooltip > strong { display:block; font-size:14px; overflow-wrap:anywhere; margin-bottom:10px; }
@@ -17,7 +16,7 @@
 .session-context-tooltip dt { color:var(--muted); }
 .session-context-tooltip dd { margin:0; overflow-wrap:anywhere; }
 @media(max-width:900px) {
-  .session-pin { flex-basis:44px; width:44px; height:44px; opacity:1; }
+  .session-pin { flex-basis:44px; width:44px; height:44px; }
   .session-context-tooltip { display:none; }
 }
 
@@ -40,7 +39,7 @@
 .sessions-pane .session-quick-chip.pressed b { color:var(--text); }
 .sessions-pane .chat-filter-summary { display:flex; align-items:center; gap:10px; min-width:0; padding:0 14px 8px 18px; color:var(--muted); font-size:var(--text-xs); }
 .sessions-pane .chat-filter-summary > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.sessions-pane .chat-filter-reset { flex:none; padding:0; border:0; background:none; color:var(--accent); font:inherit; cursor:pointer; }
+.sessions-pane .chat-filter-reset { flex:none; padding:4px 8px; border:0; font:inherit; cursor:pointer; }
 .sessions-pane .chat-filter-reset:hover { text-decoration:underline; }
 
 /* «Фильтры» opened: everything rare lives here. */
@@ -76,7 +75,7 @@
 .chat-welcome-live { display:grid; gap:10px; width:100%; margin-top:18px; text-align:left; }
 .chat-welcome-live .section-title { margin:0; color:var(--muted); font-size:var(--text-sm); font-weight:500; }
 .chat-welcome-live .rows > li { padding:0; }
-.chat-welcome-open { display:grid; grid-template-columns:minmax(0,1fr); gap:4px; width:100%; padding:14px 18px; border:0; background:transparent; color:var(--text); font:inherit; text-align:left; cursor:pointer; }
+.chat-welcome-open { text-decoration:none; display:grid; grid-template-columns:minmax(0,1fr); gap:4px; width:100%; padding:14px 18px; border:0; background:transparent; color:var(--text); font:inherit; text-align:left; cursor:pointer; }
 .chat-welcome-open:hover { background:var(--surface-hover); }
 .chat-welcome-open .row-top > strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 

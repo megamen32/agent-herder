@@ -1,3 +1,4 @@
+import {sessionAddress} from '../session-sidebar.js';
 import {useEffect,useMemo,useRef,useState} from 'react';
 import type {FleetHost,FleetSession} from '../../mesh/fleet-contract.js';
 import {createFleetClient,FleetClientError,type FleetClient} from './client.js';
@@ -101,10 +102,10 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
    {chatsError&&<p className="notice bad" role="alert">{chatsError}{chats?.hasPrevious&&' Ниже последний полученный список.'}</p>}
    {silent&&<p className="notice wait" role="status">Не ответили агенты: {silent}. Остальные чаты показаны.</p>}
    {!chats?<p className="hint" role="status">Загружаю чаты…</p>:!rows.length?!chatsError&&<p className="hint" role="status">Здесь пока нет чатов.</p>
-    :<ul className="rows">{rows.map(s=><li key={s.key}><button type="button" className="fleet-chat" onClick={()=>onOpenChat?.(s.address)}>
+    :<ul className="rows">{rows.map(s=><li key={s.key}><a className="fleet-chat" href={"/"+sessionAddress(`${s.address.harness}:${s.address.nativeSessionId}`, s.address.hostId)} onClick={event=>{if(onOpenChat&&!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey){event.preventDefault();onOpenChat(s.address);}}}>
       <strong>{chatTitle(s.title)}</strong>
       <span className="row-sub">{[working(s.address)?'Работает':sessionState(s.status),harnessLabel(s.address.harness),selected?'':nameOf(s.address.hostId),sessionWhen(s.lastActivity)].filter(Boolean).join(' · ')}</span>
-     </button></li>)}</ul>}
+     </a></li>)}</ul>}
    {chats?.limited&&<button type="button" className="btn fleet-more" onClick={loadMore} disabled={loadingMore}>{loadingMore?'Загружаю…':'Показать все чаты'}</button>}
   </section>}
  </section>;

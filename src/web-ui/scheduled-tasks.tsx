@@ -206,7 +206,7 @@ export function ScheduledTasksPanel({ onRefresh, refreshing = false }: { onRefre
         const due = task.dueAt ? formatTime(task.dueAt) : "после завершения зависимостей";
         return <li className="scheduled-task-card" key={key}>
           <div className="row-top"><strong>{scheduledTaskName(task)}</strong>
-            {task.actions.length > 0 && <span className="scheduled-task-actions">{task.actions.map((action) => <button key={action} className="btn stop" disabled={saving !== undefined} onClick={() => void control(task, action)}>{saving === key ? "Сохраняю…" : "Отменить"}</button>)}</span>}</div>
+            {task.actions.length > 0 && <span className="scheduled-task-actions">{task.actions.map((action) => <button key={action} className="btn danger stop" disabled={saving !== undefined} onClick={() => void control(task, action)}>{saving === key ? "Сохраняю…" : "Отменить"}</button>)}</span>}</div>
           <span className="row-sub"><span className="state wait">{task.overdue ? "Пора запускать" : stateLabels[task.state] || "Ожидает запуска"}</span> · следующий запуск {due}</span>
           <details className="settings-advanced"><summary>Подробности</summary><p>{task.sessionTitle || "Текущая задача"} · {task.harness}{task.project ? ` · ${task.project}` : ""}</p>{task.reason && <p>{task.reason}</p>}<small>{formatTime(task.createdAt)}{task.lastWakeAt ? ` · последний запуск ${formatTime(task.lastWakeAt)}` : ""}</small><code>{task.id}</code></details>
         </li>;
@@ -339,7 +339,7 @@ function JobRow({ job, cancelling, onCancel }: { job: HerderJob; cancelling: boo
         <strong>{title}{subject && <span className="job-subject"><span className="job-sep"> · </span>{subject}</span>}</strong>
         <span className="row-sub"><span className={`state ${tone}`}>{word}</span> <time>{formatSessionAge(job.updatedAt, Date.now())}</time></span>
       </button>
-      {cancellable && <button type="button" className="btn stop" disabled={cancelling} onClick={() => onCancel(job.id)}>{cancelling ? "Останавливаю…" : "Остановить"}</button>}
+      {cancellable && <button type="button" className="btn danger stop" disabled={cancelling} onClick={() => onCancel(job.id)}>{cancelling ? "Останавливаю…" : "Остановить"}</button>}
     </div>
     {open && <div className="job-more">
       {job.error && <p className="notice bad">{job.error}</p>}
