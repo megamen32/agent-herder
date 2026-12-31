@@ -182,3 +182,30 @@ async fn scoped_wait_label_keeps_observed_title_only_for_the_authorized_endpoint
     assert_eq!(result["sessions"][0]["callback_wait_graph"]["edges"][0]["waiter_label"], json!({"project":"UserIO","purpose":"Adapter"}));
     assert!(!result.to_string().contains("private"));
 }
+
+#[tokio::test]
+async fn fleet_map_merges_only_typed_external_waits_from_exact_owner_scope() {
+    fn peer(host:&str, instance:&str, page:Value) -> Arc<Peer> {
+        Arc::new(Peer {host:host.into(),instance:instance.into(),harness:"codex".into(),
+            call:Box::new(move |_, _| {let page=page.clone();Box::pin(async move {Ok(page)})})})
+    }
+    let timer=json!({"waiter":"owner","kind":"timer","target_ref":"same","due_unix_ms":123,"raw":"private timer"});
+    let run=json!({"waiter":"owner","kind":"workflow_run","target_ref":"same","waiter_label":{"title":"Actual chat","preview":"private preview"}});
+    let direct=json!({"scope":"authorized_callback_waits","complete":true,"next_cursor":null,"sessions":[],
+        "external_waits":[timer.clone(),run.clone(),{"waiter":"owner","kind":"process","target_ref":"forbidden"}]});
+    let mesh=json!({"scope":"configured_owner_instances","complete":true,"next_cursor":null,"sessions":[],
+        "external_waits":[{"waiter":"wrong","kind":"workflow_run","target_ref":"outer injection"}],
+        "sources":[{"instance_ref":"two","ok":true,"result":{"scope":"authorized_callback_waits","complete":true,"external_waits":[timer,run]}}]});
+    let wrong=json!({"scope":"configured_owner_instances","complete":true,"next_cursor":null,"sessions":[],
+        "sources":[{"instance_ref":"not-three","ok":true,"result":{"scope":"authorized_callback_waits","complete":true,
+            "external_waits":[{"waiter":"wrong","kind":"workflow_run","target_ref":"foreign run"}]}}]});
+    let result=super::fleet::callback_waits_from(vec![peer("a","one",direct),peer("b","two",mesh),peer("c","three",wrong)]).await;
+    assert_eq!(result["sessions"],json!([]));
+    assert_eq!(result["complete"],false);
+    assert_eq!(result["external_waits"],json!([
+        {"waiter":"owner","kind":"timer","target_ref":"same","due_unix_ms":123,"waiter_label":{"title":"Actual chat"}},
+        {"waiter":"owner","kind":"workflow_run","target_ref":"same","waiter_label":{"title":"Actual chat"}}]));
+    for forbidden in ["private","forbidden","foreign run","outer injection"] {
+        assert!(!result.to_string().contains(forbidden));
+    }
+}

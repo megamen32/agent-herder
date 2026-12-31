@@ -398,3 +398,21 @@ fn explicit_native_wait_label_never_uses_preview_or_foreign_session() {
     let raw = json!({"id":"native-id","title":"canonical","preview":"private content"});
     assert_eq!(super::wait_labels::metadata_label("canonical","native-id",&raw),json!({}));
 }
+
+#[test]
+fn owner_wait_map_keeps_only_typed_external_fields_without_synthetic_sessions() {
+    let pending = scoped_listing(&[], |_| true);
+    let timer = json!({"waiter":"owner","kind":"timer","target_ref":"rule","due_unix_ms":123,"raw":"private timer"});
+    let armed = json!({"scope":"authorized_armed_session_waits","complete":true,"edges":[],"external_waits":[
+        timer.clone(),timer,{"waiter":"owner","kind":"workflow_run","target_ref":"run","payload":"private workflow"},
+        {"waiter":"owner","kind":"process","target_ref":"forbidden"},
+        {"waiter":"owner","kind":"timer","target_ref":"wrong","due_unix_ms":"bad"}]});
+    let merged=merge_wait_sources(pending,vec![],true,armed);
+    assert_eq!(merged["sessions"],json!([]));
+    assert_eq!(merged["complete"],false);
+    assert_eq!(merged["external_waits"],json!([
+        {"waiter":"owner","kind":"timer","target_ref":"rule","due_unix_ms":123},
+        {"waiter":"owner","kind":"workflow_run","target_ref":"run"}]));
+    assert!(!merged.to_string().contains("private"));
+    assert!(!merged.to_string().contains("forbidden"));
+}
