@@ -296,3 +296,25 @@ fn guarded_dead_handout_recovery_requires_current_claim_and_exact_completed_rece
     assert_eq!(latest.tasks["unknown"].goal.state,GoalState::Active);
     assert!(latest.tasks["owner-wait"].needs_owner);
 }
+
+#[cfg(unix)]
+#[test]
+fn observed_terminal_handout_lease_fences_same_id_resume_until_recovery_finishes() {
+    use crate::application::automation_jobs::{JobRegistry, JobState};
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = JobRegistry::open(dir.path().join("jobs.json")).unwrap();
+    let job = jobs.start("workflow", "synthetic-lease", None).unwrap();
+    jobs.update(&job.id, |job| job.state = JobState::Completed).unwrap();
+    let (observed, guard) = jobs.observe_terminal_for_recovery(&job.id).unwrap().unwrap();
+    assert_eq!(observed.state, JobState::Completed);
+    // Same registry, different thread: reopen cannot bypass the actual lock
+    // because recovery never inserts itself into that registry's owned map.
+    std::thread::scope(|scope| {
+        let resume = scope.spawn(|| jobs.reopen(&job.id, |job| job.state = JobState::Running));
+        assert_eq!(resume.join().unwrap().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    });
+    assert_eq!(jobs.get(&job.id).unwrap().unwrap().state, JobState::Completed);
+    drop(guard);
+    assert_eq!(jobs.reopen(&job.id, |job| job.state = JobState::Running).unwrap().unwrap().state, JobState::Running);
+    assert!(jobs.observe_terminal_for_recovery(&job.id).unwrap().is_none());
+}
