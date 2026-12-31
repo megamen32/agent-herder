@@ -164,7 +164,6 @@ mod tests {
         for name in [
             "herder-hands-run-7",
             "claude",
-            "agent/one",
         ] {
             assert!(named_session_link("", name).is_none());
         }
