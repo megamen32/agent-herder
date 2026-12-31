@@ -12,7 +12,7 @@ use tokio::{
 };
 
 pub(in crate::adapters::hook_profiles) const PLUGIN: &str = "agent-herder@agent-herder";
-const SCRIPT: &str = "scripts/agent-herder-hook.sh";
+const SCRIPT: &str = "scripts/hook.sh";
 const MANIFEST: &str = include_str!("../../../../../../plugins/agent-herder/hooks/hooks.json");
 
 pub async fn ready(profile: Profile) -> Result<(), Box<dyn std::error::Error>> {
@@ -208,7 +208,7 @@ mod tests {
         let hooks: Vec<_> = EVENTS.iter().map(|event| json!({
             "eventName":format!("{}{}",event[..1].to_ascii_lowercase(),&event[1..]),"pluginId":PLUGIN,
             "trustStatus":"trusted","enabled":true,"source":"plugin","handlerType":"command",
-            "sourcePath":"/local/plugin/hooks/hooks.json","command":"sh \"/local/plugin/scripts/agent-herder-hook.sh\"",
+            "sourcePath":"/local/plugin/hooks/hooks.json","command":"sh \"/local/plugin/scripts/hook.sh\"",
             "matcher":null,"async":false,
         })).collect();
         let mut proof = json!({"data":[{"hooks":hooks,"errors":[]}]});

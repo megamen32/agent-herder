@@ -114,7 +114,7 @@ fn move_checks_the_profile_in_app_server_before_writing_and_undoes_byte_for_byte
     ] {
         std::fs::create_dir_all(path).unwrap();
     }
-    let script = plugin.join("scripts/agent-herder-hook.sh");
+    let script = plugin.join("scripts/hook.sh");
     std::fs::write(
         &script,
         "#!/bin/sh\nprintf '%s\\n' '{\"agent_herder_hook_protocol\":1}'\n",
