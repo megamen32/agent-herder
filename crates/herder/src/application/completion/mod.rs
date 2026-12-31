@@ -18,6 +18,8 @@ mod engine;
 mod index;
 pub(crate) use index::index_outbox;
 mod lease;
+mod schedule;
+pub(crate) use schedule::next_delivery;
 mod routes;
 mod recorded;
 mod status;
