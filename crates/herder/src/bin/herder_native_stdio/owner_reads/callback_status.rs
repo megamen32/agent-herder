@@ -125,13 +125,27 @@ pub(super) fn scope_list(
         || instance_ref.as_ref().is_some_and(|name| name != &instance.instance_id) {
         return Some(error("unsupported_scope"));
     }
-    let Ok(receipts) = super::read_store(policy).and_then(|db|
-        herder::application::completion::pending_callback_rows(&db, (MAX_WAIT_RECEIPTS + 1) as u32)
-            .map_err(|_| "scope_unavailable")) else { return Some(error("scope_unavailable")); };
+    let Ok(db) = super::read_store(policy) else { return Some(error("scope_unavailable")); };
+    let Ok(receipts) = herder::application::completion::pending_callback_rows(&db, (MAX_WAIT_RECEIPTS + 1) as u32)
+        else { return Some(error("scope_unavailable")); };
+    // Pending, registered and armed sources share the same checked owner read
+    // snapshot. Failed optional sources make the graph incomplete, not empty.
+    let candidates = super::registered_callback_waits::read_candidates(&db, policy, instance, MAX_WAIT_RECEIPTS);
     let mut grants = std::collections::BTreeMap::new();
-    let result = scoped_listing(&receipts, |reference| *grants.entry(reference.to_owned())
-        .or_insert_with(|| authorize(identity, policy, instance, &SessionRef(reference.to_owned())).is_ok()));
-    Some(CallToolResult::structured(result))
+    let mut may_read = |reference: &str| *grants.entry(reference.to_owned())
+        .or_insert_with(|| authorize(identity, policy, instance, &SessionRef(reference.to_owned())).is_ok());
+    let pending = scoped_listing(&receipts, &mut may_read);
+    let already_queued = pending_wait_pairs(&pending);
+    let armed = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone())
+        .map_err(|_| "scope_unavailable")
+        .and_then(|authority| herder::application::scoped_stop::wait_automation::armed_session_wait_edges(
+            &authority, &db, &policy.principal.0, instance, &policy.harness, &already_queued, &mut may_read))
+        .unwrap_or_else(|_| json!({"scope":"authorized_armed_session_waits","edges":[],"complete":false}));
+    drop(db);
+    let (registered, registered_complete) = candidates
+        .map(|candidates| super::registered_callback_waits::project(identity, policy, instance, candidates))
+        .unwrap_or_else(|_| (Vec::new(), false));
+    Some(CallToolResult::structured(merge_wait_sources(pending, registered, registered_complete, armed)))
 }
 
 fn scoped_listing(receipts: &[Value], mut authorized: impl FnMut(&str) -> bool) -> Value {
@@ -151,6 +165,70 @@ fn scoped_listing(receipts: &[Value], mut authorized: impl FnMut(&str) -> bool) 
         }
     }
     json!({"sessions":sessions,"complete":complete,"next_cursor":null,"scope":"authorized_callback_waits"})
+}
+
+// Only data from the three authorized, bounded owner projections enters this
+// join. One pair stays one graph edge, even if several sources report it.
+fn pending_wait_pairs(page: &Value) -> std::collections::BTreeSet<(String, String)> {
+    page["sessions"].as_array().into_iter().flatten()
+        .flat_map(|row| row["callback_wait_graph"]["edges"].as_array().into_iter().flatten())
+        .filter_map(|edge| Some((edge["waiter"].as_str()?.to_owned(), edge["target"].as_str()?.to_owned())))
+        .collect()
+}
+
+fn merge_wait_sources(mut page: Value, registered: Vec<Value>, registered_complete: bool, armed: Value) -> Value {
+    use std::collections::BTreeMap;
+    let mut complete = page["complete"] == true && registered_complete && armed["scope"] == "authorized_armed_session_waits" && armed["complete"] == true;
+    let pending = pending_wait_pairs(&page);
+    let mut added = BTreeMap::<(String, String), (u64, bool)>::new();
+    let valid_ref = |r: &str| !r.is_empty() && r.len() <= 4096 && !r.chars().any(char::is_control);
+    let pair = |edge: &Value| {
+        let waiter = edge["waiter"].as_str().filter(|r| valid_ref(r))?;
+        let target = edge["target"].as_str().filter(|r| valid_ref(r) && *r != waiter)?;
+        Some((waiter.to_owned(), target.to_owned()))
+    };
+    complete &= registered.len() <= MAX_WAIT_RECEIPTS;
+    for edge in registered.iter().take(MAX_WAIT_RECEIPTS) {
+        match pair(edge).filter(|_| edge["registered"] == 1) {
+            Some(key) => added.entry(key).or_default().0 += 1,
+            None => complete = false,
+        }
+    }
+    if let Some(edges) = armed["edges"].as_array().filter(|_| armed["scope"] == "authorized_armed_session_waits") {
+        complete &= edges.len() <= MAX_WAIT_RECEIPTS;
+        for edge in edges.iter().take(MAX_WAIT_RECEIPTS) {
+            match pair(edge).filter(|_| edge["armed"] == true) {
+                Some(key) if !pending.contains(&key) => added.entry(key).or_default().1 = true,
+                Some(_) => {}, // a currently queued pair is already visible
+                None => complete = false,
+            }
+        }
+    } else { complete = false; }
+    let Some(sessions) = page["sessions"].as_array_mut() else {
+        return json!({"sessions":[],"complete":false,"next_cursor":null,"scope":"authorized_callback_waits"});
+    };
+    for ((waiter, target), (registered, armed)) in added {
+        let index = sessions.iter().position(|row| row["session_ref"] == target).unwrap_or_else(|| {
+            sessions.push(json!({"session_ref":target,"callback_wait_graph":{"scope":"authorized_child_instance","complete":true,"edges":[]}}));
+            sessions.len() - 1
+        });
+        let Some(edges) = sessions[index]["callback_wait_graph"]["edges"].as_array_mut() else { complete = false; continue };
+        let index = edges.iter().position(|row| row["waiter"] == waiter).unwrap_or_else(|| {
+            edges.push(json!({"waiter":waiter,"target":target,"queued":0,"in_flight":0}));
+            edges.len() - 1
+        });
+        if registered != 0 { edges[index]["registered"] = json!(registered); }
+        if armed { edges[index]["armed"] = json!(1); }
+    }
+    sessions.sort_by(|a,b| a["session_ref"].as_str().cmp(&b["session_ref"].as_str()));
+    for row in sessions {
+        if let Some(edges) = row["callback_wait_graph"]["edges"].as_array_mut() {
+            edges.sort_by(|a,b| a["waiter"].as_str().cmp(&b["waiter"].as_str()));
+        }
+        if !complete { row["callback_wait_graph"]["complete"] = json!(false); }
+    }
+    page["complete"] = json!(complete);
+    page
 }
 
 pub(in super::super) fn observe(
@@ -236,4 +314,26 @@ fn callback_wait_projection_is_bounded_and_never_uses_unverified_refs() {
     assert_eq!(calls, MAX_WAIT_PARENTS + 1); // child + bounded distinct parents
     assert_eq!(graph["complete"], false);
     assert_eq!(graph["edges"].as_array().unwrap().len(), MAX_WAIT_PARENTS);
+}
+
+#[test]
+fn scoped_wait_sources_merge_distinct_pair_and_only_authorized_projection_fields() {
+    let pending = scoped_listing(&[json!({"child":"c","parent":"p","state":"queued","finished":false})], |_| true);
+    let registered = vec![json!({"waiter":"p","target":"c","registered":1,"raw":"secret"}),
+        json!({"waiter":"p","target":"c","registered":1}),json!({"waiter":"r","target":"c","registered":1}),
+        json!({"waiter":"not-valid","target":"bad","registered":null})];
+    let armed = json!({"scope":"authorized_armed_session_waits","complete":true,"edges":[
+        {"waiter":"p","target":"c","armed":true},{"waiter":"r","target":"c","armed":true},
+        {"waiter":"r","target":"c","armed":true},{"waiter":"q","target":"other","armed":true}]});
+    let merged = merge_wait_sources(pending, registered, true, armed);
+    assert_eq!(merged["complete"], false);
+    assert_eq!(merged["sessions"].as_array().unwrap().len(),2);
+    let edges = &merged["sessions"][0]["callback_wait_graph"]["edges"];
+    assert_eq!(edges, &json!([
+        {"waiter":"p","target":"c","queued":1,"in_flight":0,"registered":2},
+        {"waiter":"r","target":"c","queued":0,"in_flight":0,"registered":1,"armed":1}]));
+    assert_eq!(merged["sessions"][1]["callback_wait_graph"]["edges"], json!([
+        {"waiter":"q","target":"other","queued":0,"in_flight":0,"armed":1}]));
+    assert!(!merged.to_string().contains("secret"));
+    assert!(!merged.to_string().contains("not-valid"));
 }
