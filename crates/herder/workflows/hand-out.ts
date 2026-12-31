@@ -388,7 +388,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           catch (_) { /* Keep the last known route when refresh fails. */ }
         }
         const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
-        return ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
+        return ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, coordinatorTopic: topic, releaseLongQuota: !start.planner });
       };
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
