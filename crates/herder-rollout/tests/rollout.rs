@@ -222,6 +222,41 @@ fn one_command_installs_the_newest_green_main_and_moves_the_adapters_that_run_it
     assert_eq!((code, said.trim()), (0, format!("already running: {NEW}").as_str()));
 }
 
+#[test]
+fn a_plan_warns_about_owner_homes_in_ci_even_through_a_symlink() {
+    let m = Machine::new();
+    m.listed("listed");
+    let physical = m.at("builds/ci-runs/old/owner-home/authority");
+    let alias = m.at("alias");
+    file(&physical.join("state.db"), b"");
+    symlink(&physical, &alias).unwrap();
+
+    // A trusted owner names the CI database through an alias; an owner in the
+    // mutable list names it directly. The profile files themselves are stable.
+    for (name, db) in [
+        ("own", alias.join("state.db")),
+        ("listed", physical.join("state.db")),
+        ("cloud", m.at("builds-backup/installed/authority/state.db")),
+    ] {
+        let path = format!("authority/{name}.json");
+        let mut profile = m.json(&path);
+        profile["database"] = json!(db);
+        if name == "cloud" {
+            file(&db, b"");
+        }
+        file(&m.at(&path), profile.to_string().as_bytes());
+    }
+
+    let (code, said) = m.run(&["plan"]);
+    assert_eq!(code, 0, "{said}");
+    for owner in ["own", "listed"] {
+        assert!(said.contains(&format!("warning: owner {owner} uses build/CI storage:")), "{said}");
+    }
+    assert!(said.contains(physical.to_str().unwrap()), "{said}");
+    assert!(!said.contains("warning: owner cloud"), "{said}");
+    assert!(!m.calls().lines().any(|l| l.contains("rollout-rust-http") && l.ends_with("--apply")));
+}
+
 /// 28.12: `claude-code-local` was added through the list and every rollout left it on the runner of its first day.
 #[test]
 fn an_adapter_of_the_list_moves_after_the_restart_without_another_one() {
