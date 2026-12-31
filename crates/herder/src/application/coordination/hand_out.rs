@@ -242,7 +242,7 @@ pub fn router_prompt(models: &WorkerModels, task: &Task) -> Option<String> {
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
 pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, fitting: &[Lesson], slots: &mut Slots) -> Vec<Start> {
-    use super::channel::planner;
+    use super::channel::{idle_plan, planner};
     let enabled = models.projects.get(topic).and_then(|p| p.planner).or(models.planner).unwrap_or(true);
     // An item given to a member of the mail counts as well, asked or taken.
     let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
@@ -254,7 +254,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let mut free = Vec::new();
     for (key, task) in &channel.tasks {
         match standing(channel, task, now_ms) {
-            Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
+            Standing::Branch | Standing::Held if task.goal.state == GoalState::Active && ours(&task)
+                && idle_plan::plannable(channel, task) => { planning = true; busy += 1; }
             Standing::Held | Standing::Asked if is_busy(&task) && !slots.only_waits(topic, task) => busy += 1,
             Standing::Free => free.push((key, task, false)),
             Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
@@ -264,8 +265,9 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let (chains, gains) = (chains(channel), gains(channel));
     free.sort_by_cached_key(|(key, task, _)| (!task.urgent, gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let members_free = slots.members_free();
-    let mut start = |(_, task, planner): (&String, &Task, bool), full: bool| {
-        if planner && planning { return None; }
+    let sized = free.iter().filter(|(_, task, planner)| !planner && task.size.is_some()).count();
+    let mut start = |task: &Task, planner: bool, full: bool, planning: &mut bool, early: Option<&idle_plan::Review<'_>>| {
+        if planner && *planning { return None; }
         let size = if planner { Size::L } else { task.size? };
         let names = names(models, topic, task, size);
         let steps = if planner { vec![] } else { steps(models, topic, task) };
@@ -273,7 +275,9 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let mut candidates = worker_models::project_route(models, topic, &names);
         if planner { candidates.retain(|place| place.members.is_empty()); }
         if candidates.is_empty() { return None; }
-        let folder = resolve(models, topic, task)?;
+        let folder = resolve(models, topic, task).or_else(|| {
+            early?.put_off.iter().find_map(|item| resolve(models, topic, item))
+        })?;
         let plan = slots.plan(models, topic, size, &names, RouteContext {
             planner, urgent: task.urgent, folder: Some(&folder),
         });
@@ -285,7 +289,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             let places = worker_models::project_route(models, topic, std::slice::from_ref(name));
             places.into_iter().filter(|place| route.contains(place)).collect::<Vec<_>>()
         }).filter(|places| !places.is_empty()).collect();
-        planning |= planner;
+        *planning |= planner;
         let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
         let router = if !planner && task.kind.is_none() {
             let prompt = router_prompt(models, task);
@@ -301,7 +305,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             topic: topic.to_owned(),
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
-            prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, &lessons::advice(topic, task, fitting)) },
+            prompt: if let Some(review) = early { review.prompt(channel, topic, now_ms) }
+                else if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, &lessons::advice(topic, task, fitting)) },
             brief_revision: brief_revision(&task.goal.text, task.goal.check.as_deref()),
             route,
             steps,
@@ -313,13 +318,21 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     };
     // An urgent item begins above the number of the project as well.
     let mut room = parallel.saturating_sub(busy);
-    free.into_iter().filter_map(|item| {
+    let mut batch: Vec<_> = free.into_iter().filter_map(|item| {
         let full = !item.1.urgent && room == 0;
         if full && !members_free { return None; }
-        let (by_member, started) = start(item, full)?;
+        let (by_member, started) = start(item.1, item.2, full, &mut planning, None)?;
         if !by_member { room = room.saturating_sub(1); }
         Some(started)
-    }).collect()
+    }).collect();
+    if enabled && !planning && batch.len() == sized && room > 0
+        && models.projects.get(topic).is_none_or(|p| p.hand_out)
+        && let Some((_, next)) = idle_plan::ranked(channel, now_ms).into_iter()
+            .find_map(|review| start(review.direction, true, false, &mut planning, Some(&review)))
+    {
+        batch.push(next);
+    }
+    batch
 }
 
 /// The text and check are the only parts whose edits invalidate a worker answer.

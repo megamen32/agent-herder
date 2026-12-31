@@ -1,4 +1,6 @@
-mod tree_tests { include!("hand_out_tree_tests.rs"); }
+#[path = "idle_plan_tests.rs"]
+mod idle_plan_tests;
+mod tree_tests { include!("../hand_out_tree_tests.rs"); }
 use super::super::channel::fold;
 use super::*;
 use crate::workflows::child_title;

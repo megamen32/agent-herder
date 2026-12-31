@@ -19,8 +19,10 @@ An item is a **branch** when it has a `level` or an item under it. A branch is n
 
 `tree.rs` (pure) says for every open branch what it needs, from the items and the clock; nothing about it is stored.
 
-1. **Moving**: something under it is being done or can start, or the branch was itself decided after its last change below and only put-off items wait under it. Leave it alone.
+1. **Moving**: something under it is being done or can start, or the branch was itself decided after its last change below and only put-off items wait under it. Leave it alone during normal planning; a spare hand-out place can trigger an early review (see rule 2).
 2. **Needs a decision**: it has no item under it that moves, or nothing below has changed for a day, and nobody has decided on the branch since. Put-off work moves nothing: items waiting for their time (`due`, `until`) do not move a direction, so a direction with only put-off items under it needs a decision, unless its own line was decided after its last change below. A branch put off itself with `due` waits for that time.
+
+   If hand-out and planning are enabled, all free sized work in the topic has been placed, and a place is still free, the hand-out can review one moving direction early. It picks the direction with the most eligible put-off items: open, unassigned, not an owner reminder (`remind: true`), no open question for the owner, and no open prerequisite. Directions with a `lead` or a decision in the last six hours are skipped. There is still only one planner per topic.
 3. **Waits for the owner**: it has a `question`.
 
 A branch that needs a decision is offered to its `lead` by one letter. After an hour without an answer (no lead: at once) the hand-out starts a planner, the way it starts a worker for a free item, on the models of size L. So the plan goes on although every chat sleeps.
@@ -32,6 +34,8 @@ The planner gets the path up to the goal, the measure, what closed since the las
 3. otherwise files the next one to five items under it, with `size`, `check` and `gain`; drops what no longer serves the goal; if the measure has not moved although items closed, changes the way instead of adding more of the same;
 4. asks the owner (`question`) only what the owner alone can decide;
 5. or puts the branch off with `due` and says why.
+
+For an early review, the planner gets the direction’s eligible put-off items and the topic’s free items without a size or assignee. It can reopen up to ten items delayed only for order, time or priority (`state: open`, `size`, `until: ""`, `due: ""`, and an absolute `cwd` if the topic has no folder), close finished work with proof, and consolidate duplicates. It leaves work waiting for the owner, a named outside event or a real date alone, and sizes the free unsized items without assigning them.
 
 Its answer becomes the note of the branch, which stays open unless the planner closed it, put it off or asked the owner. That note is the decision, so the same state never starts a second planner.
 
@@ -49,11 +53,11 @@ Put-off work always has a date, so that nothing is put off for ever: `until` or 
 
 **What the owner put off** (`remind: true`) comes back to the owner. On its day herder writes the question «Вы откладывали: … Что делаем?» on the item, once; from then on it is an ordinary question of the board, and nobody starts the item meanwhile. «Делаем сейчас» frees it for the hand-out, «Напомнить через неделю» moves the date, «Больше не нужно» cancels it. Words of the owner's own go to whoever filed it, and until those are acted on the owner is asked again the next day. Whoever starts the item ends the reminder.
 
-**A blocked item** has a \`blockedHandler\` in the full and single-item \`goal_list\` views. A follower with a bound mailbox session gets the decision request; a recorded refusal moves it to the direction's reachable lead, or to the project's coordinator role if there is no reachable lead. The role can keep the letter for its next holder. A letter is written at most once to each selected recipient per blocked episode, even across restarts or note edits. A blocked item does not start another worker or a parallel planner for the same blockage.
+**A blocked item** has a blockedHandler in the full and single-item goal_list views. A follower with a bound mailbox session gets the decision request; a recorded refusal moves it to the direction's reachable lead, or to the project's coordinator role if there is no reachable lead. The role can keep the letter for its next holder. A letter is written at most once to each selected recipient per blocked episode, even across restarts or note edits. A blocked item does not start another worker or a parallel planner for the same blockage.
 
-Only an explicit \`needsOwner\` question with options goes on the board as a decision for the owner. Its mail goes to \`claude-goal-tree\`, not to the owner. A bare mark or question without options stays with a reviewer to sort out. Herder does not infer a blocking reason from a note.
+Only an explicit needsOwner question with options goes on the board as a decision for the owner. Its mail goes to claude-goal-tree, not to the owner. A bare mark or question without options stays with a reviewer to sort out. Herder does not infer a blocking reason from a note.
 
-**What an agent put off** with `until` is **Later** and nobody is offered it until its `due`. Then it needs a decision, like a branch: its lead gets one letter, or a planner starts. The planner's prompt names the condition and the reason; it starts the work (`until: ""`, state open, no assignee), puts it off again with a fresh reason (a week later, or on the new `due`), or asks the owner if only the owner can know. An older item without a date is looked at 7 days after its last change. The planner's answer on such an item is a decision, never its proof of work. Put-off items under a branch are listed in each decision prompt of that branch with their conditions (`Put off … until: …`).
+**What an agent put off** with `until` is **Later** and is not handed out as work while put off. A planner may review it earlier as part of a decision on its direction. At its `due` the item itself needs a decision, like a branch: its lead gets one letter, or a planner starts. The planner's prompt names the condition and the reason; it starts the work (`until: ""`, state open, no assignee), puts it off again with a fresh reason (a week later, or on the new `due`), or asks the owner if only the owner can know. An older item without a date is looked at 7 days after its last change. The planner's answer on such an item is a decision, never its proof of work. Put-off items under a branch are listed in each decision prompt of that branch with their conditions (`Put off … until: …`).
 
 An agent that joins a topic with a goal (`mailbox_join`), or calls `goal_list {topic, me}` there first, gets `tree`: two lines, the goal and the direction its own items serve, or the ids of the open directions when it has none. Once per agent and topic (marked in `tree-told.jsonl` beside the topics).
 

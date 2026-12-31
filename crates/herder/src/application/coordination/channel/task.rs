@@ -478,16 +478,20 @@ pub fn decide_task(
         })
     };
     let refiled = filed && line.follow.is_none() && current.is_some_and(|task| task.goal.state.open());
-    // Two scans can pick different branches before either workflow takes the lock.
+    // Two scans can pick different planners before either workflow takes the lock.
+    // A free leaf can be reclaimed as ordinary work even if it still has \`until\`.
     if line.goal.state == Some(GoalState::Active) && super::super::hand_out::is_hands(&line.goal.from)
-        && let Some(branch) = current.filter(|t| super::tree::branch(channel, t))
+        && let Some(branch) = current.filter(|t| super::idle_plan::plannable(channel, t))
+        && standing(channel, branch, clock.now_ms) != Standing::Free
         && branch.assignee.as_ref() != Some(&line.goal.from) {
         let other = channel.tasks.values().find(|t| t.goal.state == GoalState::Active
-            && t.assignee.as_deref().is_some_and(super::super::hand_out::is_hands) && super::tree::branch(channel, t));
+            && t.assignee.as_deref().is_some_and(super::super::hand_out::is_hands)
+            && super::idle_plan::plannable(channel, t) && standing(channel, t, clock.now_ms) != Standing::Free);
         if let Some(holder) = other.and_then(|t| t.assignee.as_deref()) {
             return Ok(unchanged(Some(holder)).unwrap());
         }
-        if standing(channel, branch, clock.now_ms) != Standing::Decide || !super::planner::ready(channel, topic, branch, clock.now_ms) {
+        let due = standing(channel, branch, clock.now_ms) == Standing::Decide && super::planner::ready(channel, topic, branch, clock.now_ms);
+        if !due && super::idle_plan::candidates(channel, branch, clock.now_ms).is_empty() {
             return Ok(unchanged(Some(&branch.goal.from)).unwrap());
         }
     }
