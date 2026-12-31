@@ -272,10 +272,11 @@ test("a refused item with no place but GPT waits and is not asked on GPT again",
   expect(sets[1].answer).toMatchObject({ outcome: "refused", gptRefused: true, result: expect.stringContaining("cyber_policy") });
 });
 
-test("a worker that may still be running is not started again", async () => {
-  const { sets, asked } = await run(["a"], [new Error("prompt delivery outcome unknown, not sent again")]);
+test("a worker whose receipt is unknown stays assigned instead of being handed out again", async () => {
+  const { sets, asked } = await run(["a"], [new Error("prompt delivery outcome unknown: receipt deadline elapsed")]);
   expect(asked).toHaveLength(1);
-  expect(sets[1].answer.outcome).toBe("lost");
+  expect(sets.some(set => set.state === "active" && set.assignee === "herder-hands-run")).toBe(true);
+  expect(sets.some(set => set.answer?.outcome === "lost")).toBe(false);
 });
 
 test("a start the node kept refusing as busy goes back to the list, a merely unsent one does not", async () => {
