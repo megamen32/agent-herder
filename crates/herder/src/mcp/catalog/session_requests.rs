@@ -73,6 +73,10 @@ actions!(Session {
     Attachment { session_ref: String, message_id: String, attachment_id: String },
     Register { instance_ref: String, native_session_id: String, workspace: Option<SessionWorkspace>, request_key: String, cloud_completion: Option<crate::application::claude_web_parent::CloudCompletion> },
     Workspace { session_ref: String, workspace: Option<SessionWorkspace>, request_key: String },
+    // An archive pass must not call the ordinary browser history path.
+    #[serde(skip)]
+    #[schemars(skip)]
+    ObserveForArchive { session_ref: String },
     // Internal panel ingress only; no serialized action or public schema.
     #[serde(skip)]
     #[schemars(skip)]

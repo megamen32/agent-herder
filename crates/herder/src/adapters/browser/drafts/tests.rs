@@ -520,3 +520,24 @@ fn a_send_left_in_flight_by_an_earlier_process_becomes_uncertain_once() {
     assert_eq!(store.recover_orphaned_sends(), 0);
     assert_eq!(store.get(&mine.id).unwrap().state, DraftState::Sending);
 }
+
+#[test]
+fn list_rereads_only_records_whose_file_changed() {
+    let home = Home::new();
+    let store = home.store("chatgpt");
+    let id = store.create("chat").unwrap().id;
+    assert_eq!(store.list().unwrap().len(), 1, "fills the cache");
+    store.begin(&id).unwrap();
+    store.bind(&id, REMOTE, MESSAGE, "tab").unwrap();
+    let listed = store.list().unwrap();
+    assert_eq!(listed[0].state, DraftState::Admitted, "the changed file is read again");
+    assert_eq!(listed[0].remote_id.as_deref(), Some(REMOTE));
+    // Another binding shares the cached record and still maps only its own fields.
+    let other = home.scoped("chatgpt", SCOPE, [ENDPOINT, "node", "instance", "other"]);
+    let other = other.list().unwrap();
+    assert_eq!(other[0].state, DraftState::Admitted);
+    assert_eq!(other[0].target_id, None);
+    // A removed file leaves the list, also on the cached side.
+    fs::remove_file(home.dir("chatgpt").join(filename(&id).unwrap())).unwrap();
+    assert!(store.list().unwrap().is_empty());
+}
