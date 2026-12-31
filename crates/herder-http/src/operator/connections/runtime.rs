@@ -183,9 +183,14 @@ fn update(
             }
         }
         let merged = Value::Object(current);
+        let fallback = herder::application::coordination::first_answer::parse(&merged)
+            .ok()
+            .flatten()
+            .map(|first| first.models)
+            .unwrap_or_default();
         if herder::application::coordination::first_answer::parse_judge(
             &merged,
-            &[],
+            &fallback,
             90,
         ).is_err() {
             return Err(invalid());
