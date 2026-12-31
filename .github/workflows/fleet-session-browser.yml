@@ -8,7 +8,7 @@ on:
   # always reports and can be a required check. The relevance
   # decision is scripts/browser-fixture-needed.py, a pure function of the changed files.
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, closed]
   workflow_dispatch:
   schedule:
     - cron: '17 2 * * *'
@@ -19,14 +19,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-fleet-browser-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ${{ github.workflow }}-fleet-browser-${{ github.event_name == 'push' && github.sha || github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'full-ci' && github.run_id || 'active' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   native-recovery-browser:
     # The required check of main. One machine on purpose: when GitHub's queue is long, every extra job waits for a
     # machine again. The three lanes run at once (tests/native/browser_fixture_lanes.sh).
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci'))) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     name: Browser fixture and ChatGPT recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 25

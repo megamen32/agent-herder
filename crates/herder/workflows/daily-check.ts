@@ -138,18 +138,23 @@ export default async function main() {
     if (previous?.tools === 89 && n === 63) told.push('tools: expected catalogue consolidation (89 → 63, #1887)');
     else if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
-  for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
+  for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic,all:true}, search_sessions:{query:me}})) {
     await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults, told) => {
       const start = Number(await now());
       const select = name === 'goal_list' ? {tasks:[{
-        id:true, from:true, state:true, standing:true, at:true, note:true, due:true, needsOwner:true,
+        id:true, from:true, state:true, standing:true, at:true, note:true, due:true, needsOwner:true, after:true,
       }]} as WorkflowReadSelection : {};
       const result = parsed(await herder(name,args,{select}));
       const ms = metrics[name+'Ms'] = Number(await now()) - start;
       if (ms > 5000) faults[name] = `${name}: ${ms} ms (>5000)`;
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
-        const old = tasks!.filter(t => !['branch','decide','closed'].includes(t.standing) && t.at <= iso(since));
+        // The item clock does not advance when the last prerequisite closes.
+        const cutoff = iso(since);
+        const recentlyClosed = new Set<string>(result.tasks.filter((t:any) =>
+          ['done','cancelled'].includes(t.state) && t.at > cutoff).map((t:any) => t.id.trim().toLowerCase()));
+        const old = tasks!.filter(t => !['branch','decide','closed','after','later'].includes(t.standing)
+          && t.at <= cutoff && !(t.state === 'open' && t.after?.some((id:string) => recentlyClosed.has(id.trim().toLowerCase()))));
         waiting = old.filter(t => documentedWait(t,time));
         const stale = old.filter(t => !waiting.includes(t));
         metrics.stale = stale.length;

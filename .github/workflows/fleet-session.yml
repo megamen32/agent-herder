@@ -20,7 +20,7 @@ on:
       - 'vite.config.ts'
       - 'vitest.config.ts'
   pull_request:
-    types: [opened, synchronize, reopened, labeled, ready_for_review]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, closed]
   schedule:
     - cron: '47 2 * * *'
   workflow_dispatch:
@@ -43,12 +43,43 @@ concurrency:
   # in a row do not queue a full run each. The rollout takes the last green main. A build of a skipped commit is
   # started by hand on a temporary branch (docs/dev-release.md). By hand on main itself every job is skipped: that
   # commit has its own push run, and two full builds of it took 18 of GitHub's machines.
-  group: ${{ github.workflow }}-fleet-session-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-fleet-session-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'full-ci' && github.run_id || 'active' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    name: Classify pull request paths
+    if: github.event_name == 'pull_request' && (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs-only: ${{ steps.paths.outputs.docs-only }}
+    steps:
+      - uses: actions/checkout@v4
+        if: "!contains(github.event.pull_request.labels.*.name, 'full-ci')"
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Exempt only nonempty documentation-only diffs
+        id: paths
+        if: "!contains(github.event.pull_request.labels.*.name, 'full-ci')"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          paths=$(mktemp)
+          trap 'rm -f "$paths"' EXIT
+          if git diff --name-only --no-renames -z "$BASE...$HEAD" -- > "$paths"; then
+            if ! python3 scripts/ci-docs-only.py < "$paths" >> "$GITHUB_OUTPUT"; then
+              echo "::warning::Could not classify PR paths; running checks"
+            fi
+          else
+            echo "::warning::Could not classify PR paths; running checks"
+          fi
+
   routing:
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) }}
     uses: ./.github/workflows/routing.yml
     with:
       os: ubuntu-latest
@@ -87,7 +118,8 @@ jobs:
     uses: ./.github/workflows/fleet-session-browser.yml
 
   web-static:
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) }}
     name: Web UI release build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -111,7 +143,8 @@ jobs:
 
   rust-core-build:
     # The release builds have separate lock files and share nothing, so each gets its own machine.
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) }}
     name: Rust release build (${{ matrix.part }})
     # The server runs glibc 2.35: a binary linked on a newer image does not start there.
     runs-on: ubuntu-22.04
@@ -211,8 +244,8 @@ jobs:
     # Debug unit and integration tests run in parallel with the release build above.
     # One cargo invocation per crate builds the lib test binary and the integration tests together,
     # so dependencies compile once and linking overlaps.
-    needs: tested
-    if: needs.tested.outputs.core != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
+    needs: [tested, scope]
+    if: (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.core != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
     name: Rust core tests (herder-http, herder, cd-updater)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -294,7 +327,8 @@ jobs:
     # and the crates that depend on them (scripts/affected-crates.py). Two halves side by side:
     # the tests of `herder` itself, and the check of all its targets plus the other crates.
     name: Rust affected crates (fast, ${{ matrix.part }})
-    if: github.event_name == 'pull_request'
+    needs: scope
+    if: ${{ github.event_name == 'pull_request' && !cancelled() && needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -406,8 +440,8 @@ jobs:
           done
 
   native-recovery:
-    needs: tested
-    if: needs.tested.outputs.native != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
+    needs: [tested, scope]
+    if: (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.native != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04
     timeout-minutes: 25

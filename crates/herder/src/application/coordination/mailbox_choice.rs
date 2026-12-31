@@ -18,7 +18,7 @@ pub struct Estimate {
     pub new: Option<f64>,
 }
 
-fn prices(section: &Value, model: &str) -> Option<(f64, f64)> {
+fn prices(section: &Value, catalog: &Value, model: &str) -> Option<(f64, f64)> {
     let model = model.to_lowercase();
     let entry = section["prices"]
         .as_object()
@@ -27,7 +27,11 @@ fn prices(section: &Value, model: &str) -> Option<(f64, f64)> {
         .filter(|(key, _)| !key.is_empty() && model.contains(&key.to_lowercase()))
         .max_by_key(|(key, _)| key.len());
     let Some((_, value)) = entry else {
-        return model.contains("opus-5-6").then_some((8., 0.2));
+        let quote = |id: &str| crate::adapters::worker_usage::price(catalog, &format!("claude/{id}"));
+        let [_, _, read, write] = quote(&model).or_else(|| {
+            (!model.starts_with("claude-")).then(|| format!("claude-{model}")).and_then(|id| quote(&id))
+        })?;
+        return (write > 0. && read >= 0.).then_some((write, read));
     };
     let (write, read) = (value["write"].as_f64()?, value["read"].as_f64()?);
     (write > 0. && read >= 0.).then_some((write, read))
@@ -46,19 +50,27 @@ pub fn choice(
     prices: Option<(f64, f64)>,
     base_tokens: u64,
 ) -> Estimate {
+    use crate::application::claude_usage_advice::{Advice, ContextPrices, Plan, advise};
+    // Keep the experiment's existing 60% policy. A warm chat is not moved
+    // by this caller, even if a different plan would recommend a brief.
+    let estimate = advise(Plan {
+        context_tokens,
+        idle_ms,
+        cooling_ms: cooling,
+        context_limit: None,
+        step_tokens: 0,
+        brief_tokens: Some(base_tokens as f64 + 6000. + cut_chars as f64 / 2.9),
+        prices: prices.map(|(write, read)| ContextPrices { write, read }),
+        fresh_max_fraction: 0.6,
+        smaller_quote_usd: None,
+        max_step_usd: None,
+        can_file: false,
+    });
     let cold = idle_ms.zip(cooling).is_some_and(|(idle, threshold)| idle >= threshold);
-    let old = context_tokens
-        .zip(prices)
-        .and_then(|(n, (write, read))| idle_ms.map(|_| n as f64 * if cold { write } else { read } / 1e6));
-    let fixed = base_tokens as u128 + 6000;
-    let new = prices.map(|(write, _)| (fixed as f64 + cut_chars as f64 / 2.9) * write / 1e6);
-    // Both cold options pay the same write rate. Compare before rounding dollars.
-    let cheaper = prices.is_some_and(|(write, _)| write > 0.)
-        && context_tokens.is_some_and(|n| (fixed * 29 + cut_chars as u128 * 10) * 5 < n as u128 * 29 * 3);
     Estimate {
-        action: if cold && cheaper { HandOver } else { Wake },
-        old,
-        new,
+        action: if cold && context_tokens.is_some() && estimate.advice == Advice::FreshBrief { HandOver } else { Wake },
+        old: estimate.continue_usd,
+        new: estimate.fresh_usd,
     }
 }
 
@@ -73,10 +85,16 @@ fn idle_before(status: &Value, started_ms: i64) -> Option<i64> {
 
 pub fn journal(topic: &str, member: &str, status: &Value, started_ms: i64) -> String {
     let section = mailbox_cold::settings().unwrap_or_default();
+    let catalog = super::channel_store::ChannelStore::from_env()
+        .map_or(Value::Null, |store| live::load_prices(&store));
+    journal_at(topic, member, status, started_ms, &section, &catalog)
+}
+
+fn journal_at(topic: &str, member: &str, status: &Value, started_ms: i64, section: &Value, catalog: &Value) -> String {
     let model = status["model"].as_str().unwrap_or_default();
     let context = status["meta"]["contextTokens"].as_u64();
     let idle = idle_before(status, started_ms);
-    let threshold = mailbox_cold::parse(&section).0.after_ms(model);
+    let threshold = mailbox_cold::parse(section).0.after_ms(model);
     let chars = status["meta"]["cutChars"].as_u64();
     let known = if mailbox_cold::is_quiet(status)
         || (status["status"] == "running" && status["status_authoritative"] != false)
@@ -90,8 +108,8 @@ pub fn journal(topic: &str, member: &str, status: &Value, started_ms: i64) -> St
         known,
         threshold,
         chars.unwrap_or_default() as usize,
-        prices(&section, model),
-        base(&section),
+        prices(section, catalog, model),
+        base(section),
     );
     let action = if chars.is_some() { estimate.action } else { Wake };
     let show = |v: Option<f64>| v.map_or_else(|| "unknown".to_string(), |n| n.to_string());

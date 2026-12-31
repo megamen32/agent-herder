@@ -58,6 +58,19 @@ impl WorkflowApplication {
             );
             return;
         }
+        // A question parks the ask before validating the final result's schema.
+        if dispatch["questions"] == true
+            && let Some(question) = parse_question(completion.text.trim())
+        {
+            if super::ask_accepted::reconcile::observation_present(dispatch) {
+                self.fail_ask_with_retry(id, source, journal, call,
+                    "observed answer is a question; no native continuation authorized",
+                    false, Some(dispatch));
+                return;
+            }
+            self.record_child_question(id, call, dispatch, &completion.message_id, question, Value::Null);
+            return;
+        }
         let value = match dispatch["schema"].as_object() {
             Some(_) => match parse_structured_with_constraint(
                 &completion.text,
@@ -196,24 +209,8 @@ impl WorkflowApplication {
                     return;
                 }
             },
-            None => {
-                // A question ends the turn without resolving the ask: the
-                // answer comes later, as a new turn in the same session.
-                if dispatch["questions"] == true
-                    && let Some(question) = parse_question(completion.text.trim())
-                {
-                    if super::ask_accepted::reconcile::observation_present(dispatch) {
-                        self.fail_ask_with_retry(id, source, journal, call,
-                            "observed answer is a question; no native continuation authorized",
-                            false, Some(dispatch));
-                        return;
-                    }
-                    self.record_child_question(id, call, dispatch, &completion.message_id, question, Value::Null);
-                    return;
-                }
-                serde_json::from_str(&completion.text)
-                    .unwrap_or(Value::String(completion.text.clone()))
-            }
+            None => serde_json::from_str(&completion.text)
+                .unwrap_or(Value::String(completion.text.clone())),
         };
         let saved = self.jobs.update(id, |job| {
             if !poll_matches(job, &call.key, dispatch) {
@@ -279,10 +276,12 @@ impl WorkflowApplication {
                 return;
             }
             let to_leader = leader_config(job.metadata.as_ref().unwrap_or(&Value::Null)).is_some();
+            let to_coordinator = dispatch["coordinator_topic"].is_string();
+            let route = if to_coordinator { "coordinator" } else if to_leader { "leader" } else { "human" };
             let metadata = job.metadata.get_or_insert_with(|| json!({}));
             let seq = metadata["question_seq"].as_u64().unwrap_or(0) + 1;
             metadata["question_seq"] = json!(seq);
-            routed_human = !to_leader;
+            routed_human = route == "human";
             if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
                 let dispatch = &mut result["dispatch"][&call.key];
                 dispatch["question"] = json!({
@@ -290,11 +289,11 @@ impl WorkflowApplication {
                     "text": question.question,
                     "options": question.options,
                     "asked_at": unix_ms(),
-                    "state": if to_leader { "leader" } else { "human" },
+                    "state": route,
                     "message_id": message_id,
                     "form": form,
                     "attempts": 0,
-                    "notified": !to_leader,
+                    "notified": routed_human,
                 });
                 dispatch["last_activity_at"] = json!(unix_ms());
             }
@@ -308,7 +307,7 @@ impl WorkflowApplication {
                     "kind": "question",
                     "value": {
                         "key": call.key, "id": format!("q{seq}"), "text": question.question,
-                        "to": if to_leader { "leader" } else { "human" },
+                        "to": route,
                     }
                 }));
         });
@@ -324,6 +323,12 @@ impl WorkflowApplication {
     /// only after the leader answered or escalated the current one.
     pub(super) fn drive_question(&self, id: &str, call: &PendingCall, dispatch: &Value) {
         let question = &dispatch["question"];
+        if question["state"] == "coordinator" {
+            if wall_timeout(call, dispatch).is_none() {
+                self.drive_coordinator_question(id, call, dispatch);
+            }
+            return;
+        }
         if question["state"] != "leader" {
             return;
         }

@@ -41,6 +41,8 @@ generated/*
 # data application/launcher_read.rs: if mode != "acp" && !caps.no_session_convert {
 # OAuth auth_mode protocol value
 # data application/scoped_stop/codex_cloud_provision.rs: if auth["auth_mode"] != "chatgpt" {
+# Codex CLI program name, the fallback when no path is found
+# data application/scoped_stop/codex_cloud_accounts.rs: .unwrap_or_else(|| "codex".into());
 # Cloud parent address
 # data application/scoped_stop/wait_automation/access.rs: owner.harness = "claude".into();
 # Quota report keys

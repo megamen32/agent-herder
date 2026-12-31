@@ -249,12 +249,14 @@ impl CloudSessionSender for ClaudeCliCloudSessionSender {
 
 impl Default for ClaudeCliCloudSessionSender {
     fn default() -> Self {
+        let home = std::env::home_dir().unwrap_or_default();
         Self {
-            executable: std::env::var("HERDER_CLAUDE_WEB_CLI")
-                .unwrap_or_else(|_| "/home/roomhacker/.local/bin/claude".into()),
+            executable: std::env::var("HERDER_CLAUDE_WEB_CLI").unwrap_or_else(|_| {
+                home.join(".local/bin/claude").to_string_lossy().into_owned()
+            }),
             config_dir: std::env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| "/home/roomhacker/.claude-web".into()),
+                .unwrap_or_else(|| home.join(".claude-web")),
         }
     }
 }

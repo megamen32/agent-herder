@@ -209,11 +209,11 @@ export function dotActionExport(context: any, actions: any[], result: any): { id
   return { id, markdown };
 }
 
-// Pure: the last error and, when several places were tried, what each of them answered.
+// Pure: the last error and, when a place was tried, what each of them answered.
 export function failure(error: any): string {
   const last = String(error).slice(0, 600);
   const tried: string[] = error?.tried ?? [];
-  return tried.length > 1 ? `${last}\nPlaces tried:\n${tried.map(line => `- ${line.slice(0, 240)}`).join("\n")}` : last;
+  return tried.length > 0 ? `${last}\nPlaces tried:\n${tried.map(line => `- ${line.slice(0, 240)}`).join("\n")}` : last;
 }
 
 type Part = { members: string[] } | { models: any[] };
@@ -408,7 +408,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           catch (_) { /* Keep the last known route when refresh fails. */ }
         }
         const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
-        const options = { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner };
+        const options = { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, coordinatorTopic: topic, releaseLongQuota: !start.planner };
         return start.native_only
           ? step(nativeStep, s => s.ask<any>(prompt, { ...options, onlyUnsent: true }))
           : ask<any>(prompt + HERE, options);

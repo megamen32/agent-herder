@@ -210,7 +210,7 @@ test.each([
 test("a failed hand-out names what every tried place answered", () => {
   const error = (tried?: string[]) => Object.assign(new Error("last"), { tried });
   expect(failure(error())).toBe("Error: last");
-  expect(failure(error(["i/a: last"]))).toBe("Error: last");
+  expect(failure(error(["i/a: last"]))).toBe("Error: last\nPlaces tried:\n- i/a: last");
   expect(failure(error(["i/a: refused", "i/b: last"]))).toBe("Error: last\nPlaces tried:\n- i/a: refused\n- i/b: last");
 });
 

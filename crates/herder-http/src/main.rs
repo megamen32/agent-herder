@@ -269,13 +269,16 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     let _rag_worker = herder::rag::background::start(profile_paths.clone());
     let owner = profiles[0].owner.clone();
     if profiles.len() == 1 && watch.is_none() {
+        let local_workflow_rest = allows_local_workflow_rest(
+            profiles[0].local_cabinet, cfg.mode(), address, &origin,
+        );
         if ownership.embedded_opencode() {
             let live = local_owner::owner_multi::build_http(profiles).await?;
             let current = live.clone();
             let server = herder_http::primary::Primary::live(move || current.primary());
             let handler = live.clone();
             return serve_http(
-                listener, address, origin, web, cfg, insecure, owner, Some(live),
+                listener, address, origin, web, cfg, insecure, local_workflow_rest, owner, Some(live),
                 move || handler.primary(), server, Arc::new(Vec::new), ownership, oauth,
             ).await;
         }
@@ -292,6 +295,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             web,
             cfg,
             insecure,
+            local_workflow_rest,
             owner,
             None,
             move || handler.clone(),
@@ -318,6 +322,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         web,
         cfg,
         insecure,
+        false,
         owner,
         Some(live),
         move || handler.server_handler(),
@@ -327,6 +332,40 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         oauth,
     )
     .await
+}
+
+/// A personal cabinet already grants local processes owner access through MCP.
+/// Do not apply that trust to a fleet listener or a cabinet with a public origin.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn allows_local_workflow_rest(
+    local_cabinet: bool,
+    auth_mode: &str,
+    address: SocketAddr,
+    origin: &str,
+) -> bool {
+    local_cabinet
+        && auth_mode == "none"
+        && address.ip().is_loopback()
+        && origin == format!("http://{address}")
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn workflow_rest_uses_local_owner_only_for_a_personal_loopback_cabinet() {
+    let loopback = "127.0.0.1:18787".parse().unwrap();
+    let local_origin = "http://127.0.0.1:18787";
+    assert!(allows_local_workflow_rest(true, "none", loopback, local_origin));
+    assert!(!allows_local_workflow_rest(false, "none", loopback, local_origin));
+    assert!(!allows_local_workflow_rest(true, "oauth", loopback, local_origin));
+    assert!(!allows_local_workflow_rest(
+        true, "none", loopback, "https://agent.example.test",
+    ));
+    assert!(!allows_local_workflow_rest(
+        true,
+        "none",
+        "0.0.0.0:18787".parse().unwrap(),
+        "http://0.0.0.0:18787",
+    ));
 }
 
 /// Pure: whether the session pages ask for the owner's sign-in. A single fixed profile has no
@@ -374,6 +413,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     web: Option<PathBuf>,
     cfg: access::Config,
     insecure: bool,
+    local_workflow_rest: bool,
     owner: herder::local_owner::scoped_profile::OwnerProfile,
     live: Option<local_owner::owner_multi::LiveOwners>,
     make_handler: impl Fn() -> S + Send + Sync + 'static,
@@ -494,6 +534,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             workflow_sso,
             guard_sessions,
             auth_mode == "oauth",
+            local_workflow_rest,
         ));
     if auth_mode == "oauth" && let Some(judge) = herder_http::next_steps::Judge::configured(Arc::new(wake_owners.clone())) {
         routes = routes.merge(judge.routes().route_layer(middleware::from_fn_with_state(oauth.clone(), panel::human_question_owner)));

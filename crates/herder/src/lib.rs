@@ -188,6 +188,7 @@ pub mod application {
     pub mod launcher_quota;
     pub mod account_names;
     pub mod account_use;
+    pub mod claude_usage_advice;
     pub mod limit_history;
     pub mod limit_resets;
     pub mod launcher_read;
