@@ -20,6 +20,7 @@ try {
         if(url.origin!==origin)return route.abort();
         if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
         if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
+        if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:['codex','zcode','opencode'].map(id=>({id,active:true,ready:true,capabilities:{indexedSearch:true}}))}});
         if(url.pathname==='/api/rag/index'){indexCalls.push(method);return route.fulfill({status:503,json:{error:'owner_capability_unavailable'}});}
         if(url.pathname==='/api/rag/settings'){settingsCalls.push(method);return method==='GET'?route.fulfill({json:settings}):route.fulfill({status:405,json:{error:'method not allowed'}});}
         if(url.pathname==='/api/rag/search'&&method==='POST'){
@@ -50,8 +51,10 @@ try {
       if(enabled){
         await view.getByText('Фильтры',{exact:true}).click();
         const filters=view.getByRole('group',{name:'Где искать',exact:true});
-        assert.equal(await filters.getByRole('checkbox').count(),3,'enabled search retains all source filters');
-        assert.equal(await filters.getByRole('checkbox',{name:'Codex',exact:true}).isChecked(),true);
+        const codexFilter=filters.getByRole('checkbox',{name:'Codex',exact:true});
+        await codexFilter.waitFor();
+        assert.equal(await filters.getByRole('checkbox').count(),3,'enabled search retains all declared source filters');
+        assert.equal(await codexFilter.isChecked(),true);
         assert.equal(await filters.getByRole('checkbox',{name:'ZCode',exact:true}).isChecked(),false);
         assert.equal(await filters.getByRole('checkbox',{name:'OpenCode',exact:true}).isChecked(),false);
         await view.getByRole('textbox',{name:'Поиск по чатам'}).fill('Exact');
