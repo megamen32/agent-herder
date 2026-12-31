@@ -130,9 +130,9 @@ fn post(channel: &Channel, pick: &Pending, now: i64) -> Outcome<bool> {
             line: None,
         };
     }
-    if super::due(Some(pick.at), now)
-        || binding(channel, now) != Some((pick.recipient.clone(), pick.session.clone()))
-    {
+    // A retry can cross an hour boundary; only the original binding may
+    // receive this report. Keep the original timestamp as the receipt nonce.
+    if binding(channel, now) != Some((pick.recipient.clone(), pick.session.clone())) {
         return Outcome {
             result: false,
             line: None,
@@ -167,8 +167,9 @@ fn post(channel: &Channel, pick: &Pending, now: i64) -> Outcome<bool> {
     }
 }
 
-/// The durable pending delivery is kept on error. The next attempt first
-/// sees any prior receipt under the channel's normal append lock.
+/// `Ok(true)` confirms an append or an existing receipt. `Ok(false)`
+/// leaves the report pending for a later attempt. Receipt lookup and append
+/// use the channel's normal transaction lock.
 pub(crate) fn send(store: &ChannelStore, pick: &Pending, now: i64) -> io::Result<bool> {
     let path = store
         .topic_path(&pick.topic)

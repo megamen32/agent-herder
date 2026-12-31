@@ -173,10 +173,10 @@ async fn run(state_dir: &Path, profiles: &BTreeMap<String, PathBuf>) -> io::Resu
 }
 
 fn flush(store: &ChannelStore, path: &Path, state: &mut State, now: i64) -> io::Result<()> {
-    if let Some(pick) = &state.pending {
-        if notice::send(store, pick, now)? {
-            state.reported = Some(now);
-        }
+    if let Some(pick) = &state.pending
+        && notice::send(store, pick, now)?
+    {
+        state.reported = Some(now);
         state.pending = None;
         publish(path, state)?;
     }
