@@ -66,28 +66,9 @@ fn given(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// Whether walking up from `start` by the written parents reaches `key`.
-fn reaches(channel: &Channel, start: &Task, key: &str) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut next = Some(start);
-    while let Some(task) = next {
-        let at = task_key(&task.id);
-        if at == key {
-            return true;
-        }
-        if !seen.insert(at) {
-            return false;
-        }
-        next = given(&task.parent).and_then(|id| named(channel, id));
-    }
-    false
-}
-
 /// The item it serves: a known one that does not serve it back.
 pub fn parent_of<'a>(channel: &'a Channel, task: &Task) -> Option<&'a Task> {
-    let parent = named(channel, given(&task.parent)?)?;
-    if parent.parent.is_none() { return Some(parent); }
-    (!reaches(channel, parent, &task_key(&task.id))).then_some(parent)
+    work_graph::parent_of(channel, task)
 }
 
 /// The goal of another topic that a goal names as `parent` (`topic/id`). It
@@ -103,14 +84,7 @@ pub fn above_topic(task: &Task) -> Option<(&str, &str)> {
 
 /// The items above it, the root first.
 pub fn path<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let mut up = Vec::new();
-    let mut next = parent_of(channel, task);
-    while let Some(parent) = next {
-        up.push(parent);
-        next = parent_of(channel, parent);
-    }
-    up.reverse();
-    up
+    work_graph::path(channel, task)
 }
 
 /// Maintain the reverse links on replay, including moves and cleared parents.
@@ -135,20 +109,12 @@ pub(in crate::application::coordination) fn record(channel: &mut Channel, key: S
 
 /// The items right under it, open or closed.
 pub fn children<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let key = task_key(&task.id);
-    channel.children.get(&key).into_iter().flatten().filter_map(|id| channel.tasks.get(id))
-        .filter(|child| parent_of(channel, child).is_some()).collect()
+    work_graph::children(channel, &task.id)
 }
 
 /// Everything under it, at any depth.
 pub(super) fn below<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let mut all = Vec::new();
-    let mut next = children(channel, task);
-    while let Some(child) = next.pop() {
-        next.extend(children(channel, child));
-        all.push(child);
-    }
-    all
+    work_graph::below(channel, &task.id)
 }
 
 /// A branch is planned, never handed out as work.
