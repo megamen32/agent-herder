@@ -93,6 +93,7 @@ pub(super) fn can_offer(task: Option<&Task>, from: &str, member: &str) -> bool {
         (GoalState::Open, Some(holder)) => holder == member,
         _ => false,
     })
+}
 
 const HOW: &str = "How to answer: when you start,";
 

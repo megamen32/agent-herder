@@ -463,10 +463,14 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (!missed) asked += 1;
         if (missed && watch.letterSeq) {
           // Record the miss before freeing the slot, so a concurrent offer sees the reduced limit.
-          await call("mailbox_post", {
-            topic: watch.letterTopic, me: start.me, to: [member], tag: "log", text: seen.late,
-            replyTo: watch.letterSeq, nonce: `dot-miss-${watch.letterSeq}`,
-          });
+          try {
+            await call("mailbox_post", {
+              topic: watch.letterTopic, me: start.me, to: [member], tag: "log", text: seen.late,
+              replyTo: watch.letterSeq, nonce: `dot-miss-${watch.letterSeq}`,
+            });
+          } catch (error) {
+            await log(`Dot miss receipt for ${member}/${start.id} failed; returning the item: ${failure(error)}`);
+          }
         }
         await call("goal_set", { ...item, state: "active", assignee: start.me, note: seen.note });
         if (seen.step === "done") return exportResult({ outcome: "done", result: seen.note, pr: seen.pr, member });

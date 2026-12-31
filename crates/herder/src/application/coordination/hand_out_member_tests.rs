@@ -196,7 +196,13 @@ fn three_distinct_misses_limit_only_that_member_until_it_takes_a_probe() {
     }).to_string();
     let mut roadmap = vec![offer.clone(), receipt(1, 1, "miss"), receipt(1, 1, "miss"),
         offer.clone(), receipt(4, 3, "miss")];
-    let mut project = vec![offer.clone(), receipt(1, 2, "miss")];
+    // Deleting unrelated mail leaves a gap in the sequence numbers.
+    let mut project = vec![
+        json!({"id":"unrelated","from":"lead","text":"Earlier mail"}).to_string(),
+        offer.clone(),
+        receipt(2, 2, "miss"),
+        json!({"type":"delete","id":"unrelated","from":"lead"}).to_string(),
+    ];
     let channels = |roadmap: &[String], project: &[String], held: &str| vec![
         ("roadmap".into(), fold(&(join("pro100-dot", "chatgpt:a") + &roadmap.join("\n")))),
         ("project".into(), fold(&(join("maha-dot", "chatgpt:b") + held + &project.join("\n")))),
@@ -221,7 +227,7 @@ fn three_distinct_misses_limit_only_that_member_until_it_takes_a_probe() {
     roadmap.push(json!({"from":letter.me,"text":letter.text,"nonce":letter.nonce}).to_string());
     assert!(notices(&dots, &channels(&roadmap, &project, "")).is_empty());
 
-    project.extend([offer, receipt(3, 5, "taken")]);
+    project.extend([offer, receipt(4, 5, "taken")]);
     let recovered = channels(&roadmap, &project, &held);
     let people = seen(&dots, &recovered, &Map::new(), 5 * MIN);
     assert_eq!((people[0].limit, people[0].why, room(&people)), (EACH, None, 2 * EACH - 1));

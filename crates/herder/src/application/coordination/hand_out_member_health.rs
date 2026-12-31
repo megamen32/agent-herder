@@ -36,10 +36,14 @@ pub(super) fn history(channels: &[(String, Channel)]) -> BTreeMap<&str, Health<'
                 _ => continue,
             };
             let Some(at) = post.at.as_deref().and_then(parse_due) else { continue };
-            let Some(offer) = channel.posts.get(seq.saturating_sub(1) as usize).filter(|offer| {
-                offer.seq == seq && seq < post.seq && offer.from == post.from
-                    && offer.tag == Some(Tag::Important)
-            }) else { continue };
+            // Deleting a post leaves a gap; the remaining posts stay in sequence order.
+            let Ok(index) = channel.posts.binary_search_by_key(&seq, |offer| offer.seq) else {
+                continue;
+            };
+            let offer = &channel.posts[index];
+            if seq >= post.seq || offer.from != post.from || offer.tag != Some(Tag::Important) {
+                continue;
+            }
             let [member] = offer.to.as_slice() else { continue };
             receipts.push((at, topic.as_str(), post.seq, seq, member.as_str(), missed));
         }

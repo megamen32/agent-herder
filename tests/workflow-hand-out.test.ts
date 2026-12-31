@@ -386,7 +386,7 @@ test.each([
 });
 
 /** A route of one Dot, then a model; `looks` are what herder says of the item given to the Dot. */
-async function member(looks: any[], answers: any[] = [], fallback = true) {
+async function member(looks: any[], answers: any[] = [], fallback = true, failMissReceipt = false) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("sleep", async (ms: number) => { time += ms; });
@@ -404,6 +404,7 @@ async function member(looks: any[], answers: any[] = [], fallback = true) {
       return { watch, taken: watch.taken };
     }
     if (tool === "session_messages") throw new Error("unreadable");
+    if (tool === "mailbox_post" && failMissReceipt && args.nonce === "dot-miss-4") throw new Error("receipt unavailable");
     if (tool === "mailbox_post") return { post: { seq: 4 } };
     return { heldBy: null };
   });
@@ -459,6 +460,19 @@ test("a silent Dot gives the item back without counting an extra try before the 
   expect(calls.find(([, args]) => args.answer)?.[1].answer.again).toBe(0);
   const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
   expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", replyTo: 4, nonce: "dot-miss-4" }]]);
+});
+
+test("a failed miss receipt does not strand the item with the Dot", async () => {
+  const warn = vi.fn(async (_message: string) => {});
+  vi.stubGlobal("log", warn);
+  const { result, calls, asked } = await member([missed], [], false, true);
+  expect(result[0].outcome).toBe("unsent");
+  expect(asked).toEqual([]);
+  const receipt = calls.findIndex(([tool, args]) => tool === "mailbox_post" && args.nonce === "dot-miss-4");
+  expect(receipt).toBeGreaterThan(-1);
+  expect(calls[receipt + 1]).toMatchObject(["goal_set", { state: "active", assignee: "herder-hands-1" }]);
+  expect(calls.find(([, args]) => args.answer)?.[1].answer).toMatchObject({ outcome: "unsent", again: 0 });
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("receipt unavailable"));
 });
 
 test("taking a probe is recorded once before finishing; a stalled accepted offer still counts", async () => {
