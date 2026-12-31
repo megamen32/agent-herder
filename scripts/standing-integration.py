@@ -94,16 +94,17 @@ def command(*args, cwd=None, okay=(0,)):
     return result.returncode, result.stdout.strip()
 
 
-def met_checks(requirements, statuses, runs):
+def missing_checks(requirements, statuses, runs):
     """Match both the context and its required source; a different app cannot satisfy a gate."""
+    missing = []
     for name, app in requirements:
         legacy = app in (None, -1) and any(
             row["context"] == name and row["state"] == "success" for row in statuses)
         action = any(row["name"] == name and row["conclusion"] in ("success", "neutral", "skipped")
                      and (app in (None, -1) or row["app"]["id"] == app) for row in runs)
         if not (legacy or action):
-            return False
-    return True
+            missing.append((name, app))
+    return missing
 
 
 def queue_mode(repo):
@@ -232,16 +233,17 @@ class GitHub:
                 return False
         return True
 
-    def rules_allow_promotion(self, tip):
+    def main_requirements(self):
         # The service actor might be an admin. Do not silently use its automatic bypass.
         rules = self.api("rules/branches/main")
         requirements = []
+        direct = True
         for rule in rules:
             if rule["type"] == "required_status_checks":
                 requirements.extend((row["context"], row.get("integration_id"))
                                     for row in rule["parameters"]["required_status_checks"])
             elif rule["type"] not in ("creation", "deletion", "non_fast_forward"):
-                return False
+                direct = False
         if self.api("branches/main")["protected"]:
             try:
                 classic = self.api("branches/main/protection")
@@ -250,21 +252,54 @@ class GitHub:
                     raise
                 classic = {}  # Only the active rulesets protect this branch.
             if any(classic.get(key) for key in ("required_pull_request_reviews", "restrictions")):
-                return False
-            if (classic.get("required_conversation_resolution") or {}).get("enabled"):
-                return False
+                direct = False
+            if any((classic.get(key) or {}).get("enabled") for key in (
+                    "required_conversation_resolution", "required_linear_history",
+                    "required_signatures", "lock_branch")):
+                direct = False
             required = classic.get("required_status_checks") or {}
             checks = required.get("checks") or [{"context": c} for c in required.get("contexts", [])]
             requirements.extend((row["context"], row.get("app_id")) for row in checks)
+        return requirements, direct
+
+    def rules_allow_promotion(self, tip):
+        requirements, direct = self.main_requirements()
+        if not direct:
+            return False
         if not requirements:
             return True
         statuses = self.api(f"commits/{tip}/status?per_page=100")["statuses"]
         runs = self.api(f"commits/{tip}/check-runs?per_page=100")["check_runs"]
-        return met_checks(requirements, statuses, runs)
+        return not missing_checks(requirements, statuses, runs)
+
+    def audit(self):
+        """Compare main's real required checks with the latest completed integration push."""
+        requirements, direct = self.main_requirements()
+        report = dict(repository=self.repo, required=requirements, direct_promotion_allowed=direct)
+        path = f"actions/workflows/{WORKFLOW}/runs?branch=integration&event=push&status=completed&per_page=10"
+        try:
+            recent = self.api(path)["workflow_runs"]
+        except CommandError as error:
+            if "(HTTP 404)" not in str(error):
+                raise
+            recent = []
+        run = next((r for r in recent if r["head_repository"]["full_name"] == self.repo), None)
+        if run is None:
+            return dict(report, result="no completed integration push")
+        # Inspect the actual suite for this run, not identically named jobs from other workflows.
+        suite = run["check_suite_id"]
+        pages = self.api(f"check-suites/{suite}/check-runs?per_page=100", "--paginate", "--slurp")
+        runs = [row for page in pages for row in page["check_runs"]]
+        statuses = self.api(f"commits/{run['head_sha']}/status?per_page=100")["statuses"]
+        missing = missing_checks(requirements, statuses, runs)
+        return dict(report, run=run["html_url"], conclusion=run["conclusion"],
+                    checks=[(row["name"], row["app"]["id"], row["conclusion"]) for row in runs],
+                    missing=missing, result="matched" if not missing and run["conclusion"] == "success"
+                    else "not verified")
 
     def promote(self, base, tip):
         # The lease is a compare-and-swap, not permission to rewrite main.
-        if self.git("merge-base", "--is-ancestor", base, tip, okay=(0, 1))[0]:
+        if self.git("merge-base", "--is-ancestor", base, tip, okay=(0, 1))[0] != 0:
             raise CommandError(f"{tip} is not a fast-forward of {base}")
         return (queue_mode(self.repo) == "merge" and self.rules_allow_promotion(tip)
                 and self.push(tip, "main", base))
@@ -332,6 +367,11 @@ def main(args):
     if args[0] == "mode":
         print(queue_mode(args[1]))
         return
+    if args[0] == "audit":
+        with tempfile.TemporaryDirectory(prefix="herder-integration-audit-") as cwd:
+            report = GitHub(args[1], cwd).audit()
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report["result"] == "matched" else 1
     repo, payload = args
     mode = queue_mode(repo)
     if mode == "off":
@@ -347,6 +387,6 @@ def main(args):
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1:])
+        sys.exit(main(sys.argv[1:]))
     except CommandError as error:
         sys.exit(str(error))

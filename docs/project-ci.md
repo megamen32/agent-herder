@@ -111,6 +111,25 @@ jobs:
 | vpn-panel | `merge` | Перенести PR jobs и проверить правила |
 | bezhands | `check` | Перенести PR jobs; слияние остаётся у его набора |
 
+Для каждого репозитория после первого прогона `Standing integration CI`
+сопоставьте обязательные статусы `main` с именами и источниками проверок,
+которые сообщил **именно этот прогон**, а не обычный PR или другой
+workflow на том же SHA. Команда ничего не запускает и не меняет:
+
+```sh
+for project in agent-herder universal-userio vpn-panel bezhands; do
+  python3 scripts/standing-integration.py audit "megamen32/$project"
+done
+```
+
+Для продолжения нужен `result: "matched"`; `no completed integration push`
+означает, что живого результата ещё нет, а пустой `required` указывает на
+отсутствие обязательных статусов, не на наличие прогона. Также проверьте
+`direct_promotion_allowed` перед автоматическим слиянием. На 31.12.2026
+из четырёх репозиториев обязательный статус есть только в Agent Herder:
+`Browser fixture and ChatGPT recovery` (GitHub Actions, `15368`). Обёртки
+ещё не на `main`, поэтому фактические имена нового прогона не наблюдались.
+
 После этих четырёх — остальные активные репозитории. До включения и ещё
 24 часа после пишите в заметку каждые пять минут: UTC, репозиторий, число
 `queued` / `in_progress` у `integration-ci.yml` и во всём репозитории

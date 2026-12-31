@@ -1,9 +1,10 @@
 """One fake GitHub for the CI dispatcher; never touches a real repository."""
 import importlib.util
 from pathlib import Path
-import unittest
-from unittest.mock import patch
 import re
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location(
     "standing_integration", Path(__file__).parents[2] / "scripts/standing-integration.py")
@@ -85,6 +86,9 @@ class StandingIntegrationTest(unittest.TestCase):
         self.assertEqual(len(gh.published), 2)
         self.tick(gh, pulls(41)[1:])
         self.assertEqual(len(gh.published), 2)
+        gh.run = {"status": "queued"}
+        self.tick(gh, pulls(42)[1:])
+        self.assertEqual(len(gh.published), 2)
 
     def test_bisects_red_member_after_clean_base_and_lands_good_siblings(self):
         gh = FakeGitHub()
@@ -125,10 +129,11 @@ class StandingIntegrationTest(unittest.TestCase):
 
     def test_required_check_is_not_replaced_by_a_different_app(self):
         status = {"context": "integration / batch", "state": "success"}
-        self.assertTrue(queue.met_checks([("integration / batch", None)], [status], []))
-        self.assertFalse(queue.met_checks([("integration / batch", 42)], [status], []))
+        required = [("integration / batch", 42)]
+        self.assertEqual(queue.missing_checks([("integration / batch", None)], [status], []), [])
+        self.assertEqual(queue.missing_checks(required, [status], []), required)
         action = {"name": "integration / batch", "conclusion": "success", "app": {"id": 42}}
-        self.assertTrue(queue.met_checks([("integration / batch", 42)], [status], [action]))
+        self.assertEqual(queue.missing_checks(required, [status], [action]), [])
 
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()
@@ -140,7 +145,6 @@ class StandingIntegrationTest(unittest.TestCase):
         self.tick(gh, pulls(1))
         self.assertEqual(len(gh.published), 2)
         self.assertEqual(gh.statuses, {})
-
 
     def test_connected_repo_defaults_on_and_unconnected_stays_legacy(self):
         def github(*args, **kwargs):
@@ -165,17 +169,34 @@ class StandingIntegrationTest(unittest.TestCase):
             self.assertEqual(queue.queue_mode("megamen32/bezhands"), "check")
 
     def test_existing_integration_pull_prevents_ref_replacement_even_at_main(self):
-        from unittest.mock import Mock
         gh = object.__new__(queue.GitHub)
         gh.repo = "megamen32/agent-herder"
-        gh.refs = Mock(return_value={"main":"same", "integration":"same"})
-        gh.api = Mock(return_value=[{"number":2182, "state":"open"}])
-        gh.git = Mock(return_value=(0, "foreign commit"))
-        with self.assertRaises(queue.CommandError):
+        gh.refs = Mock(return_value={"main": "same", "integration": "same"})
+        gh.api = Mock(return_value=[{"number": 2182, "state": "open"}])
+        gh.git = Mock()
+        with self.assertRaisesRegex(queue.CommandError, "head of an open PR"):
             gh.snapshot()
+        with self.assertRaisesRegex(queue.CommandError, "head of an open PR"):
+            gh.push("next", "integration", "same")
+        gh.refs.assert_not_called()
         gh.git.assert_not_called()
 
-    def test_required_jobs_match_the_integration_runs_for_connected_projects(self):
+    def test_promote_accepts_a_git_fast_forward_only(self):
+        with tempfile.TemporaryDirectory(prefix="standing-integration-test-") as cwd:
+            gh = queue.GitHub("example/repo", cwd)
+            gh.git("commit", "--allow-empty", "-m", "main")
+            base = gh.git("rev-parse", "HEAD")[1]
+            gh.git("commit", "--allow-empty", "-m", "integration")
+            tip = gh.git("rev-parse", "HEAD")[1]
+            gh.rules_allow_promotion = Mock(return_value=True)
+            gh.push = Mock(return_value=True)
+            with patch.object(queue, "queue_mode", return_value="merge"):
+                self.assertTrue(gh.promote(base, tip))
+                with self.assertRaisesRegex(queue.CommandError, "not a fast-forward"):
+                    gh.promote(tip, base)
+            gh.push.assert_called_once_with(tip, "main", base)
+
+    def test_workflow_defines_required_job_for_cutover(self):
         # Actual branch rules read on 31.12: only agent-herder has a required
         # check, from the GitHub Actions app; the other three are unprotected.
         requirements = {"agent-herder":[("Browser fixture and ChatGPT recovery",15368)],
@@ -187,9 +208,30 @@ class StandingIntegrationTest(unittest.TestCase):
         runs = [{"name":name, "conclusion":"success","app":{"id":15368}} for name in names]
         for repo, required in requirements.items():
             with self.subTest(repo=repo):
-                self.assertTrue(queue.met_checks(required, [], runs))
+                self.assertEqual(queue.missing_checks(required, [], runs), [])
         self.assertIn("needs: fleet", workflow)
         self.assertIn("needs.fleet.result", workflow)
+
+    def test_audit_reads_only_the_integration_run_check_suite(self):
+        gh = object.__new__(queue.GitHub)
+        gh.repo = "megamen32/agent-herder"
+        name = "Browser fixture and ChatGPT recovery"
+        gh.main_requirements = Mock(return_value=([(name, 15368)], True))
+        run = dict(head_repository={"full_name": gh.repo}, check_suite_id=7, head_sha="tested",
+                   html_url="integration-run", conclusion="success")
+        workflow = "actions/workflows/integration-ci.yml/runs?branch=integration&event=push&status=completed&per_page=10"
+        reported = {"name": "fleet / " + name, "app": {"id": 15368}, "conclusion": "success"}
+        replies = {
+            workflow: {"workflow_runs": [run]},
+            "check-suites/7/check-runs?per_page=100": [{"check_runs": [reported]}],
+            "commits/tested/status?per_page=100": {"statuses": []},
+        }
+        gh.api = Mock(side_effect=lambda path, *_: replies[path])
+        self.assertEqual(gh.audit()["missing"], [(name, 15368)])
+        reported["name"] = name
+        self.assertEqual(gh.audit()["result"], "matched")
+        replies[workflow]["workflow_runs"] = []
+        self.assertEqual(gh.audit()["result"], "no completed integration push")
 
 
 if __name__ == "__main__":
