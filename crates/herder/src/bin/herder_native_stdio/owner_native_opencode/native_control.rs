@@ -188,6 +188,9 @@ impl BoundedFreshRootCreate for NativeControl {
         let mut body = json!({});
         if let Some(name) = &options.name {
             body["title"] = json!(name);
+            if let Some(permissions) = text_review_permissions(name) {
+                body["permissions"] = permissions;
+            }
         }
         if let Some(cwd) = &options.cwd {
             body["location"] = json!({"directory":cwd});
@@ -239,4 +242,23 @@ impl BoundedNativeInterrupt for NativeControl {
     fn interrupt_exact(&self, target: &SessionAddress, native_turn_id: &str) -> InterruptAttempt {
         self.control.interrupt_exact(target, native_turn_id)
     }
+}
+
+
+// The workflow owner creates this named child with a title issued by the workflow
+// engine. A hand-made namesake is also tool-free, never more privileged.
+fn text_review_permissions(title: &str) -> Option<serde_json::Value> {
+    title.starts_with("memory-tidy-daily · ").then(|| json!([
+        {"action":"*","resource":"*","effect":"deny"},
+        {"action":"provider.use","resource":"*","effect":"allow"}
+    ]))
+}
+
+#[cfg(test)]
+#[test]
+fn memory_text_review_can_only_use_its_provider() {
+    assert_eq!(text_review_permissions("memory-tidy-daily · Review").unwrap(),
+        json!([{"action":"*","resource":"*","effect":"deny"},
+               {"action":"provider.use","resource":"*","effect":"allow"}]));
+    assert!(text_review_permissions("Ordinary session").is_none());
 }
