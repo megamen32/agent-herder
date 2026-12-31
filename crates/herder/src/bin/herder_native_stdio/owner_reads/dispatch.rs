@@ -107,6 +107,16 @@ pub async fn call(
     result
 }
 
+/// All metadata reads share one slice, which leaves time for FTS and the
+/// final authorization pass even if a controller stalls.
+fn metadata_budget() -> Option<SearchBudget> {
+    session_search_budget::current().map(|b| b.capped_at(Instant::now() + Duration::from_secs(8)))
+}
+
+fn expired(budget: Option<&SearchBudget>) -> bool {
+    budget.is_some_and(|b| b.remaining().is_none())
+}
+
 /// Native owners already have an exact-address transcript reader.
 pub(in super::super) fn native_search(
     identity: &ConnectionIdentity,
@@ -116,58 +126,97 @@ pub(in super::super) fn native_search(
     read: impl Fn(&SessionAddress, Option<&SearchBudget>) -> Result<(Vec<u8>, &'static str), ReadError>,
     metadata: impl Fn(&SessionAddress, Option<&SearchBudget>) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
+    native_search_with_metadata(identity, request, policy, workspace, read, &|corpus| {
+        let budget = metadata_budget();
+        let mut rows = Vec::new();
+        let mut unavailable = false;
+        for (session, address) in &corpus.sessions {
+            if budget.as_ref().is_some_and(|b| b.remaining().is_none()) {
+                break;
+            }
+            if authorize(identity, policy, &policy.instance, session)
+                .ok()
+                .as_ref()
+                != Some(address)
+            {
+                continue;
+            }
+            // Missing observations already make search coverage partial.
+            let row = match metadata(address, budget.as_ref()) {
+                Ok(row) => row,
+                Err(_) => {
+                    unavailable = true;
+                    continue;
+                }
+            };
+            if row["id"] != address.native_session_id {
+                return Err("source_unavailable");
+            }
+            rows.push(row);
+        }
+        if rows.is_empty() && unavailable && !expired(budget.as_ref()) {
+            return Err("source_unavailable");
+        }
+        let registered = corpus.sessions.iter().map(|(_, a)| a.native_session_id.as_str()).collect();
+        let rows = observe::rows_by_registered_id(&registered, &rows)?;
+        Ok(SearchMetadata { rows, complete: true })
+    })
+}
+
+/// Bulk inventory is an observation, not an authority. `handle` joins it to
+/// the caller's registered corpus and rechecks the final bindings before use.
+pub(in super::super) fn native_search_with_inventory(
+    identity: &ConnectionIdentity,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    workspace: &std::path::Path,
+    read: impl Fn(&SessionAddress, Option<&SearchBudget>) -> Result<(Vec<u8>, &'static str), ReadError>,
+    metadata: impl Fn(
+        &std::collections::BTreeSet<String>,
+        Option<&SearchBudget>,
+    ) -> Result<(Vec<Value>, bool), ReadError>,
+) -> Option<CallToolResult> {
+    native_search_with_metadata(identity, request, policy, workspace, read, &|corpus| {
+        let requested: std::collections::BTreeSet<_> = corpus.sessions
+            .iter()
+            .map(|(_, address)| address.native_session_id.clone())
+            .collect();
+        if requested.is_empty() {
+            return Ok(SearchMetadata { rows: BTreeMap::new(), complete: true });
+        }
+        let budget = metadata_budget();
+        let (rows, complete) = match metadata(&requested, budget.as_ref()) {
+            Ok(observed) => observed,
+            // A spent slice leaves the search partial, not failed.
+            Err(_) if expired(budget.as_ref()) => (Vec::new(), false),
+            Err(_) => return Err("source_unavailable"),
+        };
+        let registered = requested.iter().map(String::as_str).collect();
+        let rows = observe::rows_by_registered_id(&registered, &rows)?;
+        Ok(SearchMetadata { rows, complete })
+    })
+}
+
+fn native_search_with_metadata(
+    identity: &ConnectionIdentity,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    workspace: &std::path::Path,
+    read: impl Fn(&SessionAddress, Option<&SearchBudget>) -> Result<(Vec<u8>, &'static str), ReadError>,
+    metadata: &impl Fn(&Corpus) -> ReadResult<SearchMetadata>,
+) -> Option<CallToolResult> {
     if !matches!(request, catalog::Request::Search(_)) {
         return None;
     }
-    handle(
+    handle_read::handle_with_search_metadata(
         identity,
         None,
         request,
         policy,
         &policy.instance,
         workspace,
-        &|method, params| {
+        &|_, params| -> Result<Value, ReadError> {
             let caller = session_search_budget::current();
-            if method == "listSessions" {
-                // All per-thread reads share one slice. Leave time for FTS and
-                // the final authorization pass, even if a controller stalls.
-                let budget = caller.as_ref().map(|b| b.capped_at(Instant::now() + Duration::from_secs(8)));
-                let corpus = registered_corpus(identity, policy, &policy.instance)
-                    .map_err(|code| ReadError(code.into()))?;
-                let mut rows = Vec::new();
-                let mut unavailable = None;
-                for (session, address) in corpus.sessions {
-                    if budget.as_ref().is_some_and(|b| b.remaining().is_none()) {
-                        break;
-                    }
-                    if authorize(identity, policy, &policy.instance, &session)
-                        .ok()
-                        .as_ref()
-                        != Some(&address)
-                    {
-                        continue;
-                    }
-                    // Missing observations already make search coverage partial.
-                    let row = match metadata(&address, budget.as_ref()) {
-                        Ok(row) => row,
-                        Err(error) => {
-                            unavailable = Some(error);
-                            continue;
-                        }
-                    };
-                    if row["id"] != address.native_session_id {
-                        return Err(ReadError("native metadata identity mismatch".into()));
-                    }
-                    rows.push(row);
-                }
-                if rows.is_empty()
-                    && budget.as_ref().is_none_or(|b| b.remaining().is_some())
-                    && let Some(error) = unavailable
-                {
-                    return Err(error);
-                }
-                return Ok(json!(rows));
-            }
             let id = params["id"]
                 .as_str()
                 .ok_or_else(|| ReadError("missing native id".into()))?;
@@ -181,6 +230,7 @@ pub(in super::super) fn native_search(
             "source":{"kind":"native","format":format,"location":id}}),
             )
         },
+        metadata,
     )
 }
 

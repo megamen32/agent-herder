@@ -105,12 +105,15 @@ mod app_cancel;
 mod cancel_pause;
 mod app_record;
 mod app_immediate;
+#[cfg(unix)]
+mod memory_tidy;
 
 mod app_answer;
 mod app_leader;
 mod app_form;
 pub use app_form::FormReply;
 mod app_question;
+mod app_coordinator_question;
 mod app_ask_poll;
 
 mod app_dispatch;
