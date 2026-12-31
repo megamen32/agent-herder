@@ -152,8 +152,21 @@ impl Port {
             "getNativeWorkspaceDirectory" => Ok(self.db().and_then(|db| self.cwd(&db, id)).unwrap_or_default()),
             "listActiveSessions" => self.active(&self.db().ok_or(FAILED)?, self.controller()),
             "getSession" | "getSessionMessages" => {
-                let port = self.controller().ok_or(FAILED)?;
+                let archived_messages = || {
+                    let limit = c.params.limit.unwrap_or(100).clamp(1, 200) as usize;
+                    crate::adapters::minimax_code::archive::messages(
+                        &self.root.join("v2/sessions"), id, limit,
+                    ).map_err(|()| FAILED)
+                };
+                // Archive history is useful even without the desktop controller,
+                // but cannot establish liveness or authority for a write.
+                let Some(port) = self.controller() else {
+                    return if c.method() == "getSessionMessages" { archived_messages() } else { Err(FAILED) };
+                };
                 let body = self.get(port, id, "", None)?;
+                if body.is_null() && c.method() == "getSessionMessages" {
+                    return archived_messages();
+                }
                 if body.is_null() {
                     return Ok(Value::Null);
                 }

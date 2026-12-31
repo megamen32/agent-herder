@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
             cwd: "/home/owner/project".into(),
             kind: "chatgpt".into(),
             ahap_script: Some("/opt/herder/browser.js".into()),
+            ahap_args: None,
             ahap_base_url: None,
             ahap_env: BTreeMap::from([("AHAP_BROWSER_ACCOUNT_SCOPE".into(), "b".repeat(64))]),
             existing_sessions: vec![ExistingSessionApproval {
@@ -209,7 +210,7 @@ use std::collections::BTreeMap;
             ("FAST_AGENT_HOME".into(), "/h/fast".into()),
             ("FAST_AGENT_BIN".into(), "/h/bin/fast-agent".into()),
         ]);
-        assert!(profile.has_ahap_runner() && !profile.is_extra_harness());
+        assert!(profile.has_ahap_runner());
         assert!(super::launch::validate_adapter_env(&profile).is_ok());
         profile.ahap_env.insert("FAST_AGENT_HOME".into(), "relative".into());
         assert!(super::launch::validate_adapter_env(&profile).is_err());

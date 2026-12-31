@@ -103,6 +103,7 @@ pub(super) struct Receipt {
     pub(super) native_session_id: String,
     pub(super) session_ref: String,
     pub(super) parent_ref: Option<String>,
+    pub(super) harness: Option<String>,
     native_parent: Option<String>,
     native_input: Option<String>,
 }
@@ -200,6 +201,7 @@ impl ScopedAuthority {
                     || receipt.instance != *instance
                     || receipt.native_session_id.is_empty()
                     || receipt.session_ref.is_empty()
+                    || receipt.harness.as_ref().zip(self.owner_harness.as_ref()).is_some_and(|(receipt, owner)| receipt != owner)
                     || receipt.parent_ref.is_some()
                     || receipt.native_parent != options.parent
                     || receipt.native_input.is_some() != options.parent.is_some()

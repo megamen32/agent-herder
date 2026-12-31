@@ -60,8 +60,12 @@ impl BoundedFreshRootCreate for AhapOpenCode {
         prompt: &str,
         options: &crate::application::scoped_stop::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
-        if !self.mutation_ready() || !self.client.supports("createSession") || !valid_native_id(key)
-        {
+        if !self.client.supports("createSession") {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: "AHAP runner does not advertise createSession".into(),
+            });
+        }
+        if !valid_native_id(key) {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "invalid request key".into(),
             });

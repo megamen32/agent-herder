@@ -123,7 +123,7 @@ use super::*;
     }
 
     #[test]
-    fn qoder_complete_observation_removes_rows_missing_from_the_new_file() {
+    fn complete_observation_removes_rows_missing_from_the_new_page() {
         let (f, session, address) = registered_fixture("qoder", "qoder-complete-observation");
         let who = identity("alice");
         for page in [
@@ -132,8 +132,7 @@ use super::*;
         ] {
             let expected = observation_revision(&who, &f.policy, &session).unwrap();
             let rows = herder::search::observation::message_observations(page["messages"].as_array().unwrap());
-            let complete = super::super::super::owner_unavailable::message_page_complete(&f.policy.harness, &page);
-            observe_messages_at(&who, &f.policy, &session, &rows, complete, &expected);
+            observe_messages_at(&who, &f.policy, &session, &rows, true, &expected);
             assert_eq!(herder::search::observation::public_page(page.clone()), page);
             assert!(page.get("complete").is_none());
         }

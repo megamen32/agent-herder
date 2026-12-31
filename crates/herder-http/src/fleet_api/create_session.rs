@@ -22,7 +22,7 @@ pub(super) async fn create(
     let _ = field(&request, "name")?;
     let cwd = field(&request, "cwd")?;
     if !std::path::Path::new(cwd).is_absolute()
-        || !matches!(harness, "codex" | "zcode" | "opencode")
+        || !herder::adapters::profiles::valid_harness_id(harness)
         || (harness != "codex"
             && (request.get("serviceTier").is_some() || request.get("reasoningEffort").is_some()))
     {
@@ -42,18 +42,13 @@ pub(super) async fn create(
     let mut peer = None;
     for candidate in selected {
         let Ok(meta) = candidate.metadata().await else { continue };
-        let methods = meta.pointer("/capabilities/methods").and_then(Value::as_array);
-        if meta.pointer("/capabilities/create") == Some(&Value::Bool(true))
-            || methods.is_some_and(|m| m.iter().any(|v| v == "createSession"))
+        if advertises_create(&meta)
         {
             peer = Some(candidate);
             break;
         }
     }
     let Some(peer) = peer else { return Ok(reject("native_create_unavailable")); };
-    if peer.metadata().await.is_err() {
-        return Ok(reject("native_preflight_read_failed"));
-    }
     let args = named_create_args(&peer.instance, &request["name"], cwd, &request);
     let result = peer.call("session_create_named",args).await.map(|row| {
         if row["effect"] == "none" {
@@ -90,9 +85,31 @@ pub(super) async fn create(
     ))
 }
 
+// An AHAP handshake with a methods array is authoritative. The old
+// native peer's boolean is only used when there is no AHAP methods array.
+pub(super) fn advertises_create(meta: &Value) -> bool {
+    match meta.pointer("/capabilities/methods") {
+        Some(methods) => methods.as_array().is_some_and(|m| m.iter().any(|v| v == "createSession")),
+        None => meta.pointer("/capabilities/create") == Some(&Value::Bool(true)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_advertised_creation_is_available() {
+        for (caps, expected) in [
+            (json!({"methods":["createSession"]}), true),
+            (json!({"methods":["getSession"],"create":true}), false),
+            (json!({"methods":null,"create":true}), false),
+            (json!({"create":true}), true),
+            (json!({}), false),
+        ] {
+            assert_eq!(advertises_create(&json!({"capabilities":caps})), expected);
+        }
+    }
 
     #[test]
     fn named_create_args_does_not_forward_request_key() {

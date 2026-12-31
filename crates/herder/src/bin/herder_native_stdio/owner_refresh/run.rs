@@ -32,7 +32,6 @@ pub const SWAP_PATIENCE: Duration = Duration::from_secs(600);
 /// herder does not start, because it serves that harness itself.
 pub fn runs_ahap(owner: &OwnerProfile) -> bool {
     owner.has_ahap_runner()
-        && !owner.is_extra_harness()
         && !owner.has_native_codex_binding()
         && !crate::local_owner::owner_launch::has_native_opencode_binding(owner)
 }
@@ -50,6 +49,7 @@ pub fn launch_of(owner: &OwnerProfile) -> Option<Launch> {
             .ahap_script
             .as_ref()
             .map(|script| script.to_string_lossy().into_owned()),
+        direct: owner.ahap_args.clone(),
         lease_writer: owner.lease_writer().is_some(),
         has_runner: owner.has_ahap_runner(),
     };

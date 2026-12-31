@@ -27,9 +27,16 @@ impl ScopedAuthority {
             gate,
             generation,
             migration_epoch,
+            owner_harness: None,
             caller_session: None,
             account_limits: crate::application::coordination::channel_store::ChannelStore::from_env(),
         })
+    }
+
+    /// Pin native create receipts to the harness chosen by the trusted launcher.
+    pub fn with_owner_harness(mut self, harness: &str) -> Self {
+        self.owner_harness = Some(harness.into());
+        self
     }
 
     /// Trusted launcher-only parent session. MCP callers cannot set it.
@@ -273,6 +280,9 @@ impl ScopedAuthority {
         };
         // Native nesting is independent of the caller's delegation and callback lineage.
         let mut receipt=serde_json::json!({"version":1,"request_key":request.request_key,"instance":address.instance,"native_session_id":address.native_session_id,"session_ref":session.0,"parent_ref":null});
+        if let Some(harness) = &self.owner_harness {
+            receipt["harness"] = serde_json::json!(harness);
+        }
         if let Some(input) = input {
             receipt["native_parent"] = serde_json::json!(options.parent);
             receipt["native_input"] = serde_json::json!(input);

@@ -21,6 +21,8 @@ fn verified_source_requires_one_matching_proof() {
         )
     };
     let create = row(&receipt, "create-v1:hash");
+    let mut pinned = receipt.clone();
+    pinned["harness"] = "unlisted-fixture".into();
     let mut child = receipt.clone();
     child["native_parent"] = "session:room".into();
     child["native_input"] = "root-message".into();
@@ -42,6 +44,9 @@ fn verified_source_requires_one_matching_proof() {
             "codex",
             Some("verified_native_registration"),
         ),
+        (vec![row(&pinned, "create-v1:hash")], "g", "unlisted-fixture", Some("verified_fresh_root_receipt")),
+        (vec![row(&pinned, "create-v1:hash")], "g", "codex", None),
+        (vec![create.clone()], "g", "unlisted-fixture", None),
         (vec![create, register.clone()], "g", "opencode", None),
         (vec![register.clone()], "g", "opencode", None),
         (vec![register], "other", "codex", None),

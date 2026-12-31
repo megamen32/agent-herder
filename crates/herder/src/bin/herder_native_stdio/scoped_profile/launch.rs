@@ -7,7 +7,7 @@ use super::{
     browser_backend, launch_decide,
     trust::{invalid, trusted_executable},
     types::OwnerProfile,
-    OpenedOwner, Reader, THREAD_OWNER,
+    OpenedOwner, THREAD_OWNER,
 };
 use herder::{
     application::{
@@ -102,9 +102,12 @@ fn open_bound_owner(
     ) {
         return Err(invalid().into());
     }
+    if !herder::adapters::profiles::valid_harness_id(&owner.kind) {
+        return Err(invalid().into());
+    }
     let caps = adapter(&owner.kind);
     let mode = launch_decide::launch_mode(
-        caps.reader,
+        owner.ahap_args.is_some(),
         caps.thread_binding,
         caps.browser,
         caps.http_binding,
@@ -117,21 +120,12 @@ fn open_bound_owner(
         owner.ahap_env.is_empty(),
     );
     match mode {
-        launch_decide::LaunchMode::Reader => {
-            if !launch_decide::reader_profile_valid(
-                caps.reader,
-                owner.ahap_base_url.is_some(),
-                owner.ahap_script.is_some(),
-                &owner.ahap_env,
-            ) {
+        launch_decide::LaunchMode::Direct => {
+            if !owner.ahap_args.as_deref().is_some_and(launch_decide::direct_args_valid) {
                 return Err(invalid().into());
             }
-            if launch_decide::reader_requires_trusted_executable(caps.reader) {
-                trusted_executable(&owner.executable)?;
-            }
-            if let Some(script) = &owner.ahap_script {
-                trusted_executable(script)?;
-            }
+            trusted_executable(&owner.executable)?;
+            validate_adapter_env(&owner)?;
         }
         launch_decide::LaunchMode::ThreadNative => {}
         launch_decide::LaunchMode::BrowserNative => validate_native_browser(&owner)?,
@@ -201,7 +195,11 @@ fn open_bound_owner(
                 validate_browser_binding(&owner.ahap_env)?;
             }
         }
-        launch_decide::LaunchMode::Reject => return Err(invalid().into()),
+        launch_decide::LaunchMode::Reject => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "invalid runner binding: set ahap_args (even []) for a direct AHAP executable, or ahap_script for a scripted runner; do not combine them with another launch binding").into());
+        }
+
     }
     validate_existing_sessions(&owner)?;
     validate_codex_native_binding(&owner)?;

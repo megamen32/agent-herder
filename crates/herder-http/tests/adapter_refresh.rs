@@ -484,3 +484,6 @@ async fn the_runners_finish_their_work_before_herder_leaves() {
     page.text().await.expect("the page's stream is ended in order, not cut off");
     assert!(log().contains("still there: []"), "{}", log());
 }
+
+#[path = "adapter_refresh/profile_ahap_page.rs"]
+mod profile_ahap_page;
