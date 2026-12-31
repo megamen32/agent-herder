@@ -22,6 +22,8 @@ jobs:
           persist-credentials: false
       - name: Check architecture limits
         run: scripts/arch-guard.sh
+      - name: Test file-size boundaries
+        run: cargo test --locked --manifest-path scripts/arch-guard/Cargo.toml --test file_size_boundary
       # Only on pull requests: an expired date must not stop a release or a push to main.
       - name: Check removal dates of deprecated code
         env:
