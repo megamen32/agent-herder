@@ -36,6 +36,8 @@ use herder::mcp::catalog_watch::Closing;
 mod meshd_service;
 #[cfg(unix)]
 mod neighbour_tools;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mail_event_stream;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -473,12 +475,17 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     // Only the owner-scope OAuth gate proves access to private question resources.
     let questions=(auth_mode=="oauth").then(||panel::human_question_mcp::Questions::start(panel.clone(),oauth.clone()));
+    let mailbox = herder::application::coordination::channel_store::ChannelStore::from_env();
+    let mail_events = mailbox.clone().filter(|_| auth_mode == "oauth")
+        .map(|store| mail_event_stream::MailEvents::new(store, oauth.clone()));
+    let advertise_mail_events = mail_events.is_some();
     let service = StreamableHttpService::new(
         {
             // The owners are read anew for every request: a listed owner may join a running herder.
             let (node, instance, launched, readers) = (node.clone(), fleet.profile.clone(), fleet.sender.is_some(), readers.clone());
             let fleet = fleet.clone();
-            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers(), questions.clone(), fleet.clone()))
+            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers(), questions.clone(), fleet.clone())
+                .with_mail_events(advertise_mail_events))
         },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
@@ -526,6 +533,9 @@ async fn serve_http<S: ServerHandler + 'static>(
             routes = routes.route_service(path, ServeFile::new(index.clone()));
         }
         routes = routes.fallback_service(ServeDir::new(root));
+    }
+    if let Some(events) = mail_events {
+        routes = routes.layer(middleware::from_fn_with_state(events, mail_event_stream::route));
     }
     let protected =
         protect(routes).layer(middleware::from_fn(move |request: Request, next: Next| {
@@ -614,8 +624,6 @@ async fn serve_http<S: ServerHandler + 'static>(
         protected
     };
     // Mailbox links carry their own key, so they stay outside owner sign-in.
-    #[cfg(unix)]
-    let mailbox = herder::application::coordination::channel_store::ChannelStore::from_env();
     #[cfg(unix)]
     let protected = match mailbox.clone() {
         Some(store) => protected.merge(herder_http::mailbox::router(store)),
