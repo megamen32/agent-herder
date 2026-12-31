@@ -13,18 +13,6 @@ mod view;
 
 pub use edit::*;
 pub use view::*;
-/// Harnesses the autostart settings cover (the old TS store's list).
-const HARNESSES: [&str; 9] = [
-    "codex",
-    "opencode",
-    "claude",
-    "qoder",
-    "hermes",
-    "zcode",
-    "fast-agent",
-    "chatgpt",
-    "zai",
-];
 const MAX_TEXT: usize = 1_024;
 const MAX_MODEL: usize = 256;
 const MAX_EVIDENCE_MESSAGES: u64 = 200;
@@ -122,7 +110,7 @@ pub struct QuotaSessionRow {
 /// A harness or session target, validated and with its cwd normalized.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Target {
-    pub harness: &'static str,
+    pub harness: String,
     pub session_id: String,
     pub cwd: String,
 }
@@ -366,16 +354,14 @@ pub fn parse_session_put(body: &Value) -> Result<(String, Change), Failure> {
 pub fn query_cwd(raw: Option<&str>) -> String {
     raw.filter(|cwd| !cwd.is_empty()).unwrap_or("/").to_owned()
 }
-pub fn known_harness(raw: &str) -> Result<&'static str, Failure> {
-    HARNESSES
-        .iter()
-        .find(|harness| **harness == raw)
-        .copied()
+pub fn known_harness(raw: &str) -> Result<&str, Failure> {
+    herder::domain::adapter::valid_harness_id(raw)
+        .then_some(raw)
         .ok_or_else(|| invalid(UNSUPPORTED_HARNESS))
 }
 pub fn target(harness: &str, session_id: &str, cwd: &str) -> Result<Target, Failure> {
     Ok(Target {
-        harness: known_harness(harness)?,
+        harness: known_harness(harness)?.into(),
         session_id: bounded(session_id, "sessionId")?,
         cwd: normalize_cwd(cwd)?,
     })

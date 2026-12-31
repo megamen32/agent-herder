@@ -184,8 +184,9 @@ async fn inspect(peer: &Peer) -> (bool, Vec<Listing>) {
                 .iter()
                 .any(|page| page["scope"] == "authorized_registered_sessions");
             let mut results = vec![(peer.host.clone(), id.to_owned(), registered)];
-            if registered_only || matches!(harness, "codex" | "claude" | "zcode") {
-                let native = if harness == "codex" {
+            let binding = herder::adapters::profiles::profile(harness);
+            if registered_only || binding.thread_binding || binding.web_inventory || binding.jobs {
+                let native = if binding.thread_binding {
                     // Only the first metadata page carries the full live controller snapshot.
                     vec![query(peer, "session_inventory", base).await["runtime"].clone()]
                 } else {

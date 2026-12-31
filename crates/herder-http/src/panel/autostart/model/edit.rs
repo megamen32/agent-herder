@@ -99,7 +99,7 @@ pub fn set_session(
 ) -> Result<File, Failure> {
     if let Some(enabled) = change.enabled {
         let row = SessionRow {
-            harness: target.harness.into(),
+            harness: target.harness.clone(),
             session_id: target.session_id.clone(),
             cwd: target.cwd.clone(),
             enabled,
@@ -108,7 +108,7 @@ pub fn set_session(
         upsert(&mut file.sessions, |r| same_session(r, target), row);
     }
     if let Some(wait) = change.wait {
-        ensure_fallback_allowed(target.harness, change.fallback)?;
+        ensure_fallback_allowed(&target.harness, change.fallback)?;
         match wait {
             None => file
                 .wait_for_quota_sessions
@@ -130,7 +130,7 @@ pub fn set_session(
                     .or(by_harness)
                     .unwrap_or(file.fallback_for_quota);
                 let row = QuotaSessionRow {
-                    harness: target.harness.into(),
+                    harness: target.harness.clone(),
                     session_id: target.session_id.clone(),
                     cwd: target.cwd.clone(),
                     wait_for_quota,
@@ -158,7 +158,7 @@ pub fn delete_session(mut file: File, target: &Target) -> File {
     file
 }
 fn ensure_fallback_allowed(harness: &str, fallback: Option<bool>) -> Result<(), Failure> {
-    if harness == "codex" && fallback == Some(true) {
+    if herder::adapters::profiles::profile(harness).thread_binding && fallback == Some(true) {
         return Err(invalid(CODEX_ORIGINAL_ONLY));
     }
     Ok(())

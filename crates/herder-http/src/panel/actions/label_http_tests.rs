@@ -1,4 +1,7 @@
 //! Actual panel HTTP; only owner registry is faked, no native adapter.
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "codex";
+
 use super::*;
 use herder::{application::scoped_stop::{ScopedAuthority,mcp_task_server::ScopedTaskServer},auth::identity::{Caller,ConnectionIdentity,PrincipalId,VerifiedPrincipal},mcp::transport::{ApplicationFuture,ApplicationPort}};
 use rmcp::model::CallToolResult;
@@ -11,7 +14,7 @@ impl ApplicationPort for Registry {
             assert!(matches!(identity.caller(),Caller::Principal(p) if p.id.0=="fixture-owner"));
             let catalog::Request::Session(catalog::Session::Resolve{harness,native_session_id,node_ref})=request else {panic!("unexpected native operation {request:?}")};
             match node_ref.as_deref(){
-                Some(host @ ("a"|"b")) if harness=="codex" && native_session_id=="same" => Some(CallToolResult::structured(json!({"session_ref":format!("ref-{host}-{}",self.0),"complete":true,"owner":{"instance_ref":format!("instance-{host}-{}",self.0),"node_ref":host,"harness":harness,"native_session_id":native_session_id}}))),
+                Some(host @ ("a"|"b")) if harness==FIXTURE_HARNESS && native_session_id=="same" => Some(CallToolResult::structured(json!({"session_ref":format!("ref-{host}-{}",self.0),"complete":true,"owner":{"instance_ref":format!("instance-{host}-{}",self.0),"node_ref":host,"harness":harness,"native_session_id":native_session_id}}))),
                 _=>Some(CallToolResult::structured_error(json!({"code":"native_session_not_registered","effect":"none"}))),
             }
         })
@@ -20,7 +23,7 @@ impl ApplicationPort for Registry {
 fn panel(dir:&Path,epoch:u8)->Panel{
     let authority=Arc::new(ScopedAuthority::new(dir.join("db"),dir.join("gate"),"fixture".into()).unwrap());
     let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,Arc::new(Registry(epoch))));
-    Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new(&format!("instance-a-{epoch}"),"a","codex",owner.clone()),crate::panel::Source::new(&format!("instance-b-{epoch}"),"b","codex",owner.clone())]),server:owner.into(),harness:"codex".into(),host:"a".into()}
+    Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new(&format!("instance-a-{epoch}"),"a",FIXTURE_HARNESS,owner.clone()),crate::panel::Source::new(&format!("instance-b-{epoch}"),"b",FIXTURE_HARNESS,owner.clone())]),server:owner.into(),harness:FIXTURE_HARNESS.into(),host:"a".into()}
 }
 #[tokio::test]
 async fn label_http_exact_host_restart_and_no_native_rename(){

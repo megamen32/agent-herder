@@ -37,3 +37,41 @@ same observed HTTP/1.1 TCP connection is denied before the now-stopped native
 reader. A stalled authority and a killed authority also fail closed. The 2026
 native lifecycle intentionally has no MCP session ID; no legacy session is
 created or claimed. Output is an empty test conversation, not a message canary.
+
+### Adapter declarations and local compatibility settings
+
+The fleet directory and named-create route use capabilities from the verified
+owner. A harness ID is an address, not proof of a capability. Local bindings
+that predate AHAP initialize use declarations from the adapter layer. A label,
+legacy URL, or ID carried on an existing wire protocol is not an entitlement.
+
+When updating a standalone \`--isolated-adapter-profile\` or
+\`--production-adapter-profile\`, set \`adapter_backend\` explicitly. For a profile
+that previously sent messages, set \`native_receipt_backends\` to the verified
+backends (for example \`["ts","rust"]\`). With no declaration the profile stays
+read-only: a generic \`sendMessage\` method is not enough for this lease handoff's
+native admission receipt. If the adapter also reports an equivalent idle status
+under another name, provision it explicitly as \`idle_status\`.
+
+Optional HTTP compatibility settings:
+
+- \`AGENT_HERDER_AUTOPILOT_POLICY_HARNESS\` and
+  \`AGENT_HERDER_AUTOPILOT_POLICY_INGRESS\`: map the old policy format to the stop
+  ingress in this deployment. Leave both unset for the old mapping. These
+  settings affect the HTTP policy editor, not the runner's authority.
+- \`AGENT_HERDER_WEB_QUESTION_SOURCE\`: the legacy web inbox's registered host
+  or instance ID. It must still declare web inventory.
+- \`AGENT_HERDER_PLUGIN_PARSER_HARNESS\`: associate the optional packaged plugin
+  timeout parser with its configured harness (existing MiniMax Code installs
+  can set this to \`minimax-code\`).
+- \`NOTICEPLACE_HEALTH_EXECUTION_PROFILE\`: optional JSON object (keys
+  \`runtime\`, \`provider\`, \`model\`, \`reasoning\`, and optionally
+  \`requireSourceHost\`). It validates diagnostic requests only; the Rust HTTP
+  endpoint does not admit a remediation launch without the incident authority.
+
+To check the real subprocess path in an isolated cabinet on a Rust test
+machine, run:
+
+\`\`\`sh
+cargo test --locked --manifest-path crates/herder-http/Cargo.toml --test two_machines unrecognised_ahap_adapter_starts_lists_and_replies_over_http
+\`\`\`

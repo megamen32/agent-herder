@@ -35,7 +35,9 @@ pub(super) fn read(home: &Path, view: &str, f: &Filter) -> Result<Value> {
             f,
         )
         .map_err(|_| "database_unavailable"),
-        "fastagent" => sessions(&configured_path(
+        // Older quota-lens links omitted the dash from this source's ID.
+        #[cfg(unix)]
+        view if view == herder::adapters::fast_agent_worker::HARNESS.replace('-', "") => sessions(&configured_path(
             home,
             "QUOTA_LENS_FAST_AGENT_HOME",
             ".fast-agent/sessions",

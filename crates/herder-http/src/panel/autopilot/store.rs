@@ -1,6 +1,6 @@
 //! The edge of the autopilot files: where they live, and how they are read and
 //! atomically replaced. Parsing and decisions are in the sibling pure modules.
-use super::policy::{Loaded, parse_document};
+use super::policy::{Loaded, ScopeBinding, parse_document};
 use serde_json::Value;
 use std::{
     env,
@@ -45,10 +45,10 @@ fn read(path: &Path) -> Result<Option<Value>, String> {
     }
 }
 
-pub(super) fn load_policy(path: &Path) -> Loaded {
+pub(super) fn load_policy(path: &Path, binding: &ScopeBinding) -> Loaded {
     match read(path) {
         Ok(None) => Loaded::Absent,
-        Ok(Some(document)) => parse_document(&document).map_or_else(Loaded::Invalid, Loaded::Valid),
+        Ok(Some(document)) => parse_document(&document, binding).map_or_else(Loaded::Invalid, Loaded::Valid),
         Err(message) => Loaded::Invalid(message),
     }
 }

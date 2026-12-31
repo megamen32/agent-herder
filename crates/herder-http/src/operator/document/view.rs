@@ -28,9 +28,10 @@ pub(super) fn summary(v: Option<&Value>, private: bool) -> Value {
     out
 }
 pub(super) fn profiles() -> Value {
+    use herder::adapters::profiles::{HTTP_OWNER, THREAD_OWNER};
     json!([
-    {"id":"profile/codex","humanName":"Профиль Codex","action":"Среда codex с моделью по умолчанию.","scope":{"kind":"mesh"},"harness":"codex","model":"gpt-5.6-sol"},
-    {"id":"profile/opencode","humanName":"Профиль OpenCode","action":"Среда opencode через комбо-модель.","scope":{"kind":"mesh"},"harness":"opencode","model":"omniroute/minimax-combo-m3.1"}])
+    {"id":"profile/codex","humanName":"Профиль Codex","action":"Среда codex с моделью по умолчанию.","scope":{"kind":"mesh"},"harness":THREAD_OWNER,"model":"gpt-5.6-sol"},
+    {"id":"profile/opencode","humanName":"Профиль OpenCode","action":"Среда opencode через комбо-модель.","scope":{"kind":"mesh"},"harness":HTTP_OWNER,"model":"omniroute/minimax-combo-m3.1"}])
 }
 pub(super) fn redact_row(r: &mut Value) {
     let private = r["kind"] == "secret" || secret(r["key"].as_str().unwrap_or(""));

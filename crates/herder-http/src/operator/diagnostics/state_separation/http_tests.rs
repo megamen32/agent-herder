@@ -1,4 +1,7 @@
 //! Real HTTP route, synthetic owner registry and context only.
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "codex";
+
 use super::*;
 use crate::panel::{Panel, SessionStopRead, Source, fixed_sources};
 use herder::{
@@ -44,7 +47,7 @@ impl ApplicationPort for Owner {
                         ));
                     };
                     let id = native_session_id;
-                    if harness != "codex" || id == "denied" {
+                    if harness != FIXTURE_HARNESS || id == "denied" {
                         return Some(CallToolResult::structured_error(
                             json!({"code":"unauthorized"}),
                         ));

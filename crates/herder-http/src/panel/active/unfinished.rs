@@ -21,7 +21,6 @@ use tokio::sync::Mutex;
 
 const FRESH: Duration = Duration::from_secs(60);
 const READ_LIMIT: Duration = Duration::from_secs(5);
-const CHATGPT: &str = "chatgpt";
 
 type Read = Result<Vec<Unfinished>, &'static str>;
 
@@ -79,11 +78,16 @@ async fn autopilot(panel: &Panel) -> (&'static str, Read) {
     let state = panel.call("workflow_state_list", json!({"name": chatgpt::WORKFLOW}));
     let read = match tokio::time::timeout(READ_LIMIT, state).await {
         Ok(Ok(state)) => chatgpt::from_state(&state)
-            .map(|found| found.into_iter().filter_map(|e| row(CHATGPT, e)).collect()),
+            .map(|found| found.into_iter().filter_map(|e| {
+                // The adapter's legacy reader returns a qualified native ID.
+                let (harness, _) = e.id.split_once("::")?;
+                let harness = harness.to_owned();
+                row(&harness, e)
+            }).collect()),
         Ok(Err(_)) => Err("state_unavailable"),
         Err(_) => Err("timeout"),
     };
-    (CHATGPT, read)
+    (chatgpt::WORKFLOW, read)
 }
 
 async fn list(State(panel): State<Panel>, Extension(reader): Extension<Arc<Reader>>) -> Json<Value> {

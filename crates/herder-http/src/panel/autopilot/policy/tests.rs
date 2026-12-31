@@ -1,9 +1,30 @@
 //! Tests of the pure policy functions (no I/O).
 
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "codex";
+
 use super::*;
 
+fn binding() -> ScopeBinding {
+    ScopeBinding::from_settings(None, None)
+}
+
+fn normalize(value: &Value) -> Result<Value, String> {
+    super::normalize(value, &binding())
+}
+fn parse_document(value: &Value) -> Result<Persisted, String> {
+    super::parse_document(value, &binding())
+}
+fn resolve(loaded: Loaded, legacy: Option<Legacy>) -> Effective {
+    super::resolve(loaded, legacy, binding())
+}
+fn decide_put(body: &Value, loaded: &Loaded, updated_at: &str, revision: &str) -> Put {
+    super::decide_put(body, loaded, updated_at, revision, &binding())
+}
+
+
 fn codex_selector(session: &str, cwd: &str) -> Value {
-    json!({"harness": "codex", "sessionId": session, "conversationId": session, "cwd": cwd, "ingressId": INGRESS_ID})
+    json!({"harness": FIXTURE_HARNESS, "sessionId": session, "conversationId": session, "cwd": cwd, "ingressId": INGRESS_ID})
 }
 
 fn policy_with(enabled: bool, harnesses: Value, scope: Value) -> Value {
@@ -158,7 +179,7 @@ fn coverage_labels_follow_harnesses_and_scope() {
     ];
     for (policy, expected) in cases {
         let normalized = normalize(&policy).unwrap();
-        assert_eq!(coverage_for(&normalized), expected, "{policy}");
+        assert_eq!(coverage_for(&normalized, &binding()), expected, "{policy}");
     }
 }
 
@@ -220,4 +241,21 @@ fn canonical_cwd_drops_one_trailing_separator() {
     for (input, expected) in cases {
         assert_eq!(canonical_cwd(input), expected);
     }
+}
+
+
+#[test]
+fn configured_stop_ingress_can_belong_to_an_unknown_adapter() {
+    let binding = ScopeBinding::from_settings(Some("external-fixture"), Some("fixture-stop"));
+    let scope = json!({"mode": "allowlist", "selectors": [{
+        "harness": "external-fixture", "ingressId": "fixture-stop",
+        "sessionId": "s1", "conversationId": "s1", "cwd": "/fixture"
+    }]});
+    let raw = policy_with(true, json!(["external-fixture"]), scope);
+    let policy = super::normalize(&raw, &binding).unwrap();
+    let effective = super::resolve(Loaded::Valid(Persisted {
+        revision: "fixture".into(), policy,
+    }), None, binding);
+    assert!(allows(&effective, "external-fixture", "s1", "/fixture"));
+    assert!(!allows(&effective, "external-fixture", "s2", "/fixture"));
 }

@@ -1,4 +1,7 @@
 //! Actual panel route over a synthetic owner; no legacy files or real resume.
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "codex";
+
 use super::*;
 use herder::{
     application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
@@ -31,7 +34,7 @@ impl ApplicationPort for ChoiceOwner {
                     native_session_id,
                     node_ref,
                 }) => {
-                    if harness != "codex"
+                    if harness != FIXTURE_HARNESS
                         || native_session_id != "fixture-session"
                         || node_ref.as_deref() != Some("fixture-host")
                     {
@@ -39,7 +42,7 @@ impl ApplicationPort for ChoiceOwner {
                             json!({"code":"native_session_not_registered","effect":"none"}),
                         ));
                     }
-                    json!({"complete":self.variant.load(Ordering::SeqCst)!=13,"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":"codex","native_session_id":"fixture-session"}})
+                    json!({"complete":self.variant.load(Ordering::SeqCst)!=13,"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":FIXTURE_HARNESS,"native_session_id":"fixture-session"}})
                 }
                 catalog::Request::Automation(catalog::Automation::List {
                     session_ref,

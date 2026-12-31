@@ -43,11 +43,9 @@ pub(super) async fn remediate(
             Json(json!({"error":"invalid_plan_id"})),
         );
     }
-    let valid_harness = v.get("harness").is_none()
-        || matches!(
-            v["harness"].as_str(),
-            Some("opencode" | "codex" | "hermes" | "zcode")
-        );
+    let valid_harness = v.get("harness").is_none_or(|value|
+        value.as_str().is_some_and(herder::domain::adapter::valid_harness_id)
+    );
     let text_ok = |key: &str, n: usize| {
         v[key]
             .as_str()
@@ -63,32 +61,13 @@ pub(super) async fn remediate(
             Json(json!({"error":"invalid_health_launch_parameters"})),
         );
     }
-    let harness = v["harness"].as_str().unwrap_or("zcode");
-    let (provider, model, reasoning) = match harness {
-        "opencode" => ("minimax-coding-plan", "MiniMax-M3.1-Flash", "default"),
-        "hermes" => ("openai-codex", "gpt-5.6-luna", "high"),
-        "zcode" => (
-            "account:zai-individual-coding-plan",
-            "GLM-5.3-Flash",
-            "high",
-        ),
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error":"unsupported_health_execution_profile"})),
-            );
-        }
-    };
-    let execution = &v["execution"];
-    if [
-        ("runtime", harness),
-        ("provider", provider),
-        ("model", model),
-        ("reasoning", reasoning),
-        ("topic", "health"),
-    ]
-    .iter()
-    .any(|(k, value)| execution[*k].as_str().map(str::trim) != Some(*value))
+    // A health execution profile is deployment data, not a harness preset.
+    // These routes still do not launch anything without the incident authority.
+    let settings = std::env::var("NOTICEPLACE_HEALTH_EXECUTION_PROFILE")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    if let Some(settings) = settings.as_ref()
+        && !matches_execution(settings, &v)
     {
         return (
             StatusCode::BAD_REQUEST,
@@ -101,10 +80,7 @@ pub(super) async fn remediate(
         })
     };
     let source_harness = |v: &Value| {
-        matches!(
-            v.as_str(),
-            Some("codex" | "zcode" | "opencode" | "fast-agent")
-        )
+        v.as_str().is_some_and(herder::domain::adapter::valid_harness_id)
     };
     if v.get("sourceSessionId").is_some_and(|id| !source_id(id))
         || v.get("sourceHarness").is_some_and(|h| !source_harness(h))
@@ -120,7 +96,7 @@ pub(super) async fn remediate(
                         });
                         !source_id(&r["sessionId"])
                             || !source_harness(&r["harness"])
-                            || (!host_ok && (harness == "opencode" || r.get("hostId").is_some()))
+                            || (!host_ok && (settings.as_ref().is_some_and(|s| s["requireSourceHost"] == true) || r.get("hostId").is_some()))
                     })
             })
         })
@@ -140,4 +116,29 @@ pub(super) async fn remediate(
             json!({"ok":false,"available":false,"applied":false,"error":"incident_launch_authority_unavailable","requiredOwner":"ProjectLaunchDispatcher","requiredOperations":["readIncidentBinding","reserveProjectAttempt","resolveIncidentSourceSession","rememberLaunchHealthPlan"],"admission":"not_attempted"}),
         ),
     )
+}
+
+
+fn matches_execution(settings: &Value, request: &Value) -> bool {
+    let Some(runtime) = settings["runtime"].as_str().filter(|id|
+        herder::domain::adapter::valid_harness_id(id)
+    ) else {
+        return false;
+    };
+    request.get("harness").is_none_or(|value| value == runtime)
+        && request["execution"]["topic"] == "health"
+        && ["runtime", "provider", "model", "reasoning"].into_iter().all(|key|
+            settings[key].as_str().is_some_and(|expected| !expected.is_empty()
+                && request["execution"][key].as_str().map(str::trim) == Some(expected))
+        )
+}
+
+#[test]
+fn health_profile_matches_runtime_configuration_not_adapter_names() {
+    let settings = json!({"runtime":"fixture-runtime","provider":"test","model":"small","reasoning":"low"});
+    let mut launch = json!({"harness":"fixture-runtime","execution":settings.clone()});
+    launch["execution"]["topic"] = json!("health");
+    assert!(matches_execution(&settings, &launch));
+    launch["execution"]["model"] = json!("other");
+    assert!(!matches_execution(&settings, &launch));
 }

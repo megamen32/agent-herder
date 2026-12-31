@@ -190,8 +190,8 @@ pub(crate) async fn answer(
     };
     let session =
         || serde_json::from_value::<CodexSession>(row["session"].clone()).map_err(|_| invalid());
-    let result=match row["source"].as_str(){
-        Some("opencode")=>{
+    let result=match row["_route"].as_str().or_else(|| row["source"].as_str()){
+        Some("native_form")=>{
             let body=native(&row["fields"],&answers).ok_or_else(invalid)?;
             let target=session()?;
             let sources=panel.sources();
@@ -228,11 +228,11 @@ pub(crate) async fn answer(
             }
         }
         Some("workflow")=>panel.call("workflow_resume",json!({"run_id":row["run_id"],"question_id":row["question_id"],"answer":single().ok_or_else(invalid)?})).await.map(|_|true),
-        Some("codex")=>{
+        Some("native_text")=>{
             let answers=answers.into_iter().map(|(k,v)|if v.len()==1{Ok((k,v[0].clone()))}else{Err(invalid())}).collect::<Result<_,_>>()?;
             codex_answer(State(panel.clone()),Json(CodexAnswer{id:id.into(),session:session()?,answers})).await.map(|(code,_)|code==StatusCode::OK)
         }
-        Some("claude")=>claude_answer(State(panel.clone()),Json(ClaudeAnswer{id:id.into(),session:session()?,answers})).await.map(|(code,_)|code==StatusCode::OK),
+        Some("native_choice")=>claude_answer(State(panel.clone()),Json(ClaudeAnswer{id:id.into(),session:session()?,answers})).await.map(|(code,_)|code==StatusCode::OK),
         _=>return Err(invalid()),
     };
     match result {

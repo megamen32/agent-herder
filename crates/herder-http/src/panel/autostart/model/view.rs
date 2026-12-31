@@ -29,8 +29,8 @@ pub fn harness_view(file: &File, persisted: bool, harness: &str) -> Value {
 pub fn session_view(file: &File, persisted: bool, target: &Target) -> Value {
     let session = Some((target.session_id.as_str(), target.cwd.as_str()));
     let quota = quota_json(
-        &quota_view(file, target.harness, session, persisted),
-        target.harness,
+        &quota_view(file, &target.harness, session, persisted),
+        &target.harness,
     );
     let aliases: Vec<&SessionRow> = file
         .sessions
@@ -136,7 +136,7 @@ fn quota_json(view: &QuotaView, harness: &str) -> Value {
 }
 /// Codex waits for the original model only, so it never reports a fallback.
 fn fallback_for(harness: &str, fallback: bool) -> bool {
-    harness != "codex" && fallback
+    !herder::adapters::profiles::profile(harness).thread_binding && fallback
 }
 fn source_label(persisted: bool) -> &'static str {
     if persisted { "persisted" } else { "default" }

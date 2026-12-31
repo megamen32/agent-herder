@@ -119,7 +119,7 @@ pub(super) fn view(harness: &str, id: &str, row: Option<&Value>, effective: &Eff
 fn inherited_source(effective: &Effective, harness: &str) -> &'static str {
     if effective.source == "persisted" || effective.source == "legacy" {
         "policy"
-    } else if harness == herder::adapters::LEGACY_AUTOPILOT_OWNER {
+    } else if harness == effective.binding.harness {
         "plugin-default"
     } else {
         "default"
@@ -144,8 +144,12 @@ pub(super) fn overview(effective: &Effective, file: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::policy::{Loaded, Persisted, default_policy, resolve};
+    use super::super::policy::{self, Loaded, Persisted, ScopeBinding, default_policy};
     use super::*;
+
+    fn resolve(loaded: Loaded, legacy: Option<policy::Legacy>) -> Effective {
+        policy::resolve(loaded, legacy, ScopeBinding::from_settings(None, None))
+    }
 
     fn effective(enabled: bool, harnesses: &[&str]) -> Effective {
         let mut policy = default_policy();

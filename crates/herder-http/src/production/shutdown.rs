@@ -21,6 +21,7 @@ fn finish_reports_only_unfinished_journals() {
                     instance: instance.into(),
                     node: "host".into(),
                     kind: "codex".into(),
+                    http_binding: false,
                     startup: None,
                     _http_writer: None,
                 })

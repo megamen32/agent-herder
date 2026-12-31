@@ -1,3 +1,6 @@
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "codex";
+
 use super::*;
 use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
 use herder::{
@@ -74,7 +77,7 @@ async fn panel_list_does_not_exhaust_node_for_unrelated_reads() {
         sources.push(Source::new(
             &format!("owner{i}"),
             "node",
-            "codex",
+            FIXTURE_HARNESS,
             make_server(),
         ));
     }
@@ -82,7 +85,7 @@ async fn panel_list_does_not_exhaust_node_for_unrelated_reads() {
     let panel = Panel {
         sources: crate::panel::fixed_sources(sources),
         server: ordinary.into(),
-        harness: "codex".into(),
+        harness: FIXTURE_HARNESS.into(),
         host: "node".into(),
     };
     let router = Router::new()

@@ -1,4 +1,7 @@
 //! Actual panel GET, selected owner, and read-only permission projection.
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "zcode";
+
 use super::*;
 use herder::{
     application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
@@ -15,16 +18,16 @@ impl ApplicationPort for PermissionOwner {
             assert!(matches!(identity.caller(), Caller::Principal(p) if p.id.0 == "fixture-owner"));
             if let catalog::Request::Session(catalog::Session::Resolve { harness, native_session_id, node_ref }) = request {
                 self.resolves.fetch_add(1, Ordering::SeqCst);
-                if harness != "zcode" || native_session_id != "fixture-session" || node_ref.as_deref() != Some("fixture-host") {
+                if harness != FIXTURE_HARNESS || native_session_id != "fixture-session" || node_ref.as_deref() != Some("fixture-host") {
                     return Some(CallToolResult::structured_error(json!({"code":"native_session_not_registered","effect":"none"})));
                 }
-                return Some(CallToolResult::structured(json!({"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":"zcode","native_session_id":"fixture-session"}})));
+                return Some(CallToolResult::structured(json!({"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":FIXTURE_HARNESS,"native_session_id":"fixture-session"}})));
             }
             let catalog::Request::Session(catalog::Session::PermissionStateForPanel {
                 session_ref, instance_ref, host_id, harness, native_session_id,
             }) = request else { panic!("unexpected non-read operation {request:?}"); };
             assert_eq!((session_ref.as_str(),instance_ref.as_str(),host_id.as_str(),harness.as_str(),native_session_id.as_str()),
-                ("session:fixture","fixture-instance","fixture-host","zcode","fixture-session"));
+                ("session:fixture","fixture-instance","fixture-host",FIXTURE_HARNESS,"fixture-session"));
             self.calls.fetch_add(1, Ordering::SeqCst);
             Some(CallToolResult::structured(self.reply.lock().unwrap().clone()))
         })
@@ -32,7 +35,7 @@ impl ApplicationPort for PermissionOwner {
 }
 
 fn native() -> Value {
-    json!({"target":{"hostId":"fixture-host","harness":"zcode","sessionId":"fixture-session"},
+    json!({"target":{"hostId":"fixture-host","harness":FIXTURE_HARNESS,"sessionId":"fixture-session"},
         "scope":"session","currentMode":"yolo","canSetMode":true,"supportedModes":["yolo"],
         "pendingRequests":[{"id":"private-id","canRespond":true,"command":"private-command","reason":"private-reason"}],
         "observedAt":"2026-12-25T00:00:00Z"})
@@ -40,7 +43,7 @@ fn native() -> Value {
 
 fn summary() -> Value {
     use herder::adapters::ahap_contract::{Target, readonly_permission::project_native};
-    let target=Target {host_id:"fixture-host".into(),harness:"zcode".into(),session_id:"fixture-session".into()};
+    let target=Target {host_id:"fixture-host".into(),harness:FIXTURE_HARNESS.into(),session_id:"fixture-session".into()};
     serde_json::to_value(project_native(native(),&target).unwrap()).unwrap()
 }
 
