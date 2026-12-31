@@ -87,6 +87,14 @@ forwards to the adapter. Omit it only for a server without authentication.
 Save both terminal events and the interrupt acknowledgement; the test does
 not accept an idle row, timeout, or stop receipt alone as turn-end evidence.
 
+Live acceptance, 31 December 2026, server-100: `opencode` v2.6.7 on
+`127.0.0.1:14897` with a private home and the free model
+`opencode/deepseek-v4.1-flash-free`. An independent MCP client discovered and
+initialized the adapter; herder's own client, with no bridge, created a
+session, one turn ended with `turn.completed`, a second turn was stopped
+(`nativeInterrupt: acknowledged`) and ended with `turn.failed`. Nothing was
+lost against the legacy wire, so this adapter's target wire is MCP only.
+
 ## Legacy AHAP transport
 
 - One subprocess per instance. Requests on stdin, responses and events on
