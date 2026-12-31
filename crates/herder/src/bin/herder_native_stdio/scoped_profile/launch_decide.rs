@@ -14,6 +14,47 @@ pub(super) enum LaunchMode {
     Reject,
 }
 
+/// Whether a bare local profile can start its adapter without any provider setup.
+pub(super) fn local_adapter(
+    mode: LaunchMode,
+    placeholder: bool,
+    executable_present: bool,
+    executable_trusted: bool,
+    no_runner_paths: bool,
+) -> super::AdapterStartup {
+    use super::AdapterStartup;
+    if placeholder || !executable_present {
+        AdapterStartup::NotInstalled
+    } else if executable_trusted
+        && (matches!(mode, LaunchMode::ThreadNative | LaunchMode::Reader)
+            || mode == LaunchMode::NativeRunner && no_runner_paths)
+    {
+        AdapterStartup::Ready
+    } else {
+        AdapterStartup::NeedsConfiguration
+    }
+}
+
+#[test]
+fn a_bare_local_profile_never_launches_an_absent_or_untrusted_adapter() {
+    use super::AdapterStartup::*;
+    use LaunchMode::*;
+    for (mode, placeholder, present, trusted, no_paths, expected) in [
+        (Reject, true, true, false, true, NotInstalled),
+        (ThreadNative, false, false, false, true, NotInstalled),
+        (ThreadNative, false, true, false, true, NeedsConfiguration),
+        (ThreadNative, false, true, true, true, Ready),
+        (Reader, false, true, true, true, Ready),
+        (NativeRunner, false, true, true, true, Ready),
+        (NativeRunner, false, true, true, false, NeedsConfiguration),
+        (BrowserNative, false, true, true, true, NeedsConfiguration),
+        (LeaseNative, false, true, true, true, NeedsConfiguration),
+        (Scripted, false, true, true, true, NeedsConfiguration),
+    ] {
+        assert_eq!(local_adapter(mode, placeholder, present, trusted, no_paths), expected);
+    }
+}
+
 pub(super) fn callback_prefix_valid(prefix: Option<&str>) -> bool {
     prefix.is_none_or(|value| value.chars().count() <= 64 && !value.chars().any(char::is_control))
 }

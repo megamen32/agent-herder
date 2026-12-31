@@ -34,6 +34,15 @@ pub fn effect(chat: &ChatRecord, reason: &str) -> Option<Effect> {
     })
 }
 
+/// Ends the run in this save. The roles stay reserved until the stop receipt.
+pub(super) fn stop(chat: &mut ChatRecord, reason: String) -> Vec<Effect> {
+    let finish = effect(chat, &reason);
+    let run_key = chat.active.take().unwrap().start.manual_key;
+    chat.runtime.run = None;
+    chat.runtime.pending.clear();
+    std::iter::once(Effect::StopRun { run_key, reason }).chain(finish).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
