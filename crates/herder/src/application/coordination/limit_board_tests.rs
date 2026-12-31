@@ -26,6 +26,10 @@ fn limits() -> Value {
            "opencodex/gpt-6-luna":{"accounts":{"key-main":{"name":"pro"},"key-side":{"name":null}}}})
 }
 
+fn subscriptions(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], now: i64) -> Vec<Value> {
+    entries(plans, limits, account_plans, names, &Names::default(), now).into_iter().map(|(entry, _)| entry).collect()
+}
+
 /// The owner's names, a week apart from the reading and some seconds off.
 fn named() -> Vec<(String, i64)> {
     vec![("maha".into(), NOW + DAY - 604_800 + 3), ("pro100".into(), NOW + DAY + 151)]
@@ -45,8 +49,7 @@ fn every_subscription_by_a_name_a_person_understands() {
         ("ChatGPT", None, false),
         ("Claude", None, true),
     ]);
-    let text = serde_json::to_string(&subs).unwrap();
-    assert!(!text.contains("key-"), "no backend ids on the page: {text}");
+    assert_eq!((subs[1]["accountId"].as_str(), subs[2]["reason"].as_str()), (Some("codex:maha"), Some("Провайдер сейчас не ответил")));
     let minimax = &subs[0]["windows"];
     assert_eq!(minimax[0]["name"], "Окно 5 ч");
     assert_eq!(minimax[1]["name"], "Неделя");
@@ -116,4 +119,253 @@ fn a_failed_look_keeps_the_last_reading_for_an_hour() {
     // A look that succeeds wins.
     let new = read(NOW, NOW + 2 * DAY);
     assert_eq!(with_last_known(new.clone(), &read(NOW - 180, NOW + DAY), NOW), new);
+}
+
+#[test]
+fn every_named_key_is_listed_and_only_its_owner_sees_the_mail() {
+    let plans = json!([{"provider":"glm","accounts":[
+        {"backend_id":"key-1","name":"big","plan_type":"max","windows":[{"window":"CREDIT_LIMIT","used_percent":7,"reset_at":NOW + DAY}]},
+        {"backend_id":"key-2","name":"small","error_class":"auth","windows":[]},
+        {"backend_id":"key-3","error_class":"no_active_plan","windows":[]}]}]);
+    let own = Names {
+        emails: BTreeMap::from([("glm/direct".into(), BTreeMap::from([("glm:key-1".into(), "me@mail.example".into())]))]),
+        aliases: BTreeMap::from([("glm:key-1".into(), "Главный".into())]),
+    };
+    let page = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, NOW);
+    let rows: Vec<_> = page["subscriptions"].as_array().unwrap().iter().map(|s| (s["account"].as_str(), s["reason"].as_str())).collect();
+    assert_eq!(rows, [(Some("Главный"), None), (Some("small"), Some("Ключ больше не подходит"))]);
+    assert!(!page.to_string().contains('@'));
+    assert_eq!(accounts(&plans, &[], &own, NOW)[0], json!({"id":"glm:key-1","title":"GLM","name":"big","alias":"Главный","email":"me@mail.example"}));
+}
+
+#[test]
+fn one_account_that_fails_keeps_its_last_reading_beside_the_others() {
+    let row = |id: &str, plan: &str, used: i64, reset: i64| json!({"backend_id":id,"plan_type":plan,
+        "windows":[{"window":"weekly","used_percent":used,"reset_at":reset}]});
+    let plans = |rows: Vec<Value>| json!([{"provider":"codex","accounts":rows}]);
+    let side = || row("side", "prolite", 10, NOW + DAY);
+    let refused = json!({"backend_id":"main","plan_type":null,"error_class":"auth","windows":[]});
+    let old = |at: i64, reset: i64| stamped(plans(vec![row("main", "pro", 3, reset), side()]), at);
+    let used = |plans: &Value| -> Vec<(String, Option<i64>)> {
+        plans[0]["accounts"].as_array().unwrap().iter()
+            .map(|a| (a["backend_id"].as_str().unwrap().to_owned(), a["windows"][0]["used_percent"].as_i64())).collect()
+    };
+    let main = |used| ("main".to_owned(), used);
+    let other = ("side".to_owned(), Some(10));
+    for (new, old, expected, why) in [
+        (vec![refused.clone(), side()], old(NOW - 180, NOW + DAY), vec![main(Some(3)), other.clone()], "refused"),
+        (vec![side()], old(NOW - 180, NOW + DAY), vec![other.clone(), main(Some(3))], "missing"),
+        (vec![row("main", "pro", 4, NOW + DAY), side()], old(NOW - 180, NOW + DAY), vec![main(Some(4)), other.clone()], "answered"),
+        (vec![refused.clone(), side()], old(NOW - 3700, NOW + DAY), vec![main(None), other.clone()], "too long ago"),
+        (vec![refused.clone(), side()], old(NOW - 180, NOW - 1), vec![main(None), other.clone()], "a new period has begun"),
+        (vec![row("new", "pro", 5, NOW + DAY), side()], old(NOW - 180, NOW + DAY), vec![("new".into(), Some(5)), other.clone()], "another id of the same plan"),
+    ] {
+        assert_eq!(used(&with_last_known(stamped(plans(new), NOW), &old, NOW)), expected, "{why}");
+    }
+    // The age counts from the reading itself, not from the look that kept it.
+    let kept = with_last_known(stamped(plans(vec![refused.clone(), side()]), NOW), &old(NOW - 3000, NOW + DAY), NOW);
+    let later = with_last_known(stamped(plans(vec![refused, side()]), NOW + 900), &kept, NOW + 900);
+    assert_eq!(used(&later), vec![main(None), other]);
+    // A window that names its own time keeps it: limit files can be old already.
+    let mut filed = row("main", "pro", 3, NOW + DAY);
+    filed["windows"][0]["observed_ms"] = json!((NOW - 3000) * 1000);
+    let filed = stamped(plans(vec![filed, side()]), NOW);
+    assert_eq!(filed[0]["accounts"][0]["observed_ms"], json!((NOW - 3000) * 1000));
+    assert_eq!(filed[0]["accounts"][1]["observed_ms"], json!(NOW * 1000));
+}
+
+#[test]
+fn only_definitive_denials_exclude_an_account() {
+    for (reason, denied) in [("auth", true), ("no_active_plan", true), ("insufficient_balance", true), ("timeout", false)] {
+        assert_eq!(unavailable_reason(&json!({"error_class":reason})).is_some(), denied);
+    }
+}
+
+#[test]
+fn an_account_refused_now_keeps_its_bars_but_gets_no_work() {
+    let main = |class: Value, windows: Value| json!([{"provider":"codex","accounts":[{"backend_id":"main","error_class":class,"windows":windows}]}]);
+    let bars = json!([{"window":"weekly","used_percent":3,"reset_at":NOW + DAY}]);
+    let mut old = stamped(main(json!(null), bars.clone()), NOW - 180);
+    old[0]["windows"] = bars;
+    old[0]["observed_ms"] = json!((NOW - 180) * 1000);
+    let account = |plans: &Value| plans[0]["accounts"][0].clone();
+    let refused = with_last_known(main(json!("auth"), json!([])), &old, NOW);
+    assert_eq!(account(&refused)["windows"][0]["used_percent"], 3);
+    assert_eq!(unavailable_reason(&account(&refused)), Some("auth"));
+    // The refusal is not remembered: a look that only timed out says nothing about access.
+    let silent = with_last_known(main(json!("timeout"), json!([])), &refused, NOW + 60);
+    assert_eq!(account(&silent)["windows"][0]["used_percent"], 3);
+    assert_eq!(unavailable_reason(&account(&silent)), None);
+    // The same beside an account that did answer.
+    let two = |mut plans: Value| { plans[0]["accounts"].as_array_mut().unwrap().push(json!({"backend_id":"side","plan_type":"prolite","windows":[{"window":"weekly","used_percent":10,"reset_at":NOW + DAY}]})); stamped(plans, NOW) };
+    let beside = with_last_known(two(main(json!("auth"), json!([]))), &old, NOW);
+    assert_eq!(account(&beside)["windows"][0]["used_percent"], 3);
+    assert_eq!(unavailable_reason(&account(&beside)), Some("auth"));
+}
+
+fn weekly_tokens_for_display(sub: &Value, rates: &Value, now: i64) -> Option<Value> {
+    let (used, _) = weekly_bar(sub["windows"].as_array()?, now)?;
+    weekly_tokens(sub, rates, now, used)
+}
+
+fn measured_rate(model: &str, rate: f64) -> Value {
+    json!({"model":model,"level":"good","estimated":false,"tokensPerPercent":rate})
+}
+
+#[test]
+fn tokens_left_uses_only_week_and_exact_account_and_keeps_model_versions() {
+    let source = plans();
+    let reading = read_weekly(&source, NOW);
+    let rates = json!([
+        {"accountId":"codex:another","models":[measured_rate("gpt-6.2-sol",999999.)]},
+        {"accountId":"codex:maha","models":[
+            measured_rate("gpt-6.2-sol",12345.),
+            measured_rate("gpt-6.3-astra",6137.),
+            {"model":"thin","level":"none","estimated":false,"tokensPerPercent":100},
+            {"model":"by-price","level":"rough","estimated":true,"tokensPerPercent":100},
+        ]}
+    ]);
+    let result = board_with_rates(&source, &limits(), &BTreeMap::new(), &named(),
+        &Names::default(), NOW, &rates, &reading);
+    let subs = result["subscriptions"].as_array().unwrap();
+    let account = subs.iter().find(|s| s["accountId"] == "codex:maha").unwrap();
+    assert_eq!(account["left"], json!([
+        {"model":"gpt-6.2-sol","tokens":990000.},
+        {"model":"gpt-6.3-astra","tokens":490000.},
+    ]));
+    assert!(subs.iter().filter(|s| s["accountId"] != "codex:maha")
+        .all(|s| s.get("left").is_none()));
+}
+
+#[test]
+fn token_estimate_omits_missing_expired_thin_and_overflow_but_keeps_real_zero() {
+    let rates = json!([{"accountId":"fixture:one","models":[
+        measured_rate("valid-1",1034.),
+        {"model":"rough-2","level":"rough","estimated":false,"tokensPerPercent":100.},
+        measured_rate("zero-rate",0.),
+        measured_rate("overflows",1e308),
+        {"model":"unknown","level":"good","estimated":false,"tokensPerPercent":null},
+        {"model":"no-evidence","level":"good","tokensPerPercent":100},
+    ]}]);
+    let account = |used: Value, reset: Value| json!({"accountId":"fixture:one","known":true,
+        "windows":[{"periodSeconds":18000,"usedPercent":1,"resetAt":NOW+1},
+                   {"periodSeconds":604800,"usedPercent":used,"resetAt":reset}]});
+    assert_eq!(weekly_tokens_for_display(&account(json!(0),json!(NOW+DAY)), &rates, NOW).unwrap(),
+        json!([{"model":"valid-1","tokens":100000.},{"model":"rough-2","tokens":10000.}]));
+    assert_eq!(weekly_tokens_for_display(&account(json!(100),json!(NOW+DAY)), &rates, NOW).unwrap(),
+        json!([{"model":"valid-1","tokens":0.},{"model":"rough-2","tokens":0.},
+               {"model":"overflows","tokens":0.}]));
+    for sub in [account(json!(0),json!(NOW)), account(json!(0),Value::Null),
+                account(Value::Null,json!(NOW+DAY)), account(json!(-1),json!(NOW+DAY)),
+                json!({"accountId":"fixture:one","known":true,"windows":[{"periodSeconds":18000,"usedPercent":1,"resetAt":NOW+1}]}),
+                json!({"accountId":"fixture:two","known":true,"windows":[{"periodSeconds":604800,"usedPercent":1,"resetAt":NOW+1}]})] {
+        assert!(weekly_tokens_for_display(&sub, &rates, NOW).is_none());
+    }
+    assert!(weekly_tokens_for_display(&account(json!(0),json!(NOW+DAY)),
+        &json!([rates[0].clone(),rates[0].clone()]), NOW).is_none());
+    assert_eq!(round_two_significant(0.012345), Some(0.012));
+    assert_eq!(round_two_significant(999.), Some(1000.));
+    assert_eq!(round_two_significant(f64::INFINITY), None);
+}
+
+#[test]
+fn unread_or_mismatched_week_never_inherits_a_stale_estimate() {
+    let source = plans();
+    let rates = json!([{"accountId":"codex:maha","models":[measured_rate("gpt-6.2-sol",100.)]}]);
+    let common = |reading: &Value| board_with_rates(&source, &limits(), &BTreeMap::new(),
+        &named(), &Names::default(), NOW, &rates, reading);
+    let unread = json!([]);
+    assert!(common(&unread)["subscriptions"].as_array().unwrap().iter().all(|s| s.get("left").is_none()));
+    let mut reading = read_weekly(&source, NOW);
+    for row in reading.as_array_mut().unwrap() {
+        if row["provider"] == "codex" { row["usedPercent"] = json!(21); }
+    }
+    assert!(common(&reading)["subscriptions"].as_array().unwrap().iter().all(|s| s.get("left").is_none()));
+    // A cached pre-feature snapshot has no read evidence.
+    assert!(common(&Value::Null)["subscriptions"].as_array().unwrap().iter().all(|s| s.get("left").is_none()));
+
+    // Another account answered, so existing last-known behavior carries the
+    // missing account's old bar. Only the raw read_now proves a fresh week.
+    let mut failed = source.clone();
+    failed[2]["accounts"][0]["windows"] = json!([]);
+    failed[2]["accounts"][0]["error_class"] = json!("timeout");
+    failed[2]["accounts"][1]["windows"] = json!([{
+        "window":"weekly","used_percent":10,"reset_at":NOW+2*DAY
+    }]);
+    let read = read_weekly(&failed, NOW);
+    let carried = with_last_known(stamped(failed, NOW), &stamped(source.clone(), NOW-180), NOW);
+    let page = board_with_rates(&carried, &limits(), &BTreeMap::new(),
+        &named(), &Names::default(), NOW, &rates, &read);
+    let account = page["subscriptions"].as_array().unwrap().iter()
+        .find(|s| s["accountId"]=="codex:maha").unwrap();
+    assert_eq!(account["known"], true);
+    assert_eq!(account["windows"][1]["usedPercent"],20.);
+    assert!(account.get("left").is_none());
+}
+
+#[test]
+fn raw_invalid_week_does_not_invent_an_estimate_from_clamped_bars() {
+    for used in [json!(-1), json!(101), Value::Null] {
+        let reading = json!([{"provider":"claude","windows":[
+            {"window":"weekly","used_percent":used,"reset_at":NOW+DAY},
+        ]}]);
+        assert_eq!(read_weekly(&reading, NOW), json!([]));
+    }
+    let valid = json!([{"provider":"claude","windows":[
+        {"window":"weekly","used_percent":100,"reset_at":NOW+DAY},
+    ]}]);
+    assert_eq!(read_weekly(&valid, NOW)[0]["usedPercent"], 100.);
+}
+
+
+#[test]
+fn raw_weekly_exhaustion_and_underflow_are_distinct_from_display_rounding() {
+    let source = |used: f64| json!([{"provider":"claude","windows":[
+        {"window":"weekly","used_percent":used,"reset_at":NOW+DAY},
+    ]}]);
+    let near = source(99.96);
+    let reading = read_weekly(&near, NOW);
+    assert_eq!(reading[0]["usedPercent"], 100.);
+    assert_eq!(reading[0]["rawUsedPercent"], 99.96);
+    let bars = windows(&near[0], NOW);
+    assert_eq!(same_read_week(&reading, "claude", "claude", &near[0], &bars, NOW), Some(99.96));
+
+    let account = json!({"accountId":"fixture:one","known":true,"windows":bars});
+    let rates = json!([{"accountId":"fixture:one","models":[
+        measured_rate("normal",1000.), measured_rate("underflow",f64::from_bits(1)),
+    ]}]);
+    assert_eq!(weekly_tokens(&account, &rates, NOW, 99.96),
+        Some(json!([{"model":"normal","tokens":40.}])));
+    assert_eq!(weekly_tokens(&account, &rates, NOW, 100.),
+        Some(json!([{"model":"normal","tokens":0.},{"model":"underflow","tokens":0.}])));
+    assert!(same_read_week(&reading, "claude", "claude", &source(100.)[0],
+        &windows(&source(100.)[0], NOW), NOW).is_none());
+    let mut old_witness=reading.clone();
+    old_witness[0].as_object_mut().unwrap().remove("rawUsedPercent");
+    assert!(same_read_week(&old_witness, "claude", "claude", &near[0], account["windows"].as_array().unwrap(), NOW).is_none());
+    let mut exhausted=near.clone();
+    exhausted[0]["windows"][0]["limit_reached"]=json!(true);
+    assert_eq!(read_weekly(&exhausted, NOW)[0]["rawUsedPercent"], 100.);
+    let mut duplicate=near.clone();
+    duplicate[0]["windows"].as_array_mut().unwrap().push(
+        json!({"window":"weekly","used_percent":40.,"reset_at":NOW+DAY}));
+    assert_eq!(read_weekly(&duplicate, NOW), json!([]));
+}
+
+#[test]
+fn matching_week_of_two_accounts_never_guesses_a_token_estimate() {
+    let source = plans();
+    let reading = read_weekly(&source, NOW);
+    // Only one measured Codex row answered, but two configured names have the
+    // same renewal moment. The ordinary board may pick a name; left must not.
+    let names = vec![("first-fixture".into(), NOW + DAY), ("other-fixture".into(), NOW + DAY)];
+    let rates = json!([
+        {"accountId":"codex:first-fixture","models":[measured_rate("fixture-model",100.)]},
+        {"accountId":"codex:other-fixture","models":[measured_rate("fixture-model",999.)]}
+    ]);
+    let result = board_with_rates(&source, &limits(), &BTreeMap::new(), &names,
+        &Names::default(), NOW, &rates, &reading);
+    let subs = result["subscriptions"].as_array().unwrap();
+    assert!(subs.iter().any(|s| s["accountId"] == "codex:first-fixture" && s["known"] == true));
+    assert!(subs.iter().all(|s| s.get("left").is_none()));
 }

@@ -1,6 +1,6 @@
-use axum::{Json, Router, extract::Path, routing::post};
+use axum::{extract::Path, response::IntoResponse, routing::post, Json, Router};
 use herder_http::telegram_mirror::run;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -101,6 +101,20 @@ async fn topics() {
 
 #[tokio::test]
 async fn friends_only_reach_the_connected_child() {
+    let chat = json!({"id":-5,"type":"group","title":"Клуб"});
+    let by = |update: i64, user: i64| json!({"update_id":update,"message":{"message_id":update,"chat":chat,"from":{"id":user},"text":"/connect"}});
+    friends([by(1, 2), by(2, 1)], "Выберите сессию").await;
+}
+
+/// The owner adds the bot and needs no command: it offers the sessions by itself. A stranger who adds it hears nothing.
+#[tokio::test]
+async fn the_bot_offers_its_sessions_when_the_owner_adds_it() {
+    let chat = json!({"id":-5,"type":"group","title":"Клуб"});
+    let by = |update: i64, user: i64| json!({"update_id":update,"my_chat_member":{"chat":chat,"from":{"id":user},"old_chat_member":{"status":"left"},"new_chat_member":{"status":"member"}}});
+    friends([by(1, 2), by(2, 1)], "Кто будет отвечать").await;
+}
+
+async fn friends(opening: [Value; 2], menu: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let token = root.join("token");
@@ -112,7 +126,7 @@ async fn friends_only_reach_the_connected_child() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route("/bot22:test/{method}",post(move |Path(method):Path<String>,Json(v):Json<Value>| {
-        let output=output.clone();
+        let (output,opening)=(output.clone(),opening.clone());
         async move {
             let result=match method.as_str(){
                 "getMe"=>json!({"id":22,"username":"testbot"}),
@@ -124,12 +138,14 @@ async fn friends_only_reach_the_connected_child() {
                     let log=output.lock().unwrap();
                     let tap=|id:i64,user:i64|json!({"update_id":id,"callback_query":{"id":id.to_string(),"from":{"id":user},"message":{"message_id":17,"chat":{"id":-5,"type":"group","title":"Клуб"}},"data":log[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]}});
                     match v["offset"].as_i64().unwrap(){
-                        0=>json!([msg(1,-5,2,"/connect"),msg(2,-5,1,"/connect")]),
+                        0=>json!(opening),
                         3 if !log.is_empty()=>json!([
                             tap(3,2),msg(4,-5,2,"/ask early"),
                             tap(5,1),tap(6,1),tap(6,1),
                             msg(7,-6,2,"/ask outside"),msg(8,2,2,"/ask private"),
-                            msg(9,-5,2,"ordinary"),
+                            msg(9,-5,2,"ordinary")
+                        ]),
+                        10 if log.iter().any(|v|v["text"].as_str().is_some_and(|t|t.starts_with("Группа подключена")))=>json!([
                             msg(10,-5,2,"/ask привет"),msg(10,-5,2,"/ask привет")
                         ]),
                         _=>json!([]),
@@ -148,8 +164,8 @@ async fn friends_only_reach_the_connected_child() {
         let result = match tool {
             "session_create" => {
                 log.push(args);
-                // The first tap meets a refusal: the owner is told, and the next tap works.
-                if log.len() == 1 { json!({"create":{"effect":"unknown"},"isError":true}) }
+                // A busy session is still starting the chain (30.12): one tap is enough all the same.
+                if log.len() == 1 { json!({"code":"create_pending","effect":"unknown","retry":"safe_same_key"}) }
                 else { json!({"create":{"session_ref":"session:child"}}) }
             }
             "deliver_message" => {
@@ -163,14 +179,17 @@ async fn friends_only_reach_the_connected_child() {
         };
         async move { Ok(result) }
     }));
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     task.abort();
     server.abort();
     let log = calls.lock().unwrap();
-    assert_eq!(log.len(), 3);
+    assert_eq!(log.len(), 3, "{log:?}");
     assert_eq!(log[0]["parent"], "session:a");
     let first = log[0]["prompt"].as_str().unwrap();
-    assert!(first.contains("«Клуб»") && first.contains("вложенным ответом"), "{first}");
+    assert!(
+        first.contains("«Клуб»") && first.contains("вложенным ответом"),
+        "{first}"
+    );
     assert_eq!(log[0]["request_key"], log[1]["request_key"]);
     assert_eq!(log[2]["session_ref"], "session:child");
     assert_eq!(log[2]["message"], "Лев: привет");
@@ -178,7 +197,8 @@ async fn friends_only_reach_the_connected_child() {
     assert!(output.iter().all(|v| v["chat_id"] == -5));
     let texts: Vec<_> = output.iter().map(|v| v["text"].as_str().unwrap()).collect();
     assert_eq!(texts.len(), 4, "{texts:?}");
-    assert!(texts[1].starts_with("Не получилось"));
+    assert!(texts[0].contains(menu), "{texts:?}");
+    assert!(texts[1].starts_with("Подключаю: A."));
     assert!(texts[2].starts_with("Группа подключена: A."));
     assert_eq!(texts[3], "ответ");
     assert_eq!(output[3]["reply_parameters"]["message_id"], 10);
@@ -190,7 +210,11 @@ async fn friends_only_reach_the_connected_child() {
 async fn an_interrupted_delivery_is_found_again() {
     let lost = || Err("outcome_unknown".to_string());
     // A message with nothing but an attachment reaches the room as 📎.
-    for (receipt, text, words) in [(Ok(json!({"message_id":"u"})), "hello", "hello"), (lost(), "hello", "hello"), (lost(), "", "📎")] {
+    for (receipt, text, words) in [
+        (Ok(json!({"message_id":"u"})), "hello", "hello"),
+        (lost(), "hello", "hello"),
+        (lost(), "", "📎"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let token = root.join("token");
@@ -204,19 +228,22 @@ async fn an_interrupted_delivery_is_found_again() {
         let output = sent.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new().route("/bot22:test/{method}", post(move |Path(method): Path<String>, Json(v): Json<Value>| {
-            let output = output.clone();
-            async move {
-                let result = if method == "getUpdates" {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    json!([])
-                } else {
-                    output.lock().unwrap().push(v);
-                    json!({"message_id":17})
-                };
-                Json(json!({"ok":true,"result":result}))
-            }
-        }));
+        let app = Router::new().route(
+            "/bot22:test/{method}",
+            post(move |Path(method): Path<String>, Json(v): Json<Value>| {
+                let output = output.clone();
+                async move {
+                    let result = if method == "getUpdates" {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        json!([])
+                    } else {
+                        output.lock().unwrap().push(v);
+                        json!({"message_id":17})
+                    };
+                    Json(json!({"ok":true,"result":result}))
+                }
+            }),
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let keys = Arc::new(Mutex::new(Vec::new()));
         let seen = keys.clone();
@@ -237,11 +264,17 @@ async fn an_interrupted_delivery_is_found_again() {
         task.abort();
         server.abort();
         let keys = keys.lock().unwrap();
-        assert!(!keys.is_empty() && keys.iter().all(|key| key == "telegram-22-1-3"), "{keys:?}");
+        assert!(
+            !keys.is_empty() && keys.iter().all(|key| key == "telegram-22-1-3"),
+            "{keys:?}"
+        );
         let sent = sent.lock().unwrap();
         let texts: Vec<_> = sent.iter().filter_map(|v| v["text"].as_str()).collect();
         assert_eq!(texts, ["answer"]);
-        let marks: Vec<_> = sent.iter().filter_map(|v| v["reaction"][0]["emoji"].as_str()).collect();
+        let marks: Vec<_> = sent
+            .iter()
+            .filter_map(|v| v["reaction"][0]["emoji"].as_str())
+            .collect();
         assert_eq!(marks, ["👌"]);
     }
 }
@@ -256,35 +289,210 @@ async fn notice_store_path_validation_boundary() {
     let seen = calls.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().route("/bot22:test/{method}", post(move |Path(method): Path<String>, Json(_): Json<Value>| {
-        let seen = seen.clone();
-        async move {
-            seen.lock().unwrap().push(method);
-            Json(json!({"ok":true,"result":[]}))
-        }
-    }));
+    let app = Router::new().route(
+        "/bot22:test/{method}",
+        post(move |Path(method): Path<String>, Json(_): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(method);
+                Json(json!({"ok":true,"result":[]}))
+            }
+        }),
+    );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    fs::write(root.join("telegram-mirror.json"), json!({
-        "enabled": true, "owner": 1, "token_file": token, "poll_seconds": 1,
-        "letters": false, "sessions": [{"session_ref":"session:a","title":"A"}],
-        "notices": true, "notice_store": "relative/notices.json"
-    }).to_string()).unwrap();
-    let task = tokio::spawn(run(root.clone(), base.clone(), |_tool, _args| async { Ok(json!({})) }));
+    fs::write(
+        root.join("telegram-mirror.json"),
+        json!({
+            "enabled": true, "owner": 1, "token_file": token, "poll_seconds": 1,
+            "letters": false, "sessions": [{"session_ref":"session:a","title":"A"}],
+            "notices": true, "notice_store": "relative/notices.json"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let task = tokio::spawn(run(root.clone(), base.clone(), |_tool, _args| async {
+        Ok(json!({}))
+    }));
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(calls.lock().unwrap().is_empty(), "relative notice_store must reject notices=true");
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "relative notice_store must reject notices=true"
+    );
     task.abort();
     let _ = task.await;
 
-    fs::write(root.join("telegram-mirror.json"), json!({
-        "enabled": true, "owner": 1, "token_file": root.join("token"), "poll_seconds": 1,
-        "letters": false, "sessions": [{"session_ref":"session:a","title":"A"}],
-        "notices": false, "notice_store": "relative/notices.json"
-    }).to_string()).unwrap();
+    fs::write(
+        root.join("telegram-mirror.json"),
+        json!({
+            "enabled": true, "owner": 1, "token_file": root.join("token"), "poll_seconds": 1,
+            "letters": false, "sessions": [{"session_ref":"session:a","title":"A"}],
+            "notices": false, "notice_store": "relative/notices.json"
+        })
+        .to_string(),
+    )
+    .unwrap();
     let task = tokio::spawn(run(root, base, |_tool, _args| async { Ok(json!({})) }));
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(calls.lock().unwrap().iter().any(|method| method == "getUpdates"), "notices=false must not require notice_store path");
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|method| method == "getUpdates"),
+        "notices=false must not require notice_store path"
+    );
     task.abort();
     let _ = task.await;
     server.abort();
+}
+
+#[tokio::test]
+async fn voice_is_downloaded_retried_and_delivered_as_transcript() {
+    use axum::{body::to_bytes, extract::Request, http::StatusCode, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let token = root.join("token");
+    fs::write(&token, "22:test").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let transcription_calls = Arc::new(AtomicUsize::new(0));
+    let received_forms = Arc::new(Mutex::new(Vec::new()));
+    let received_auth = Arc::new(Mutex::new(Vec::new()));
+    let calls = transcription_calls.clone();
+    let forms = received_forms.clone();
+    let auth = received_auth.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transcription_base = format!("http://{}", listener.local_addr().unwrap());
+    let transcription_app = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move |request: Request| {
+            let calls = calls.clone();
+            let forms = forms.clone();
+            async move {
+                auth.lock().unwrap().push(
+                    request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                let body = to_bytes(request.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                forms.lock().unwrap().push(body.to_vec());
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response()
+                } else {
+                    (StatusCode::OK, Json(json!({"text":"распознанная фраза"}))).into_response()
+                }
+            }
+        }),
+    );
+    let transcription_server =
+        tokio::spawn(async move { axum::serve(listener, transcription_app).await.unwrap() });
+    let key = root.join("transcription.key");
+    fs::write(&key, "test-key").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        root.join("transcription.json"),
+        json!({
+            "endpoint": format!("{transcription_base}/v1/audio/transcriptions"),
+            "model": "test-model",
+            "key_file": key,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("telegram-mirror.json"),
+        json!({
+            "enabled": true, "owner": 1, "token_file": token, "poll_seconds": 1,
+            "letters": false, "sessions": [{"session_ref":"session:a","title":"A"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let output = sent.clone();
+    let telegram_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let telegram_base = format!("http://{}", telegram_listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/bot22:test/{method}",
+            post(
+                move |Path(method): Path<String>, Json(value): Json<Value>| {
+                    let output = output.clone();
+                    async move {
+                        let result = match method.as_str() {
+                            "createForumTopic" => json!({"message_thread_id":10}),
+                            "getFile" => json!({"file_path":"voice.ogg","file_size":4}),
+                            "getUpdates" if value["offset"] == 0 => {
+                                json!([{"update_id":1,"message":{
+                                    "message_id":9,"chat":{"id":1,"type":"private"},"from":{"id":1},
+                                    "voice":{"file_id":"voice-1","file_size":4}
+                                }}])
+                            }
+                            "getUpdates" => json!([]),
+                            "sendMessage" | "setMessageReaction" => {
+                                output.lock().unwrap().push(value);
+                                json!({"message_id":17})
+                            }
+                            _ => json!({}),
+                        };
+                        Json(json!({"ok":true,"result":result}))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/file/bot22:test/voice.ogg",
+            get(|| async { (StatusCode::OK, "OGG!") }),
+        );
+    let telegram_server =
+        tokio::spawn(async move { axum::serve(telegram_listener, app).await.unwrap() });
+    let deliveries = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = deliveries.clone();
+    let task = tokio::spawn(run(root, telegram_base, move |tool, args: Value| {
+        let seen = seen.clone();
+        async move {
+            if tool == "deliver_message" {
+                seen.lock().unwrap().push(args);
+                Ok(json!({}))
+            } else {
+                Ok(json!({"page":{"messages":[],"ended_message_ids":[]}}))
+            }
+        }
+    }));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    task.abort();
+    telegram_server.abort();
+    transcription_server.abort();
+
+    let deliveries = deliveries.lock().unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["message"], "распознанная фраза");
+    assert!(deliveries[0]["attachments"].as_array().unwrap().is_empty());
+    assert_eq!(transcription_calls.load(Ordering::SeqCst), 2);
+    let forms = received_forms.lock().unwrap();
+    assert!(forms
+        .iter()
+        .all(|body| body.windows(4).any(|window| window == b"OGG!")));
+    assert!(forms[0]
+        .windows(b"test-model".len())
+        .any(|window| window == b"test-model"));
+    assert!(received_auth
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|value| value == "Bearer test-key"));
+    assert!(sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|value| value["text"] == "Услышал: распознанная фраза"
+            && value["reply_parameters"]["message_id"] == 9));
 }

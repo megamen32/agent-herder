@@ -5,7 +5,7 @@
 
 use super::channel::Size;
 use super::channel_store::ChannelStore;
-use super::model_results::{Dispatch, Sized, attempts, dispatches, session_costs, table};
+use super::model_results::{Dispatch, Row, Sized, attempts, dispatches, session_costs, table};
 use crate::application::automation_jobs::{JobRecord, JobRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -108,8 +108,13 @@ fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<
     out
 }
 
-/// The table of results per model, with what could not be read.
-pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
+/// How often each model solved an item of each size at the first try, and how often not.
+pub fn tried(store: &ChannelStore, jobs: &JobRegistry) -> BTreeMap<(String, Size), (u32, u32)> {
+    super::model_results::tried(&rows(store, jobs).0)
+}
+
+/// Every try there is, with what could not be read.
+fn rows(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Row>, Vec<&'static str>) {
     let mut issues = Vec::new();
     let file = store.root().join("model-results.json");
     let lock = fs::OpenOptions::new().create(true).append(true).open(store.root().join("model-results.lock"));
@@ -139,7 +144,12 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         items.entry(ask.topic.clone()).or_default().insert(ask.item.clone());
     }
     let sizes: Vec<Sized> = items.iter().flat_map(|(topic, ids)| sizes_of(store, topic, ids)).collect();
-    let rows = attempts(&asks, &sizes);
+    (attempts(&asks, &sizes), issues)
+}
+
+/// The table of results per model, with what could not be read.
+pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
+    let (rows, mut issues) = rows(store, jobs);
     let sessions: Vec<String> = rows.iter().flat_map(|r| r.sessions.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
     let report = if sessions.is_empty() { json!({}) } else { crate::adapters::worker_usage::jobs::for_sessions(store, &sessions) };
     if report["error"].is_string() {

@@ -443,7 +443,8 @@ async fn exact_same_generation_success_keeps_confirmed_dispatch() {
     }).unwrap();
     let resumed = application.resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[]).await.unwrap();
     let metadata = resumed.metadata.as_ref().unwrap();
-    assert_eq!(metadata["journal"], json!(journal));
+    assert!(metadata.get("journal").is_none());
+    assert_eq!(resumed.result.as_ref().unwrap()["journal"], json!(journal));
     assert_eq!(metadata["dispatch"], dispatch);
     assert_eq!(metadata["generations"][key], 3);
 }
