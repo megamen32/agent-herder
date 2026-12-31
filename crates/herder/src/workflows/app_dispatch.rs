@@ -50,7 +50,8 @@ impl WorkflowApplication {
             .unwrap_or_default();
         // An explicit {questions: true} opts in without a leader; a declared
         // leader opts every structured-less ask in unless it opts out.
-        let questions = schema.is_none()
+        let coordinator_topic = args["coordinator_topic"].as_str().filter(|topic| !topic.trim().is_empty());
+        let questions = coordinator_topic.is_some() || schema.is_none()
             && (call.args["questions"] == true
                 || leader_config(
                     saved_job
@@ -339,11 +340,14 @@ impl WorkflowApplication {
             fail(&error);
             return;
         }
-        if !is_codex && let Some(schema) = &schema {
+        if (!is_codex || coordinator_topic.is_some()) && let Some(schema) = &schema {
             prompt.push_str("\n\nAnswer with ONLY one JSON object matching this schema: ");
             prompt.push_str(&schema.to_string());
         }
         if questions {
+            if coordinator_topic.is_some() {
+                prompt.push_str("\n\nSend questions to the project coordinator only, using the following JSON instead of opening a question form or asking the owner.");
+            }
             prompt.push_str(QUESTION_PREAMBLE);
         }
         let settings = (is_codex && (effort.is_some() || schema.is_some())).then(|| {
@@ -351,7 +355,7 @@ impl WorkflowApplication {
                 model: None,
                 reasoning_effort: effort.clone(),
                 service_tier: None,
-                output_schema: schema.clone(),
+                output_schema: schema.clone().filter(|_| coordinator_topic.is_none()),
             }
         });
         let request_key = format!("{id}:{}:g{generation}", call.key);
@@ -389,6 +393,7 @@ impl WorkflowApplication {
             "delivery_key":request_key,"awaiting_receipt":true,"turn_id":null,
             "last_message_id":inherited["last_message_id"],"effort":effort,"is_codex":is_codex,
             "schema_attempts":0,"schema_retries":schema_retries,"schema":schema,"questions":questions,
+            "coordinator_topic":coordinator_topic,
             "sent_prompt":super::sent_prompt::mark(&prompt, now)});
         let prompt_digest = digest(prompt.as_bytes());
         let deliver = catalog::Request::Deliver(catalog::Deliver::Session {
@@ -508,6 +513,7 @@ impl WorkflowApplication {
                 dispatch["schema_retries"] = json!(schema_retries);
                 dispatch["schema"] = json!(schema);
                 dispatch["questions"] = json!(questions);
+                dispatch["coordinator_topic"] = json!(coordinator_topic);
             }
         });
         if !is_codex && effort.is_some() {

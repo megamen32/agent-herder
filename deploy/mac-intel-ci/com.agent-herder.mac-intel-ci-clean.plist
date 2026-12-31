@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agent-herder.mac-intel-ci-clean</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>@HOME@/herder-ci/clean-work.sh</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>HOME</key><string>@HOME@</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>21600</integer>
+  <key>Nice</key><integer>10</integer>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>@HOME@/herder-ci/logs/clean.log</string>
+  <key>StandardErrorPath</key><string>@HOME@/herder-ci/logs/clean.log</string>
+</dict>
+</plist>

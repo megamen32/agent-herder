@@ -104,6 +104,7 @@ fn a_receipt_tells_what_the_files_say_now() {
         target: None,
         source: Some("/h/.codex/config.toml".into()),
         description: None,
+        project: None,
     };
     let off = change(ExtensionAction::Disable, ExtensionKind::Mcp, None);
     assert_eq!(receipt(&off, true, &[row("disabled")], None).outcome, ExtensionOutcome::Disabled);
