@@ -149,3 +149,21 @@ async fn callback_waits_preserve_distinct_authorized_sources_and_reject_malforme
         {"waiter":"registered","target":"child","queued":0,"in_flight":0,"registered":1}
     ]));
 }
+
+#[tokio::test]
+async fn callback_labels_preserve_only_bounded_human_fields_for_valid_wait_endpoints() {
+    let page = json!({"scope":"authorized_callback_waits","complete":true,"next_cursor":null,
+        "sessions":[{"session_ref":"child","label":{"project":"herder","purpose":"Release","private":"raw"},
+            "callback_wait_graph":{"scope":"authorized_child_instance","complete":true,
+                "edges":[{"waiter":"parent","target":"child","queued":1,"in_flight":0,
+                    "waiter_label":{"project":"UserIO","purpose":"Adapter","private":"raw"}},
+                    {"waiter":"untrusted","target":"wrong","queued":1,"in_flight":0,
+                    "waiter_label":{"purpose":"not a visible endpoint"}}]}}]});
+    let peer = Arc::new(Peer {host:"h".into(),instance:"i".into(),harness:"codex".into(),
+        call:Box::new(move |_, _| { let page = page.clone(); Box::pin(async move {Ok(page)}) })});
+    let result = super::fleet::callback_waits_from(vec![peer]).await;
+    assert_eq!(result["sessions"][0]["label"], json!({"project":"herder","purpose":"Release"}));
+    assert_eq!(result["sessions"][0]["callback_wait_graph"]["edges"][0]["waiter_label"], json!({"project":"UserIO","purpose":"Adapter"}));
+    assert!(!result.to_string().contains("raw"));
+    assert!(!result.to_string().contains("not a visible endpoint"));
+}

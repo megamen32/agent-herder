@@ -165,3 +165,17 @@ test("scoped registered callbacks and armed waits appear once, with distinct sou
   assert.equal(byId.explicit.said, "ожидает завершения сессии");
   assert.equal(page.waitMap(actual, "").waiting, 2);
 });
+
+test("wait nodes show authorized human labels and do not display opaque session references", () => {
+  const edge = (waiter, target, more = {}) => ({waiter,target,queued:1,in_flight:0,...more});
+  const rows = [
+    {session_ref:"opaque:target",label:{project:"agent-herder",purpose:"Review release"},callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges:[
+      edge("opaque:waiter","opaque:target",{waiter_label:{project:"UserIO",purpose:"Check adapter"}}),
+      edge("opaque:unknown","opaque:target",{waiter_label:{project:"/private/path",purpose:"bad\nlabel"}})]}}
+  ];
+  const byId = Object.fromEntries(page.waitItems([], [], new Set(), now, rows).map(i => [i.id,i]));
+  assert.deepEqual([byId["opaque:target"].title,byId["opaque:target"].topic],["Review release","agent-herder"]);
+  assert.deepEqual([byId["opaque:waiter"].title,byId["opaque:waiter"].topic],["Check adapter","UserIO"]);
+  assert.deepEqual([byId["opaque:unknown"].title,byId["opaque:unknown"].topic],["Сессия без названия",""]);
+  assert.ok(Object.values(byId).every(i => !i.title.includes("opaque:")));
+});

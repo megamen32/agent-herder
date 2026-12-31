@@ -337,3 +337,15 @@ fn scoped_wait_sources_merge_distinct_pair_and_only_authorized_projection_fields
     assert!(!merged.to_string().contains("secret"));
     assert!(!merged.to_string().contains("not-valid"));
 }
+
+#[test]
+fn wait_label_uses_declared_project_leaf_and_bounded_purpose_not_native_id() {
+    let workspace = catalog::SessionWorkspace {
+        node_ref: "private-node".into(), path: "/private/worktree".into(),
+        project_ref: Some("/private/agent-herder".into()),
+        purpose: Some("Review release\nnot a label".into()),
+    };
+    assert_eq!(wait_label(&workspace), json!({"project":"agent-herder","purpose":"Review release"}));
+    let workspace = catalog::SessionWorkspace { project_ref: Some("project-name".into()), purpose: None, ..workspace };
+    assert_eq!(wait_label(&workspace), json!({"project":"project-name"}));
+}
