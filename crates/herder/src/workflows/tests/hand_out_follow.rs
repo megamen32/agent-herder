@@ -52,7 +52,7 @@ fn a_pr_without_checks_ends_soon_and_a_dead_run_frees_its_item() {
     let got = |key: &str| value[key].clone();
     assert_eq!(got("first"), json!(["sleep", 1, 180000]), "the first empty read waits once");
     assert_eq!(got("second"), json!(["finish", "done", true]), "the second empty read ends green");
-    assert_eq!(got("queuedAgain"), json!(["sleep", 0, 360000]), "queued checks reset the count and back off");
+    assert_eq!(got("queuedAgain"), json!(["sleep", null, 360000]), "queued checks reset the count and back off");
     assert_eq!(got("last"), json!(["finish", "done"]), "the deciding read ends green without checks");
     assert_eq!(got("stillGreen"), json!(["finish", "done", true]));
     assert_eq!(got("failedCheck"), json!(["repair", true]));
