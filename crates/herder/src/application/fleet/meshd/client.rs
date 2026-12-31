@@ -110,6 +110,15 @@ impl MeshdClient {
 }
 
 impl MeshdClient {
+    /// Settings uses the daemon's identity, never the machine's mutable hostname.
+    pub async fn local_herder_address(&self) -> Option<String> {
+        let (status, body) = self
+            .exchange(wire::http_request("GET", "/v1/status", b""))
+            .await
+            .ok()?;
+        super::address::from_status(status, &body)
+    }
+
     /// The verified roster as `(name, node_id)` pairs.
     pub async fn roster(&self) -> Result<Vec<(String, String)>, MeshdFailure> {
         let (status, body) = self.exchange(wire::http_request("GET", "/v1/status", b"")).await?;
@@ -118,6 +127,9 @@ impl MeshdClient {
 
     /// Calls `tool` on the herder service of the node herder knows as `host`.
     pub async fn call_host(&self, host: &str, tool: &str, arguments: &Value) -> Result<Value, MeshdFailure> {
+        if wire::is_endpoint_id(host) {
+            return self.call(host, tool, arguments).await;
+        }
         let peer = wire::resolve_node(host, &self.roster().await?).ok_or(MeshdFailure::PeerUnknown)?;
         self.call(&peer, tool, arguments).await
     }

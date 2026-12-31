@@ -25,19 +25,23 @@ const errorText = (code: unknown) => ({
 export type ConnectionRead =
   | { kind: "connection"; connection: Connection }
   | { kind: "edge" }
-  | { kind: "public"; address: PublicAddress }
+  | { kind: "public"; address: PublicAddress; meshUrl?: string }
+  | { kind: "mesh"; meshUrl: string }
   | { kind: "error"; message: string };
 
 /** What a read of the endpoint means. OAuth handled by the edge proxy is the
  * normal setup on the public address, not a failure: tokens are not issued here. */
 export function connectionRead(ok: boolean, body: unknown): ConnectionRead {
   if (ok) {
-    const result = body as ({ mode?: unknown } & Partial<PublicAddress>) | null;
+    const result = body as ({ mode?: unknown; meshUrl?: unknown } & Partial<PublicAddress>) | null;
+    const meshUrl = typeof result?.meshUrl === "string" && /^mesh:\/\/[0-9a-f]{64}\/herder$/.test(result.meshUrl) ? result.meshUrl : undefined;
+    if (result?.mode === "mesh") return meshUrl ? { kind: "mesh", meshUrl } :
+      { kind: "error", message: errorText("managed_mcp_url_unavailable") };
     if (result?.mode === "public_oauth") {
       const { url, provider } = result;
       if (typeof url === "string" && url.startsWith("https://") &&
           provider && Object.prototype.hasOwnProperty.call(providerInfo, provider)) {
-        return { kind: "public", address: { url, provider } };
+        return { kind: "public", address: { url, provider }, ...(meshUrl ? { meshUrl } : {}) };
       }
       return { kind: "error", message: errorText("managed_mcp_url_unavailable") };
     }
@@ -59,6 +63,8 @@ export function McpConnectionSection(): React.ReactElement {
   const [unknownIssue, setUnknownIssue] = React.useState(false);
   const [edge, setEdge] = React.useState(false);
   const [publicAddress, setPublicAddress] = React.useState<PublicAddress>();
+  const [meshUrl, setMeshUrl] = React.useState<string>();
+  const [transport, setTransport] = React.useState<"https" | "mesh">("https");
   const pending = React.useRef(false);
 
   const read = React.useCallback(async (signal?: AbortSignal) => {
@@ -69,6 +75,7 @@ export function McpConnectionSection(): React.ReactElement {
     setEdge(outcome.kind === "edge");
     setConnection(outcome.kind === "connection" ? outcome.connection : undefined);
     setPublicAddress(outcome.kind === "public" ? outcome.address : undefined);
+    setMeshUrl(outcome.kind === "mesh" || outcome.kind === "public" ? outcome.meshUrl : undefined);
   }, []);
   React.useEffect(() => {
     const controller = new AbortController();
@@ -120,14 +127,30 @@ export function McpConnectionSection(): React.ReactElement {
   };
   const config = issued && connection ? JSON.stringify({ mcpServers: { "agent-herder": { url: connection.url, headers: { Authorization: `Bearer ${issued.token}` } } } }, null, 2) : "";
 
-  const address = publicAddress?.url ?? (edge ? `${window.location.origin}/mcp` : connection?.url);
-  const usesOAuth = edge || publicAddress;
+  const legacyHttps = (edge || !!meshUrl) && window.location.protocol === "https:"
+    ? `${window.location.origin}/mcp` : undefined;
+  const httpsAddress = publicAddress?.url ?? legacyHttps;
+  const showingMesh = !!meshUrl && (!httpsAddress || transport === "mesh");
+  const address = showingMesh ? meshUrl : httpsAddress ?? (edge ? `${window.location.origin}/mcp` : connection?.url);
+  const usesOAuth = edge || !!httpsAddress;
   return <section className="card" aria-label="Подключение MCP">
-    <p>Вставьте адрес в настройки MCP вашего агента. {usesOAuth ? 'Агент откроет страницу входа владельца.' : 'Токен даёт права владельца на просмотр чатов и управление ими.'}</p>
-    {publicAddress && <>
+    {meshUrl && httpsAddress && <label className="field"><span>Куда подключить</span>
+      <select value={transport} onChange={event => {
+        setTransport(event.target.value === "mesh" ? "mesh" : "https");
+        setNotice("");
+      }}>
+        <option value="https">ChatGPT, claude.ai или другой MCP-клиент (HTTPS)</option>
+        <option value="mesh">Другой пастух через meshd</option>
+      </select>
+    </label>}
+    {showingMesh
+      ? <p>Для другого пастуха в той же сети meshd, не для ChatGPT или claude.ai. Доступ определяется ключами сети. {httpsAddress ? "" : "Публичный HTTPS-адрес не настроен."}</p>
+      : <p>Вставьте адрес в настройки MCP вашего агента. {usesOAuth ? 'Агент откроет страницу входа владельца.' : 'Токен даёт права владельца на просмотр чатов и управление ими.'}</p>}
+    {!showingMesh && publicAddress && <>
       <p>{providerInfo[publicAddress.provider]}</p>
       <p>Адрес задан при запуске. Чтобы проверить, что он доступен извне, подключите его в MCP-клиенте.</p>
     </>}
+    {!showingMesh && meshUrl && legacyHttps && !publicAddress && <p>Это адрес кабинета. Доступность MCP по этому адресу зависит от настроек его прокси.</p>}
     {address && <div className="row-top">
       <label className="field"><span>Адрес MCP</span><input aria-label="Адрес MCP" readOnly value={address} /></label>
       <button className="btn" type="button" onClick={() => void copy(address, "Адрес MCP скопирован.")}>Скопировать адрес</button>
@@ -158,7 +181,7 @@ export function McpConnectionSection(): React.ReactElement {
     </>}
     {notice && <p role="status">{notice}</p>}
     {error && <p className="autopilot-error" role="alert">{error}</p>}
-    {!usesOAuth && <div className="herder-settings-actions"><button type="button" className="herder-settings-button" disabled={busy} onClick={async () => {
+    {!usesOAuth && !showingMesh && <div className="herder-settings-actions"><button type="button" className="herder-settings-button" disabled={busy} onClick={async () => {
       if (pending.current) return;
       pending.current = true; setBusy(true); setError("");
       try { await read(); } catch (reason) { setError((reason as Error).message); }

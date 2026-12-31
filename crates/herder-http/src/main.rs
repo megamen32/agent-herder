@@ -429,7 +429,9 @@ async fn serve_http<S: ServerHandler + 'static>(
     #[cfg(unix)]
     herder::application::fleet::meshd::neighbours::start(&node);
     #[cfg(unix)]
-    meshd_service::serve(server.clone(), readers.clone());
+    let mesh_service_bound = meshd_service::serve(server.clone(), readers.clone());
+    #[cfg(not(unix))]
+    let mesh_service_bound = false;
     let fleet = Arc::new(fleet_api::Fleet {
         local_host: node.clone(),
         profile: instance,
@@ -486,7 +488,10 @@ async fn serve_http<S: ServerHandler + 'static>(
             harness,
             workflow_sso.clone(),
             fleet,
-            ingress.as_ref().map(|ingress| ingress.connection.clone()),
+            operator::McpAddresses {
+                public: ingress.as_ref().map(|ingress| ingress.connection.clone()),
+                mesh_service_bound,
+            },
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,
@@ -658,4 +663,3 @@ async fn serve_http<S: ServerHandler + 'static>(
     result?;
     Ok(())
 }
-

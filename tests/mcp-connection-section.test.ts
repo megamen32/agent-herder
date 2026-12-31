@@ -18,6 +18,13 @@ describe("the MCP connection section", () => {
     expect(connectionRead(true, { mode: "public_oauth", ...address })).toEqual({ kind: "public", address });
     expect(connectionRead(true, { mode: "public_oauth", ...address, url: "http://127.0.0.1/mcp" })).toMatchObject({ kind: "error" });
   });
+  it("offers a meshd address separately from the public OAuth endpoint", () => {
+    const meshUrl = `mesh://${"a".repeat(64)}/herder`;
+    const address = { url: "https://herder.example/mcp", provider: "frp" };
+    expect(connectionRead(true, { mode: "public_oauth", ...address, meshUrl })).toEqual({ kind: "public", address, meshUrl });
+    expect(connectionRead(true, { mode: "mesh", meshUrl })).toEqual({ kind: "mesh", meshUrl });
+    expect(connectionRead(true, { mode: "mesh", meshUrl: address.url })).toMatchObject({ kind: "error" });
+  });
   it("keeps a connection and names known and unknown errors", () => {
     const connection = { url: "https://x/mcp", tokens: [] };
     expect(connectionRead(true, connection)).toEqual({ kind: "connection", connection });

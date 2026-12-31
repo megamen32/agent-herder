@@ -8,6 +8,7 @@ pub struct FleetPeerProfile {
     pub host: String,
     pub instance: String,
     pub harness: String,
+    /// HTTP(S) endpoint, or `mesh://<key>/herder` for direct meshd only.
     pub endpoint: String,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,

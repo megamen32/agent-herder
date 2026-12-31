@@ -167,11 +167,13 @@ async fn edge() -> (StatusCode, [(&'static str, &'static str); 2], Json<Value>) 
         Json(json!({"available":false,"error":"mcp_oauth_managed_at_edge"})),
     )
 }
-pub(super) fn routes(
-    home: PathBuf,
-    host: String,
-    mcp_ingress: Option<crate::public_ingress::Connection>,
-) -> Router {
+#[derive(Clone)]
+pub(crate) struct McpAddresses {
+    pub(crate) public: Option<crate::public_ingress::Connection>,
+    pub(crate) mesh_service_bound: bool,
+}
+
+pub(super) fn routes(home: PathBuf, host: String, mcp: McpAddresses) -> Router {
     Router::new()
         .route(
             "/api/settings/connections",
@@ -182,19 +184,20 @@ pub(super) fn routes(
         .route(
             "/api/mcp-connection",
             get(move || {
-                let mcp_ingress = mcp_ingress.clone();
+                let mcp = mcp.clone();
                 async move {
-                    let Some(connection) = mcp_ingress else {
+                    let mesh_url = if mcp.mesh_service_bound {
+                        local_mesh_address().await
+                    } else {
+                        None
+                    };
+                    let Some(body) = mcp_connection_body(mcp.public.as_ref(), mesh_url.as_deref()) else {
                         return edge().await;
                     };
                     (
                         StatusCode::OK,
                         [("cache-control", "no-store, private"), ("pragma", "no-cache")],
-                        Json(json!({
-                            "mode": "public_oauth",
-                            "url": connection.url,
-                            "provider": connection.provider,
-                        })),
+                        Json(body),
                     )
                 }
             })
@@ -203,8 +206,66 @@ pub(super) fn routes(
         .with_state((home, host))
 }
 
+async fn local_mesh_address() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let client = herder::application::fleet::meshd::MeshdClient::from_env()?;
+        // A slow local daemon must not hold up the configured public URL.
+        tokio::time::timeout(std::time::Duration::from_secs(1), client.local_herder_address())
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn mcp_connection_body(
+    public: Option<&crate::public_ingress::Connection>,
+    mesh_url: Option<&str>,
+) -> Option<Value> {
+    match (public, mesh_url) {
+        (Some(public), mesh_url) => {
+            let mut body = json!({"mode":"public_oauth","url":public.url,"provider":public.provider});
+            if let Some(mesh_url) = mesh_url {
+                body["meshUrl"] = json!(mesh_url);
+            }
+            Some(body)
+        }
+        (None, Some(mesh_url)) => Some(json!({"mode":"mesh","meshUrl":mesh_url})),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn addresses_do_not_imply_a_public_url_for_a_mesh_only_herder() {
+        use super::{json, mcp_connection_body};
+        use crate::public_ingress::{Connection, Provider};
+
+        let public = Connection {
+            provider: Provider::Frp,
+            url: "https://herder.example/mcp".into(),
+        };
+        let mesh = format!("mesh://{}/herder", "a".repeat(64));
+        assert_eq!(mcp_connection_body(None, None), None);
+        assert_eq!(
+            mcp_connection_body(None, Some(&mesh)),
+            Some(json!({"mode":"mesh","meshUrl":mesh}))
+        );
+        assert_eq!(
+            mcp_connection_body(Some(&public), None),
+            Some(json!({"mode":"public_oauth","url":public.url,"provider":"frp"}))
+        );
+        assert_eq!(
+            mcp_connection_body(Some(&public), Some(&mesh)),
+            Some(json!({"mode":"public_oauth","url":public.url,"provider":"frp","meshUrl":mesh}))
+        );
+    }
+
     /// Pins the `/api/mcp-connection` answer that the web UI's settings
     /// section reads (`tests/mcp-connection-section.test.ts`).
     #[tokio::test]

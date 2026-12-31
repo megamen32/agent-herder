@@ -129,16 +129,16 @@ fn compose(
 
 /// Makes this owner reachable by its meshd roster key: meshd maps
 /// `[services] herder = <socket>` to `AGENT_HERDER_MESHD_SERVICE_SOCKET`.
-pub(crate) fn serve(native: Primary, readers: crate::preflight::Readers) {
+pub(crate) fn serve(native: Primary, readers: crate::preflight::Readers) -> bool {
     let Some(path) = std::env::var_os("AGENT_HERDER_MESHD_SERVICE_SOCKET").map(PathBuf::from)
     else {
-        return;
+        return false;
     };
     let listener = match service::bind(&path) {
         Ok(listener) => listener,
         Err(error) => {
             herder::qlog!("[agent-herder] warning: meshd service socket {} unavailable ({error}); peers fall back to their explicit routes", path.display());
-            return;
+            return false;
         }
     };
     let allowed = wire::parse_allowed(
@@ -152,6 +152,7 @@ pub(crate) fn serve(native: Primary, readers: crate::preflight::Readers) {
         path.display()
     );
     tokio::spawn(service::serve(listener, allowed, dispatch));
+    true
 }
 
 fn panel(native: Primary) -> service::Dispatch {

@@ -1,5 +1,6 @@
 //! herder ↔ herder calls carried by the host's meshd (mesh-core, iroh): peers
 //! are addressed by their roster key, not by IP, SSH or a hub URL.
+pub mod address;
 #[cfg(unix)]
 pub mod client;
 #[cfg(unix)]
