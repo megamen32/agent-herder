@@ -21,7 +21,7 @@ pub(crate) fn declarations(name: &str) -> Value {
         "claude" => json!({"cloudParentHost":"claude-web"}),
         "chatgpt" => {
             json!({"singleTurn":true,"idleSessionCosts":true,"oneContinueInARow":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
-            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove","enable"]}})
+            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove","enable"]}}})
         }
         "zai" => json!({"preclickDiagnostics":true}),
         _ => json!({}),
