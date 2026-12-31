@@ -289,6 +289,20 @@ function placeWaits(boxes, high, width, across, gap = 12) {
     height: Math.max(...[...bounds.values()].map(b => b.y + b.height)), bounds };
 }
 /* pure:end */
+/* Replace the snapshot even on a refusal: never display old waits as live. */
+async function readCallbacks(got, call) {
+  try {
+    const { failed, data } = await call("session_list", {scope: "callback_waits"});
+    if (failed || data?.scope !== "authorized_callback_waits" || !Array.isArray(data.sessions)) throw new Error("callback: недоступно");
+    got.callbacks = data.sessions;
+    got.externalWaits = arr(data.external_waits);
+    got.callbacksComplete = data.complete === true && !data.next_cursor && Array.isArray(data.external_waits);
+  } catch {
+    got.callbacks = [];
+    got.externalWaits = [];
+    got.callbacksComplete = false;
+  }
+}
 /* Сохраняем выбор при обновлении доски, но не переносим его в другую доску. */
 const waitSelection = new WeakMap();
 function drawWaits(box, map, { el, mark, opened, phone, answer }) {

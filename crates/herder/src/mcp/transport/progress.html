@@ -711,20 +711,6 @@ async function read(name, tool, input, take) {
     if (tool === "goal_list") { got.questions = []; got.resources = []; got.resourcesComplete = false; }
   }
 }
-/* Replace the snapshot even on a refusal: never display old waits as live. */
-async function readCallbacks() {
-  try {
-    const { failed, data } = await call("session_list", {scope: "callback_waits"});
-    if (failed || data?.scope !== "authorized_callback_waits" || !Array.isArray(data.sessions)) throw new Error("callback: недоступно");
-    got.callbacks = data.sessions;
-    got.externalWaits = arr(data.external_waits);
-    got.callbacksComplete = data.complete === true && !data.next_cursor && Array.isArray(data.external_waits);
-  } catch {
-    got.callbacks = [];
-    got.externalWaits = [];
-    got.callbacksComplete = false;
-  }
-}
 async function findHosts() {
   try {
     const { data } = await call("workflow_runs", { state: "waiting", limit: 1 });
@@ -759,7 +745,7 @@ async function refresh() {
     await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
     if (waits) {
       await runs("merges", 1, { name: "merge-green", state: "completed" });
-      await readCallbacks();
+      await readCallbacks(got, call);
     }
   };
   const show = () => {
