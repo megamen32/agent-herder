@@ -1,0 +1,133 @@
+// Run from the checkout root with Playwright on NODE_PATH. Fixtures only.
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { mkdtemp, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { test } = require('node:test');
+
+const measured = { root: '/', hours_ago: 6, unreadable_folders: 0, free_bytes: 192 * 2 ** 30 };
+const item = (path, gib, idle_days, dir) => ({ path, gib, idle_days, dir });
+const rootChildren = [
+  item('/workspace', 104, 0, true), item('/target', 58, 12, true),
+  item('/family-video.mp4', 42, 30, false), item('/.cache', 38, 4, true),
+  item('/backup.tar', 27, 21, false), item('/worktrees', 21, 2, true),
+];
+const folders = {
+  '/': { path: '/', gib: 320, children: rootChildren, other_gib: 30 },
+  '/workspace': { path: '/workspace', gib: 104, children: [item('/workspace/photos', 98, 1, true)], other_gib: 6 },
+};
+
+test('disks: real navigation, list and map, and an unavailable host', async () => {
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'disk-page-browser-'));
+  let browser, server;
+  try {
+    server = await (await import('vite')).createServer({
+      configFile: 'vite.config.ts', cacheDir, server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
+      // The unbundled dev entry imports the server-only digest via a shared type module.
+      // Production tree-shakes it. The disk screen must never call the fixture.
+      plugins: [{
+        name: 'disk-browser-fixture', enforce: 'pre',
+        resolveId: id => id === 'node:crypto' ? '\0disk-fixture-crypto' : null,
+        load: id => id === '\0disk-fixture-crypto'
+          ? 'export const createHash = () => { throw new Error("Unexpected server digest in the browser") }'
+          : null,
+      }],
+    });
+    await server.listen();
+    browser = await chromium.launch({ executablePath: process.env.CHROME });
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      for (const theme of ['dark', 'light']) {
+        const page = await browser.newPage({ viewport: { width, height } });
+        await page.addInitScript(theme => localStorage.setItem('agent-herder.theme', theme), theme);
+        page.setDefaultTimeout(9500);
+        const requests = [], writes = [];
+        let kept = false;
+        const proposal = { host: 'server-100', path: '/target',
+          reason: 'Эта сборка осталась от старой версии.', advice: 'Проверьте, нужна ли она для отката.' };
+        await page.route('**/api/**', route => {
+          const req = route.request(), url = new URL(req.url());
+          if (url.pathname === '/api/disks/review') {
+            if (req.method() === 'PUT') {
+              const address = req.postDataJSON();
+              writes.push(address);
+              assert.deepEqual(address, { host: 'server-100', path: '/target' });
+              kept = true;
+              return route.fulfill({ json: { kept: address } });
+            }
+            return route.fulfill({ json: { proposals: kept || url.searchParams.get('host') !== 'server-100' ? [] : [proposal] } });
+          }
+          if (url.pathname !== '/api/disks') return route.fulfill({ status: 404, json: { error: 'not_in_fixture' } });
+          const host = url.searchParams.get('host'), folder = url.searchParams.get('path');
+          requests.push([req.method(), host, folder]);
+          if (host === 'mac-mini') return route.fulfill({ status: 503, json: { error: 'disk_snapshot_unavailable' } });
+          assert.equal(host, 'server-100');
+          if (folder) return route.fulfill({ json: { host, measured, folder: folders[folder] } });
+          return route.fulfill({ json: { host, disks: [{ measured, rubbish: { groups: [
+            { kind: 'archive', items: [rootChildren[4]] },
+            { kind: 'build_output', items: [rootChildren[1]] },
+          ] } }] } });
+        });
+
+        const faults = [];
+        page.on('pageerror', error => faults.push(String(error)));
+        page.on('console', message => { if (message.type() === 'error') faults.push(message.text()); });
+        page.on('response', response => { if (response.status() >= 500) faults.push(`${response.status()} ${response.url()}`); });
+        const navigation = await page.goto(new URL('/disks', server.resolvedUrls.local[0]).href);
+        assert.equal(navigation.status(), 200);
+        await page.getByRole('heading', { name: 'Диски', exact: true }).waitFor().catch(async error => {
+          throw new Error(`${error.message}\n${faults.join('\n')}\n${(await page.locator('body').innerText()).slice(0, 1000)}`);
+        });
+        const list = page.getByRole('region', { name: 'Содержимое папки' });
+        const map = page.getByRole('region', { name: 'Карта размеров' });
+        const row = list.getByRole('button', { name: /workspace/ });
+        const tile = map.getByRole('button', { name: /workspace/ });
+        await row.waitFor().catch(async error => {
+          throw new Error(`${error.message}\n${faults.join('\n')}\n${JSON.stringify(requests)}\n${(await page.locator('body').innerText()).slice(0, 1700)}`);
+        });
+        assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        assert.match(await page.getByText('Свободно', { exact: true }).locator('..').innerText(), /192/);
+        if (width === 390) assert.ok((await list.boundingBox()).y < (await map.boundingBox()).y);
+        await map.getByRole('button', { name: /target/ }).click();
+        assert.equal(await list.getByRole('button', { name: /target/ }).getAttribute('aria-pressed'), 'true');
+        await row.click();
+        assert.equal(await tile.getAttribute('aria-pressed'), 'true');
+        // Resize evidence uses only this fixture. Do not copy real host paths into a PR.
+        if (process.env.DISK_PICTURES) {
+          await page.evaluate(() => document.querySelector('.page-disks').scrollTo(0, 0));
+          await page.screenshot({ path: path.join(process.env.DISK_PICTURES, `${width}-${theme}.png`) });
+          if (width === 390) {
+            await map.evaluate(element => element.scrollIntoView({ block: 'center' }));
+            await page.screenshot({ path: path.join(process.env.DISK_PICTURES, `390-map-${theme}.png`) });
+          }
+        }
+        await row.press('ArrowRight');
+        await list.getByRole('button', { name: /photos/ }).waitFor();
+        await list.getByRole('button', { name: /photos/ }).press('ArrowLeft');
+        await row.waitFor();
+        await page.getByLabel('Машина').selectOption('mac-mini');
+        await page.getByText('Снимок этой машины пока недоступен.').waitFor();
+        assert.equal(await list.count(), 0);
+        await page.getByLabel('Машина').selectOption('server-100');
+        await row.waitFor();
+        assert.ok(requests.some(r => r[2] === '/workspace'));
+        assert.ok(requests.every(r => r[0] === 'GET'));
+        const review = page.getByRole('region', { name: 'Предложения агентов' });
+        await review.getByText(proposal.reason).waitFor();
+        await review.getByText(proposal.advice).waitFor();
+        await review.getByRole('button', { name: 'Оставить' }).click();
+        await review.getByText('Папка или файл оставлены.').waitFor();
+        assert.deepEqual(writes, [{ host: 'server-100', path: '/target' }]);
+        await page.reload();
+        await review.getByText('Нет новых предложений.').waitFor();
+        assert.equal(await review.getByText(proposal.reason).count(), 0);
+        await page.close();
+      }
+    }
+  } finally {
+    await browser?.close();
+    await server?.close();
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+});
