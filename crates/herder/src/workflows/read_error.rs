@@ -10,8 +10,17 @@ pub struct NativeQuestion {
     pub question: ChildQuestion,
 }
 
+/// Identity of a successful answer to the bound OpenCode prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OpenCodeAnswerModel {
+    pub model: String,
+    pub completed_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AskObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_answer_model: Option<OpenCodeAnswerModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_question: Option<NativeQuestion>,
     pub activity: Option<String>,
@@ -169,6 +178,7 @@ impl From<crate::adapters::codex::read::CodexReadError> for WorkflowReadError {
 impl Default for AskObservation {
     fn default() -> Self {
         Self {
+            opencode_answer_model: None,
             native_question: None,
             activity: None,
             last_assistant: None,

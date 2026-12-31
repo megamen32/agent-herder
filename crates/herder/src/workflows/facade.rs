@@ -30,6 +30,8 @@ declare function mcp(target: string, tool: string, args: unknown, options?: CutO
 interface CutOptions { onCut?: "repeat" | "throw" }
 /** Native local process execution, enabled only by trusted owner policy. No implicit shell. */
 interface ExecOptions {
+  /** Retry once if the original command was cut and its result is lost. For safe-to-repeat commands only. */
+  onCut?: "repeat";
   argv: string[];
   cwd?: string;
   stdin?: string;

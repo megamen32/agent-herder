@@ -5,6 +5,7 @@ pub(super) fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
         MessageWire::User { id, time, text } => Some(OpenCodeMessage {
             id,
             parent_id: None,
+            model: None,
             role: "user".into(),
             text,
             created: time.created,
@@ -20,6 +21,7 @@ pub(super) fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             parent_id,
             time,
             content,
+            model,
             finish,
             error,
         } => {
@@ -46,6 +48,7 @@ pub(super) fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             Some(OpenCodeMessage {
                 id,
                 parent_id,
+                model: model.and_then(SessionModelWire::qualified_id),
                 role: "assistant".into(),
                 text,
                 created: time.created,
