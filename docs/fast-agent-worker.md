@@ -32,7 +32,20 @@ For a different home, set `FAST_AGENT_HOME` on the job-cost reader as well. Use 
 }}
 ```
 
-`session_create` selects the model (default: Astra low). `deliver_message` returns admission; follow status and messages for completion. The detached helper writes receipts and usage under `herder-workers/<Herder ID>` and resumes only the verified native session under `sessions/<FastAgent ID>`. Reuse the input ID to check admission. After an interruption of the helper or a kill of the CLI, Herder waits until both are gone. A cut first turn fails without replay because the native ID is unconfirmed. Later turns can continue once under the same receipt and native ID. If the outcome is unknown, inspect history before issuing a fresh instruction. Quota failures allow hand-out fallback.
+`session_create` selects the model (default: Astra low). `deliver_message` returns
+admission; follow status and messages for completion. The detached helper writes
+receipts and usage under `herder-workers/<Herder ID>`. It connects a new native
+session as soon as `sessions/<FastAgent ID>/session.json` and FastAgent's local
+ownership record identify it, without waiting for the end-of-turn trajectory.
+
+A restart does not replace a living CLI. After both the helper and the CLI are
+gone, Herder keeps the original turn and receipt, resumes the verified session
+when possible, or starts a new session in the same worktree with the original
+task and instructions to inspect existing work and delivery receipts first. The
+turn stays running during recovery and fails only after two unsuccessful
+recovery attempts. Explicit stops and provider quota refusals still take their
+normal paths. Reuse the input ID to check admission rather than delivering the
+task again.
 
 On Linux, a detached helper owns one turn. Before publishing a stop or a completed result, it kills and reaps that turn's local CLI descendants, including commands that started their own process group or session. This cleanup does not stop jobs submitted to an external service or cover a `SIGKILL` of the helper itself.
 

@@ -15,11 +15,11 @@ pub(super) mod turn;
 pub(super) mod registry;
 mod private_stdio;
 mod recovery;
+pub(in crate::adapters) use recovery::recovery_attempts;
 use recovery::{follow, follow_dir, mark_unknown, reconcile, snapshot};
 use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
-pub(in crate::adapters) use turn::{Outcome, ended, prompt, record_process, supervise};
-type ResumeError = fn(&Value) -> Option<&'static str>;
+pub(in crate::adapters) use turn::{Outcome, ended, record_process, supervise};
 /// What differs between the command line workers that share this runner.
 pub(in crate::adapters) struct Driver {
     pub harness: &'static str,
@@ -28,8 +28,8 @@ pub(in crate::adapters) struct Driver {
     pub default_model: &'static str,
     /// Characters of a model name besides letters and digits.
     pub punctuation: &'static [u8],
-    /// Why a cut turn must not be resumed, if so.
-    pub resume_error: ResumeError,
+    /// Number of recovery launches before an interrupted turn is failed.
+    pub recovery_limit: Option<u64>,
     /// Run one turn: session folder, its row, permission mode, question channel.
     pub execute: fn(&Path, &mut Value, &str, Option<super::owner_ipc::ChildChannel>) -> io::Result<Outcome>,
 }
@@ -38,7 +38,7 @@ const CLAUDE: Driver = Driver {
     home: "CLAUDE_CONFIG_DIR",
     default_model: "sonnet",
     punctuation: b"._-:",
-    resume_error: |_| None,
+    recovery_limit: None,
     execute: turn::execute,
 };
 
@@ -71,7 +71,7 @@ fn read(dir: &Path) -> io::Result<Value> {
     // Whole file at once: serde_json reads an unbuffered File byte by byte.
     Ok(serde_json::from_slice(&fs::read(dir.join("session"))?)?)
 }
-fn atomic(path: &Path, value: &Value) -> io::Result<()> {
+pub(in crate::adapters) fn atomic(path: &Path, value: &Value) -> io::Result<()> {
     let tmp = path.with_extension(uuid()?);
     let mut file = File::create_new(&tmp)?;
     serde_json::to_writer(&mut file, value)?;
@@ -141,9 +141,9 @@ fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super
     if let Some(launch)=question_owner.as_ref(){
         profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate","cancelByInput",
             super::private_questions::CAPABILITY,super::private_questions::PRIVATE_CAPABILITY]);
-        let (dir,owner,resume_error)=(root.clone(),launch.clone(),driver.resume_error);
+        let (dir,owner,recovery_limit)=(root.clone(),launch.clone(),driver.recovery_limit);
         let watch=move|registry:std::sync::Arc<registry::Registry>,active:std::sync::Arc<std::sync::atomic::AtomicBool>|
-            follow(&dir,move|dir|snapshot(resume_error,dir,Some(&owner),
+            follow(&dir,move|dir|snapshot(recovery_limit,dir,Some(&owner),
                 active.load(std::sync::atomic::Ordering::Acquire).then_some(&*registry)));
         return private_stdio::serve(&profile,launch,output,watch,|call,registry| {
             invoke(driver,&root,call,Some(launch),registry).map_err(|_|Fault{
@@ -151,8 +151,8 @@ fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super
         });
     }
     profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate","cancelByInput"]);
-    let resume_error=driver.resume_error;
-    follow(&root,move|dir|snapshot(resume_error,dir,None,None));
+    let recovery_limit=driver.recovery_limit;
+    follow(&root,move|dir|snapshot(recovery_limit,dir,None,None));
     stdio::serve(&profile,io::stdin().lock(),output,|call|{
         invoke(driver,&root,call,None,None).map_err(|_|Fault{
             code:-32000,message:"Worker state unavailable",data:None})
@@ -212,7 +212,7 @@ fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::
             for entry in fs::read_dir(root)? {
                 let entry = entry?;
                 if valid_id(&entry.file_name().to_string_lossy()) {
-                    let Ok(row) = snapshot(driver.resume_error,&entry.path(),question_owner,registry) else {
+                    let Ok(row) = snapshot(driver.recovery_limit,&entry.path(),question_owner,registry) else {
                         continue;
                     };
                     if opts["cwd"].is_null() || row["info"]["cwd"] == opts["cwd"] {
@@ -235,7 +235,7 @@ fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::
     let mut row = if matches!(call.method(), "stopSession" | "cancelTurn") {
         read(&dir)?
     } else {
-        snapshot(driver.resume_error,&dir,question_owner,registry)?
+        snapshot(driver.recovery_limit,&dir,question_owner,registry)?
     };
     match call.method() {
         "getSession" => Ok(row["info"].take()),
@@ -297,7 +297,7 @@ fn send_with(
     let guard = lock(dir)?;
     let mut acquired = guard.try_lock().is_ok();
     let mut row = if acquired {
-        reconcile(driver.resume_error,dir,&guard,question_owner,registry)?
+        reconcile(driver.recovery_limit,dir,&guard,question_owner,registry)?
     } else {
         read(dir)?
     };
@@ -313,7 +313,7 @@ fn send_with(
             thread::sleep(LOCK_RETRY_STEP);
             if guard.try_lock().is_ok() {
                 acquired = true;
-                row = reconcile(driver.resume_error,dir,&guard,question_owner,registry)?;
+                row = reconcile(driver.recovery_limit,dir,&guard,question_owner,registry)?;
                 break;
             }
         }
@@ -363,6 +363,7 @@ fn send_with(
     row["resumedAt"] = Value::Null;
     row["resumedFrames"] = Value::Null;
     row["resumedDeaths"] = json!(0);
+    row["recoveryAttempts"] = json!(0);
     row["deadSince"] = Value::Null;
     row["process"] = Value::Null;
     // Only compare this inert binding with a fresh, protected launch after

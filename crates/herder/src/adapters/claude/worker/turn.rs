@@ -103,7 +103,7 @@ pub(in crate::adapters) enum Outcome {
     /// The provider refused the account (401/403): retrying the same key repeats it.
     Auth(String),
     Stopped,
-    /// Killed from outside before a result: the runner resumes the turn once.
+    /// Killed from outside before a result: the runner decides whether to resume the turn.
     Cut,
 }
 
@@ -279,7 +279,7 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
 }
 
 /// The words the CLI gets: the message, or a nudge when a real conversation continues.
-pub(in crate::adapters) fn prompt(row: &Value, fresh: bool) -> &str {
+fn prompt(row: &Value, fresh: bool) -> &str {
     if row["resumed"] == true && !fresh {
         "Your turn was cut off by a Herder restart. Continue where you left off."
     } else {
@@ -288,11 +288,10 @@ pub(in crate::adapters) fn prompt(row: &Value, fresh: bool) -> &str {
 }
 
 /// Record the CLI before giving it work: the helper can die first.
-pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut std::process::Child) -> io::Result<()> {
-    let mut running = row.clone();
+pub(in crate::adapters) fn record_process(dir: &Path, row: &mut Value, child: &mut std::process::Child) -> io::Result<()> {
     let observed=crate::process::capture_process(child.id(),"local").and_then(|identity|{
-        running["process"]=json!(identity);
-        atomic(&dir.join("session"),&running)
+        row["process"]=json!(identity);
+        atomic(&dir.join("session"),row)
     });
     if observed.is_err() {
         crate::process::durable_turn::finish(child)?;
@@ -300,17 +299,26 @@ pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut s
     observed
 }
 
-/// Wait for the end or a stop, then clean up before publishing the turn result.
-pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Path) -> io::Result<std::process::ExitStatus> {
+/// Wait for the end or a stop, then take the CLI's whole process group down.
+pub(in crate::adapters) fn supervise(
+    child: &mut std::process::Child,
+    stop: &Path,
+    mut poll: impl FnMut(bool),
+) -> io::Result<std::process::ExitStatus> {
     let observed = loop {
         if stop.exists() {
             break Ok(());
         }
-        match crate::process::child_exited_without_reap(child.id()) {
-            Ok(false) => thread::sleep(Duration::from_millis(50)),
-            Ok(true) => break Ok(()),
+        let exited = match crate::process::child_exited_without_reap(child.id()) {
+            Ok(exited) => exited,
             Err(error) => break Err(error),
+        };
+        // Before reaping: even an exited child's PID still belongs to this turn.
+        poll(exited);
+        if exited {
+            break Ok(());
         }
+        thread::sleep(Duration::from_millis(50));
     };
     let status = crate::process::durable_turn::finish(child)?;
     observed?;
@@ -401,9 +409,10 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    let id = id.to_owned();
     record_process(dir, row, &mut child)?;
     let stdout = child.stdout.take().unwrap();
-    let session = id.to_owned();
+    let session = id;
     let usage = dir.join("usage.jsonl");
     let prompt = prompt(row, fresh).to_owned();
     if let Some(owner) = owner {
@@ -438,7 +447,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    let status = supervise(&mut child, &stop)?;
+    let status = supervise(&mut child, &stop, |_| {})?;
     // A detached descendant may still hold the pipe after a crash.
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
