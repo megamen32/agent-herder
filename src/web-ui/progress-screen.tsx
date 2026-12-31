@@ -13,6 +13,7 @@ export type BoardMessage = { jsonrpc?: unknown; id?: number; method?: unknown; p
 export type BoardStep =
   | { kind: "reply"; id: number; result: unknown }
   | { kind: "refuse"; id: number; message: string }
+  | { kind: "filters"; hidden: string[] }
   | { kind: "call"; id: number; url: string; init: RequestInit }
   | { kind: "open"; id: number; url: string }
   | { kind: "height"; height: number }
@@ -50,6 +51,10 @@ export function boardStep(message: BoardMessage, context: ReturnType<typeof boar
     return Number.isFinite(height) && height > 0 ? { kind: "height", height: Math.ceil(height) } : { kind: "none" };
   }
   if (method === "herder/plan") return { kind: "plan", topic: String(params.topic ?? ""), view: String(params.view ?? ""), waits: params.waits === true };
+  if (id === undefined || typeof method !== "string") return { kind: "none" };
+  if (method === "herder/progress-filters" && Array.isArray(params.hidden)) {
+    return { kind: "filters", hidden: params.hidden.filter((value): value is string => typeof value === "string") };
+  }
   if (id === undefined || typeof method !== "string") return { kind: "none" };
   if (method === "ui/initialize") return { kind: "reply", id, result: {
     protocolVersion: params.protocolVersion, hostInfo: { name: "agent-herder", version: "1.0.0" },
@@ -137,13 +142,20 @@ export function ProgressBoard({cache,scope}:{cache?:SessionViewCache;scope?:stri
         // Рамка доски без своего хранилища: вид плана помнит страница.
         try { localStorage.setItem("herder-plan-view", step.view); } catch { /* запомнится до перезагрузки */ }
       }
+      if (step.kind === "filters") {
+        try { localStorage.setItem("herder-progress-hidden-states", JSON.stringify(step.hidden)); } catch { /* выбор действует до перезагрузки */ }
+      }
       if (step.kind === "reply") {
         setReady(true);
         send({ id: step.id, result: step.result });
         const asked = new URLSearchParams(window.location.search), topic = asked.get("plan");
         let view: string | null = asked.get("view");
-        try { view ??= localStorage.getItem("herder-plan-view"); } catch { /* вид по ширине экрана */ }
-        if (topic || view) send({ method: "ui/notifications/tool-input", params: { arguments: { topic, view } } });
+        let hidden: string | null = null;
+        try {
+          view ??= localStorage.getItem("herder-plan-view");
+          hidden = localStorage.getItem("herder-progress-hidden-states");
+        } catch { /* вид по ширине экрана */ }
+        if (topic || view || hidden) send({ method: "ui/notifications/tool-input", params: { arguments: { topic, view, hidden } } });
       }
       if (step.kind === "refuse") refuse(step.id, step.message);
       if (step.kind === "open") { window.open(step.url, "_blank", "noopener"); send({ id: step.id, result: {} }); }

@@ -46,7 +46,7 @@ function waitItems(tasks, going, lost, now) {
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
     const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
     const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
-    return { key, id: t.id, topic: t.topic, title: t.title || short(titleOf(t)) || "Дело без названия", note: firstLine(t.note),
+    return { key, id: t.id, topic: t.topic, title: titleOf(t) || "Дело без названия", detail: itemLabel(t).detail, filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
       kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
       said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
       still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
@@ -121,7 +121,7 @@ function waitMap(items, project) {
   const drawn = new Set(clusters.flatMap(c => c.boxes.flatMap(b => b.items.map(i => i.key))));
   return { asks: items.filter(i => i.kind === "ask" && mine(i)), chains,
     big: clusters.filter(wide), few: clusters.filter(c => !wide(c)),
-    stuck: items.filter(i => i.kind === "stuck" && mine(i) && !drawn.has(i.key)),
+    stuck: items.filter(i => (i.kind === "stuck" || i.problem) && mine(i) && !drawn.has(i.key)),
     waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : b.items.filter(i => i.loop).length), 0), 0) };
 }
 /* За выбранным делом идём только по стрелкам, перед ним — только против. */
@@ -136,6 +136,16 @@ function waitWay(boxes, id) {
     for (const k of seen) way.add(k);
   }
   return way;
+}
+/* Убрали связь — оставляем видимого соседа отдельной карточкой. */
+function filteredWaitMap(items, project, hidden) {
+  const members = m => [...new Map([...m.asks, ...m.stuck, ...[...m.big, ...m.few]
+    .flatMap(c => c.boxes.flatMap(b => b.items))].map(i => [i.key, i])).values()];
+  const canonical = items.map(i => ({ ...i, kind: i.filterKind || i.kind, problem: i.kind === "stuck" }));
+  const original = waitMap(canonical, project), visible = members(original).filter(i => !hidden.has(i.kind));
+  if (visible.length === members(original).length) return { ...original, loose: [] };
+  const map = waitMap(visible, project), drawn = new Set(members(map).map(i => i.key));
+  return { ...map, loose: visible.filter(i => !drawn.has(i.key) && i.key !== CHECKS) };
 }
 /* Место каждой карточки: столбец за столбцом, соседи по линии рядом, без наложений. */
 function placeWaits(boxes, high, width, across, gap = 12) {
@@ -185,7 +195,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer, settings }) {
         part.append(button);
       } else part.append(el("p", "", i.title));
     }
-    [i.topic && [i.topic, i.who && (i.kind === "active" ? "делает " : "за ") + i.who].filter(Boolean).join(" · "), i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    [i.topic && [i.topic, i.who && (i.kind === "active" ? "делает " : "за ") + i.who].filter(Boolean).join(" · "), i.question, i.until && "Пока не: " + i.until, i.note, i.detail].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
     if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
     return part;
   };
@@ -224,8 +234,8 @@ function drawWaits(box, map, { el, mark, opened, phone, answer, settings }) {
     box.append(el("h2", "", title), grid);
   };
   const { chains } = map;
-  const seen = new Set([...map.asks, ...map.stuck, ...chains.flatMap(c => c.boxes.flatMap(b => b.items))].map(i => i.kind));
-  const key = el("div", "legend");
+  const seen = new Set([...map.asks, ...map.stuck, ...(map.loose || []), ...chains.flatMap(c => c.boxes.flatMap(b => b.items))].map(i => i.kind));
+  const key = el("div", "map-key legend");
   Object.entries(WORDS).filter(([kind]) => seen.has(kind)).forEach(([kind, word]) => {
     const s = el("span"); s.append(mark(kind), kind === "open" ? "ждёт" : word); key.append(s);
   });
@@ -233,6 +243,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer, settings }) {
   cards("Ждут вас", map.asks);
   if (!chains.length) {
     cards("Встали", map.stuck);
+    cards("Без видимых связей", map.loose || []);
     if (!seen.size) box.append(el("p", "dim", "Никто никого не ждёт."));
     return () => {};
   }
@@ -247,6 +258,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer, settings }) {
   if (phone) box.append(el("p", "wait-direction", "Длинную цепочку можно прокрутить вправо."));
   box.append(outer);
   cards("Встали", map.stuck);
+  cards("Без видимых связей", map.loose || []);
   const saved = waitSelection.get(opened);
   let chain = chains.find(c => c.holder.id === saved?.chain) || chains[0];
   let focus = chain.boxes.some(b => b.id === saved?.focus) ? saved.focus : null;

@@ -26,7 +26,7 @@ const paint = context => {
   }
 };
 const HEARD = {
-  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); waits = p.arguments?.view === "waits"; if (!waits) chosenView = String(p.arguments?.view || chosenView); draw(); if (waits) refresh(); },
+  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); waits = p.arguments?.view === "waits"; if (typeof p.arguments?.hidden === "string") hidden = readHidden(p.arguments.hidden); if (!waits) chosenView = String(p.arguments?.view || chosenView); draw(); if (waits) refresh(); },
   "ui/notifications/host-context-changed": paint,
 };
 window.addEventListener("message", event => {
@@ -65,7 +65,7 @@ const line = (r, right) => {
   const face = settingsFace(r, r.title || (r.plain ? r.what || "Дело без названия" : r.id || r.name));
   top.append(face, el("span", "dim", r.title && !r.plain ? [right, r.id].filter(Boolean).join(" · ") : right));
   li.append(top);
-  if (r.what && !r.plain) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
+  if (r.detail && !r.plain) { const d = el("details", "item-detail"); d.append(el("summary", "", "Подробнее"), el("p", "what", r.detail)); li.append(d); }
   if (r.serves && !r.plain) li.append(el("p", "dim", "Для: " + r.serves));
   return li;
 };
@@ -163,7 +163,7 @@ const sayTo = n => {
 const mark = (kind, more = "") => { const m = el("span", "mark k-" + kind + more); m.setAttribute("aria-hidden", "true"); return m; };
 const gaugeOf = g => {
   const box = el("div", "gauge"), ends = el("div", "ends"), now = el("span");
-  if (g.what) { const w = el("div", "what two", g.what); w.title = g.what; box.append(w); }
+  if (g.what) { const w = el("div", "what", g.what); w.title = g.what; box.append(w); }
   if (g.at !== null) { const bar = el("div", "bar"), done = el("i"); bar.style.setProperty("--at", g.at * 100 + "%"); done.style.width = g.at * 100 + "%"; bar.append(done); box.append(bar); }
   now.append("сейчас ", el("b", "", g.now || g.start || "не считали"));
   /* Полоска идёт от начала к цели, поэтому начало подписано. */
@@ -179,8 +179,10 @@ const toggles = (button, key, apply) => {
 };
 /* Узел цели или направления: картинка сразу, слова по нажатию. */
 const knot = (n, cls, onOpen = () => {}) => {
-  const box = el("div", "knot k-" + n.kind + cls), face = el("button", "face"), more = el("div", "more"), { did, rest } = dotsOf(n);
-  face.append(mark(n.kind), el("b", "", n.title), el("span", "sr", n.status));
+  const box = el("div", "knot" + (n.context ? "" : " k-" + n.kind) + cls), face = el("button", "face"), more = el("div", "more"), { did, rest } = dotsOf(n);
+  if (!n.context) face.append(mark(n.kind));
+  face.append(el("b", "", n.title || n.id));
+  if (!n.context) face.append(el("span", "sr", n.status));
   box.append(face);
   if (n.gauge) box.append(gaugeOf(n.gauge));
   if (cls !== " goal" && did + rest.length) {
@@ -189,7 +191,8 @@ const knot = (n, cls, onOpen = () => {}) => {
     if (did > 24) dots.append(el("span", "dim did", "+" + (did - 24)));
     rest.forEach(kind => dots.append(mark(kind, " rest"))); box.append(dots);
   }
-  [n.status[0].toUpperCase() + n.status.slice(1) + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => more.append(el("p", "what", text)));
+  [!n.context && n.status + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note, n.detail].filter(Boolean)
+    .forEach(text => more.append(el("p", "what detail", text)));
   more.append(sayTo(n)); box.append(more);
   if (home && !n.branch) {
     bindSettings(face, n);
@@ -204,8 +207,11 @@ const SHOWN = 6;
 const twigs = (key, kids) => {
   const ul = el("ul", "twigs"), rest = [];
   kids.forEach((k, i) => {
-    const li = el("li"), face = el("button", "leaf"), note = el("p", "what", k.status + (k.note ? ". " + k.note : ""));
-    face.append(mark(k.kind), el("span", "", k.title), el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
+    const li = el("li"), face = el("button", "leaf"), note = el("div", "more");
+    if (!k.context) face.append(mark(k.kind));
+    face.append(el("span", "", k.title || k.id));
+    if (!k.context) face.append(el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
+    [!k.context && k.status, k.measure, k.note, k.detail].filter(Boolean).forEach(text => note.append(el("p", "what detail", text)));
     if (home && !k.branch) {
       bindSettings(face, k);
     } else {
@@ -215,7 +221,7 @@ const twigs = (key, kids) => {
     li.append(face);
     if (home && k.branch) li.append(settingsFace(k, "Настройки задачи"));
     li.append(note); if (k.kids.length) li.append(twigs(k.key, k.kids));
-    if (i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
+    if (k.rank >= 0 && i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
     ul.append(li);
   });
   if (rest.length) {
@@ -227,7 +233,7 @@ const twigs = (key, kids) => {
 };
 const treeOf = root => {
   const tree = el("div", "tree " + planView() + (root.kids.length ? "" : " bare")), limbs = el("ul", "limbs");
-  root.kids.forEach(k => { const li = el("li"); li.append(knot(k, "", open => li.classList.toggle("open", open))); if (k.kids.length) li.append(twigs(k.key, k.kids)); limbs.append(li); });
+  root.kids.forEach(k => { const li = el("li", k.rank < 0 ? "has-work" : ""); li.append(knot(k, "", open => li.classList.toggle("open", open))); if (k.kids.length) li.append(twigs(k.key, k.kids)); limbs.append(li); });
   tree.append(knot(root, " goal")); if (root.kids.length) tree.append(limbs);
   return tree;
 };
@@ -245,11 +251,30 @@ const viewsOf = () => {
 };
 const tellHome = () => { if (home) notify("herder/plan", { topic: project, view: chosenView, waits }); };
 window.matchMedia("(min-width:760px)").addEventListener("change", () => draw());
+let hidden = new Set();
+try { hidden = readHidden(localStorage.getItem("progress-hidden-states")); } catch { /* рамка без хранилища */ }
+const filtersOf = counts => {
+  const bar = $("filters"), focused = document.activeElement?.dataset.state;
+  bar.replaceChildren(...["active", "open", "later", "done", "stuck", "ask"].map(kind => {
+    const b = el("button", "legend-count"); b.type = "button"; b.dataset.state = kind;
+    b.setAttribute("aria-pressed", String(!hidden.has(kind)));
+    b.append(mark(kind), WORDS[kind] + " " + counts[kind]);
+    return b;
+  }));
+  if (Object.hasOwn(WORDS, focused)) bar.querySelector('[data-state="' + focused + '"]')?.focus({ preventScroll: true });
+};
+$("filters").addEventListener("click", e => {
+  const kind = e.target.closest("button")?.dataset.state;
+  if (!kind) return;
+  if (!hidden.delete(kind)) hidden.add(kind);
+  if (home) notify("herder/progress-filters", { hidden: [...hidden] });
+  try { localStorage.setItem("progress-hidden-states", JSON.stringify([...hidden])); } catch { /* выбор действует до перезагрузки */ }
+  draw();
+});
 const planned = (box, nodes) => arr(nodes).forEach((n, i) => {
-  const part = el("section", "plan"), legend = el("div", "legend"), top = el("div", "top");
-  legendOf(n).forEach(x => { const s = el("span"); s.append(mark(x.kind), x.word + " " + x.count); legend.append(s); });
+  const part = el("section", "plan"), top = el("div", "top");
   top.append(el("h2", "", project ? "План" : "План: " + n.topic)); if (!i) top.append(viewsOf());
-  part.append(top, legend, treeOf(n)); box.append(part);
+  part.append(top, treeOf(n)); box.append(part);
 });
 const opened = new Set();
 const folded = (box, title, rows, draw) => {
@@ -300,9 +325,11 @@ function whoDoesWhat(box, { live, done }, work) {
 function draw() {
   /* Пока владелец пишет ответ, доска стоит: иначе поле потеряет курсор. */
   if (!got.tasks || ($("board").contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
-  const v = settle(view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project), picks);
+  const seen = settle(view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project), picks);
+  const roots = plan(got.tasks, project), v = filterRows(seen, hidden);
+  filtersOf(legendCounts(got.tasks, project, seen, roots));
   document.querySelectorAll("#modes button").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.mode === "waits") === waits)));
-  $("done").hidden = waits;
+  $("done").hidden = waits || hidden.has("done");
   $("head").textContent = headline(v);
   const pick = $("project"), names = [...new Set([...v.topics, ...(project ? [project] : [])])].sort();
   if (pick.dataset.names !== names.join()) {
@@ -318,10 +345,10 @@ function draw() {
   const activityNow = activity(got.goals, got.tasks, Date.now());
   const distinct = rows => rows.filter(r => !activityNow.mirrored.has(activityKey(r.topic, r.id)));
   whoDoesWhat(box, activityNow, noRuns ? [] : v.work);
-  planned(box, plan(got.tasks, project));
+  planned(box, filterPlan(roots, hidden));
   section(box, "Сейчас в работе", distinct(v.work), r => {
-    const li = line(r, [r.topic, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
-    if (!noRuns) {
+    const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
+    if (!noRuns && r.step !== null) {
       li.append(track(r));
       if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));
       if (r.pr) li.append(link(r.pr));
@@ -330,7 +357,8 @@ function draw() {
   }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
   section(box, "Застряло", distinct(v.stuck), r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
   const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
-  folded(box, "В очереди", v.queue, waiting);
+  folded(box, "В очереди", v.queue.filter(r => r.kind === "open"), waiting);
+  folded(box, "Отложено", v.queue.filter(r => r.kind === "later"), waiting);
   folded(box, "Агенты ведут сами", distinct(v.rest), waiting);
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
   section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
@@ -347,7 +375,7 @@ function fresh() {
 /* «Кто кого ждёт» рисует waits.html; места карточек считаются, когда они уже на странице. */
 function drawMap(box, v) {
   const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
-  const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now()), project);
+  const map = filteredWaitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now()), project, hidden);
   $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
   const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false), settings: home ? showSettings : null });
   const slid = [...$("board").querySelectorAll(".map")].map(x => x.scrollLeft);
