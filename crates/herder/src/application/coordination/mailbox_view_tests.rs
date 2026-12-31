@@ -16,6 +16,19 @@ fn seqs(view: &Value) -> Vec<u64> {
     posts.iter().map(|p| p["seq"].as_u64().unwrap()).collect()
 }
 
+#[test]
+fn compact_members_keeps_live_ids_and_counts_the_rest() {
+    let channel = fold(
+        r#"{"type":"join","from":"live","session":"codex:1"}
+{"type":"join","from":"idle"}
+{"type":"join","from":"empty","session":""}"#,
+    );
+    assert_eq!(
+        compact_members(channel.members.values()),
+        json!({"live":["live"],"other":2})
+    );
+}
+
 fn ask(me: Option<&str>, cursor: Option<u64>, limit: usize) -> Ask<'_> {
     Ask {
         me,
@@ -46,6 +59,19 @@ fn cursor_unread_and_limit() {
     let last = view(ask(None, None, 2));
     assert_eq!(seqs(&last), [2, 3], "the newest letters are kept");
     assert_eq!(last["truncated"], true);
+}
+
+#[test]
+fn newest_ignores_a_lagging_cursor() {
+    let channel = fold(
+        "{\"from\":\"a\",\"text\":\"m1\"}\n{\"from\":\"a\",\"text\":\"m2\"}\n{\"from\":\"a\",\"text\":\"m3\"}\n{\"from\":\"a\",\"text\":\"m4\"}\n",
+    );
+    let newest = Ask { newest: true, ..ask(Some("reader"), Some(1), 2) };
+    let view = read_view(&channel, newest, 0);
+    assert_eq!(seqs(&view), [3, 4], "{view}");
+    assert_eq!(view["cursor"], 4);
+    assert_eq!(read_line(&channel, newest, &view, 0, "t"), None,
+        "skipped unread letters must remain recoverable");
 }
 
 #[test]

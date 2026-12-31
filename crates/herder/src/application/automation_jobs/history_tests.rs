@@ -29,6 +29,22 @@ fn open(path: &Path) -> JobRegistry {
 }
 
 #[test]
+fn workflow_upgrade_preserves_live_and_archived_jobs_after_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.workflow-jobs.json");
+    yesterday(&path, FINISHED);
+    let mut before = JobRegistry::read_store(&path).unwrap();
+    let recent = finished(helpers::now_ms(), "keep:recent");
+    before.jobs.push(serde_json::from_value(recent).unwrap());
+    fs::write(&path, serde_json::to_vec(&before).unwrap()).unwrap();
+    drop(open(&path));
+    assert_eq!(JobRegistry::read_store(&path).unwrap().jobs.len(), 1);
+    let after = open(&path).list().unwrap();
+    assert_eq!(after.len(), before.jobs.len());
+    for job in before.jobs { assert!(after.contains(&job)); }
+}
+
+#[test]
 fn a_live_job_update_does_not_rewrite_finished_history() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("jobs.json");

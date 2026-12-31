@@ -151,7 +151,7 @@ pub(super) struct ProjectDigestFlush {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct ProjectMemoryRead {
-    /// Project name; without it the last folder of `cwd`.
+    /// Shared memory folder; without it the repository name for `cwd`. `lessons` selects common lessons.
     topic: Option<String>,
     /// Your checkout on herder's machine: records are checked against its files.
     cwd: Option<String>,
@@ -164,12 +164,13 @@ pub(super) struct ProjectMemoryRead {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct ProjectMemoryWrite {
+    /// Shared memory folder. `lessons` writes common lessons.
     topic: Option<String>,
     /// Your checkout on herder's machine, needed to check the anchors.
     cwd: Option<String>,
     /// Your own id, the same as in the mailbox.
     me: String,
-    /// A record to replace, confirm or remove. Without it a new one is made.
+    /// A record to replace, confirm or remove. Lowercase letters, digits, `.`, `_`, `-`, no initial dot or reserved index names. Without it a new one is made.
     id: Option<String>,
     text: Option<String>,
     kind: Option<MemoryKindArg>,
@@ -252,6 +253,8 @@ pub(super) struct MailboxRead {
     me: Option<String>,
     /// Show letters after this seq instead of the unread ones.
     cursor: Option<u64>,
+    /// Return the newest page even when the supplied cursor lags behind.
+    newest: Option<bool>,
     limit: Option<u64>,
     /// Filter read and unread letters by tag: important, question, report, log. Includes matches counted in `folded`.
     tags: Option<Vec<String>>,
@@ -415,6 +418,8 @@ pub(super) enum GoalTodoState {
 struct ProgressShow {
     /// Show this project (topic) first; omitted: all of them.
     topic: Option<String>,
+    /// `waits`: a map of who waits for whom over all projects; omitted: the items.
+    view: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -429,9 +434,6 @@ pub(super) struct GoalList {
     all: Option<bool>,
     /// Items to start now in the selected topic or, without topic/cwd, every project except those with handOut false, with at most min(start, parallel) in work per project.
     start: Option<u32>,
-    /// The calling workflow follows the PR checks itself, so the worker is
-    /// asked to answer the PR address instead of waiting for CI.
-    follows_checks: Option<bool>,
     /// Branches of the plan tree only, as a tree: title, need, measure,
     /// counts, last decision, question. Without topic it fits 8 KB and counts
     /// what did not fit per topic.

@@ -2,7 +2,8 @@
 
 use super::ask::{Target, asked};
 use super::block::{final_block, says_done};
-use super::output::{is_output, is_reminder};
+use super::nudge::is_nudge;
+use super::output::{is_block_output, is_output, is_reminder};
 
 /// At most this many blocks run for one `@run` message; the answer after the last one ends the turn.
 pub const MAX_ROUNDS: usize = 60;
@@ -43,6 +44,8 @@ pub enum Next<'a> {
     Wait,
     /// The block that ends the answer `key` runs on `target`.
     Run { key: &'a str, script: &'a str, target: Target },
+    /// Watch the PR's head without running a block: it is read on `target`, as the blocks would run.
+    Checks { key: &'a str, url: String, target: Target },
     /// The answer ends neither with a block nor with `DONE:`: it is reminded once.
     Remind,
     /// The work is over: `DONE:`, a second answer without a block, or the last round.
@@ -52,7 +55,7 @@ pub enum Next<'a> {
 impl Next<'_> {
     /// The turn is not finished work: the model goes on once herder has answered.
     pub fn works(&self) -> bool {
-        matches!(self, Self::Wait | Self::Run { .. } | Self::Remind)
+        matches!(self, Self::Wait | Self::Run { .. } | Self::Checks { .. } | Self::Remind)
     }
 }
 
@@ -63,14 +66,14 @@ fn origin<'a>(messages: &[Message<'a>], remembered: Option<&RememberedAsk>) -> R
     let last = users.clone().next().ok_or(Next::Incomplete)?;
     let mut rounds = 0;
     for message in &mut users {
-        if is_output(message.text) {
+        if is_block_output(message.text) {
             rounds += 1;
-        } else if !is_reminder(message.text) {
-            return asked(message.text).map(|asked| (asked.target, rounds, is_reminder(last.text))).ok_or(Next::Off);
+        } else if !is_output(message.text) && !is_reminder(message.text) && !is_nudge(message.text) {
+            return asked(message.text).map(|asked| (asked.target, rounds, is_reminder(last.text) || is_nudge(last.text))).ok_or(Next::Off);
         }
     }
-    if let Some(ask) = remembered && messages.iter().filter(|m| m.author == Author::User).all(|m| is_output(m.text) || is_reminder(m.text)) {
-        return Ok((ask.target.clone(), ask.rounds.max(rounds), is_reminder(last.text)));
+    if let Some(ask) = remembered && messages.iter().filter(|m| m.author == Author::User).all(|m| is_output(m.text) || is_reminder(m.text) || is_nudge(m.text)) {
+        return Ok((ask.target.clone(), ask.rounds.max(rounds), is_reminder(last.text) || is_nudge(last.text)));
     }
     Err(Next::Incomplete)
 }
@@ -84,6 +87,9 @@ pub fn next<'a>(messages: &[Message<'a>], remembered: Option<&RememberedAsk>) ->
     let Some(answer) = messages.last().filter(|m| m.author == Author::Assistant) else { return Next::Wait };
     if !answer.finished {
         return Next::Wait;
+    }
+    if let Some(url) = super::checks::request(answer.text) {
+        return Next::Checks { key: answer.id, url, target };
     }
     match final_block(answer.text) {
         Some(_) if rounds >= MAX_ROUNDS => Next::End,
@@ -126,6 +132,9 @@ mod tests {
             ("only reminder visible", vec![user("u", reminder)], Next::Incomplete),
             ("the ask has no answer yet", vec![user("u1", ASK)], Next::Wait),
             ("the answer is still written", vec![user("u1", ASK), writing], Next::Wait),
+            ("an explicit wait", vec![user("u1", ASK), answer("a1", "WAIT: checks owner/repo#12")],
+                Next::Checks { key: "a1", url: "https://github.com/owner/repo/pull/12".into(), target: target() }),
+            ("an unfinished wait", vec![user("u1", ASK), Message { finished: false, ..answer("a1", "WAIT: checks owner/repo#12") }], Next::Wait),
             ("an answer with a block", vec![user("u1", ASK), answer("a1", BLOCK)], run("a1")),
             ("the output has no answer yet", vec![user("u1", ASK), answer("a1", BLOCK), user("u2", output)], Next::Wait),
             ("the next block", vec![user("u1", ASK), answer("a1", BLOCK), user("u2", output), answer("a2", BLOCK)], run("a2")),
@@ -139,7 +148,7 @@ mod tests {
             ("a later @run", vec![user("u1", "Привет"), answer("a1", "Hi"), user("u2", ASK), answer("a2", BLOCK)], run("a2")),
         ] {
             assert_eq!(next(&messages, None), expected, "{name}");
-            assert_eq!(next(&messages, None).works(), matches!(expected, Next::Wait | Next::Run { .. } | Next::Remind), "{name}");
+            assert_eq!(next(&messages, None).works(), matches!(expected, Next::Wait | Next::Run { .. } | Next::Checks { .. } | Next::Remind), "{name}");
         }
     }
 
@@ -169,6 +178,23 @@ mod tests {
     }
 
     #[test]
+    fn checks_and_their_results_take_no_block_round() {
+        let wait = answer("a-wait", "WAIT: checks owner/repo#12");
+        let result = user("wait-out", "[Output of your block]\nGitHub checks for https://github.com/owner/repo/pull/12:\nall green");
+        let output = user("out", "[Output of your block]\nexit 0\n");
+        let mut rows = vec![user("u", ASK)];
+        for _ in 1..MAX_ROUNDS {
+            rows.extend([answer("a", BLOCK), output]);
+        }
+        rows.extend([wait, result, answer("last", BLOCK)]);
+        assert_eq!(next(&rows, None), run("last"));
+        rows.extend([output, wait]);
+        assert!(matches!(next(&rows, None), Next::Checks { key: "a-wait", .. }));
+        rows.extend([result, answer("last", BLOCK)]);
+        assert_eq!(next(&rows, None), Next::End);
+    }
+
+    #[test]
     fn a_short_window_uses_the_remembered_ask_and_rounds() {
         let output = "[Output of your block]\nexit 0\n";
         let rows = vec![user("o5", output), answer("a6", BLOCK)];
@@ -178,5 +204,9 @@ mod tests {
         assert_eq!(next(&rows, Some(&remembered)), Next::End);
         let owner = vec![user("owner", "другое"), answer("a", BLOCK)];
         assert_eq!(next(&owner, Some(&remembered)), Next::Off);
+        // A wait on a page that lost its ask is read on the host of the remembered ask.
+        let wait = vec![user("o5", output), answer("a6", "WAIT: checks owner/repo#12")];
+        assert_eq!(next(&wait, Some(&remembered)),
+            Next::Checks { key: "a6", url: "https://github.com/owner/repo/pull/12".into(), target: target() });
     }
 }

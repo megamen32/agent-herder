@@ -49,7 +49,7 @@ class Rollout(unittest.TestCase):
             release.mkdir(parents=True)
             if script is not None:
                 binary = release / "herder-http"
-                binary.write_text("#!/bin/sh\ncat >> " + str(catalog / "asked") + "\necho >> " + str(catalog / "asked") + "\n" + script)
+                binary.write_text("#!/bin/sh\nline=$(cat)\nprintf '%s\\n' \"$line\" >> " + str(catalog / "asked") + "\n" + script)
                 binary.chmod(0o700)
             args = Namespace(unit=UNIT, sha="b" * 40, previous_sha="a" * 40, rollback=False, fleet_dir=catalog)
             seen = io.StringIO()

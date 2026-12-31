@@ -1,5 +1,6 @@
 import { workflowReadRetryDelay } from "./workflow-api.js";
 import * as React from "react";
+import { LimitPeek } from "./quota-panel.js";
 
 /** Разделы сайта: название, пояснение и место в меню. Чистые данные, общие для меню и заголовков. */
 export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "settings";
@@ -30,21 +31,37 @@ export const readProblem = (error: unknown): string => {
 };
 
 /** How long to wait before the same read again; nothing when it must not repeat: a write may already have happened. */
-export const readAgainAfter = (method: string | undefined, error: string | undefined, attempt: number): number | undefined =>
-  (method ?? "GET").toUpperCase() === "GET" ? workflowReadRetryDelay({ code: error }, attempt) : undefined;
+export const readAgainAfter = (method: string | undefined, error: unknown, attempt: number): number | undefined => {
+  if ((method ?? "GET").toUpperCase() !== "GET") return undefined;
+  const code = typeof error === "string" ? error : error instanceof Error ? error.message : undefined;
+  return workflowReadRetryDelay({ code }, attempt);
+};
 
-/** Reads and writes of the panel. A full server refuses a read at once, so the page asks again instead of the person. */
-export const createApi = (send: typeof fetch = (path, init) => fetch(path, init), wait = (ms: number) => new Promise<void>(done => setTimeout(done, ms))) =>
-  async <T,>(path: string, init?: RequestInit): Promise<T> => {
-    for (let attempt = 0; ; attempt++) {
-      const response = await send(path, { ...init, headers: { "content-type": "application/json", ...(init?.headers || {}) } });
-      if (response.ok) return response.json() as Promise<T>;
-      const failure = await response.json().catch(() => undefined) as { error?: string } | undefined;
-      const delay = init?.signal?.aborted ? undefined : readAgainAfter(init?.method, failure?.error, attempt);
-      if (delay === undefined) throw new Error(failure?.error || `${response.status} ${response.statusText}`);
+/** Ask again when the server refuses a read because it is busy. */
+export async function requestWithBusyRetry<T>(
+  request: () => Promise<T>,
+  init?: Pick<RequestInit, "method" | "signal">,
+  wait = (ms: number) => new Promise<void>(done => setTimeout(done, ms)),
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request();
+    } catch (error) {
+      const delay = init?.signal?.aborted ? undefined : readAgainAfter(init?.method, error, attempt);
+      if (delay === undefined) throw error;
       await wait(delay);
+      if (init?.signal?.aborted) throw error;
     }
-  };
+  }
+}
+
+export const createApi = (send: typeof fetch = (path, init) => fetch(path, init), wait?: (ms: number) => Promise<void>) =>
+  <T,>(path: string, init?: RequestInit): Promise<T> => requestWithBusyRetry(async () => {
+    const response = await send(path, { ...init, headers: { "content-type": "application/json", ...(init?.headers || {}) } });
+    if (response.ok) return response.json() as Promise<T>;
+    const failure = await response.json().catch(() => undefined) as { error?: string } | undefined;
+    throw new Error(failure?.error || `${response.status} ${response.statusText}`);
+  }, init, wait);
 
 export const NAVIGATION_GROUPS: readonly (readonly NavigationId[])[] = [
   ["new", "chat", "questions", "unfinished", "workflows", "jobs"],
@@ -191,8 +208,9 @@ export function CodexNavigation(props: NavigationProps) {
     if (id === "new" || id === "menu") return <button key={id} type="button" style={order} aria-expanded={id === "menu" ? props.menuOpen : undefined} className={className} onClick={() => run(id)}>{content}</button>;
     // Настоящая ссылка: обычный клик переключает экран без перезагрузки,
     // а средний клик / «открыть в новой вкладке» открывает раздел по адресу.
-    return <a key={id} href={sectionHref(id, window.location.pathname)} style={order} aria-current={selected ? "page" : undefined} aria-controls={id === "chat" ? "herder-chat-list" : undefined} className={className}
+    const link = <a key={id} href={sectionHref(id, window.location.pathname)} style={order} aria-current={selected ? "page" : undefined} aria-controls={id === "chat" ? "herder-chat-list" : undefined} className={className}
       onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); run(id); }}>{content}</a>;
+    return id === "quota" ? <LimitPeek key={id} side="right">{link}</LimitPeek> : link;
   };
   return <><nav className="codex-navigation" aria-label="Основная навигация">
     <div className="nav-brand"><img src="/assets/herder-icon.svg" alt="" />Пастух</div>

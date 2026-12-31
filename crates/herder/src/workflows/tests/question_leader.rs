@@ -65,7 +65,7 @@ async fn run_args_and_trigger_events_reach_main() {
     );
     assert_eq!(
         application
-            .list_runs(&principal(), Some("hooked"), None, None)
+            .list_runs(&principal(), Some("hooked"), None, None, Default::default())
             .unwrap()
             .len(),
         1

@@ -301,3 +301,15 @@ fn title_survives_folding_and_updates_without_changing_worker_text() {
     assert_eq!(channel.tasks["x"].title.as_deref(), Some("Починить доску"));
     assert_eq!(channel.tasks["x"].goal.text, "Worker text");
 }
+
+#[test]
+fn a_new_name_is_no_news_of_the_work() {
+    let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "Worker text", None) });
+    let (file, _) = after(&file, line("worker", "x", Some(GoalState::Active)));
+    let before = fold(&file).tasks["x"].clone();
+    let mut named = line("someone", "x", None);
+    named.title = Some("Починить доску".into());
+    named.goal.at = Some("2030-01-01T00:00:00Z".into());
+    let next = next_task(Some(&before), named).unwrap();
+    assert_eq!(next, Task { title: Some("Починить доску".into()), ..before });
+}

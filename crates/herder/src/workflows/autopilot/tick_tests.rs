@@ -11,8 +11,8 @@ fn autopilot_leader_expiry_at_progress_boundary() {
     let ack = reply(&c, "goal");
     let (mut c, _) = step(c, &h, ack, 11);
     let deadline = c.runtime.run.as_ref().unwrap().state.last_progress_at + PROGRESS_TIMEOUT_S;
-    assert!(expiry(&mut c, deadline - 1).is_none());
-    let effects = expiry(&mut c, deadline).unwrap();
+    assert!(expiry(&mut c, deadline - 1, Review::Normal).is_none());
+    let effects = expiry(&mut c, deadline, Review::Normal).unwrap();
     assert!(matches!(
         effects.as_slice(),
         [Effect::StopRun { reason, .. }, Effect::CallbackFinish { .. }] if reason == "leader timed out"
@@ -103,7 +103,7 @@ fn autopilot_busy_start_and_stale_review() {
 
 fn msg(id: &str, text: &str) -> NormalizedMessage {
     let answer = id.starts_with('r');
-    NormalizedMessage {
+    NormalizedMessage { question: None,
         id: id.into(),
         text: text.into(),
         role: if answer { Role::Assistant } else { Role::User },

@@ -1,4 +1,6 @@
 import { ChatRead, turnRows } from "../message-activity.js";
+import {SessionQuestions} from '../session-questions.js';
+import {requestWithBusyRetry} from '../codex-navigation.js';
 import { latestHistoryHarnesses, prependHistory, shouldLoadOlder, validHistoryCursor } from "../../core/history/older-history.js";
 import {useHistoryUpdates,useHistoryScroll} from "../use-history-scroll.js";
 import { verifiedDetailAttributes } from '../session-detail-identity.js';
@@ -275,6 +277,7 @@ export function firstEventIndexForTurn(events:readonly {turnId?:string}[],turnId
 
 export async function fetchIntegratorTranscriptPage(input:{
  address:MeshAddress;expectedHostId:string;cursor?:string;latest?:boolean;remote?:boolean;fetcher?:typeof fetch;
+ wait?:(ms:number)=>Promise<void>;
 }):Promise<TranscriptRouteResponse>{
  const {address,cursor,latest,remote}=input;
  const limit=latest?100:50;
@@ -284,9 +287,15 @@ export async function fetchIntegratorTranscriptPage(input:{
  const path=remote
   ? '/api/fleet/control?'+remoteReadQuery(address,{operation:'transcript',limit,cursor})
   : `/api/sessions/${encodeURIComponent(address.harness)}/${encodeURIComponent(address.nativeSessionId)}/transcript?${query}`;
- const response=await (input.fetcher??fetch)(path,{credentials:'same-origin',cache:'no-store'});
- const value=await response.json().catch(()=>undefined);
- if(!response.ok)throw new Error(typeof value?.error==='string'?value.error:'Свежая история сессии недоступна. Обновите страницу истории.');
+ const value=await requestWithBusyRetry(async()=>{
+  const response=await (input.fetcher??fetch)(path,{credentials:'same-origin',cache:'no-store'});
+  const body=await response.json().catch(()=>undefined);
+  if(!response.ok)throw new Error(typeof body?.error==='string'?body.error:'Свежая история сессии недоступна. Обновите страницу истории.');
+  return body;
+ },undefined,input.wait).catch((error:unknown)=>{
+  if(error instanceof Error&&error.message==='node_busy')throw new Error('Сервер занят. Попробуйте обновить историю.');
+  throw error;
+ });
  const page=value?.transcript;
  if(value?.session?.id!==address.nativeSessionId||value.session.harness!==address.harness
   ||page?.scope?.hostId!==input.expectedHostId||page.scope.harness!==address.harness
@@ -406,7 +415,7 @@ export function RemoteSessionView({address,host,scope,cache,onClose,groupWork,re
   {currentTranscript && freshHistory && session && <QuotaStopLine proof={currentTranscript.quotaStop} status={session.status} held={session.meta?.humanStopHeld}
     timestamps={[...displayMessages.map(row=>row.message.timestamp),...(currentView?.details.messages??[]).map(message=>message.timestamp)]}
     pending={sending || !!action || actionUnknown || entries.some(entry => entry.createdAt >= (currentTranscript.quotaStop?.observedAtMs ?? 0))}/>}
-  <div className="composer-stack">{captured.harness==='zcode'&&<QueueProcessingControl target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}{projection.pending.map(entry=><article className={`composer-outbox-entry status-${entry.status}`} key={entry.inputId}><div className="composer-outbox-meta"><span>{outboxStatusLabel(entry.status)}</span>{entry.status==='unknown'&&<button type="button" onClick={()=>void check(entry)}>Проверить доставку</button>}</div><div className="composer-outbox-text">{entry.text}</div>{entry.error&&<small>{entry.error}</small>}</article>)}
+  <div className="composer-stack"><SessionQuestions target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}}/>{captured.harness==='zcode'&&<QueueProcessingControl target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}{projection.pending.map(entry=><article className={`composer-outbox-entry status-${entry.status}`} key={entry.inputId}><div className="composer-outbox-meta"><span>{outboxStatusLabel(entry.status)}</span>{entry.status==='unknown'&&<button type="button" onClick={()=>void check(entry)}>Проверить доставку</button>}</div><div className="composer-outbox-text">{entry.text}</div>{entry.error&&<small>{entry.error}</small>}</article>)}
   {away&&<button type="button" className="scroll-latest" aria-label="К последним сообщениям" onClick={()=>scroll.current?.scrollTo(0,scroll.current.scrollHeight)}>↓</button>}
   {readOnly&&!cached&&!currentView?.details.historyUnavailable&&<p className="chat-notice">Здесь доступно только чтение. Откройте чат на исходной машине.</p>}
   {available&&<form className="composer" onSubmit={e=>e.preventDefault()}><div className="composer-left"><select aria-label="Режим отправки" value={mode} onChange={e=>setMode(e.target.value as DeliveryMode)}><option value="queue">После ответа</option><option value="steer">В текущий ход</option></select></div><textarea aria-label="Сообщение удалённой сессии" placeholder={readOnly?'История доступна только для чтения':available?'Работайте с агентом':'Подключаю выбранную сессию…'} value={text} disabled={!available} onChange={e=>setText(e.target.value)} onKeyDown={e=>{if(isComposerSubmitShortcut(e)){e.preventDefault();void submit();}}}/><VoiceComposerControl key={key} sessionKey={key} disabled={!available||sending} onTranscript={transcript=>setText(current=>current?`${current}${current.endsWith('\n')?'':'\n'}${transcript}`:transcript)}/><ComposerSendControl disabled={!available||!text.trim()} busy={sending} onSend={nextMode=>{if(nextMode)setMode(nextMode);void submit(nextMode??mode);}} title={mode==='queue'?'Отправить после ответа агента':'Передать в текущий ход агента'}/></form>}</div>
