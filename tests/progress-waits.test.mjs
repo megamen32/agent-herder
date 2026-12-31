@@ -194,3 +194,20 @@ test("the wait map uses unanswered question rows and shares the holder node acro
   assert.ok(JSON.stringify(map).includes("Can you check?"));
   assert.ok(!JSON.stringify(map).includes("continuation"));
 });
+
+test("resource queues share exact callback nodes, hide opaque ids and disappear when free", () => {
+  const callbacks = [{session_ref:"opaque:holder",label:{project:"herder",purpose:"Release worker"},
+    callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges:[{waiter:"opaque:callback-waiter",target:"opaque:holder",queued:1,in_flight:0}]}}];
+  const resources = [{resource:"release",holder:"opaque:holder",queue:["opaque:resource-waiter","opaque:resource-waiter"],unavailable:false},
+    {resource:"unknown",holder:null,queue:["opaque:other"],unavailable:true},
+    {resource:"free",holder:"opaque:free",queue:[],unavailable:false}];
+  const items = page.waitItems([], [], new Set(), now, callbacks, [], resources), byId = Object.fromEntries(items.map(i => [i.id,i]));
+  assert.equal(items.filter(i => i.id === "opaque:holder").length,1);
+  assert.equal(byId["opaque:holder"].title,"Release worker");
+  assert.ok(byId["opaque:resource-waiter"].after.includes(byId.release.key));
+  assert.deepEqual(byId.release.after,[byId["opaque:holder"].key]);
+  assert.equal(byId.unknown.kind,"stuck");
+  assert.ok(!byId["opaque:free"]);
+  assert.ok(items.every(i => !i.title.includes("opaque:")));
+  assert.ok(!page.waitItems([], [], new Set(), now, callbacks, [], []).some(i => i.id === "release"));
+});
