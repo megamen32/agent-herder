@@ -1,59 +1,265 @@
+import datetime as dt
 import json
+from collections import Counter
+import os
+from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
-from pathlib import Path
 
-import ci_marks
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import ci_marks as ci
 
-
-class CiMarksTest(unittest.TestCase):
-    def test_parse_line_and_keys(self):
-        mark = ci_marks.parse_line(
-            "// CI-MARK frozen node-server size=L to=rust-server by=2027-02-01 "
-            "done=test:rust_server -- move new work to Rust"
-        )
-        self.assertEqual(mark.kind, "frozen")
-        self.assertEqual(mark.ident, "node-server")
-        self.assertEqual(mark.keys["size"], "L")
-        self.assertEqual(mark.keys["to"], "rust-server")
-        self.assertEqual(mark.text, "move new work to Rust")
-
-    def test_parse_manifest_and_scope(self):
-        with tempfile.TemporaryDirectory() as root:
-            path = Path(root) / "ci-marks.toml"
-            path.write_text('''[[mark]]\nkind = "frozen"\nid = "server"\npaths = ["server/**"]\nsize = "M"\nto = "rust"\n''')
-            marks = ci_marks.parse_manifest(path)
-            self.assertEqual(marks[0].ident, "server")
-            self.assertTrue(ci_marks.scope_of(marks[0], "server/routes.py"))
-            self.assertFalse(ci_marks.scope_of(marks[0], "client/app.py"))
-
-    def test_count_matches_and_states(self):
-        mark = ci_marks.parse_line("# CI-MARK no-new-use names size=S to=capabilities sym=codex,opencode -- old names")
-        self.assertEqual(ci_marks.count_matches(mark, 'codex\nother\nopencode\n'), 2)
-        self.assertEqual(ci_marks.state_of(mark, today="2027-01-01"), "open")
-        due = ci_marks.parse_line("# CI-MARK remove old size=S to=new by=2026-12-01 -- delete")
-        self.assertEqual(ci_marks.state_of(due, today="2027-01-01"), "overdue")
-
-    def test_pr_findings_rules_and_exemption(self):
-        mark = ci_marks.parse_line("# CI-MARK frozen old size=S to=new -- replace it")
-        findings = ci_marks.pr_findings([mark], [mark], "+old = added\n-old = removed\n")
-        self.assertTrue(any("old" in finding for finding in findings))
-        exempt = "CI-Mark-Exempt: old emergency repair\n"
-        self.assertEqual(ci_marks.pr_findings([mark], [mark], "+old = added\n", exempt), [])
-
-    def test_scan_report_is_jsonable(self):
-        mark = ci_marks.parse_line("# CI-MARK change future size=M done=test:future -- build it")
-        report = ci_marks.scan_report("repo", "abc", [mark], future_tests={"future": "not_run"})
-        self.assertEqual(json.loads(json.dumps(report))["marks"][0]["id"], "future")
+FROZEN = "# CI-MARK frozen old size=S to=new.py -- retire old code\n"
+COUNTED = """[[mark]]
+kind = "no-new-use"
+id = "counted"
+count = 'Old\\('
+in = ["app/**/*.py"]
+to = "New"
+size = "M"
+"""
 
 
-class CiMarksDeletionTest(unittest.TestCase):
-    def test_deleting_mark_while_code_stays_is_red_but_deleting_code_is_green(self):
-        mark = ci_marks.parse_line("# CI-MARK frozen old size=S to=new -- replace it", path="old.py", line_number=1)
-        red = ci_marks.pr_findings([mark], [], "--- a/old.py\n+++ b/old.py\n-# CI-MARK frozen old size=S to=new -- replace it\n old = 1\n")
-        self.assertTrue(red)
-        green = ci_marks.pr_findings([mark], [], "--- a/old.py\n+++ b/old.py\n-# CI-MARK frozen old size=S to=new -- replace it\n-old = 1\n")
-        self.assertEqual(green, [])
+class PureTests(unittest.TestCase):
+    def assertRule(self, rule, base, head, text=""):
+        findings, _ = ci.pr_findings(base, head, text)
+        self.assertTrue(any(f"({rule}," in line for line in findings), findings)
+        return "\n".join(findings)
+
+    def test_parse_line_and_validate(self):
+        mark = ci.parse_line('//! CI-MARK frozen old size=S to="new API" -- fake=key -- rest', "x.rs", 7)
+        self.assertEqual((mark.kind, mark.ident, mark.path, mark.line), ("frozen", "old", "x.rs", 7))
+        self.assertEqual(mark.keys, {"size": "S", "to": "new API"})
+        self.assertEqual(mark.text, "fake=key -- rest")
+        self.assertIsNone(ci.parse_line('text = "CI-MARK frozen old"'))
+        for source, problem in [
+            ("# CI-MARK unknown old size=S to=new -- text", "unknown kind"),
+            ("# CI-MARK frozen old_ size=S to=new -- text", "kebab-case"),
+            ("# CI-MARK frozen old to=new unfamiliar=y -- text", "unknown key"),
+            ("# CI-MARK frozen old size=S -- text", "missing replacement"),
+            ("# CI-MARK remove old size=S to=new by=2027-02-29 -- text", "by must"),
+            ("# CI-MARK frozen old size=S to=new moved=-1 -- text", "moved must"),
+            ("# CI-MARK frozen old size=S to=new size=M", "repeated key"),
+            ("# CI-MARK no-new-use old size=S to=new -- text", "needs sym or count"),
+            ("# CI-MARK frozen old size=S to='new -- text", "quotation"),
+        ]:
+            with self.subTest(source=source):
+                self.assertIn(problem, "; ".join(ci.problems_of(ci.parse_line(source), Counter())))
+        self.assertEqual(ci.problems_of(mark, Counter()), [])
+
+    def test_manifest_full_toml_and_globs(self):
+        marks, reject = ci.parse_manifest('[pr]\nreject_default_off = true\n' + COUNTED.replace(
+            'app/**/*.py"]', 'app/**/*.py",\n "some#path.py"] # comment'))
+        self.assertTrue(reject)
+        self.assertEqual(marks[0].line, 3)
+        for path, match in [("app/code.py", True), ("app/dir/code.py", True),
+                            ("app/code.rs", False), ("other/app/code.py", False), ("some#path.py", True)]:
+            self.assertEqual(ci.scope_of(marks[0], path), match)
+        self.assertTrue(ci.glob_matches("dir/sub/x.rs", "dir"))
+        self.assertFalse(ci.glob_matches("dir/sub/x.rs", "dir/*.rs"))
+        self.assertIn("invalid count regex", str(ci.problems_of(
+            ci.parse_manifest(COUNTED.replace(r"Old\(", "("))[0][0], Counter())))
+        with self.assertRaises(ValueError):
+            ci.parse_manifest("[[mark]\n")
+
+    def test_collect_block_and_carrier(self):
+        path = "catalog/flat_rows_retired.rs"
+        carrier = """    Retired {
+        names: &[
+           "a_tool", "b_tool",
+        ],
+        replaced_by: "new_tool with a key",
+        remove_after: "2027-01-03",
+    },
+"""
+        marks, _ = ci.collect_marks({
+            "old.py": FROZEN + "x\n# CI-MARK-END old\ny\n",
+            path: carrier,
+            "example.md": "```python\n" + FROZEN + "```\n",
+            "legacy.rs": "// REMOVE_AFTER(2027-01-03): text\n",
+        })
+        self.assertEqual(len(marks), 3)
+        first = marks[0]
+        self.assertFalse(ci.scope_of(first, "old.py", 1))
+        self.assertTrue(ci.scope_of(first, "old.py", 2))
+        self.assertFalse(ci.scope_of(first, "old.py", 3))
+        retired = ci.carrier_marks(path, carrier)
+        self.assertEqual([m.ident for m in retired],
+                         ["catalog-flat-rows-retired-rs-a-tool", "catalog-flat-rows-retired-rs-b-tool"])
+        self.assertEqual((retired[0].kind, retired[0].keys, retired[0].line),
+                         ("remove", {"size": "S", "to": "new_tool with a key", "by": "2027-01-03"}, 1))
+        self.assertRule("R5", {path: carrier}, {path: carrier.replace('remove_after:', 'not_a_date:')})
+
+    def test_report_and_person_list(self):
+        day = dt.date(2026, 12, 31)
+        tree = {"ci-marks.toml": COUNTED, "app/code.py": "Old(Old())\nnew()\n",
+                "retired.py": FROZEN.replace("frozen", "remove").replace(" --", " by=2026-01-03 --") + "x\n",
+                "bad.py": "# CI-MARK broken bad -- text\n",
+                "api.py": "# CI-MARK no-new-use api size=S to=New sym=Foo,Bar -- text\nFoo()\n",
+                "caller.py": "Foo(Bar())\nFoo_ext()\n"}
+        marks, _ = ci.collect_marks(tree)
+        report = ci.scan_report("agent-herder", "abc", tree, marks, day)
+        self.assertEqual(json.loads(json.dumps(report)), report)
+        rows = {row["id"]: row for row in report["marks"]}
+        self.assertEqual(rows["counted"]["scope_lines"], 2)
+        self.assertEqual(rows["counted"]["count"], 1)
+        self.assertFalse(rows["counted"]["when_true"])
+        self.assertEqual(rows["api"]["uses_left"], 1)
+        self.assertEqual(rows["old"]["state"], "overdue")
+        self.assertEqual(rows["bad"]["state"], "malformed")
+        self.assertTrue(rows["bad"]["problems"])
+        self.assertEqual(report["future_tests"], {})
+        self.assertEqual(ci.count_matches(marks[0], "Old(Old())\nOld()\n"), 2)
+        self.assertEqual(ci.count_matches(marks[0], ""), 0)
+        self.assertTrue(ci.scan_report("", "", {}, marks, day)["marks"][0]["when_true"])
+        self.assertEqual(ci.state_of(ci.parse_line(FROZEN.replace(" --", " by=2027-01-14 --")), day, []), "soon")
+        self.assertEqual(ci.state_of(ci.parse_line(FROZEN.replace(" --", " by=2027-01-15 --")), day, []), "open")
+        self.assertEqual(len(ci.list_lines(report, marks, "app/code.py")), 1)
+        self.assertIn("new work goes to New", ci.list_lines(report, marks, "app")[0])
+        self.assertEqual(ci.list_lines(report, marks, "unrelated"), [])
+
+    def test_r1_frozen_file_and_block(self):
+        base = {"old.py": FROZEN + "x\nx\ny\n"}
+        self.assertIn("new.py", self.assertRule("R1", base, {"old.py": base["old.py"] + "added\n"}))
+        self.assertRule("R1", base, {"old.py": base["old.py"] + "\n"})
+        self.assertEqual(ci.pr_findings(base, {"old.py": FROZEN + "x\ny\n"}), ([], []))
+        block = {"old.py": FROZEN + "x\n# CI-MARK-END old\noutside\n"}
+        before_end = block["old.py"].replace("# CI-MARK-END", "addition\n# CI-MARK-END")
+        self.assertRule("R1", block, {"old.py": before_end})
+        self.assertEqual(ci.pr_findings(block, {"old.py": block["old.py"] + "addition\n"}), ([], []))
+        self.assertEqual(ci.line_edits({"f": "x\ny\nx\n"}, {"f": "x\nx\n"}, {"f"}),
+                         [ci.Edit("f", 1, 1, ("y",), ())])
+
+    def test_r2_symbols_and_count_ratchet(self):
+        mark = "# CI-MARK no-new-use old size=S to=new sym=Foo,FooBar -- use new\n"
+        base = {"old.py": mark + "Foo()\n"}
+        self.assertTrue(ci.symbol_pattern(ci.parse_line(mark)).search("Foo()"))
+        self.assertEqual(ci.pr_findings(base, {**base, "fn.py": "Foo_extra()\n"}), ([], []))
+        self.assertEqual(ci.pr_findings(base, {"old.py": base["old.py"] + "Foo()\n"}), ([], []))
+        self.assertRule("R2", base, {**base, "fn.py": "FooBar()\n"})
+        base = {"ci-marks.toml": COUNTED, "app/one.py": "Old(1)\nOld(2)\n"}
+        self.assertRule("R2", base, {**base, "app/one.py": "Old(9)\n"})
+        self.assertRule("R2", base, {**base, "app/one.py": "Old(1)\nOld(1)\nOld(2)\n"})
+        self.assertEqual(ci.pr_findings(base, {**base, "app/one.py": "Old(1)\n", "app/deep/file.py": "  Old(2)\n"}),
+                         ([], []))
+        self.assertEqual(ci.pr_findings(base, {**base, "app/one.py": "Old(2)\n", "other.py": "Old(3)\n"}), ([], []))
+
+    def test_r3_work_must_go_with_file_block_paths_or_counted_mark(self):
+        base = {"old.py": FROZEN + "x\ny\n"}
+        self.assertRule("R3", base, {"old.py": "y\n"})
+        self.assertEqual(ci.pr_findings(base, {}), ([], []))
+        base = {"old.py": FROZEN + "x\ny\n# CI-MARK-END old\noutside\n"}
+        self.assertRule("R3", base, {"old.py": "y\noutside\n"})
+        self.assertEqual(ci.pr_findings(base, {"old.py": "outside\n"}), ([], []))
+        base = {"ci-marks.toml": COUNTED, "app/code.py": "Old()\nnew()\n"}
+        self.assertRule("R3", base, {"app/code.py": "Old()\nnew()\n"})
+        self.assertEqual(ci.pr_findings(base, {"app/code.py": "new()\n"}), ([], []))
+        manifest = '[[mark]]\nkind="frozen"\nid="image"\nsize="S"\nto="new"\npaths=["img"]\n'
+        self.assertRule("R3", {**base, "ci-marks.toml": manifest, "img": None}, {"img": None})
+
+    def test_r4_later_needs_number_and_reason_not_earlier(self):
+        old = FROZEN.replace(" --", " by=2027-03-01 --")
+        base = {"old.py": old + "x\n"}
+        later = old.replace("2027-03-01", "2027-04-01")
+        self.assertTrue(ci.moved_later(ci.parse_line(old), ci.parse_line(later)))
+        self.assertRule("R4", base, {"old.py": later + "x\n"})
+        bumped = later.replace(" --", " moved=1 --")
+        self.assertRule("R4", base, {"old.py": bumped + "x\n"})
+        self.assertEqual(ci.pr_findings(base, {"old.py": bumped.replace("retire old code", "upstream moved cutover") + "x\n"}),
+                         ([], []))
+        self.assertEqual(ci.pr_findings(base, {"old.py": old.replace("2027-03-01", "2027-02-01") + "x\n"}), ([], []))
+        self.assertFalse(ci.moved_later(ci.parse_line(old.replace("2027-03-01", "version:1.10.0")),
+                                        ci.parse_line(old.replace("2027-03-01", "version:1.2.0"))))
+
+    def test_r5_only_changed_marks_and_exceptions(self):
+        old = {"old.py": FROZEN + "code\n"}
+        head = {"old.py": FROZEN + "code\nnew\n"}
+        self.assertRule("R1", old, head, "CI-Mark-Exempt: old \n")
+        self.assertRule("R1", old, head, "Body mentions CI-Mark-Exempt: old reason\n")
+        self.assertEqual(ci.exemptions_of("CI-Mark-Exempt: old hotfix\r\n"), {"old": "hotfix"})
+        self.assertEqual(ci.pr_findings(old, head, "CI-Mark-Exempt: old hotfix"), ([], ["old"]))
+        self.assertRule("R5", old, {**old, "other.py": FROZEN}, "CI-Mark-Exempt: old hotfix")
+        invalid = {"bad.py": "# CI-MARK unknown bad -- text\n"}
+        self.assertEqual(ci.pr_findings(invalid, {**invalid, "ok.py": "unrelated\n"}), ([], []))
+        self.assertRule("R5", invalid, {"bad.py": "# CI-MARK unknown bad -- other text\n"})
+
+    def test_default_off_check_from_pr_2127(self):
+        self.assertEqual(ci.switch('flag.Bool("feature_a", false, "example")'), ("feature_a", True))
+        self.assertIsNone(ci.switch("something = false"))
+        self.assertTrue(ci.settings_path(".env"))
+        self.assertFalse(ci.settings_path("tests/sample.rs"))
+        self.assertEqual(ci.disabled_switches([ci.Edit("a.rs", 0, 0,
+            ("feature_old: bool = true;",), ("feature_old: bool = false;",))]), [])
+        base = {"ci-marks.toml": "[pr]\nreject_default_off = true\n"}
+        self.assertIn("ship it on or remove it", ci.pr_findings(base, {**base, "a.rs": "const feature_a: bool = false;\n"})[0][0])
+        self.assertEqual(ci.pr_findings({}, {"a.rs": "const feature_a: bool = false;\n"}), ([], []))
+
+
+
+class GitTest(unittest.TestCase):
+    def test_five_pull_request_diffs_and_cli(self):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, env=env, text=True, stderr=subprocess.PIPE).strip()
+
+            def write(path, content):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+
+            def commit():
+                git("add", ".")
+                git("-c", "user.name=ci-marks fixture", "-c", "user.email=ci-marks@invalid",
+                    "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
+                return git("rev-parse", "HEAD")
+
+            def run(*args):
+                return subprocess.run([sys.executable, ci.__file__, *args], cwd=root, env=env,
+                                      capture_output=True, text=True, check=False)
+
+            git("init", "-q")
+            write("frozen file.py", FROZEN + "a\nb\n")
+            write("dated.py", "# CI-MARK remove dated size=S to=replacement by=2000-01-01 -- old\ncode\n")
+            write("ci-marks.toml", COUNTED)
+            write("app/code.py", "Old(1)\n")
+            base = commit()
+            write("base-only.py", "unmerged change on the base branch\n")
+            advanced_base = commit()
+            for title, path, text, expected, message in [
+                ("frozen addition", "frozen file.py", FROZEN + "a\nb\nadded\n", 1, "new.py"),
+                ("frozen deletion", "frozen file.py", FROZEN + "a\n", 0, ""),
+                ("count increases", "app/code.py", "Old(1)\nOld(2)\n", 1, "New"),
+                ("mark removal", "frozen file.py", "a\nb\n", 1, "code remains"),
+                ("unrelated with overdue mark", "unrelated.py", "unrelated content\n", 0, ""),
+            ]:
+                with self.subTest(title=title):
+                    git("reset", "--hard", base)
+                    write(path, text)
+                    head = commit()
+                    result = run("pr", advanced_base, f"--head={head}")
+                    self.assertEqual(result.returncode, expected, (result.stdout, result.stderr))
+                    self.assertIn(message, result.stdout)
+                    self.assertEqual(result.stderr, "")
+            write("dated.py", "dirty working tree is not scanned\n")
+            result = run("scan", "--json")
+            self.assertEqual(result.stderr, "")
+            report = json.loads(result.stdout)
+            self.assertEqual(report["commit"], git("rev-parse", "HEAD"))
+            self.assertEqual(next(row["state"] for row in report["marks"] if row["id"] == "dated"), "overdue")
+            self.assertIn("new.py", run("list", "frozen file.py").stdout)
+            result = run("pr", "does-not-exist")
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("warning: CI marks were not checked", result.stderr)
+            write("ci-marks.toml", "[[mark]\n")
+            commit()
+            result = run("pr", base)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("warning: CI marks were not checked", result.stderr)
 
 
 if __name__ == "__main__":

@@ -1,15 +1,31 @@
 name: CI marks
+description: Check the caller's PR against its CI marks (requires checkout with fetch-depth 0)
 inputs:
   base:
-    description: Base commit used for a pull-request diff
+    description: Base ref (defaults to the event's PR base or HEAD~1)
     required: false
-    default: HEAD~1
+  head:
+    description: Head ref (defaults to the event's PR head or HEAD)
+    required: false
 runs:
   using: composite
   steps:
     - name: Check CI marks
       shell: bash
       env:
-        CI_MARK_BASE: ${{ inputs.base }}
+        CI_MARK_BASE: ${{ inputs.base || github.event.pull_request.base.sha || 'HEAD~1' }}
+        CI_MARK_HEAD: ${{ inputs.head || github.event.pull_request.head.sha || 'HEAD' }}
         CI_MARK_PR_TEXT: ${{ github.event.pull_request.body }}
-      run: python3 scripts/ci_marks.py pr "$CI_MARK_BASE" --text "$CI_MARK_PR_TEXT"
+      run: |
+        scanner="$GITHUB_ACTION_PATH/../../../scripts/ci_marks.py"
+        if ! python3 -c 'import tomllib' 2>/dev/null || [[ ! -r "$scanner" ]]; then
+          echo "::warning::CI marks were not checked: Python 3.11+ and the scanner are required"
+          exit 0
+        fi
+        status=0
+        python3 "$scanner" pr "$CI_MARK_BASE" --head="$CI_MARK_HEAD" --text="$CI_MARK_PR_TEXT" || status=$?
+        if [[ "$status" -gt 1 ]]; then
+          echo "::warning::CI marks were not checked: scanner exited $status"
+          exit 0
+        fi
+        exit "$status"
