@@ -123,15 +123,24 @@ async fn friends(opening: [Value; 2], menu: &str) {
     fs::write(root.join("telegram-mirror.json"),json!({"enabled":true,"owner":1,"token_file":token,"poll_seconds":1,"letters":false,"sessions":[{"session_ref":"session:a","title":"A"}]}).to_string()).unwrap();
     let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
     let output = sent.clone();
+    let completed = Arc::new(tokio::sync::Notify::new());
+    let observed = completed.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route("/bot22:test/{method}",post(move |Path(method):Path<String>,Json(v):Json<Value>| {
-        let (output,opening)=(output.clone(),opening.clone());
+        let (output,opening,observed)=(output.clone(),opening.clone(),observed.clone());
         async move {
             let result=match method.as_str(){
                 "getMe"=>json!({"id":22,"username":"testbot"}),
                 "createForumTopic"=>json!({"message_thread_id":10}),
-                "sendMessage"=>{output.lock().unwrap().push(v);json!({"message_id":17})},
+                "sendMessage"=>{
+                    let mut log = output.lock().unwrap();
+                    let id = log.len() + 17;
+                    let done = v["text"] == "ответ";
+                    log.push(v);
+                    if done { observed.notify_one(); }
+                    json!({"message_id":id})
+                },
                 "getUpdates"=>{
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     let msg=|id:i64,chat:i64,user:i64,text:&str|json!({"update_id":id,"message":{"message_id":id,"chat":{"id":chat,"type":if chat<0{"group"}else{"private"},"title":"Клуб"},"from":{"id":user,"first_name":"Лев"},"text":text}});
@@ -145,9 +154,17 @@ async fn friends(opening: [Value; 2], menu: &str) {
                             msg(7,-6,2,"/ask outside"),msg(8,2,2,"/ask private"),
                             msg(9,-5,2,"ordinary")
                         ]),
-                        10 if log.iter().any(|v|v["text"].as_str().is_some_and(|t|t.starts_with("Группа подключена")))=>json!([
-                            msg(10,-5,2,"/ask привет"),msg(10,-5,2,"/ask привет")
-                        ]),
+                        10 if log.iter().any(|v|v["text"].as_str().is_some_and(|t|t.starts_with("Группа подключена"))) =>
+                            json!([msg(10,-5,1,"/connect")]),
+                        11 if log.iter().any(|v|v["text"].as_str().is_some_and(|t|t.starts_with("Группа уже подключена"))) => {
+                            if let Some(at) = log.iter().position(|v| v["text"] == "первое сообщение Дота") {
+                                let mut reply = msg(11,-5,2,"привет");
+                                reply["message"]["reply_to_message"] = json!({"message_id": at + 17, "from": {"id":22,"is_bot":true}});
+                                json!([reply.clone(), reply])
+                            } else {
+                                json!([])
+                            }
+                        }
                         _=>json!([]),
                     }
                 },
@@ -172,16 +189,27 @@ async fn friends(opening: [Value; 2], menu: &str) {
                 log.push(args);
                 json!({})
             }
-            _ if args["session_ref"] == "session:child" && log.len() > 2 => {
-                json!({"page":{"messages":[{"id":"u","role":"user","text":"Лев: привет"},{"id":"a","role":"assistant","text":"ответ"}],"ended_message_ids":[]}})
+            "session_messages" if args["session_ref"] == "session:child" => {
+                let mut messages = vec![json!({"id":"first","role":"assistant","text":"первое сообщение Дота"})];
+                if let Some(delivered) = log.get(2) {
+                    messages.extend([
+                        json!({"id":"u","role":"user","text":delivered["message"]}),
+                        json!({"id":"a","role":"assistant","text":"ответ"}),
+                    ]);
+                }
+                json!({"page":{"messages":messages,"ended_message_ids":["first","a"]}})
             }
             _ => json!({"page":{"messages":[],"ended_message_ids":[]}}),
         };
         async move { Ok(result) }
     }));
-    tokio::time::sleep(Duration::from_millis(4500)).await;
+    tokio::time::timeout(Duration::from_secs(15), completed.notified())
+        .await
+        .expect("the same Dot should answer the Telegram reply");
     task.abort();
     server.abort();
+    let _ = task.await;
+    let _ = server.await;
     let log = calls.lock().unwrap();
     assert_eq!(log.len(), 3, "{log:?}");
     assert_eq!(log[0]["parent"], "session:a");
@@ -196,12 +224,22 @@ async fn friends(opening: [Value; 2], menu: &str) {
     let output = sent.lock().unwrap();
     assert!(output.iter().all(|v| v["chat_id"] == -5));
     let texts: Vec<_> = output.iter().map(|v| v["text"].as_str().unwrap()).collect();
-    assert_eq!(texts.len(), 4, "{texts:?}");
+    assert_eq!(texts.len(), 6, "{texts:?}");
     assert!(texts[0].contains(menu), "{texts:?}");
     assert!(texts[1].starts_with("Подключаю: A."));
     assert!(texts[2].starts_with("Группа подключена: A."));
-    assert_eq!(texts[3], "ответ");
-    assert_eq!(output[3]["reply_parameters"]["message_id"], 10);
+    assert!(texts.contains(&"первое сообщение Дота"));
+    assert!(texts.iter().any(|t| t.starts_with("Группа уже подключена")));
+    assert_eq!(texts[5], "ответ");
+    assert_eq!(output[5]["reply_parameters"]["message_id"], 11);
+    let state: Value = serde_json::from_slice(
+        &fs::read(root.join("telegram-mirror-state.json")).unwrap(),
+    )
+    .unwrap();
+    let groups = state["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["place"]["chat"], -5);
+    assert_eq!(groups[0]["child"], "session:child");
 }
 
 /// herder stopped while a message was on its way: the next start finds it in the
@@ -350,7 +388,7 @@ async fn notice_store_path_validation_boundary() {
 #[tokio::test]
 async fn voice_is_downloaded_retried_and_delivered_as_transcript() {
     use axum::{body::to_bytes, extract::Request, http::StatusCode, routing::get};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
@@ -410,7 +448,10 @@ async fn voice_is_downloaded_retried_and_delivered_as_transcript() {
         root.join("telegram-mirror.json"),
         json!({
             "enabled": true, "owner": 1, "token_file": token, "poll_seconds": 1,
-            "letters": false, "sessions": [{"session_ref":"session:a","title":"A"}]
+            "letters": false, "sessions": [
+                {"session_ref":"session:a","title":"A"},
+                {"session_ref":"session:b","title":"B"}
+            ]
         })
         .to_string(),
     )
@@ -418,6 +459,10 @@ async fn voice_is_downloaded_retried_and_delivered_as_transcript() {
 
     let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
     let output = sent.clone();
+    let completed = Arc::new(tokio::sync::Notify::new());
+    let observed = completed.clone();
+    let target_ready = Arc::new(AtomicBool::new(false));
+    let topic_registered = target_ready.clone();
     let telegram_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let telegram_base = format!("http://{}", telegram_listener.local_addr().unwrap());
     let app = Router::new()
@@ -426,19 +471,33 @@ async fn voice_is_downloaded_retried_and_delivered_as_transcript() {
             post(
                 move |Path(method): Path<String>, Json(value): Json<Value>| {
                     let output = output.clone();
+                    let observed = observed.clone();
+                    let topic_registered = topic_registered.clone();
                     async move {
+                        if method == "getUpdates" {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                         let result = match method.as_str() {
-                            "createForumTopic" => json!({"message_thread_id":10}),
+                            "createForumTopic" => json!({
+                                "message_thread_id":if value["name"] == "A" {10} else {20}
+                            }),
                             "getFile" => json!({"file_path":"voice.ogg","file_size":4}),
-                            "getUpdates" if value["offset"] == 0 => {
+                            "getUpdates" if value["offset"] == 0
+                                && topic_registered.load(Ordering::Acquire) =>
+                            {
                                 json!([{"update_id":1,"message":{
-                                    "message_id":9,"chat":{"id":1,"type":"private"},"from":{"id":1},
+                                    "message_id":9,"message_thread_id":20,"chat":{"id":1,"type":"private"},"from":{"id":1},
                                     "voice":{"file_id":"voice-1","file_size":4}
                                 }}])
                             }
                             "getUpdates" => json!([]),
                             "sendMessage" | "setMessageReaction" => {
+                                let done = method == "setMessageReaction"
+                                    && value["reaction"][0]["emoji"] == "👌";
                                 output.lock().unwrap().push(value);
+                                if done {
+                                    observed.notify_one();
+                                }
                                 json!({"message_id":17})
                             }
                             _ => json!({}),
@@ -458,22 +517,32 @@ async fn voice_is_downloaded_retried_and_delivered_as_transcript() {
     let seen = deliveries.clone();
     let task = tokio::spawn(run(root, telegram_base, move |tool, args: Value| {
         let seen = seen.clone();
+        let target_ready = target_ready.clone();
         async move {
             if tool == "deliver_message" {
                 seen.lock().unwrap().push(args);
                 Ok(json!({}))
             } else {
+                if tool == "session_messages" && args["session_ref"] == "session:b" {
+                    target_ready.store(true, Ordering::Release);
+                }
                 Ok(json!({"page":{"messages":[],"ended_message_ids":[]}}))
             }
         }
     }));
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::timeout(Duration::from_secs(15), completed.notified())
+        .await
+        .expect("the recorded voice should reach the session");
     task.abort();
     telegram_server.abort();
     transcription_server.abort();
+    let _ = task.await;
+    let _ = telegram_server.await;
+    let _ = transcription_server.await;
 
     let deliveries = deliveries.lock().unwrap();
     assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["session_ref"], "session:b");
     assert_eq!(deliveries[0]["message"], "распознанная фраза");
     assert!(deliveries[0]["attachments"].as_array().unwrap().is_empty());
     assert_eq!(transcription_calls.load(Ordering::SeqCst), 2);
@@ -494,5 +563,7 @@ async fn voice_is_downloaded_retried_and_delivered_as_transcript() {
         .unwrap()
         .iter()
         .any(|value| value["text"] == "Услышал: распознанная фраза"
+            && value["chat_id"] == 1
+            && value["message_thread_id"] == 20
             && value["reply_parameters"]["message_id"] == 9));
 }
