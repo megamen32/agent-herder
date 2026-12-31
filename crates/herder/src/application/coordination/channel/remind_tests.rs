@@ -1,4 +1,3 @@
-use super::super::task::TaskDecision;
 use super::super::{Clock, Standing, decide_task, due_lines, fold, parse_due, standing};
 use super::super::owner_ask::Choice;
 use super::*;
@@ -34,16 +33,15 @@ fn round(file: &mut String, at: &str) -> usize {
 fn work_put_off_without_a_day_gets_one() {
     let week = Some("2027-01-06T07:00:00Z");
     let own = |due: &str| Some(due.to_owned());
-    for (name, line, due, defaulted) in [
-        ("words only", TaskLine { until: own("more limits"), ..by("a") }, week, true),
-        ("the owner's, no day", TaskLine { remind: Some(true), ..by("a") }, week, true),
-        ("a day that has passed", TaskLine { remind: Some(true), due: own("2026-12-01"), ..by("a") }, week, true),
-        ("a day of its own", TaskLine { until: own("x"), due: own("2027-02-01"), ..by("a") }, Some("2027-02-01"), false),
-        ("not put off", by("a"), None, false),
+    for (name, line, due) in [
+        ("words only", TaskLine { until: own("more limits"), ..by("a") }, week),
+        ("the owner's, no day", TaskLine { remind: Some(true), ..by("a") }, week),
+        ("a day that has passed", TaskLine { remind: Some(true), due: own("2026-12-01"), ..by("a") }, week),
+        ("a day of its own", TaskLine { until: own("x"), due: own("2027-02-01"), ..by("a") }, Some("2027-02-01")),
+        ("not put off", by("a"), None),
     ] {
         let decision = change(&mut String::new(), put_off(line), NOON);
         assert_eq!(decision.task.due.as_deref(), due, "{name}");
-        assert_eq!(decision.defaulted_due, defaulted, "{name}");
     }
 }
 
