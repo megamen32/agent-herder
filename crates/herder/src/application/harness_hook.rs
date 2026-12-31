@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 
 pub fn run(input: &str) -> Value {
     let input: Value = serde_json::from_str(input).unwrap_or_default();
+    if let Some(home) = std::env::home_dir() {
+        crate::adapters::unfinished::record_claude_hook(&home, &input);
+    }
     match input["hook_event_name"].as_str() {
         Some("Stop") => turn_end::run(&input),
         Some("PreToolUse" | "PostToolUse") => found_keys_hook::run(&input),
