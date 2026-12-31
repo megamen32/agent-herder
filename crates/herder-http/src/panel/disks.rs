@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 mod copies;
+mod decisions;
 mod review;
 mod snapshot;
 #[cfg(test)]

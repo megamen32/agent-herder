@@ -1,4 +1,5 @@
 import * as React from "react";
+import { DecisionPicker, type Marks } from "./review.js";
 import { DiskCopies, copyPaths, type CopyReport } from "./copies.js";
 import { type createApi } from "../codex-navigation.js";
 import {
@@ -53,8 +54,8 @@ function DiskMap({ items, groups, other, selected, copies, select }: {
 type ReadTarget = { path: string; select?: string; focusList?: boolean };
 type ReadIssue = { target: ReadTarget; message: string };
 
-export function DiskBrowser({ host, measured, groups, request }: {
-  host: Machine; measured: Measured; groups: Group[]; request: RequestDisk;
+export function DiskBrowser({ host, measured, groups, request, marks }: {
+  host: Machine; measured: Measured; groups: Group[]; request: RequestDisk; marks: Marks;
 }) {
   const root = measured.root;
   const [level, setLevel] = React.useState<Level>();
@@ -118,6 +119,7 @@ export function DiskBrowser({ host, measured, groups, request }: {
       <span className="disk-current-path" title={path}>{path}</span>
       <button className="btn" type="button" disabled={!choice || choice.dir === false || pending}
         onClick={() => open(choice)}>Открыть папку</button>
+      {choice && !pending && <DecisionPicker path={choice.path} marks={marks} />}
     </div>
     {pending && <p className="hint" role="status">Читаем снимок…</p>}
     {issue && <div className="notice bad" role="alert">{issue.message}{" "}

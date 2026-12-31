@@ -1,7 +1,7 @@
 import * as React from "react";
 import { type Disk, type Inventory, type Machine, MACHINES, KINDS, candidateKind, diskProblem, diskUrl, nameOf, size } from "./model.js";
 import { DiskBrowser, type RequestDisk } from "./browse.js";
-import { DiskReview } from "./review.js";
+import { DiskReview, type Marks } from "./review.js";
 import "./disks.css";
 
 function Candidates({ disk }: { disk: Disk }) {
@@ -23,7 +23,7 @@ function Candidates({ disk }: { disk: Disk }) {
   </details>;
 }
 
-function MachineDisks({ host, request }: { host: Machine; request: RequestDisk }) {
+function MachineDisks({ host, request, marks }: { host: Machine; request: RequestDisk; marks: Marks }) {
   const [inventory, setInventory] = React.useState<Inventory>();
   const [root, setRoot] = React.useState<string>();
   const [issue, setIssue] = React.useState<string>();
@@ -56,7 +56,7 @@ function MachineDisks({ host, request }: { host: Machine; request: RequestDisk }
       </select>
     </label>}
     {disk?.measured ? <>
-      <DiskBrowser key={root} host={host} measured={disk.measured} groups={disk.rubbish?.groups ?? []} request={request} />
+      <DiskBrowser key={root} host={host} measured={disk.measured} groups={disk.rubbish?.groups ?? []} request={request} marks={marks} />
       <Candidates disk={disk} />
     </> : <p className="empty">У этого диска пока нет снимка.</p>}
   </>;
@@ -76,7 +76,7 @@ export function DisksPage({ request }: { request: RequestDisk }) {
       </label>
       <span className="state wait">Без удаления</span>
     </div>
-    <MachineDisks key={`disks:${host}`} host={host} request={request} />
-    <DiskReview key={`review:${host}`} host={host} request={request} />
+    <DiskReview key={host} host={host} request={request}
+      browse={marks => <MachineDisks host={host} request={request} marks={marks} />} />
   </div>;
 }

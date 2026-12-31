@@ -83,3 +83,7 @@ button.disk-block { cursor: pointer; }
   color: var(--text); font: inherit;
 }
 .disk-copy-members { margin-block: var(--space-2) 0; padding-inline-start: var(--space-4); }
+
+.disk-picker.disk-decision-picker { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.disk-review > .btn.main, .disk-review-history { margin-top: var(--space-2); }
+.disk-review-history summary { cursor: pointer; min-height: 44px; align-content: center; }

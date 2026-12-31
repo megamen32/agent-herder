@@ -43,21 +43,33 @@ test('disks: real navigation, list and map, and an unavailable host', async () =
         const page = await browser.newPage({ viewport: { width, height } });
         await page.addInitScript(theme => localStorage.setItem('agent-herder.theme', theme), theme);
         page.setDefaultTimeout(9500);
-        const requests = [], writes = [], comparisons = [];
-        let kept = false;
+        const requests = [], writes = [], comparisons = [], receiptReads = [];
+        let batch;
         const proposal = { host: 'server-100', path: '/target',
           reason: 'Эта сборка осталась от старой версии.', advice: 'Проверьте, нужна ли она для отката.' };
         await page.route('**/api/**', route => {
           const req = route.request(), url = new URL(req.url());
           if (url.pathname === '/api/disks/review') {
             if (req.method() === 'PUT') {
-              const address = req.postDataJSON();
-              writes.push(address);
-              assert.deepEqual(address, { host: 'server-100', path: '/target' });
-              kept = true;
-              return route.fulfill({ json: { kept: address } });
+              batch = req.postDataJSON();
+              writes.push(batch);
+              assert.equal(batch.host, 'server-100');
+              assert.match(batch.id, /^[0-9a-f-]{36}$/);
+              assert.deepEqual(batch.decisions, [
+                { path: '/target', action: 'keep' }, { path: '/workspace', action: 'move' },
+                { path: '/backup.tar', action: 'remove' },
+              ]);
+              // Commit succeeded but the browser got no receipt from the write.
+              return route.fulfill({ status: 503, json: { error: 'disk_review_unavailable' } });
             }
-            return route.fulfill({ json: { proposals: kept || url.searchParams.get('host') !== 'server-100' ? [] : [proposal] } });
+            const receiptId = url.searchParams.get('receipt');
+            if (receiptId) receiptReads.push(receiptId);
+            const saved = batch && url.searchParams.get('host') === batch.host ? batch : undefined;
+            return route.fulfill({ json: {
+              proposals: saved || url.searchParams.get('host') !== 'server-100' ? [] : [proposal],
+              batches: saved ? [saved] : [],
+              receipt: receiptId && saved?.id === receiptId ? saved : null,
+            } });
           }
           if (url.pathname === '/api/disks/copies') {
             assert.equal(req.method(), 'POST');
@@ -147,11 +159,30 @@ test('disks: real navigation, list and map, and an unavailable host', async () =
         const review = page.getByRole('region', { name: 'Предложения агентов' });
         await review.getByText(proposal.reason).waitFor();
         await review.getByText(proposal.advice).waitFor();
-        await review.getByRole('button', { name: 'Оставить' }).click();
-        await review.getByText('Папка или файл оставлены.').waitFor();
-        assert.deepEqual(writes, [{ host: 'server-100', path: '/target' }]);
+        await review.getByLabel('Решение для target').selectOption('keep');
+        await map.getByRole('button', { name: /workspace/ }).click();
+        await page.getByLabel('Решение для workspace', { exact: true }).selectOption('move');
+        await list.getByRole('button', { name: /backup.tar/ }).click();
+        await page.getByLabel('Решение для backup.tar', { exact: true }).selectOption('remove');
+        const decisions = page.getByRole('region', { name: 'Решения по очистке' });
+        await decisions.getByText('Отмечено: 3').waitFor();
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        await decisions.getByText('Освобождаемое место пока не подтверждено.').waitFor();
+        assert.deepEqual(writes, [], 'selecting an action never writes');
+        if (process.env.DISK_PICTURES) {
+          await decisions.evaluate(element => element.scrollIntoView({ block: 'center' }));
+          await page.screenshot({ path: path.join(process.env.DISK_PICTURES, [width, 'review', theme].join('-') + '.png') });
+        }
+        await decisions.getByRole('button', { name: 'Сохранить решения' }).click();
+        await decisions.getByText('Решения сохранены. Файлы не изменились.').waitFor();
+        assert.equal(writes.length, 1, 'read back a lost reply instead of sending again');
+        assert.deepEqual(receiptReads, [batch.id]);
+        await review.getByText('Нет новых предложений.').waitFor();
         await page.reload();
         await review.getByText('Нет новых предложений.').waitFor();
+        await decisions.getByText('Последние сохранённые решения').click();
+        await decisions.getByText(/Перенести.*не выполнено/).waitFor();
+        await decisions.getByText(/Удалить.*не выполнено/).waitFor();
         assert.equal(await review.getByText(proposal.reason).count(), 0);
         await page.close();
       }

@@ -109,7 +109,10 @@ async fn disk_snapshot_names_are_private_even_without_an_oauth_service() {
         assert_eq!(comparison.status(), StatusCode::UNAUTHORIZED);
         let response = client
             .put(format!("{base}/api/disks/review"))
-            .json(&json!({"host":"server-100","path":"/fixture"}))
+            .json(
+                &json!({"host":"server-100","id":"01234567-89ab-4cde-8f01-23456789abcd",
+                "decisions":[{"path":"/fixture","action":"remove"}]}),
+            )
             .send()
             .await
             .unwrap();

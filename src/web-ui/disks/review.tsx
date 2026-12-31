@@ -1,86 +1,180 @@
 import * as React from "react";
 import type { RequestDisk } from "./browse.js";
 import { type Machine, diskProblem, nameOf } from "./model.js";
+import {
+  type Action, type Batch, type Decision, type Review, applyReceipt, decisionLabels,
+  matchesReceipt, maxDecisions, updateDraft,
+} from "./review-model.js";
 
-type Address = { host: Machine; path: string };
-type Proposal = Address & { reason: string; advice: string };
-type Review = { proposals: Proposal[] };
 const endpoint = "/api/disks/review";
+const requestTimeout = () => AbortSignal.timeout(10_000);
 
-export function DiskReview({ host, request }: { host: Machine; request: RequestDisk }) {
-  const [proposals, setProposals] = React.useState<Proposal[]>();
-  const [error, setError] = React.useState<string>();
+export type Marks = {
+  draft: Decision[];
+  locked: boolean;
+  mark: (path: string, action?: Action) => void;
+};
+
+export function DecisionPicker({ path, marks }: { path: string; marks: Marks }) {
+  const id = React.useId();
+  const action = marks.draft.find(decision => decision.path === path)?.action;
+  return <div className="field disk-picker disk-decision-picker">
+    <label htmlFor={id}>Решение для {nameOf(path)}</label>
+    <select id={id} value={action ?? ""} disabled={marks.locked || (!action && marks.draft.length >= maxDecisions)}
+      onChange={event => {
+        const value = event.target.value;
+        if (!value) marks.mark(path);
+        else if (value === "keep" || value === "remove" || value === "move") marks.mark(path, value);
+      }}>
+      <option value="">Не отмечено</option>
+      {Object.entries(decisionLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+    </select>
+  </div>;
+}
+
+export function DiskReview({ host, request, browse }: {
+  host: Machine; request: RequestDisk; browse: (marks: Marks) => React.ReactNode;
+}) {
+  const [review, setReview] = React.useState<Review>();
+  const [draft, setDraft] = React.useState<Decision[]>([]);
+  const [loadError, setLoadError] = React.useState<string>();
+  const [saveError, setSaveError] = React.useState<string>();
   const [message, setMessage] = React.useState<string>();
-  const [pending, setPending] = React.useState<string>();
+  const [pending, setPending] = React.useState(false);
+  const [unverified, setUnverified] = React.useState<Batch>();
   const [attempt, retry] = React.useReducer(n => n + 1, 0);
-  const writing = React.useRef(false);
+  const busy = React.useRef(false);
+  const lastBatch = React.useRef<Batch | null>(null);
   const query = `${endpoint}?host=${encodeURIComponent(host)}`;
+
   React.useEffect(() => {
     const controller = new AbortController();
-    setError(undefined);
+    setLoadError(undefined);
     void request<Review>(query, { signal: controller.signal }).then(data => {
-      if (!controller.signal.aborted) setProposals(data.proposals);
+      if (!controller.signal.aborted) setReview(data);
     }).catch(error => {
-      if (!controller.signal.aborted) setError(diskProblem(error));
+      if (!controller.signal.aborted) setLoadError(diskProblem(error));
     });
     return () => controller.abort();
   }, [attempt, query, request]);
 
-  async function keep(path: string) {
-    if (writing.current) return;
-    writing.current = true;
-    setPending(path);
-    setError(undefined);
-    setMessage(undefined);
+  const marks: Marks = {
+    draft, locked: !review || pending || !!unverified,
+    mark(path, action) {
+      if (busy.current || unverified) return;
+      lastBatch.current = null;
+      setMessage(undefined);
+      setSaveError(undefined);
+      setDraft(items => updateDraft(items, path, action));
+    },
+  };
+
+  function confirmed(batch: Batch) {
+    setReview(previous => previous && applyReceipt(previous, batch));
+    setDraft([]);
+    lastBatch.current = null;
+    setUnverified(undefined);
+    setSaveError(undefined);
+    setMessage("Решения сохранены. Файлы не изменились.");
+  }
+
+  async function checkReceipt(batch: Batch) {
     try {
-      const result = await request<{ kept: Address }>(endpoint, {
-        method: "PUT", body: JSON.stringify({ host, path }), signal: AbortSignal.timeout(10_000),
-      });
-      if (result.kept?.host !== host || result.kept.path !== path) throw new Error("invalid receipt");
-      setProposals(items => items?.filter(item => item.path !== path));
-      setMessage("Папка или файл оставлены.");
-    } catch {
-      // The write may have arrived: check the resulting list, not another write.
-      try {
-        const data = await request<Review>(query, { signal: AbortSignal.timeout(10_000) });
-        setProposals(data.proposals);
-        if (data.proposals.some(item => item.path === path)) {
-          setError("Решение не сохранено. Можно попробовать ещё раз.");
-        } else {
-          setMessage("Это предложение больше не показывается.");
-        }
-      } catch {
-        setProposals(undefined);
-        setError("Не удалось проверить решение. Сначала обновите предложения.");
+      const current = await request<Review>(`${query}&receipt=${batch.id}`, { signal: requestTimeout() });
+      setReview(current);
+      if (matchesReceipt(batch, current.receipt)) {
+        confirmed(batch);
+      } else {
+        setUnverified(undefined);
+        // Keep the same id when trying the same selection on a confirmed miss.
+        if (current.receipt) lastBatch.current = null;
+        setSaveError("Сохранение не подтверждено. Можно попробовать ещё раз.");
       }
-    } finally {
-      writing.current = false;
-      setPending(undefined);
+    } catch {
+      setUnverified(batch);
+      setSaveError("Не удалось проверить сохранение. Проверьте его перед повторной отправкой.");
     }
   }
 
-  return <section className="card disk-review" aria-label="Предложения агентов">
-    <h2 className="section-title">Предложения агентов</h2>
-    {message && <p className="hint" role="status">{message}</p>}
-    {error && <div className="notice wait" role="alert">{error}{" "}
-      {!proposals && <button className="btn" type="button" onClick={retry}>Обновить</button>}
-    </div>}
-    {!proposals && !error && <p className="hint" role="status">Читаем предложения…</p>}
-    {proposals && (proposals.length ? <>
-      <p className="hint">«Оставить» скрывает и будущие предложения для этого пути на этой машине. Файлы не меняются.</p>
-      <ul className="rows">
-        {proposals.map(({ path, reason, advice }, index) => <li key={`${path}:${index}`}>
-          <div className="row-top">
-            <strong title={path}>{nameOf(path)}</strong>
-            <button type="button" className="btn" disabled={pending !== undefined} onClick={() => void keep(path)}>
-              {pending === path ? "Сохраняем…" : "Оставить"}
-            </button>
-          </div>
-          <div className="row-sub disk-candidate-path">{path}</div>
-          <div>{reason}</div>
-          <div className="row-sub">{advice}</div>
-        </li>)}
-      </ul>
-    </> : <p className="hint">Нет новых предложений.</p>)}
-  </section>;
+  async function saveOrVerify() {
+    if (busy.current || !review || !draft.length) return;
+    busy.current = true;
+    setPending(true);
+    setSaveError(undefined);
+    setMessage(undefined);
+    try {
+      if (unverified) {
+        await checkReceipt(unverified);
+        return;
+      }
+      const batch = lastBatch.current ?? { host, id: crypto.randomUUID(), decisions: draft };
+      lastBatch.current = batch;
+      try {
+        const result = await request<{ receipt: Batch }>(endpoint, {
+          method: "PUT", body: JSON.stringify(batch), signal: requestTimeout(),
+        });
+        if (matchesReceipt(batch, result.receipt)) confirmed(batch);
+        else await checkReceipt(batch);
+      } catch {
+        // A failed response can follow a successful write. Read the exact receipt.
+        await checkReceipt(batch);
+      }
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  }
+
+  return <>
+    {browse(marks)}
+    <section className="card disk-review" aria-label="Предложения агентов">
+      <h2 className="section-title">Предложения агентов</h2>
+      {loadError && <div className="notice wait" role="alert">{loadError}{" "}
+        <button className="btn" type="button" onClick={retry}>Обновить</button>
+      </div>}
+      {!review && !loadError && <p className="hint" role="status">Читаем предложения…</p>}
+      {review && (review.proposals.length ? <>
+        <p className="hint">«Оставить» скроет и будущие предложения для этого пути на этой машине.</p>
+        <ul className="rows">
+          {review.proposals.map(({ path, reason, advice }, index) => <li key={`${path}:${index}`}>
+            <div className="row-top"><strong title={path}>{nameOf(path)}</strong></div>
+            <div className="row-sub disk-candidate-path">{path}</div>
+            <div>{reason}</div>
+            <div className="row-sub">{advice}</div>
+            <DecisionPicker path={path} marks={marks} />
+          </li>)}
+        </ul>
+      </> : <p className="hint">Нет новых предложений.</p>)}
+    </section>
+    <section className="card disk-review" aria-label="Решения по очистке">
+      <h2 className="section-title">Решения по очистке</h2>
+      <p className="hint">«Удалить» и «Перенести» пока только записывают план. Файлы не меняются.</p>
+      {message && <p className="hint" role="status">{message}</p>}
+      {saveError && <p className="notice wait" role="alert">{saveError}</p>}
+      {draft.length ? <>
+        <p className="hint">Отмечено: {draft.length}{draft.length === maxDecisions && " (предел на одно сохранение)"}</p>
+        <p className="hint">{draft.every(decision => decision.action === "keep")
+          ? "Место не освободится." : "Освобождаемое место пока не подтверждено."}</p>
+        <ul className="rows">
+          {draft.map(({ path }) => <li key={path}>
+            <div className="row-sub disk-candidate-path">{path}</div>
+            <DecisionPicker path={path} marks={marks} />
+          </li>)}
+        </ul>
+        <button className="btn main" type="button" disabled={pending} onClick={() => void saveOrVerify()}>
+          {pending ? "Проверяем…" : unverified ? "Проверить сохранение" : "Сохранить решения"}
+        </button>
+      </> : <p className="empty">Выберите файл или папку в списке, на карте или в предложениях.</p>}
+      {!!review?.batches.length && <details className="disk-review-history">
+        <summary>Последние сохранённые решения</summary>
+        <ul className="rows">
+          {review.batches.map(batch => <li key={batch.id}><ul>
+            {batch.decisions.map(({ path, action }) => <li key={path}>
+              <span>{path}</span>{" — "}{action === "keep" ? "Оставлено" : `${decisionLabels[action]} — не выполнено`}
+            </li>)}
+          </ul></li>)}
+        </ul>
+      </details>}
+    </section>
+  </>;
 }

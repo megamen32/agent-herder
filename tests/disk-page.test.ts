@@ -1,3 +1,4 @@
+import { applyReceipt, matchesReceipt, maxDecisions, updateDraft, type Batch } from "../src/web-ui/disks/review-model.js";
 import { expect, test } from "vitest";
 import {
   type DiskItem, type Folder, candidateKind, diskProblem, diskUrl, idle, kindOf, listAction,
@@ -72,4 +73,34 @@ test("formats snapshot values in Russian and sends a literal path through the qu
   expect(diskProblem(new Error("disk_snapshot_unavailable"))).toBe("Снимок этой машины пока недоступен.");
   expect(diskProblem(new Error("disk_review_unavailable"))).toContain("предложения");
   expect(diskProblem(new Error("Private folder /example"))).not.toContain("/example");
+});
+
+test("keeps one draft decision per exact path, and removing a mark writes nothing", () => {
+  const draft = updateDraft([], "/work/a", "move");
+  expect(updateDraft(draft, "/work/a", "remove")).toEqual([{ path: "/work/a", action: "remove" }]);
+  expect(updateDraft(draft, "/work/a", undefined)).toEqual([]);
+  const full = Array.from({ length: maxDecisions }, (_, i) => ({ path: "/work/" + i, action: "keep" as const }));
+  expect(updateDraft(full, "/other", "keep")).toBe(full);
+  expect(updateDraft(full, "/work/0", "move")).toHaveLength(maxDecisions);
+});
+
+test("uses a matching batch receipt and suppresses only kept proposals on that machine", () => {
+  const batch: Batch = { host: "server-100", id: "test", decisions: [
+    { path: "/work/a", action: "keep" }, { path: "/work/b", action: "move" },
+  ] };
+  expect(matchesReceipt(batch, batch)).toBe(true);
+  expect(matchesReceipt(batch, null)).toBe(false);
+  expect(matchesReceipt(batch, { ...batch, host: "mac-mini" })).toBe(false);
+  expect(matchesReceipt(batch, { ...batch, decisions: batch.decisions.slice(0, 1) })).toBe(false);
+  expect(matchesReceipt(batch, { ...batch, decisions: [...batch.decisions].reverse() })).toBe(false);
+  const review = applyReceipt({
+    receipt: null, batches: [batch], proposals: [
+      { host: "server-100", path: "/work/a", reason: "a", advice: "a" },
+      { host: "server-100", path: "/work/b", reason: "b", advice: "b" },
+      { host: "mac-mini", path: "/work/a", reason: "a", advice: "a" },
+    ],
+  }, batch);
+  expect(review.proposals.map(proposal => proposal.host + proposal.path)).toEqual(["server-100/work/b", "mac-mini/work/a"]);
+  expect(review.batches).toEqual([batch]);
+  expect(review.receipt).toEqual(batch);
 });

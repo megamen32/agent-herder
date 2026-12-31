@@ -1,5 +1,8 @@
 //! Disk review is metadata only. Use the existing workflow-state receipts and agent MCP.
-use super::{local_path, MAC, SERVER};
+use super::{
+    decisions::{self, Action, Batch},
+    local_path,
+};
 use crate::panel::{error, Error, Panel};
 use axum::{
     extract::{Query, State},
@@ -19,6 +22,7 @@ pub(super) const PATH: &str = "/api/disks/review";
 #[derive(Deserialize)]
 struct MachineQuery {
     host: String,
+    receipt: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -37,7 +41,7 @@ struct Proposal {
     advice: String,
 }
 
-fn keep_arguments(address: &Address) -> Value {
+fn legacy_keep_key(address: &Address) -> String {
     // Bound the state key even for long paths; this is just a store identity.
     let mut digest = Sha256::new();
     digest.update(address.host.as_bytes());
@@ -48,18 +52,22 @@ fn keep_arguments(address: &Address) -> Value {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    // The state store deduplicates an unchanged write with the same arguments.
-    json!({"name":NAMESPACE,"key":format!("keep:{fingerprint}"),"value":address})
+    format!("keep:{fingerprint}")
 }
 
-fn valid_host(host: &str) -> bool {
-    matches!(host, SERVER | MAC)
+#[derive(Serialize)]
+struct Review {
+    proposals: Vec<Proposal>,
+    batches: Vec<Batch>,
+    receipt: Option<Batch>,
 }
 
-fn project(data: &Value, host: &str) -> Result<Vec<Proposal>, Error> {
+fn project(data: &Value, host: &str, receipt_id: Option<&str>) -> Result<Review, Error> {
     let rows = data["state"].as_array().ok_or_else(store_unavailable)?;
     let mut kept = BTreeSet::new();
     let mut proposals = Vec::new();
+    let mut batches = Vec::new();
+    let mut receipt = None;
     for row in rows {
         let Some(key) = row["key"].as_str() else {
             continue;
@@ -67,10 +75,22 @@ fn project(data: &Value, host: &str) -> Result<Vec<Proposal>, Error> {
         if row["secret"] == true {
             continue;
         }
-        if key.starts_with("keep:") {
+        if key.starts_with("batch:") {
+            if let Some(batch) = decisions::from_row(row, host) {
+                for decision in &batch.decisions {
+                    if decision.action == Action::Keep {
+                        kept.insert(decision.path.clone());
+                    }
+                }
+                if receipt_id == Some(batch.id.as_str()) {
+                    receipt = Some(batch.clone());
+                }
+                batches.push((row["last_writer_at_ms"].as_u64().unwrap_or_default(), batch));
+            }
+        } else if key.starts_with("keep:") {
             if let Ok(address) = serde_json::from_value::<Address>(row["value"].clone())
                 && address.host == host
-                && keep_arguments(&address)["key"] == key
+                && legacy_keep_key(&address) == key
             {
                 kept.insert(address.path);
             }
@@ -88,7 +108,17 @@ fn project(data: &Value, host: &str) -> Result<Vec<Proposal>, Error> {
         }
     }
     proposals.retain(|proposal| !kept.contains(&proposal.path));
-    Ok(proposals)
+    batches.sort_unstable_by(|(a, x), (b, y)| b.cmp(a).then_with(|| y.id.cmp(&x.id)));
+    let batches = batches
+        .into_iter()
+        .take(5)
+        .map(|(_, batch)| batch)
+        .collect();
+    Ok(Review {
+        proposals,
+        batches,
+        receipt,
+    })
 }
 
 fn store_unavailable() -> Error {
@@ -99,57 +129,66 @@ async fn read(
     State(panel): State<Panel>,
     Query(query): Query<MachineQuery>,
 ) -> Result<impl IntoResponse, Error> {
-    if !valid_host(&query.host) {
+    if !decisions::valid_host(&query.host)
+        || query
+            .receipt
+            .as_deref()
+            .is_some_and(|id| !decisions::valid_id(id))
+    {
         return Err(error(StatusCode::BAD_REQUEST, "disk_address_invalid"));
     }
-    let rows = panel
-        .call("workflow_state_list", json!({"name":NAMESPACE}))
-        .await
-        .map_err(|_| store_unavailable())?;
-    let proposals = project(&rows, &query.host)?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"proposals":proposals})),
-    ))
+    let rows = read_rows(&panel).await?;
+    let review = project(&rows, &query.host, query.receipt.as_deref())?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(review)))
 }
 
-async fn keep(
-    State(panel): State<Panel>,
-    Json(address): Json<Address>,
-) -> Result<impl IntoResponse, Error> {
-    if !valid_host(&address.host) || address.path == "/" || !local_path(&address.path) {
-        return Err(error(StatusCode::BAD_REQUEST, "disk_address_invalid"));
-    }
-    let args = keep_arguments(&address);
-    let response = panel.call("workflow_state_set", args.clone()).await;
-    if response.as_ref().is_ok_and(|response| {
-        response["state"]["key"] == args["key"] && response["state"]["value"] == args["value"]
-    }) {
-        return Ok(Json(json!({"kept":address})));
-    }
-    // A reply may be lost after the store wrote. Read it back instead of resending.
-    let rows = panel
+async fn read_rows(panel: &Panel) -> Result<Value, Error> {
+    panel
         .call("workflow_state_list", json!({"name":NAMESPACE}))
         .await
-        .map_err(|_| store_unavailable())?;
-    if rows["state"].as_array().is_some_and(|rows| {
-        rows.iter()
-            .any(|row| row["key"] == args["key"] && row["value"] == args["value"])
-    }) {
-        return Ok(Json(json!({"kept":address})));
+        .map_err(|_| store_unavailable())
+}
+
+async fn save(
+    State(panel): State<Panel>,
+    Json(batch): Json<Batch>,
+) -> Result<impl IntoResponse, Error> {
+    if !decisions::valid(&batch) {
+        return Err(error(StatusCode::BAD_REQUEST, "disk_decisions_invalid"));
     }
-    Err(error(StatusCode::CONFLICT, "disk_keep_not_saved"))
+    let args = decisions::write_args(NAMESPACE, &batch);
+    let response = panel.call("workflow_state_set", args).await;
+    if response.as_ref().is_ok_and(|response| {
+        decisions::from_row(&response["state"], &batch.host).as_ref() == Some(&batch)
+    }) {
+        return Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"receipt":batch})),
+        ));
+    }
+    // A reply may be lost after the store wrote; a repeat may hit revision 0.
+    // Read the exact batch back in either case. Proposal absence is not a receipt.
+    let rows = read_rows(&panel).await?;
+    let review = project(&rows, &batch.host, Some(&batch.id))?;
+    if review.receipt.as_ref() == Some(&batch) {
+        return Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"receipt":batch})),
+        ));
+    }
+    Err(error(StatusCode::CONFLICT, "disk_decisions_not_saved"))
 }
 
 pub(super) fn routes(panel: Panel) -> Router {
     Router::new()
-        .route(PATH, get(read).put(keep))
+        .route(PATH, get(read).put(save))
         .with_state(panel)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panel::disks::{decisions::Decision, MAC, SERVER};
 
     #[test]
     fn proposals_are_advice_and_keep_suppresses_later_proposals_for_exact_path_and_host() {
@@ -157,7 +196,20 @@ mod tests {
             host: SERVER.into(),
             path: "/fixture/cache".into(),
         };
-        let kept = keep_arguments(&address);
+        let batch = Batch {
+            host: SERVER.into(),
+            id: "01234567-89ab-4cde-8f01-23456789abcd".into(),
+            decisions: vec![
+                Decision {
+                    path: address.path.clone(),
+                    action: Action::Keep,
+                },
+                Decision {
+                    path: "/fixture/cache2".into(),
+                    action: Action::Move,
+                },
+            ],
+        };
         let row = |key: &str, host: &str, path: &str| {
             json!({"key":key,"value":{
                 "host":host,"path":path,"reason":"Старая сборка","advice":"Проверьте, нужна ли она"
@@ -170,21 +222,21 @@ mod tests {
             row("proposal:d",SERVER,"/fixture/cache2"),
             row("proposal:e",SERVER,"/fixture/../elsewhere"),
             row("different",SERVER,"/fixture/unrelated"),
-            {"key":kept["key"],"value":kept["value"]}
+            row("proposal:legacy",SERVER,"/fixture/legacy"),
+            {"key":legacy_keep_key(&Address { host: SERVER.into(), path: "/fixture/legacy".into() }),
+             "value":{"host":SERVER,"path":"/fixture/legacy"}},
+            {"key":decisions::key(&batch.host,&batch.id),"value":batch,"last_writer_at_ms":10}
         ]});
-        let visible = project(&data, SERVER).unwrap();
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].path, "/fixture/cache2");
-        assert_eq!(visible[0].reason, "Старая сборка");
-        assert_eq!(project(&data, MAC).unwrap()[0].path, address.path);
-        assert_eq!(keep_arguments(&address), kept);
-        assert_ne!(
-            keep_arguments(&Address {
-                host: MAC.into(),
-                ..address
-            })["key"],
-            kept["key"]
-        );
-        assert!(project(&Value::Null, SERVER).is_err());
+        let visible = project(&data, SERVER, Some(&batch.id)).unwrap();
+        assert_eq!(visible.proposals.len(), 1);
+        assert_eq!(visible.proposals[0].path, "/fixture/cache2");
+        assert_eq!(visible.proposals[0].reason, "Старая сборка");
+        assert_eq!(visible.receipt.as_ref(), Some(&batch));
+        assert_eq!(visible.batches, vec![batch.clone()]);
+        let mac = project(&data, MAC, Some(&batch.id)).unwrap();
+        assert_eq!(mac.proposals[0].path, address.path);
+        assert!(mac.receipt.is_none());
+        assert!(mac.batches.is_empty());
+        assert!(project(&Value::Null, SERVER, None).is_err());
     }
 }
