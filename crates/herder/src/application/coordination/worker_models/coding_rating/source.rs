@@ -36,6 +36,15 @@ pub(super) const MODELS: &[(&str, &str)] = &[
     ("claude-haiku-4-5", "anthropic/claude-haiku-4.5"),
 ];
 
+/// Match a catalog vendor and exact version; only the separator may differ.
+pub(super) fn model_key(vendor: &str, id: &str) -> Option<&'static str> {
+    MODELS.iter().find_map(|&(_, key)| {
+        let (canonical_vendor, canonical_id) = key.rsplit_once('/')?;
+        (vendor == canonical_vendor && (canonical_id == id || canonical_id.replace('.', "-") == id))
+            .then_some(key)
+    })
+}
+
 pub(super) fn snapshot(
     previous: Option<&Snapshot>,
     replies: Vec<(String, Value)>,
@@ -133,8 +142,10 @@ pub(super) async fn refresh(root: &Path) -> io::Result<()> {
     cache.problem = Some(daily_rating::CHECKING.into());
     daily_rating::write(&path, &cache)?;
 
-    let replies = stream::iter(MODELS.iter().map(|(slug, _)| get_model(slug)))
-        .buffer_unordered(4).try_collect().await;
+    // Own the request futures before polling them in the background task.
+    // The stream must not retain an iterator closure borrowing model entries.
+    let requests: Vec<_> = MODELS.iter().map(|&(slug, _)| get_model(slug)).collect();
+    let replies = stream::iter(requests).buffer_unordered(4).try_collect().await;
     let candidate = replies.and_then(|replies| snapshot(cache.good.as_ref(), replies));
     cache.finish(candidate);
     daily_rating::write(&path, &cache)

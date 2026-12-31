@@ -2,7 +2,7 @@
 mod source;
 
 use super::{WorkerModels, daily_rating::{self, Daily}};
-use crate::adapters::worker_usage::Routes;
+use crate::adapters::worker_usage::{Routes, catalog_provider};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
@@ -49,14 +49,12 @@ pub(super) fn valid_score(score: f64) -> bool {
 /// harmless punctuation differences in an API model ID.
 fn model_key(resolved: &str) -> String {
     let lower = resolved.to_ascii_lowercase();
-    let id = lower.rsplit_once('/').map_or(lower.as_str(), |(_, id)| id);
-    source::MODELS
-        .iter()
-        .find_map(|(_, key)| {
-            let canonical = key.rsplit_once('/').map_or(*key, |(_, id)| id);
-            (canonical == id || canonical.replace('.', "-") == id).then(|| (*key).to_owned())
-        })
-        .unwrap_or(lower)
+    if let Some((provider, id)) = lower.rsplit_once('/')
+        && let Some(key) = source::model_key(catalog_provider(provider), id)
+    {
+        return key.to_owned();
+    }
+    lower
 }
 
 /// The effective numbers used by the page and available to hand-out policy.
@@ -141,6 +139,7 @@ mod tests {
                 "late":{"instance":"oc","model":"deepseek/deepseek-v4.1-flash-1214"},
                 "unknown":{"instance":"oc","model":"deepseek/deepseek-v4.1-flash-1215"},
                 "other vendor":{"instance":"oc","model":"another/gpt-6.3-astra"},
+                "dated claude":{"instance":"oc","model":"claude-code/claude-opus-5-6-20261221"},
                 "astra":{"instance":"oc","model":"opencodex/gpt-6.3-astra"},
                 "default":{"instance":"oc"}
             },
@@ -156,7 +155,8 @@ mod tests {
         assert_eq!(ratings.score("astra"), Some(89.1));
         assert!(ratings.places["astra"].corrected);
         assert_eq!(model_key("claude-code/claude-opus-5-6"), "anthropic/claude-opus-5.6");
-        assert_eq!(model_key("claude-code/claude-opus-5-6-20261221"), "anthropic/claude-opus-5-6-20261221");
+        assert_eq!(ratings.score("dated claude"), None);
+        assert_eq!(ratings.places["dated claude"].model.as_deref(), Some("claude-code/claude-opus-5-6-20261221"));
         assert!(!valid_score(100.1));
         assert!(valid_score(0.0));
     }
