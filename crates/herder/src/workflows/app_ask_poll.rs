@@ -91,7 +91,6 @@ impl WorkflowApplication {
             self.fail_ask_with_retry(id, source, journal, call, super::owner_outage::WORKER_GONE, false, Some(dispatch));
             return;
         }
-        }
         let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {
             if observed.terminal_turn {
                 self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));

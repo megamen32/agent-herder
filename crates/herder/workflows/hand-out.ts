@@ -483,7 +483,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         // One model and effort after the other, each from the same beginning, until one solves it.
         let notSent;
         for (const [n, step] of steps.entries()) {
-          const said = await run(prompt + (n ? AFRESH : ""), step).catch(error => {
+          const said = await runner(step)(prompt + (n ? AFRESH : "")).catch(error => {
             if (!(error as any)?.unsent || (error as any)?.resetsAt != null) throw error;
             notSent = error;
             return {};
