@@ -102,6 +102,22 @@ fn valid_callback_ref(reference: &str) -> bool {
     !reference.is_empty() && reference.len() <= 4096 && !reference.chars().any(char::is_control)
 }
 
+// A peer may supply the narrow human-readable declaration label. Drop raw
+// paths, extra fields, and contradictory labels instead of guessing a title.
+fn record_wait_label(labels: &mut BTreeMap<String, Option<Value>>, reference: &str, raw: &Value) {
+    let mut label = json!({});
+    for key in ["project", "purpose"] {
+        if let Some(value) = raw[key].as_str().filter(|v| !v.is_empty() && v.len() <= 480
+            && !v.chars().any(char::is_control) && (key != "project" || (v.len() <= 160 && !v.contains(['/', '\\'])))) {
+            label[key] = json!(value);
+        }
+    }
+    if label == json!({}) { return; }
+    labels.entry(reference.into()).and_modify(|previous| {
+        if previous.as_ref() != Some(&label) { *previous = None; }
+    }).or_insert(Some(label));
+}
+
 /// Keep only the approved graph fields, not source metadata, native records,
 /// delivery receipts, or contents. A refused endpoint was already omitted by
 /// the authoritative owner's projection; no host is asked to grant it here.
@@ -113,6 +129,7 @@ pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
     })).await;
     let mut complete = !peers.is_empty();
     let mut children = BTreeMap::<String, (bool, BTreeMap<String, (u64, u64, u64, u64)>)>::new();
+    let mut labels = BTreeMap::<String, Option<Value>>::new();
     for (peer, read) in peers.iter().zip(reads) {
         let Ok(page) = read else { complete = false; continue };
         if !scoped_callback_page(&page, peer) {
@@ -154,6 +171,8 @@ pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
                     *child_complete = false;
                     continue;
                 }
+                record_wait_label(&mut labels, target, &row["label"]);
+                record_wait_label(&mut labels, waiter, &edge["waiter_label"]);
                 let counts = (queued, in_flight, registered, armed);
                 if let Some(previous) = parents.get(waiter) {
                     // Duplicate observations must not double count any wait source.
@@ -170,10 +189,15 @@ pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
             let mut edge = json!({"waiter":waiter,"target":target,"queued":queued,"in_flight":in_flight});
             if registered != 0 { edge["registered"] = json!(registered); }
             if armed != 0 { edge["armed"] = json!(armed); }
+            if let Some(Some(label)) = labels.get(&waiter) { edge["waiter_label"] = label.clone(); }
             edge
         }).collect();
-        (!edges.is_empty()).then(|| json!({"session_ref":target,
-            "callback_wait_graph":{"scope":"authorized_child_instance","complete":child_complete,"edges":edges}}))
+        (!edges.is_empty()).then(|| {
+            let mut row = json!({"session_ref":target,
+                "callback_wait_graph":{"scope":"authorized_child_instance","complete":child_complete,"edges":edges}});
+            if let Some(Some(label)) = labels.get(&target) { row["label"] = label.clone(); }
+            row
+        })
     }).collect();
     json!({"scope":"authorized_callback_waits","sessions":sessions,"complete":complete,"next_cursor":null})
 }

@@ -145,7 +145,45 @@ pub(super) fn scope_list(
     let (registered, registered_complete) = candidates
         .map(|candidates| super::registered_callback_waits::project(identity, policy, instance, candidates))
         .unwrap_or_else(|_| (Vec::new(), false));
-    Some(CallToolResult::structured(merge_wait_sources(pending, registered, registered_complete, armed)))
+    let mut page = merge_wait_sources(pending, registered, registered_complete, armed);
+    // Labels are optional and only come from each already-authorized endpoint's
+    // stored declaration, not a native inventory command or reference parsing.
+    if let Ok(db) = super::read_store(policy) {
+        let mut labels = std::collections::BTreeMap::new();
+        annotate_wait_labels(&mut page, |reference| labels.entry(reference.to_owned())
+            .or_insert_with(|| {
+                if !may_read(reference) { return Value::Null; }
+                registration::read_workspace(&db, &SessionRef(reference.to_owned())).ok()
+                    .and_then(|state| state.workspace.as_ref().map(wait_label)).unwrap_or(Value::Null)
+            }).clone());
+    }
+    Some(CallToolResult::structured(page))
+}
+
+fn wait_label(workspace: &catalog::SessionWorkspace) -> Value {
+    let mut label = json!({});
+    let project = workspace.project_ref.as_deref().unwrap_or(&workspace.path)
+        .trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    if !project.is_empty() && project.len() <= 160 && !project.chars().any(char::is_control) {
+        label["project"] = json!(project);
+    }
+    if let Some(purpose) = workspace.purpose.as_deref().and_then(|v| v.lines().next())
+        .map(str::trim).filter(|v| !v.is_empty() && !v.chars().any(char::is_control)) {
+        let bounded: String = purpose.chars().take(120).collect();
+        label["purpose"] = json!(bounded);
+    }
+    label
+}
+
+fn annotate_wait_labels(page: &mut Value, mut label: impl FnMut(&str) -> Value) {
+    for row in page["sessions"].as_array_mut().into_iter().flatten() {
+        let value = row["session_ref"].as_str().map(&mut label).unwrap_or(Value::Null);
+        if value.as_object().is_some_and(|v| !v.is_empty()) { row["label"] = value; }
+        for edge in row["callback_wait_graph"]["edges"].as_array_mut().into_iter().flatten() {
+            let value = edge["waiter"].as_str().map(&mut label).unwrap_or(Value::Null);
+            if value.as_object().is_some_and(|v| !v.is_empty()) { edge["waiter_label"] = value; }
+        }
+    }
 }
 
 fn scoped_listing(receipts: &[Value], mut authorized: impl FnMut(&str) -> bool) -> Value {
