@@ -116,11 +116,19 @@ pub(super) async fn codex_reading(home: &std::path::Path) -> Value {
         .then_some(auth.as_path());
     model_quotas::read_provider("codex", profile).await
 }
+const DEFAULT_LEASE_HOST: &str = "roomhacker-server-100";
 fn system_hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned()
 }
+fn lease_host_from(configured: Option<&str>, _local_hostname: &str) -> String {
+    configured
+        .filter(|value| !value.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or(DEFAULT_LEASE_HOST)
+        .to_owned()
+}
 fn lease_host() -> String {
-    env::var("AGENT_HERDER_LEASE_HOST").unwrap_or_else(|_| system_hostname())
+    lease_host_from(env::var("AGENT_HERDER_LEASE_HOST").ok().as_deref(), &system_hostname())
 }
 fn ssh_lease_argv(host: &str) -> Option<Vec<String>> {
     let target = env::var("AGENT_HERDER_LEASE_SSH_TARGET").ok().filter(|s| !s.trim().is_empty())?;
@@ -213,6 +221,13 @@ mod lease_host_tests {
         assert!(super::is_lease_host("lease-host\n", "lease-host"));
         assert!(!super::is_lease_host("lease-host", "other-host"));
         assert!(!super::is_lease_host("", "lease-host"));
+    }
+
+    #[test]
+    fn missing_lease_host_keeps_the_central_default() {
+        assert_eq!(super::lease_host_from(None, "server-44"), "roomhacker-server-100");
+        assert_eq!(super::lease_host_from(Some(""), "server-44"), "roomhacker-server-100");
+        assert_eq!(super::lease_host_from(Some("lease-host"), "server-44"), "lease-host");
     }
 }
 fn lease_actor(v: &Value) -> Option<Value> {
