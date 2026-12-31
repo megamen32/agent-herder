@@ -329,9 +329,10 @@ impl Waker {
         if let Err(reason) = &outcome {
             let what = if *reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
             herder::qlog!(
-                "mailbox wake {what} topic={} member={} reason={reason} will_retry={}",
+                "mailbox wake {what} topic={} member={} up_to={} reason={reason} will_retry={}",
                 id.0,
                 id.1,
+                due.wake.up_to,
                 will_retry(&step)
             );
         }
@@ -545,6 +546,45 @@ mod tests {
         assert_eq!(sent[1]["session_ref"], "session:writer");
         let text = sent[1]["message"].as_str().unwrap();
         assert!(["#1", "reader", "cloud_session_archived"].iter().all(|word| text.contains(*word)), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batched_unconfirmed_wake_is_not_promised_or_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let call = |name, args| {
+            mailbox::call(&store, name, args, &Context::now("test".into()).unwrap()).unwrap()
+        };
+        for me in ["writer", "reader"] {
+            call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+        }
+        let letter = |tag, text| {
+            call("mailbox_post", json!({"topic":"t","me":"writer","to":["reader"],"tag":tag,"text":text}))
+        };
+        let posted = letter("important", "please resume");
+        assert_eq!(posted["wakes"], json!(["reader"]));
+        assert_eq!(posted["wakeStatus"], "requested", "{posted}");
+        letter("report", "more context");
+
+        let sent = std::sync::Mutex::new(Vec::new());
+        for _ in 0..3 {
+            let mut waker = Waker::default();
+            waker.round(&store, true, |args| {
+                let reader = args["session_ref"] == "session:reader";
+                sent.lock().unwrap().push(args);
+                std::future::ready(if reader { Err(OUTCOME_UNKNOWN.into()) } else { Ok(()) })
+            }).await.unwrap();
+            while waker.settle(&store).await.unwrap() {}
+        }
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["session_ref"], "session:reader");
+        let batched = sent[0]["message"].as_str().unwrap();
+        assert!(batched.contains("please resume") && batched.contains("more context"), "{batched}");
+        assert_eq!(sent[1]["session_ref"], "session:writer");
+        let notice = sent[1]["message"].as_str().unwrap();
+        assert!(notice.contains("Letter #1: could not confirm waking reader"), "{notice}");
+        assert!(!notice.contains("Letter #2: could not confirm"), "{notice}");
     }
 
     #[test]
