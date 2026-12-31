@@ -510,3 +510,14 @@ test.each([
 test.each([0, 951_827_696_000, 1_798_761_599_000, 4_102_444_800_000])("isoTime writes what Date would, %s", ms => {
   expect(isoTime(ms)).toBe(new Date(ms).toISOString().replace(".000Z", "Z"));
 });
+
+test("an open PR without checks has no verdict even when its conflict status is unknown", () => {
+  const unknown = { ...checks(0), state: "OPEN" as const, conflict: null };
+  expect(verdict(unknown)).toBeUndefined();
+});
+
+test("a stale completed run is released only after the grace period", () => {
+  const item = { topic: "p", id: "a", me: "herder-hands-run-1", run_id: "run-1" };
+  expect(deadRunNote(item, { state: "completed", updated_at_ms: 60000 }, 20 * 60000)).toBeUndefined();
+  expect(deadRunNote(item, { state: "completed", updated_at_ms: 60000 }, 32 * 60000)).toBe("Hand-out run run-1 ended completed: ended without an answer for this item");
+});
