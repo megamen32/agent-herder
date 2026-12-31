@@ -1,5 +1,7 @@
 //! Ordinary user and secret requests. Native permission decisions use their own dispatcher.
 pub mod escalation;
+pub mod choices;
+pub use choices::{Choice, ChoiceInput, Choices};
 mod resolution;
 pub(crate) use resolution::{provider_reader, provider_endpoint};
 mod store;
@@ -11,6 +13,16 @@ use serde_json::Value;
 pub use store::Store;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
+
+impl Question {
+    /// Filed by herder's own machinery (which chat a first message went to, a
+    /// handover nobody confirmed), not asked by an agent: the chat it belongs to
+    /// deals with it, so the owner's inbox does not list it.
+    pub fn is_service_note(&self, creation_key: &str) -> bool {
+        creation_key.starts_with("limit-handoff:")
+            || self.incident_ref.as_deref().is_some_and(|s| s.starts_with("chatgpt-binding:"))
+    }
+}
 
 pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
     let route = candidate["route"].as_str();
@@ -26,6 +38,7 @@ pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
     Some(Question {
         kind: Kind::User,
         incident_ref: Some(format!("chatgpt-binding:{digest}:{input}")),
+        choices: Choices::default(),
         question: match route {
             Some(route) => format!(
                 "Привязать сообщение к https://chatgpt.com/c/{route}? Ответьте «Да» или «Нет». Текст сообщения: {preview}{suffix}"
@@ -122,6 +135,9 @@ pub struct Question {
     pub kind: Kind,
     pub question: String,
     pub incident_ref: Option<String>,
+    /// Options the owner may press; empty for a plain question.
+    #[serde(default, skip_serializing_if = "Choices::is_plain")]
+    pub choices: Choices,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,5 +146,9 @@ pub struct Record {
     pub question: Question,
     pub status: String,
     pub resolution_ref: Option<String>,
+    /// The owner's own answer from the inbox, kept in a column only herder
+    /// writes: an agent's resolution_ref can never read as the owner's word.
+    #[serde(default)]
+    pub owner_answer: Option<String>,
     pub receipt: Option<Value>,
 }

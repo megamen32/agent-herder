@@ -57,6 +57,8 @@ fn newest_ignores_a_lagging_cursor() {
     let view = read_view(&channel, newest, 0);
     assert_eq!(seqs(&view), [3, 4], "{view}");
     assert_eq!(view["cursor"], 4);
+    assert_eq!(read_line(&channel, newest, &view, 0, "t"), None,
+        "skipped unread letters must remain recoverable");
 }
 
 #[test]
