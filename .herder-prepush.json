@@ -1,0 +1,18 @@
+{
+  "default": [],
+  "min_free_bytes": 5368709120,
+  "rules": [
+    {"paths": ["scripts/local-prepush.py", "scripts/standing-integration.py", "tests/native/test_*prepush*.py", ".herder-prepush.json"], "argv": ["python3", "-B", "-m", "unittest", "discover", "-s", "tests/native", "-p", "test_*prepush*.py"]},
+    {"paths": ["crates/cd-updater-core/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/cd-updater-core/Cargo.toml"]},
+    {"paths": ["crates/codex-rollout-page/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/codex-rollout-page/Cargo.toml"]},
+    {"paths": ["crates/herder/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/herder/Cargo.toml"]},
+    {"paths": ["crates/herder-compat/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/herder-compat/Cargo.toml"]},
+    {"paths": ["crates/herder-http/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/herder-http/Cargo.toml"]},
+    {"paths": ["crates/herder-rollout/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/herder-rollout/Cargo.toml"]},
+    {"paths": ["crates/leak-watch/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/leak-watch/Cargo.toml"]},
+    {"paths": ["crates/load-watch/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/load-watch/Cargo.toml"]},
+    {"paths": ["crates/work-graph/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/work-graph/Cargo.toml"]},
+    {"paths": ["crates/workflows-core/*", "rust-toolchain.toml", ".cargo/*"], "argv": ["cargo", "check", "--locked", "--all-targets", "--manifest-path", "crates/workflows-core/Cargo.toml"]},
+    {"paths": ["src/web-ui/*.tsx", "src/web-ui/*.ts", "packages/*.ts", "packages/*.tsx", "package*.json", "tsconfig*.json"], "argv": ["node_modules/.bin/tsc", "--noEmit"]}
+  ]
+}

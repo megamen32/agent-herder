@@ -3,6 +3,7 @@
 import argparse
 import fnmatch
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -32,11 +33,11 @@ def select(config, paths):
     """Select each named argv at most once; unmatched paths use the fallback."""
     default = config["default"]
     rules = config.get("rules", [])
-    commands = [default] if not paths else []
+    commands = [default] if default and not paths else []
     for path in paths:
         matched = [rule["argv"] for rule in rules
                    if any(fnmatch.fnmatchcase(path, pattern) for pattern in rule["paths"])]
-        for argv in matched or [default]:
+        for argv in matched or ([default] if default else []):
             if argv not in commands:
                 commands.append(argv)
     if any(not isinstance(argv, list) or not argv or
@@ -45,20 +46,78 @@ def select(config, paths):
     return commands
 
 
+def check_outcome(code):
+    if code in (None, 75, 125):
+        return "NOT_CHECKED"
+    return "PASSED" if code == 0 else "FAILED"
+
+
+def run_check(argv):
+    if shutil.which(argv[0]) is None:
+        return None
+    if argv[0] == "cargo":
+        # A cargo shim can be present without the repository's Rust toolchain.
+        try:
+            if subprocess.run(["cargo", "--version"], timeout=45).returncode:
+                return None
+        except subprocess.TimeoutExpired:
+            return None
+    return subprocess.run(argv).returncode
+
+
 def check(commands, min_free_bytes):
-    unavailable = False
-    if shutil.disk_usage(Path.cwd()).free < min_free_bytes:
-        return "error", "NOT_CHECKED"
+    if commands and shutil.disk_usage(Path.cwd()).free < min_free_bytes:
+        print("local check deferred: not enough disk space", file=sys.stderr)
+        return "NOT_CHECKED"
+    outcome = "PASSED"
     for argv in commands:
-        if shutil.which(argv[0]) is None:
-            unavailable = True
-            continue
-        result = subprocess.run(argv, timeout=300)
-        if result.returncode == 125:  # Repository's explicit infrastructure-unavailable contract.
-            unavailable = True
-        elif result.returncode != 0:
-            raise ValueError("local check failed")
-    return ("error", "NOT_CHECKED") if unavailable else ("success", "PASSED")
+        result = check_outcome(run_check(argv))
+        if result == "FAILED":
+            print(f"local check failed: {argv!r}", file=sys.stderr)
+            return result
+        if result == "NOT_CHECKED":
+            print(f"local check deferred: toolchain or build resources unavailable for {argv!r}",
+                  file=sys.stderr)
+            outcome = result
+    return outcome
+
+
+def remote_head(ref):
+    rows = git("ls-remote", "--refs", "origin", ref).splitlines()
+    return rows[0].split("\t")[0] if rows else None
+
+
+def latest_receipt(repo, sha):
+    # The combined response lists only the latest status of each context.
+    page = 1
+    while True:
+        response = json.loads(subprocess.check_output(
+            ["gh", "api", f"repos/{repo}/commits/{sha}/status?per_page=100&page={page}"], text=True))
+        if response["sha"] != sha:
+            raise ValueError("status API did not return the requested SHA")
+        statuses = response["statuses"]
+        for status in statuses:
+            if status["context"] == CONTEXT:
+                return status["state"], status["description"]
+        if len(statuses) < 100:
+            return None
+        page += 1
+
+
+def write_receipt(repo, sha, outcome, blob):
+    state = {"PASSED": "success", "NOT_CHECKED": "error", "FAILED": "failure"}[outcome]
+    expected = state, f"{outcome} {blob}"
+    previous = latest_receipt(repo, sha)
+    if previous == expected or (outcome == "NOT_CHECKED" and previous in
+                                (("success", f"PASSED {blob}"), ("failure", f"FAILED {blob}"))):
+        return
+    try:
+        subprocess.run(["gh", "api", f"repos/{repo}/statuses/{sha}", "--silent",
+                        "-f", f"state={state}", "-f", f"context={CONTEXT}",
+                        "-f", f"description={expected[1]}"], check=True)
+    except subprocess.CalledProcessError:
+        if latest_receipt(repo, sha) != expected:
+            raise
 
 
 def publish(repo, branch):
@@ -67,12 +126,17 @@ def publish(repo, branch):
     if branch in ("main", "master", "integration"):
         raise ValueError("ref reserved")
     git("check-ref-format", "refs/heads/" + branch)
-    remote = git("remote", "get-url", "origin").strip()
-    if remote not in (f"https://github.com/{repo}.git", f"https://github.com/{repo}",
-                      f"git@github.com:{repo}.git", f"git@github.com:{repo}"):
+    remotes = (f"https://github.com/{repo}.git", f"https://github.com/{repo}",
+               f"git@github.com:{repo}.git", f"git@github.com:{repo}")
+    push_urls = git("remote", "get-url", "--push", "--all", "origin").splitlines()
+    if (git("remote", "get-url", "origin").strip() not in remotes or
+            len(push_urls) != 1 or push_urls[0] not in remotes):
         raise ValueError("origin does not match the repository")
+    if shutil.which("gh") is None:
+        raise ValueError("gh is required to publish the commit status")
     sha = clean_head()
-    # Read configuration only from the locally fetched default-branch commit, not the PR tree.
+    git("fetch", "--no-tags", "origin", f"+refs/heads/main:{BASE}")
+    # Read configuration only from the fetched default-branch commit, not the PR tree.
     base = git("rev-parse", BASE).strip()
     blob = git("rev-parse", f"{base}:{CONFIG}").strip()
     if not SHA.fullmatch(blob):
@@ -81,15 +145,27 @@ def publish(repo, branch):
     minimum = config.get("min_free_bytes", 0)
     if type(minimum) is not int or minimum < 0:
         raise ValueError("invalid free-space threshold")
-    paths = git("diff", "--no-renames", "--name-only", "-z", f"{base}...{sha}").split("\0")
-    state, description = check(select(config, [p for p in paths if p]), minimum)
+    changed = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...{sha}"])
+    paths = os.fsdecode(changed).split("\0")
+    outcome = check(select(config, [p for p in paths if p]), minimum)
     if clean_head() != sha:
         raise ValueError("HEAD changed during local check")
-    # Push the tested object, never whatever happens to be HEAD afterwards. No force.
-    subprocess.run(["git", "push", "origin", f"{sha}:refs/heads/{branch}"], check=True)
-    subprocess.run(["gh", "api", f"repos/{repo}/statuses/{sha}", "-f", f"state={state}",
-                    "-f", f"context={CONTEXT}", "-f", f"description={description} {blob}"], check=True)
-    print(f"{sha} {description}")
+    ref = f"refs/heads/{branch}"
+    current = remote_head(ref)
+    if outcome == "FAILED":
+        # Rechecking an already pushed SHA must revoke its deferred receipt.
+        if current == sha:
+            write_receipt(repo, sha, outcome, blob)
+        raise ValueError("local check failed; no push")
+    if current != sha:
+        try:
+            subprocess.run(["git", "push", "origin", f"{sha}:{ref}"], check=True)
+        except subprocess.CalledProcessError:
+            if remote_head(ref) != sha:
+                raise
+    write_receipt(repo, sha, outcome, blob)
+    print(f"{sha} {outcome}")
 
 
 def main():
@@ -99,7 +175,6 @@ def main():
     args = parser.parse_args()
     try:
         # Use the repository root, even if a worker ran the command from a subdirectory.
-        import os
         os.chdir(git("rev-parse", "--show-toplevel").strip())
         publish(args.repo, args.branch)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:

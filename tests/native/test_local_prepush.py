@@ -1,4 +1,5 @@
 """External worker CLI test using synthetic Git and fake push/status transports."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,26 @@ import unittest
 
 SCRIPT = Path(__file__).parents[2] / "scripts/local-prepush.py"
 GIT = shutil.which("git")
+spec = importlib.util.spec_from_file_location("local_prepush", SCRIPT)
+prepush = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prepush)
+
+
+class SelectionTest(unittest.TestCase):
+    def test_select_deduplicates_and_only_falls_back_for_unmatched_paths(self):
+        config = {"default": ["fallback"],
+                  "rules": [{"paths": ["crates/alpha/*"], "argv": ["alpha"]},
+                            {"paths": ["crates/beta/*"], "argv": ["beta"]},
+                            {"paths": ["*/Cargo.toml"], "argv": ["manifests"]}]}
+        self.assertEqual(prepush.select(config, ["crates/alpha/src/lib.rs", "crates/alpha/Cargo.toml",
+                                                 "docs/guide.md"]), [["alpha"], ["manifests"], ["fallback"]])
+        self.assertEqual(prepush.select(config, []), [["fallback"]])
+
+    def test_only_confirmed_unavailability_defers_a_check(self):
+        for code, expected in ((None, "NOT_CHECKED"), (75, "NOT_CHECKED"), (125, "NOT_CHECKED"),
+                               (0, "PASSED"), (1, "FAILED"), (124, "FAILED")):
+            with self.subTest(code=code):
+                self.assertEqual(prepush.check_outcome(code), expected)
 
 class LocalPrepushTest(unittest.TestCase):
     def setUp(self):
@@ -22,7 +43,8 @@ class LocalPrepushTest(unittest.TestCase):
         self.bin.mkdir()
         self.log = self.root / "calls"
         self.env = dict(os.environ, PATH=str(self.bin)+os.pathsep+os.environ["PATH"],
-                        FAKE_LOG=str(self.log), CHECK_MODE="pass")
+                        FAKE_LOG=str(self.log), CHECK_MODE="pass",
+                        FAKE_REF=str(self.root / "remote-ref"), FAKE_STATUS=str(self.root / "status"))
         self.git("init", "-q")
         self.git("config", "user.email", "test@example.invalid")
         self.git("config", "user.name", "Test")
@@ -36,7 +58,7 @@ class LocalPrepushTest(unittest.TestCase):
             "mode=os.environ['CHECK_MODE']\n"
             "if mode=='dirty': pathlib.Path('src/item').write_text('unexpected')\n"
             "if mode=='move': subprocess.run(['git','commit','--allow-empty','-qm','moved'],check=True)\n"
-            "sys.exit({'pass':0,'fail':1,'unavailable':125,'dirty':0,'move':0,'unknown':124}[mode])\n")
+            "sys.exit({'pass':0,'fail':1,'unavailable':125,'dirty':0,'move':0,'unknown':124,'lease':75}[mode])\n")
         (self.repo / "src").mkdir()
         (self.repo / "src/item").write_text("before")
         self.git("add", ".")
@@ -46,14 +68,27 @@ class LocalPrepushTest(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "change")
         self.sha = self.git("rev-parse", "HEAD").strip()
-        self.fake("git", f"""import os,sys
+        self.fake("git", f"""import os,sys,pathlib
+ref = pathlib.Path(os.environ['FAKE_REF'])
+if sys.argv[1] == 'fetch': sys.exit(0)
+if sys.argv[1] == 'ls-remote':
+    if ref.exists(): print(ref.read_text()+'\\t'+sys.argv[-1])
+    sys.exit(0)
 if sys.argv[1]=='push':
     with open(os.environ['FAKE_LOG'],'a') as f: f.write('push '+' '.join(sys.argv[2:])+'\\n')
-    sys.exit(0)
+    ref.write_text(sys.argv[-1].split(':')[0])
+    sys.exit(1 if os.environ.get('LOSE_PUSH_REPLY') else 0)
 os.execv({GIT!r}, [{GIT!r}]+sys.argv[1:])
 """)
-        self.fake("gh", """import os,sys
-with open(os.environ['FAKE_LOG'],'a') as f: f.write('gh '+' '.join(sys.argv[1:])+'\\n')
+        self.fake("gh", """import json,os,sys,pathlib
+status = pathlib.Path(os.environ['FAKE_STATUS'])
+if '/commits/' in sys.argv[2]:
+    print(json.dumps({'sha':sys.argv[2].split('/')[-2],
+                      'statuses':[json.loads(status.read_text())] if status.exists() else []}))
+else:
+    with open(os.environ['FAKE_LOG'],'a') as f: f.write('gh '+' '.join(sys.argv[1:])+'\\n')
+    status.write_text(json.dumps(dict(arg.split('=',1) for arg in sys.argv[3:] if '=' in arg)))
+    sys.exit(1 if os.environ.get('LOSE_STATUS_REPLY') else 0)
 """)
 
     def git(self, *args):
@@ -77,6 +112,21 @@ with open(os.environ['FAKE_LOG'],'a') as f: f.write('gh '+' '.join(sys.argv[1:])
         self.assertEqual(calls[1], f"push origin {self.sha}:refs/heads/work/test")
         self.assertIn(f"statuses/{self.sha}", calls[2])
         self.assertIn("state=success", calls[2])
+
+    def test_reconciles_lost_replies_and_does_not_duplicate_receipt(self):
+        self.env.update(LOSE_PUSH_REPLY="1", LOSE_STATUS_REPLY="1")
+        self.assertEqual(self.run_cli()[0], 0)
+        code, calls = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertEqual(sum(call.startswith("push ") for call in calls), 1)
+        self.assertEqual(sum(call.startswith("gh ") for call in calls), 1)
+
+    def test_recheck_failure_revokes_not_checked_receipt_for_already_pushed_sha(self):
+        self.assertEqual(self.run_cli("lease")[0], 0)
+        code, calls = self.run_cli("fail")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(sum(call.startswith("push ") for call in calls), 1)
+        self.assertIn("state=failure", calls[-1])
 
     def test_failed_never_pushes(self):
         code, calls = self.run_cli("fail")
