@@ -44,4 +44,5 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 
 - Before a herder or bezbrowser restart, a run on a Chrome profile or work with a phone: `resource_acquire`; afterwards `resource_lease_release`. It warns and never blocks. [Details](docs/agents/together.md#shared-resources)
 - What can be undone (merge, rollout, restart) you do at once and silently; roll out yourself with `herder-rollout apply`. Write a letter only when something others use is broken (`important`) or your work stands still without the answer (`question`), with the whole context in it. Only the owner can forbid or order waiting. Ask them before deleting data, spending, changing keys or stopping a shared service.
+- Scenario outcomes for reversible actions, irreversible actions and an explicit owner prohibition: [coordination decision checks](docs/agents/together.md#coordination-decision-checks).
 - Waiting for somebody's work: `goal_set` with `follow: true` on its item, no polling. [Details](docs/agents/together.md#waiting-for-other-work)
