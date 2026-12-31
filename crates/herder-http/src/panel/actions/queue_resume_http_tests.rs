@@ -68,7 +68,7 @@ async fn synchronous_owner_receipt_is_shaped_truthfully_on_the_actual_http_route
     let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","zcode",owner.clone())]),server:owner.into(),harness:"zcode".into(),host:"fixture-host".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}",listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener,crate::panel::routes(panel,None,false,false,false)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("{base}/api/sessions/zcode/fixture-session/queue-processing?hostId=fixture-host");
     let before = client.get(&url).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
