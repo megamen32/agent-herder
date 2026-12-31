@@ -14,7 +14,9 @@ use herder::application::{
     },
     limit_history,
 };
+use herder::mcp::catalog::{self, DispatchError, Dispatched};
 use herder_http::primary::Primary;
+use rmcp::model::CallToolResult;
 use serde_json::{json, Value};
 use std::{
     sync::Arc,
@@ -31,6 +33,32 @@ struct ItemCosts {
     cached: Arc<Mutex<Option<(Instant, Value)>>>,
 }
 
+const ITEM_COST_TTL: Duration = Duration::from_secs(180);
+
+fn cached_costs(cached: Option<&(Instant, Value)>, now: Instant) -> Option<&Value> {
+    cached
+        .filter(|(at, _)| now.duration_since(*at) < ITEM_COST_TTL)
+        .map(|(_, costs)| costs)
+}
+
+fn item_cost_request() -> Result<Dispatched, DispatchError> {
+    // With no topic, goal_list defaults to the brief tree before checking results.
+    catalog::dispatch("goal_list", json!({"results": true, "brief": false}))
+}
+
+fn extract_item_costs(reply: Option<CallToolResult>) -> Value {
+    reply
+        .filter(|reply| reply.is_error != Some(true))
+        .and_then(|reply| reply.structured_content)
+        .and_then(|mut value| value.pointer_mut("/results/finishedMediumUsd").map(Value::take))
+        .filter(Value::is_object)
+        .unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+#[path = "worker_model_cost_tests.rs"]
+mod cost_tests;
+
 impl ItemCosts {
     async fn read(&self) -> Value {
         // Pricing old runs is optional and may be slow. Refresh once, giving the
@@ -38,20 +66,15 @@ impl ItemCosts {
         let Ok(mut cached) = self.cached.clone().try_lock_owned() else {
             return Value::Null;
         };
-        if let Some((at, costs)) = cached.as_ref()
-            && at.elapsed() < Duration::from_secs(180)
-        {
+        if let Some(costs) = cached_costs(cached.as_ref(), Instant::now()) {
             return costs.clone();
         }
-        let Ok(request) = herder::mcp::catalog::dispatch("goal_list", json!({"results": true})) else {
+        let Ok(request) = item_cost_request() else {
             return Value::Null;
         };
         let server = self.server.clone();
         let refresh = tokio::spawn(async move {
-            let costs = server.panel_call(request).await
-                .filter(|reply| reply.is_error != Some(true))
-                .and_then(|reply| reply.structured_content)
-                .map_or(Value::Null, |value| value["results"]["finishedMediumUsd"].clone());
+            let costs = extract_item_costs(server.panel_call(request).await);
             *cached = Some((Instant::now(), costs.clone()));
             costs
         });

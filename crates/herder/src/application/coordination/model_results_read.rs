@@ -164,11 +164,20 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         costs.attribute_legacy_ask(ask);
     }
     let rows = attempts(&asks, &sizes);
-    let routes = crate::adapters::worker_usage::Routes::read();
-    let price = |session: &str, model: &str| costs.price(session, model, &routes.resolve(model).1);
+    let routes = std::cell::OnceCell::new();
+    let price = |session: &str, model: &str| {
+        let routes = routes.get_or_init(crate::adapters::worker_usage::Routes::read);
+        costs.price(session, model, &routes.resolve(model).1)
+    };
+    let medium = report["fromUtc"].as_u64().and_then(|seconds| seconds.checked_mul(1000))
+        .map(|from_ms| {
+            let prices = crate::adapters::worker_usage::load(&store.root().join("worker-prices.json"));
+            finished_medium_costs(&rows, from_ms, &prices, &price)
+        })
+        .unwrap_or_default();
     json!({
         "cells": table_with_costs(&rows, &price).cells,
-        "finishedMediumUsd": finished_medium_costs(&rows, &price),
+        "finishedMediumUsd": medium,
         "issues": issues,
     })
 }
