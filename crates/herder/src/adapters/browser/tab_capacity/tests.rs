@@ -347,7 +347,7 @@ fn table_recorded_names_only_the_tabs_herder_s_records_use() {
         (format!("idle:{REMOTE}:answer"), 6),
         (format!("evicted:{REMOTE}"), 7),
     ]);
-    assert_eq!(recorded(&memory, &[sending]), HashSet::from([1, 2, 3, 4]));
+    assert_eq!(recorded(&memory, &[sending]), HashSet::from([1, 2, 3, 4, 6]));
 }
 
 #[test]
@@ -361,4 +361,20 @@ fn an_unlabelled_classifier_tab_is_owned_but_a_manual_copy_is_not() {
     let tabs = slots(&listing, &memory, &drafts, B, NOW);
     assert_eq!(tabs.iter().map(|tab| (tab.used, tab.herder)).collect::<Vec<_>>(),
         [(Use::Read, true), (Use::Foreign, false)]);
+}
+
+
+#[test]
+fn an_idle_answer_record_keeps_its_tab_herder_owned_after_lease_expires() {
+    let memory = BTreeMap::from([(format!("idle:{REMOTE}:answer"), 7u64)]);
+    let listing = listing(
+        vec![
+            json!({"tabId": 7, "url": format!("https://chatgpt.com/c/{REMOTE}")}),
+            json!({"tabId": 8, "url": "https://chatgpt.com/c/manual"}),
+        ],
+        vec![lease(7, "herder-chatgpt", NOW - 1)],
+    );
+    let got = slots(&listing, &memory, &[], B, NOW);
+    assert_eq!((got[0].used, got[0].herder), (Use::Read, true));
+    assert_eq!(eviction_plan(&got, 0, 1000, &HashSet::new()), Plan::Evict(7));
 }

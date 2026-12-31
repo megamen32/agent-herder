@@ -164,7 +164,7 @@ fn names_tab(drafts: &[Draft], key: &str) -> bool {
         Some(_) => live_draft(drafts, key),
         // A tab herder opened only to read a chat is recorded as `readtab:<id>`; it carries no label when the
         // runner restarted, and must still count as herder's own so that it can be closed to make room.
-        None => key.starts_with("conversation/") || key.starts_with("readtab:"),
+        None => key.starts_with("conversation/") || key.starts_with("readtab:") || key.starts_with("idle:"),
     }
 }
 
