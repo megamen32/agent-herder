@@ -156,7 +156,7 @@ pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option
         // A draft is described by the store, so a create that is still confirming does not hide the others.
         "getSession" => Some(super::session_id(params).and_then(|id| Sessions::listed_row(config, id).map_or_else(|| Sessions::local_row(config, id), Ok))),
         "watchdogObserve" => Some(super::watchdog::while_busy(params)),
-        "getSessionMessages" => Some(Err(RpcError::Busy)),
+        "getSessionMessages" | "getArchiveObservation" => Some(Err(RpcError::Busy)),
         _ => None,
     }
 }
@@ -207,7 +207,7 @@ struct Call {
 
 /// The reads that may wait: a user's send, a create or any other write goes before them in the queue.
 fn background_read(method: &str) -> bool {
-    matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions" | "getSession")
+    matches!(method, "getSessionMessages" | "getArchiveObservation" | "watchdogObserve" | "listSessions" | "getSession")
 }
 
 /// Nothing moves over these: a shutdown answers the calls before it, a start comes before the calls behind it.
