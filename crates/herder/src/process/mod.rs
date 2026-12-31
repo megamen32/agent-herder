@@ -9,7 +9,6 @@ use darwin as platform;
 #[cfg(target_os = "linux")]
 use linux as platform;
 pub mod arenas;
-pub(crate) mod durable_turn;
 pub mod isolation;
 mod native_io;
 mod native_spawn;

@@ -172,7 +172,6 @@ fn run_detached(driver:&Driver,dir:&Path,id:&str,mode:&str,question_owner:Option
         if !row["questionOwner"].is_null(){return Err(io::ErrorKind::PermissionDenied.into());}
         None
     };
-    crate::process::durable_turn::initialize()?;
     turn::run(driver.execute, dir, mode, owner)
 }
 
