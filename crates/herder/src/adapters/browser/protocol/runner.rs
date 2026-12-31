@@ -227,6 +227,10 @@ impl Runner {
                 return Ok(Sessions::inventory(config).await);
             }
             let limit = limit(options.and_then(|v| v.get("limit")), 100, super::methods::LISTED)?;
+            if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+                // Pick up sidebar titles already observed by the browser; this makes no site request.
+                super::super::seen_chats::refresh(config).await;
+            }
             if self.sessions.is_none() {
                 match Sessions::open_read_only(config).await {
                     Ok(sessions) => self.sessions = Some(sessions),
