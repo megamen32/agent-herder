@@ -163,7 +163,7 @@ fn refusals_change_nothing() {
 }
 
 #[test]
-fn codex_skill_batch_switch_lists_disabled_and_restores_skill_entries() {
+fn codex_skill_batch_switch_lists_disabled_and_restores_config() {
     let t = trial();
     let files = FileHarness::codex(t.home.join(".codex"), t.home.clone());
     let config = t.home.join(".codex/config.toml");
@@ -191,12 +191,5 @@ fn codex_skill_batch_switch_lists_disabled_and_restores_skill_entries() {
     assert!(apply_many(&files, &changes).unwrap().iter().all(|receipt| !receipt.changed));
     let enabled = changes.map(|mut change| { change.change = ExtensionAction::Enable; change });
     apply_many(&files, &enabled).unwrap();
-    let current = fs::read_to_string(config).unwrap();
-    assert!(current.starts_with("# keep\nmodel = \"gpt-5\""));
-    let doc: toml_edit::DocumentMut = current.parse().unwrap();
-    let entries = doc["skills"]["config"].as_array_of_tables().unwrap();
-    assert_eq!(entries.len(), 2);
-    let skill = |name| entries.iter().find(|table| table["name"].as_str() == Some(name)).unwrap();
-    assert!(skill("one").get("enabled").is_none());
-    assert_eq!(skill("two")["enabled"].as_bool(), Some(true));
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
 }

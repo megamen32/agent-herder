@@ -146,6 +146,7 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
                         // The TS registry retains metadata, while Notice owns the question text.
                         question: String::new(),
                         incident_ref: None,
+                        choices: Default::default(),
                     };
                     let (session_ref, scope_generation) =
                         binding(&db, &instance, principal, generation, native)?;

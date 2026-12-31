@@ -7,21 +7,36 @@ use crate::{
 };
 
 pub const RETRY_CAP_MS: u64 = 300_000;
+pub const QUOTA_WAIT_CAP_MS: u64 = 60 * 60 * 1_000;
 
-pub fn retry_at(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryDecision {
+    RetryAt(u64),
+    ReleaseLongQuota(u64),
+    None,
+}
+
+pub fn retry_decision(
     call: &PendingCall,
     class: AskError,
     error: &str,
     now: u64,
     entropy: &str,
-) -> Option<u64> {
+) -> RetryDecision {
     let attempt = call.args["attempt"].as_u64().unwrap_or(1);
     match class {
-        AskError::Quota if call.args["has_fallback"] != true => Some(
-            quota_reset_ms(error)
-                .filter(|time| *time > now)
-                .unwrap_or_else(|| now.saturating_add(RETRY_CAP_MS)),
-        ),
+        AskError::Quota if call.args["has_fallback"] != true => {
+            match quota_reset_ms(error).filter(|time| *time > now) {
+                Some(time) if time.saturating_sub(now) <= QUOTA_WAIT_CAP_MS => {
+                    RetryDecision::RetryAt(time)
+                }
+                Some(time) if call.args["release_long_quota"] == true => {
+                    RetryDecision::ReleaseLongQuota(time)
+                }
+                Some(time) => RetryDecision::RetryAt(time),
+                None => RetryDecision::RetryAt(now.saturating_add(RETRY_CAP_MS)),
+            }
+        }
         AskError::Transient
             if call.args["retries"]
                 .as_u64()
@@ -38,9 +53,22 @@ pub fn retry_at(
             .unwrap_or(0);
             // Each recorded failure chooses once. The durable deadline is replayed with the journal.
             let jitter = random % (ceiling + 1);
-            Some(now.saturating_add(jitter))
+            RetryDecision::RetryAt(now.saturating_add(jitter))
         }
-        _ => None,
+        _ => RetryDecision::None,
+    }
+}
+
+pub fn retry_at(
+    call: &PendingCall,
+    class: AskError,
+    error: &str,
+    now: u64,
+    entropy: &str,
+) -> Option<u64> {
+    match retry_decision(call, class, error, now, entropy) {
+        RetryDecision::RetryAt(time) => Some(time),
+        RetryDecision::ReleaseLongQuota(_) | RetryDecision::None => None,
     }
 }
 
@@ -58,5 +86,57 @@ mod tests {
         let first = retry_at(&call, AskError::Transient, "timeout", 1_000, "fixed").unwrap();
         assert!((1_000..=1_100).contains(&first));
         assert_eq!(retry_at(&call, AskError::Transient, "timeout", 1_000, "fixed"), Some(first));
+    }
+
+    #[test]
+    fn quota_retry_waits_at_most_an_hour() {
+        let call = PendingCall {
+            key: "key".into(),
+            kind: "agent.ask".into(),
+            args: json!({"attempt":1,"backoff_ms":100,"release_long_quota":true}),
+            issued_rev: 0,
+        };
+        for (reset, expected) in [
+            (3_600_000u64, Some(3_600_000)),
+            (3_600_001, None),
+            (86_400_000, None),
+        ] {
+            let error = format!(r#"{{"reset_at_ms":{reset}}}"#);
+            assert_eq!(
+                retry_at(&call, AskError::Quota, &error, 0, "fixed"),
+                expected,
+                "reset={reset}"
+            );
+        }
+        let other_workflow = PendingCall { args: json!({"attempt":1,"backoff_ms":100}), ..call };
+        assert_eq!(
+            retry_at(
+                &other_workflow,
+                AskError::Quota,
+                r#"{"reset_at_ms":86400000}"#,
+                0,
+                "fixed"
+            ),
+            Some(86_400_000)
+        );
+    }
+
+    #[test]
+    fn quota_retry_decision_releases_a_long_hand_out_wait() {
+        let call = PendingCall {
+            key: "key".into(),
+            kind: "agent.ask".into(),
+            args: json!({"attempt":1,"release_long_quota":true}),
+            issued_rev: 0,
+        };
+        for (reset, expected) in [
+            (1_800_000, RetryDecision::RetryAt(1_800_000)),
+            (3_600_000, RetryDecision::RetryAt(3_600_000)),
+            (3_600_001, RetryDecision::ReleaseLongQuota(3_600_001)),
+            (86_400_000, RetryDecision::ReleaseLongQuota(86_400_000)),
+        ] {
+            let error = format!(r#"{{"reset_at_ms":{reset}}}"#);
+            assert_eq!(retry_decision(&call, AskError::Quota, &error, 0, "fixed"), expected);
+        }
     }
 }

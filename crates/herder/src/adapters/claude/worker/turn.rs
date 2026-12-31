@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapters::claude::own_limit;
+use crate::application::account_names;
 use std::os::unix::process::ExitStatusExt;
 pub(super) mod owned;
 use std::{
@@ -71,8 +72,25 @@ fn publish(line: &str) -> io::Result<()> {
         let mut value = value;
         fs::create_dir_all(path.parent().unwrap())?;
         atomic(&path, &value)?;
+        let settings = signed_in().and_then(|file| fs::read(file).ok()).unwrap_or_default();
+        if let Some(mail) = owner(&serde_json::from_slice(&settings).unwrap_or_default()) {
+            account_names::remember("claude", [("claude:claude".to_owned(), mail)].into());
+        }
     }
     Ok(())
+}
+/// Where Claude Code of this turn keeps whose login it uses.
+fn signed_in() -> Option<PathBuf> {
+    let home = env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).or_else(|| env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".claude.json"))
+}
+fn owner(settings: &Value) -> Option<String> {
+    account_names::email(settings["oauthAccount"]["emailAddress"].as_str()?)
+}
+#[test]
+fn the_login_of_a_turn_names_its_owner() {
+    assert_eq!(owner(&json!({"oauthAccount":{"emailAddress":"me@mail.example"}})).as_deref(), Some("me@mail.example"));
+    assert_eq!(owner(&json!({"oauthAccount":{}})), None);
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -199,15 +217,36 @@ fn skip_project_settings(cwd: &Path, home: Option<&Path>, config: Option<&Path>)
     home == Some(cwd) && config != Some(cwd.join(".claude").as_path())
 }
 
-/// Claude Code resumes only a conversation it has written down: without a frame
-/// of this session or the transcript file there is nothing to continue.
+/// Claude Code resumes only a conversation it has written down. Existing
+/// transcripts also cover sessions created before the marker was introduced.
 fn resumable(seen: bool, transcript: bool) -> bool {
-    seen && transcript
+    // Existing transcripts predate the marker; they are still valid conversations.
+    seen || transcript
+}
+
+#[test]
+fn without_a_written_conversation_a_turn_starts_over() {
+    for (seen, transcript, resume) in [
+        (false, false, false), // cut before any output: the CLI never began
+        (false, true, true),   // existing transcript is enough after an upgrade
+        (true, false, true),   // the marker proves the CLI knows the conversation
+        (true, true, true),    // a conversation to continue
+    ] {
+        assert_eq!(resumable(seen, transcript), resume);
+    }
 }
 
 /// Where Claude Code keeps a conversation: <config>/projects/<cwd, / and . as ->/<id>.jsonl.
 fn transcript_path(config: &Path, cwd: &str, id: &str) -> PathBuf {
     config.join("projects").join(cwd.replace(['/', '.'], "-")).join(format!("{id}.jsonl"))
+}
+
+#[test]
+fn the_transcript_lives_under_the_slashed_cwd() {
+    assert_eq!(
+        transcript_path(Path::new("/cfg"), "/home/w/.proj", "s1"),
+        Path::new("/cfg/projects/-home-w--proj/s1.jsonl")
+    );
 }
 
 fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
@@ -239,9 +278,9 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
     }
 }
 
-/// The words the CLI gets: the message, or a nudge when the turn was cut.
-pub(in crate::adapters) fn prompt(row: &Value) -> &str {
-    if row["resumed"] == true {
+/// The words the CLI gets: the message, or a nudge when a real conversation continues.
+pub(in crate::adapters) fn prompt(row: &Value, fresh: bool) -> &str {
+    if row["resumed"] == true && !fresh {
         "Your turn was cut off by a Herder restart. Continue where you left off."
     } else {
         row["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
@@ -276,9 +315,10 @@ pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Pat
 pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
-    let messages = row["messages"].as_array().unwrap();
     let cwd = PathBuf::from(info["cwd"].as_str().unwrap());
     let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    // No frame of this session was ever read, or the transcript is gone:
+    // Claude Code has no conversation to resume, so the turn starts it over.
     let fresh = !resumable(
         dir.join("seen").exists(),
         env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
@@ -360,11 +400,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
-    let prompt = if row["resumed"] == true && !fresh {
-        prompt(row)
-    } else {
-        messages.last().unwrap()["text"].as_str().unwrap()
-    }.to_owned();
+    let prompt = prompt(row, fresh).to_owned();
     if let Some(owner) = owner {
         return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
     }

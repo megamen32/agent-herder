@@ -41,6 +41,7 @@ pub mod adapters {
     pub mod quota_envelope;
     pub mod plan_pool;
     pub mod quota_providers;
+    pub mod skill_review;
     #[cfg(unix)]
     pub mod worker_accounts;
     #[cfg(unix)]
@@ -88,8 +89,10 @@ pub mod adapters {
         pub mod extension_files;
         pub mod extension_set;
         pub mod extensions;
+        pub(crate) mod memory_brief;
         pub mod read;
         mod recovery_quota;
+        pub mod start_retry;
         pub mod watchdog;
     }
     pub mod chatgpt;
@@ -180,6 +183,7 @@ pub mod application {
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
+    pub mod account_names;
     pub mod account_use;
     pub mod limit_history;
     pub mod limit_resets;
@@ -192,6 +196,7 @@ pub mod application {
     pub mod lease_queue;
     pub mod list;
     pub mod model_quotas;
+    pub mod limit_rates;
     pub mod models;
     pub mod plan_accounts;
     pub mod plan_credentials;
@@ -205,6 +210,7 @@ pub mod application {
     pub mod lease_announce;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_turn;
+    pub mod owner_notices;
     pub mod process_resources;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod project_release_bridge;

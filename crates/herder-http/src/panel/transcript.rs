@@ -4,6 +4,13 @@
 use super::*;
 use herder_http::history::{parse_cursor, parse_limit, transcript_body};
 
+/// Keys in a chat are not for the screen: the page shows a mark instead.
+pub(super) fn without_keys(messages: &[Value]) -> Vec<Value> {
+    use herder::application::found_keys::{hide, map_strings};
+    let mut change = |text: &str| hide(text, &mut |_, _| Some("[ключ скрыт]".to_owned()));
+    messages.iter().map(|message| map_strings(message, &mut change)).collect()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TranscriptQuery {
@@ -51,7 +58,7 @@ pub(super) async fn transcript(
         .and_then(Value::as_array)
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
     let complete = result.pointer("/page/complete") == Some(&Value::Bool(true));
-    let mut body = transcript_body(&session, messages, complete, limit, offset, latest);
+    let mut body = transcript_body(&session, &without_keys(messages), complete, limit, offset, latest);
     // Display evidence comes only from the scoped owner read for this session,
     // never from generic account quota telemetry or an older transcript page.
     // The current scanner observation is independent of history pagination.
@@ -62,4 +69,13 @@ pub(super) async fn transcript(
         body["transcript"]["quotaStop"] = result["quota_stop"].clone();
     }
     Ok(Json(body))
+}
+
+#[test]
+fn a_key_in_a_chat_is_not_shown() {
+    let key = format!("ghp_{}", "aB3dE6gH9k".repeat(4));
+    let shown = without_keys(&[json!({"id":"m1","text":format!("curl with {key} now"),"parts":[{"text":format!("Bearer {key}")}]})]);
+    assert!(!shown[0].to_string().contains(&key), "{}", shown[0]);
+    assert_eq!(shown[0]["text"], "curl with [ключ скрыт] now");
+    assert_eq!(shown[0]["id"], "m1");
 }
