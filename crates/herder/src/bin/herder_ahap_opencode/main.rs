@@ -45,6 +45,7 @@ const METHODS: &[&str] = &[
     "listModels",
     "listExtensions",
     "applyExtension",
+    "applySkillSwitch",
     "createSession",
     "sendMessage",
     "stopSession",
@@ -358,6 +359,22 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
                 Err(ExtensionReadError::ProjectNotFound) => Err(Fault { message: "Project directory not found", ..BAD }),
                 Err(ExtensionReadError::Unavailable) => Err(FAILED),
             };
+        }
+        "applySkillSwitch" => {
+            let options: wire::SkillSwitchOptions = serde_json::from_value(opts).map_err(|_| BAD)?;
+            let results = extension_set::apply_skill_switch(peer, &options.changes).await
+                .map_err(|code| Fault {
+                    message: code,
+                    data: Some(json!({"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":code})),
+                    ..FAILED
+                })?;
+            let rows = options.changes.into_iter().zip(results).map(|(change, result)| {
+                match result {
+                    Ok(receipt) => json!({"name":change.name,"receipt":receipt}),
+                    Err(code) => json!({"name":change.name,"code":code}),
+                }
+            }).collect();
+            return Ok(Value::Array(rows));
         }
         "applyExtension" => {
             let change = serde_json::from_value(opts).map_err(|_| BAD)?;

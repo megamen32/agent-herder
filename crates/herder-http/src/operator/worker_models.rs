@@ -121,7 +121,8 @@ async fn subscriptions(State(store): State<Store>) -> Answer {
     let (names, own) = tokio::task::spawn_blocking(move || (limit_history::account_names(&state), account_names::load(&state)))
         .await
         .unwrap_or_default();
-    let mut board = limit_board::board(&snapshot["plans"], &snapshot["limits"], &models.account_plans, &names, &own, now);
+    let mut board = limit_board::board_with_rates(&snapshot["plans"], &snapshot["limits"],
+        &models.account_plans, &names, &own, now, &snapshot["modelRates"], &snapshot["readWeekly"]);
     board["checkedAt"] = snapshot["checkedAt"].clone();
     board["modelRates"] = limit_board::named_rates(snapshot["modelRates"].clone(), &board["subscriptions"]);
     Ok(Json(board))

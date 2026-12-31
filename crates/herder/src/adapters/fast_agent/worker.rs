@@ -185,7 +185,7 @@ fn usage(trace: &Value, session: &Value, spec: &str) -> Option<Value> {
 }
 
 fn load(path: &Path) -> io::Result<Value> {
-    Ok(serde_json::from_reader(File::open(path)?)?)
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
 fn execute(
