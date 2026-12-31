@@ -78,14 +78,23 @@ async fn one_letter_wakes_the_subscribed_test_agent_with_a_resumable_receipt() {
         url.clone(),
     ));
     let token = oauth.issue_local_token("agent-herder-owner").await.unwrap();
+    let fleet = Arc::new(crate::fleet_api::Fleet {
+        local_host: "host".into(),
+        profile: "instance".into(),
+        principal: "fixture".into(),
+        sender: None,
+        peers: vec![],
+        local_peers: None,
+    });
     let service = StreamableHttpService::new(
-        || {
+        move || {
             Ok(crate::neighbour_tools::Fleet::new(
                 Arc::new(TestHandler),
                 ("host", "instance"),
                 false,
                 &[],
                 None,
+                fleet.clone(),
             )
             .with_mail_events(true))
         },

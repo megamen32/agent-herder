@@ -215,6 +215,20 @@ fn answer(name: &str, host: Option<&str>, reply: Result<Value, &'static str>, lo
     }
 }
 
+fn fleet_switch_args(name: &str, args: &Map<String, Value>) -> Option<Value> {
+    use herder::mcp::catalog::{self, Discover, Request};
+    let mut args = Value::Object(args.clone());
+    let req = catalog::dispatch(name, args.clone()).ok()?;
+    match req.request {
+        Request::Discover(Discover::SetExtension { instance_ref: None, change, .. })
+            if matches!(change.key(), "enable" | "disable") => {
+                args.as_object_mut()?.remove("action");
+                Some(args)
+            }
+        _ => None,
+    }
+}
+
 /// The MCP handler of this machine with the other machines beside it.
 pub(crate) struct Fleet<H> {
     own: Arc<H>,
@@ -223,13 +237,14 @@ pub(crate) struct Fleet<H> {
     launched: bool,
     mail_events: bool,
     questions:Option<crate::panel::human_question_mcp::Questions>,
+    extension_fleet: Arc<crate::fleet_api::Fleet>,
 }
 
 impl<H> Fleet<H> {
-    pub(crate) fn new(own: Arc<H>, primary: (&str, &str), launched: bool, readers: &[crate::preflight::Reader],questions:Option<crate::panel::human_question_mcp::Questions>) -> Self {
+    pub(crate) fn new(own: Arc<H>, primary: (&str, &str), launched: bool, readers: &[crate::preflight::Reader],questions:Option<crate::panel::human_question_mcp::Questions>, extension_fleet: Arc<crate::fleet_api::Fleet>) -> Self {
         let mut owners: Vec<Owner> = readers.iter().map(|(node, id, ..)| (node.clone(), id.clone())).collect();
         owners.push((primary.0.into(), primary.1.into()));
-        Self { own, owners, launched, questions, mail_events: false }
+        Self { own, owners, launched, questions, extension_fleet, mail_events: false }
     }
 
     pub(crate) fn with_mail_events(mut self, enabled: bool) -> Self {
@@ -303,11 +318,19 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let Some(all) = shared() else { return self.own.call_tool(request, ctx).await };
         let args = request.arguments.clone().unwrap_or_default();
+        let caller = ctx.extensions.get::<axum::http::request::Parts>().and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>());
+        // The HTTP entry gate has already authenticated the owner. A session-bound
+        // caller still goes through its ordinary scoped authority, not the cabinet.
+        if !self.launched && caller.is_none()
+            && let Some(switch) = fleet_switch_args(&request.name, &args)
+        {
+            let answer = crate::operator::extensions::switch_fleet(&self.extension_fleet, &switch).await;
+            return Ok(CallToolResult::structured(answer).into());
+        }
+        let Some(all) = shared() else { return self.own.call_tool(request, ctx).await };
         let others = all.everyone().await;
         let shape = Shape::of(&args);
-        let caller = ctx.extensions.get::<axum::http::request::Parts>().and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>());
         match plan(&request.name, &args, self.launched || caller.is_some(), &self.owners, &others) {
             Plan::Local => self.own.call_tool(request, ctx).await,
             Plan::Only(field, index) => {
