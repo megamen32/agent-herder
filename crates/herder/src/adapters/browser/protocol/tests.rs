@@ -430,6 +430,7 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     cfg.home = home.path().into();
     let drafts = super::super::sessions::Sessions::store(&cfg);
     let draft = drafts.create("Initial prompt").unwrap();
+    drafts.begin(&draft.id).unwrap();
     drafts.bind(&draft.id, BOUND, "input-1", "bezbrowser-tab-2").unwrap();
     let draft_id = format!("chatgpt::{}", draft.id.replacen(':', "%3A", 1));
     let frames = [
