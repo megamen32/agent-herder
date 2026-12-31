@@ -190,11 +190,11 @@ export function dotActionExport(context: any, actions: any[], result: any): { id
   return { id, markdown };
 }
 
-// Pure: the last error and, when several places were tried, what each of them answered.
+// Pure: the last error and, when a place was tried, what each of them answered.
 export function failure(error: any): string {
   const last = String(error).slice(0, 600);
   const tried: string[] = error?.tried ?? [];
-  return tried.length > 1 ? `${last}\nPlaces tried:\n${tried.map(line => `- ${line.slice(0, 240)}`).join("\n")}` : last;
+  return tried.length > 0 ? `${last}\nPlaces tried:\n${tried.map(line => `- ${line.slice(0, 240)}`).join("\n")}` : last;
 }
 
 type Part = { members: string[] } | { models: any[] };

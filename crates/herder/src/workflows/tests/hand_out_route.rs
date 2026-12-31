@@ -72,6 +72,56 @@ fn a_failed_item_names_every_place_that_was_tried() {
     panic!("the ask does not end");
 }
 
+#[test]
+fn hand_out_reports_the_last_dispatch_error_even_with_only_one_place() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let places = [
+        ("fast-agent-local", "opencodex/pro100/gpt-6-luna", "workflow dispatch attempt limit reached: code: no room"),
+        ("other", "model", "code: account_not_allowed"),
+    ];
+    for count in [1, 2] {
+        let route = places[..count].iter().map(|(instance, model, _)| json!({"instance": instance, "model": model})).collect::<Vec<_>>();
+        let start = json!({"id": "unban-receipts-ci", "topic": "antiwhorebot", "me": "herder-hands-job",
+            "folder": "/srv/TelegramAuto/AntiWhoreBot", "prompt": "run CI", "route": route});
+        let (mut journal, mut report) = (Journal::new(), Value::Null);
+        for _ in 0..40 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let entry = if call.kind == "agent.ask" {
+                    let (_, _, last_error) = places.iter().find(|(_, model, _)| call.args["model"].as_str() == Some(*model)).unwrap();
+                    let (action, error) = if call.args["attempt"] == 1 {
+                        ("retry", "earlier transient error")
+                    } else {
+                        ("fallback", *last_error)
+                    };
+                    let error = format!("workflow_ask:{}", json!({"action": action, "error": error, "unsent": true}));
+                    JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 }
+                } else {
+                    let value = match call.args["tool"].as_str() {
+                        Some("goal_list") => json!({"start": [start], "held": []}),
+                        Some("goal_set") if call.args["args"]["answer"].is_object() => {
+                            report = call.args["args"]["answer"].clone();
+                            json!({})
+                        }
+                        _ => json!({}),
+                    };
+                    JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 }
+                };
+                journal.insert(call.key, entry);
+            }
+        }
+        assert_eq!(report["outcome"], "lost", "{report}");
+        let result = report["result"].as_str().unwrap();
+        let expected = places[..count].iter().map(|(instance, model, error)| format!("- {instance}/{model}: {error}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(result.split_once("\nPlaces tried:\n").map(|(_, details)| details), Some(expected.as_str()), "{result}");
+        assert!(!result.contains("earlier transient error"), "{result}");
+    }
+}
+
 /// What the free judge writes goes through the engine's own reader of structured answers,
 /// so an answer the engine cannot take shows here as a worker on the usual route.
 #[test]
