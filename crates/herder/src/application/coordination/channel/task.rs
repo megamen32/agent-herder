@@ -448,8 +448,20 @@ fn check_letter(topic: &str, task: &Task, by: &str) -> String {
 pub fn decide_task(
     channel: &Channel,
     topic: &str,
+    line: TaskLine,
+    clock: &Clock<'_>,
+) -> Result<TaskDecision, Code> {
+    decide_task_guarded(channel, topic, line, clock, false)
+}
+
+/// A hand-out result is conditional on the item not having been cancelled.
+/// Explicit ordinary edits may still reopen it.
+pub fn decide_task_guarded(
+    channel: &Channel,
+    topic: &str,
     mut line: TaskLine,
     clock: &Clock<'_>,
+    unless_cancelled: bool,
 ) -> Result<TaskDecision, Code> {
     let filed = line.id.trim().is_empty();
     if filed {
@@ -480,6 +492,13 @@ pub fn decide_task(
             line: None,
         })
     };
+    // The router and its workers can return after an explicit cancellation.
+    // Test the current item inside the store transaction, not a prior read.
+    if (unless_cancelled || super::super::hand_out::is_hands(&line.goal.from))
+        && current.is_some_and(|task| task.goal.state == GoalState::Cancelled)
+    {
+        return Ok(unchanged(None).unwrap());
+    }
     let refiled = filed && line.follow.is_none() && current.is_some_and(|task| task.goal.state.open());
     // Two scans can pick different branches before either workflow takes the lock.
     if line.goal.state == Some(GoalState::Active) && super::super::hand_out::is_hands(&line.goal.from)
