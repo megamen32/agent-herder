@@ -1,9 +1,9 @@
-export type SearchHarness = "codex" | "zcode" | "opencode";
+export type SearchHarness = string;
 
 export type SessionSearchPreferences = { query: string };
 export type AdvancedSearchPreferences = {
   query: string;
-  harnesses: SearchHarness[];
+  harnesses: SearchHarness[] | null;
   project: string;
   from: string;
   to: string;
@@ -15,13 +15,12 @@ type RecordValue = Record<string, unknown>;
 export const SESSION_SEARCH_STORAGE_KEY = "agent-herder.session-search";
 export const ADVANCED_SEARCH_STORAGE_KEY = "agent-herder.advanced-search";
 
-const HARNESSES: readonly SearchHarness[] = ["codex", "zcode", "opencode"];
 const MAX_QUERY_LENGTH = 2048;
 const MAX_PROJECT_LENGTH = 512;
 
 export const DEFAULT_ADVANCED_SEARCH_PREFERENCES: AdvancedSearchPreferences = {
   query: "",
-  harnesses: [...HARNESSES],
+  harnesses: null,
   project: "",
   from: "",
   to: "",
@@ -48,9 +47,9 @@ function validDate(value: unknown): string {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value ? value : "";
 }
 
-function normalizeHarnesses(value: unknown): SearchHarness[] {
-  if (!Array.isArray(value)) return [...HARNESSES];
-  return [...new Set(value.filter((item): item is SearchHarness => HARNESSES.includes(item as SearchHarness)))];
+function normalizeHarnesses(value: unknown): SearchHarness[] | null {
+  if (!Array.isArray(value)) return null;
+  return [...new Set(value.filter((item): item is SearchHarness => typeof item === "string" && item.length <= 128 && item.trim() === item && item !== ""))];
 }
 
 export function readSessionSearchPreferences(storage: Storage): SessionSearchPreferences {
@@ -68,7 +67,7 @@ export function writeSessionSearchPreferences(storage: Storage, preferences: Ses
 
 export function readAdvancedSearchPreferences(storage: Storage): AdvancedSearchPreferences {
   const saved = parseRecord(storage, ADVANCED_SEARCH_STORAGE_KEY);
-  if (!saved) return { ...DEFAULT_ADVANCED_SEARCH_PREFERENCES, harnesses: [...HARNESSES] };
+  if (!saved) return { ...DEFAULT_ADVANCED_SEARCH_PREFERENCES };
   return {
     query: boundedString(saved.query, "", MAX_QUERY_LENGTH),
     harnesses: normalizeHarnesses(saved.harnesses),

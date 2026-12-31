@@ -219,12 +219,6 @@ export const REVIEW_SCHEMA = {
   } } },
 };
 
-// The free judge reads the exports; the everyday reviewer takes over when it has no place.
-const REVIEW_ROUTE = [
-  { instance: "free", model: "judge", retries: 2 },
-  { instance: "opencode-noticeplace-local", model: "opencodex/gpt-6-luna", retries: 2 },
-];
-
 // Pure: one short name for one kind of fault, so runs count the same fault together.
 export const faultKey = (fault: string) =>
   String(fault ?? "").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 80);
@@ -261,14 +255,14 @@ export const reviewPrompt = (batch: Array<{ id: string; markdown: string }>, key
 
 // Facts and effects of the review: read each fresh export once, store the counts behind a revision
 // fence, attach the list when there is one. A failed ask or store drops this batch only.
-export async function reviewExports(fresh: Array<{ id: string; markdown: string }>) {
+export async function reviewExports(fresh: Array<{ id: string; markdown: string }>, route: AskStep[]) {
   for (let at = 0; at < fresh.length; at += PER_REVIEW) {
     const batch = fresh.slice(at, at + PER_REVIEW);
     const entry = (await state.list()).find(one => one.key === "dot-review");
     const keys = (entry?.value?.faults ?? []).map((one: FaultCount) => one.fault).join("; ") || "none yet";
     let said: { exports?: Array<{ id: string; faults?: string[] }> };
     try {
-      said = await ask(reviewPrompt(batch, keys), { route: REVIEW_ROUTE, schema: REVIEW_SCHEMA, maxMs: 300000, questions: false });
+      said = await ask(reviewPrompt(batch, keys), { route, schema: REVIEW_SCHEMA, maxMs: 300000, questions: false });
     } catch (error) {
       await log(`dot review: no answer: ${String(error).slice(0, 180)}`);
       return;
@@ -312,7 +306,7 @@ export function keptPlaces(route: any[], judged: any[]): any[] {
 }
 
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.
-export default async function main(args: { takeMs?: number; quietMs?: number; lookMs?: number } = {}) {
+export default async function main(args: { takeMs?: number; quietMs?: number; lookMs?: number; reviewRoute?: AskStep[] } = {}) {
   const call = (tool: string, args: unknown): Promise<any> => retry(5, async (attempt) => {
     if (attempt > 1) await sleep(30000);
     return herder(tool, args as Record<string, unknown>);
@@ -518,6 +512,6 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
   }
   const results = await started;
-  try { await reviewExports(freshExports); } catch (error) { await log(`dot review failed: ${String(error).slice(0, 180)}`); }
+  try { await reviewExports(freshExports, args.reviewRoute ?? [{ retries: 2 }]); } catch (error) { await log(`dot review failed: ${String(error).slice(0, 180)}`); }
   return results;
 }

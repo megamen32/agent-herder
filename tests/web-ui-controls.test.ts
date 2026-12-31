@@ -1,6 +1,9 @@
 import ts from "typescript";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { HarnessAutomationSettings } from "../src/web-ui/harness-automation-settings.js";
 import { matchesSessionQuery } from "../src/web-ui/session-list.js";
 import { DEFAULT_THEME, applyTheme, normalizeTheme, readTheme, writeTheme } from "../src/web-ui/theme.js";
 import { currentModelOption, modelSwitchSupported, requestModelChange, shortModelLabel } from "../src/web-ui/model-chip.js";
@@ -91,7 +94,7 @@ describe("mobile chat and session controls", () => {
     expect(main).not.toContain('/api/autopilot/choices/select');
     expect(main).toContain('AutopilotChoiceStatus');
     expect(automationSettings).toContain('role="switch"');
-    expect(main).toContain('useSessionAutomation(api, activeSession)');
+    expect(main).toContain('useSessionAutomation(api, activeSession, nativeCapabilities?.autopilot === true)');
     expect(inspectorSource).toContain('"autopilot", Boolean(scope');
     expect(inspectorSource).toContain('aria-label="Автопилот для текущей сессии"');
     expect(inspectorSource).toContain('"session-autostart", Boolean(scope');
@@ -692,4 +695,14 @@ it("imports shared UI contracts only as types from the UI boundary", () => {
     ["web-ui/quota-panel.tsx", ["AgentActivityStatistics", "DistributionSummary", "ActivitySource", "ActivityProgress"]],
     ["web-ui/fleet/RemoteSessionView.tsx", ["NativeTranscriptEvent", "NativeTranscriptAuthor"]],
   ] as const) for (const name of names) expect(ast(file).statements.some(node => (ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node)) && node.name.text === name && node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)), `${file}: ${name}`).toBe(true);
+});
+
+
+it("exposes the autopilot switch for an unregistered capability-bearing adapter", () => {
+  const fixture = "fixture-unregistered";
+  const render = (available: string[]) => renderToStaticMarkup(createElement(HarnessAutomationSettings, {
+    mode: "autopilot", available: new Set(available), enabled: new Set([fixture]), onToggle: () => {},
+  }));
+  expect(render([fixture])).toContain('role="switch" aria-label="Автопилот · fixture-unregistered" aria-checked="true"');
+  expect(render([])).not.toContain(fixture);
 });

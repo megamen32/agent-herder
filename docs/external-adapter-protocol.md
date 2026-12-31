@@ -139,6 +139,23 @@ harness. Never silently downgrade. New methods and optional metadata are
 additive; ignore unknown capabilities. Changing required fields, meanings,
 effects or closed enum values requires a new negotiated version.
 
+Fleet creation and the control panel consume the adapter's own declaration.
+For named, workspace-based creation, declare `create: true` and implement
+`createSession`. A legacy declaration of `createSession` in `methods` also
+advertises creation; an explicit `create: false` overrides that inference.
+The `createOptions` object may declare `serviceTier` or `reasoningEffort` as
+booleans if creation accepts those parameters. `preferModelVariants` advertises
+that the model picker should prefer explicit variants to their catalog alias.
+
+The `controlCapabilities` object declares per-session UI controls, such as
+`steer`, `serviceTier`, `composerGoal`, `continueByMessage`, and `indexedSearch`.
+Only a boolean `true` enables a control; another adapter using the same display
+name does not inherit it. `pollHistory` opts the session into the lightweight
+history refresh. Explicit `attachmentCaptionRequired: false` opts into sending
+files without a synthesized caption. These declarations are not authorization:
+the owner still resolves and authorizes the target of every write.
+
+
 ```json
 {"harness":"example","name":"Example","capabilities":{"methods":["init","getSession"],"controlCapabilities":{"resume":false}}}
 ```

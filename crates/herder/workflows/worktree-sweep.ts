@@ -1,6 +1,6 @@
 // Removes the git worktrees agents left behind: what is only in the folder goes into git first, then the folder goes.
 // Work that never reached the main branch is read by Luna, and what is useful becomes an item for the coordinator of
-// the project: a branch alone is forgotten. Save as worktree-sweep on opencode-noticeplace-local. Needs trusted exec.
+// the project: a branch alone is forgotten. Save as worktree-sweep on an owner with trusted exec.
 // Bring one back: git worktree add PATH BRANCH, and if a saved state exists (git for-each-ref refs/archive/worktrees):
 // git -C PATH restore --source=REF --worktree .
 // Off: workflow_automation_update enabled false. One worktree stays: git worktree lock PATH --reason WHY.
@@ -46,10 +46,6 @@ export const waiting = (kept: Kept, time: number): Kept => Object.fromEntries(Ob
 const chatsPerRun = 5, answerIn = 40 * 60000;
 const perAsk = 6;    // works of one repository read in one chat
 const perLetter = 8; // works in one item; its text may have 16 KiB
-const route = [
-  { instance: "opencode-noticeplace-local", model: "opencodex/gpt-6-luna", retries: 2 },
-  { instance: "claude-code-local", model: "haiku", retries: 2 },
-];
 const schema = { type: "object", additionalProperties: false, required: ["works"], properties: { works: { type: "array", items: {
   type: "object", additionalProperties: false, required: ["ref", "verdict", "title", "purpose", "done", "missing", "secrets"], properties: {
     ref: { type: "string" }, verdict: { enum: ["useful", "useless", "unclear"] }, title: { type: "string" }, purpose: { type: "string" },
@@ -430,7 +426,7 @@ async function python(command: "scan" | "drop" | "push", want: unknown) {
 }
 
 // {preview: true} only tells what would happen (it fetches from origin, no folder, branch or state changes); {repos: ["/path/.git"]} looks at these alone.
-export default async function main(args: { preview?: boolean; repos?: string[]; limit?: number } = {}) {
+export default async function main(args: { preview?: boolean; repos?: string[]; limit?: number; reviewRoute?: AskStep[] } = {}) {
   const start = await now(), quietH = quietDays * 24;
   const kept = args?.preview ? {} : waiting(await state.get("kept") ?? {}, start);
   const removed: string[] = [], saved: { [path: string]: string } = {}, stays: { [path: string]: string } = {}, plan: { [path: string]: string } = {};
@@ -483,7 +479,7 @@ export default async function main(args: { preview?: boolean; repos?: string[]; 
       await state.set("reading", await now() + answerIn + 10 * 60000);
       let answers: Judged[] = [];
       try {
-        answers = (await ask<{ works: Judged[] }>(question(works), { route: route.map(place => ({ ...place, cwd: works[0].folder })), schema, maxMs: answerIn, questions: false })).works;
+        answers = (await ask<{ works: Judged[] }>(question(works), { route: (args.reviewRoute ?? [{ retries: 2 }]).map(place => ({ ...place, cwd: works[0].folder })), schema, maxMs: answerIn, questions: false })).works;
       } catch (error) { failed = message(error); }
       const sorted = sort(works, answers), read = works.map(work => work.ref);
       useless.push(...sorted.useless);

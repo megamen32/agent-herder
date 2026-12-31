@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Discovery comes from the authenticated peer and has already been checked against its address.
+/// Legacy AHAP adapters can declare the method without the explicit `create` flag.
+pub(super) fn creation_options(metadata: &Value) -> Option<Value> {
+    let caps = &metadata["capabilities"];
+    let enabled = caps["create"].as_bool().unwrap_or_else(|| {
+        caps["methods"].as_array().is_some_and(|methods| methods.iter().any(|m| m == "createSession"))
+    });
+    enabled.then(|| json!({
+        "reasoningEffort": caps["createOptions"]["reasoningEffort"] == true,
+        "serviceTier": caps["createOptions"]["serviceTier"] == true,
+        "preferModelVariants": caps["createOptions"]["preferModelVariants"] == true,
+    }))
+}
+
+fn accepts_options(options: &Value, request: &Value) -> bool {
+    ["reasoningEffort", "serviceTier"].into_iter().all(|field| {
+        request.get(field).is_none() || options[field] == true
+    })
+}
+
 fn named_create_args(instance_ref: &str, name: &Value, cwd: &str, request: &Value) -> Value {
     let mut args = json!({"instance_ref": instance_ref, "name": name, "cwd": cwd});
     for field in ["model", "reasoningEffort", "serviceTier"] {
@@ -21,11 +41,7 @@ pub(super) async fn create(
     let harness = field(&request, "harness")?;
     let _ = field(&request, "name")?;
     let cwd = field(&request, "cwd")?;
-    if !std::path::Path::new(cwd).is_absolute()
-        || !matches!(harness, "codex" | "zcode" | "opencode")
-        || (harness != "codex"
-            && (request.get("serviceTier").is_some() || request.get("reasoningEffort").is_some()))
-    {
+    if !std::path::Path::new(cwd).is_absolute() {
         return Err(invalid("invalid_create_request"));
     }
     let reject = |reason| {
@@ -34,26 +50,26 @@ pub(super) async fn create(
             Json(json!({"inputId":id,"state":"not_attempted","retryable":false,"reason":reason})),
         )
     };
-    let mut selected = fleet
+    let selected = fleet
         .everyone()
         .await
         .into_iter()
         .filter(|p| p.host == host && p.harness == harness);
     let mut peer = None;
+    let mut unsupported_options = false;
     for candidate in selected {
         let Ok(meta) = candidate.metadata().await else { continue };
-        let methods = meta.pointer("/capabilities/methods").and_then(Value::as_array);
-        if meta.pointer("/capabilities/create") == Some(&Value::Bool(true))
-            || methods.is_some_and(|m| m.iter().any(|v| v == "createSession"))
-        {
-            peer = Some(candidate);
-            break;
+        let Some(options) = creation_options(&meta) else { continue };
+        if !accepts_options(&options, &request) {
+            unsupported_options = true;
+            continue;
         }
+        peer = Some(candidate);
+        break;
     }
-    let Some(peer) = peer else { return Ok(reject("native_create_unavailable")); };
-    if peer.metadata().await.is_err() {
-        return Ok(reject("native_preflight_read_failed"));
-    }
+    let Some(peer) = peer else {
+        return Ok(reject(if unsupported_options { "native_create_options_unsupported" } else { "native_create_unavailable" }));
+    };
     let args = named_create_args(&peer.instance, &request["name"], cwd, &request);
     let result = peer.call("session_create_named",args).await.map(|row| {
         if row["effect"] == "none" {
@@ -93,6 +109,24 @@ pub(super) async fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_adapter_declares_exact_create_options() {
+        let fixture = |caps| json!({"harness":"fixture-unregistered","capabilities":caps});
+        for (caps, expected) in [
+            (json!({}), None),
+            (json!({"create":false,"methods":["createSession"]}), None),
+            (json!({"methods":["createSession"]}), Some(json!({"reasoningEffort":false,"serviceTier":false,"preferModelVariants":false}))),
+            (json!({"create":true,"createOptions":{"serviceTier":true,"reasoningEffort":"yes"}}),
+                Some(json!({"reasoningEffort":false,"serviceTier":true,"preferModelVariants":false}))),
+        ] {
+            assert_eq!(creation_options(&fixture(caps)), expected);
+        }
+        let options = json!({"serviceTier":true,"reasoningEffort":false});
+        assert!(accepts_options(&options, &json!({"serviceTier":"fast"})));
+        assert!(accepts_options(&options, &json!({"model":"m"})));
+        assert!(!accepts_options(&options, &json!({"reasoningEffort":"high"})));
+    }
 
     #[test]
     fn named_create_args_does_not_forward_request_key() {

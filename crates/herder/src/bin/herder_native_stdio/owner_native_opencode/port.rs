@@ -1,5 +1,4 @@
 use super::*;
-use herder::adapters::ahap_dispatch::local_extensions;
 
 impl ApplicationPort for OwnerApp {
     fn call<'a>(
@@ -134,7 +133,7 @@ impl ApplicationPort for OwnerApp {
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
-            let capabilities = local_extensions(&self.policy.harness);
+            let capabilities = herder::adapters::opencode::create_manifest::declared_capabilities();
             if let Some(result) = super::super::owner_policy::extensions::call(
                 identity,
                 &request,

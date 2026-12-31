@@ -29,6 +29,20 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/insta
 
 This creates a fresh protected owner authority and isolated Codex home, waits for the real /health endpoint and displays the loopback address. Keep the terminal open; Ctrl-C stops only this cabinet. Follow the printed Codex login command once if authentication is needed. Local processes on this machine can act as the owner; do not expose this port or use this mode on a shared host. Re-run to update; existing profile/state are preserved, and a running cabinet is not restarted. For the stable release channel, see [release channels](docs/release-channels.md).
 
+Codex is not required for installation. To start the cabinet with a different
+adapter, first provision its trusted owner profile, including an explicit
+`owner.kind`, then pass the profile when starting the local cabinet:
+
+```sh
+export AGENT_HERDER_LOCAL_OWNER_PROFILE=/absolute/path/to/owner-profile.json
+python3 ~/.local/share/agent-herder/current/start-local.py ~/.local/share/agent-herder
+```
+
+You can also pass the same environment variable to `install.sh --start-local`.
+The launcher neither creates nor changes a default Codex profile in that mode.
+Existing owner files without `kind` need an explicit value before upgrading;
+use the adapter that already owns the profile, not the name of the machine.
+
 ### Build from source
 
 ```sh

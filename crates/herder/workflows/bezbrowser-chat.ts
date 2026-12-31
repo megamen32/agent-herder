@@ -194,7 +194,7 @@ async function serve(f: Found, args: Args): Promise<unknown> {
     const request = requested(utf8(bytes), offset !== null);
     const seatKey = `chat:${f.conversationId}`, turns = args.turns ?? 12;
     // Owner 29.12: Instant runs on pro100 only, never on maha.
-    const accounts = args.accounts ?? ["chatgpt-pro100-srv"];
+    const accounts = args.accounts ?? [];
     let seat: Seat = seated(await state.get(seatKey), accounts), page = await look(f, 0), skip = 0;
     const attached = attachments(request.context);
     let prompt = opening(!seat, request.text, attached, page);
@@ -264,6 +264,7 @@ export const listenUntil = (at: number) => (Math.floor(at / (10 * minute)) + 1) 
 
 // One loop for all machines, because a run does its calls one after another: a long wait would hold up the answers.
 export default async function main(args: Args = {}) {
+  if (!args.accounts?.length) throw Error("Configure the permitted accounts in workflow args.accounts before enabling the recipe");
   const from = await now(), until = args.listenMs === undefined ? listenUntil(from) : from + args.listenMs;
   const seen = new Set<string>(), served: Promise<unknown>[] = [], restUntil: Record<string, number> = {};
   let busy = 0;

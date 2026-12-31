@@ -92,10 +92,27 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub(crate) fn workflow_declarations(self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::ChatGpt => json!({"singleTurn":true,"idleSessionCosts":true,"oneContinueInARow":true,
+                "sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
+                "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove"]}}}),
+            Self::Zai => json!({"preclickDiagnostics":true}),
+            Self::DeepSeek => json!({}),
+        }
+    }
+
     /// Controls advertised in this adapter's initialize manifest.
     pub fn control_capabilities(self) -> serde_json::Value {
         let mut controls = serde_json::json!({"cancelTurn":true,"permissionReply":false,"steer":false});
+        if matches!(self, Self::ChatGpt | Self::Zai) {
+            controls["pollHistory"] = serde_json::json!(true);
+        }
         if self == Self::ChatGpt {
+            controls["composerGoal"] = serde_json::json!(true);
+            controls["autopilot"] = serde_json::json!(true);
+            controls["attachmentCaptionRequired"] = serde_json::json!(false);
             controls["sessionAttachmentDeliveryV1"] = serde_json::json!(true);
         } else if self == Self::Zai && self.supports_attachments() {
             controls["imageInput"] = serde_json::json!(true);

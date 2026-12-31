@@ -30,7 +30,7 @@ pub(super) fn exercise_codex_owner_recovery(scope: CodexHandoff) {
     fs::write(&fake, include_str!("recovery_fake_codex.py")).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let mut profile = json!({"database":f.db,"gate":f.gate,"generation":"generation",
-        "owner":{"principal":"local-owner","node":"local","instance":"codex-test",
+        "owner":{"kind":"codex","principal":"local-owner","node":"local","instance":"codex-test",
         "executable":fake,"code_home":f.root,"cwd":f.root}});
     fs::write(&f.profile, profile.to_string()).unwrap();
 

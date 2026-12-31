@@ -14,7 +14,7 @@ pub(super) fn capabilities(config: &Config) -> Value {
         "direct-cdp"
     };
     let methods = methods::available(provider, transport == "bezbrowser");
-    let manifest = json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
+    let mut manifest = json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
         "capabilities":{"concurrentReads":true,"singleTurn":false,"liveEmptyValid":matches!(provider, Provider::ChatGpt | Provider::Zai),"liveCache":matches!(provider, Provider::ChatGpt | Provider::Zai),"noSessionConvert":matches!(provider, Provider::ChatGpt | Provider::Zai),"quotaFallback":true,"nativeProtocol":transport,"methods":&methods,"deliveryModes":["queue"],
         "accountSync":config.has_session_waits(),
         "createInsideSession":provider == Provider::ChatGpt && transport == "bezbrowser",
@@ -25,7 +25,9 @@ pub(super) fn capabilities(config: &Config) -> Value {
             "guardedRecovery":provider.supports_guarded_recovery(),
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
             "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::super::MAX_ATTACHMENT_BYTES}}});
-    crate::adapters::ahap_dispatch::manifest::browser_init(manifest)
+    manifest["capabilities"].as_object_mut().unwrap()
+        .extend(provider.workflow_declarations().as_object().unwrap().clone());
+    manifest
 }
 
 #[test]

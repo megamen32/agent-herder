@@ -20,6 +20,15 @@ mod span;
 mod times;
 mod web;
 pub use web::questions::web_questions;
+
+pub(crate) fn web_declarations() -> serde_json::Value {
+    serde_json::json!({"cloudParentHost":"claude-web"})
+}
+
+#[test]
+fn web_declares_its_cloud_parent() {
+    assert_eq!(web_declarations()["cloudParentHost"], "claude-web");
+}
 pub(super) mod worker;
 #[cfg(test)]
 pub(crate) use web::limit::observation as limit_observation;

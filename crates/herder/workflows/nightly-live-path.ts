@@ -184,9 +184,10 @@ export function letter(check: Check, account: string, night: string, session?: s
     + `Chat: ${session ?? "not created"}, left open to look at. Reproduce it on the fake ChatGPT stand first.`;
 }
 
-export default async function main(args: { night?: string } = {}) {
+export default async function main(args: { night?: string; account?: string } = {}) {
   const target = "mcp:shell:server-100:agent-herder";
-  const account = "chatgpt-pro100-srv";
+  const account = args.account;
+  if (!account) throw Error("Configure the test account in workflow args.account");
   const night = args?.night ?? `day-${Math.floor(Number(await now()) / 86_400_000)}`;
   const { check, session } = await walk({
     call: async (tool, input) => {

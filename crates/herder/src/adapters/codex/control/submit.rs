@@ -251,5 +251,9 @@ pub fn turn_input(payload: crate::domain::adapter::SendPayload<'_>) -> Result<Va
 /// What this adapter says about itself in `discover_instances`; the web UI shows
 /// its attach buttons from these flags.
 pub fn declared_capabilities() -> Value {
-    json!({"create":true,"controlCapabilities": {"imageInput": true, "fileInput": false}})
+    json!({"turnReceipt":true,"scanWorkspaces":true,"exclusiveWriter":true,"nativeWorkflowTurns":true,
+        "quotaProvider":"codex","stopHook":{"ingressId":crate::adapters::LEGACY_AUTOPILOT_INGRESS},
+        "create":true,"createOptions":{"serviceTier":true,"reasoningEffort":true},
+        "controlCapabilities": {"imageInput":true,"fileInput":false,"steer":true,"serviceTier":true,
+            "continueByMessage":true,"indexedSearch":true}})
 }

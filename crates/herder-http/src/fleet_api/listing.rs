@@ -88,6 +88,7 @@ pub(super) async fn directory(
         live: bool,
         reason: Option<&'static str>,
         create: Vec<String>,
+        create_options: BTreeMap<String, Value>,
         unavailable: Vec<String>,
         sessions: BTreeMap<(String, String), Value>,
         partial: bool,
@@ -107,15 +108,14 @@ pub(super) async fn directory(
             }
         };
         host.live = true;
-        let methods = meta
-            .pointer("/capabilities/methods")
-            .and_then(Value::as_array);
-        if matches!(peer.harness.as_str(), "codex" | "opencode" | "zcode")
-            && (meta.pointer("/capabilities/create") == Some(&Value::Bool(true))
-                || methods.is_some_and(|m| m.iter().any(|v| v == "createSession")))
-            && !host.create.contains(&peer.harness)
-        {
-            host.create.push(peer.harness.clone());
+        if let Some(options) = creation_options(&meta) {
+            if !host.create.contains(&peer.harness) {
+                host.create.push(peer.harness.clone());
+            }
+            let advertised = host.create_options.entry(peer.harness.clone()).or_insert_with(|| json!({}));
+            for field in ["reasoningEffort", "serviceTier", "preferModelVariants"] {
+                advertised[field] = json!(advertised[field] == true || options[field] == true);
+            }
         }
         if let Some(list) = list {
             let value = match list {
@@ -161,7 +161,7 @@ pub(super) async fn directory(
     for (id, host) in groups {
         complete &= host.live;
         let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else{"ready"},
-            "createHarnesses":host.create,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
+            "createHarnesses":host.create,"createOptions":host.create_options,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
         if let Some(reason) = host.reason {
             row["reason"] = json!(reason);
         }

@@ -1,9 +1,8 @@
-// Save as daily-check on opencode-noticeplace-local. UTC cron: 09:00 Moscow.
+// Save as daily-check. UTC cron: 09:00 Moscow.
 // Requires trusted exec for ps and Python 3.11 in ~/.local/bin (local MCP client and delivery journal).
 export const on = { cron: '0 6 * * *' };
 const day = 86400000;
 const topic = 'agent-herder', me = 'daily-check';
-const owner = 'opencode-noticeplace-local';
 // The sandbox has no Date: UTC time of an epoch ms, as the items carry it (civil-from-days).
 export function iso(ms: number) {
   const days = Math.floor(ms / day), z = days + 719468, era = Math.floor(z / 146097), doe = z - era * 146097;
@@ -18,8 +17,8 @@ const moscowDay = (ms: number) => iso(ms + 10800000).slice(0,10);
 const parsed = (v: any) => typeof v === 'string' ? JSON.parse(v) : v;
 
 // Keep credentials and letter contents outside the workflow journal. Only counts leave the process.
-const tools = `import pathlib,json,tomllib,urllib.request as u
-c=tomllib.loads((pathlib.Path.home()/'.codex/config.toml').read_text())['mcp_servers']['agent-herder']
+const tools = `import pathlib,json,sys,tomllib,urllib.request as u
+c=tomllib.loads(pathlib.Path(sys.argv[1]).expanduser().read_text())['mcp_servers']['agent-herder']
 r=u.urlopen(u.Request(c['url'],json.dumps(dict(jsonrpc='2.0',id=1,method='tools/list',params={})).encode(),{**c['http_headers'],'Content-Type':'application/json','Accept':'application/json, text/event-stream'}),timeout=8)
 print(len(json.load(r)['result']['tools']))`;
 // Ignore sparse padding; count other malformed records while retaining readable wake evidence.
@@ -109,7 +108,8 @@ export function jobCostLines(jobs: any[], overrides?: any, weekCosts?: number[])
   }).sort((a,b) => b.cost-a.cost).slice(0,Math.min(costDefaults.maxJobs,settings.maxJobs)).map(r => r.line.replace(/[\r\n]+/g,' '));
 }
 
-export default async function main() {
+export default async function main(args: { ownerInstance?: string; mcpClientConfig?: string } = {}) {
+  const instanceScope = args.ownerInstance ? {instance_ref:args.ownerInstance} : {};
   const time = Number(await now()), since = time - day;
   const date = moscowDay(time);
   const yesterday = moscowDay(since);
@@ -132,10 +132,11 @@ export default async function main() {
   let previous: any, tasks: any[] | undefined, waiting: any[] = [];
   let costLines: string[] = [];
   await probe('baseline', 'state.get', async () => { previous = await state.get(yesterday); });
-  await probe('tools', 'tools/list over the MCP address of ~/.codex/config.toml', async (faults) => {
-    const n = metrics.tools = Number(await python(tools));
+  if (args.mcpClientConfig) await probe('tools', 'tools/list over the configured MCP connection', async (faults) => {
+    const n = metrics.tools = Number(await python(tools,args.mcpClientConfig!));
     if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
+  else notes.push('No MCP client config: skipped the direct tools/list probe.');
   for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
     await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults, told) => {
       const start = Number(await now());
@@ -178,7 +179,7 @@ export default async function main() {
     if (values.length !== 3 || !values.every(Number.isFinite)) throw Error('invalid ps');
     [metrics.cpuPercent, metrics.rssKiB, metrics.uptimeSec] = values;
   });
-  const runs = async (args: any) => parsed(await herder('workflow_runs',{instance_ref:owner,...args})).runs;
+  const runs = async (args: any) => parsed(await herder('workflow_runs',{...instanceScope,...args})).runs;
   await probe('runs', 'herder workflow_runs', async (faults) => {
     const recent: any[] = [];
     for (const state of ['failed','running','queued']) {
@@ -189,7 +190,7 @@ export default async function main() {
     const stuck = recent.filter(r => r.state === 'running' || r.state === 'queued');
     metrics.failed = failed.length;
     metrics.stuck = stuck.length;
-    const saved = new Set<string>(parsed(await herder('workflow_list',{instance_ref:owner},{select:{workflows:[{name:true}]}})).workflows.map((w:any) => w.name));
+    const saved = new Set<string>(parsed(await herder('workflow_list',instanceScope,{select:{workflows:[{name:true}]}})).workflows.map((w:any) => w.name));
     const nameOf = (r:any) => r.metadata.workflow_name ?? r.metadata.workflow;
     const after = (r:any) => nameOf(r) === me ? r.updated_at_ms : r.created_at_ms;
     const replacements = new Map<string,any[]>();
@@ -309,7 +310,7 @@ export default async function main() {
     if (tasks.some(t => t.id.startsWith(prefix) && /^\d{4}-\d{2}-\d{2}$/.test(t.id.slice(prefix.length)))) continue;
     try {
       await herder('goal_set',{topic,me,id:prefix+date,state:'open',size:'M',gain:'upkeep',
-        text:`Repair ${detail} (${date}, ${owner}). Investigate the cause and fix it without repeating the nightly chat.`,
+        text:`Repair ${detail} (${date}${args.ownerInstance ? `, ${args.ownerInstance}` : ""}). Investigate the cause and fix it without repeating the nightly chat.`,
         check:`Verify ${key} on the affected path and show a daily-check report clear of this fault. Before: ${detail}.`});
     } catch { notes.push(`Could not file ${key}`); }
   }

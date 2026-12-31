@@ -19,7 +19,7 @@ import {readProblem} from './codex-navigation.js';
 import { WorkflowChatResult, workflowChatCommand } from './workflow-chat.js';
 import {machineName} from './session-sidebar.js';
 import {filterKnownProjectPaths} from './projects-settings.js';
-import type {FleetHost, FleetHarness} from '../mesh/fleet-contract.js';
+import type {FleetHost} from '../mesh/fleet-contract.js';
 
 export interface UploadedImage { id: string; fileName: string; mimeType: string; bytes: number; url: string; kind?: "image" | "file" }
 
@@ -381,28 +381,26 @@ function ActivityElapsed({ sinceMs, prefix = "Работает уже " }: { sin
 
 type CreationApi = <T>(path: string, init?: RequestInit) => Promise<T>;
 type CreationDraft = {harness: string; cwd: string; model: string; serviceTier: "normal" | "fast"};
-const browserCreation = (harness: string) => harness === "chatgpt" || harness === "zai";
-
-export function creationPayload(draft: CreationDraft, nowIso: string, uuid: string) {
+export function creationPayload(draft: CreationDraft, nowIso: string, uuid: string, options?: {browser?: boolean; serviceTier?: boolean}) {
   const {harness, cwd, model, serviceTier} = draft;
-  const browser = browserCreation(harness);
+  const browser = options?.browser === true;
   if (!browser && !cwd.trim()) return undefined;
   return {
     harness, name: `${harness.replace(/[^a-z0-9-]/gi, "-")}-${nowIso.replace(/[-:TZ.]/g, "").slice(0, 14)}-${uuid.slice(0, 8)}`,
     cwd: browser ? "/" : cwd.trim(), model: browser ? undefined : (model.trim() || undefined),
-    ...(harness === "codex" ? {serviceTier} : {}),
+    ...(options?.serviceTier === true ? {serviceTier} : {}),
   };
 }
 
 
-const agentNames = {opencode:'OpenCode', codex:'Codex', zcode:'ZCode'};
+const agentNames: Readonly<Record<string, string>> = {opencode:'OpenCode', codex:'Codex', zcode:'ZCode'};
 export const projectName = (path:string) => path.split('/').filter(Boolean).pop() || path;
 export const availableHosts = (hosts:FleetHost[],now:number) => hosts.filter(h=>h.state==='ready' && h.createHarnesses.length && (h.expiresAt??0)>now);
 /** The machine just picked on «Машины» wins over the remembered one. */
 export const creationHost = (hosts:FleetHost[],{picked,saved,fallback}:{picked?:string;saved?:string;fallback?:string}) =>
   [picked,saved,fallback].map(id=>hosts.find(h=>h.hostId===id)).find(Boolean) ?? hosts[0];
-export const creationSummary = (host:FleetHost,agent:FleetHarness,cwd:string) =>
-  `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'проект не выбран'}`;
+export const creationSummary = (host:FleetHost,agent:string,cwd:string) =>
+  `${Object.hasOwn(agentNames,agent) ? agentNames[agent] : agent} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'проект не выбран'}`;
 /** What a failed start means. The task goes out only into a created chat, so trying again never sends it twice. */
 export const startFailure = (error:unknown) => error instanceof FleetClientError && error.status>=400 && error.status<500
   ? ['Чат не создан, задача не начата.',readProblem(error),'Текст сохранён здесь.'].filter(Boolean).join(' ')
@@ -418,9 +416,8 @@ export function whyNotStart(state:{loading:boolean;host:boolean;cwd:string;task:
   if(!state.cwd.startsWith('/')) return 'Выберите проект: это папка, в которой агент будет работать.';
   return state.task.trim() ? undefined : 'Напишите, что нужно сделать.';
 }
-export function creationPreset(agents:FleetHarness[], projects:string[], saved?:Partial<CreationDraft>) {
-  // The server names its agents in no fixed order; the same person gets the same one each time.
-  const known=(Object.keys(agentNames) as FleetHarness[]).find(id=>agents.includes(id)) ?? agents[0];
+export function creationPreset(agents:string[], projects:string[], saved?:Partial<CreationDraft>) {
+  const known = [...agents].sort()[0];
   return {harness: agents.find(id=>id===saved?.harness) ?? known,
     cwd: projects.find(path=>path===saved?.cwd) ?? projects[0] ?? ''};
 }
@@ -436,7 +433,7 @@ export function useCreateSession(api:CreationApi) {
   const [task,setTask]=React.useState('');
   const [hosts,setHosts]=React.useState<FleetHost[]>([]);
   const [host,setHost]=React.useState<FleetHost>();
-  const [agent,setAgent]=React.useState<FleetHarness>();
+  const [agent,setAgent]=React.useState<string>();
   const [projects,setProjects]=React.useState<string[]>([]);
   const [cwd,setCwd]=React.useState('');
   const [query,setQuery]=React.useState<string>();
@@ -449,7 +446,7 @@ export function useCreateSession(api:CreationApi) {
   const [failed,setFailed]=React.useState(false);
   const gate=React.useRef(false), generation=React.useRef(0), edited=React.useRef(false);
   const chats=React.useRef<readonly ChatFolder[]>([]), local=React.useRef('');
-  const chooseAgent=(id:FleetHarness, saved?:Choice)=>{
+  const chooseAgent=(id:string, saved?:Choice)=>{
     setAgent(id); setModels([]); setModel(''); setTier(saved?.harness===id && saved.serviceTier==='fast'?'fast':'normal');
   };
   const chooseHost=(target:FleetHost, saved?:Choice, folder?:string)=>{
@@ -482,9 +479,9 @@ export function useCreateSession(api:CreationApi) {
     let stopped=false, timer:number|undefined;
     const load=async(attempt:number)=>{
       try {
-        const result=await api<{models?:string[];refreshing?:boolean}>(`/api/models?harness=${agent}`);
+        const result=await api<{models?:string[];refreshing?:boolean}>(`/api/models?harness=${encodeURIComponent(agent)}`);
         if(stopped)return;
-        const choices=creationModels(agent,result.models??[]), saved=lastChoice();
+        const choices=creationModels(result.models??[], host.createOptions?.[agent]?.preferModelVariants === true), saved=lastChoice();
         setModels(choices);
         if(!attempt && saved?.hostId===host.hostId && saved.harness===agent && choices.includes(saved.model))setModel(saved.model);
         if(result.refreshing && attempt<5)timer=window.setTimeout(()=>void load(attempt+1),700);
@@ -510,7 +507,7 @@ export function useCreateSession(api:CreationApi) {
     await runAutomationWrite(gate,async()=>{
       const hostId=host.hostId, inputId=crypto.randomUUID();
       const choice={hostId,harness:agent,cwd,model,serviceTier:tier};
-      const payload=creationPayload(choice,new Date().toISOString(),inputId);
+      const payload=creationPayload(choice,new Date().toISOString(),inputId,host.createOptions?.[agent]);
       if(!payload)return;
       setBusy(true);setError('');setFailed(false);
       try {
@@ -555,10 +552,10 @@ function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
         {!!c.suggestions.length && <div className="cwd-suggestions">{c.suggestions.map(p=><button type="button" className="btn" key={p.path} onClick={()=>c.pick(p.path)}><span>{p.name}</span><span className="hint">{p.path}</span></button>)}</div>}
         {c.query!==undefined && !c.suggestions.length && !cwd && <div className="hint" role="status">{c.query ? 'Такого проекта нет в списке. Впишите полный путь к папке, он начинается с «/».' : 'Проектов на этой машине пока нет. Впишите полный путь к папке, он начинается с «/».'}</div>}
       </div>
-      <label className="field">Агент<select value={agent} onChange={e=>c.chooseAgent(e.target.value as FleetHarness)}>{host.createHarnesses.map(id=><option key={id} value={id}>{agentNames[id]}</option>)}</select></label>
+      <label className="field">Агент<select value={agent} onChange={e=>c.chooseAgent(e.target.value)}>{host.createHarnesses.map(id=><option key={id} value={id}>{Object.hasOwn(agentNames,id) ? agentNames[id] : id}</option>)}</select></label>
       <label className="field">Машина<select value={host.hostId} onChange={e=>c.chooseHost(c.hosts[e.target.selectedIndex]!)}>{c.hosts.map(h=><option key={h.hostId} value={h.hostId}>{machineName(h.hostId,h.label)}</option>)}</select></label>
       <label className="field">Модель{c.models.length?<select value={c.model} onChange={e=>c.setModel(e.target.value)}><option value="">Выберет сам агент</option>{c.models.map(m=><option key={m}>{m}</option>)}</select>:<input placeholder="Выберет сам агент" value={c.model} onChange={e=>c.setModel(e.target.value)}/>}</label>
-      {agent==='codex' && <label className="field">Режим Codex<select value={c.tier} onChange={e=>c.setTier(e.target.value as Choice['serviceTier'])}><option value="normal">Normal</option><option value="fast">Fast</option></select></label>}
+      {host.createOptions?.[agent]?.serviceTier === true && <label className="field">Режим ответа<select value={c.tier} onChange={e=>c.setTier(e.target.value as Choice['serviceTier'])}><option value="normal">Normal</option><option value="fast">Fast</option></select></label>}
     </fieldset>}</>}
   </div>;
 }

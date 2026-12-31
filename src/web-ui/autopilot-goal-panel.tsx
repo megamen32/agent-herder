@@ -6,16 +6,11 @@ export function parseComposerGoal(text: string): string | null {
   return match ? (match[1] ?? "") : null;
 }
 
-/** The supervisor documents /goal for OpenCode and ChatGPT only. */
-export function supportsComposerGoal(harness: string | undefined): boolean {
-  return harness === "opencode" || harness === "chatgpt";
-}
-
-export function composerGoalDecision(text: string, harness: string | undefined, allowed: boolean): "ordinary" | "send" | "local" {
+export function composerGoalDecision(text: string, capable: boolean, allowed: boolean): "ordinary" | "send" | "local" {
   const body = parseComposerGoal(text);
   if (body === null) return "ordinary";
   // Native supervisor separates the command with a space or line break, not a tab.
-  return allowed && supportsComposerGoal(harness) && !!body.trim() && /^\/goal[ \r\n]/u.test(text.trim()) ? "send" : "local";
+  return allowed && capable && !!body.trim() && /^\/goal[ \r\n]/u.test(text.trim()) ? "send" : "local";
 }
 
 export function prefillComposerGoal(text: string): string {

@@ -57,9 +57,7 @@ fn llm_policy(v: &Value, caps: &HarnessCaps) -> bool {
         || v.get("harnesses").is_some_and(|h| {
             !h.as_array().is_some_and(|a| {
                 a.iter().all(|entry| {
-                    entry.as_str().is_some_and(|id| {
-                        id == caps.harness || crate::adapters::legacy_autopilot_harness(id)
-                    })
+                    entry.as_str().is_some_and(|id| !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
                 })
             })
         })

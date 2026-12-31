@@ -39,7 +39,14 @@ pub(super) fn profile(cold: bool, writes: &[&'static str]) -> Profile<'static> {
     methods.extend_from_slice(writes);
     let profile = Profile::new("zcode", &methods)
         .expect("known AHAP methods")
-        .with_synthetic_queue(!writes.is_empty());
+        .with_synthetic_queue(!writes.is_empty())
+        .with_declarations(json!({
+            "controlCapabilities": {
+                "continueByMessage": writes.contains(&"sendMessage"), "steer": writes.contains(&"sendMessage"),
+                "indexedSearch": true,
+            },
+            "createOptions": {"preferModelVariants":true},
+        }));
     // A writer serves `queue: false` through the sync edge and waits on quota, as the TS runner did.
     let profile = if writes.is_empty() {
         profile

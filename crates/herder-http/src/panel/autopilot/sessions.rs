@@ -119,7 +119,7 @@ pub(super) fn view(harness: &str, id: &str, row: Option<&Value>, effective: &Eff
 fn inherited_source(effective: &Effective, harness: &str) -> &'static str {
     if effective.source == "persisted" || effective.source == "legacy" {
         "policy"
-    } else if harness == "codex" {
+    } else if harness == herder::adapters::LEGACY_AUTOPILOT_OWNER {
         "plugin-default"
     } else {
         "default"
@@ -223,14 +223,15 @@ mod tests {
     }
 
     #[test]
-    fn request_parsing_rejects_missing_fields_and_unknown_harnesses() {
+    fn request_parsing_rejects_missing_fields_and_malformed_harness_ids() {
         assert_eq!(parse_put(&json!({"enabled": true, "cwd": "/w"})), Ok((true, "/w".to_owned())));
         for body in [json!({"cwd": "/w"}), json!({"enabled": "yes", "cwd": "/w"}), json!({"enabled": true, "cwd": "  "})] {
             assert!(parse_put(&body).is_err(), "{body}");
         }
         assert!(is_target("claude", "s1"));
         assert!(!is_target("claude", " "));
-        assert!(!is_target("unknown", "s1"));
+        assert!(is_target("fixture-adapter", "s1"));
+        assert!(!is_target("bad id", "s1"));
         assert_eq!(effective_cwd(Some("/q".into()), None), "/q");
         assert_eq!(effective_cwd(Some(String::new()), Some(&json!({"cwd": "/r"}))), "/r");
         assert_eq!(effective_cwd(None, None), "/");

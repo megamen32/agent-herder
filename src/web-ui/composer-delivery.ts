@@ -312,8 +312,8 @@ const DELETEABLE_STATUSES: ReadonlySet<OutboxStatus> = new Set(["ready", "deferr
 export const canDeleteOutboxEntry = (entry: OutboxEntry): boolean => DELETEABLE_STATUSES.has(entry.status);
 
 /** Steer умеет только codex: остальные адаптеры не принимают вставку в текущий ход. */
-export const canSteerOutboxEntry = (entry: OutboxEntry, harness: string, nativeSteer = false): boolean =>
-  entry.mode === "queue" && canDeleteOutboxEntry(entry) && (harness === "codex" || nativeSteer);
+export const canSteerOutboxEntry = (entry: OutboxEntry, _harness: string, nativeSteer = false): boolean =>
+  entry.mode === "queue" && canDeleteOutboxEntry(entry) && nativeSteer;
 
 export const withOutboxJobId = (entries: OutboxEntry[], inputId: string, jobId: string | undefined): OutboxEntry[] => {
   if (!jobId) return entries;

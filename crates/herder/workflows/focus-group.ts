@@ -11,6 +11,8 @@ export type Args = {
   signIn?: boolean;    // enter as the test user agent-qa (sites behind auth.bezrabotnyi.com)
   allow?: string[];    // requests that may change data, e.g. "POST ^/api/search$"; everything on a test stand: "* ."
   people?: Person[];
+  textRoute?: AskStep[];
+  visualRoute?: AskStep[];
   turns?: number;      // answers per tester
   topic?: string;      // file the result as an item of this project; hand-out gives it to a strong model
   ref?: string;        // where the program that clicks is taken from
@@ -23,17 +25,14 @@ export type Said = Complaint & { id: number; by: string; shot: string };
 export type Result = { by: string; task: string; state: string; opinion: string; complaints: (Complaint & { shot: string })[]; failed?: string };
 export type Problem = { title: string; why: string; fix: string; weight: 1 | 2 | 3; from: number[] };
 
-const minute = 60000, home = "agents-projects/focus-group", worker = "opencode-noticeplace-local";
+const minute = 60000, home = "agents-projects/focus-group";
 const folder = `/home/roomhacker/${home}`;
-const instant: AskStep[] = [{ instance: "chatgpt-pro100-srv", retries: 1 }];
-const luna: AskStep = { instance: worker, model: "opencodex/gpt-6-luna", cwd: folder, retries: 2 };
-
-export const people: Person[] = [
-  { name: "boss", who: "a busy owner of a small business, no programmer, wants a result in two minutes and hates jargon", route: [...instant, luna] },
-  { name: "phone", who: "somebody who opened the product on a phone on the way home", phone: true, sees: true, route: [luna] },
-  { name: "newcomer", who: "a new employee who was sent the link without any explanation and has to find out what this is for", sees: true, route: [luna] },
-  { name: "trouble", who: "a regular user for whom something went wrong today, who has to find out what and what to do", route: [...instant, luna] },
-  { name: "taste", who: "a person with good taste, used to the best-made apps, who notices everything ugly, crooked and unclear", sees: true, route: [luna] },
+const defaultPeople = (textRoute: AskStep[], visualRoute: AskStep[]): Person[] => [
+  { name: "boss", who: "a busy owner of a small business, no programmer, wants a result in two minutes and hates jargon", route: textRoute },
+  { name: "phone", who: "somebody who opened the product on a phone on the way home", phone: true, sees: true, route: visualRoute },
+  { name: "newcomer", who: "a new employee who was sent the link without any explanation and has to find out what this is for", sees: true, route: visualRoute },
+  { name: "trouble", who: "a regular user for whom something went wrong today, who has to find out what and what to do", route: textRoute },
+  { name: "taste", who: "a person with good taste, used to the best-made apps, who notices everything ugly, crooked and unclear", sees: true, route: visualRoute },
 ];
 
 const text = { type: "string" }, filled = { type: "string", minLength: 1 };
@@ -121,7 +120,7 @@ async function shell(run: typeof exec, script: string, args: string[], stdin?: s
 // A busy ChatGPT account ends an ask at once instead of passing it down the route, so Luna is asked again here.
 const answer = <T>(run: typeof ask, person: Person, prompt: string, schema: object): Promise<T> => {
   const options = { schema, maxMs: 6 * minute, questions: false };
-  return run<T>(prompt, { ...options, route: person.route }).catch(() => run<T>(prompt, { ...options, route: [luna] }));
+  return run<T>(prompt, { ...options, route: person.route }).catch(() => run<T>(prompt, { ...options, route: visualRoute }));
 };
 
 const start = `cd "$1" || exit 1
@@ -134,7 +133,9 @@ curl -sS --max-time 100 --unix-socket "$1/hands.sock" -d @- "http://hands/$2"`;
 
 export default async function main(args: Args) {
   if (!args?.url) throw Error("url is missing");
-  const group = args.people ?? people, turns = args.turns ?? 8;
+  const visualRoute = args.visualRoute ?? [{ cwd: folder, retries: 2 }];
+  const textRoute = args.textRoute ?? visualRoute;
+  const group = args.people ?? defaultPeople(textRoute, visualRoute), turns = args.turns ?? 8;
   const id = `r${await now()}`, dir = `${folder}/runs/${id}`;
   await shell(exec, `umask 077; mkdir -p "$1/runs/$2" && find "$1/runs" -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} +`, [folder, id]);
   if (args.signIn) await mcp("shell:server-100", "shell_exec", { argv: ["/usr/local/bin/sso-agent-login", dir], secret_env: { SSO_AGENT_PASSWORD: "sso-agent-qa" }, timeout: 25 });
@@ -189,7 +190,7 @@ export default async function main(args: Args) {
   const said = number(results);
   let joined: Problem[] = [];
   if (said.length) try {
-    joined = (await ask<{ problems: Problem[] }>(mergePrompt(args, said), { route: [...instant, luna], schema: PROBLEMS, maxMs: 6 * minute, questions: false })).problems;
+    joined = (await ask<{ problems: Problem[] }>(mergePrompt(args, said), { route: textRoute, schema: PROBLEMS, maxMs: 6 * minute, questions: false })).problems;
   } catch { /* the single complaints are a report too */ }
   const problems = complete(joined, said), page = report(args, results, problems, said, dir);
   await artifact("report", page, { title: `Фокус-группа: ${args.url}`, kind: "markdown", primary: true });

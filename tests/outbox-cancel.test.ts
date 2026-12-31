@@ -24,9 +24,9 @@ describe("canDeleteOutboxEntry", () => {
 
 describe("canSteerOutboxEntry", () => {
   it("разрешает steer только для отложенного сообщения в очереди у codex", () => {
-    expect(canSteerOutboxEntry(entry("deferred"), "codex")).toBe(true);
-    expect(canSteerOutboxEntry(entry("ready"), "codex")).toBe(true);
-    expect(canSteerOutboxEntry(entry("pending"), "codex")).toBe(true);
+    expect(canSteerOutboxEntry(entry("deferred"), "fixture", true)).toBe(true);
+    expect(canSteerOutboxEntry(entry("ready"), "fixture", true)).toBe(true);
+    expect(canSteerOutboxEntry(entry("pending"), "fixture", true)).toBe(true);
   });
 
   it("отказывает агентам без поддержки вставки в текущий ход", () => {
@@ -37,12 +37,12 @@ describe("canSteerOutboxEntry", () => {
 
   it("отказывает, когда исход уже нельзя переиграть", () => {
     for (const status of ["sending", "accepted", "delivered", "unknown"] as OutboxStatus[]) {
-      expect(canSteerOutboxEntry(entry(status), "codex")).toBe(false);
+      expect(canSteerOutboxEntry(entry(status), "fixture", true)).toBe(false);
     }
   });
 
   it("отказывает сообщению, которое уже отправлено steer-режимом", () => {
-    expect(canSteerOutboxEntry(entry("deferred", "steer"), "codex")).toBe(false);
+    expect(canSteerOutboxEntry(entry("deferred", "steer"), "fixture", true)).toBe(false);
   });
 });
 

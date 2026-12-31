@@ -2,39 +2,22 @@
 #[cfg(test)]
 use crate::domain::extensions::ExtensionCaps;
 use crate::domain::harness_caps::HarnessCaps;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 pub(crate) const DEFAULT: &str = "codex";
 pub(crate) const CREATE_MODEL_OWNER: &str = "opencode";
 
 pub(crate) fn declarations(name: &str) -> Value {
+    use crate::adapters::{browser::Provider, claude, codex, opencode};
     match name {
-        DEFAULT => json!({"turnReceipt":true,"scanWorkspaces":true,"exclusiveWriter":true,
-            "nativeWorkflowTurns":true,"quotaProvider":"codex"}),
-        CREATE_MODEL_OWNER => {
-            json!({"create":true,"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true,"idleSessionCosts":true,
-                "extensions":{
-                    "mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add","remove","enable","disable"]},
-                     "skill":{"scopes":["global","project"],"actions":["list","add","remove","enable","disable"]}}})
-        }
-        "claude" => json!({"cloudParentHost":"claude-web"}),
-        "chatgpt" => {
-            json!({"singleTurn":true,"idleSessionCosts":true,"oneContinueInARow":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
-            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove"]}}})
-        }
-        "zai" => json!({"preclickDiagnostics":true}),
+        DEFAULT => codex::control::declared_capabilities(),
+        CREATE_MODEL_OWNER => opencode::create_manifest::declared_capabilities(),
+        "claude" => claude::web_declarations(),
+        "chatgpt" => Provider::ChatGpt.workflow_declarations(),
+        "zai" => Provider::Zai.workflow_declarations(),
         _ => json!({}),
     }
-}
-
-pub(crate) fn browser_init(mut init: Value) -> Value {
-    let extra = declarations(init["harness"].as_str().unwrap());
-    init["capabilities"]
-        .as_object_mut()
-        .unwrap()
-        .extend(extra.as_object().unwrap().clone());
-    init
 }
 
 /// For legacy ports carrying only a binding id, project the same initialize block.
@@ -54,9 +37,7 @@ pub(crate) fn caps(name: &str) -> &'static HarnessCaps {
 }
 
 pub(crate) fn callback_owner(name: &str) -> &str {
-    local()
-        .iter()
-        .find(|c| c.callback_alias.as_deref() == Some(name))
+    local().iter().find(|c| c.callback_alias.as_deref() == Some(name))
         .map_or(name, |c| c.harness.as_str())
 }
 
@@ -90,7 +71,7 @@ fn local_port_contracts() {
             profile.initialize_result()["capabilities"],
             json!({"methods":["init"]})
         );
-        let init = profile.with_local_manifest().initialize_result();
+        let init = profile.with_declarations(declarations(id)).initialize_result();
         for (key, value) in declarations(id).as_object().unwrap() {
             assert_eq!(init["capabilities"][key], *value);
         }
@@ -100,12 +81,6 @@ fn local_port_contracts() {
     assert_eq!(quota_model("gpt"), None);
     for name in ["codex", "opencode", "chatgpt", "zai", "claude", "other"] {
         let c = caps(name);
-        let init = browser_init(json!({"harness":name,"capabilities":{"methods":[]}}));
-        assert_eq!(init["capabilities"]["methods"], json!([]));
-        assert_eq!(
-            HarnessCaps::from_init(&init).unwrap().single_turn,
-            c.single_turn
-        );
         assert_eq!(c.turn_receipt, name == "codex");
         assert_eq!(c.scan_workspaces, name == "codex");
         assert_eq!(c.exclusive_writer, name == "codex");
@@ -126,10 +101,7 @@ fn local_port_contracts() {
         assert_eq!(c.foreign_draft_warnings, name == "chatgpt");
         assert_eq!(c.send_diagnostics, name == "chatgpt");
         assert_eq!(c.preclick_diagnostics, name == "zai");
-        assert_eq!(
-            local_extensions(name)["create"] == true,
-            name == CREATE_MODEL_OWNER
-        );
+        assert_eq!(local_extensions(name)["create"] == true, matches!(name, DEFAULT | CREATE_MODEL_OWNER));
         assert_eq!(
             ExtensionCaps::declared(&local_extensions(name)) != ExtensionCaps::default(),
             matches!(name, CREATE_MODEL_OWNER | "chatgpt")

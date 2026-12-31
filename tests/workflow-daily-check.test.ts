@@ -78,7 +78,7 @@ test('only what the second look sees too is reported, with nothing left of the f
   let looks = 0, pauses = 0, searches = 0;
   vi.stubGlobal('now', async () => time);
   vi.stubGlobal('state', { get: () => ({tools:88}), set: () => 0 });
-  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '{"failed":{},"unconfirmed":0}' : looks++ ? '88' : '40'}));
+  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv[5]?.includes('tomllib') ? (looks++ ? '88' : '40') : '{"failed":{},"unconfirmed":0}' }));
   vi.stubGlobal('sleep', async () => { pauses++; });
   vi.stubGlobal('mcp', async (_:string,tool:string,args:any) => {
     const servers = ['server-100','server-44','server-88'];
@@ -96,7 +96,7 @@ test('only what the second look sees too is reported, with nothing left of the f
     if (name === 'workflow_runs') return {runs:args.name ? [{state:'completed',updated_at_ms:time,result:{check:{kind:'ok'}}}] : []};
     return {};
   });
-  expect((await main()).faults).toEqual({});
+  expect((await main({mcpClientConfig:"/fixture/mcp.toml"})).faults).toEqual({});
   expect(items).toEqual([]);
   expect([looks,searches,pauses]).toEqual([2,2,2]);
   expect(letters[0]).not.toContain('GrepMesh out of time');
