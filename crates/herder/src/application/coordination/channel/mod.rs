@@ -18,6 +18,7 @@ mod deferred;
 mod follow;
 mod gather;
 mod goal;
+pub(crate) mod personal;
 mod graph;
 mod known;
 mod model;
@@ -47,7 +48,7 @@ pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_
 pub use follow::follow_hint;
 pub use gather::About;
 pub use known::{Way, taught, way};
-pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
+pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };

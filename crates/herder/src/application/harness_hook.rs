@@ -8,7 +8,7 @@ pub(crate) use plan::Part;
 use super::{
     coordination::{
         channel_store::ChannelStore,
-        turn_end,
+        memory_cli, turn_end,
         worker_models::{self, allowed},
     },
     found_keys_hook,
@@ -73,6 +73,7 @@ pub async fn run(text: &str) -> Value {
         &dir,
         &parts,
         profile,
+        &profile_dir,
         place,
         |part, event, selector| legacy_active(part, event, selector, &configs, &home, &profile_dir),
     )
@@ -114,6 +115,7 @@ async fn route(
     dir: &Path,
     parts: &[Part],
     profile: Profile,
+    profile_dir: &Path,
     place: Option<String>,
     skip: impl Fn(&Part, &str, &str) -> bool,
 ) -> Value {
@@ -165,8 +167,19 @@ async fn route(
         let result = if budget.is_zero() {
             Err("hook budget exhausted".into())
         } else {
-            match tokio::time::timeout(budget, invoke(part, &input, dir, place.as_deref(), profile))
-                .await
+            match tokio::time::timeout(
+                budget,
+                invoke(
+                    part,
+                    &input,
+                    dir,
+                    place.as_deref(),
+                    profile,
+                    profile_dir,
+                    started + budget,
+                ),
+            )
+            .await
             {
                 Ok(result) => result,
                 Err(_) => Err("part timed out".into()),
@@ -193,6 +206,8 @@ async fn invoke(
     dir: &Path,
     place: Option<&str>,
     profile: Profile,
+    profile_dir: &Path,
+    deadline: Instant,
 ) -> Result<Value, String> {
     if !part.command.is_empty() {
         return process::external(&part.command, input, input["cwd"].as_str()).await;
@@ -204,6 +219,8 @@ async fn invoke(
         dir.to_owned(),
         place.map(str::to_owned),
     );
+    let claude_dir =
+        (profile == Profile::Claude && id == "memory-brief").then(|| profile_dir.to_owned());
     // A stalled legacy reader must not hold up the runtime at its shutdown.
     std::thread::Builder::new()
         .spawn(move || {
@@ -219,6 +236,17 @@ async fn invoke(
                 "turn-end" => Ok(turn_end::run(&input)),
                 "account-rule" => account(&input, place.as_deref(), profile),
                 "loop-guard" => loop_guard(&input, &dir, profile),
+                "memory-brief" => {
+                    let result = input["cwd"]
+                        .as_str()
+                        .map(Path::new)
+                        .filter(|cwd| cwd.is_absolute())
+                        .ok_or_else(|| io::Error::other("memory brief requires an absolute cwd"))
+                        .and_then(|cwd| {
+                            memory_cli::session_brief(cwd, claude_dir.as_deref(), deadline)
+                        });
+                    result.map(|text| json!({"hookSpecificOutput": {"additionalContext": text}}))
+                }
                 _ => Err(io::Error::other("unknown built-in part")),
             };
             let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -348,6 +376,22 @@ fn wire(joined: Joined, profile: Profile, event: &str) -> Value {
     }
     if let Some(detail) = detail {
         detail.insert("hookEventName".into(), json!(event));
+        if profile == Profile::Claude
+            && event == "SessionStart"
+            && let Some(context) = detail.get_mut("additionalContext")
+            && let Some(text) = context.as_str()
+        {
+            // Reserve room below Claude Code's 10,000-character limit for
+            // the joined context, even with independently configured parts.
+            const MAX_JOINED_CONTEXT: usize = 9999;
+            let mut units = 0;
+            if let Some((end, _)) = text.char_indices().find(|(_, ch)| {
+                units += ch.len_utf16();
+                units > MAX_JOINED_CONTEXT
+            }) {
+                *context = json!(&text[..end]);
+            }
+        }
         if event == "PreToolUse" {
             if joined.blocked {
                 detail.remove("updatedInput");

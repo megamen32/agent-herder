@@ -401,8 +401,10 @@ pub fn call_with_work_sessions(store: &ChannelStore, name: &str, mut args: Value
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
     let result = dispatch(store, name, args, ctx, jobs, resolve);
-    if let (Ok(_), Some(me)) = (&result, caller) {
-        if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set") {
+    if let (Ok(answer), Some(me)) = (&result, caller) {
+        if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set")
+            && answer["code"] != "ambiguous_goal"
+        {
             let _ = mailbox_address::renew_held(store, &me, topic.as_deref(), ctx.now_ms, &ctx.at);
         }
     }

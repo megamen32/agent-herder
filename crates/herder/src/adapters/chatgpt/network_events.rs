@@ -42,6 +42,12 @@ fn collapse_repeats(mut words: Vec<String>) -> Vec<String> {
     }
 }
 
+/// Pure: the soft form of a text, the words `same_text` compares once the characters of markup are dropped and a run of
+/// words that stands twice in a row counts once.
+pub fn soft_form(text: &str) -> String {
+    collapse_repeats(soft_tokens(text)).join(" ")
+}
+
 /// Pure: the text the page shows is the text we sent, however the editor rewrote the markup: equal after the whitespace of
 /// both is folded, or, softly, equal word by word once the characters of markup are dropped and a run of words that stands
 /// twice in a row counts once. Words added or taken away are a different text (a person typed into the box).
@@ -49,9 +55,23 @@ pub fn same_text(ours: &str, theirs: &str) -> bool {
     if normalize(ours) == normalize(theirs) {
         return true;
     }
-    let (a, b) = (collapse_repeats(soft_tokens(ours)), collapse_repeats(soft_tokens(theirs)));
+    let (a, b) = (soft_form(ours), soft_form(theirs));
     !a.is_empty() && a == b
 }
+
+/// A text sent and a text the page may show for it, and whether they are the same text by the rule of the live receipt:
+/// what `same_text` is held to, and the mark that settles a crashed send over hashes.
+#[cfg(test)]
+pub(crate) const SAME_TEXT_CASES: [(&str, &str, bool); 8] = [
+    ("hello   world", "hello world", true),
+    ("a *b* `c`", "a \\*b\\* \\`c\\`", true),
+    ("see https://x.y/z now", "see [https://x.y/z](https://x.y/z) now", true),
+    ("one two three", "one two three four", false),
+    ("one two three", "something else entirely", false),
+    ("", "x", false),
+    ("*", "`", false),
+    ("ответь ГОТОВ", "ответь ГОТОВ и ещё одно слово совсем другое и ещё много лишних слов подряд тут", false),
+];
 
 #[cfg(test)]
 mod same_text_tests {
@@ -76,15 +96,7 @@ mod same_text_tests {
 
     #[test]
     fn table_texts_that_are_and_are_not_the_same() {
-        for (a, b, same) in [
-            ("hello   world", "hello world", true),
-            ("a *b* `c`", "a \\*b\\* \\`c\\`", true),
-            ("see https://x.y/z now", "see [https://x.y/z](https://x.y/z) now", true),
-            ("one two three", "one two three four", false),
-            ("one two three", "something else entirely", false),
-            ("", "x", false),
-            ("ответь ГОТОВ", "ответь ГОТОВ и ещё одно слово совсем другое и ещё много лишних слов подряд тут", false),
-        ] {
+        for (a, b, same) in SAME_TEXT_CASES {
             assert_eq!(same_text(a, b), same, "{a:?} / {b:?}");
         }
     }

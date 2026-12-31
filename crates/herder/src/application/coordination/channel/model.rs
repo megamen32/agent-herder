@@ -35,6 +35,7 @@ pub enum Entry {
     Answer(Answer),
     Join(Member),
     Goal(GoalLine),
+    PersonalGoal(super::personal::PersonalLine),
     Task(TaskLine),
     /// Who holds a role or carries an alias, folded by `address`.
     Address(AddressLine),
@@ -242,7 +243,7 @@ pub struct Channel {
     #[serde(skip)]
     pub later: BTreeMap<String, BTreeSet<u64>>,
     pub questions: BTreeMap<String, Question>,
-    /// The current goal of each member that set one.
+    /// Personal goals; legacy slots are keyed by member, new ones by personal::key.
     pub goals: BTreeMap<String, Goal>,
     /// The shared to-do items by `task_key`.
     pub tasks: BTreeMap<String, Task>,

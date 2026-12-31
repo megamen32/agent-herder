@@ -53,6 +53,8 @@ Put off means open, with a reason in `note` and what brings it back: a date (`du
 
 Put-off work always has a date, so that nothing is put off for ever: `until` or `remind` without a `due` that is still ahead gets one a week later, at 10:00 in Moscow (`remind.rs`). The answer of `goal_set` and the board show it («отложено до …»), and `due` changes it.
 
+If `goal_set` sets the date for you, its `hint` tells you the date and how to override it with `due`. The date is visible in the shared list.
+
 **What the owner put off** (`remind: true`) comes back to the owner. On its day herder writes the question «Вы откладывали: … Что делаем?» on the item, once; from then on it is an ordinary question of the board, and nobody starts the item meanwhile. «Делаем сейчас» frees it for the hand-out, «Напомнить через неделю» moves the date, «Больше не нужно» cancels it. Words of the owner's own go to whoever filed it, and until those are acted on the owner is asked again the next day. Whoever starts the item ends the reminder.
 
 **A blocked item** has a \`blockedHandler\` in the full and single-item \`goal_list\` views. A follower with a bound mailbox session gets the decision request; a recorded refusal moves it to the direction's reachable lead, or to the project's coordinator role if there is no reachable lead. The role can keep the letter for its next holder. A letter is written at most once to each selected recipient per blocked episode, even across restarts or note edits. A blocked item does not start another worker or a parallel planner for the same blockage.
@@ -69,7 +71,7 @@ The server instructions say in one line that what the owner wants or puts off go
 
 ## Wishes
 
-The tree replaces the files `WISHES.md` (owner, 30.12.2026). What the files did better is kept as a rule for the item: the first line of `text` is the owner's own words with the date and, where there is one, the link to the message; `gain: owner` is only for what the owner asked for. An agent's own idea begins with «Предложение агента <name>» and is never shown as the owner's wish. A standing requirement ("always do it so") is not work: it goes into the project's `AGENTS.md`.
+The shared goal tree is the only list of wishes (owner, 30.12.2026). File a wish in the same turn with `goal_set` in the project topic under the direction it serves. Start `text` with the owner's own words and include the date and a link to the message when available. Set `gain: owner` only for what the owner asked for. Begin an agent proposal with «Предложение агента <name>». When putting work off, set a `due` date; if the owner put it off, set `remind: true` as well. A standing requirement goes into the project's `AGENTS.md`, not the work queue.
 
 ## Above the projects
 

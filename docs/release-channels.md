@@ -112,7 +112,7 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/in
 - `.github/workflows/release.yml` — выпуск версии.
 - `scripts/release_channel.py` — правила (чистые функции) и упаковка; `scripts/install.sh` — установка. Тест обоих: `tests/native/test_release_channel.py`.
 - `scripts/start-local.py` использует реальный `~/.codex`, включает `codex_metadata_inventory`, передаёт переменные meshd/mail и сохраняет локальную authority. `scripts/platform_service.py` ставит LaunchAgent на macOS, systemd user unit и скрытую задачу входа Windows в WSL; dry-run проверяется в `tests/native/test_platform_service.py`.
-- `.github/workflows/main-compiles.yml` — сразу после мержа, вне общей очереди: собирается ли `main`. Если нет, `scripts/main_compiles_mail.py` (на server-100 по таймеру `deploy/systemd/main-compiles-mail.timer` раз в 3 минуты) пишет в тему почты `agents` и будит сессию автора последнего мержа. Поставить: скрипт в `~/.local/lib/main-compiles-mail/`, оба юнита в `~/.config/systemd/user/`, `systemctl --user enable --now main-compiles-mail.timer`. Тест: `tests/native/test_main_compiles_mail.py`.
+- `.github/workflows/main-compiles.yml` — сразу после мержа, вне общей очереди: собирается ли `main`. Красные проверки подхватывает [рецепт `ci-repair`](../crates/herder/workflows/ci-repair.ts): бесплатный ChatGPT Instant разбирает журнал, затем `hand-out` ставит GPT Luna первой в очередь на исправление. Старый `main-compiles-mail.timer` на server-100 оставляем выключенным: он будил автора мержа с отдельной просьбой починить ту же проверку. Сама проверка GitHub остаётся включённой.
 - `scripts/release_reliability.py` — раздел о надёжности; тест `tests/native/test_release_reliability.py`.
 
 
@@ -138,3 +138,22 @@ gh workflow run macos.yml --ref v0.3.0 -f architecture=both
 ```
 Для уже проверенного Mac-прогона предусмотрена ручная публикация по его
 run_id через Publish checked macOS release assets; сборка не повторяется.
+
+
+## Как перестать править заменённый код
+
+В `docs/replaced-code.json` каждого проекта — точные пути `old` и `replacement`
+и версия `remove_in`. PR с добавлением строк в старый файл краснеет; удаление
+строк проходит, пока не наступила версия полного удаления. Даты `REMOVE_AFTER`
+для отдельных участков кода остаются в действующей проверке и в список не дублируются.
+Herder сравнивает с тегами версий и с версией готовящегося выпуска, BezHands —
+с номером сборки в `VERSION`. Начальные сроки в списках — рабочие ориентиры.
+
+Для срочного ремонта старого файла добавьте в описание PR строку
+`Replaced-code emergency: <что сломалось и почему нельзя исправить в замене>`.
+Она разрешает только добавления в старые файлы, не просрочку и не новый
+выключенный флаг. Итог шага GitHub Actions считает заблокированные пути,
+пути с исключением, новые выключенные настройки и просроченные пути.
+Проверка настроек ищет типовые объявления (`enable_*`, `*_enabled`, `feature_*`
+и `*_feature` со значением `false`, `off`, `disabled`, `0` или `no`); это не
+анализ поведения программы и он не распознаёт произвольные вычисляемые значения.
