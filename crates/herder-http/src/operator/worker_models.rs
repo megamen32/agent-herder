@@ -2,14 +2,14 @@
 use axum::{
     extract::{rejection::JsonRejection, State},
     http::StatusCode,
-    routing::get,
+    routing::{get, put},
     Json, Router,
 };
 use herder::application::{
     account_names,
     coordination::{
         channel_store::ChannelStore,
-        limit_board, worker_limits,
+        limit_board, quota_targets::{Change, Targets}, worker_limits,
         worker_models::{file, strength, WorkerModels},
     },
     limit_history,
@@ -48,6 +48,7 @@ pub(super) fn routes(store: Store) -> Router {
         .route("/api/settings/worker-models/limits", get(limits))
         .route("/api/settings/worker-models/subscriptions", get(subscriptions))
         .route("/api/settings/worker-models/lessons", get(lessons))
+        .route("/api/settings/worker-models/quota-target", put(write_target))
         .with_state(store)
 }
 
@@ -113,14 +114,35 @@ async fn subscriptions(State(store): State<Store>) -> Answer {
     let snapshot = worker_limits::snapshot(store.root(), &models).await;
     let now = unix_now();
     let state = store.root().parent().unwrap_or(store.root()).to_owned();
-    let (names, own) = tokio::task::spawn_blocking(move || (limit_history::account_names(&state), account_names::load(&state)))
+    let root = store.root().to_owned();
+    let (names, own, targets) = tokio::task::spawn_blocking(move || {
+        let targets = Targets::read(&root).map_err(|error| eprintln!("weekly targets unavailable: {error}")).ok();
+        (limit_history::account_names(&state), account_names::load(&state), targets)
+    })
         .await
         .unwrap_or_default();
-    let mut board = limit_board::board_with_rates(&snapshot["plans"], &snapshot["limits"],
-        &models.account_plans, &names, &own, now, &snapshot["modelRates"], &snapshot["readWeekly"]);
+    let mut board = limit_board::board_with_targets(&snapshot["plans"], &snapshot["limits"],
+        &models.account_plans, &names, &own, now, &snapshot["modelRates"], &snapshot["readWeekly"], targets.as_ref().map(|settings| (settings, &snapshot["quotaWeeks"])));
     board["checkedAt"] = snapshot["checkedAt"].clone();
     board["modelRates"] = limit_board::named_rates(snapshot["modelRates"].clone(), &board["subscriptions"]);
     Ok(Json(board))
+}
+
+async fn write_target(State(store): State<Store>, Json(change): Json<Change>) -> Answer {
+    let store = store.ok_or_else(unavailable)?;
+    // Turning off a target must not depend on getting a response from a provider.
+    let read = if matches!(&change, Change::Set { .. }) {
+        let (models, _) = file::read(&store);
+        worker_limits::snapshot(store.root(), &models).await["quotaWeeks"].take()
+    } else {
+        Value::Null
+    };
+    let root = store.root().to_owned();
+    tokio::task::spawn_blocking(move || Targets::save(&root, change, &read, unix_now()))
+        .await.map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?
+        .map_err(|reason| (StatusCode::BAD_REQUEST, Json(json!({"error":reason}))))?;
+    Ok(Json(json!({"ok":true})))
 }
 
 /// Every lesson with the items that were given it and those that were not.

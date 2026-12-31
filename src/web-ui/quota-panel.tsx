@@ -3,6 +3,7 @@
 import React from "react";
 import { createPortal } from "react-dom";
 import "./model-results.css";
+import { QuotaTargetControls, type QuotaRequest, type QuotaTarget } from "./quota-target.js";
 import { AccountOwner, accountMail, useAccountNames, type AccountName } from "./codex-quota-settings.js";
 export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string};
 export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
@@ -80,7 +81,7 @@ async function getJson<T>(path: string): Promise<T> {
 
 /** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). */
 export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null };
-export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
+export type LimitWindow = LimitMark & { name: string; resetAt?: number | null; targetControl?: QuotaTarget };
 export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; left?: Array<{ model: string; tokens: number }> };
 type Band = { low: number; high: number };
 type ModelRate = {
@@ -184,14 +185,16 @@ export function ModelLimitSection({ accounts, subscriptions = [] }: { accounts?:
 /** A limit bar: the filled part is what was used, the thin line is how much of the period has passed. */
 export function LimitBar({ window: w, now = new Date() }: { window: LimitWindow; now?: Date }) {
   const used = Math.round(w.usedPercent);
-  const passed = w.passedPercent == null ? undefined : share(w.passedPercent);
+  const target = w.targetControl?.active;
+  const mark = target?.mark ?? w.passedPercent;
+  const passed = mark == null ? undefined : share(mark);
   return <div className={`limit-bar tone-${w.tone ?? "neutral"}`}>
     <div className="limit-bar-head"><span>{w.name}</span><b>использовано {used} %</b></div>
     <div className="limit-bar-track">
       <div className="limit-bar-fill" style={{ width: `${share(w.usedPercent)}%` }} />
-      {passed != null && <span className="limit-bar-mark" role="img" aria-label={w.aria || w.caption || `Прошло ${Math.round(passed)} % периода`} style={{ left: `${passed}%` }} />}
+      {passed != null && <span className={target ? "limit-bar-mark limit-bar-target" : "limit-bar-mark"} role="img" aria-label={target ? `Отметка цели: оставить ${100 - passed} % сейчас` : w.aria || w.caption || `Прошло ${Math.round(passed)} % периода`} style={{ left: `${passed}%` }} />}
     </div>
-    {passed != null && w.caption && <small className="limit-bar-caption" aria-hidden="true" style={{ marginLeft: `${passed}%`, transform: `translateX(-${passed}%)` }}>{w.caption}</small>}
+    {!target && passed != null && w.caption && <small className="limit-bar-caption" aria-hidden="true" style={{ marginLeft: `${passed}%`, transform: `translateX(-${passed}%)` }}>{w.caption}</small>}
     {w.resetAt ? <small className="limit-bar-reset">{resetText(w.resetAt, now)}</small> : null}
   </div>;
 }
@@ -307,7 +310,7 @@ export function LimitRing({ model }: { model?: string }) {
   </button></LimitPeek>;
 }
 
-export function SubscriptionLimits({ request }: { request: <T>(path: string) => Promise<T> }) {
+export function SubscriptionLimits({ request }: { request: QuotaRequest }) {
   const [board, setBoard] = React.useState<LimitBoard | null>();
   const [saved, setSaved] = React.useState(0);
   const accounts = useAccountNames();
@@ -330,7 +333,7 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
         {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
           <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
           <AccountOwner account={accounts.find(account => account.id === s.accountId)} onSaved={() => setSaved(count => count + 1)} />
-          {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
+          {s.known && s.windows.length ? s.windows.map(w => <React.Fragment key={w.name}><LimitBar window={w} />{w.targetControl && <QuotaTargetControls target={w.targetControl} request={request} onSaved={() => setSaved(count => count + 1)} />}</React.Fragment>) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
         </div>)}
         <ModelLimitSection accounts={board.modelRates} subscriptions={board.subscriptions} />
       </>}

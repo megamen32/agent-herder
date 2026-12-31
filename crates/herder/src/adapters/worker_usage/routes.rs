@@ -61,6 +61,7 @@ fn a_distinct_provider_key_keeps_its_named_account_in_quota_reads() {
     })).unwrap();
     let selected = routes.reachable(&plan, "zhipuai-coding-plan/zhipu/glm-5.3-flash", &BTreeMap::new(), &settings);
     assert_eq!(selected["accounts"][0]["backend_id"], "zhipu");
+    assert_eq!(selected["accounts"][0]["quota_target_id"], "key-pinned");
     assert_eq!(selected["accounts"][0]["windows"][0]["used_percent"], 10);
     let absent = routes.reachable(&json!({"provider":"glm"}), "zhipuai-coding-plan/zhipu/glm-5.3-flash", &BTreeMap::new(), &settings);
     assert_eq!(absent["accounts"][0]["backend_id"], "zhipu");
@@ -244,6 +245,9 @@ impl Routes {
             let found = plan["accounts"].as_array().and_then(|rows| rows.iter().find(is_key))
                 .or_else(|| Some(plan).filter(is_key));
             let mut row = found.cloned().unwrap_or_else(|| json!({}));
+            if let Some(source) = found {
+                row["quota_target_id"] = json!(source["backend_id"].as_str().unwrap_or_else(|| model_plan(model)));
+            }
             row["backend_id"] = json!(alias);
             return json!({"provider":plan["provider"], "accounts":[row]});
         }
@@ -285,6 +289,9 @@ impl Routes {
             // Do not fall back to the primary account when a pinned read failed.
             let mut row = found.cloned().unwrap_or_else(|| json!({}));
             row["plan_type"] = json!(found.map(|_| target));
+            if let Some(source) = found {
+                row["quota_target_id"] = json!(source["backend_id"].as_str().unwrap_or_else(|| model_plan(model)));
+            }
             row["backend_id"] = json!(alias);
             result["windows"] = Value::Null;
             result["pool"] = Value::Null;

@@ -531,14 +531,14 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 return Ok(json!({"watch": hand_out_member::step(channel.tasks.get(&key(&watch.id)), &letters, &given, ctx.now_ms)}));
             }
             let (models, _) = worker_models::file::read(store);
-            let (models, limits) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {
+            let (models, limits, targets) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {
                 super::worker_limits::for_start(store, models, ctx.now_ms / 1000)
-            } else { (models, Value::Null) };
+            } else { (models, Value::Null, Default::default()) };
             let mut models = models;
             if let Some(jobs) = jobs.filter(|_| args.start.is_some() && models.ladder.is_some()) {
                 models.tried = super::model_results_read::tried(store, jobs);
             }
-            let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
+            let mut slots = hand_out::Slots::read(&models, limits, &targets, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
                 let members: std::collections::BTreeSet<String> = models.places.values().flat_map(|place| place.members.clone()).collect();
                 if !members.is_empty() {

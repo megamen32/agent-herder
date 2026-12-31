@@ -2,6 +2,7 @@
 //! (owner, 30.12.2026). Behind the mark more begin, near it fewer; past it none: the item waits
 //! until the mark has moved on (owner, 30.12.2026). What runs counts with its measured share, because the percentages lag behind.
 
+use crate::application::coordination::quota_targets::Targets;
 use crate::application::coordination::worker_models::{WorkerModels, lag, pick};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -17,12 +18,22 @@ struct Share {
     room: Option<f64>,
     /// Percent of the week one item takes.
     item: f64,
+    units: f64,
+    /// A target replaces the aggregate mark only for routes it affects.
+    accounts: BTreeMap<String, AccountRoom>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AccountRoom {
+    room: Option<f64>,
+    size: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Load {
     items: usize,
     percent: f64,
+    units: f64,
 }
 
 #[derive(Debug, Default)]
@@ -31,21 +42,56 @@ pub(super) struct Pace {
     running: BTreeMap<String, Load>,
     /// Items at once on a model that has no limit to follow.
     free: usize,
+    by_mark: bool,
 }
 
 fn share(limit: &Value, units: Option<f64>, now: i64) -> Share {
     let size = limit["weekSize"].as_f64().filter(|size| *size > 0.).unwrap_or(1.);
     let period = super::super::limit_board::week_period(limit).map_or(f64::INFINITY, |seconds| seconds as f64);
     let week = limit["weekLeft"].is_number().then(|| lag(limit, now)).flatten();
-    Share { room: week.map(|behind| behind + 100. * AHEAD_S / period), item: units.unwrap_or(UNMEASURED) / size }
+    let units = units.unwrap_or(UNMEASURED);
+    Share { room: week.map(|behind| behind + 100. * AHEAD_S / period), item: units / size, units, accounts: BTreeMap::new() }
 }
 
 impl Pace {
+    #[cfg(test)]
     pub fn new(models: &WorkerModels, limits: &Value, now: i64) -> Self {
+        Self::with_targets(models, limits, now, &Targets::default())
+    }
+
+    pub fn with_targets(models: &WorkerModels, limits: &Value, now: i64, targets: &Targets) -> Self {
         let units = |id: &String| Some(limits[id]["itemPercent"].as_f64()? * limits[id]["weekSize"].as_f64()?);
         let known = limits.as_object().into_iter().flatten().filter(|(_, limit)| limit["accounts"].as_object().is_some_and(|rows| !rows.is_empty()));
-        let shares = known.map(|(model, limit)| (model.clone(), share(limit, pick::every(models, model).iter().find_map(units), now)));
-        Self { shares: shares.collect(), running: BTreeMap::new(), free: models.parallel }
+        let shares = known.map(|(model, limit)| {
+            let mut share = share(limit, pick::every(models, model).iter().find_map(units), now);
+            let provider = crate::application::model_quotas::model_plan(model);
+            let accounts = || limit["accounts"].as_object().into_iter().flatten();
+            let room_for = |id: &str, row: &Value| targets.room(
+                provider, row["quotaTargetId"].as_str().unwrap_or(id), row, now,
+            );
+            if accounts().any(|(id, row)| room_for(id, row).is_some()) {
+                share.accounts = accounts().filter_map(|(id, row)| {
+                    let target = room_for(id, row);
+                    if target.is_none() && !models.by_mark { return None; }
+                    let room = target.or_else(|| {
+                        let period = super::super::limit_board::week_period(limit)? as f64;
+                        let left = row["weekLeft"].as_f64()?;
+                        let behind = crate::domain::limit_period::behind(
+                            100. - left, row["weekReset"].as_i64(), Some(period as u64), now,
+                        )?;
+                        Some(behind + 100. * AHEAD_S / period)
+                    });
+                    let size = row["quotaWeekSize"].as_f64().filter(|s| *s > 0.).unwrap_or(1.);
+                    Some((id.clone(), AccountRoom { room, size }))
+                }).collect();
+            }
+            (model.clone(), share)
+        });
+        Self { shares: shares.collect(), running: BTreeMap::new(), free: models.parallel, by_mark: models.by_mark }
+    }
+
+    pub fn has_targets(&self) -> bool {
+        self.shares.values().any(|s| !s.accounts.is_empty())
     }
 
     fn load<'a>(&self, keys: impl Iterator<Item = &'a String>, model: &str) -> Load {
@@ -55,8 +101,16 @@ impl Pace {
 
     /// Whether the model may begin one more item by the mark.
     pub fn begins<'a>(&self, model: &str, accounts: impl Iterator<Item = &'a String>) -> bool {
+        let share = self.shares.get(model);
+        if let Some(share) = share.filter(|s| !s.accounts.is_empty()) {
+            return share.accounts.iter().all(|(id, account)| {
+                let load = self.running.get(id).copied().unwrap_or_default();
+                account.room.map_or(load.items == 0, |room| load.units / account.size < room)
+            });
+        }
+        if !self.by_mark { return true; }
         let load = self.load(accounts, model);
-        match self.shares.get(model) {
+        match share {
             None => load.items < self.free,
             Some(Share { room: Some(room), .. }) => load.percent < *room,
             Some(Share { room: None, .. }) => load.items == 0,
@@ -64,12 +118,12 @@ impl Pace {
     }
 
     pub fn charge<'a>(&mut self, model: &str, accounts: impl Iterator<Item = &'a String>) {
-        let item = self.shares.get(model).map_or(0., |share| share.item);
+        let (item, units) = self.shares.get(model).map_or((0., 0.), |share| (share.item, share.units));
         let mut keys: Vec<_> = accounts.cloned().collect();
         if keys.is_empty() { keys.push(model.to_owned()); }
         for key in keys {
             let load = self.running.entry(key).or_default();
-            *load = Load { items: load.items + 1, percent: load.percent + item };
+            *load = Load { items: load.items + 1, percent: load.percent + item, units: load.units + units };
         }
     }
 }
@@ -121,6 +175,37 @@ mod tests {
         let pace = Pace::new(&models, &limits, 0);
         assert_eq!((pace.shares["p/big/a"].item, pace.shares["p/big/new"].item), (0.1, 0.1));
         assert_eq!(pace.shares["p/a"].item, 0.4);
+    }
+
+    #[test]
+    fn date_targets_override_only_the_matching_account_and_expire() {
+        use super::super::super::quota_targets::{Change, Targets};
+        let now = 86_400;
+        let end = "1970-01-03T03:00:00+03:00";
+        let weeks = json!([{"provider":"codex","backendId":"maha","usedPercent":20,"resetAt":4*now}]);
+        let targets = Targets::default().edited(Change::Set {
+            provider: "codex".into(), account: Some("maha".into()), date: end.into(), left: 35.,
+        }, &weeks, 0).unwrap();
+        let model = "opencodex/luna";
+        let keys = ["maha-alias".to_owned()];
+        let settings = WorkerModels::default();
+        for (left, time, reset, wanted) in [
+            (57., now, 4*now, false),
+            (60., now, 4*now, true),
+            (34., now, 4*now, false),
+            (34., 2*now, 4*now, true),
+        ] {
+            let limits = json!({model: {"weekLeft":left, "weekSize":1, "weekReset":reset,
+                "accounts":{"maha-alias":{"quotaTargetId":"maha","weekLeft":left,"weekReset":reset}}}});
+            let pace = Pace::with_targets(&settings, &limits, time, &targets);
+            assert_eq!(pace.begins(model, keys.iter()), wanted, "{left} {time}");
+        }
+        let limits = json!({model: {"weekLeft":60,"weekSize":1,"weekReset":8*now,
+            "accounts":{"pro100":{"weekLeft":60,"weekReset":8*now}}}});
+        assert_eq!(
+            Pace::with_targets(&settings, &limits, now, &targets).begins(model, ["pro100".into()].iter()),
+            Pace::new(&settings, &limits, now).begins(model, ["pro100".into()].iter())
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
+import { QuotaTargetControls } from "../src/web-ui/quota-target.js";
 import { CostSection, LimitBar, resetText, subscriptionName } from "../src/web-ui/quota-panel.js";
 
 it("shows the selected period, job and expandable mobile-sized branches", () => {
@@ -35,4 +36,14 @@ it("groups repeated missing-cost explanations under details", () => {
   expect(html).toContain("По 2 чатам расход неизвестен");
   expect(html).toContain("<details");
   expect(html).not.toContain("Codex rollout missing");
+});
+
+it("shows the remainder target in place of the ordinary mark and explains the pause", () => {
+  const target = { provider: "codex", account: "maha", canSet: true,
+    active: { date: "2027-01-03T18:00:00+03:00", left: 35, mark: 42.5, belowTarget: true } };
+  const bar = renderToStaticMarkup(<LimitBar window={{ name: "Неделя", usedPercent: 66, passedPercent: 93, targetControl: target }} />);
+  expect(bar).toContain("left:42.5%");
+  expect(bar).not.toContain("left:93%");
+  const controls = renderToStaticMarkup(<QuotaTargetControls target={target} request={async () => { throw new Error("not called"); }} onSaved={() => {}} />);
+  for (const text of ["оставить 35 %", "2027-01-03 18:00:00+03:00", "Снять цель", "Остаток уже ниже цели"]) expect(controls).toContain(text);
 });
