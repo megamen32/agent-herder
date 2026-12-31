@@ -81,6 +81,25 @@ on a solved task or establish parity with the Astra result. Keep the
 existing OpenCode routes. Raw receipts are in `paced-second-task/` under
 the directory above.
 
+### Follow-up: release fixture, without observed rate limiting
+
+One sequential pair on `glm-max` for `0949a4e81`, a different fixture from
+the same bench, with the same relay caps and 240-second wall-clock cap.
+Both harnesses received the same prompt and the two original Python test
+files. Task `55328409b` was not run.
+
+| Task | Harness | Solved | Seconds | Observed provider prompt tokens | HTTP 429 |
+|---|---|---|---:|---:|---:|
+| `0949a4e81` | FastAgent | No (timeout) | 240.3 | 530,176 (usage on 17 of 18 observed accepted calls) | 0 |
+| `0949a4e81` | OpenCode | No (timeout) | 240.5 | 399,372 (usage on 11 of 12 observed accepted calls) | 0 |
+
+All observed provider responses were HTTP 200 and reported `glm-5.4`.
+Neither harness changed the workspace or passed either test file.
+FastAgent used 32.8% more observed prompt tokens in this pair, including
+cached tokens; the incomplete totals are not usage per solved task. The
+three paced pairs do not support switching worker routes. Raw receipts
+are in `paced-0949/` under the directory above.
+
 Four server-100 overlays are staged under
 `~/herder-artifacts/fast-agent/home/model-overlays/`: GLM 5.4 and 5.3 Flash
 on `glm-pro` and `glm-max`, all with code-mode profiles. The separate
