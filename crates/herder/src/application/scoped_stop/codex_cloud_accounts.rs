@@ -57,7 +57,14 @@ pub(super) fn accounts() -> Option<Vec<Account>> {
 
 fn command(home: &Path, cwd: &Path) -> tokio::process::Command {
     let executable = std::env::var_os("HERDER_CODEX_CLOUD_CLI")
-        .unwrap_or_else(|| "/home/roomhacker/.local/bin/codex".into());
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home)
+                    .join(".local/bin/codex")
+                    .into_os_string()
+            })
+        })
+        .unwrap_or_else(|| "codex".into());
     let mut cmd = tokio::process::Command::new(executable);
     cmd.arg("cloud")
         .env("CODEX_HOME", home)

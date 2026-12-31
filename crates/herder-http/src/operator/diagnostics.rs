@@ -116,10 +116,27 @@ pub(super) async fn codex_reading(home: &std::path::Path) -> Value {
         .then_some(auth.as_path());
     model_quotas::read_provider("codex", profile).await
 }
+fn system_hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned()
+}
+fn lease_host() -> String {
+    env::var("AGENT_HERDER_LEASE_HOST").unwrap_or_else(|_| system_hostname())
+}
+fn ssh_lease_argv(host: &str) -> Option<Vec<String>> {
+    let target = env::var("AGENT_HERDER_LEASE_SSH_TARGET").ok().filter(|s| !s.trim().is_empty())?;
+    Some(vec![
+        "/usr/bin/ssh".into(),
+        "-oBatchMode=yes".into(),
+        "-oConnectTimeout=3".into(),
+        target,
+        format!(r#"test "$(hostname)" = {host} && exec /usr/local/bin/s21-lease status"#),
+    ])
+}
 async fn lease() -> Json<Value> {
     let at: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
-    let mut result = json!({"resource":"s21","resourceHost":"roomhacker-server-100","status":"unavailable","actor":null,"expiresAt":null,"remainingSeconds":null,"observedAt":at.to_rfc3339(),"message":"Не удалось проверить аренду телефона на сервере управления."});
-    if let Some(v) = lease_status().await {
+    let host = lease_host();
+    let mut result = json!({"resource":"s21","resourceHost":host.clone(),"status":"unavailable","actor":null,"expiresAt":null,"remainingSeconds":null,"observedAt":at.to_rfc3339(),"message":"Не удалось проверить аренду телефона на сервере управления."});
+    if let Some(v) = lease_status(&host).await {
         if v["status"] == "free" {
             result["status"] = json!("free");
             result["message"] = Value::Null;
@@ -133,21 +150,23 @@ async fn lease() -> Json<Value> {
     }
     Json(result)
 }
-/// S21 lives on server-100. Elsewhere the lease is read from server-100's
-/// herder over meshd; SSH stays only as the explicit, warned fallback.
-async fn lease_status() -> Option<Value> {
-    if is_lease_host(&std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default()) {
+/// S21 lives on one host, read locally there, else over meshd, with SSH as fallback.
+async fn lease_status(host: &str) -> Option<Value> {
+    if is_lease_host(host, &system_hostname()) {
         return tokio::task::spawn_blocking(local_lease_status).await.ok()?;
     }
     let client = herder::application::fleet::meshd::MeshdClient::from_env();
     herder::application::fleet::meshd::route(
         client.as_ref(),
-        LEASE_HOST,
+        host,
         LEASE_TOOL,
         &json!({}),
         Some("SSH"),
         || async {
-            tokio::task::spawn_blocking(|| run_lease(&SSH_LEASE))
+            let Some(argv) = ssh_lease_argv(host) else {
+                return Err("lease_unavailable");
+            };
+            tokio::task::spawn_blocking(move || run_lease(&argv))
                 .await
                 .ok()
                 .flatten()
@@ -157,25 +176,17 @@ async fn lease_status() -> Option<Value> {
     .await
     .ok()
 }
-pub(crate) const LEASE_HOST: &str = "roomhacker-server-100";
 /// Tool name the herder meshd service answers on the lease host.
 pub(crate) const LEASE_TOOL: &str = "s21_lease_status";
-const LOCAL_LEASE: [&str; 2] = ["/usr/local/bin/s21-lease", "status"];
-const SSH_LEASE: [&str; 5] = [
-    "/usr/bin/ssh",
-    "-oBatchMode=yes",
-    "-oConnectTimeout=3",
-    "roomhacker@192.168.2.100",
-    r#"test "$(hostname)" = roomhacker-server-100 && exec /usr/local/bin/s21-lease status"#,
-];
-fn is_lease_host(hostname: &str) -> bool {
-    hostname.trim() == LEASE_HOST
+fn is_lease_host(host: &str, hostname: &str) -> bool {
+    !host.trim().is_empty() && host.trim() == hostname.trim()
 }
 /// Runs `s21-lease status` on this host; None where it is not installed.
 pub(crate) fn local_lease_status() -> Option<Value> {
-    run_lease(&LOCAL_LEASE)
+    let argv = vec!["/usr/local/bin/s21-lease".to_owned(), "status".to_owned()];
+    run_lease(&argv)
 }
-fn run_lease(argv: &[&str]) -> Option<Value> {
+fn run_lease(argv: &[String]) -> Option<Value> {
     use std::{
         io::Read,
         process::{Command, Stdio},
@@ -198,10 +209,10 @@ fn run_lease(argv: &[&str]) -> Option<Value> {
 #[cfg(test)]
 mod lease_host_tests {
     #[test]
-    fn only_server_100_reads_the_lease_locally() {
-        assert!(super::is_lease_host("roomhacker-server-100\n"));
-        assert!(!super::is_lease_host("server-44"));
-        assert!(!super::is_lease_host(""));
+    fn only_the_lease_host_reads_the_lease_locally() {
+        assert!(super::is_lease_host("lease-host\n", "lease-host"));
+        assert!(!super::is_lease_host("lease-host", "other-host"));
+        assert!(!super::is_lease_host("", "lease-host"));
     }
 }
 fn lease_actor(v: &Value) -> Option<Value> {
