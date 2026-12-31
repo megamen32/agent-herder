@@ -348,6 +348,35 @@ mod tests {
     }
 
     #[test]
+    fn busy_wal_does_not_hide_a_reconcile_only_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let files = sqlite_files(&path);
+        let memo = Memo::new("test");
+        let now = Instant::now();
+        let period = Duration::from_secs(60);
+        let reads = std::cell::Cell::new(0);
+        let value = std::cell::Cell::new(1);
+        let probe = || Some("same".to_owned());
+        let read = || {
+            reads.set(reads.get() + 1);
+            Ok::<_, ()>(value.get())
+        };
+        let get = |at| memo.get_with_probe("k", &files, period, at, Some(&probe), &read).unwrap();
+        assert_eq!(get(now), 1);
+        value.set(2);
+        for seconds in 1..60 {
+            fs::write(&files[1], vec![0; seconds]).unwrap();
+            assert_eq!(get(now + Duration::from_secs(seconds as u64)), 1);
+        }
+        assert_eq!(reads.get(), 1);
+        fs::write(&files[1], vec![0; 60]).unwrap();
+        assert_eq!(get(now + period), 2);
+        assert_eq!(reads.get(), 2);
+        assert_eq!(memo.reconcile_changes(), 1);
+    }
+
+    #[test]
     fn a_matching_probe_skips_the_full_read_after_an_unrelated_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.sqlite");
