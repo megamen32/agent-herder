@@ -2,8 +2,9 @@
 //! (`src/ahap-zcode-runner.ts`, removed with the TS adapter) declared and served. The declared
 //! set is the `initialize` contract of that runner: init, createSession, sendMessage, getSession,
 //! getSessionMessages, listSessions, getRawTranscript, listProjects, archiveSession and
-//! getQueuedContinuationState, with every control capability false. The fake native server and
-//! the driver come from `support/zcode_fake.rs`; each test gets its own temporary home.
+//! getQueuedContinuationState. The retired runner had no enabled control flags; the Rust
+//! writer now declares its existing UI controls explicitly. The fake native server and the
+//! driver come from `support/zcode_fake.rs`; each test gets its own temporary home.
 #[path = "support/zcode_fake.rs"]
 mod zcode_fake;
 
@@ -114,14 +115,19 @@ fn quota_wait_is_declared_as_the_ts_runner_declared_it() {
 }
 
 #[test]
-fn control_capabilities_are_absent_or_all_false_as_declared() {
+fn writer_declares_only_supported_ui_controls() {
     let fixture = Fixture::new();
     let (init, _) = run_writer(&fixture, &[]);
-    if let Some(control) = capabilities(&init).get("controlCapabilities") {
-        for (name, value) in control.as_object().expect("controlCapabilities object") {
-            assert_eq!(value, &json!(false), "{name} must stay false: {init}");
-        }
-    }
+    assert_eq!(
+        capabilities(&init)["controlCapabilities"],
+        json!({
+            "autopilot": true,
+            "continueByMessage": true,
+            "indexedSearch": true,
+            "steer": true,
+        }),
+        "{init}"
+    );
 }
 
 #[test]
