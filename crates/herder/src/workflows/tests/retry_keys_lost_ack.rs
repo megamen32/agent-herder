@@ -491,6 +491,8 @@ struct TranscriptState {
     baseline_reads: usize,
     later_reads: usize,
     stops: usize,
+    goal_answers: Vec<Value>,
+    letters: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -507,6 +509,26 @@ impl ApplicationPort for MissingReceiptChat {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             match request {
+                catalog::Request::Create(catalog::Create::Named { .. }) if matches!(self.case, EvidenceCase::LateRead) =>
+                    Some(CallToolResult::structured(json!({"session_ref":SESSION,"native_session_id":"fake-opencode"}))),
+                catalog::Request::Coordination { name: "goal_list", .. } if matches!(self.case, EvidenceCase::LateRead) =>
+                    Some(CallToolResult::structured(json!({"start":[{
+                        "id":"late", "topic":"plan", "me":"herder-hands-job", "prompt":"do it",
+                        "route":[{"instance":"test-instance","harness":"opencode","model":"test-model"}]
+                    }], "held":[]}))),
+                catalog::Request::Coordination { name: "goal_set", arguments } if matches!(self.case, EvidenceCase::LateRead) => {
+                    // A lost answer at the final attempt would write the filer.
+                    if let Some(answer) = arguments.get("answer") {
+                        let mut state = self.state.lock().unwrap();
+                        state.goal_answers.push(answer.clone());
+                        state.letters += usize::from(answer["outcome"] == "lost");
+                    }
+                    Some(CallToolResult::structured(json!({"changed":true})))
+                }
+                catalog::Request::Coordination { name: "mailbox_post", .. } if matches!(self.case, EvidenceCase::LateRead) => {
+                    self.state.lock().unwrap().letters += 1;
+                    Some(CallToolResult::structured(json!({"seq":1})))
+                }
                 catalog::Request::Deliver(catalog::Deliver::Session {
                     session_ref, message, request_key, ..
                 }) => {
@@ -552,10 +574,10 @@ impl ApplicationPort for MissingReceiptChat {
                             || matches!(self.case, EvidenceCase::LateRead) && state.later_reads == 1 {
                             return Some(CallToolResult::structured_error(json!({"code":"provider_unreachable"})));
                         }
-                        if matches!(self.case, EvidenceCase::LateRead) && state.later_reads == 2 {
+                        if matches!(self.case, EvidenceCase::LateRead) && state.later_reads == 3 {
                             let answered = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms() as i64)
                                 .unwrap().to_rfc3339();
-                            state.rows.push(json!({"role":"assistant","id":"new-answer","text":"{\"ok\":true}",
+                            state.rows.push(json!({"role":"assistant","id":"new-answer","text":r#"{"outcome":"done","result":"the original worker finished","checked":"no_code"}"#,
                                 "timestamp":answered,"endTurn":true,"completionStatus":"finished_successfully"}));
                         }
                     }
@@ -585,7 +607,9 @@ impl ApplicationPort for MissingReceiptChat {
 }
 
 impl WorkflowCompletionReader for MissingReceiptChat {
-    fn harness(&self) -> &'static str { "chatgpt" }
+    fn harness(&self) -> &'static str {
+        if matches!(self.case, EvidenceCase::LateRead) { "opencode" } else { "chatgpt" }
+    }
     fn completion(&self, _: &str, _: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {
         panic!("an observed message receipt must use its generic answer window, not a native receipt")
     }
@@ -636,34 +660,26 @@ async fn ask_keeps_worker_after_answered_missing_receipt_and_temporary_read_fail
     let directory = tempfile::tempdir().unwrap();
     let child = Arc::new(MissingReceiptChat {
         case: EvidenceCase::LateRead,
-        state: Mutex::new(TranscriptState {
-            rows: vec![
-                json!({"role":"user","id":"old-prompt","text":wire_prompt(),"timestamp":"2020-01-01T00:00:00Z"}),
-                json!({"role":"assistant","id":"old-answer","text":"old result","timestamp":"2020-01-01T00:00:01Z",
-                    "endTurn":true,"completionStatus":"finished_successfully"}),
-            ],
-            ..Default::default()
-        }),
+        state: Mutex::new(TranscriptState::default()),
     });
     let mut application = hosted(directory.path(), child.clone());
     Arc::get_mut(Arc::get_mut(&mut application).unwrap().host.as_mut().unwrap())
         .unwrap().reader = child.clone();
     application.attach_reads(child.clone());
-    let run = application.start_run(
-        "late-receipt-worker-kept".into(),
-        format!("export default async function main() {{ return await ask('continue', {{session:'{SESSION}', route:[{{harness:'chatgpt'}}], schema:{}, timeoutMs:500, maxMs:15000, retries:2}}); }}", schema()),
-        Value::Null,
-    ).unwrap();
+    let source = include_str!("../../../workflows/hand-out.ts").replace(
+        "schema: SCHEMA, maxMs:",
+        "schema: SCHEMA, timeoutMs: 1, maxMs:",
+    );
+    let run = application.start_run("late-receipt-worker-kept".into(), source, Value::Null).unwrap();
     let done = terminal_with_ticks(&application, &run.id).await;
     let state = child.state.lock().unwrap();
     assert_eq!(state.sent.len(), 1, "the admitted task is never sent twice");
     assert_eq!(state.stops, 0, "no stop for an unproven native receipt");
     assert_eq!(state.baseline_reads, 1);
-    assert!(state.later_reads >= 2, "read the actual worker again, beyond receipt timeout");
-    assert_eq!(done.result, Some(json!({"ok":true})), "{done:?}");
-    let dispatch = &done.metadata.as_ref().unwrap()["dispatch"]["0:agent.ask"];
-    assert_eq!(dispatch["observed_delivery"]["prompt_id"], "new-prompt");
-    assert!(dispatch["turn_id"].is_null(), "never manufacture a native receipt");
+    assert!(state.later_reads >= 3, "read the prompt after the deadline, then wait for its own answer");
+    assert_eq!(done.result, Some(json!([{"id":"late","outcome":"done"}])), "{done:?}");
+    assert_eq!(state.goal_answers, [json!({"outcome":"done","result":"the original worker finished","again":0})]);
+    assert_eq!(state.letters, 0);
 }
 
 #[path = "ask_uncertain_negative.rs"]
