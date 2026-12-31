@@ -128,11 +128,7 @@ pub(super) fn merge_items(rows: &[Value]) -> Value {
         let places = item["places"].as_array_mut().expect("places is an array");
         if let Some(previous) = places
             .iter_mut()
-            .find(|old| {
-                old["instance_ref"] == place["instance_ref"]
-                    && old["scope"] == place["scope"]
-                    && old["project"] == place["project"]
-            })
+            .find(|old| old["instance_ref"] == place["instance_ref"])
         {
             // A journal annotation carries the instance's policy, not a copy's status.
             if place["pending"] == true
@@ -388,17 +384,6 @@ mod tests {
             merge_items(rows.as_array().unwrap())[0]["places"][0]["state"],
             "project"
         );
-    }
-
-    #[test]
-    fn keeps_global_and_project_places_for_the_same_instance() {
-        let rows = vec![
-            json!({"kind":"skill","name":"one","scope":"global","status":"loaded","source":"/a","instance_ref":"i1"}),
-            json!({"kind":"skill","name":"one","scope":"project","status":"loaded","project":"/work","source":"/work/.agents/skills/one/SKILL.md","instance_ref":"i1"}),
-        ];
-        let result = merge_items(&rows);
-        assert_eq!(result[0]["places"].as_array().unwrap().len(), 2);
-        assert_eq!(result[0]["state"], "mixed");
     }
 
     #[test]
