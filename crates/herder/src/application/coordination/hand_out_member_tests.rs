@@ -149,3 +149,66 @@ fn a_member_holds_six_items_and_the_least_loaded_counts_its_room() {
     let channels = vec![("p".to_owned(), fold(&(join("pro100-dot", "chatgpt:a") + &join("maha-dot", "chatgpt:b") + &held("pro100-dot", 1))))];
     assert_eq!(pick(&seen(&dots, &channels, &Map::new(), 0)).unwrap().id, "maha-dot", "the one with less to do");
 }
+
+#[test]
+fn offer_uses_the_last_wake_of_the_bound_session_even_during_retry() {
+    let a = join("maha-dot", "chatgpt:a");
+    let b = join("pro100-dot", "chatgpt:b");
+    let wake = |minute, failed: Option<&str>, unconfirmed| format!("{}\n", json!({
+        "type":"wake", "from":"maha-dot", "upTo":0, "atMs":minute * MIN,
+        "failed":failed, "unconfirmed":unconfirmed
+    }));
+    let retry = |minute, session: &str| format!("{}\n", json!({
+        "type":"wake_attempt", "from":"maha-dot", "session":session,
+        "atMs":minute * MIN, "failed":"node_busy"
+    }));
+    let busy = wake(5, Some("node_busy"), false);
+    let retrying = retry(7, "chatgpt:a");
+    let ok = wake(6, None, false);
+    let rebound = format!("{}\n", json!({
+        "type":"join","from":"maha-dot","session":"chatgpt:new","at":at(6)
+    }));
+    for (case, primary, other, unavailable) in [
+        ("no observation", a.clone(), b.clone(), false),
+        ("terminal node busy", a.clone() + &busy, b.clone(), true),
+        ("retrying node busy", a.clone() + &retrying, b.clone(), true),
+        ("retry does not hide a later success", a.clone() + &retrying + &wake(8, None, false), b.clone(), false),
+        ("last failure even when not capacity", a.clone() + &wake(6, Some("source_unavailable"), false), b.clone(), true),
+        ("later success here", a.clone() + &busy + &ok, b.clone(), false),
+        ("later success elsewhere", a.clone() + &busy, b.clone() + &a + &ok, false),
+        ("unknown outcome is not a failure", a.clone() + &busy + &wake(6, None, true), b.clone(), false),
+        ("previous room", a.clone() + &busy + &rebound, b.clone(), false),
+        ("late failure of previous room", a.clone() + &rebound + &retrying, b.clone(), false),
+        ("future observation", a.clone() + &retry(31, "chatgpt:a"), b.clone(), false),
+    ] {
+        let channels = vec![("primary".into(), fold(&primary)), ("other".into(), fold(&other))];
+        let got = seen(&["maha-dot".into(), "pro100-dot".into()], &channels, &Map::new(), 30 * MIN);
+        assert_eq!(got[0].why.is_some(), unavailable, "{case}");
+        assert_eq!(room(&got).contains_key("maha-dot"), !unavailable, "{case}");
+        assert_eq!(pick(&got).unwrap().id, if unavailable { "pro100-dot" } else { "maha-dot" }, "{case}");
+        if case == "retrying node busy" {
+            assert!(channels[0].1.woken.is_empty() && channels[0].1.refused.is_empty(),
+                "a retry is not a settled wake or a refusal of the waiting letters");
+        }
+    }
+}
+
+#[test]
+fn the_latest_room_answer_can_send_the_offer_to_the_next_model() {
+    let channels = vec![("agent-herder".into(), fold(&join("maha-dot", "chatgpt:a")))];
+    let answer = |role: &str, text: &str| json!({"role":role, "text":text});
+    for (case, messages, unavailable) in [
+        ("five of five", vec![answer("assistant", "All five threads are busy. I'll finish these first.")], true),
+        ("no slots", vec![answer("assistant", "All threads are busy")], true),
+        ("next answer clears", vec![answer("assistant", "All 5 threads are busy"), answer("assistant", "One thread is free now.")], false),
+        ("owner message is not a room answer", vec![answer("assistant", "All threads are busy"), answer("user", "Are you free?")], true),
+        ("only an owner message", vec![answer("user", "All threads are busy")], false),
+        ("quoted incident is not current status", vec![answer("assistant", "The logs said all threads are busy.")], false),
+        ("question", vec![answer("assistant", "All threads are busy?")], false),
+        ("Russian report", vec![answer("assistant", "Все пять потоков заняты.")], true),
+    ] {
+        let rooms = json!({"maha-dot":{"page":{"messages":messages}}});
+        let got = seen(&["maha-dot".into()], &channels, rooms.as_object().unwrap(), 30 * MIN);
+        assert_eq!(pick(&got).is_none(), unavailable, "{case}: no pick goes straight to model fallback");
+    }
+}
