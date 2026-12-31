@@ -21,7 +21,7 @@ fn now_ms() -> u64 {
 }
 
 /// The listing through herder's records: every ChatGPT tab with its classification.
-async fn classify(config: &Config, memory: &TabMemory, listing: &Value) -> Result<Vec<Slot>, RpcError> {
+pub(super) async fn classify(config: &Config, memory: &TabMemory, listing: &Value) -> Result<Vec<Slot>, RpcError> {
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
     let entries = memory.snapshot().map_err(|_| RpcError::Unavailable)?;
     let drafts = Sessions::store(config).list().map_err(|_| RpcError::Unavailable)?;
@@ -36,9 +36,12 @@ async fn snapshot(config: &Config) -> Result<Vec<Slot>, RpcError> {
 }
 
 /// The page probe of a close. A tab it keeps is not used by that: it may go as soon as what keeps it is over.
-async fn look(config: &Config, memory: &TabMemory, slot: &Slot) -> Result<bool, RpcError> {
+pub(super) async fn look(config: &Config, memory: &TabMemory, slot: &Slot) -> Result<bool, RpcError> {
     use super::sessions::read_gap::{Asker, asked_by};
-    asked_by(Asker::Background, super::sessions::completed::evict::one(config, memory, slot)).await
+    // The eviction probe can read the message history. Don't move its state
+    // by value through the ask scope and into the callers' futures.
+    let probe = Box::pin(super::sessions::completed::evict::one(config, memory, slot));
+    asked_by(Asker::Background, probe).await
 }
 
 /// What the owner needs to decide when herder cannot free a slot itself.
@@ -109,16 +112,39 @@ pub(in crate::adapters::browser) async fn sweep_idle_if_due(config: &Config) {
     let now = now_ms();
     if now.saturating_sub(LAST.load(Ordering::Relaxed)) < super::idle_tabs::EVERY.as_millis() as u64 { return; }
     LAST.store(now, Ordering::Relaxed);
+    sweep(config).await;
+}
+
+/// One sweep, whenever it is called.
+pub(in crate::adapters::browser) async fn sweep(config: &Config) {
     let (Some(browser), Ok(memory)) = (config.browser_id.as_deref(), tab_open::memory(config)) else { return };
     let Ok(listing) = tab_open::list_tabs(config).await else { return };
     let Ok(slots) = classify(config, &memory, &listing).await else { return };
-    let ids = super::idle_tabs::pick(&slots, &|id| super::idle_tabs::idle_for(browser, id), super::idle_tabs::IDLE, super::idle_tabs::PER_SWEEP);
+    use super::idle_tabs::{IDLE, PER_SWEEP, due_for, pick};
+    let unused = |id| due_for(browser, id);
+    let chats = pick(&slots, &unused, IDLE, PER_SWEEP);
+    let remaining = PER_SWEEP - chats.len();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut closed = sweep_slots(config, browser, &memory, &slots, chats, deadline).await;
+    if remaining > 0 && Instant::now() < deadline {
+        let blank = timeout_at(deadline, super::blank_tabs::due(config, browser, &slots, &unused, IDLE, remaining)).await.unwrap_or_default();
+        closed += sweep_slots(config, browser, &memory, &slots, blank, deadline).await;
+    }
+    if closed > 0 { crate::adapters::chatgpt::diag_emit(&format!("chatgpt idle tabs closed: {closed} (unused for {} min)", IDLE.as_secs() / 60)); }
+}
+
+async fn sweep_slots(config: &Config, browser: &str, memory: &TabMemory, slots: &[Slot], ids: Vec<u64>, deadline: Instant) -> usize {
     let mut closed = 0;
     for id in ids {
+        if Instant::now() >= deadline { break; }
         let Some(slot) = slots.iter().find(|slot| slot.id == id) else { continue };
-        if matches!(timeout_at(Instant::now() + Duration::from_secs(8), look(config, &memory, slot)).await, Ok(Ok(true))) { closed += 1; }
+        if matches!(timeout_at(deadline, look(config, memory, slot)).await, Ok(Ok(true))) {
+            closed += 1;
+        } else {
+            super::idle_tabs::kept(browser, id);
+        }
     }
-    if closed > 0 { crate::adapters::chatgpt::diag_emit(&format!("chatgpt idle tabs closed: {closed} (unused for {} min)", super::idle_tabs::IDLE.as_secs() / 60)); }
+    closed
 }
 
 #[cfg(test)]

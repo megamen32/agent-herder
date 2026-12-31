@@ -18,12 +18,15 @@ pub(super) fn goal(task: &Value) -> Option<Value> {
     Some(
         json!({"id":format!("goal:{id}"),"source":"goal","title":task["text"].as_str().unwrap_or(topic),
         "kind":"user","status":"pending","read_only":false,"question":text,"options":ask["options"],
-        "asked_at":task["at"],"_topic":topic,"_item":item}),
+        "asked_at":task["at"],"reminder":task["remind"]==true,"_topic":topic,"_item":item}),
     )
 }
 
 // Project only display values. Native option values and routing keys stay server-side.
 pub(super) fn project(row: &mut Value) {
+    if !row["asked_at"].is_string() && row["created_at"].is_string() {
+        row["asked_at"] = row["created_at"].clone();
+    }
     if !row["title"].is_string() {
         row["title"] = row["session"]["nativeSessionId"]
             .as_str()
@@ -126,7 +129,12 @@ pub(super) async fn reply(
     State(panel): State<Panel>,
     Json(input): Json<Reply>,
 ) -> Result<Json<Value>, Error> {
-    let status = super::answer(&panel, &input.id, input.answers).await?;
+    let status = super::answer(&panel, &input.id, input.answers).await;
+    match &status {
+        Ok("answered" | "already_closed") => super::shared::close(&input.id),
+        _ => super::shared::stale(),
+    }
+    let status = status?;
     Ok(Json(json!({"ok":status=="answered","status":status})))
 }
 
@@ -142,7 +150,7 @@ pub(crate) async fn answer(
     // Serialize competing phone/web replies through the fresh source read.
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
-    let data = snapshot(panel).await?;
+    let data = snapshot(panel, std::time::Duration::from_secs(super::SOURCE_SECONDS)).await?;
     let Some(row) = data["questions"]
         .as_array()
         .unwrap()
@@ -192,6 +200,25 @@ pub(crate) async fn answer(
                 Some(204)=>"answered",Some(404|409)=>"already_closed",_=>"unconfirmed"
             });
         }
+        Some("human_request")=>{
+            let Some((field,values))=answers.iter().next().filter(|_|answers.len()==1) else {return Err(invalid())};
+            if field!="answer" || values.is_empty() || values.len()>6 || values.iter().any(|v|!bounded(v,4096)) {return Err(invalid());}
+            let target=session()?;
+            let local=id.rsplit_once(':').map(|(_,request)|request).filter(|r|!r.is_empty()).ok_or_else(invalid)?;
+            let (panel,mapping)=panel.target(&target.harness,Some(&target.host_id),&target.native_session_id).await
+                .map_err(|_|error(StatusCode::CONFLICT,"human_request_unavailable"))?;
+            let (Some(session_ref),Some(instance_ref))=(mapping["session_ref"].as_str(),mapping["owner"]["instance_ref"].as_str()) else {return Ok("unconfirmed")};
+            if id!=format!("human_request:{instance_ref}:{local}") {return Err(invalid());}
+            let Some(result)=panel.server.now().panel_human_answer(instance_ref.into(),target.host_id,target.harness,session_ref.into(),
+                target.native_session_id,local.into(),values.clone()).await else {return Ok("unconfirmed")};
+            let data=result.structured_content.unwrap_or_default();
+            return Ok(match (result.is_error==Some(true),data["status"].as_str()) {
+                (false,Some("resolved"))=>"answered",
+                (false,Some("already_closed"))=>"already_closed",
+                (true,_) if matches!(data["code"].as_str(),Some("empty_answer"|"single_choice"|"duplicate_answer"|"unknown_option"))=>return Err(invalid()),
+                _=>"unconfirmed",
+            });
+        }
         Some("goal")=>{
             let choice=json!({"answer":single().ok_or_else(invalid)?,"question":row["question"]});
             let args=json!({"topic":row["_topic"],"id":row["_item"],"me":"owner","choice":choice});
@@ -200,7 +227,7 @@ pub(crate) async fn answer(
                 other=>other.map(|v|v["changed"]==true && v["task"]["question"].is_null()),
             }
         }
-        Some("workflow")=>panel.call("workflow_answer",json!({"run_id":row["run_id"],"question_id":row["question_id"],"text":single().ok_or_else(invalid)?})).await.map(|_|true),
+        Some("workflow")=>panel.call("workflow_resume",json!({"run_id":row["run_id"],"question_id":row["question_id"],"answer":single().ok_or_else(invalid)?})).await.map(|_|true),
         Some("codex")=>{
             let answers=answers.into_iter().map(|(k,v)|if v.len()==1{Ok((k,v[0].clone()))}else{Err(invalid())}).collect::<Result<_,_>>()?;
             codex_answer(State(panel.clone()),Json(CodexAnswer{id:id.into(),session:session()?,answers})).await.map(|(code,_)|code==StatusCode::OK)

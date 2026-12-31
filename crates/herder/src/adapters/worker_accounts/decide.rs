@@ -1,7 +1,7 @@
-//! Pure account and project configuration decisions.
+//! Account decisions.
 use super::*;
-use std::collections::BTreeSet;
 
+/// How herder calls a model of an account, without the names of other accounts.
 pub(super) fn titled(name: &str, alias: &str, known: &[&str]) -> String {
     let bare = known
         .iter()
@@ -25,7 +25,17 @@ pub(super) fn rows(
     let accounts: Vec<_> = models
         .accounts
         .iter()
-        .filter_map(|(alias, map)| Some((alias.as_str(), map.get(provider)?.as_str())))
+        .filter_map(|(alias, map)| {
+            map.get(provider)
+                .filter(|_| {
+                    models
+                        .account_providers
+                        .get(alias)
+                        .and_then(|providers| providers.get(provider))
+                        .is_none_or(|target| target == provider)
+                })
+                .map(|prefix| (alias.as_str(), prefix.as_str()))
+        })
         .collect();
     let aliases: Vec<_> = accounts.iter().map(|(alias, _)| *alias).collect();
     let owners: Vec<_> = accounts
@@ -74,13 +84,23 @@ pub(super) fn rows(
 /// What the settings of a project add: rows of accounts it does not take are
 /// switched off, and if the usual model is one of them, the same model on an
 /// account it takes stands in.
-pub(super) fn hidden(models: &WorkerModels, topic: &str, config: &Value) -> Option<Value> {
+pub(super) fn hidden(models: &WorkerModels, topics: &[String], config: &Value) -> Option<Value> {
     let served: BTreeSet<_> = models
         .accounts
         .values()
         .flat_map(|map| map.keys())
+        .chain(
+            models
+                .account_providers
+                .values()
+                .flat_map(|map| map.values()),
+        )
         .collect();
-    let refused = |model: &str| allowed::refused_model(models, topic, model);
+    let refused = |model: &str| {
+        topics
+            .iter()
+            .any(|topic| allowed::refused_model(models, topic, model))
+    };
     let mut tree = json!({});
     for provider in served {
         let keys = config["providers"][provider]["models"]
@@ -100,8 +120,6 @@ pub(super) fn hidden(models: &WorkerModels, topic: &str, config: &Value) -> Opti
     }
     (tree != json!({})).then_some(tree)
 }
-
-/// `tree` laid over the settings, everything else as it was.
 
 pub(super) fn needs_sync(pin: Option<&Value>, marker_exists: bool) -> bool {
     pin.is_some() || marker_exists

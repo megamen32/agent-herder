@@ -6,6 +6,7 @@ mod handler;
 mod resolver;
 mod server;
 mod settle;
+mod transcript_search_answer;
 mod types;
 mod working;
 #[cfg(test)]

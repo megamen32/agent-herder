@@ -43,6 +43,12 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(package_macos.native_target("Darwin","x86_64"),"x86_64-apple-darwin")
         self.assertIsNone(package_macos.native_target("Linux","x86_64"))
 
+    def test_a_pull_request_checks_the_same_binaries_without_a_release_build(self):
+        build,check=(package_macos.cargo_commands(TARGET,only) for only in (False,True))
+        self.assertEqual({tuple(args[:3]) for args in build},{("cargo","build","--release")})
+        self.assertEqual({tuple(args[:3]) for args in check},{("cargo","check","--locked")})
+        self.assertEqual([args[3:] for args in build],[args[2:] for args in check])
+
     def test_promotion_refuses_pr_and_stale_release_then_uploads_only_exact_pair(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp=Path(directory);artifact=self.stage(tmp)

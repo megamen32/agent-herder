@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { boardContext, boardRequest, boardStep, failureText } from "../src/web-ui/session-metadata.js";
+import { boardContext, boardRequest, boardStep, failureText, planAddress } from "../src/web-ui/session-metadata.js";
 
 const context = boardContext("light", (name) => ` ${name}-value `);
 const step = (method: string, params: Record<string, unknown> = {}, id?: number) => boardStep({ jsonrpc: "2.0", id, method, params }, context);
@@ -26,6 +26,17 @@ describe("the progress board inside herder", () => {
     expect(step("ui/notifications/size-changed", { height: "x" }).kind).toBe("none");
     expect(step("ui/message", {}, 5).kind).toBe("refuse");
     expect(boardStep({ method: "ui/initialize", id: 1 }, context).kind).toBe("none");
+  });
+  it("keeps the plan of the chosen project in the address", () => {
+    expect(step("herder/plan", { topic: "vpn-panel", view: "row" })).toEqual({ kind: "plan", topic: "vpn-panel", view: "row", waits: false });
+    expect(step("herder/plan", { waits: true })).toEqual({ kind: "plan", topic: "", view: "", waits: true });
+    expect(planAddress("https://h/unfinished?plan=a", "", true)).toBe("https://h/unfinished?view=waits");
+    expect(planAddress("https://h/unfinished#x", "vpn-panel")).toBe("https://h/unfinished?plan=vpn-panel#x");
+    expect(planAddress("https://h/unfinished?plan=a", "")).toBe("https://h/unfinished");
+  });
+  it("passes the set of hidden states from the sandbox to the host", () => {
+    expect(step("herder/progress-filters", { hidden: ["open", "done", {}, null] })).toEqual({ kind: "filters", hidden: ["open", "done"] });
+    expect(step("herder/progress-filters", { hidden: "open" })).toEqual({ kind: "none" });
   });
   it("says when a sign-in is needed", () => {
     expect(failureText(401)).toContain("вход владельца");

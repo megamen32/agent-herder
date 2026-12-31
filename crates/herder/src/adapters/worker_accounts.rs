@@ -1,5 +1,5 @@
-//! Accounts in OpenCode: one provider whose model ids name the account.
-//! A row means the same account in every folder; a project only hides rows.
+//! Accounts in OpenCode: one provider whose model ids name the account. A row
+//! means the same account in every folder; a project only hides rows.
 use crate::application::{
     coordination::{
         channel_store::ChannelStore,
@@ -19,14 +19,16 @@ use std::{
 
 mod config;
 mod decide;
+mod provider_rows;
 mod sync;
 mod worktrees;
-
 use config::*;
 use decide::*;
 use sync::*;
 pub(crate) use worktrees::decode_worktree_path;
 use worktrees::worktrees;
+
+const LOCAL: &str = ".opencode/opencode.jsonc";
 
 fn update(store: &ChannelStore, models: &WorkerModels) -> Option<String> {
     if models.accounts.is_empty() {
@@ -34,13 +36,13 @@ fn update(store: &ChannelStore, models: &WorkerModels) -> Option<String> {
     }
     let global =
         path("OPENCODE_CONFIG_DIR", ".config/opencode", "opencode.jsonc").unwrap_or_default();
-    sync::sync(
+    sync_folders(
         &global,
         models,
         &known_projects(store, models).unwrap_or_default(),
+        &super::unfinished::project_folders(),
     )
 }
-
 pub fn initialize(store: &ChannelStore) -> io::Result<()> {
     let (models, error) = file::read(store);
     if let Some(problem) = error.or_else(|| update(store, &models)) {
@@ -48,12 +50,10 @@ pub fn initialize(store: &ChannelStore) -> io::Result<()> {
     }
     Ok(())
 }
-
 pub fn refresh(store: &ChannelStore) -> Option<String> {
     let (models, error) = file::read(store);
     error.or_else(|| update(store, &models))
 }
-
 pub fn save(
     store: &ChannelStore,
     models: WorkerModels,

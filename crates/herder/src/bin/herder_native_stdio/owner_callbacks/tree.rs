@@ -11,36 +11,14 @@ pub(super) struct TrackedChild {
 pub(super) fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static str> {
     use herder::application::scoped_stop::attribution::AttributionRecord;
     let db = read_store(&binding.policy)?;
-    let mut statement = db.prepare(
-        "SELECT b.session_ref,s.value_json,b.native_session_id,
-                s.scope=json_array('cloud-completion',b.session_ref) FROM session_bindings b
-         JOIN lineage l ON l.session_ref=b.session_ref
-         JOIN humanstop_sessions h ON h.session_ref=b.session_ref
-         JOIN settings s ON (s.scope=json_array('attribution',b.session_ref) AND s.setting_key='created_by')
-             OR s.scope=json_array('cloud-completion',b.session_ref)
-         WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4"
-    ).map_err(|_| "callback_store_unavailable")?;
-    let rows = statement
-        .query_map(
-            rusqlite::params![
-                binding.policy.principal.0,
-                binding.instance.node.0,
-                binding.instance.instance_id,
-                binding.policy.generation
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, bool>(3)?,
-                ))
-            },
-        )
-        .map_err(|_| "callback_store_unavailable")?;
-    let rows = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "callback_store_unavailable")?;
+    let rows = herder::application::completion::tracked_callback_rows(
+        &db,
+        &binding.policy.principal.0,
+        &binding.instance.node.0,
+        &binding.instance.instance_id,
+        &binding.policy.generation,
+    )
+    .map_err(|_| "callback_store_unavailable")?;
     let enrolled_cloud_parents = rows
         .iter()
         .filter_map(|(reference, raw, _, explicit)| {
@@ -141,23 +119,34 @@ pub(super) fn cyclic<T: Eq + std::hash::Hash>(root: &T, parents: &std::collectio
     false
 }
 
-pub(super) fn callback_parent_route(
+/// The parent as this owner already has it bound: a store read, no adapter call.
+pub(super) fn bound_parent_route(
     binding: &BoundOwner,
     parent: &herder::mcp::catalog::DeliveryPeer,
-    runtime: &tokio::runtime::Handle,
 ) -> Result<(herder::domain::address::SessionRef, SessionAddress), &'static str> {
     if parent.host_id != binding.instance.node.0
         || !harness_serves(&binding.harness, &parent.harness)
     {
         return Err("parent_profile_mismatch");
     }
-    if let Ok((reference, address, _)) = authorize_reference(
+    authorize_reference(
         &binding.identity,
         &binding.policy,
         &binding.instance,
         &parent.native_session_id,
-    ) {
-        return Ok((reference, address));
+    )
+    .map(|(reference, address, _)| (reference, address))
+}
+
+pub(super) fn callback_parent_route(
+    binding: &BoundOwner,
+    parent: &herder::mcp::catalog::DeliveryPeer,
+    runtime: &tokio::runtime::Handle,
+) -> Result<(herder::domain::address::SessionRef, SessionAddress), &'static str> {
+    match bound_parent_route(binding, parent) {
+        Err("parent_profile_mismatch") => return Err("parent_profile_mismatch"),
+        Ok(route) => return Ok(route),
+        Err(_) => {}
     }
 
     let digest = Sha256::digest(parent.native_session_id.as_bytes())

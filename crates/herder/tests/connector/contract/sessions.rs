@@ -62,9 +62,17 @@ fn claude_stdio_connector_contract() {
     let mut profile = codex_fixture_profile(&a, "fake-thread");
     profile["owner"]["codex_metadata_inventory"] = json!(true);
     fs::write(&a.profile, profile.to_string()).unwrap();
-    Connection::open(a.root.join("state_5.sqlite")).unwrap().execute_batch(
-        "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, cwd TEXT, updated_at INTEGER);
-         INSERT INTO threads VALUES ('inventory-only',0,'/fixture',10);").unwrap();
+    // This Codex app chat exists only in the index. The app-server fixture
+    // reports no loaded threads and cannot read it, and there is no rollout.
+    Connection::open(a.root.join("state_5.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, cwd TEXT, updated_at INTEGER, source TEXT);
+             INSERT INTO threads VALUES ('inventory-only',0,'/fixture',10,'vscode'),
+                                        ('exec-only',0,'/fixture',11,'exec'),
+                                        ('subagent-only',0,'/fixture',12,'subAgentThreadSpawn');",
+        )
+        .unwrap();
     let log = std::env::var_os("HERDER_CONNECTOR_TRANSCRIPT").map(|p| File::create(p).unwrap());
     let mut client = Client::open(&a, log);
     let listing = client.request("tools/list", json!({}));
@@ -88,11 +96,22 @@ fn claude_stdio_connector_contract() {
         json!({"node_ref":"local","instance_ref":"codex-test"}),
         false,
     );
-    assert_eq!(
-        inventory["sessions"][0]["native_session_id"],
-        "inventory-only"
-    );
-    assert!(inventory["sessions"][0].get("session_ref").is_none());
+    let inventory_only = inventory["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["native_session_id"] == "inventory-only")
+        .expect("owner inventory chat");
+    assert!(inventory_only.get("session_ref").is_none());
+    let list = client.call("session_list", json!({"instance_ref":"codex-test"}), false);
+    let sessions = list["sessions"].as_array().unwrap();
+    let owner = sessions
+        .iter()
+        .find(|session| session["id"] == "inventory-only")
+        .expect("metadata chat should self-register");
+    assert!(owner["session_ref"].as_str().is_some());
+    assert!(!sessions.iter().any(|session| session["id"] == "exec-only"));
+    assert!(!sessions.iter().any(|session| session["id"] == "subagent-only"));
     let db = Connection::open(&a.db).unwrap();
     let counts = || {
         db.query_row("SELECT (SELECT count(*) FROM tasks),(SELECT count(*) FROM intents),(SELECT count(*) FROM session_bindings)", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap()
@@ -120,7 +139,13 @@ fn claude_stdio_connector_contract() {
     );
     let own = client.create("codex-test", "a-create");
     let list = client.call("session_list", json!({}), false);
-    assert_eq!(list["sessions"][0]["session_ref"], own);
+    assert!(
+        list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["id"] == "fake-thread" && session["session_ref"] == own)
+    );
     assert_eq!(
         client.messages(&own, false)["page"]["messages"][0]["text"],
         "unique test prompt"
@@ -167,7 +192,19 @@ fn claude_stdio_connector_contract() {
     assert_eq!(updated["observed"], settings("low")["settings"]);
     let rejected = client.call("session_set_settings", settings("extreme"), true);
     assert_eq!(rejected["code"], "unsupported_effort");
+    assert_eq!(rejected["field"], "reasoningEffort");
+    assert_eq!(rejected["model"], "fixture");
     assert_eq!(rejected["allowed"], json!(["low", "medium"]));
+    let rejected_tier = client.call(
+        "session_set_settings",
+        json!({"session_ref":own,
+        "settings":{"model":"fixture","serviceTier":"fast"}}),
+        true,
+    );
+    assert_eq!(rejected_tier["code"], "unsupported_service_tier");
+    assert_eq!(rejected_tier["field"], "serviceTier");
+    assert_eq!(rejected_tier["model"], "fixture");
+    assert_eq!(rejected_tier["allowed"], json!(["normal"]));
     let trace = fs::read_to_string(a.root.join("native-trace")).unwrap();
     assert_eq!(trace.lines().filter(|m| *m == "turn/start").count(), 4);
     assert_eq!(

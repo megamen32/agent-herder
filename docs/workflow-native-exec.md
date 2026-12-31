@@ -27,7 +27,9 @@ The existing `workflow_save`, `workflow_run`, `workflow_status` and
 `workflow_cancel` tools are the public interface; there is no separate public
 exec MCP tool. Native workflows can run without a `WorkflowHost` or an AI
 session binding when the trusted owner launcher supplies a native executor.
-The generic `job_get`, `job_cancel` and `job_list` entry points enforce the same
+The generic job entry points (`workflow_status` and `workflow_cancel` with
+`job_id`, `workflow_runs` with `jobs: true`; formerly `job_get`, `job_cancel`
+and `job_list`) enforce the same
 native owner and current-policy checks. Listings omit inaccessible runs before
 applying their limit. Legacy workflows without native capability keep their
 existing same-principal access across owner profiles.
@@ -247,6 +249,19 @@ error could otherwise choose different step dependencies and allocate a fresh
 native execution key. A same-source resume therefore observes the original
 decisions, including a later recorded failure. An uncertain native receipt
 returns `exec_reconcile_required`.
+
+A script can opt a read or otherwise safe-to-repeat command into one
+replacement attempt with `exec({ argv: [...], onCut: "repeat" })`. Herder
+first checks the original receipt. A completed command is not repeated, and a
+command with a still-visible supervisor or recorded process is not repeated.
+If the supervisor was lost and the recorded processes are gone, Herder saves
+the original attempt and prepares a replacement with a separate durable
+execution key. Restarting again does not grant another attempt. This option
+does not apply to ordinary command failures, timeouts or explicit STOP. If
+cleanup cannot confirm an execution's outcome, a workflow finishing
+automatically can fail with an error without reporting the process as stopped
+or freeing its reserved process slot. Explicit STOP still waits for evidence
+that the process has stopped.
 
 For a run that has already admitted native work, changing the source with
 `source: "latest"` or requesting `rerun` is refused with

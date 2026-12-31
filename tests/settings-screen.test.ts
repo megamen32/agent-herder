@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { baseVersions, recordValue, recordsOf, saveSettings, type SettingsView } from "../src/web-ui/settings/settings-client.js";
 import { currentRunsNotice, nodeStatusText } from "../src/web-ui/settings/stop-control.js";
-import { applicationText, stateClass } from "../src/web-ui/settings/settings-screen.js";
+import { applicationText, GUIDE_URL, stateClass } from "../src/web-ui/settings/settings-screen.js";
 
 /**
  * The form of the settings of the herder.
@@ -169,5 +169,13 @@ describe("the form of the settings", () => {
     // The value of a secret never goes into the address bar.
     expect(code).not.toContain("location.search");
     expect(code).not.toContain("history.pushState");
+  });
+});
+
+describe("the link «Что умеет пастух»", () => {
+  it("opens the Russian guide that lives in the repository", async () => {
+    expect(GUIDE_URL).toBe("https://github.com/megamen32/agent-herder/blob/main/docs/guide.ru.md");
+    const guide = await readFile(join(process.cwd(), "docs/guide.ru.md"), "utf8");
+    expect(guide.startsWith("# Пастух на трёх страницах")).toBe(true);
   });
 });

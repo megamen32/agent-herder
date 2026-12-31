@@ -46,7 +46,8 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // Native exec() uses the owner's existing local Rust process runtime, without GPTAdmin or AI sessions.
 // It requires trusted owner policy and an unprivileged user. argv is passed literally; request a shell
 // explicitly when needed. Nonzero exit codes resolve normally; configuration/launch failures reject
-// with error.code. A restarted run observes the original execution or reports exec_reconcile_required.
+// with error.code. A restarted run observes the original execution, or retries once if declared
+// with onCut: "repeat" and its supervisor and recorded processes are gone.
 // Defaults are 120 s, a 60 min maximum, 64 KiB combined output, 1 MiB stdin, 4 processes/run and 8/owner.
 // Configuration may impose tighter limits. Keep concurrent invocation order stable; changed parameters
 // at an existing journal position are rejected. Cancellation waits for the owned process tree to stop.

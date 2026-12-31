@@ -53,7 +53,8 @@ pub fn keep(kept: &mut Vec<Kept>, kind: &str, value: &str, id: &str) -> Option<S
 
 /// Stands under a result that was replaced whole, where a harness gives the
 /// hook only the text.
-const REST_LOST: &str = "\n[This call has run. A key was hidden above, so its exit code is not shown.]";
+const REST_LOST: &str =
+    "\n[This call has run. A key was hidden above, so its exit code is not shown.]";
 
 /// The answer to `PostToolUse`. A harness that numbers its turns takes the
 /// reason of a block in place of the result, the other reads `updatedToolOutput`.
@@ -115,10 +116,21 @@ pub fn before(input: &Value, kept: &[Kept]) -> Value {
     json!({"hookSpecificOutput": output})
 }
 
-/// The keys live in the memory of the machine, in a file only its user can
-/// read, and are gone after a restart of the machine. They are never on a disk.
+/// This cache is private to the user; Linux keeps it in the runtime tmpfs,
+/// macOS in the user temporary directory.
 fn file() -> Option<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                std::env::var_os("TMPDIR").map(PathBuf::from)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        })?;
     dir.is_dir()
         .then(|| dir.join("agent-herder-found-keys.json"))
 }
@@ -130,6 +142,7 @@ fn open(path: &PathBuf) -> std::io::Result<(File, Vec<Kept>)> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     file.lock()?;
     let mut text = String::new();
@@ -167,11 +180,43 @@ fn answer(input: &Value, path: &PathBuf) -> std::io::Result<Value> {
     Ok(answer)
 }
 
+/// Use the same key store as PreToolUse for an already-authorized read.
+///
+/// The store is opened only if masking is needed, and locked for the whole
+/// transformation. If it cannot be saved, mask without issuing usable marks.
+pub fn with_redactor<T>(mut render: impl FnMut(&mut dyn FnMut(&str) -> String) -> T) -> T {
+    const HIDDEN: &str = "[ключ скрыт]";
+    let mut store = None;
+    let result = render(&mut |text| {
+        hide(text, &mut |kind, value| {
+            let store = store.get_or_insert_with(|| file().and_then(|path| open(&path).ok()));
+            let mark = store
+                .as_mut()
+                .and_then(|(_, kept)| keep(kept, kind, value, &random_id()));
+            Some(mark.unwrap_or_else(|| HIDDEN.to_owned()))
+        })
+    });
+    if let Some(Some((file, kept))) = store
+        && save(file, &kept).is_err()
+    {
+        return render(&mut |text| hide(text, &mut |_, _| Some(HIDDEN.to_owned())));
+    }
+    result
+}
+
 /// Both events; on any fault the call goes on as if there were no hook.
 pub fn run(input: &Value) -> Value {
     file()
         .and_then(|path| answer(input, &path).ok())
         .unwrap_or_else(|| json!({}))
+}
+
+/// Both events; the dispatcher records any local-store fault and lets other parts answer.
+pub fn try_run(input: &Value) -> std::io::Result<Value> {
+    match file() {
+        Some(path) => answer(input, &path),
+        None => Err(std::io::Error::other("private key cache unavailable")),
+    }
 }
 
 #[cfg(test)]

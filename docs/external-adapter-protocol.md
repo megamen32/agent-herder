@@ -150,7 +150,7 @@ Other capability fields are optional:
 - `stopHook: {"ingressId":"example-v1"}` identifies the adapter's stop ingress for judge selectors. Omission disables stop-hook judging.
 - `singleTurn: true` declares single-turn operation. Omission means false. This flag alone does not enable automatic continuation.
 - `genUiHandoff: true` declares that a finished turn can end in a GenUI handoff button which the owner may click through `sessionHandoff` / `clickHandoff`. Omission means false.
-- `registryArchive: true` declares that `session_archive` / `session_unarchive` are served by the owner as a reversible hide of the registry row with a stored reason. The adapter is not called and the remote chat stays as it is. Omission means false.
+- `registryArchive: true` declares that `session_archive` (with `archived: false` it brings a session back) is served by the owner as a reversible hide of the registry row with a stored reason. The adapter is not called and the remote chat stays as it is. Omission means false.
 
 - `extensions: {"mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add"]},"skill":{…}}` declares which MCP servers and skills the adapter can attach to its harness. `scopes` and `actions` list only what works: `list` means `listExtensions` is served; `add`, `remove`, `enable` and `disable` mean `applyExtension` accepts that change; `project` means a project directory is accepted. An omitted kind is unsupported, and `extension_list` answers `supported:false` for it. A row never carries headers, environment, command arguments or a full URL.
 - `applyExtension` puts one change into effect and answers with what the harness itself shows afterwards: `working`, `needs_login`, `not_connected`, `disabled`, `removed` or `not_confirmed`. It is repeatable: the same change twice answers `changed:false`. With `needs_login` the adapter may name the tab that waits for the login: `login: {url, browserId, tabId}`, where `url` has no query. The adapter never asks for a password and never types one; the caller logs in there and repeats the same call to confirm. A refusal that proves nothing was changed carries `error.data` `{"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":"<code>"}`; herder shows the code to the caller. Never put header or environment values into an answer or an error.
@@ -244,6 +244,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `isReady` | — | boolean | O | read |
 | `getExecutionProfile` | — | string dictionary | O | read |
 | `readCompletionState` | id | CodexTurnState? | O | read |
+| `observeTurn` | id, turnId?, lastMessageId? | ObserveTurnResult | O | read |
 | `validateTurnModel` | model | null | O | read |
 | `listSessions` | options?:ListSessionsOptions | AgentSession[] | R | read |
 | `listActiveSessions` | — | AgentSession[] | O | read |
@@ -263,6 +264,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `getRawTranscript` | id | {bytes_base64,complete:boolean,source,timestampCoverage,limitations?}? | O | read |
 | `getCodexHistoryPage` | id, limit:number, cursor? | CodexHistoryPage? | O | read |
 | `getSessionMessages` | id, limit?:number, recoverInputId? (Claude) | SessionMessageView[]? | O | read |
+| `getArchiveObservation` | id | {messages: SessionMessageView[], index_observations: {id,metadata}[]} | O | read |
 | `listHistory` | options:{ids,fromMs,toMs,after?:{id:number}} | {entries:{id,atMs,role,text}[],read:id[],pending:id[],next?:{id:number}}: what the sessions said and which tools they called in the span; `pending` ones are ready on a later call, and `next` counts the entries already given of a session that goes on, to be passed back in `after` | O | read |
 | `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read |
 | `getFirstUserMessage` | id | SessionMessageView? | O | read |
@@ -271,13 +273,14 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `listModels` | — | string[] | O | read |
 | `listExtensions` | options?:{kind?, cwd?} (kind is mcp or skill, cwd an absolute directory) | Extension[] | O | read |
 | `applyExtension` | options:{change, kind, name, project?, server?, content?, force?} (change is add, remove, enable or disable; server is a remote `{url, headers?}` or a local `{command, environment?, cwd?}`; content is SKILL.md) | ExtensionReceipt {outcome, changed, scope, status?, error?, source?, login?} | O | once |
+| `applySkillSwitch` | options:{changes:[{change,kind,name,project?}]} (1–256 skill enable or disable changes; one action and scope) | [{name,receipt?:ExtensionReceipt,code?:string}] | O | once |
 | `invalidateHistory` | id | null | O | once |
 | `createSession` | options:CreateSessionOptions (including optional child creation below) | AgentSession | O | once |
 | `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |
 | `sendMessage` | id, options:SendMessageOptions | SendMessageResult | R | once |
 | `sendActiveMessage` | id, options:ActiveOptions | ControlResult | O | once |
 | `stopSession` | id, inputId? | ControlResult | R | once |
-| `cancelTurn` | id, inputId?, inputMessageId? (Claude) | ControlResult or ClaudeCancellation | O | once |
+| `cancelTurn` | id, inputId?, inputMessageId? (required with `cancelByInput`) | ControlResult or `{sessionId, inputMessageId, cancelled}` | O | once |
 | `stopTurn` | id | ControlResult (turn cancellation alias) | O | once |
 | `detach` | id | ControlResult | O | once |
 | `terminate` | id | ControlResult | O | once |
@@ -297,6 +300,13 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `listProjects` | — | project array | O | read |
 | `createSessionWithOptions` | options:CreateSessionOptions | AgentSession | O | once |
 | `getQueuedContinuationState` | id | AgentSession? | O | read |
+
+`getArchiveObservation` is optional and returns an empty message envelope when
+there is no retained observation. It is not a request to fetch a chat:
+a runner must not open, navigate, or claim a tab or send to a provider in
+response. ChatGPT serves it from confirmed browser stream events. The owner
+applies its normal exact-session read grant before making the request and
+treats the result as partial history. Older runners may omit the method.
 
 For a declared `permissionReplyReadbackV1:true` capability, a non-remembered response additionally returns `permissionReplyReceipt` with `receiptType:permission-reply-readback-v1`, exact `sessionId`, `permissionId`, attempted `response`, literal `acknowledged` and `state:request_gone|unknown`. `request_gone` requires a successful addressed reply and a complete exact session post-read that no longer includes the ID; it does **not** prove which decision was applied. Unverifiable results stay unknown and non-retryable. The legacy `ok` remains the transport acknowledgement, not this evidence; no automatic or opposite retry is authorized by either.
 
@@ -319,6 +329,10 @@ The TS active-turn route accepts optional `queue:false`, `steer:true`,
 `activeTurnOnly:true`, model, task settings and `origin:"automation"` where
 supported. It rejects internal delivery claims, attachments and human bypass
 fields. OpenCode automation must use the existing synthetic queue instead.
+A runner that declares `cancelByInput: true` stops a turn only when `inputMessageId` names
+the input running now; herder's `session_stop` uses it. Without it (and without a native
+browser's `cancelTurn` control) `session_stop` only holds further messages.
+
 Claude SDK's legacy `cancelTurn` additionally requires `inputMessageId` (UUID)
 and returns `{sessionId,inputMessageId,cancelled}`; it is not `stopTurn`.
 
@@ -338,6 +352,25 @@ the child `AgentSession` with `parentThreadId` equal to the native parent and
 `nativeInputMessageId` equal to the stored root message ID. The host skips the
 usual first `sendMessage`. Replaying the key must return the same child. A lost
 receipt after a possible post is unknown; never repost or fall back to the room.
+
+### Observing a turn for a workflow
+
+Use `observeTurn` only when it was advertised in `capabilities.methods`.
+It reads the exact session, and when `turnId` is supplied it must not use a
+different turn. An omitted `turnId` asks for the latest turn the adapter can
+observe. The caller treats `activity` only as an opaque change marker.
+No observation admits an input, settles a question, or authorizes a resend.
+
+`sessionId` echoes `id`; `turnId` echoes the supplied selector and is omitted
+when no selector was supplied. The `observation` carries `terminal_turn`,
+`activity`, `last_assistant`, and `outcome`. The latter is `{"Ok":null}` when
+there is no new final answer, `{"Ok":{"message_id":"…","text":"…"}}` for a new
+final answer, or `{"Err":"…"}` for a turn failure. The exact `lastMessageId`
+suppresses returning the same answer again; it does not change `terminal_turn`.
+When a targeted turn cannot be found, return no answer and no terminal proof.
+When a read fails, include `read_error` and no terminal proof or answer. An
+observed native form can appear as `native_question` while the turn is still
+active. It does not declare support for answering forms.
 
 ## Events (notifications)
 

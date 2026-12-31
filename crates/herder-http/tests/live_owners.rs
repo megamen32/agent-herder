@@ -129,8 +129,27 @@ async fn a_claude_web_address_of_a_mail_member_can_be_read() {
     let status = owners.clone().read("session_status", address, json!({})).await.expect("a state");
     assert_eq!((&status["status"], &status["model"]), (&json!("idle"), &json!("claude-opus-5-6")), "{status}");
     let now = Context::now("test".into()).unwrap().now_ms;
-    let plan = Waits { since_ms: now, news: false };
+    let plan = Waits { since_ms: now, news: false, gathered_ms: None };
     assert!(mailbox_cold::parse(&json!({})).0.holds(Some(&status), plan, now), "a plan waits for this chat: {status}");
     let page = owners.read("session_messages", address, json!({})).await.expect("texts");
     assert_eq!(page["page"]["messages"][0]["text"], "Answer t#1: yes", "{page}");
+}
+
+/// A letter handed to a fresh chat opens it under the old one, and the old one
+/// is named the way a mail member names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_chat_opens_under_a_claude_web_address_of_a_mail_member() {
+    let adapter = CLAUDE_WEB
+        .replace("'sendMessage'],", "'sendMessage','createSession'],'createFromSession':True,")
+        .replace("else:raise Exception(m)", "elif m=='createSession':v={'id':'session_02new','hostId':'claude-web'}\n else:raise Exception(m)");
+    let (root, db, gate) = authority(&adapter);
+    let profile = owner_profile(root.path(), &db, &gate, "claude", "claude-web");
+    let owner = herder::local_owner::scoped_profile::open_http_owner(&profile).unwrap();
+    let live = Arc::new(herder::local_owner::owner_multi::build_http(vec![owner]).await.unwrap());
+    let own = live.readers().remove(0);
+    let owners = Owners::new((&own.0, &own.1, &own.2, Arc::new(own.3.clone()).into()), Arc::new(move || live.readers()));
+
+    let args = json!({"parent":"claude-web:session_01ab","request_key":"mail-fresh","prompt":"Act","on_complete":"none"});
+    let made = owners.create_child(args).await.expect("the chat is known");
+    assert_eq!(made["create"]["effect"], "confirmed", "{made}");
 }

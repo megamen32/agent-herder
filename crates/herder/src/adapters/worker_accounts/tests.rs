@@ -67,6 +67,64 @@ fn non_git_project_directory_can_receive_a_pin_without_git_exclude() {
 }
 
 #[test]
+fn a_part_of_a_project_and_its_worktrees_follow_its_rule() {
+    let mut models = two(
+        "app",
+        Path::new("/w/app"),
+        json!({"exceptAccounts":["x/b"],"parts":["tools","lib"]}),
+    );
+    models.projects.insert("free".into(), Project::default());
+    // `lib` is a project of its own and a part of `app`: both rules hold.
+    models.projects.insert(
+        "lib".into(),
+        Project {
+            folder: Some("/w/lib".into()),
+            except_accounts: vec!["x/c".into()],
+            ..Project::default()
+        },
+    );
+    let folders = ["/w/app", "/w/tools", "/trees/fix", "/w/other"].map(str::to_owned);
+    let paths = |folder: &str| {
+        if folder == "/trees/fix" {
+            vec!["/w/app".into()]
+        } else {
+            vec![folder.into()]
+        }
+    };
+    let found = places(
+        &models,
+        &json!({"free":{"folder":"/w/free"}}),
+        &folders,
+        paths,
+    );
+    let at = |topics: &[&str], folder: &str| {
+        (
+            topics
+                .iter()
+                .map(|topic| topic.to_string())
+                .collect::<Vec<_>>(),
+            Some(folder.to_owned()),
+        )
+    };
+    assert_eq!(
+        found,
+        [
+            at(&["app"], "/w/app"),
+            at(&["free"], "/w/free"),
+            at(&["lib", "app"], "/w/lib"),
+            at(&["app"], "/w/tools"),
+            at(&["app"], "/trees/fix"),
+            at(&[], "/w/other")
+        ]
+    );
+    let config = json!({"providers":{"p":{"models":{"g":{},"b/g":{}}}}});
+    assert_eq!(
+        hidden(&models, &["lib".into(), "app".into()], &config),
+        hidden(&models, &["app".into()], &config)
+    );
+}
+
+#[test]
 fn a_refused_default_model_moves_to_an_account_the_project_takes() {
     for (usual, refused, expected) in [
         ("p/b/g", "x/b", json!("p/g")),
@@ -77,7 +135,7 @@ fn a_refused_default_model_moves_to_an_account_the_project_takes() {
         let models = two("app", Path::new("/w"), json!({"exceptAccounts":[refused]}));
         let config = json!({"model":usual,"providers":{"p":{"models":{"g":{},"b/g":{}}}}});
         assert_eq!(
-            hidden(&models, "app", &config).unwrap()["model"],
+            hidden(&models, &["app".into()], &config).unwrap()["model"],
             expected,
             "{usual} {refused}"
         );

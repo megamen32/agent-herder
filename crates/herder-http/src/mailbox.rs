@@ -220,16 +220,17 @@ impl Waker {
     {
         let context = Context::now("wake".into())?;
         let now_ms = context.now_ms;
-        let kept = self.kept.len();
+        let (kept, held) = (self.kept.len(), self.held.len());
         self.kept.retain(|_, ask_at| *ask_at > now_ms);
-        let full = full || self.rescan || !self.pending.is_empty() || self.kept.len() < kept;
+        // A wake that was held is asked about again, though its topic is as it was.
+        self.held.retain(|_, ask_at| *ask_at > now_ms);
+        let full = full || self.rescan || !self.pending.is_empty() || self.kept.len() < kept || self.held.len() < held;
         let due = tokio::task::block_in_place(|| self.scan.due(store, now_ms, full))?;
         self.rescan = false;
         self.pending.retain(|(topic, member), _| {
             due.iter()
                 .any(|d| d.topic == *topic && d.wake.member == *member)
         });
-        self.held.retain(|_, ask_at| *ask_at > now_ms);
         let mut busy: HashSet<String> =
             self.sending.values().map(|sending| sending.due.wake.session.clone()).collect();
         let pending = |due: &TopicWake| self.pending.get(&id(due)).copied();
@@ -252,7 +253,7 @@ impl Waker {
             // goes at once only into a turn that runs anyway.
             let tries = self.tries.clone().filter(|_| (finished || !due.wake.asks.is_empty()) && refusals == 0);
             let news = !due.wake.to_judge().is_empty();
-            let waits = due.wake.waits.or(tries.as_ref().map(|_| Waits { since_ms: now_ms, news }));
+            let waits = due.wake.waits.or(tries.as_ref().map(|_| Waits { since_ms: now_ms, news, gathered_ms: None }));
             // Of a finished session it does not matter whether it is cold.
             let held = self.holds.as_ref().zip(waits.filter(|_| !finished)).map(|(holds, waits)| holds(session.clone(), waits));
             let taken = self.taken.as_ref().map(|taken| taken(session));
@@ -317,7 +318,7 @@ impl Waker {
         }
         let Ended::Tried(outcome) = outcome else {
             herder::qlog!("mailbox wake held topic={} member={} up_to={}", id.0, id.1, due.wake.up_to);
-            self.held.insert(id, now_ms.saturating_add(mailbox_cold::RECHECK_MS));
+            self.held.insert(id, now_ms.saturating_add(due.wake.waits.as_ref().map_or(mailbox_cold::RECHECK_MS, mailbox_cold::recheck_ms)));
             return Ok(true);
         };
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
@@ -328,9 +329,10 @@ impl Waker {
         if let Err(reason) = &outcome {
             let what = if *reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
             herder::qlog!(
-                "mailbox wake {what} topic={} member={} reason={reason} will_retry={}",
+                "mailbox wake {what} topic={} member={} up_to={} reason={reason} will_retry={}",
                 id.0,
                 id.1,
+                due.wake.up_to,
                 will_retry(&step)
             );
         }
@@ -544,6 +546,82 @@ mod tests {
         assert_eq!(sent[1]["session_ref"], "session:writer");
         let text = sent[1]["message"].as_str().unwrap();
         assert!(["#1", "reader", "cloud_session_archived"].iter().all(|word| text.contains(*word)), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batched_unconfirmed_wake_is_not_promised_or_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let call = |name, args| {
+            mailbox::call(&store, name, args, &Context::now("test".into()).unwrap()).unwrap()
+        };
+        for me in ["writer", "reader"] {
+            call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+        }
+        let letter = |tag, text| {
+            call("mailbox_post", json!({"topic":"t","me":"writer","to":["reader"],"tag":tag,"text":text}))
+        };
+        let posted = letter("important", "please resume");
+        assert_eq!(posted["wakes"], json!(["reader"]));
+        assert_eq!(posted["wakeStatus"], "requested", "{posted}");
+        letter("report", "more context");
+
+        let sent = std::sync::Mutex::new(Vec::new());
+        for _ in 0..3 {
+            let mut waker = Waker::default();
+            waker.round(&store, true, |args| {
+                let reader = args["session_ref"] == "session:reader";
+                sent.lock().unwrap().push(args);
+                std::future::ready(if reader { Err(OUTCOME_UNKNOWN.into()) } else { Ok(()) })
+            }).await.unwrap();
+            while waker.settle(&store).await.unwrap() {}
+        }
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["session_ref"], "session:reader");
+        let batched = sent[0]["message"].as_str().unwrap();
+        assert!(batched.contains("please resume") && batched.contains("more context"), "{batched}");
+        assert_eq!(sent[1]["session_ref"], "session:writer");
+        let notice = sent[1]["message"].as_str().unwrap();
+        assert!(notice.contains("Letter #1: could not confirm waking reader"), "{notice}");
+        assert!(!notice.contains("Letter #2: could not confirm"), "{notice}");
+    }
+
+    #[test]
+    fn question_answer_and_report_receipts_are_honest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let call = |name, args| {
+            mailbox::call(&store, name, args, &Context::now("test".into()).unwrap()).unwrap()
+        };
+        for me in ["writer", "reader"] {
+            call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+        }
+
+        let question = call(
+            "mailbox_post",
+            json!({"topic":"t","me":"writer","to":["reader"],"tag":"question","text":"which port?"}),
+        );
+        assert_eq!(question["wakes"], json!(["reader"]));
+        assert_eq!(question["wakeStatus"], "requested");
+        assert!(question["wakesMeaning"].as_str().unwrap().contains("not confirmed"));
+
+        let answer = call(
+            "mailbox_post",
+            json!({"topic":"t","me":"reader","to":["writer"],"tag":"report","replyTo":1,"text":"8080"}),
+        );
+        assert_eq!(answer["wakes"], json!(["writer"]));
+        assert_eq!(answer["wakeStatus"], "requested");
+        assert!(answer["wakesMeaning"].as_str().unwrap().contains("not confirmed"));
+
+        let report = call(
+            "mailbox_post",
+            json!({"topic":"t","me":"writer","to":["reader"],"tag":"report","text":"rolled out"}),
+        );
+        // The post response reports the matching address, not a delivery claim;
+        // the waker later filters report-only mail without starting a turn.
+        assert_eq!(report["wakes"], json!(["reader"]));
+        assert_eq!(report["wakeStatus"], "requested");
     }
 
     #[test]

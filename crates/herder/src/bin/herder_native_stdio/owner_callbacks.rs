@@ -24,12 +24,18 @@ mod evidence;
 mod schedule;
 #[path = "owner_callbacks/read_backoff.rs"]
 mod read_backoff;
+#[path = "owner_callbacks/turn_end.rs"]
+mod turn_end;
 #[path = "owner_callbacks/stopping.rs"]
 pub(super) mod stopping;
 #[path = "owner_callbacks/delivery.rs"]
 mod delivery;
+#[path = "owner_callbacks/store_loops.rs"]
+mod store_loops;
 #[path = "owner_callbacks/spool.rs"]
 mod spool;
+#[path = "owner_callbacks/route_pick.rs"]
+mod route_pick;
 use events::*;
 use tree::*;
 use select::*;
@@ -48,6 +54,9 @@ mod tests;
 #[cfg(test)]
 #[path = "owner_callbacks/scan_outer_tests.rs"]
 mod scan_outer_tests;
+#[cfg(test)]
+#[path = "owner_callbacks/turn_end_outer_tests.rs"]
+mod turn_end_outer_tests;
 use retry::{CallbackStamp, busy_stamp, callback_stamp, unchanged};
 use herder::{
     application::{
@@ -132,12 +141,19 @@ fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bo
 #[derive(Clone)]
 pub(super) struct CallbackWaker {
     wake: tokio::sync::mpsc::UnboundedSender<CallbackWake>,
+    store_signals: [std::sync::Arc<herder::store::change_signal::Signal>; 2],
 }
 
 impl CallbackWaker {
     pub(super) fn admit(&self, owner: &BoundOwner) {
         startup::enable_wal(std::iter::once(owner));
         watch_owner(owner, &self.wake);
+    }
+
+    pub(super) fn roster_changed(&self) {
+        for signal in &self.store_signals {
+            signal.roster_changed();
+        }
     }
 }
 
@@ -158,6 +174,11 @@ fn watch_owner(owner: &BoundOwner, wake: &tokio::sync::mpsc::UnboundedSender<Cal
 
 pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
     startup::start(&bindings);
+    // create asks the owners whether delivery can route a named parent.
+    let probe_bindings = bindings.clone();
+    herder::application::completion::configure_parent_probe(std::sync::Arc::new(move |peer: &herder::mcp::catalog::DeliveryPeer| {
+        snapshot(&probe_bindings).map_or(Ok(()), |owners| parent_promise(&owners, peer))
+    }));
     // Claude Web enrollments the local daemon spooled on this host.
     let spool_bindings = bindings.clone();
     tokio::spawn(async move {
@@ -175,8 +196,12 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
             watch_owner(owner, &wake_tx);
         }
     }
+    use herder::store::change_signal::{Signal, Topic};
+    let topics = [Topic::Callbacks, Topic::CodexCloud];
+    let store_signals = topics.map(|topic| std::sync::Arc::new(Signal::new(topic)));
     let waker = CallbackWaker {
         wake: wake_tx.clone(),
+        store_signals: store_signals.clone(),
     };
     let scan_bindings = bindings.clone();
     let state = std::sync::Arc::new(std::sync::Mutex::new(ScanState::default()));
@@ -185,6 +210,7 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
     tokio::spawn(async move {
         // Timer-only owners have no watcher clone, so retain the sender here.
         let _wake_guard = wake_tx;
+        let mut session_copies = super::session_copies::Worker::default();
         let mut legacy = tokio::time::interval(Duration::from_secs(2));
         legacy.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut polling = tokio::time::interval(Duration::from_secs(45));
@@ -214,6 +240,9 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
                 },
             };
             let Some(owners) = snapshot(&scan_bindings) else { break };
+            if !event && matches!(&request, Request::Full | Request::InputPolling) {
+                session_copies.kick(owners.clone()).await;
+            }
             let planner = state.clone();
             tick += 1;
             // Only the ledger/index selection is awaited. A slow AHAP history
@@ -240,17 +269,8 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
             }
         }
     });
-    let delivery_bindings = bindings;
-    let runtime = tokio::runtime::Handle::current();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let Some(owners) = snapshot(&delivery_bindings) else {
-                break;
-            };
-            let runtime = runtime.clone();
-            let _ = tokio::task::spawn_blocking(move || deliver_pending(&owners, &runtime)).await;
-        }
-    });
+    for (topic, signal) in topics.into_iter().zip(store_signals) {
+        store_loops::start(bindings.clone(), topic, signal);
+    }
     waker
 }

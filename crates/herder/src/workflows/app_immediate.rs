@@ -142,8 +142,15 @@ impl WorkflowApplication {
                     return Err("herder args must be an object".to_owned());
                 };
                 let mut input = Value::Object(arguments.clone());
+                #[cfg(unix)]
+                if memory_tidy::handles(tool) {
+                    return self.memory_tidy(run_id, tool, input).await;
+                }
                 if tool == "goal_list" && input["start"].is_number() {
                     input["runId"] = Value::String(run_id.to_owned());
+                }
+                if tool == "goal_set" && input["answer"].is_object() {
+                    self.guard_hand_out_answer(run_id, &mut input);
                 }
                 let deprecated = catalog::legacy_deprecation(tool, &input);
                 let dispatched = match catalog::dispatch(tool, input) {
@@ -163,6 +170,7 @@ impl WorkflowApplication {
                         return Err(refusal);
                     }
                 }
+                let selection = call.args.get("select").filter(|_| dispatched.access == catalog::Access::Read);
                 let fleet_limit = matches!(&dispatched.request, catalog::Request::Session(
                     catalog::Session::Status { include_limit: Some(true), .. }));
                 let reads = FLEET.get().filter(|_| fleet_limit).or_else(|| host.reads.get())
@@ -187,6 +195,9 @@ impl WorkflowApplication {
                 let result = crate::mcp::transport::trim_message_result(result,last);
                 let result = crate::mcp::transport::compact_coordination_receipt(result, tool);
                 let mut value = result.structured_content.unwrap_or(Value::Null);
+                if let Some(selection) = selection {
+                    value = super::read_selection::select_result(value, selection);
+                }
                 if let Some(deprecated) = deprecated
                     && let Some(object) = value.as_object_mut()
                 {

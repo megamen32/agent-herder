@@ -78,6 +78,50 @@ impl FirstAnswer {
     }
 }
 
+/// Runtime configuration for the important-letter judge. When omitted, the
+/// judge keeps the historical first-answer models route. enabled=false fails
+/// open: every important letter wakes immediately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Judge {
+    pub enabled: bool,
+    pub models: Vec<Model>,
+    pub timeout_seconds: u64,
+    pub hold_seconds: u64,
+}
+
+/// Pure: read mail.judge without changing the existing first-answer schema.
+pub fn parse_judge(section: &Value, fallback: &[Model], fallback_timeout: u64) -> Result<Judge, String> {
+    let Some(value) = section.get("judge").filter(|value| !value.is_null()) else {
+        return Ok(Judge { enabled: true, models: fallback.to_vec(), timeout_seconds: fallback_timeout, hold_seconds: 6 * 3600 });
+    };
+    let object = value.as_object().ok_or("mail.judge must be an object")?;
+    let enabled = object.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let models = match object.get("models") {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|error| error.to_string())?,
+        None => fallback.to_vec(),
+    };
+    if enabled && models.is_empty() { return Err("mail.judge needs models when enabled".into()); }
+    let timeout_seconds = object.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(fallback_timeout);
+    let hold_seconds = object.get("hold_seconds").and_then(Value::as_u64).unwrap_or(6 * 3600);
+    Ok(Judge { enabled, models, timeout_seconds, hold_seconds })
+}
+
+/// Edge: current judge configuration, with fail-open semantics on bad data.
+pub fn judge() -> Option<Judge> {
+    configured_judge(&super::mailbox_cold::settings()?)
+}
+
+/// Pure: the judge the settings ask for. Settings that say nothing about
+/// judging give none, so the caller keeps the models it already has.
+pub fn configured_judge(section: &Value) -> Option<Judge> {
+    let first = parse(section).ok().flatten();
+    if first.is_none() && section.get("judge").is_none_or(Value::is_null) {
+        return None;
+    }
+    let (fallback, timeout) = first.as_ref().map(|first| (first.models.as_slice(), first.timeout_seconds)).unwrap_or((&[][..], 60));
+    parse_judge(section, fallback, timeout).ok()
+}
+
 /// `None` with a reason when the setting is there and unusable.
 pub fn parse(section: &Value) -> Result<Option<FirstAnswer>, String> {
     let Some(given) = section.get("first_answer").filter(|given| !given.is_null()) else { return Ok(None) };
@@ -116,10 +160,10 @@ pub fn askable(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) ->
 
 /// Everything the model is told about one question. `facts` are lines that
 /// herder found for it (`first_facts`), the most telling first.
-pub fn prompt(channel: &Channel, topic: &str, member: &str, question: &Post, facts: &Facts) -> String {
+pub fn prompt(channel: &Channel, topic: &str, member: &str, question: &Post, facts: &Facts, memory: &[super::memory_record::Memory]) -> String {
     let about = channel.members.get(member).and_then(|member| member.about.as_deref()).unwrap_or("unknown");
     let notes: Vec<String> =
-        channel.memory.values().take(NOTES).map(|note| format!("- {}", short(&note.text, NOTE_CHARS))).collect();
+        memory.iter().take(NOTES).map(|note| format!("- {}", short(&note.text, NOTE_CHARS))).collect();
     let earlier: Vec<&Post> = channel
         .posts
         .iter()
@@ -243,14 +287,45 @@ pub fn open_questions<'a>(channel: &Channel, wake: &'a Wake) -> Vec<&'a Post> {
 }
 
 #[cfg(test)]
+mod judge_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn chat(name: &str) -> Model { Model::Chat { instance: name.into(), model: None } }
+
+    #[test]
+    fn judge_defaults_to_first_answer_and_can_be_disabled() {
+        let first = [chat("free")];
+        let default = parse_judge(&json!({}), &first, 90).unwrap();
+        assert_eq!(default, Judge { enabled: true, models: first.to_vec(), timeout_seconds: 90, hold_seconds: 21600 });
+        let off = parse_judge(&json!({"judge":{"enabled":false}}), &first, 90).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.models, first);
+    }
+
+    #[test]
+    fn judge_models_and_patience_are_runtime_values() {
+        let parsed = parse_judge(&json!({"judge":{"enabled":true,"models":[{"instance":"chat-a"}],"timeout_seconds":7,"hold_seconds":12}}), &[], 90).unwrap();
+        assert_eq!(parsed.models, vec![chat("chat-a")]);
+        assert_eq!((parsed.timeout_seconds, parsed.hold_seconds), (7, 12));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::channel::{due_wakes, fold};
     use super::*;
     use serde_json::json;
 
     const TOPIC: &str = r#"{"type":"join","from":"b","session":"s-1","about":"deploys herder"}
-{"type":"memory","from":"b","id":"m","text":"herder listens on 18787"}
 {"from":"a","text":"which port?","to":["b"],"tag":"question","at":"1970-01-01T00:00:02Z"}"#;
+
+    fn notes() -> Vec<super::super::memory_record::Memory> {
+        vec![super::super::memory_record::Memory {
+            text: "Example project note".into(),
+            ..Default::default()
+        }]
+    }
 
     fn wake(lines: &str) -> Wake {
         due_wakes(&fold(lines), 5000).remove(0)
@@ -294,8 +369,8 @@ mod tests {
     fn the_prompt_holds_what_is_known() {
         let channel = fold(TOPIC);
         let facts = Facts { items: vec!["- t/x [done]: rolled out".into()], said: vec!["- port".into()], code: vec!["a.rs:1:x".into()] };
-        let text = prompt(&channel, "t", "b", &channel.posts[0], &facts);
-        for part in ["`b` (deploys herder)", "- herder listens on 18787", "#1 from a:\n  which port?", "PASS", "- t/x [done]", "- port", "a.rs:1:x"] {
+        let text = prompt(&channel, "t", "b", &channel.posts[0], &facts, &notes());
+        for part in ["`b` (deploys herder)", "- Example project note", "#1 from a:\n  which port?", "PASS", "- t/x [done]", "- port", "a.rs:1:x"] {
             assert!(text.contains(part), "{part}: {text}");
         }
     }
@@ -315,7 +390,7 @@ mod tests {
         let facts = Facts { items: many.clone(), said: many.clone(), code: many };
         let long = TOPIC.replace("which port?", &"щ".repeat(8000));
         let channel = fold(&long);
-        let text = prompt(&channel, "t", "b", &channel.posts[0], &facts);
+        let text = prompt(&channel, "t", "b", &channel.posts[0], &facts, &notes());
         assert!(text.chars().count() <= PROMPT_CHARS && text.chars().count() > PROMPT_CHARS * 9 / 10);
         for title in ["What it worked on last", "What was said", "Project notes", "Lines of the code"] {
             assert!(text.contains(title), "{title}");
@@ -338,5 +413,17 @@ mod tests {
         for broken in [json!({"name":"cheap","models":[]}), json!({"name":"a b","models":[{"instance":"c"}]}), json!({"name":"c","models":[{"url":"http://x"}]}), json!({"name":"c","command":["/x"]}), json!(1)] {
             assert!(parse(&section(broken.clone())).is_err(), "{broken}");
         }
+    }
+}
+
+#[cfg(test)]
+mod configured_judge_tests {
+    use super::*;
+
+    #[test]
+    fn settings_silent_about_judging_leave_the_callers_models() {
+        assert!(configured_judge(&serde_json::json!({})).is_none());
+        let asked = configured_judge(&serde_json::json!({"judge":{"enabled":false}}));
+        assert!(asked.is_some_and(|judge| !judge.enabled));
     }
 }

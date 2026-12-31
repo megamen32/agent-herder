@@ -101,7 +101,7 @@ struct Branch<'a> {
 
 /// The open branches of every readable topic, with the branch each is under.
 fn branches<'a>(topics: &'a [(String, Option<Channel>)], now_ms: i64) -> BTreeMap<Key, Branch<'a>> {
-    let mut all = BTreeMap::new();
+    let mut all: BTreeMap<Key, Branch> = BTreeMap::new();
     for (topic, channel) in topics {
         let Some(channel) = channel else { continue };
         let open = |task: &&Task| task.goal.state.open() && !tree::cancelled(channel, task);
@@ -112,6 +112,11 @@ fn branches<'a>(topics: &'a [(String, Option<Channel>)], now_ms: i64) -> BTreeMa
             let value = node(channel, task, now_ms);
             all.insert(key, Branch { topic, task, channel, rank: rank(channel, task, now_ms), up, value });
         }
+    }
+    // Under a closed item an open branch stands as a root.
+    let known: BTreeSet<Key> = all.keys().cloned().collect();
+    for branch in all.values_mut() {
+        branch.up = branch.up.take().filter(|up| known.contains(up));
     }
     // Goals placed under a goal of another topic, unless that makes a circle.
     let cross: Vec<(Key, Key)> = all
@@ -254,6 +259,13 @@ pub fn item(name: &str, channel: &Channel, id: &str, now_ms: i64) -> Option<Valu
     let path: Vec<Value> = tree::path(channel, task).iter().map(|above| json!({"id": above.id, "title": title(above)})).collect();
     let children: Vec<Value> = tree::children(channel, task).iter().map(|child| node(channel, child, now_ms)).collect();
     Some(json!({"item": full, "path": path, "children": children, "note": NOT_A_TASK}))
+}
+
+/// Whether `goal_list` answers the brief view: asked for, one item by id, or
+/// no topic at all (every item of every topic once answered 318,000
+/// characters), unless `brief: false` or a hand-out question (`asks`).
+pub fn wants_brief(topic: bool, id: bool, brief: Option<bool>, asks: bool) -> bool {
+    id || brief == Some(true) || (!topic && !asks && brief != Some(false))
 }
 
 /// `goal_list` with `id` or `brief`: reads the topics and answers.

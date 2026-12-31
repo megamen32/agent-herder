@@ -1,4 +1,4 @@
-//! Synchronize shared provider rows and project-local account exclusions.
+//! Provider and local worktree synchronization.
 use super::*;
 
 pub(super) fn exclude_written(tree: &Path, paths: &[&str]) -> io::Result<()> {
@@ -50,7 +50,6 @@ pub(super) fn exclude_written(tree: &Path, paths: &[&str]) -> io::Result<()> {
     }
     replace(&exclude, old.as_deref(), &new)
 }
-
 pub(super) fn tracked(file: &Path) -> io::Result<bool> {
     let relative = Path::new(".opencode/opencode.jsonc");
     let output = Command::new("git")
@@ -70,7 +69,7 @@ pub(super) fn tracked(file: &Path) -> io::Result<bool> {
         Err(invalid())
     }
 }
-
+/// Brings the rows of the accounts into the common settings and returns these.
 pub(super) fn providers(
     global: &Path,
     models: &WorkerModels,
@@ -90,8 +89,13 @@ pub(super) fn providers(
     };
     for (alias, map) in &models.accounts {
         for (provider, _) in map.iter().filter(|(provider, prefix)| {
-            ![alias, provider, prefix].into_iter().all(plain)
-                || !config["providers"][provider.as_str()]["models"].is_object()
+            let target = models
+                .account_providers
+                .get(alias)
+                .and_then(|map| map.get(*provider))
+                .unwrap_or(provider);
+            ![alias, provider, prefix, target].into_iter().all(plain)
+                || !config["providers"][target.as_str()]["models"].is_object()
         }) {
             problems.push(format!("{alias}: провайдер {provider} не настроен"));
         }
@@ -121,12 +125,86 @@ pub(super) fn providers(
             }
         }
     }
+    let explicit: BTreeSet<_> = models
+        .account_providers
+        .values()
+        .flat_map(|map| map.iter())
+        .filter_map(|(logical, target)| {
+            (logical != target).then_some((logical.as_str(), target.as_str()))
+        })
+        .collect();
+    for (logical, provider) in explicit {
+        let Some(target) = providers
+            .object_value(provider)
+            .and_then(|provider| provider.object_value("models"))
+        else {
+            problems.push(format!("{logical}: провайдер {provider} не настроен"));
+            continue;
+        };
+        for (key, row) in
+            provider_rows::rows(models, logical, provider, &config["providers"][provider])?
+        {
+            match row {
+                Some(row) => put(&target, &key, &row),
+                None => target.get(&key).into_iter().for_each(|prop| prop.remove()),
+            }
+        }
+    }
     if replace(global, Some(&text), &root.to_string()).is_err() {
         problems.push("Не удалось записать общие настройки OpenCode".into());
     }
     root.to_serde_value().ok_or_else(invalid)
 }
+/// The folders to look after, each with all projects whose rules hold there:
+/// those of the projects, then all others people open in OpenCode.
+pub(super) fn places(
+    models: &WorkerModels,
+    known: &Value,
+    folders: &[String],
+    paths: impl Fn(&str) -> Vec<PathBuf>,
+) -> Vec<(Vec<String>, Option<String>)> {
+    let own: Vec<_> = models
+        .projects
+        .iter()
+        .map(|(topic, project)| {
+            let folder = project
+                .folder
+                .as_deref()
+                .or_else(|| known[topic]["folder"].as_str());
+            let others = folder
+                .map(|folder| allowed::owners(models, &paths(folder)))
+                .unwrap_or_default();
+            let topics = [topic.clone()]
+                .into_iter()
+                .chain(others.into_iter().filter(|other| other != topic));
+            (topics.collect(), folder.map(str::to_owned))
+        })
+        .collect();
+    let others: Vec<_> = folders
+        .iter()
+        .filter(|folder| {
+            !own.iter()
+                .any(|(_, known): &(Vec<String>, _)| known.as_ref() == Some(*folder))
+        })
+        .map(|folder| {
+            (
+                allowed::owners(models, &paths(folder)),
+                Some(folder.clone()),
+            )
+        })
+        .collect();
+    [own, others].concat()
+}
+#[cfg(test)]
 pub(super) fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Option<String> {
+    sync_folders(global, models, known, &[])
+}
+pub(super) fn sync_folders(
+    global: &Path,
+    models: &WorkerModels,
+    known: &Value,
+    folders: &[String],
+) -> Option<String> {
     if models.accounts.is_empty() {
         return None;
     }
@@ -136,15 +214,11 @@ pub(super) fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Optio
         problems.push("Не удалось прочитать общие настройки OpenCode".into());
         return Some(problems.join("; "));
     };
-    for (topic, project) in &models.projects {
-        let pin = hidden(models, topic, &config);
+    for (topics, folder) in &places(models, known, folders, allowed::paths) {
+        let topic = topics.join(", ");
+        let pin = hidden(models, topics, &config);
         let pin = pin.as_ref();
-        let folder = project
-            .folder
-            .as_deref()
-            .or_else(|| known[topic]["folder"].as_str())
-            .map(Path::new);
-        let Some(folder) = folder.filter(|p| p.is_dir()) else {
+        let Some(folder) = folder.as_deref().map(Path::new).filter(|p| p.is_dir()) else {
             if pin.is_some() {
                 problems.push(format!("{topic}: папка проекта не найдена"));
             }
@@ -208,7 +282,7 @@ pub(super) fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Optio
             let written = match local(&local_file, pin) {
                 Ok(written) => written,
                 Err(err) => {
-                    let reason = decide::local_error_reason(err.kind());
+                    let reason = local_error_reason(err.kind());
                     problems.push(format!(
                         "{topic} ({}): настройки OpenCode не обновлены, {reason}",
                         tree.display()
@@ -219,7 +293,7 @@ pub(super) fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Optio
             if tree.join(".git").exists()
                 && let Err(err) = exclude_written(&tree, &written)
             {
-                let reason = decide::exclude_error_reason(err.kind());
+                let reason = exclude_error_reason(err.kind());
                 problems.push(format!(
                     "{topic} ({}): настройки OpenCode обновлены, {reason}",
                     tree.display()

@@ -68,6 +68,67 @@ mod merge_tests {
     }
 }
 
+/// The owners' own check of a named parent, as delivery will run it, without
+/// adapter calls. Installed by the composition; absent in plain library use.
+pub type ParentProbe =
+    std::sync::Arc<dyn Fn(&crate::mcp::catalog::DeliveryPeer) -> Result<(), String> + Send + Sync>;
+static PARENT_PROBE: std::sync::RwLock<Option<ParentProbe>> = std::sync::RwLock::new(None);
+
+pub fn configure_parent_probe(probe: ParentProbe) {
+    *PARENT_PROBE.write().expect("parent probe lock") = Some(probe);
+}
+
+/// What create says once the store lock is released: an enrolled callback the
+/// owners refuse to route is not promised. Run it outside the store gate: the
+/// owners' check reads the store through the gate.
+pub fn owner_checked(value: Value) -> Value {
+    let probe = PARENT_PROBE.read().expect("parent probe lock").clone();
+    let parent = serde_json::from_value::<crate::mcp::catalog::DeliveryPeer>(value["parent"].clone()).ok();
+    let checked = match (&probe, parent) {
+        (Some(probe), Some(parent)) if value["state"] == "enrolled" => Some(probe(&parent)),
+        _ => None,
+    };
+    promised(value, checked)
+}
+
+/// Pure: an enrolled callback stays enrolled unless the owners' check refused
+/// its parent; then it says why.
+pub(super) fn promised(mut value: Value, checked: Option<Result<(), String>>) -> Value {
+    if let Some(Err(reason)) = checked {
+        value["state"] = json!("unsupported");
+        value["reason"] = json!(reason);
+        if let Some(object) = value.as_object_mut() {
+            object.remove("transport");
+        }
+    }
+    value
+}
+
+#[cfg(test)]
+mod promise_tests {
+    use super::*;
+
+    #[test]
+    fn create_promises_a_callback_only_when_the_owners_can_route_it() {
+        let parent = json!({"hostId":"h","harness":"chatgpt","nativeSessionId":"chatgpt::draft%3Aabc"});
+        let enrolled = || json!({"state":"enrolled","transport":"chatgpt","parent":parent,"key":"k"});
+        let refused = "chatgpt-a: parent_profile_mismatch";
+        let cases: Vec<(Value, Option<Result<(), String>>, &str, &str)> = vec![
+            (enrolled(), None, "enrolled", ""),
+            (enrolled(), Some(Ok(())), "enrolled", ""),
+            (enrolled(), Some(Err(refused.into())), "unsupported", refused),
+            (json!({"state":"unsupported","reason":"no_callback_route"}), None, "unsupported", "no_callback_route"),
+        ];
+        for (value, checked, state, reason) in cases {
+            let value = promised(value, checked);
+            assert_eq!(value["state"], state, "{value}");
+            assert_eq!(value["reason"].as_str().unwrap_or(""), reason, "{value}");
+            assert_eq!(value.get("transport").is_some(), state == "enrolled", "{value}");
+        }
+        assert_eq!(promised(enrolled(), Some(Err(refused.into())))["key"], "k");
+    }
+}
+
 pub fn callback_message_prefix() -> String {
     CALLBACK_PREFIX
         .read()
@@ -150,7 +211,7 @@ pub fn callback_descriptor(
             .ok()
             .flatten()
             .flatten()
-            .filter(|turn| !turn.is_empty())
+            .and_then(|receipt| crate::adapters::ahap_opencode::completion_event_id(&receipt))
     });
     // The key names the stored notification in either state, so the caller
     // can read what happened to it.
@@ -176,10 +237,10 @@ pub(super) fn ready_records(
     now: u64,
 ) -> Result<Vec<Record>, OutboxError> {
     let mut statement = connection
-        .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
+        .prepare(super::index::READY_ROWS)
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let rows = statement
-        .query_map([SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+        .query_map([super::index::time_bound(now)], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let mut pending = Vec::new();
     for row in rows {
@@ -192,4 +253,37 @@ pub(super) fn ready_records(
         }
     }
     Ok(pending)
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn create_callback_descriptor_names_the_native_outbox_event() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE settings(scope TEXT, setting_key TEXT, value_json TEXT);
+             CREATE TABLE intents(task_id TEXT, state TEXT, native_receipt TEXT);",
+        ).unwrap();
+        let parent = json!({"created_by_session":{
+            "hostId":"fixture-host","harness":"chatgpt","nativeSessionId":"chatgpt::parent"
+        }});
+        connection.execute("INSERT INTO settings VALUES (?1,'created_by',?2)",
+            rusqlite::params![json!(["attribution","child"]).to_string(), parent.to_string()]).unwrap();
+        connection.execute("INSERT INTO intents VALUES ('create-prompt-task:t','admitted',NULL)", []).unwrap();
+        for (receipt, native) in [
+            ("legacy-input", Some("legacy-input")),
+            (r#"ahap-receipt:v1:{"kind":"message","native_id":"exact-input"}"#, Some("exact-input")),
+            (r#"ahap-receipt:v1:{"kind":"turn","native_id":"exact-turn"}"#, Some("exact-turn")),
+            ("ahap-receipt:v1:invalid", None),
+        ] {
+            connection.execute("UPDATE intents SET native_receipt=?1",
+                [json!({"native_id":receipt}).to_string()]).unwrap();
+            let descriptor = callback_descriptor(&connection, "child", Some("create-prompt-task:t")).unwrap();
+            assert_eq!(descriptor["parent"]["nativeSessionId"], "chatgpt::parent");
+            assert_eq!(descriptor.get("key").and_then(Value::as_str),
+                native.map(|id| outbox_key("child", id)).as_deref(), "{descriptor}");
+        }
+    }
 }

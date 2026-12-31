@@ -36,6 +36,8 @@ use herder::mcp::catalog_watch::Closing;
 mod meshd_service;
 #[cfg(unix)]
 mod neighbour_tools;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mail_event_stream;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -85,6 +87,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         herder::process::worker_cli::worker_main();
         return Ok(());
     }
+    if let Some(result) = herder::application::coordination::memory_cli::run(std::env::args_os().skip(1)) {
+        return Ok(result?);
+    }
+    if let Some(result) = herder::cli::orphan_files::run(std::env::args_os().skip(1)) {
+        return Ok(result?);
+    }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
     let mut ownership = production::Ownership::default();
@@ -124,11 +132,15 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         println!("{}", herder::application::lease_announce::named_lease(request));
         return Ok(());
     }
-    if let [_, flag] = raw_args.as_slice()
-        && flag == "--hook"
+    if herder::adapters::hook_profiles::cli::handle(&raw_args).await? {
+        return Ok(());
+    }
+    if let [_, flag, days] = raw_args.as_slice()
+        && flag == "--skill-review"
     {
         let input = std::io::read_to_string(std::io::stdin().lock())?;
-        println!("{}", herder::application::harness_hook::run(&input));
+        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        println!("{}", herder::adapters::skill_review::run(&input, days, Path::new(&home))?);
         return Ok(());
     }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
@@ -253,13 +265,16 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     let _rag_worker = herder::rag::background::start(profile_paths.clone());
     let owner = profiles[0].owner.clone();
     if profiles.len() == 1 && watch.is_none() {
+        let local_workflow_rest = allows_local_workflow_rest(
+            profiles[0].local_cabinet, cfg.mode(), address, &origin,
+        );
         if ownership.embedded_opencode() {
             let live = local_owner::owner_multi::build_http(profiles).await?;
             let current = live.clone();
             let server = herder_http::primary::Primary::live(move || current.primary());
             let handler = live.clone();
             return serve_http(
-                listener, address, origin, web, cfg, insecure, owner, Some(live),
+                listener, address, origin, web, cfg, insecure, local_workflow_rest, owner, Some(live),
                 move || handler.primary(), server, Arc::new(Vec::new), ownership, oauth,
             ).await;
         }
@@ -276,6 +291,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             web,
             cfg,
             insecure,
+            local_workflow_rest,
             owner,
             None,
             move || handler.clone(),
@@ -302,6 +318,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         web,
         cfg,
         insecure,
+        false,
         owner,
         Some(live),
         move || handler.server_handler(),
@@ -311,6 +328,40 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         oauth,
     )
     .await
+}
+
+/// A personal cabinet already grants local processes owner access through MCP.
+/// Do not apply that trust to a fleet listener or a cabinet with a public origin.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn allows_local_workflow_rest(
+    local_cabinet: bool,
+    auth_mode: &str,
+    address: SocketAddr,
+    origin: &str,
+) -> bool {
+    local_cabinet
+        && auth_mode == "none"
+        && address.ip().is_loopback()
+        && origin == format!("http://{address}")
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn workflow_rest_uses_local_owner_only_for_a_personal_loopback_cabinet() {
+    let loopback = "127.0.0.1:18787".parse().unwrap();
+    let local_origin = "http://127.0.0.1:18787";
+    assert!(allows_local_workflow_rest(true, "none", loopback, local_origin));
+    assert!(!allows_local_workflow_rest(false, "none", loopback, local_origin));
+    assert!(!allows_local_workflow_rest(true, "oauth", loopback, local_origin));
+    assert!(!allows_local_workflow_rest(
+        true, "none", loopback, "https://agent.example.test",
+    ));
+    assert!(!allows_local_workflow_rest(
+        true,
+        "none",
+        "0.0.0.0:18787".parse().unwrap(),
+        "http://0.0.0.0:18787",
+    ));
 }
 
 /// Pure: whether the session pages ask for the owner's sign-in. A single fixed profile has no
@@ -358,6 +409,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     web: Option<PathBuf>,
     cfg: access::Config,
     insecure: bool,
+    local_workflow_rest: bool,
     owner: herder::local_owner::scoped_profile::OwnerProfile,
     live: Option<local_owner::owner_multi::LiveOwners>,
     make_handler: impl Fn() -> S + Send + Sync + 'static,
@@ -423,11 +475,17 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     // Only the owner-scope OAuth gate proves access to private question resources.
     let questions=(auth_mode=="oauth").then(||panel::human_question_mcp::Questions::start(panel.clone(),oauth.clone()));
+    let mailbox = herder::application::coordination::channel_store::ChannelStore::from_env();
+    let mail_events = mailbox.clone().filter(|_| auth_mode == "oauth")
+        .map(|store| mail_event_stream::MailEvents::new(store, oauth.clone()));
+    let advertise_mail_events = mail_events.is_some();
     let service = StreamableHttpService::new(
         {
             // The owners are read anew for every request: a listed owner may join a running herder.
             let (node, instance, launched, readers) = (node.clone(), fleet.profile.clone(), fleet.sender.is_some(), readers.clone());
-            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers(), questions.clone()))
+            let fleet = fleet.clone();
+            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers(), questions.clone(), fleet.clone())
+                .with_mail_events(advertise_mail_events))
         },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
@@ -436,23 +494,31 @@ async fn serve_http<S: ServerHandler + 'static>(
             .with_allowed_hosts([host])
             .with_allowed_origins([origin.clone()]),
     );
+    if let Some(store) = herder::application::coordination::channel_store::ChannelStore::from_env() {
+        tokio::spawn(herder::application::coordination::worker_models::coding_rating::maintain(
+            store.root().to_owned(),
+        ));
+    }
     let mut routes = Router::new()
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
-        .merge(fleet_api::cabinet(fleet))
+        .merge(fleet_api::cabinet(fleet.clone()))
         .merge(operator::routes(
             home,
             node.clone(),
             server.clone(),
             harness,
+            workflow_sso.clone(),
+            fleet,
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,
             workflow_sso,
             guard_sessions,
             auth_mode == "oauth",
+            local_workflow_rest,
         ));
     if auth_mode == "oauth" && let Some(judge) = herder_http::next_steps::Judge::configured(Arc::new(wake_owners.clone())) {
         routes = routes.merge(judge.routes().route_layer(middleware::from_fn_with_state(oauth.clone(), panel::human_question_owner)));
@@ -472,6 +538,9 @@ async fn serve_http<S: ServerHandler + 'static>(
             routes = routes.route_service(path, ServeFile::new(index.clone()));
         }
         routes = routes.fallback_service(ServeDir::new(root));
+    }
+    if let Some(events) = mail_events {
+        routes = routes.layer(middleware::from_fn_with_state(events, mail_event_stream::route));
     }
     let protected =
         protect(routes).layer(middleware::from_fn(move |request: Request, next: Next| {
@@ -561,8 +630,6 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     // Mailbox links carry their own key, so they stay outside owner sign-in.
     #[cfg(unix)]
-    let mailbox = herder::application::coordination::channel_store::ChannelStore::from_env();
-    #[cfg(unix)]
     let protected = match mailbox.clone() {
         Some(store) => protected.merge(herder_http::mailbox::router(store)),
         None => protected,
@@ -612,3 +679,6 @@ async fn serve_http<S: ServerHandler + 'static>(
     Ok(())
 }
 
+
+#[cfg(test)]
+mod search_lifetime_test;

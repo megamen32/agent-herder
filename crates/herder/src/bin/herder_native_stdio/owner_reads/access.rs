@@ -141,28 +141,39 @@ pub(in super::super) fn authorize_reference(
         Ok(address) => return Ok((direct, address, false)),
         Err(error) => error,
     };
-    let supplied = native_reference(supplied, policy, instance).ok_or(direct_error)?;
-    // Only consult the exact principal-scoped binding, including for opaque Codex thread IDs.
     if supplied.is_empty() || supplied.len() > 4096 || supplied.chars().any(char::is_control) {
         return Err(direct_error);
     }
+    let alias = native_reference(supplied, policy, instance);
     let db = match read_store(policy) {
         Ok(db) => db,
         Err(_) => return Err(direct_error),
     };
     let mut statement = db
         .prepare(
-            "SELECT b.session_ref FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE b.native_session_id=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND l.creator_ref=?4 AND h.authority_generation=?5 ORDER BY b.session_ref LIMIT 2",
+            "WITH candidates AS (
+                SELECT b.session_ref, b.native_session_id
+                FROM session_bindings b
+                JOIN lineage l ON l.session_ref=b.session_ref
+                JOIN humanstop_sessions h ON h.session_ref=b.session_ref
+                WHERE b.native_session_id IN (?1, ?6) AND b.node_ref=?2 AND b.instance_id=?3
+                  AND l.creator_ref=?4 AND h.authority_generation=?5
+             )
+             SELECT session_ref FROM candidates
+             WHERE native_session_id=?6
+                OR NOT EXISTS (SELECT 1 FROM candidates WHERE native_session_id=?6)
+             ORDER BY session_ref LIMIT 2",
         )
         .map_err(|_| direct_error)?;
     let matches = statement
         .query_map(
             params![
-                supplied,
+                alias,
                 instance.node.0,
                 instance.instance_id,
                 policy.principal.0,
                 policy.generation,
+                supplied,
             ],
             |row| row.get::<_, String>(0),
         )
@@ -181,7 +192,7 @@ pub(in super::super) fn authorize_reference(
     }
     let session = SessionRef(matches.into_iter().next().expect("one native match"));
     let address = authorize(identity, policy, instance, &session)?;
-    if address.native_session_id != supplied {
+    if address.native_session_id != supplied && alias.as_deref() != Some(address.native_session_id.as_str()) {
         return Err("scope_unavailable");
     }
     Ok((session, address, true))

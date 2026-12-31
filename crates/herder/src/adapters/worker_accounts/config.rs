@@ -1,7 +1,6 @@
-//! OpenCode JSONC configuration editing and project-local overlays.
+//! JSONC editing and local configuration receipts.
 use super::*;
 
-const LOCAL: &str = ".opencode/opencode.jsonc";
 pub(super) fn invalid() -> io::Error {
     io::Error::other("неверный аккаунт или формат настроек OpenCode")
 }
@@ -27,8 +26,7 @@ pub(super) fn put(object: &CstObject, key: &str, value: &Value) {
         object.append(key, input(value));
     }
 }
-/// How herder calls a model of an account, without the names of other accounts.
-
+/// `tree` laid over the settings, everything else as it was.
 pub(super) fn overlay(object: &CstObject, tree: &Value) -> io::Result<()> {
     for (key, value) in tree.as_object().ok_or_else(invalid)? {
         match value {

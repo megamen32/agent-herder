@@ -2,6 +2,7 @@
 //! files its text names. The leader checks the claims against it. A fact that cannot be read is told as
 //! unknown and stops nothing.
 use super::{ChatRecord, tick::Effect};
+use crate::application::text_commands::checks::{self, check_result};
 use crate::adapters::chatgpt::{Role, autopilot_commands::command_prefix, passive::ConversationSnapshot};
 use crate::application::coordination::channel::Goal;
 use crate::workflows::git::git;
@@ -60,11 +61,6 @@ pub fn named(text: &str) -> Named {
         pulls: last(words().filter_map(pull_url).collect(), MAX_PULLS),
         files: last(words().filter_map(file_path).collect(), MAX_FILES),
     }
-}
-
-/// Pure: the result of a check: a check run has a conclusion once completed; a commit status has only a state.
-fn check_result(check: &Value) -> Option<&str> {
-    check["conclusion"].as_str().filter(|text| !text.is_empty()).or(check["state"].as_str())
 }
 
 /// Pure: a check that has not finished yet: no conclusion and no final state.
@@ -142,13 +138,20 @@ fn leader_fact(url: &str, result: Result<Value, String>) -> Value {
 }
 
 pub(crate) async fn pull(url: &str, gh: &Path) -> Result<Value, String> {
+    Ok(pull_fact(url, &read_pull_head(url, gh).await?))
+}
+
+/// The head check rollup for the hand-out follower, read with the `gh` of herder's own process. A text-command runner
+/// has no login of its own and reads on the host of its chat instead (`chatgpt::text_run::read_checks`); both ask `gh`
+/// for the same and read its answer the same way.
+async fn read_pull_head(url: &str, gh: &Path) -> Result<Value, String> {
     if pull_url(url).as_deref() != Some(url) || url.contains("/pull/0")
         || url.split('/').nth(3).is_some_and(|owner| owner.contains(['.', '_']))
         || url.split('/').any(|part| matches!(part, "." | "..")) {
         return Err("invalid PR address: expected https://github.com/OWNER/REPO/pull/N".into());
     }
     let command = tokio::process::Command::new(gh)
-        .args(["pr", "view", url, "--json", "state,isDraft,headRefName,baseRefName,mergeable,mergeStateStatus,statusCheckRollup"])
+        .args(["pr", "view", url, "--json", checks::GH_FIELDS])
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -156,14 +159,7 @@ pub(crate) async fn pull(url: &str, gh: &Path) -> Result<Value, String> {
     let output = tokio::time::timeout(TIMEOUT, command).await
         .map_err(|_| "gh pr view timed out")?
         .map_err(|error| format!("could not run gh: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("gh pr view failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    let answer: Value = serde_json::from_slice(&output.stdout).map_err(|error| format!("invalid gh response: {error}"))?;
-    if !matches!(answer["state"].as_str(), Some("OPEN" | "MERGED" | "CLOSED")) {
-        return Err("invalid gh response: missing or unsupported PR state".into());
-    }
-    Ok(pull_fact(url, &answer))
+    checks::read_of(output.status.code().map(i64::from), &String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr))
 }
 
 /// The checkout the session was opened in. Agents may work in another one, so the folder is named.
@@ -299,7 +295,7 @@ fi
         assert_eq!(fact["checks"], json!({"passed":1,"failed":[],"pending":[]}));
     }
     fn message(id: &str, role: Role, text: &str) -> crate::adapters::chatgpt::NormalizedMessage {
-        crate::adapters::chatgpt::NormalizedMessage {
+        crate::adapters::chatgpt::NormalizedMessage { question: None,
             id: id.into(), role, text: text.into(), attachments: vec![], create_time: None, model: None,
             phase: None, completion_status: None, end_turn: None, tools: None, effort: None,
         }

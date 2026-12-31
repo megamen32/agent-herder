@@ -2,6 +2,7 @@
 //! its file format; callers see only `Source`. Every read is read-only: no harness is
 //! started and no session gets a message.
 mod claude;
+pub use claude::{diagnostics as claude_diagnostics, record_hook as record_claude_hook};
 mod codex;
 mod openchamber;
 pub use openchamber::project_folders;

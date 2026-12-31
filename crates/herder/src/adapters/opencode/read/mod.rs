@@ -22,8 +22,10 @@ mod reader;
 mod types;
 mod unanswered;
 mod wire;
+mod workflow;
 
 pub use types::*;
+pub use workflow::opencode_observation;
 use project::*;
 use wire::*;
 

@@ -65,7 +65,7 @@ async fn run_args_and_trigger_events_reach_main() {
     );
     assert_eq!(
         application
-            .list_runs(&principal(), Some("hooked"), None, None)
+            .list_runs(&principal(), Some("hooked"), None, None, Default::default())
             .unwrap()
             .len(),
         1
@@ -422,4 +422,69 @@ async fn two_questions_to_one_leader_are_serialized() {
         .expect("second question never reached the leader");
     let second_answer = deliveries.iter().position(|delivery| delivery["request_key"].as_str().is_some_and(|key| key.contains(":q2") && key.starts_with("wf-answer:"))).expect("second answer never reached the child");
     assert!((first_ask < first_answer && first_answer < second_ask && second_ask < second_answer) || (second_ask < second_answer && second_answer < first_ask && first_ask < first_answer), "leader questions overlapped");
+}
+
+#[tokio::test]
+async fn hand_out_question_goes_to_project_coordinator_and_resumes_the_same_structured_ask() {
+    struct Mailbox(Mutex<Vec<Value>>);
+    impl ApplicationPort for Mailbox {
+        fn call<'a>(
+            &'a self, _: &'a ConnectionIdentity, request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    catalog::Request::Coordination { name: "mailbox_post", arguments: args } => {
+                        self.0.lock().unwrap().push(args);
+                        Some(CallToolResult::structured(json!({"post":{"seq":19}})))
+                    }
+                    catalog::Request::Coordination { name: "mailbox_read", arguments: args } => {
+                        assert_eq!(args["topic"], "agent-herder");
+                        assert_eq!(args["cursor"], 19);
+                        Some(CallToolResult::structured(json!({
+                            "roles":{"coordinator":{"holder":"claude"}},
+                            "posts":[{"from":"claude", "replyTo":19, "text":"blue"}],
+                            "cursor":20,
+                        })))
+                    }
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = QuestionFixture::new(
+        &[], r#"{"question":"red or blue?","options":["red","blue"]}"#, r#"{"color":"blue"}"#,
+    );
+    let application = question_host(directory.path(), fixture.clone());
+    let mailbox = Arc::new(Mailbox(Mutex::new(Vec::new())));
+    assert!(application.attach_reads(mailbox.clone()));
+    let job = application.start_run(
+        "coordinator-question".into(),
+        r#"export default async function main() {
+            return await ask("pick a color", {
+                coordinatorTopic: "agent-herder",
+                route: [{ model: "gpt-6.1-terra", harness: "codex" }],
+                schema: { type: "object", required: ["color"], properties: { color: { type: "string" } } },
+            });
+        }"#.into(),
+        Value::Null,
+    ).unwrap();
+
+    let done = terminal_with_ticks(&application, &job.id).await;
+    assert_eq!(done.state, JobState::Completed, "{done:?}");
+    assert_eq!(done.result, Some(json!({"color":"blue"})));
+    let letters = mailbox.0.lock().unwrap();
+    assert_eq!(letters.len(), 1);
+    assert_eq!(letters[0]["to"], json!(["coordinator"]));
+    assert!(letters[0]["text"].as_str().unwrap().contains("red or blue?"));
+    let turns = deliveries(&fixture.requests());
+    assert_eq!(turns.len(), 2, "only the original ask and continuation");
+    assert_eq!(turns[0]["session_ref"], turns[1]["session_ref"]);
+    assert!(turns[1]["message"].as_str().unwrap().contains("Answer from the project coordinator: blue"));
+    let metadata = done.metadata.unwrap();
+    let questions: Vec<_> = metadata["events"].as_array().unwrap().iter()
+        .filter(|event| event["kind"] == "question").collect();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0]["value"]["to"], "coordinator", "never queued for owner notification");
 }

@@ -31,6 +31,19 @@ fn is_slow_read(tool: &str) -> bool {
     matches!(tool, "session_list" | "session_messages" | "session_context" | "session_last_assistant")
 }
 
+/// A keyed write may be repeated without dispatching the side effect twice.
+fn is_retryable_write(tool: &str, args: &Value) -> bool {
+    matches!(tool, "session_create" | "session_create_named" | "deliver_message")
+        && args
+            .get("request_key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| !key.trim().is_empty())
+}
+
+fn keeps_running(tool: &str, args: &Value) -> bool {
+    is_slow_read(tool) || is_retryable_write(tool, args)
+}
+
 /// One failed exchange of a call, by the clock of the asking side.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Failed {
@@ -50,16 +63,16 @@ pub(super) fn running(why: MeshdFailure) -> bool {
 
 /// This slow read still runs there, or that word was lost on the way, and there
 /// is time to ask again.
-pub(super) fn ask_again(tool: &str, failed: Failed) -> bool {
+pub(super) fn ask_again(tool: &str, args: &Value, failed: Failed) -> bool {
     let lost = failed.why == MeshdFailure::SendFailed && failed.took >= LATE && failed.silence < SILENCE;
-    is_slow_read(tool) && failed.elapsed < PATIENCE && (running(failed.why) || lost)
+    keeps_running(tool, args) && failed.elapsed < PATIENCE && (running(failed.why) || lost)
 }
 
 #[derive(Default)]
 pub(super) struct LongCalls(Mutex<HashMap<String, (watch::Receiver<Answer>, Instant)>>);
 
 fn key(peer: &str, tool: &str, args: &Value) -> Option<String> {
-    is_slow_read(tool).then(|| format!("{peer} {tool} {args}"))
+    keeps_running(tool, args).then(|| format!("{peer} {tool} {args}"))
 }
 
 fn start(work: Reply) -> watch::Receiver<Answer> {
@@ -81,6 +94,13 @@ impl LongCalls {
         dispatch: &Dispatch,
         deadline: Duration,
     ) -> Result<Value, &'static str> {
+        // Metadata search has no retained reply nor a repeat exchange.
+        // Dropping its dispatch at this boundary also ends owner admission.
+        if tool == "search_sessions" {
+            return tokio::time::timeout(deadline, dispatch(tool, args))
+                .await
+                .unwrap_or(Err("owner_deadline"));
+        }
         let key = key(peer, &tool, &args);
         let mut rx = match &key {
             None => start(dispatch(tool, args)),
@@ -137,7 +157,7 @@ mod tests {
             ("discover_instances", running, zero, false),
         ] {
             let failed = Failed { why, took: LATE, elapsed, silence: SILENCE };
-            assert_eq!(ask_again(tool, failed), expected, "{tool} {failed:?}");
+            assert_eq!(ask_again(tool, &json!({}), failed), expected, "{tool} {failed:?}");
         }
     }
 
@@ -152,8 +172,23 @@ mod tests {
             ("deliver_message", LATE, LATE, LATE, false),
         ] {
             let failed = Failed { why: MeshdFailure::SendFailed, took, elapsed, silence };
-            assert_eq!(ask_again(tool, failed), expected, "{tool} {failed:?}");
+            assert_eq!(ask_again(tool, &json!({}), failed), expected, "{tool} {failed:?}");
         }
+    }
+
+    #[test]
+    fn only_keyed_create_and_delivery_are_asked_again() {
+        let failed = Failed {
+            why: MeshdFailure::Refused("fleet_read_deadline"),
+            took: LATE,
+            elapsed: Duration::ZERO,
+            silence: SILENCE,
+        };
+        for tool in ["session_create", "session_create_named", "deliver_message"] {
+            assert!(ask_again(tool, &json!({"request_key":"once"}), failed));
+            assert!(!ask_again(tool, &json!({}), failed));
+        }
+        assert!(!ask_again("session_create", &json!({"request_key":"  "}), failed));
     }
 
     #[tokio::test(start_paused = true)]

@@ -24,24 +24,30 @@ pub(super) fn send_callback(
     }
     let peer: DeliveryPeer = serde_json::from_value(item.payload["parent_peer"].clone())
         .map_err(|_| ParentSinkError::unknown("callback_parent_unknown"))?;
-    let mut routes = bindings
-        .iter()
-        .filter(|b| {
-            b.adapter_available
-                && b.instance.node.0 == peer.host_id
-                && harness_serves(&b.harness, &peer.harness)
-        })
-        .filter_map(|b| {
-            callback_parent_route(b, &peer, runtime)
-                .ok()
-                .map(|(reference, address)| (b, reference, address))
-        });
-    let Some((binding, reference, parent_address)) = routes.next() else {
-        return Err(ParentSinkError::unknown("no_callback_route"));
+    use super::route_pick::{Pick, Step, pick};
+    let candidates = parent_candidates(bindings, &peer);
+    type Found = (herder::domain::address::SessionRef, SessionAddress);
+    let attempt = |route: &dyn Fn(&BoundOwner) -> Result<Found, &'static str>| {
+        candidates
+            .iter()
+            .map(|b| (b.instance.instance_id.clone(), route(b).map(|found| (*b, found))))
+            .collect::<Vec<_>>()
     };
-    if routes.next().is_some() {
-        return Err(ParentSinkError::unknown("ambiguous_callback_route"));
-    }
+    // A parent bound to one owner is taken from that owner. Only when none has
+    // it bound may an owner register it, so a second owner of the same harness
+    // does not adopt it as well.
+    let picked = match pick(Step::Bound, attempt(&|b| bound_parent_route(b, &peer))) {
+        Pick::Failed(_) => pick(
+            Step::Registered,
+            attempt(&|b| callback_parent_route(b, &peer, runtime)),
+        ),
+        bound => bound,
+    };
+    let (binding, (reference, parent_address)) = match picked {
+        Pick::One(route) => route,
+        Pick::Ambiguous => return Err(ParentSinkError::unknown("ambiguous_callback_route")),
+        Pick::Failed(error) => return Err(error),
+    };
     let routed = OutboxItem {
         parent: reference,
         ..item.clone()
@@ -52,6 +58,36 @@ pub(super) fn send_callback(
         runtime,
     }
     .send(&routed)
+}
+
+/// The owners that may serve the parent: up, on its host, of its harness.
+pub(super) fn parent_candidates<'a>(
+    bindings: &'a [std::sync::Arc<BoundOwner>],
+    peer: &DeliveryPeer,
+) -> Vec<&'a BoundOwner> {
+    bindings
+        .iter()
+        .filter(|b| {
+            b.adapter_available
+                && b.instance.node.0 == peer.host_id
+                && harness_serves(&b.harness, &peer.harness)
+        })
+        .map(|b| b.as_ref())
+        .collect()
+}
+
+/// What create answers for a parent: the bound lookup of delivery, without
+/// the registration that needs an adapter call.
+pub(super) fn parent_promise(
+    bindings: &[std::sync::Arc<BoundOwner>],
+    peer: &DeliveryPeer,
+) -> Result<(), String> {
+    super::route_pick::promise(
+        parent_candidates(bindings, peer)
+            .into_iter()
+            .map(|b| (b.instance.instance_id.clone(), bound_parent_route(b, peer).map(|_| ())))
+            .collect(),
+    )
 }
 
 /// A session that surely took nothing closes the row as failed: left open it
@@ -91,46 +127,34 @@ pub(super) fn callback_retry_admission(
     }
 }
 
-pub(super) fn deliver_pending(bindings: &[std::sync::Arc<BoundOwner>], runtime: &tokio::runtime::Handle) -> usize {
-    let mut authorities = HashSet::new();
-    let mut sent = 0usize;
-    for owner in bindings
-        .iter()
-        .filter(|b| b.adapter_available)
-        .filter(|b| authorities.insert(&b.policy.db))
-    {
-        let Ok(authority) = ScopedAuthority::new(
-            owner.policy.db.clone(),
-            owner.policy.gate.clone(),
-            owner.policy.generation.clone(),
-        ) else {
-            continue;
-        };
-        sent += completion::deliver_due_if(
-            &authority,
-            now,
-            |item, connection| {
-                use CallbackRetryAdmission::{Allow, Deny, ReadHolds};
-                let kind = item.payload["kind"].as_str();
-                match callback_retry_admission(kind, None) {
-                    Allow => true,
-                    Deny => false,
-                    ReadHolds => {
-                        let scope = format!("session:{}", item.parent.0);
-                        let hold_clear: Result<bool, ()> = connection
-                            .query_row(
-                                "SELECT NOT (EXISTS(SELECT 1 FROM humanstop_holds WHERE released_at IS NULL AND scope_ref IN ('global', ?1)) OR EXISTS(SELECT 1 FROM holds WHERE released_at IS NULL AND session_ref IN ('global', ?2)))",
-                                rusqlite::params![scope, item.parent.0],
-                                |row| row.get(0),
-                            )
-                            .map_err(|_| ());
-                        callback_retry_admission(kind, Some(hold_clear)) == Allow
-                    }
+pub(super) fn deliver_pending(
+    authority: &ScopedAuthority,
+    bindings: &[std::sync::Arc<BoundOwner>],
+    runtime: &tokio::runtime::Handle,
+) {
+    completion::deliver_due_if(
+        authority,
+        now,
+        |item, connection| {
+            use CallbackRetryAdmission::{Allow, Deny, ReadHolds};
+            let kind = item.payload["kind"].as_str();
+            match callback_retry_admission(kind, None) {
+                Allow => true,
+                Deny => false,
+                ReadHolds => {
+                    let scope = format!("session:{}", item.parent.0);
+                    let hold_clear: Result<bool, ()> = connection
+                        .query_row(
+                            "SELECT NOT (EXISTS(SELECT 1 FROM humanstop_holds WHERE released_at IS NULL AND scope_ref IN ('global', ?1)) OR EXISTS(SELECT 1 FROM holds WHERE released_at IS NULL AND session_ref IN ('global', ?2)))",
+                            rusqlite::params![scope, item.parent.0],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| ());
+                    callback_retry_admission(kind, Some(hold_clear)) == Allow
                 }
-            },
-            |item| send_callback(bindings, item, runtime),
-            |line| herder::application::log_queue::line(format!("{line}")),
-        );
-    }
-    sent
+            }
+        },
+        |item| send_callback(bindings, item, runtime),
+        |line| herder::application::log_queue::line(format!("{line}")),
+    );
 }

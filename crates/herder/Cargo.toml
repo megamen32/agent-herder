@@ -34,6 +34,7 @@ name = "herder_zcode_ahap"
 path = "src/bin/herder_zcode_ahap.rs"
 
 [dependencies]
+work-graph = { path = "../work-graph" }
 workflows-core = { path = "../workflows-core", features = ["quickjs"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 base64 = "0.22"
@@ -44,6 +45,7 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 regex = "1"
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 rusqlite = { version = "0.39", features = ["cache", "fallible_uint", "bundled", "functions", "hooks"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io"] }
 schemars = "1.2.3"
@@ -58,6 +60,7 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "proc
 tempfile = "3.27"
 notify = "8.2.0"
 ruzstd = "0.9.1"
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }

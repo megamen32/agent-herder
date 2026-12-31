@@ -1,5 +1,7 @@
 # Адаптеры веб-чатов ChatGPT и Z.ai
 
+Здесь только ChatGPT и Z.ai. claude.ai и DeepSeek тоже работают через браузер, но как нативные адаптеры Rust (`herder_native_stdio --harness claude|deepseek`), см. [нативные адаптеры](native-adapters.md).
+
 ## Что система делает сейчас
 
 Общий Rust-слой обслуживает scoped sessions и страницы. В коде обоих провайдеров есть чтение, создание и доставка. Статус каждого действия зависит от capabilities экземпляра и привязки браузера. [Порт сессий](../../crates/herder/src/adapters/browser/sessions.rs) · [Протокол](../../crates/herder/src/adapters/browser/protocol.rs) · [ChatGPT](../../crates/herder/src/adapters/chatgpt/native.rs) · [Z.ai](../../crates/herder/src/adapters/zai/native.rs)

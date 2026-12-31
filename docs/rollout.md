@@ -1,9 +1,21 @@
 # Rollout with one command
 
+## Workflow journal upgrade and `back`
+
+Stop all owners sharing a state directory before switching versions. On first open
+Herder replaces `state.workflow-jobs.json` atomically with an index. Each digest
+names a sibling `state.workflow-jobs.run-<digest>` containing one full job.
+Keep these together when copying state. History and lock paths stay unchanged.
+Rollout reads the same id, request key and state from the index.
+
+Releases from #1879 on (c838472f and later) read the index, so `back` to one of them
+keeps every run and writes full jobs again on the next change. Do not go back
+behind #1879 while the index is in use.
+
 `herder-rollout` (`crates/herder-rollout`) installs a finished main on the server it is started on. Anybody who
 leads the work can run it as the ordinary user; nothing has to be prepared by hand.
 
-    herder-rollout status        # what runs, and the newest main that CI finished green
+    herder-rollout status        # what runs, and the newest main with green Linux CI
     herder-rollout plan [SHA]    # everything up to the restart; the running herder stays as it is
     herder-rollout apply [SHA]   # the same, one restart, the checks, the web UI
     herder-rollout back          # return to the version before, UI included
@@ -12,10 +24,28 @@ leads the work can run it as the ordinary user; nothing has to be prepared by ha
 profile and database stay on disk, and `back` returns to the start line that had it. Without the option a rollout
 never loses an owner.
 
-Without SHA it takes the newest main whose whole `fleet-session.yml` run is green. A red or unfinished run
-installs nothing. Do not start that workflow by hand on `main`: it skips every job, because the push already has its
-own run. A commit whose waiting run a newer push replaced: take the newer one, or build it on a branch
-`build-<sha>` (docs/dev-release.md).
+Without a SHA, it takes the newest push to `main` whose `fleet-session.yml` jobs
+have all completed successfully or been skipped, ignoring macOS jobs. A failed,
+cancelled or waiting Linux job still holds that commit. An explicit SHA can also
+use a successful manual or branch build; a manual run on `main` that skips
+everything is not a build. If a newer push replaced a waiting run, use the newer
+one or build on a branch `build-<sha>` (docs/dev-release.md).
+
+On server-100 the saved [`linux-dev-rollout` workflow](../deploy/workflows/linux-dev-rollout.json)
+calls `herder-rollout auto` every minute on `opencode-noticeplace-local`, without a
+GitHub self-hosted runner. To restore the schedule on a fresh workflow store,
+pass that JSON object to `workflow_save` on the server. It waits harmlessly
+while the installed command predates `auto`; bootstrap it by the normal
+rollout of the release that introduces the command. Do not schedule a second
+copy. The workflow launches the same detached rollout unit and exits before
+the unit waits for quiet. The unit's log is
+`~/herder-artifacts/rollouts/<sha>/auto-here.log`.
+
+Automatic rollout never installs an older commit. Once an activation has been
+attempted, the scheduler does not try that SHA again after a rollback. Use
+`herder-rollout apply SHA` to retry it deliberately, or let the next ready
+commit install. To pause automatic updates, disable the cron through
+`workflow_automation_update`; `back` and its snapshot are unchanged.
 
 What `apply` does, in order:
 

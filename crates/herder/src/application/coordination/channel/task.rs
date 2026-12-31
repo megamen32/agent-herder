@@ -6,8 +6,9 @@
 use super::deferred::{ANSWER_MS, Standing, parse_due, quiet_for, standing};
 use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member};
 use super::follow;
+use super::gather::{self, About};
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
-use super::owner_ask::{self, Choice, OwnerAsk};
+use super::owner_ask::{self, Answered, Choice, OwnerAsk};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
 use super::plan::{Gain, Size, released, results, starter, waited_for};
@@ -66,18 +67,27 @@ pub struct TaskLine {
     /// string clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    /// The owner put it off: on its day herder asks the owner; see remind.rs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain: Option<Gain>,
+    /// The owner wants it now: the hand-out does not wait for the time mark of a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urgent: Option<bool>,
     /// `from` wants the news of it, or no more of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<bool>,
     /// Written by the hand-out only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<Trial>,
+    /// Runs of the hand-out that ended without a result; written by the hand-out only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tries: Option<u32>,
     /// A GPT model refused it as `cyber_policy`: it never goes to a GPT place again.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "withoutGPT")]
     pub without_gpt: Option<bool>,
@@ -91,6 +101,10 @@ pub struct TaskLine {
     pub kind_reason: Option<String>,
     #[serde(flatten)]
     pub goal: GoalLine,
+}
+
+fn none_yet(tries: &u32) -> bool {
+    *tries == 0
 }
 
 /// `goal.from` is who filed it.
@@ -112,11 +126,17 @@ pub struct Task {
     pub area: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// A mailed hand-out is reserved even before its recipient confirms it.
+    /// Rebuilt from the transfer lines, not from the recipient's name.
+    #[serde(skip)]
+    pub(crate) member_reservation: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_owner: bool,
     /// What the owner is asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<OwnerAsk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<Answered>,
     /// The owner's own word to a branch, until somebody decides on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<String>,
@@ -127,18 +147,28 @@ pub struct Task {
     /// A condition in words; its branch's planner looks at it again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub remind: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain: Option<Gain>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Who gets the news of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub followers: Vec<String>,
+    /// First change into the current blocked state, not subsequent notes.
+    #[serde(skip)]
+    pub blocked_since: Option<String>,
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
+    /// Runs without a result since a member last freed it.
+    #[serde(skip_serializing_if = "none_yet")]
+    pub tries: u32,
     /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
     pub without_gpt: bool,
@@ -218,6 +248,7 @@ fn given(value: &Option<String>) -> Option<&str> {
 pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
+    let freed = asked == Some(GoalState::Open) && !super::super::hand_out::is_hands(&from);
     let text_changed = current.is_some_and(|task| {
         line.goal
             .text
@@ -226,8 +257,9 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     });
     let followers = follow::followers(current, &line);
     let owner_said = super::owner_say::next(current, &line);
-    if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
-        return Some(Task { followers, ..task.clone() });
+    if let Some(task) = current.filter(|_| follow::no_news(&line)) {
+        let title = line.title.as_ref().map_or_else(|| task.title.clone(), |_| given(&line.title).map(Into::into));
+        return Some(Task { followers, title, ..task.clone() });
     }
     let goal = match current {
         None => next_goal(
@@ -251,15 +283,29 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
             goal
         }
     };
-    let holder = current.and_then(|task| task.assignee.clone());
+    let holder = current.and_then(|task| task.assignee.as_deref());
     let assignee = match (&line.assignee, asked) {
-        (Some(_), _) => given(&line.assignee).map(Into::into),
-        (None, Some(GoalState::Active)) => Some(from),
+        (Some(_), _) => given(&line.assignee),
+        (None, Some(GoalState::Active)) => Some(from.as_str()),
         // Who puts work off knows it best and is asked first when it is due.
-        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from),
-        (None, Some(_)) => holder.or(Some(from)),
+        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from.as_str()),
+        (None, Some(_)) => holder.or(Some(from.as_str())),
         (None, None) => holder,
     };
+    // The hand-out transfers an active hands item with an open, explicit
+    // self-assignment in the recipient's name (so no automatic letter fires).
+    let member_reservation = assignee.is_some_and(|to| {
+        current.is_some_and(|task| {
+            (task.assignee.as_deref() == Some(to) && task.member_reservation)
+                || (asked == Some(GoalState::Open)
+                    && line.assignee.is_some()
+                    && to == from.as_str()
+                    && task.goal.state == GoalState::Active
+                    && task.assignee.as_deref().is_some_and(super::super::hand_out::is_hands)
+                    && !super::super::hand_out::is_hands(to))
+        })
+    });
+    let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
     let kept = |new: &Option<String>, old: Option<String>| match new {
         Some(_) => given(new).map(Into::into),
         None => old,
@@ -285,20 +331,31 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         level: kept(&line.level, current.and_then(|task| task.level.clone())),
         lead: kept(&line.lead, current.and_then(|task| task.lead.clone())),
         measure: super::measure::next_measure(current, line.measure),
-        assignee,
+        assignee: assignee.map(Into::into),
+        member_reservation,
+        tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
+        remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),
+        urgent: line.urgent.unwrap_or_else(|| current.is_some_and(|task| task.urgent)),
         followers,
+        blocked_since: (goal.state == GoalState::Blocked).then(|| {
+            match current.filter(|task| task.goal.state == GoalState::Blocked) {
+                Some(task) => task.blocked_since.clone(),
+                None => goal.at.clone(),
+            }
+        }).flatten(),
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
         kind: new_kind,
         kind_by: new_kind_by,
         kind_reason: new_kind_reason,
         needs_owner,
+        answered: owner_ask::answered(current, goal.note.as_deref(), needs_owner, goal.state.open()),
         question: owner_ask::question(current, line.question, needs_owner),
         owner_said,
         goal,
@@ -330,14 +387,17 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
     // it was taken back from neither closes nor changes it.
     let says = line.goal.state.is_some() || line.goal.note.is_some();
     let hands = |holder: &str| super::super::hand_out::is_hands(holder) && says && line.assignee.is_none();
+    let reserved = task.member_reservation && says && line.assignee.is_none();
     task.assignee
         .as_deref()
-        .filter(|holder| working && (taking || hands(holder)) && *holder != line.goal.from)
+        .filter(|holder| (reserved || (working && (taking || hands(holder)))) && *holder != line.goal.from)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskDecision {
     pub task: Task,
+    /// This change saved herder's default date for put-off work.
+    pub defaulted_due: bool,
     /// Somebody else is on it, so nothing changed.
     pub held_by: Option<String>,
     /// Who gets a letter about it.
@@ -386,14 +446,15 @@ fn letter(topic: &str, task: &Task, to: &str) -> String {
     )
 }
 
-/// Asks whoever filed the item to check that it is really done.
+/// Tells whoever filed the item that it closed: id, the result with the PR,
+/// and the one way back. It assigns no checking task.
 fn check_letter(topic: &str, task: &Task, by: &str) -> String {
     let said = |name: &str, text: &Option<String>| {
         let text = text.as_ref().map(|text| start_of(text));
         text.map_or(String::new(), |text| format!("\n{name}: {text}"))
     };
     format!(
-        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nThis is a claim: check it yourself. When it holds, nothing is needed. When it does not: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
+        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nThis is a claim: check it yourself. When the result does not hold: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
         id = task.id,
         text = start_of(&task.goal.text),
         proof = said("Proof given", &task.goal.note),
@@ -420,16 +481,18 @@ pub fn decide_task(
     let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
-    let mut line = if line.question.is_some() || line.choice.is_some() {
-        owner_ask::settled(current, line)
+    let line = if line.question.is_some() || line.choice.is_some() {
+        owner_ask::settled(current, line, clock.now_ms)
     } else {
         follow::as_follower(current, line)
     };
+    let (mut line, defaulted_due) = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;
     let unchanged = |held_by: Option<&str>| {
         current.map(|task| TaskDecision {
             task: task.clone(),
+            defaulted_due: false,
             held_by: held_by.map(Into::into),
             asked: None,
             released: vec![],
@@ -485,10 +548,11 @@ pub fn decide_task(
     }
     // An edit may free an item whose assignee was not told of it yet.
     let held = known.is_some_and(|task| standing(channel, task, clock.now_ms) == Standing::After);
+    let blocked = next.goal.state == GoalState::Blocked;
     let asked = next
         .assignee
         .clone()
-        .filter(|to| ordinary && *to != from && next.goal.state.open())
+        .filter(|to| ordinary && !blocked && *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
         .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));
@@ -511,7 +575,8 @@ pub fn decide_task(
         Some(task) => released(channel, &task.id, clock.now_ms),
         None => vec![],
     };
-    let write = |to: Vec<String>, tag: Tag, text: &str, new_id: &str| {
+    // Herder's news about an item waits for other such news (`gather`).
+    let write_about = |to: Vec<String>, tag: Tag, text: &str, new_id: &str, about: Option<About>| {
         let input = PostInput {
             from: &from,
             text,
@@ -525,32 +590,42 @@ pub fn decide_task(
             via: line.goal.via.as_deref(),
             verified: false,
         };
-        match decide_post(channel, input, clock.now_ms, clock.at, new_id) {
-            Ok(PostDecision::Append { line, .. }) => Some(line),
+        match (decide_post(channel, input, clock.now_ms, clock.at, new_id), about) {
+            (Ok(decision), Some(about)) => gather::marked(decision, about),
+            (Ok(PostDecision::Append { line, .. }), None) => Some(line),
             // The item matters more than the notice about it.
             _ => None,
         }
     };
-    let post = mail.and_then(|(to, text)| write(vec![to], Tag::Important, &text, clock.new_id));
+    let write = |to: Vec<String>, tag: Tag, text: &str, new_id: &str| {
+        write_about(to, tag, text, new_id, None)
+    };
+    let about = |task: &Task, open: bool| Some(About::of(&task.id, open));
+    // An offer says that the item is open; who does it or who closed it, not.
+    let offered = asked.is_some() && !doing;
+    let post = mail.and_then(|(to, text)| write_about(vec![to], Tag::Important, &text, clock.new_id, about(&next, offered)));
     // Whoever closed the item reads in the answer what it released.
     let starts = free.iter().enumerate().filter_map(|(n, task)| {
         let to = starter(channel, task).filter(|to| *to != from)?;
         let text = format!("{}{}", letter(topic, task, &to), results(channel, task, &next));
-        write(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id))
+        write_about(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id), about(task, true))
     });
     let starts: Vec<String> = starts.collect();
     let owner = owner_ask::mail(channel, topic, (current, &next), &from, &told, clock.now_ms)
         .or_else(|| super::owner_say::mail(topic, current, &next));
     let owner = owner.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-owner", clock.new_id)));
-    let news = news.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-news", clock.new_id)));
+    let open = next.goal.state == GoalState::Open;
+    let news = news.and_then(|(to, text)| write_about(to, Tag::Important, &text, &format!("{}-news", clock.new_id), about(&next, open)));
     // The worker is at it already; this can wait until its chat is awake.
-    let first = follow::first_follower(topic, current, &next).filter(|(to, _)| post.is_none() && *to != from);
-    let first = first.and_then(|(to, text)| write(vec![to], Tag::Report, &text, &format!("{}-first", clock.new_id)));
+    let first = follow::first_follower(topic, current, &next)
+        .filter(|(to, _)| !blocked && post.is_none() && *to != from);
+    let first = first.and_then(|(to, text)| write_about(vec![to], Tag::Report, &text, &format!("{}-first", clock.new_id), about(&next, false)));
     let asked = asked.filter(|_| post.is_some());
     let written = render_entry(&Entry::Task(line.clone()));
     let released = free.iter().map(|task| task.id.clone()).collect();
     Ok(TaskDecision {
         task: next,
+        defaulted_due,
         held_by: None,
         asked,
         released,
