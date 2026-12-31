@@ -417,7 +417,7 @@ function Row({ item }: { item: UnfinishedItem }) {
   const hidden = item.openCount - item.remaining.length;
   return <li className="unfinished-row">
     <div className="unfinished-row-head">
-      <div>{item.goal || (item.title !== item.id && item.title !== item.link?.label ? item.title : "")} <SessionLink link={item.link}/></div>
+      <div><span>{item.goal || (item.title !== item.id && item.title !== item.link?.label ? item.title : "")}</span>{item.link && <> <SessionLink link={item.link}/></>}</div>
       <time dateTime={moved.toISOString()} title={moved.toLocaleString("ru-RU")}>{relativeTimeRu(moved.toISOString())}</time>
     </div>
     <p className="unfinished-row-meta">
