@@ -13,6 +13,7 @@ enum Case {
     LostAck,
     Normal,
     Stop,
+    UnconfirmedStop,
     NotSent,
     Reject,
     Stale,
@@ -43,10 +44,10 @@ impl BrowserInputInterrupt for Browser {
     }
     fn interrupt_input(&self, _: &SessionAddress, _: &str) -> InterruptAttempt {
         self.0.fetch_add(1, Ordering::SeqCst);
-        if self.2 == Case::NotSent {
-            InterruptAttempt::DefinitelyNotSent
-        } else {
-            InterruptAttempt::Interrupted
+        match self.2 {
+            Case::NotSent => InterruptAttempt::DefinitelyNotSent,
+            Case::UnconfirmedStop => InterruptAttempt::OutcomeUnknown,
+            _ => InterruptAttempt::Interrupted,
         }
     }
 }
@@ -210,9 +211,10 @@ async fn run_ticks(case: Case) {
             }
             continue;
         }
-        if case == Case::LostAck && n == 2 {
+        if matches!(case, Case::LostAck | Case::UnconfirmedStop) && n >= 2 {
             assert_eq!(browser.0.load(Ordering::SeqCst), 1);
-            break;
+            assert_eq!(o.native.submits.load(Ordering::SeqCst), if case == Case::LostAck { 2 } else { 1 });
+            continue; // more ticks must not retry the ambiguous effect or create a second question
         }
         assert_eq!(browser.0.load(Ordering::SeqCst), n);
         if stop_after_ack {
@@ -260,7 +262,7 @@ async fn run_ticks(case: Case) {
         }
         assert_eq!(
             o.native.submits.load(Ordering::SeqCst),
-            if case == Case::NotSent { 1 } else { n + 1 }
+            if matches!(case, Case::NotSent | Case::UnconfirmedStop) { 1 } else { n + 1 }
         );
     }
     let c = Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
@@ -288,11 +290,12 @@ async fn run_ticks(case: Case) {
         }
         assert_eq!(browser.0.load(Ordering::SeqCst), 2);
     }
+    let asked = matches!(case, Case::Auto | Case::Normal | Case::NotSent | Case::LostAck | Case::UnconfirmedStop);
     assert_eq!(
-        c.query_row("SELECT count(*) FROM requests", [], |r| r
+        c.query_row("SELECT count(*) FROM requests WHERE receipt IS NULL", [], |r| r
             .get::<_, usize>(0))
             .unwrap(),
-        0
+        usize::from(asked)
     );
 }
 
@@ -317,6 +320,7 @@ async fn watchdog_proven_unsent_retries_and_rejected_delivery_escalates() {
         Case::NotSent,
         Case::Reject,
         Case::LostAck,
+        Case::UnconfirmedStop,
     ] {
         run_ticks(case).await;
     }

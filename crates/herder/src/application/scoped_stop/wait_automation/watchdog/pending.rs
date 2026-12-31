@@ -18,7 +18,7 @@ pub(super) fn superseded(outcome: Outcome, displaced: bool) -> Outcome {
         (true, Outcome::Resume) => Outcome::Ask(
             "Появился другой ввод. Продолжение остановленного ответа не отправлено. Как поступить?",
         ),
-        (true, Outcome::Count | Outcome::Rejected) => Outcome::Unclaimed,
+        (true, Outcome::Count | Outcome::Rejected | Outcome::Ask(_)) => Outcome::Unclaimed,
         (_, other) => other,
     }
 }
@@ -38,6 +38,8 @@ fn watchdog_escalation_guards() {
     assert_eq!(superseded(Outcome::Count, true), Outcome::Unclaimed);
     assert_eq!(superseded(Outcome::Rejected, true), Outcome::Unclaimed);
     assert_eq!(superseded(Outcome::Rejected, false), Outcome::Rejected);
+    assert_eq!(superseded(Outcome::Ask("uncertain"), true), Outcome::Unclaimed);
+    assert_eq!(superseded(Outcome::Ask("uncertain"), false), Outcome::Ask("uncertain"));
 }
 
 fn decide_pending(

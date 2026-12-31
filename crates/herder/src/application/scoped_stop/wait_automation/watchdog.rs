@@ -10,6 +10,7 @@ mod auto_continue;
 mod continues;
 mod fail_open;
 mod pending;
+mod question;
 mod store;
 use store::{rejected, undelivered_ack};
 use crate::application::{
@@ -278,6 +279,17 @@ impl WaitAutomationApplication {
                 let outcome =
                     pending::inspect(&writer, &human, &address, key, s.generation != generation)?;
                 match pending::superseded(outcome, displaced) {
+                    Ask(_) if !displaced && s.generation == generation => {
+                        question::ask(
+                            &questions,
+                            &human,
+                            key,
+                            "Не удалось подтвердить остановку или продолжение ChatGPT. Проверьте чат перед повтором. Как продолжить работу?",
+                        )?;
+                        s.escalated = true;
+                        s.due = now.saturating_add(interval);
+                        return save(&writer, &s);
+                    }
                     Rejected | Ask(_) => {
                         if !s.escalated {
                             warn("stall_delivery_unconfirmed");
@@ -504,7 +516,12 @@ impl WaitAutomationApplication {
                 });
                 match action {
                     Action::Escalate => {
-                        warn("stall_restart_limit");
+                        question::ask(
+                            &questions,
+                            &human,
+                            &input.0,
+                            "ChatGPT не продвинулся после трёх попыток продолжения. Как продолжить работу?",
+                        )?;
                         return save(&writer, &next);
                     }
                     Action::StopAndContinue => {

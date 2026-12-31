@@ -62,6 +62,25 @@ impl Drop for Home {
 }
 
 #[test]
+fn chatgpt_model_survives_binding_and_runner_restart_without_leaking_to_another_session() {
+    let home = Home::new();
+    let store = home.store("chatgpt");
+    let id = store.create("chat").unwrap().id;
+    let other = store.create("other chat").unwrap().id;
+    assert_eq!(store.model_preference(&id, None).unwrap(), None);
+    assert_eq!(store.model_preference(&id, Some("6.3 Astra")).unwrap().as_deref(), Some("6.3 Astra"));
+    store.begin(&id).unwrap();
+    store.bind(&id, REMOTE, MESSAGE, "first-tab").unwrap();
+    drop(store);
+
+    let reopened = home.store("chatgpt");
+    assert_eq!(reopened.model_preference(&id, None).unwrap().as_deref(), Some("6.3 Astra"));
+    assert_eq!(reopened.model_preference(&other, None).unwrap(), None);
+    reopened.model_preference(&id, Some("current")).unwrap();
+    assert_eq!(home.store("chatgpt").model_preference(&id, None).unwrap().as_deref(), Some("current"));
+}
+
+#[test]
 fn deepseek_draft_can_be_created_and_read() {
     let home = Home::new();
     let store = home.store("deepseek");
