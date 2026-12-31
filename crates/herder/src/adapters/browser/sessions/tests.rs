@@ -71,7 +71,7 @@ impl BrowserMcp for ActivityBrowser {
                     json!({"owner":options["owner"],"documentId":options["documentId"],
                         "deadlineMs":options["deadlineMs"],"available":true,"cleaned":true,
                         "next":1,"events":events,"state":null})
-                } else if expression.contains("location.pathname") && self.anchor_activity_error {
+                } else if expression.contains("location.pathname") && !expression.starts_with("/* herder.chatgpt.") && self.anchor_activity_error {
                     let path = if args["tabId"] == 2 { format!("/c/{TEST_REMOTE}") } else { "/".into() };
                     json!({"origin":"https://chatgpt.com","href":format!("https://chatgpt.com{path}"),"path":path})
                 } else if expression.contains("herder.chatgpt.activity") {
