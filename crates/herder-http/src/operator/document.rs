@@ -119,7 +119,12 @@ async fn update(
             }
             return Err((StatusCode::PRECONDITION_FAILED,Json(json!({"ok":false,"code":"version_conflict","error":"Версия настроек изменилась","current":{"etag":view["etag"],"records":view["records"]},"difference":difference}))))
         }
-        d.update(body)
+        let sync = body["environment"].get("BUILD_LEASE_ENABLED").is_some();
+        let mut view = d.update(body)?;
+        if sync {
+            sync_build_lease(&d.home, &mut view);
+        }
+        Ok(view)
     }).await
 }
 async fn rollback(
@@ -138,5 +143,29 @@ async fn rollback(
                 .trim_matches('"')
                 .to_owned()
         });
-    run(ctx, move |d| d.rollback(body, tag.as_deref())).await
+    run(ctx, move |d| {
+        let sync = body["entity"] == "herder.env" && body["key"] == "BUILD_LEASE_ENABLED";
+        let mut view = d.rollback(body, tag.as_deref())?;
+        if sync {
+            sync_build_lease(&d.home, &mut view);
+        }
+        Ok(view)
+    })
+    .await
+}
+
+/// The setting is already saved. Failure to synchronize optional links is not a failed save.
+fn sync_build_lease(home: &std::path::Path, view: &mut Value) {
+    let script = home.join(".local/share/agent-herder/build-lease/active/install.sh");
+    if !script.is_file() {
+        return;
+    }
+    let result = std::process::Command::new("bash")
+        .arg(&script)
+        .arg("sync")
+        .env("HOME", home)
+        .output();
+    if !result.is_ok_and(|output| output.status.success()) {
+        view["buildLeaseWarning"] = json!("Настройка сохранена, но ссылки команд не обновились. Следующая установка попробует снова.");
+    }
 }

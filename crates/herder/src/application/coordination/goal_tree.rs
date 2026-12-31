@@ -2,7 +2,7 @@
 //! what it needs and how the items under it stand, for an item the ids of
 //! the items above it.
 
-use super::channel::tree;
+use super::channel::{pull_wait, tree};
 use super::channel::{Channel, Task};
 use serde_json::{Value, json};
 
@@ -16,6 +16,11 @@ pub fn annotate(channel: &Channel, task: &Task, now_ms: i64, value: &mut Value) 
         && let Some(handler) = super::channel::blocked::handler(channel, topic, task, now_ms)
     {
         value["blockedHandler"] = json!(handler);
+    }
+    if !tree::cancelled(channel, task)
+        && let Some(wait) = pull_wait::current(task).or_else(|| pull_wait::draft_check(task, now_ms))
+    {
+        value["pullWait"] = json!({"url": wait.url, "stage": wait.stage});
     }
     if tree::branch(channel, task) {
         let need = tree::need(channel, task, now_ms);

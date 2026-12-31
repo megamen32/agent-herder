@@ -355,3 +355,5 @@ pub(crate) use facts::{pull, pull_url};
 pub(crate) use facts::read_pull_head;
 
 pub use bezbrowser::{InstanceSource, publish_running_source};
+#[cfg(unix)]
+pub(super) use bezbrowser::sources_from_process;

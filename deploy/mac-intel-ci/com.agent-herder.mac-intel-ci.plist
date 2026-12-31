@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agent-herder.mac-intel-ci</string>
+  <key>WorkingDirectory</key><string>@HOME@/herder-ci/runner</string>
+  <key>ProgramArguments</key>
+  <array><string>@HOME@/herder-ci/runner/run.sh</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>@HOME@</string>
+    <key>PATH</key><string>@HOME@/herder-ci/cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>CARGO_HOME</key><string>@HOME@/herder-ci/cargo</string>
+    <key>RUSTUP_HOME</key><string>@HOME@/herder-ci/rustup</string>
+    <!-- Half of the 16 threads: Chrome and BezBrowser of that Mac keep their headroom. -->
+    <key>CARGO_BUILD_JOBS</key><string>8</string>
+    <key>ACTIONS_RUNNER_HOOK_JOB_STARTED</key><string>@HOME@/herder-ci/guard-job.sh</string>
+    <key>LANG</key><string>en_US.UTF-8</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <!-- Lower priority than what the person on that Mac uses. -->
+  <key>Nice</key><integer>10</integer>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>@HOME@/herder-ci/logs/runner.log</string>
+  <key>StandardErrorPath</key><string>@HOME@/herder-ci/logs/runner.log</string>
+</dict>
+</plist>
