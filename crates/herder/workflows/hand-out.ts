@@ -24,6 +24,7 @@ const interval = 3 * 60000;
 // Queued checks are waited for up to a day, read twice as seldom each time, at least once an hour.
 const longestWait = 24 * 3600000;
 const rarest = 3600000;
+const MAX_CHECK_READS = Math.ceil(longestWait / rarest) + 3;
 
 // `last`: the deadline has come, this read decides; nothing waits or repairs after it.
 // `plain`: reads in a row that saw no checks at all — a repository that registers none would
@@ -64,13 +65,13 @@ export function advance(f: Follower, seen: Seen): Move {
   }
   if (seen.kind === "repaired") {
     if (seen.outcome !== "done") return { move: "finish", outcome: seen.outcome, result: seen.result };
-    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, plain: 0, delayMs: interval } };
+    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: interval } };
   }
   if ("error" in seen) {
     if (f.last) return finish(f.base, neverFinished, "not_done");
     const errors = f.errors + 1;
     if (errors === 3) return finish(f.base, `checks were not followed: ${seen.error}`);
-    return { move: "sleep", next: { ...f, errors, plain: 0, delayMs: interval } };
+    return { move: "sleep", next: { ...f, errors, delayMs: interval } };
   }
   const { state, checks } = seen.pull;
   if (state === "CLOSED") return finish(f.base, "the PR was closed");
@@ -78,13 +79,13 @@ export function advance(f: Follower, seen: Seen): Move {
   if (seen.pull.conflict === true) {
     const decision = `The PR conflicts with ${seen.pull.base}: merge origin/${seen.pull.base} into the branch, keep both sides, push`;
     if (f.repairs === 2 || f.last) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
-    return { move: "repair", note: decision, next: { ...f, plain: 0, errors: 0 } };
+    return { move: "repair", note: decision, next: { ...f, errors: 0 } };
   }
   // An unknown conflict state is not evidence that a no-check PR is safe to finish.
   // Keep waiting (or report the deadline) and discard the no-check streak.
   if (seen.pull.conflict == null) {
     if (f.last) return finish(f.base, neverFinished, "not_done");
-    return { move: "sleep", next: { ...f, plain: 0, errors: 0, delayMs: interval } };
+    return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
   }
   // Two reads apart, a PR with no checks registered is green as it stands (30.12.2026,
   // server-100: five items sat held ~12 h on such PRs, and the items after them never started).
@@ -93,12 +94,12 @@ export function advance(f: Follower, seen: Seen): Move {
     return { move: "sleep", next: { ...f, plain: 1, errors: 0, delayMs: interval } };
   }
   if (checks.pending.length) {
-    return { move: "sleep", next: { ...f, plain: 0, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, rarest) } };
+    return { move: "sleep", next: { ...f, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, rarest) } };
   }
   if (!checks.failed.length) return finish(f.base, "all checks green");
   const decision = checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`).join("\n");
   if (f.repairs === 2 || f.last) return finish(f.base, `Failed checks:\n${decision}`, "not_done");
-  return { move: "repair", note: decision, next: { ...f, plain: 0, errors: 0 } };
+  return { move: "repair", note: decision, next: { ...f, errors: 0 } };
 }
 
 type Held = { topic: string; id: string; me: string; run_id: string };
@@ -123,6 +124,7 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
   const minute = 60000;
   const started = await now();
   let follower: Follower = { deadlineMs: started + longestWait, delayMs: 5 * minute, errors: 0, repairs: 0, base: `${answer.result}\n${pr}\n` };
+  let reads = 0;
   for (;;) {
     const remaining = follower.deadlineMs - await now();
     if (remaining > 0) await sleep(Math.min(follower.delayMs, remaining));
@@ -136,10 +138,13 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
         let seen: Seen;
         try {
           seen = { kind: "read", pull: await git({ op: "pull", url: pr }) };
+          reads += 1;
         } catch (error) {
           seen = { kind: "read", error: error instanceof Error ? error.message : String(error) };
         }
-        move = advance(move.next, seen);
+        follower = move.next;
+        if (reads >= MAX_CHECK_READS) follower = { ...follower, last: true };
+        move = advance(follower, seen);
       }
     }
     follower = move.next;
