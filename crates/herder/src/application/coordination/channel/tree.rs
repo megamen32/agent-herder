@@ -151,6 +151,9 @@ fn ms(at: &Option<String>) -> Option<i64> {
 /// Whether an open item right under a branch is stuck, and whether it is a
 /// branch that needs a decision of its own.
 fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, bool) {
+    if let Some(wait) = super::pull_wait::current(child) {
+        return (false, wait.review_due(child, now_ms));
+    }
     // A blocked item already has a reviewer (or a question on the
     // board). Do not start a parallel planner for the same blockage.
     if child.goal.state == GoalState::Blocked {
@@ -161,9 +164,6 @@ fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, boo
         return (need == Need::Owner, matches!(need, Need::Decide { .. }));
     }
     // The same as `leaf(..)` without reading the others.
-    if super::pull_wait::current(child).is_some() {
-        return (false, false);
-    }
     let waits = child.needs_owner || super::remind::come(child, now_ms);
     let look = child.goal.state == GoalState::Open && look_at(child).is_some_and(|at| at <= now_ms);
     (waits, look && !waits)
@@ -184,8 +184,8 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if task.owner_said.is_some() {
         return Need::Decide { reason: OWNER_SAID };
     }
-    if super::pull_wait::current(task).is_some() {
-        return Need::Later;
+    if let Some(wait) = super::pull_wait::current(task) {
+        return if wait.review_due(task, now_ms) { Need::Decide { reason: CONDITION } } else { Need::Later };
     }
     if let Some(at) = look_at(task) {
         return if at > now_ms { Need::Later } else { Need::Decide { reason: CONDITION } };

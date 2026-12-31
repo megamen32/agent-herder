@@ -29,6 +29,12 @@ pub(crate) struct PullWait {
 }
 
 impl PullWait {
+    /// A named condition still needs a decision at its fallback date.
+    /// The condition itself stays in effect until someone settles it.
+    pub(super) fn review_due(&self, task: &Task, now_ms: i64) -> bool {
+        self.start && super::deferred::look_at(task).is_some_and(|at| at <= now_ms)
+    }
+
     fn new(url: String, start: bool, rollout: bool) -> Self {
         Self {
             url,
@@ -102,6 +108,7 @@ fn dependency(until: &str) -> Option<PullWait> {
 pub(crate) fn draft_check(task: &Task, now_ms: i64) -> Option<PullWait> {
     if task.goal.state != GoalState::Open
         || task.needs_owner
+        || task.remind
         || !task
             .due
             .as_deref()
@@ -123,7 +130,7 @@ pub(crate) fn draft_check(task: &Task, now_ms: i64) -> Option<PullWait> {
 }
 
 pub(crate) fn current(task: &Task) -> Option<PullWait> {
-    if !matches!(task.goal.state, GoalState::Open | GoalState::Blocked) || task.needs_owner {
+    if !matches!(task.goal.state, GoalState::Open | GoalState::Blocked) || task.needs_owner || task.remind {
         return None;
     }
     if let Some(wait) = &task.pull_wait {
@@ -133,9 +140,6 @@ pub(crate) fn current(task: &Task) -> Option<PullWait> {
     }
     if let Some(until) = &task.until {
         return dependency(until);
-    }
-    if task.remind {
-        return None;
     }
     let note = task.goal.note.as_deref()?;
     // Read back items written by older hand-out runs. Don't treat PR links in

@@ -106,8 +106,8 @@ pub fn standing(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
     if !task.goal.state.open() || super::tree::cancelled(channel, task) {
         return Standing::Closed;
     }
-    if super::pull_wait::current(task).is_some() {
-        return Standing::Pull;
+    if let Some(wait) = super::pull_wait::current(task) {
+        return if wait.review_due(task, now_ms) { Standing::Decide } else { Standing::Pull };
     }
     if task.goal.state == GoalState::Blocked {
         return Standing::Waits;
@@ -207,10 +207,6 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
     let mut letters = follow::silent(channel, topic, clock);
     let mut asked = Vec::new();
     for (key, task) in &channel.tasks {
-        if task.goal.state == GoalState::Blocked {
-            letters.extend(super::blocked::letter(channel, topic, task, clock.now_ms));
-            continue;
-        }
         if super::remind::come(task, clock.now_ms) && !super::tree::cancelled(channel, task) {
             let clock = Clock { new_id: &format!("{}-remind-{}", clock.new_id, asked.len()), ..*clock };
             let ask = super::remind::ask(task, HERDER);
@@ -219,6 +215,10 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
         }
         if let Some((to, text, nonce)) = super::planner::letter(channel, topic, task, clock.now_ms) {
             letters.push((to, text, nonce, About::of(&task.id, true)));
+            continue;
+        }
+        if task.goal.state == GoalState::Blocked {
+            letters.extend(super::blocked::letter(channel, topic, task, clock.now_ms));
             continue;
         }
         let Some(due) = task.due.as_deref() else { continue };

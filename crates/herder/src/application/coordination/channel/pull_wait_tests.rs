@@ -150,7 +150,10 @@ fn merge_event_clears_a_future_date_and_makes_the_item_startable() {
     let read = reading(&red, false, &wait).unwrap();
     assert_eq!(read, Reading::Waiting(Stage::Repair));
     let edit = update(t, wait, read, None).unwrap();
-    let data = decide_task(&c, "agent-herder", edit, &clock).unwrap().line.unwrap();
+    let data = decide_task(&c, "agent-herder", edit, &clock)
+        .unwrap()
+        .line
+        .unwrap();
     let persisted = format!("{persisted}\n{data}");
     let c = fold(&persisted);
     let t = &c.tasks["a"];
@@ -168,6 +171,77 @@ fn merge_event_clears_a_future_date_and_makes_the_item_startable() {
     assert_eq!(standing(&c, t, NOW), Standing::Free);
     assert!(t.until.is_none() && t.due.is_none() && t.deferred_by.is_none());
     assert!(t.goal.note.as_deref().unwrap().contains(PR));
+}
+
+#[test]
+fn the_owner_reminder_takes_priority_over_saved_and_named_waits() {
+    let at = "2027-01-06T00:00:00Z";
+    let now = super::super::parse_due(at).unwrap();
+    let clock = Clock {
+        now_ms: now,
+        at,
+        new_id: "reminder",
+    };
+    let saved =
+        json!({"type":"task","id":"a","text":"do","from":"planner","pullWait":delivery(PR)});
+    for input in [saved.to_string(), BASE.to_owned()] {
+        let input = format!(
+            "{input}\n{}",
+            json!({"type":"task","id":"a","from":"owner","due":"2027-01-06","remind":true})
+        );
+        let c = fold(&input);
+        let task = &c.tasks["a"];
+        assert!(task.remind);
+        assert!(task.pull_wait.is_some() || task.until.is_some());
+        assert_eq!(
+            current(task),
+            None,
+            "the reconciler must not settle this item"
+        );
+        assert_eq!(standing(&c, task, NOW), Standing::Later);
+        assert_eq!(standing(&c, task, now), Standing::Waits);
+        let lines = super::super::deferred::due_lines(&c, "agent-herder", &clock);
+        assert!(fold(&format!("{input}\n{}", lines.join("\n"))).tasks["a"].needs_owner);
+    }
+}
+
+#[test]
+fn a_closed_dependency_is_reviewed_at_the_fallback_without_offering_the_work() {
+    let at = "2027-01-06T00:00:00Z";
+    let now = super::super::parse_due(at).unwrap();
+    let clock = Clock {
+        now_ms: now,
+        at,
+        new_id: "review",
+    };
+    let wait = current(&fold(BASE).tasks["a"]).unwrap();
+    let read = reading(&json!({"state":"CLOSED"}), false, &wait);
+    assert_eq!(read, Some(Reading::Waiting(Stage::Repair)));
+    let wait = PullWait {
+        stage: Stage::Repair,
+        ..wait
+    };
+    for state in ["open", "blocked"] {
+        let edit = json!({"type":"task","id":"a","from":"planner","lead":"planner","state":state,"pullWait":wait});
+        let input = format!("{BASE}\n{edit}");
+        let c = fold(&input);
+        let task = &c.tasks["a"];
+        assert_eq!(current(task).unwrap().stage, Stage::Repair);
+        assert_eq!(standing(&c, task, now - 1), Standing::Pull);
+        assert_eq!(standing(&c, task, now), Standing::Decide);
+        assert!(matches!(
+            super::super::tree::need(&c, task, now),
+            super::super::tree::Need::Decide { .. }
+        ));
+        assert!(super::super::deferred::offers(&c, "worker", now).is_empty());
+        let letters = super::super::deferred::due_lines(&c, "agent-herder", &clock);
+        let reread = fold(&format!("{input}\n{}", letters.join("\n")));
+        assert!(reread
+            .posts
+            .iter()
+            .any(|post| post.text.contains(PR) && post.text.contains("decide the next step")));
+        assert!(reread.tasks["a"].until.is_some());
+    }
 }
 
 #[test]

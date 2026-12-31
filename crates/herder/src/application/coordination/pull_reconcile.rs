@@ -114,7 +114,14 @@ fn apply(store: &ChannelStore, item: &Item, reading: Reading, clock: &Clock<'_>)
         let current = channel.tasks.get(&task_key(&item.task.id));
         let line = current
             .filter(|task| {
-                **task == item.task && standing(channel, task, clock.now_ms) == Standing::Pull
+                // A verified merge can satisfy the condition even when its
+                // fallback review is due. Pending readings must not postpone it.
+                **task == item.task
+                    && match standing(channel, task, clock.now_ms) {
+                        Standing::Pull => true,
+                        Standing::Decide => reading == Reading::Merged,
+                        _ => false,
+                    }
             })
             .and_then(|task| {
                 let recovery = (task.size.is_none() || item.task.until.is_some())
