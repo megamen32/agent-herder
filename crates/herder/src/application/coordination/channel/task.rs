@@ -226,7 +226,7 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
         return Err("invalid_due");
     }
     let after = line.after.as_deref().unwrap_or_default();
-    if after.len() > MAX_AFTER || after.iter().any(|id| validate_member(id).is_err()) {
+    if after.len() > MAX_AFTER || after.iter().any(|id| !super::scoped_plan::valid_after(id)) {
         return Err("invalid_after");
     }
     if line.until.as_deref().is_some_and(|until| until.len() > MAX_UNTIL_BYTES || until.chars().any(char::is_control)) {
@@ -411,7 +411,7 @@ pub(super) fn start_of(text: &str) -> String {
     format!("{}… (the rest is in goal_list)", &text[..end])
 }
 
-fn letter(topic: &str, task: &Task, to: &str) -> String {
+pub(super) fn letter(topic: &str, task: &Task, to: &str) -> String {
     let check = task
         .goal
         .check

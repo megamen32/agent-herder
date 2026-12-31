@@ -436,8 +436,10 @@ pub(super) struct GoalList {
     /// counts, last decision, question. Without topic it fits 8 KB and counts
     /// what did not fit per topic.
     brief: Option<bool>,
-    /// With topic: one item with its full text, path and direct children.
+    /// With topic: one item with its full text, path, child items, sessions and waits.
     id: Option<String>,
+    /// Authorized session_ref: items that this session works or worked on.
+    session: Option<String>,
     /// For the hand-out: which of these members of the mail is free, and the
     /// one letter for it. {topic, id, members, rooms?, prompt, folder}
     hand: Option<serde_json::Value>,

@@ -247,6 +247,8 @@ pub struct Channel {
     /// The shared to-do items by `task_key`.
     pub tasks: BTreeMap<String, Task>,
     #[serde(skip)]
+    pub scope: Option<super::scoped_plan::Scope>,
+    #[serde(skip)]
     pub children: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip)]
     pub unchanged: BTreeMap<String, u32>,

@@ -10,6 +10,10 @@ use std::{
 pub mod channel;
 #[cfg(unix)]
 pub mod channel_store;
+#[cfg(unix)]
+mod plan_read;
+#[cfg(unix)]
+mod work_links;
 pub mod coordinator;
 #[cfg(unix)]
 pub mod first_answer;

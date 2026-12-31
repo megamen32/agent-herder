@@ -85,11 +85,13 @@ impl OwnerCoordination {
         let registry = self.registry.clone();
         let host = self.local_host.clone();
         let jobs = self.jobs.clone();
+        let identity = identity.clone();
         let answer = tokio::task::spawn_blocking(move || {
             let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
             context.session = session;
             context.mark = mark;
-            let result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            let resolve = |session: &str| registry.recorded_work_session(&identity, session);
+            let result = mailbox::call_with_work_sessions(&channels, &name, args, &context, jobs.as_deref(), &resolve)?;
             if name == "goal_list" {
                 for item in result["start"].as_array().into_iter().flatten() {
                     let local = item["route"].as_array().into_iter().flatten()

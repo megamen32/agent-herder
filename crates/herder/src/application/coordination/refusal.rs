@@ -42,6 +42,7 @@ pub fn explain(code: &str) -> &'static str {
         "unsupported" => "Herder does not serve this tool here.",
         "coordination_unavailable" => "Herder could not read or write its coordination store on this machine: try again when it is available.",
         "unauthorized" => "This connection is not a verified owner connection: herder answers these tools only to a verified principal.",
+        "session_unavailable" => "Herder could not confirm a session this connection may read. Use the session_ref from an authorized session read.",
         "self_binding_required" => "This call needs a verified session: the connection must be bound to the session it names.",
         // Letters and members.
         "empty_text" => "text is empty: give the words of the letter, goal or record.",
@@ -63,7 +64,7 @@ pub fn explain(code: &str) -> &'static str {
         "invalid_task_id" => "id is not a valid item id: use 1 to 128 bytes without whitespace or control characters.",
         "invalid_level" => "level must be \"goal\" or \"direction\".",
         "invalid_due" => "due is not a date herder reads: give an RFC 3339 moment (2026-12-31T09:00:00Z) or a day (2026-12-31).",
-        "invalid_after" => "after has more than 32 ids or one that is not a valid id: give at most 32 item ids.",
+        "invalid_after" => "after has more than 32 ids or one that is not a valid id: give at most 32 local item ids or topic/id references.",
         "invalid_until" => "until is not accepted: for an item it is a plain condition of up to 200 bytes, for a memory record an RFC 3339 time.",
         "invalid_measure" => "A part of measure (what, start, now, target) is longer than 256 bytes or has control characters: each part is a short reading.",
         "invalid_question" => "question needs a text of up to 2048 bytes and at most 6 options of up to 240 bytes each, none empty.",

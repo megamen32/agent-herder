@@ -295,10 +295,7 @@ const PR_PART: &str = "If the item ends in a PR, test the change as far as this 
 
 /// What the worker needs and nothing else.
 fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
-    let before = task.after.iter().filter_map(|id| channel.tasks.get(&id.trim().to_lowercase()));
-    let left: String = before
-        .filter_map(|task| Some(format!("\n- {}: {}", task.id, task.goal.note.as_deref()?)))
-        .collect();
+    let left = super::channel::before_notes(channel, task);
     let part = |title: &str, text: Option<&str>| text.filter(|text| !text.is_empty()).map(|text| format!("{title}{text}"));
     let parts = [
         Some(format!("{}: you do this one item of the shared list \"{topic}\".\n\n{}", task.id, task.goal.text)),
@@ -574,6 +571,28 @@ mod tests {
     fn ids(file: &str, topic: &str, parallel: usize) -> Vec<String> {
         let starts = startable(configured, &fold(file), topic, &models(), parallel, 0, "r1", &[], &mut Slots::default());
         starts.into_iter().map(|start| start.id).collect()
+    }
+
+    #[test]
+    fn hand_out_releases_cross_topic_work_after_its_prerequisite_closes() {
+        use super::super::channel::scoped_plan::{Plan, Scope};
+        use std::sync::Arc;
+        let mut p = fold(&item("ship", r#","size":"S","after":["other/api"]"#));
+        let other = |closed| fold(&item("api", if closed { r#","state":"done","note":"ready""# } else { "" }));
+        let other_open = other(false);
+        let first = Arc::new(Plan::from_channels([("p", &p), ("other", &other_open)]));
+        p.scope = Some(Scope::new("p", first.clone(), &p));
+        let mut provider = other_open;
+        provider.scope = Some(Scope::new("other", first, &provider));
+        assert!(super::super::channel::waited_for(&provider, "api"));
+        let start = |c: &Channel| startable(configured, c, "p", &models(), 1, 0, "r1", &[], &mut Slots::default());
+        assert!(start(&p).is_empty());
+        let other_done = other(true);
+        let next = Arc::new(Plan::from_channels([("p", &p), ("other", &other_done)]));
+        p.scope = Some(Scope::new("p", next, &p));
+        let started = start(&p);
+        assert_eq!(started[0].id, "ship");
+        assert!(started[0].prompt.contains("other/api: ready"));
     }
 
     #[test]

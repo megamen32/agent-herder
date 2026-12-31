@@ -109,6 +109,8 @@ struct ListArgs {
     brief: Option<bool>,
     /// One item of the topic with its path and children.
     id: Option<String>,
+    /// An authorized session_ref: read the items that session worked on.
+    session: Option<String>,
     /// Workflow identity used to make an active hand-out item recoverable.
     run_id: Option<String>,
     /// The hand-out asks which member of a place of the mail is free.
@@ -178,6 +180,7 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
     value["topic"] = json!(topic);
     value["left"] = json!(left(&task.goal));
     value["standing"] = json!(standing(channel, task, now_ms));
+    value["unmetAfter"] = json!(super::channel::blockers(channel, task));
     super::goal_tree::annotate(channel, task, now_ms, &mut value);
     value
 }
@@ -351,7 +354,9 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harness
 
 #[cfg(unix)]
 pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
-    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>,
+    resolve: &dyn Fn(&str) -> Option<(String, String)>,
+) -> Result<Value, Refusal> {
     let io = |_| "coordination_unavailable";
     match name {
         "goal_set" => {
@@ -429,8 +434,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let fitting = if hand_out::is_hands(&me) {
                     lessons::fitting(&topic, lessons::read(&topic), &lessons::read(lessons::COMMON))
                 } else { vec![] };
+                let local = store.read(&path).map_err(io)?;
+                let graph = super::plan_read::reachable(store, &topic, &local, line.after.as_deref().unwrap_or_default());
                 let (task, plan, decided) = store
-                    .transact(&path, |channel| {
+                    .transact(&path, |replay| {
+                        let mut scoped = replay.clone();
+                        super::plan_read::scope(&topic, &mut scoped, &graph);
+                        if line.after.iter().flatten().any(|id| id.contains('/')) && scoped.scope.is_none() {
+                            scoped.scope = Some(super::channel::scoped_plan::Scope::new(&topic, graph.clone(), &scoped));
+                        }
+                        let channel = &scoped;
                         let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
                         let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
@@ -490,6 +503,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         "goal_list" => {
             let args: ListArgs = refusal::arguments(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
+            if args.id.is_some() || args.session.is_some() {
+                let work = super::work_links::read(store, jobs, picked.as_deref(), args.id.as_deref(),
+                    args.session.as_deref(), ctx.now_ms, resolve)?;
+                return Ok(super::goal_tree::with_link(work, &ctx.public_base, picked.as_deref()));
+            }
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
                 return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
@@ -506,14 +524,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let jobs = jobs.ok_or("coordination_unavailable")?;
                 return Ok(json!({"results": super::model_results_read::read(store, jobs)}));
             }
-            let all = || -> Result<Vec<_>, &'static str> {
-                let mut channels = Vec::new();
-                for topic in store.topics().map_err(io)? {
-                    let Some(path) = store.topic_path(&topic) else { continue };
-                    if let Ok(channel) = store.read(&path) { channels.push((topic, channel)); }
-                }
-                Ok(channels)
-            };
+            let all = || super::plan_read::all(store).map_err(io);
             if let Some(hand) = args.hand {
                 let channels = all()?;
                 let seen = hand_out_member::seen(&hand.members, &channels, &hand.rooms, ctx.now_ms);
@@ -540,10 +551,17 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             }
             let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
+                let mut channels = all()?;
+                let graph = super::plan_read::snapshot(&channels);
+                for (topic, channel) in &mut channels {
+                    // Providers with no outgoing reference may still be
+                    // awaited by another project (including its PR merge).
+                    channel.scope = Some(super::channel::scoped_plan::Scope::new(topic, graph.clone(), channel));
+                }
                 let members: std::collections::BTreeSet<String> = models.places.values().flat_map(|place| place.members.clone()).collect();
                 if !members.is_empty() {
                     let members: Vec<String> = members.into_iter().collect();
-                    slots.free_members(hand_out_member::room(&hand_out_member::seen(&members, &all()?, &Default::default(), ctx.now_ms)));
+                    slots.free_members(hand_out_member::room(&hand_out_member::seen(&members, &channels, &Default::default(), ctx.now_ms)));
                 }
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
                 let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
@@ -553,20 +571,15 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let mut held = Vec::new();
                 for topic in &hand_out::fair(topics, ctx.now_ms) {
                     let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
-                    let Some(path) = store.topic_path(topic) else { continue };
-                    let channel = match store.read(&path) {
-                        Ok(channel) => channel,
-                        Err(_) if picked.is_none() => continue,
-                        Err(error) => return Err(io(error).into()),
-                    };
-                    held.extend(hand_out::held(&channel, topic));
+                    let Some((_, channel)) = channels.iter().find(|(name, _)| name == topic) else { continue };
+                    held.extend(hand_out::held(channel, topic));
                     if parallel == 0 { continue; }
                     let resolve = |models: &WorkerModels, topic: &str, task: &Task| {
                         folders.find(models, topic, task.cwd.as_deref())
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
                     let fitting = lessons::fitting(topic, lessons::read(topic), &common);
-                    start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
+                    start.extend(hand_out::startable(resolve, channel, topic, &models, parallel,
                         ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), &fitting, &mut slots));
                 }
                 return Ok(json!({"start": start, "held": held, "letters": letters}));
@@ -577,20 +590,30 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut areas = Vec::new();
             let mut closed = 0;
             let mut told = Vec::new();
-            for topic in &topics {
+            let mut channels = if let Some(topic) = &picked {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
-                let channel = store.read(&path).map_err(io)?;
+                vec![(topic.clone(), store.read(&path).map_err(io)?)]
+            } else {
+                all()?
+            };
+            let graph = if let Some((topic, channel)) = channels.first().filter(|_| picked.is_some()) {
+                super::plan_read::reachable(store, topic, channel, &[])
+            } else {
+                super::plan_read::snapshot(&channels)
+            };
+            for (topic, mut channel) in channels.drain(..) {
+                super::plan_read::scope(&topic, &mut channel, &graph);
                 if let Some(me) = args.me.as_deref().filter(|_| picked.is_some()) {
-                    told.extend(super::goal_tree::tell_once(store, topic, me, &channel));
+                    told.extend(super::goal_tree::tell_once(store, &topic, me, &channel));
                 }
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
+                    with_models(&folders, task_json(&channel, &topic, task, ctx.now_ms), &models, &topic, task, &slots)
                 }));
-                areas.extend(areas_json(topic, &channel));
-                goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
+                areas.extend(areas_json(&topic, &channel));
+                goals.extend(shown.into_iter().map(|goal| goal_json(&topic, goal)));
             }
             let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
             if let Some(lines) = told.pop() {

@@ -294,6 +294,7 @@ impl WorkflowApplication {
                     dispatch["session_ref"] = json!(session_ref);
                     dispatch["created_child"] = json!(created_child);
                     dispatch["hand_out_item"] = json!(archive_policy::item(original));
+                    dispatch["hand_out_role"] = json!(archive_policy::work_role(original));
                     dispatch["native_session_id"] = json!(native_session_id);
                     dispatch["child_instance"] = json!(instance);
                     dispatch["instance"] = json!(remote_instance);

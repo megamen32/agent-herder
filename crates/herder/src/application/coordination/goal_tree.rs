@@ -53,6 +53,9 @@ pub fn after(channel: &Channel, task: &Task) -> Channel {
     let mut next = Channel { tasks: channel.tasks.clone(), children: channel.children.clone(), members: channel.members.clone(),
         addresses: channel.addresses.clone(), refused: channel.refused.clone(), ..Channel::default() };
     tree::record(&mut next, super::channel::task_key(&task.id), task.clone());
+    next.scope = channel.scope.as_ref().map(|scope| {
+        super::channel::scoped_plan::Scope::new(&scope.topic, scope.plan.clone(), &next)
+    });
     next
 }
 

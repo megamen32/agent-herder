@@ -54,14 +54,22 @@ impl Scan {
             if !full && self.seen.get(&topic) == Some(&stamp) {
                 continue;
             }
-            let mut channel = store.read(&path)?;
-            if full && remind_due(store, &path, &topic, &channel, now_ms)? {
-                channel = store.read(&path)?;
-            }
-            self.work.insert(topic.clone(), Work::of(&topic, &channel));
-            self.taught.insert(topic.clone(), taught(&channel));
+            let channel = store.read(&path)?;
             self.seen.insert(topic.clone(), stamp);
             changed.push((topic, channel));
+        }
+        let plan = full.then(|| super::plan_read::snapshot(&changed));
+        for (topic, channel) in &mut changed {
+            if let Some(plan) = &plan {
+                super::plan_read::scope(topic, channel, plan);
+                if let Some(path) = store.topic_path(topic)
+                    && remind_due(store, &path, topic, channel, now_ms)?
+                {
+                    *channel = store.read(&path)?;
+                }
+            }
+            self.work.insert(topic.clone(), Work::of(topic, channel));
+            self.taught.insert(topic.clone(), taught(channel));
         }
         if changed.is_empty() {
             return Ok(Vec::new());
@@ -112,7 +120,12 @@ fn remind_due(
     let at = super::timestamp(now_ms);
     let new_id = format!("due-{now_ms}");
     let clock = Clock { now_ms, at: &at, new_id: &new_id };
-    if due_lines(channel, topic, &clock).is_empty() {
+    let lines = |channel: &Channel| {
+        let mut due = due_lines(channel, topic, &clock);
+        due.extend(super::channel::scoped_release::letters(channel, &clock));
+        due
+    };
+    if lines(channel).is_empty() {
         return Ok(false);
     }
     let reader = super::channel::blocked::QUESTION_READER;
@@ -121,8 +134,12 @@ fn remind_due(
     ) {
         let _ = super::newcomers::introduce(store, path, &[reader.into()], &at);
     }
-    store.transact(path, |channel| {
-        let lines = due_lines(channel, topic, &clock);
+    store.transact(path, |replay| {
+        let mut fresh = replay.clone();
+        if let Some(scope) = &channel.scope {
+            super::plan_read::scope(topic, &mut fresh, &scope.plan);
+        }
+        let lines = lines(&fresh);
         Outcome {
             result: !lines.is_empty(),
             line: (!lines.is_empty()).then(|| lines.join("\n")),
