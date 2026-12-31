@@ -232,7 +232,7 @@ impl Waker {
                 .any(|d| d.topic == *topic && d.wake.member == *member)
         });
         let mut busy: HashSet<String> =
-            self.sending.values().map(|sending| sending.due.wake.session.clone()).collect();
+            self.sending.values().map(|sending| canonical(&sending.due.wake.session)).collect();
         let pending = |due: &TopicWake| self.pending.get(&id(due)).copied();
         let may_go = |due: &TopicWake| {
             !self.kept.contains_key(&due.wake.session) && (due.wake.waits.is_none() || !self.held.contains_key(&id(due)))
@@ -240,13 +240,14 @@ impl Waker {
         for due in mailbox_wake::startable(due, &busy, |due| may_try(pending(due), now_ms) && may_go(due)) {
             let pending = pending(&due);
             let refusals = pending.map_or(0, |pending| pending.failures);
-            if busy.contains(&due.wake.session) {
+            let chat = canonical(&due.wake.session);
+            if busy.contains(&chat) {
                 continue;
             }
             let Some((args, given)) = mailbox_wake::delivery(store, &due, refusals, &context) else {
                 continue;
             };
-            busy.insert(due.wake.session.clone());
+            busy.insert(chat);
             let session = args["session_ref"].as_str().unwrap_or_default().to_owned();
             let finished = due.wake.finished.is_some();
             // A question has just come up, whenever it was written. A letter to judge

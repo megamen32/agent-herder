@@ -17,7 +17,12 @@ pub enum Way {
     Link,
 }
 
-pub fn way(channel: &Channel, me: &str) -> Way {
+pub fn way(channel: &Channel, me: &str, session: &str) -> Way {
+    // DeepSeek browser chats use GET even if a bridge posted via MCP
+    // under the same member id.
+    if session.starts_with("deepseek:") {
+        return Way::Link;
+    }
     let used = |start: &str| {
         let mut own = channel.posts.iter().filter(|post| post.from == me).filter_map(|post| post.via.as_deref());
         own.any(|via| via.starts_with(start))
@@ -60,8 +65,9 @@ mod tests {
         ] {
             let file: Vec<String> = vias.iter().map(|via| post(via)).collect();
             let channel = fold(&file.join("\n"));
-            assert_eq!(way(&channel, "a"), expected, "{vias:?}");
-            assert_eq!(way(&channel, "b"), Way::Unknown);
+            assert_eq!(way(&channel, "a", "session:a"), expected, "{vias:?}");
+            assert_eq!(way(&channel, "b", "session:b"), Way::Unknown);
+            assert_eq!(way(&channel, "a", "deepseek::chat"), Way::Link, "{vias:?}");
         }
     }
 
