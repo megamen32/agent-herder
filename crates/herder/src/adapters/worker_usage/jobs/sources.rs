@@ -11,14 +11,9 @@ fn opencode(
     start: i64,
     count: &mut usize,
 ) -> rusqlite::Result<()> {
-    let Some((parent, model)) = db
-        .prepare_cached("SELECT parent_id,model FROM session_v2 WHERE id=?1")?
-        .query_row([id], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                r.get::<_, Option<String>>(1)?,
-            ))
-        })
+    let Some(parent) = db
+        .prepare_cached("SELECT parent_id FROM session_v2 WHERE id=?1")?
+        .query_row([id], |r| r.get::<_, Option<String>>(0))
         .optional()?
     else {
         return Ok(());
@@ -40,10 +35,8 @@ fn opencode(
     ])?;
     while let Some(row) = rows.next()? {
         *count += 1;
-        let raw = row
-            .get::<_, Option<String>>(2)?
-            .or_else(|| model.clone())
-            .unwrap_or_default();
+        // The current selection on the session is not evidence about an assistant call.
+        let raw = row.get::<_, Option<String>>(2)?.unwrap_or_default();
         let m: Value = serde_json::from_str(&raw).unwrap_or_default();
         let Some(raw) = row.get::<_, Option<String>>(3)? else {
             if !row.get::<_, bool>(4)? {
@@ -53,14 +46,9 @@ fn opencode(
             continue;
         };
         let t: Value = serde_json::from_str(&raw).unwrap_or_default();
-        let name = format!(
-            "{}/{}",
-            m["providerID"].as_str().unwrap_or_default(),
-            m["id"]
-                .as_str()
-                .or(m["modelID"].as_str())
-                .unwrap_or("unknown")
-        );
+        let name = m["providerID"].as_str().filter(|p| !p.is_empty())
+            .zip(m["id"].as_str().or(m["modelID"].as_str()).filter(|id| !id.is_empty()))
+            .map_or_else(|| "unknown".to_owned(), |(provider, id)| format!("{provider}/{id}"));
         let n = |key: &str| t.pointer(key).and_then(Value::as_f64).unwrap_or_default();
         c.add(
             row.get::<_, i64>(1)? / 1000,

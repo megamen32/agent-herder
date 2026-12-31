@@ -3,6 +3,7 @@
 //! what the owner is told, `journal` keeps what was tried across restarts and
 //! `tick` is the only place that calls a provider.
 pub mod journal;
+pub mod held;
 mod letters;
 pub mod plan;
 mod reconcile;
