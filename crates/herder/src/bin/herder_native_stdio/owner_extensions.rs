@@ -12,7 +12,7 @@ use herder::{
         },
     },
     auth::identity::{Caller, ConnectionIdentity},
-    domain::extension_change::{ExtensionChange, plan_change},
+    domain::extension_change::{ExtensionChange, plan_change_for_harness},
     domain::extensions::{ExtensionCaps, ExtensionKind, ListPlan, plan_list, valid_project},
     mcp::catalog::{Discover, Request},
 };
@@ -182,7 +182,8 @@ fn change(request: &Request) -> Option<ExtensionChange> {
 }
 
 async fn set(policy: &OwnerPolicy, capabilities: &Value, source: Source<'_>, change: &ExtensionChange) -> CallToolResult {
-    let applied = match plan_change(&ExtensionCaps::declared(capabilities), change) {
+    let caps = ExtensionCaps::declared(capabilities);
+    let applied = match plan_change_for_harness(&caps, change, Some(policy.harness.as_str())) {
         Ok(()) => source.apply(change).await,
         Err(code) => Err(Refusal::nothing_changed(code)),
     };

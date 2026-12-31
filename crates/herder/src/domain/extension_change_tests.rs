@@ -54,6 +54,26 @@ fn the_arguments_must_describe_exactly_what_is_attached() {
 }
 
 #[test]
+fn only_saved_chatgpt_mcp_enable_accepts_a_display_name() {
+    let all = caps(json!(["global"]), json!(["enable", "add"]));
+    let long = "a".repeat(257);
+    for (harness, action, kind, name, want) in [
+        ("chatgpt", "enable", "mcp", "Документы команды", Ok(())),
+        ("chatgpt", "enable", "mcp", "Docs v2", Ok(())),
+        ("chatgpt", "enable", "mcp", " ", Err("invalid_name")),
+        ("chatgpt", "enable", "mcp", "Docs\n2", Err("invalid_name")),
+        ("chatgpt", "enable", "mcp", long.as_str(), Err("invalid_name")),
+        ("chatgpt", "enable", "skill", "Docs v2", Err("invalid_name")),
+        ("chatgpt", "add", "mcp", "Docs v2", Err("invalid_name")),
+        ("codex", "enable", "mcp", "Docs v2", Err("invalid_name")),
+        ("opencode", "enable", "mcp", "Docs v2", Err("invalid_name")),
+    ] {
+        let request = change(json!({"change":action,"kind":kind,"name":name}));
+        assert_eq!(plan_change_for_harness(&all, &request, Some(harness)), want);
+    }
+}
+
+#[test]
 fn names_stay_inside_their_folder() {
     use ExtensionKind::*;
     for (kind, name, valid) in [

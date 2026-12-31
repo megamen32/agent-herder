@@ -197,11 +197,13 @@ pub(crate) enum SavedConnection {
 
 /// Incomplete link observations are not a reason to submit a second connection.
 pub(crate) fn saved_connection(page: &AppPage) -> SavedConnection {
-    match connected(page) {
-        Some(true) => SavedConnection::Report(ExtensionOutcome::Working),
-        Some(false) if page.connect => SavedConnection::Connect,
-        Some(false) => SavedConnection::Report(ExtensionOutcome::NotConnected),
+    match &page.links {
         None => SavedConnection::Report(ExtensionOutcome::NotConfirmed),
+        Some(links) if links.iter().any(|state| state == "ACTIVE") => {
+            SavedConnection::Report(ExtensionOutcome::Working)
+        }
+        Some(_) if page.connect => SavedConnection::Connect,
+        Some(_) => SavedConnection::Report(ExtensionOutcome::NotConnected),
     }
 }
 

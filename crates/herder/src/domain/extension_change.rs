@@ -118,6 +118,15 @@ fn valid_skill(name: &str, content: &str) -> bool {
 
 /// What the harness declares decides; the code tells the agent what to change in its call.
 pub fn plan_change(caps: &ExtensionCaps, change: &ExtensionChange) -> Result<(), &'static str> {
+    plan_change_for_harness(caps, change, None)
+}
+
+/// The trusted owner profile, not the request, can select a harness-specific name format.
+pub fn plan_change_for_harness(
+    caps: &ExtensionCaps,
+    change: &ExtensionChange,
+    harness: Option<&str>,
+) -> Result<(), &'static str> {
     let Some(support) = caps.kind(change.kind) else {
         return Err("not_declared");
     };
@@ -134,7 +143,18 @@ pub fn plan_change(caps: &ExtensionCaps, change: &ExtensionChange) -> Result<(),
     if change.project.as_deref().is_some_and(|project| !valid_project(project)) {
         return Err("project_must_be_an_absolute_directory");
     }
-    if !valid_name(change.kind, &change.name) {
+    // ChatGPT enable uses an exact account display name, never a path or a new ID.
+    let saved_chatgpt_mcp = harness == Some("chatgpt")
+        && change.kind == ExtensionKind::Mcp
+        && change.change == ExtensionAction::Enable;
+    let valid = if saved_chatgpt_mcp {
+        change.name.len() <= 256
+            && !change.name.trim().is_empty()
+            && !change.name.chars().any(char::is_control)
+    } else {
+        valid_name(change.kind, &change.name)
+    };
+    if !valid {
         return Err("invalid_name");
     }
     let wanted = match (change.change, change.kind) {

@@ -105,8 +105,9 @@ fn saved_account_link_is_reused_and_only_a_visible_connect_control_is_used() {
         (json!(["ACTIVE"]), true, Report(Working)),
         (json!([]), true, Connect),
         (json!([]), false, Report(NotConnected)),
+        (json!(["EXPIRED"]), true, Connect),
         (json!(null), false, Report(NotConfirmed)),
-        (json!(null), true, Connect),
+        (json!(null), true, Report(NotConfirmed)),
     ] {
         // App-page observations never need to include the server's URL for enable.
         let page: AppPage = serde_json::from_value(json!({"links": links, "connect": connect})).unwrap();
