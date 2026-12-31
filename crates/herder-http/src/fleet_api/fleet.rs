@@ -23,7 +23,7 @@ impl Fleet {
 
     /// One bounded, read-only snapshot of pending callback edges from the
     /// configured owners and authenticated mesh peers, not inventory metadata.
-    pub(crate) async fn callback_waits(&self) -> Value {
+    pub async fn callback_waits(&self) -> Value {
         callback_waits_from(self.everyone().await).await
     }
 
