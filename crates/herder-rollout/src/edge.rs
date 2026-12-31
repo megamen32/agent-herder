@@ -148,6 +148,12 @@ pub fn github(path: &str) -> Res<Value> {
     serde_json::from_str(&out).map_err(|e| format!("GitHub {path}: {e}"))
 }
 
+pub fn github_jobs(id: u64) -> Res<Value> {
+    let path = format!("repos/{REPO}/actions/runs/{id}/jobs?per_page=100");
+    let out = run("gh", &["api", "--paginate", "--slurp", &path])?;
+    serde_json::from_str(&out).map_err(|e| format!("GitHub {path}: {e}"))
+}
+
 /// Downloads a build and unpacks it. A torn download is asked for again: the digest tells.
 pub fn fetch(artifact: &plan::Artifact, into: &Path) -> Res<()> {
     let zip = into.with_extension("zip");

@@ -40,9 +40,25 @@ pub fn running(place: &Place) -> Res<String> {
 }
 
 pub fn target(sha: Option<&str>) -> Res<plan::Build> {
-    let filter = sha.map_or("branch=main&status=success".to_owned(), |s| format!("head_sha={s}"));
+    let filter = sha.map_or("branch=main&event=push".to_owned(), |s| format!("head_sha={s}"));
     let path = format!("actions/workflows/fleet-session.yml/runs?per_page=30&{filter}");
-    plan::green_build(&edge::github(&path)?, sha)
+    let runs = edge::github(&path)?;
+    let candidates = plan::candidates(&runs, sha);
+    for candidate in &candidates {
+        let ready = if candidate.main_push {
+            plan::green_build(&edge::github_jobs(candidate.build.run)?)
+        } else {
+            candidate.state == "success"
+        };
+        if ready {
+            return Ok(plan::Build { run: candidate.build.run, sha: candidate.build.sha.clone() });
+        }
+    }
+    Err(match (sha, candidates.first()) {
+        (None, _) => "no green Linux CI run of main found".to_owned(),
+        (Some(s), None) => format!("CI has no run of {s}: start fleet-session.yml on a branch build-{s} (docs/dev-release.md)"),
+        (Some(s), Some(c)) => format!("CI run {} of {s} is {}, not green for Linux: nothing installed", c.build.run, c.state),
+    })
 }
 
 pub fn prepare(place: &Place, build: &plan::Build, previous: &str, drop: &[String]) -> Res<Ready> {
