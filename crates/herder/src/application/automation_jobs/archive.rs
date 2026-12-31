@@ -34,6 +34,12 @@ fn cold(job: &JobRecord, now: u64, archivable: Archivable) -> bool {
         && archivable(job)
 }
 
+/// Whether a job in this state can be in the history. A listing of runs that
+/// wait or run need not open it at all.
+pub(crate) fn may_be_archived(state: Option<&str>) -> bool {
+    state.is_none_or(|state| matches!(state, "completed" | "failed" | "cancelled"))
+}
+
 /// `(live, finished)` when enough jobs are finished to move them.
 pub(super) fn split(jobs: &[Arc<JobRecord>], now: u64, archivable: Archivable) -> Option<(Vec<Arc<JobRecord>>, Vec<Arc<JobRecord>>)> {
     if jobs.iter().filter(|job| cold(job, now, archivable)).count() < BATCH {
