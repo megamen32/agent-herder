@@ -1,5 +1,5 @@
 use super::*;
-mod advance;
+mod advance; mod decisions;
 mod anchor;
 mod settle;
 mod sample;
@@ -167,7 +167,12 @@ impl WaitAutomationApplication {
         };
         // A row saved while the session was blocked names no input yet.
         let order = s.auto.order;
-        if now < s.due || (s.pending.is_none() && w.idle_stall.waiting(&session.0, now)) {
+        if decisions::before_due(now, s.due)
+            || decisions::idle_wait_blocks(
+                s.pending.is_some(),
+                w.idle_stall.waiting(&session.0, now),
+            )
+        {
             return Ok(());
         }
         let proof = match self
@@ -297,15 +302,12 @@ impl WaitAutomationApplication {
             }
             input
         };
-        if s.generation != generation
-            || (s.input != input.0 && s.pending.as_ref() != Some(&input.1))
-        {
-            // A restart (a new generation) must not let go of the time of the last continuation: the spacing of blind
-            // continuations holds across it (four ten seconds apart after a restart, live 23.12). A new input starts afresh.
-            let (kept, kept_for) = if s.generation != generation { (s.auto.sent_at, s.sent_for.clone()) } else { (0, None) };
-            s = State::default();
-            s.auto.sent_at = kept;
-            s.sent_for = kept_for;
+        let generation_changed = s.generation != generation;
+        let input_changed = s.input != input.0;
+        let pending_matches = s.pending.as_ref() == Some(&input.1);
+        if decisions::reset_identity(generation_changed, input_changed, pending_matches) {
+            // A restart preserves blind-continuation spacing; a new input starts afresh.
+            s = decisions::reset_state(&s, generation_changed);
         }
         s.auto = auto_continue::observe_order(s.auto, order, input_order, w.initial_order);
         s.generation = generation;
@@ -389,25 +391,24 @@ impl WaitAutomationApplication {
             let observed = crate::domain::unobserved::observed(
                 observation.as_ref().and_then(|v| v["status"].as_str()),
             );
-            let mut need_history = None;
-            let value = observation.clone().filter(|_| reason == sample::Reason::Bound).or_else(|| {
-                if idle_only && s.failures == 0 {
-                    crate::application::log_queue::line(format!("stall watchdog: latest input receipt not confirmed; retrying observation"));
-                }
-                s.failures = (s.failures + 1).min(10);
-                if s.failures < 3 { return None; }
-                let expected = expected.as_deref()?;
-                match &history {
-                    Some(answer) => answer.clone(),
-                    None => {
-                        need_history = Some(expected.to_owned());
-                        None
-                    }
-                }
-            });
-            if let Some(expected) = need_history {
-                break 'decided Err((observed_address.clone(), expected));
+            if idle_only && reason != sample::Reason::Bound && s.failures == 0 {
+                crate::application::log_queue::line(format!("stall watchdog: latest input receipt not confirmed; retrying observation"));
             }
+            let fallback = decisions::sample_value(
+                observation.clone(),
+                reason == sample::Reason::Bound,
+                s.failures,
+                expected.as_deref(),
+                history.as_ref(),
+            );
+            s.failures = fallback.failures;
+            let value = match fallback.choice {
+                decisions::SampleChoice::Use(value) => Some(value),
+                decisions::SampleChoice::NeedHistory(expected) => {
+                    break 'decided Err((observed_address.clone(), expected));
+                }
+                decisions::SampleChoice::Unavailable => None,
+            };
             let Some(value) = value else {
                 // Sent to a day ago or more and unreadable: no blind continuation, no look sooner than half an hour.
                 let stale = park::stale(park::last_sent_age(writer.connection(), &session.0, now));
@@ -434,21 +435,20 @@ impl WaitAutomationApplication {
             }
             // A finished turn that did not report completion continues at once.
             // A retry goes only to the finished turn it was decided for, never to a newer one.
-            let retry = if again.is_some() {
-                if value["status"] != "idle" {
+            let retry = match decisions::retry_pending(again.is_some(), value["status"] == "idle") {
+                decisions::RetryDecision::WaitForIdle => {
                     s.due = now.saturating_add(crate::domain::auto_continue::POLL);
                     return save(&writer, &s);
                 }
-                match auto_continue::retry(&turn, &writer, &mut s)? {
+                decisions::RetryDecision::RetryNow => match auto_continue::retry(&turn, &writer, &mut s)? {
                     Some(key) => Some(key),
                     None => return Ok(()),
-                }
-            } else {
-                None
+                },
+                decisions::RetryDecision::None => None,
             };
             // A finished turn that did not report completion continues at once.
             let continuation =
-                if retry.is_none() && value["status"] == "idle" && enabled && s.pending.is_none() {
+                if decisions::admit_continuation(retry.is_some(), value["status"] == "idle", enabled, s.pending.is_some()) {
                     let decision = auto_continue::admit(
                         &turn,
                         &writer,
@@ -475,7 +475,7 @@ impl WaitAutomationApplication {
             // Resume only that exact handoff; never infer an ACK from idle alone.
             Ok(if let Some(key) = retry.or(continuation) {
                 key
-            } else if idle_only {
+            } else if decisions::resume_only(idle_only) {
                 return Ok(());
             } else if value["status"] == "idle"
                 && let Some(key) = s.pending.as_ref()
@@ -491,7 +491,7 @@ impl WaitAutomationApplication {
                 // A session that continues on its own is watched closely until it settles.
                 next.due = now.saturating_add(delay(
                     enabled,
-                    value["status"] == "running" || action == Action::StopAndContinue,
+                    decisions::watch_closely(value["status"] == "running", &action),
                     interval,
                 ));
                 let key = next.pending.clone().unwrap_or_else(|| {
@@ -502,17 +502,17 @@ impl WaitAutomationApplication {
                         ))
                     )
                 });
-                match action {
-                    Action::Escalate => {
+                match decisions::action_disposition(action) {
+                    decisions::ActionDisposition::Escalate => {
                         warn("stall_restart_limit");
                         return save(&writer, &next);
                     }
-                    Action::StopAndContinue => {
+                    decisions::ActionDisposition::Deliver => {
                         next.pending = Some(key.clone());
                         save(&writer, &next)?;
                         key
                     }
-                    _ => return save(&writer, &next),
+                    decisions::ActionDisposition::Save => return save(&writer, &next),
                 }
             })
         };
