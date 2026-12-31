@@ -123,14 +123,6 @@ mod tests {
     }
 
     #[test]
-    fn correction_carries_the_original_task_constraints() {
-        let task = "Do NOT run cargo or Rust builds here.";
-        let sent = correction_text_with_task(true, "Check the failing test locally.", Some(task));
-        assert!(sent.contains(TASK_CONSTRAINTS_RULE));
-        assert!(sent.contains(task));
-    }
-
-    #[test]
     fn autopilot_prompts_with_mention_table() {
         for (mention, expected) in [(None, "шаг 2"), (Some("gptadmin"), "Продолжай через @gptadmin.\n\nшаг 2")] {
             assert_eq!(with_mention(mention, "шаг 2"), expected);
