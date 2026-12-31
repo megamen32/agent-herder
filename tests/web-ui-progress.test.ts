@@ -34,6 +34,10 @@ describe("the progress board inside herder", () => {
     expect(planAddress("https://h/unfinished#x", "vpn-panel")).toBe("https://h/unfinished?plan=vpn-panel#x");
     expect(planAddress("https://h/unfinished?plan=a", "")).toBe("https://h/unfinished");
   });
+  it("passes the set of hidden states from the sandbox to the host", () => {
+    expect(step("herder/progress-filters", { hidden: ["open", "done", {}, null] })).toEqual({ kind: "filters", hidden: ["open", "done"] });
+    expect(step("herder/progress-filters", { hidden: "open" })).toEqual({ kind: "none" });
+  });
   it("says when a sign-in is needed", () => {
     expect(failureText(401)).toContain("вход владельца");
     expect(failureText(502)).toBe("ошибка 502");

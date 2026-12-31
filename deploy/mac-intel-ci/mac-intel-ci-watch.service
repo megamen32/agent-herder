@@ -1,0 +1,9 @@
+[Unit]
+Description=Keep the Intel Mac offer of agent-herder's Mac checks in step with that Mac
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/lib/mac-intel-ci/watch.py
+TimeoutStartSec=150
+Nice=10
+IOSchedulingClass=idle

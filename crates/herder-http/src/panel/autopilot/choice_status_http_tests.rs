@@ -144,7 +144,7 @@ async fn selected_modern_choice_status_is_exact_and_read_only() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
-        axum::serve(listener, crate::panel::routes(panel, None, false, false))
+        axum::serve(listener, crate::panel::routes(panel, None, false, false, false))
             .await
             .unwrap()
     });

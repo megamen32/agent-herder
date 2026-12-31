@@ -248,6 +248,7 @@ fn mcp_rows(mcp: &Value, config: &Value, place: &Place) -> Vec<Extension> {
                 }),
                 source: row.and_then(|row| row.source).map(str::to_owned),
                 description: None,
+                project: None,
             }
         })
         .collect()
@@ -257,7 +258,7 @@ fn skill_rows(skills: &Value, place: &Place, permissions: &SkillPermissions) -> 
     let rows = skills["data"].as_array().into_iter().flatten();
     rows.filter_map(|row| {
         let name = row["id"].as_str().or_else(|| row["name"].as_str())?;
-        let path = row["path"].as_str();
+        let path = row["path"].as_str().or_else(|| row["location"].as_str());
         Some(Extension {
             kind: ExtensionKind::Skill,
             name: name.to_owned(),
@@ -277,11 +278,13 @@ fn skill_rows(skills: &Value, place: &Place, permissions: &SkillPermissions) -> 
             target: None,
             source: path.map(str::to_owned),
             description: row["description"].as_str().map(clipped),
+            project: None,
         })
     })
     .collect()
 }
 
+#[derive(Clone)]
 pub(super) struct Config {
     pub(super) value: Value,
     permissions: SkillPermissions,
@@ -405,7 +408,8 @@ pub(super) async fn skill_inventory(
         mcp: None,
         skills: Some(get(peer, "/api/skill", project).await?),
     };
-    Ok(rows(&now, &config.value, &config.permissions, project))
+    let rows = rows(&now, &config.value, &config.permissions, project);
+    Ok(super::skill_scope::annotate(config, rows).await)
 }
 
 /// Reads OpenCode's own view. Asking for a project opens it in OpenCode, exactly as
@@ -430,7 +434,13 @@ pub async fn list(
             now.skills = Some(get(peer, "/api/skill", project).await?);
         }
         if read == SETTLE_READS || settled(&previous, &now, &config.value, project) {
-            return Ok(rows(&now, &config.value, &config.permissions, project));
+            let rows = rows(&now, &config.value, &config.permissions, project);
+            if kinds.contains(&ExtensionKind::Skill)
+                && super::extension_set::same_host(peer.endpoint())
+            {
+                return Ok(super::skill_scope::annotate(&config, rows).await);
+            }
+            return Ok(rows);
         }
         previous = now;
         read += 1;

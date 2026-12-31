@@ -43,4 +43,8 @@ def test_every_lane_leaves_its_mark_and_asks_for_it():
 
 
 def test_the_fast_tier_runs_on_a_batch_too():
-    assert re.search(r"^    if: (.+)$", job(FLOW, "rust-fast"), re.M)[1] == "github.event_name == 'pull_request'"
+    condition = re.search(r"^    if: (.+)$", job(FLOW, "rust-fast"), re.M)[1]
+    assert condition == ("${{ github.event_name == 'pull_request' && !cancelled() && needs.scope.result != 'skipped'"
+                         " && needs.scope.outputs.docs-only != 'true' }}")
+    # A batch carries `full-ci`: its paths are never classified, so it can never count as documentation only.
+    assert job(FLOW, "scope").count("if: \"!contains(github.event.pull_request.labels.*.name, 'full-ci')\"") == 2
