@@ -1,4 +1,6 @@
 use super::*;
+use herder::application::session_search_budget::{self, SearchBudget};
+use std::time::{Duration, Instant};
 
 /// Parent composition calls this before its other request handlers. `None`
 /// means this facade does not own the request, never an authorization failure.
@@ -111,8 +113,8 @@ pub(in super::super) fn native_search(
     request: &catalog::Request,
     policy: &OwnerPolicy,
     workspace: &std::path::Path,
-    read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
-    metadata: impl Fn(&SessionAddress) -> Result<Value, ReadError>,
+    read: impl Fn(&SessionAddress, Option<&SearchBudget>) -> Result<(Vec<u8>, &'static str), ReadError>,
+    metadata: impl Fn(&SessionAddress, Option<&SearchBudget>) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
     use herder::search::deadline;
     if !matches!(request, catalog::Request::Search(_)) {
@@ -127,13 +129,20 @@ pub(in super::super) fn native_search(
         workspace,
         &|method, params| {
             deadline::checkpoint().map_err(|code| ReadError(code.into()))?;
+            let caller = session_search_budget::current();
             if method == "listSessions" {
+                // All per-thread reads share one slice. Leave time for FTS and
+                // the final authorization pass, even if a controller stalls.
+                let budget = caller.as_ref().map(|b| b.capped_at(Instant::now() + Duration::from_secs(8)));
                 let corpus = registered_corpus(identity, policy, &policy.instance)
                     .map_err(|code| ReadError(code.into()))?;
                 let mut rows = Vec::new();
                 let mut unavailable = None;
                 for (session, address) in corpus.sessions {
                     deadline::checkpoint().map_err(|code| ReadError(code.into()))?;
+                    if budget.as_ref().is_some_and(|b| b.remaining().is_none()) {
+                        break;
+                    }
                     if authorize(identity, policy, &policy.instance, &session)
                         .ok()
                         .as_ref()
@@ -142,7 +151,7 @@ pub(in super::super) fn native_search(
                         continue;
                     }
                     // Missing observations already make search coverage partial.
-                    let row = match metadata(&address) {
+                    let row = match metadata(&address, budget.as_ref()) {
                         Ok(row) => row,
                         Err(error) => {
                             unavailable = Some(error);
@@ -154,7 +163,10 @@ pub(in super::super) fn native_search(
                     }
                     rows.push(row);
                 }
-                if rows.is_empty() && let Some(error) = unavailable {
+                if rows.is_empty()
+                    && budget.as_ref().is_none_or(|b| b.remaining().is_some())
+                    && let Some(error) = unavailable
+                {
                     return Err(error);
                 }
                 return Ok(json!(rows));
@@ -162,10 +174,11 @@ pub(in super::super) fn native_search(
             let id = params["id"]
                 .as_str()
                 .ok_or_else(|| ReadError("missing native id".into()))?;
+            let budget = caller.as_ref().map(|b| b.capped_at(Instant::now() + REFRESH_TIME));
             let (bytes, format) = read(&SessionAddress {
                 instance: policy.instance.clone(),
                 native_session_id: id.into(),
-            })?;
+            }, budget.as_ref())?;
             deadline::checkpoint().map_err(|code| ReadError(code.into()))?;
             Ok(
                 json!({"bytes_base64":STANDARD.encode(bytes),"complete":true,"timestampCoverage":"native",

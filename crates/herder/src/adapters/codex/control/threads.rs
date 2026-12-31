@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 use std::{
     sync::TryLockError,
-    time::{Duration, Instant},
 };
 
 use crate::adapters::codex::connection::RpcError;
@@ -225,41 +224,51 @@ impl CodexControl {
         target: &SessionAddress,
         include_turns: bool,
     ) -> Result<Value, crate::domain::adapter::ReadError> {
+        self.read_thread_snapshot_in(target, include_turns, None)
+    }
+
+    pub fn read_search_thread(
+        &self,
+        target: &SessionAddress,
+        budget: Option<&crate::application::session_search_budget::SearchBudget>,
+    ) -> Result<Value, crate::domain::adapter::ReadError> {
+        self.read_thread_snapshot_in(target, false, budget)
+    }
+
+    fn read_thread_snapshot_in(
+        &self,
+        target: &SessionAddress,
+        include_turns: bool,
+        budget: Option<&crate::application::session_search_budget::SearchBudget>,
+    ) -> Result<Value, crate::domain::adapter::ReadError> {
         use crate::domain::adapter::ReadError;
         if target.instance != self.instance || target.native_session_id.is_empty() {
             return Err(ReadError("wrong Codex instance or empty thread".into()));
         }
-        let cutoff = crate::search::deadline::current();
-        let mut state = if let Some(deadline) = cutoff {
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(ReadError("Codex session search deadline elapsed".into()));
-                }
+        let current = crate::application::session_search_budget::current();
+        let budget = budget.or(current.as_ref());
+        let mut state = match budget {
+            None => self.state.lock()
+                .map_err(|_| ReadError("Codex control lock poisoned".into()))?,
+            Some(budget) => loop {
+                let left = budget.remaining()
+                    .ok_or_else(|| ReadError("session search stopped".into()))?;
                 match self.state.try_lock() {
                     Ok(state) => break state,
-                    Err(TryLockError::WouldBlock) => {
-                        std::thread::sleep(left.min(Duration::from_millis(5)));
-                    }
-                    Err(error) => return Err(ReadError(lock_reason(error).into())),
+                    Err(TryLockError::Poisoned(_)) => return Err(ReadError("Codex control lock poisoned".into())),
+                    Err(TryLockError::WouldBlock) => std::thread::sleep(left.min(std::time::Duration::from_millis(5))),
                 }
-            }
-        } else {
-            self.state.lock().map_err(|_| ReadError("Codex control lock poisoned".into()))?
+            },
         };
-        let params = json!({"threadId": target.native_session_id, "includeTurns": include_turns});
-        let response = match cutoff {
-            Some(deadline) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(ReadError("Codex session search deadline elapsed".into()));
-                }
-                let rpc_deadline = now.checked_add(self.timeout).map_or(deadline, |end| end.min(deadline));
-                state.connection.request_before("thread/read", params, rpc_deadline)
-            }
-            None => state.connection.request("thread/read", params, self.timeout),
-        }
-        .map_err(|e| ReadError(e.to_string()))?;
+        let response = state
+            .connection
+            .request_with_search_budget(
+                "thread/read",
+                json!({"threadId": target.native_session_id, "includeTurns": include_turns}),
+                self.timeout,
+                budget,
+            )
+            .map_err(|e| ReadError(e.to_string()))?;
         let thread = response
             .get("thread")
             .filter(|t| {

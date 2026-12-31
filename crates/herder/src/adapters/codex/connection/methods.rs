@@ -154,22 +154,28 @@ impl CodexConnection {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, RpcError> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .unwrap_or_else(Instant::now);
-        self.request_before(method, params, deadline)
+        self.request_with_search_budget(method, params, timeout, None)
     }
 
-    pub(in crate::adapters::codex) fn request_before(
+    pub(in crate::adapters::codex) fn request_with_search_budget(
         &mut self,
         method: &str,
         params: Value,
-        deadline: Instant,
+        timeout: Duration,
+        budget: Option<&crate::application::session_search_budget::SearchBudget>,
     ) -> Result<Value, RpcError> {
+        let request_id = self.next_request_id;
+        let timeout = match budget {
+            None => timeout,
+            Some(budget) => timeout.min(budget.remaining().ok_or(RpcError::Timeout { request_id })?),
+        };
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
+
         if self.child.try_wait().map_err(RpcError::Process)?.is_some() {
             return Err(RpcError::NotRunning);
         }
-        let request_id = self.next_request_id;
         self.next_request_id = self
             .next_request_id
             .checked_add(1)
@@ -180,16 +186,33 @@ impl CodexConnection {
             "params": params,
         }))
         .map_err(RpcError::Encode)?;
-        self.send(request, Some(deadline), |source| RpcError::Write {
+        // A metadata request is small and local. Bound even time spent
+        // waiting for its pipe/WebSocket write; never spend the search budget
+        // just trying to send it. Ordinary RPC writes keep their old budget.
+        let send_deadline = if budget.is_some() {
+            deadline.min(Instant::now() + Duration::from_secs(1))
+        } else {
+            deadline
+        };
+        self.send(request, Some(send_deadline), |source| RpcError::Write {
             request_id,
             source,
         })?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if remaining.is_zero() || budget.is_some_and(|budget| budget.remaining().is_none()) {
                 return Err(RpcError::Timeout { request_id });
             }
-            match classify_rpc_completion(request_id, self.incoming.recv_timeout(remaining)) {
+            let wait = if budget.is_some() {
+                remaining.min(Duration::from_millis(25))
+            } else {
+                remaining
+            };
+            let response = self.incoming.recv_timeout(wait);
+            if budget.is_some() && matches!(response, Err(RecvTimeoutError::Timeout)) {
+                continue;
+            }
+            match classify_rpc_completion(request_id, response) {
                 RpcDecision::Complete(result) => return result,
                 RpcDecision::TransportLost(error) => {
                     self.outgoing.take();
