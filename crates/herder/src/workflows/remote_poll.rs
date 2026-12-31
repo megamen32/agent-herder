@@ -161,12 +161,16 @@ fn remote_answer_bound(
     {
         return Ok(None);
     }
-    // OpenCode's message view exports the native finish reason and the
-    // parent prompt, not the browser endTurn flag or an index marker.
-    let linked_stop = observed_prompt.is_some_and(|prompt| {
-        message["phase"] == "stop" && message["nativeParentMessageId"] == prompt
+    // OpenCode's message view exports the native finish reason, not the
+    // browser endTurn flag. Require a matching parent or a finished legacy
+    // row in the already-validated prompt window of an idle session.
+    let opencode_stop = observed_prompt.is_some_and(|prompt| {
+        message["phase"] == "stop" && (message["nativeParentMessageId"] == prompt
+            || message["nativeParentMessageId"].is_null() && state == "idle"
+                && message["created"].as_u64().zip(message["completed"].as_u64())
+                    .is_some_and(|(created, completed)| completed >= created))
     });
-    let reply_ended = linked_stop || message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
+    let reply_ended = opencode_stop || message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
         || message["id"].as_str().is_some_and(|id| {
             messages["page"]["ended_message_ids"].as_array().is_some_and(|ids| ids.iter().any(|ended| ended == id))
         });
@@ -585,6 +589,11 @@ mod observed_prompt_tests {
         assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None));
         partial["page"]["messages"][3]["nativeParentMessageId"] = json!("observed");
         assert_eq!(remote_observed_answer(&status,&partial,None,"observed").unwrap().unwrap().message_id, "right");
+        partial["page"]["messages"][3]["nativeParentMessageId"] = Value::Null;
+        partial["page"]["messages"][3]["created"] = json!(1000);
+        partial["page"]["messages"][3]["completed"] = json!(1100);
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed").unwrap().unwrap().message_id, "right");
+        assert_eq!(remote_observed_answer(&json!({"status":"running"}),&partial,None,"observed"),Ok(None));
         let mut duplicate = page.clone();
         duplicate["page"]["messages"][4]["id"]=json!("observed");
         assert_eq!(remote_observed_answer(&status,&duplicate,None,"observed"),Ok(None));

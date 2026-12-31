@@ -404,10 +404,19 @@ impl WorkflowApplication {
         let Some(port) = port.filter(|_| !evidence["anchor"].is_null()) else { return; };
         let value = read_page(port, identity, session, readback_deadline.or_else(||
             wall_deadline(call, expected["started_at"].as_u64().unwrap_or(now)))).await;
-        let Some(observation) = reconcile(evidence, &value, unix_ms()) else { return; };
+        let read_at = unix_ms();
+        let observation = reconcile(evidence, &value, read_at);
         let _ = self.jobs.update(id, |job| {
             if !current(job) { return; }
             let dispatch = &mut job.result.as_mut().expect("active ask has result")["dispatch"][&call.key];
+            let Some(observation) = &observation else {
+                // Place the pause after the read, so a failed slow read does
+                // not consume its own backoff and immediately hit disk again.
+                let pause = dispatch["ask_observation_pause_ms"].as_u64().unwrap_or(REMOTE_POLL_MS);
+                let next = read_at.saturating_add(pause);
+                dispatch["ask_observation_retry_at"] = json!(readback_deadline.map_or(next, |end| end.min(next)));
+                return;
+            };
             dispatch["observed_delivery"] = observation.clone();
             // Open only the read path. The native receipt remains null.
             dispatch["awaiting_receipt"] = json!(false);
