@@ -38,10 +38,11 @@ const readableForeignDraft = editor => {
 };
 
 // Text herder itself left in the box: the prompt it is about to send, or the text its last attempt typed.
-// Editors reshape whitespace, so only the words are compared.
+// Editors reshape whitespace, so only the words are compared. The same text several times over is herder's too: one paste
+// can run twice (live 30.12).
 const ownLeftover = (raw, known) => {
   const words = value => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
-  return words(raw) !== '' && known.some(text => words(text) === words(raw));
+  return words(raw) !== '' && known.some(text => words(text) !== '' && words(raw).split(words(text)).every(rest => rest.trim() === ''));
 };
 
 async function useForeignDraft(request, {exact, surface, sameAccount}) {

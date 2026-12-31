@@ -110,6 +110,7 @@ pub(super) enum MessageWire {
         time: AssistantTimeWire,
         #[serde(default)]
         content: Vec<AssistantContentWire>,
+        model: Option<SessionModelWire>,
         finish: Option<String>,
         error: Option<serde_json::Value>,
     },

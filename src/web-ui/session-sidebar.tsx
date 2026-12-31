@@ -12,6 +12,7 @@ import {sessionDetailsErrorText} from './session-error-text.js';
 import type {ViewCacheSettings} from './fleet/view-cache.js';
 import {dotDisplayActivity, dotDisplayLabel} from './fleet/RemoteSessionView.js';
 import {SessionWorkTarget, type WorkTargetHost} from './session-work-target.js';
+import {accountMail, useAccountNames} from './codex-quota-settings.js';
 import {cleanSessionTitle, statusLabel, statusClass, formatLoadTiming} from './session-activity-panel.js';
 import type {PanelLayout} from './ui-layout.js';
 import type {MeshAddress} from '../mesh/protocol.js';
@@ -118,7 +119,8 @@ export function SessionSidebarRow({session, title, selected, pinned, canPin, sta
   const machine = machineName(session.hostId, session.hostLabel);
   // Время в строке: три сессии с одинаковым названием без времени неразличимы.
   const when = relativeTimeRu(session.lastActivity);
-  const subtitle = `${context.harness} · ${machine}${when ? ` · ${when}` : ''}`;
+  const accounts = useAccountNames(), mail = accountMail(accounts, session.accountId);
+  const subtitle = `${context.harness}${session.account ? ` · ${session.account}` : ''} · ${machine}${when ? ` · ${when}` : ''}`;
   const state = chatRowState({statusClass: displayClass, status: displayedStatus, needsPermission: session.needsPermission === true});
   const show = () => {
     if (!window.matchMedia('(hover: hover) and (min-width: 901px)').matches) return;
@@ -154,7 +156,7 @@ export function SessionSidebarRow({session, title, selected, pinned, canPin, sta
     </button>
     {anchor && createPortal(<div ref={tooltip} id={id} role="tooltip" className="session-context-tooltip" style={position}>
       <strong>{title}</strong><dl>
-        <dt>Среда</dt><dd>{context.harness}</dd><dt>Машина</dt><dd>{machine}</dd>
+        <dt>Среда</dt><dd>{context.harness}</dd>{session.account && <><dt>Аккаунт</dt><dd>{session.account}{mail ? <><br/>{mail}</> : null}</dd></>}<dt>Машина</dt><dd>{machine}</dd>
         {context.currentCwd ? <><dt>Папка</dt><dd>{context.currentCwd}</dd></> : <><dt>Папка</dt><dd>Не подтверждена</dd></>}
         {context.launchCwd && context.launchCwd !== context.currentCwd && <><dt>Папка запуска</dt><dd>{context.launchCwd}</dd></>}
         <dt>Модель</dt><dd>{context.model}</dd><dt>Состояние</dt><dd>{context.status}</dd><dt>Обновлено</dt><dd>{context.updated}</dd>
@@ -169,12 +171,20 @@ export function EmptyChatActions({ onCreate, onShowAll, filtered }: { onCreate: 
   return <div className="empty-chat-actions"><button type="button" className="btn" onClick={onCreate}>Новый чат</button>{filtered && <button type="button" className="btn" onClick={onShowAll}>Показать все чаты</button>}</div>;
 }
 
-/** A chat that did not open: one message, what to do, the raw answer only under «Подробности». */
+/** A chat that did not open: one plain message, with backend codes kept out of the busy state. */
 export function ChatOpenProblem({error, onRetry}: {error: string; onRetry?: () => void}) {
   const text = sessionDetailsErrorText(error);
+  const busy = /^node_busy\b/.test(error);
   return <div className="chat-open-problem notice wait" role="alert"><strong>{text?.reason}</strong><span>{text?.hint}</span>
     {onRetry && <button type="button" className="btn" onClick={onRetry}>Повторить</button>}
-    <details><summary>Подробности</summary><code>{error}</code></details></div>;
+    {!busy && <details><summary>Подробности</summary><code>{error}</code></details>}</div>;
+}
+
+/** After some seconds the wait gets a reason, so that the page does not look frozen. */
+function ListOnItsWay() {
+  const [slow, setSlow] = React.useState(false);
+  React.useEffect(() => { const timer = window.setTimeout(() => setSlow(true), 6000); return () => window.clearTimeout(timer); }, []);
+  return <>Загружаю чаты…<br/><span className="hint">{slow ? "Агенты отвечают медленно: так бывает пару минут после перезапуска пастуха. Список появится сам." : "Новый чат можно начать уже сейчас."}</span></>;
 }
 
 /** The start page: nobody chose a chat yet, so none is opened. */
@@ -193,7 +203,7 @@ export function ChatWelcome({entries, total, filtered, onCreate, onShowAll, onOp
         const state = chatRowState({statusClass: statusClass(session.status), status: session.status, needsPermission: session.needsPermission === true});
         return <li key={draftKey(keyOf(session), session.hostId)}><button type="button" className="chat-welcome-open" onClick={() => onOpen(keyOf(session), session)}>
           <span className="row-top"><strong>{name}</strong>{state && <span className={`state ${state.tone}`}>{state.word}</span>}</span>
-          <span className="row-sub">{[harnessLabel(session.harness), machineName(session.hostId, session.hostLabel), relativeTimeRu(session.lastActivity)].filter(Boolean).join(" · ")}</span>
+          <span className="row-sub">{[harnessLabel(session.harness), session.account, machineName(session.hostId, session.hostLabel), relativeTimeRu(session.lastActivity)].filter(Boolean).join(" · ")}</span>
         </button></li>;
       })}</ul></section>}
   </div>;
@@ -280,7 +290,7 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
         </div>;
       })}
       {more&&<button type="button" className="btn chat-list-more" onClick={showMore}>{more}</button>}
-      {!entries.length && <div className="empty-list" role="status">{error || (pending || total!==0 ? <>Загружаю чаты…<br/><span className="hint">Новый чат можно начать уже сейчас.</span></> : settings.startedBy==="mine" ? "Ваших чатов здесь нет" : "Чатов пока нет")}</div>}
+      {!entries.length && <div className="empty-list" role="status">{error || (pending || total!==0 ? <ListOnItsWay/> : settings.startedBy==="mine" ? "Ваших чатов здесь нет" : "Чатов пока нет")}</div>}
       {!pending && settings.startedBy==="mine" && <p className="hint chat-list-hidden">Чаты, которые запустили сами агенты, скрыты. <button type="button" className="chat-filter-reset" onClick={()=>onSettingsChange({startedBy:""})}>Показать</button></p>}
     </div>
     {!pending && !loading && !error && !entries.length && <div className="empty-chat-mobile-actions"><EmptyChatActions filtered={labels.length>0 || scope!=="all"} onCreate={onCreate} onShowAll={clear}/></div>}
@@ -325,9 +335,9 @@ function ActiveChatHeading({session, loading, onAgent}: {session: SessionListSes
   const name = chatListTitle({...session, title: cleanSessionTitle(session.title) || session.title});
   const word = dotDisplayLabel(session) ?? statusLabel(session.status);
   const tone = chatRowState({statusClass: statusClass(dotDisplayActivity(session) ?? session.status), status: session.status, needsPermission: session.needsPermission === true})?.tone;
-  const machine = machineName(session.hostId, session.hostLabel);
+  const machine = machineName(session.hostId, session.hostLabel), mail = accountMail(useAccountNames(), session.accountId);
   return <><h2 title={`${name}\n${chatHeadLine({state: word, agent: session.harness, machine})}`}>{name}{loading && <span className="inline-loading-dot chat-loading-dot" role="status" aria-label="Загружаю чат" />}</h2>
-    <small className="chat-session-state"><span className={tone ? `state ${tone}` : "chat-state-word"}>{word}</span><span aria-hidden="true"> · </span><button type="button" className="chat-harness-link" title={`Показать только чаты среды ${harnessLabel(session.harness)}`} onClick={onAgent}>{harnessLabel(session.harness)}</button><span aria-hidden="true"> · </span><span>{machine}</span></small></>;
+    <small className="chat-session-state"><span className={tone ? `state ${tone}` : "chat-state-word"}>{word}</span><span aria-hidden="true"> · </span><button type="button" className="chat-harness-link" title={`Показать только чаты среды ${harnessLabel(session.harness)}`} onClick={onAgent}>{harnessLabel(session.harness)}</button>{session.account && <><span aria-hidden="true"> · </span><span title={mail}>{session.account}</span></>}<span aria-hidden="true"> · </span><span>{machine}</span></small></>;
 }
 
 export function ChatHeader({data}: {data: ChatHeaderData}) {
