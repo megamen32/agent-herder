@@ -154,10 +154,9 @@ pub fn step(task: Option<&Task>, letters: &Channel, given: &Given<'_>, now_ms: i
     match task.goal.state {
         GoalState::Done => Step::Done { pr: pr(&said), note: said },
         GoalState::Blocked | GoalState::Cancelled => back(format!("{member} could not do it: {said}")),
-        GoalState::Open if answered.is_none() => {
-            let minutes = given.take_ms / 60_000;
-            if now_ms - given.given_ms >= given.take_ms { back(format!("{member} did not take it within {minutes} minutes.")) } else { Step::Wait }
-        }
+        // An assignee plus an open state is already a take. The hand-out writes
+        // exactly that pair before sending the letter, so a missing reply must
+        // not release the item to a second worker at the take deadline.
         GoalState::Open | GoalState::Active => {
             let last = (now_ms - quiet_for(task, now_ms)).max(answered.unwrap_or(i64::MIN)).max(given.given_ms);
             if now_ms - last < given.quiet_ms {
