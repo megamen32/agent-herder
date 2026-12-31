@@ -48,7 +48,7 @@ try {
         if(quick)quickReads++;else {fullReads++;if(holdFull){heldReads++;enteredHistory();await held;return route.fulfill({status:503,json:{error:'fixture full history refused'}}).catch(()=>{});}}
         return route.fulfill({json:{session:{...session,messageCount:newest},messages:quick?messages().slice(-12):messages(),history:{source:'native',complete:!quick}}}).catch(()=>{});
       }
-      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:1,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     const cacheKey=JSON.stringify([scope,hostId,harness,id]);
     const cached=async n=>historyPage.waitForFunction(async({cacheKey,n})=>{
@@ -109,7 +109,7 @@ try {
       if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
       if(url.pathname.endsWith('/inspect'))return route.fulfill({status:503,json:{error:'fixture unavailable'}});
       if(url.pathname==='/api/session-target')return route.fulfill({json:{sessionId:id,harness,hostId,cwd:session.cwd,previous:{hostId,cwd:session.cwd},state:'unchanged'}});
-      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await convertPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
     const header=convertPage.locator('.chat-header');
@@ -148,7 +148,7 @@ try {
       }
       if(url.pathname.endsWith('/inspect'))return route.fulfill({json:{model:{native:'fixture-model'},lastAction:{label:'Synthetic diagnostic'},files:[],worktreeFiles:[],subagents:{count:0,items:[]},history:{source:'fixture',complete:true}}});
       if(url.pathname==='/api/session-target')return route.fulfill({json:{sessionId:id,harness,hostId,cwd:session.cwd,previous:{hostId,cwd:session.cwd},state:'unchanged'}});
-      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await miniPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
     const header=miniPage.locator('.chat-header');
@@ -202,7 +202,7 @@ try {
       if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
       if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
       if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
-      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await queuePage.goto(origin+'/#/session/'+encodeURIComponent(key));
     await queuePage.waitForFunction(({hostId,harness,id})=>{
@@ -267,7 +267,7 @@ try {
         return route.fulfill({status:503,json:{ok:false,error:'owner_capability_unavailable'}});
       }
       if(method!=='GET')return route.abort();
-      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[],records:[]}});
+      return route.fulfill({json:{sessions:[],total:0,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[],records:[]}});
     });
     await settingsPage.goto(origin+'/?page=settings');
     await settingsPage.locator('[role=tabpanel] > details > summary').click();
@@ -305,7 +305,7 @@ try {
         return route.fulfill({json:{available:false,supportedHarnesses:[],operations:[],settings:{enabled:false,harnesses:['zcode'],idleSeconds:45,maxAgeSeconds:300,minContextPercent:35,minHumanMessages:5,maxPerHour:6}}});
       }
       if(route.request().method()!=='GET')return route.abort();
-      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[],total:0,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await recoveryPage.goto(origin+'/?page=autocontinue');
     await recoveryPage.getByRole('heading',{name:'Восстановление сессий'}).waitFor();
@@ -347,7 +347,7 @@ try {
       }
       if(method==='GET'&&url.pathname.startsWith('/api/session-autostart/harnesses/'))return route.fulfill({json:{harness:url.pathname.split('/').at(-1),enabled:true,source:'global'}});
       if(method!=='GET')return route.abort();
-      return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[],total:0,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await automationPage.goto(origin+'/?page=autopilot');
     const toggle=automationPage.getByRole('switch',{name:'Общий автопилот',exact:true});
@@ -417,7 +417,7 @@ try {
         return route.fulfill({json:{session:target,messages:[],history:{complete:true}}});
       }
       if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
-      return route.fulfill({json:{sessions:[a,b],total:2,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[a,b],total:2,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await scopedPage.goto(origin+'/#/session/'+encodeURIComponent(targetKey(a)));
     await scopedPage.getByText('Scope A',{exact:true}).first().waitFor();
@@ -490,7 +490,7 @@ try {
         if (url.origin !== origin || route.request().method() !== 'GET') return route.abort();
         if (url.pathname === '/') return route.fulfill({ contentType:'text/html', body:await fs.readFile(path.join(root,'index.html')) });
         if (url.pathname.startsWith('/assets/')) return route.fulfill({ path:path.join(root,url.pathname) });
-        return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+        return route.fulfill({json:{sessions:[],total:0,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
       await page.goto(origin+'/#/session/'+encodeURIComponent(key));
       const button = page.getByRole('button',{name:'Панель чата'});
@@ -587,7 +587,7 @@ try {
         if(url.searchParams.get('runtimeHostId')===hostB){seenHostB();await heldHostB;return route.fulfill({json:{session:{...session,hostId:hostB,title:'Same native ID host B'},messages:[]}});}
         return route.fulfill({json:{session,messages:[]}});
       }
-      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await page.goto(origin+'/#/session/'+encodeURIComponent(key));
     await page.getByRole('button',{name:'Панель чата'}).click();
@@ -716,7 +716,7 @@ try {
         if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
         if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
         if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
-        return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+        return route.fulfill({json:{sessions:[session],total:1,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
       await cancelPage.goto(origin+'/#/session/'+encodeURIComponent(sessionKey));
       const row=cancelPage.locator('.composer-queue-item').filter({hasText:text});
@@ -780,7 +780,7 @@ try {
       if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
       if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
       if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
-      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:0,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await refusedPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id));
     const composer=refusedPage.locator('form.composer textarea').first();
