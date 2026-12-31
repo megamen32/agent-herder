@@ -159,7 +159,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_post",
         tool: "mailbox_post",
         action: None,
-        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Answer a letter: replyTo its number, or no call at all: a line `Answer <topic>#<number>: …` as the last words of your turn. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes lists members herder will try to wake; delivery is not confirmed. asleep lists those it cannot wake and why.",
+        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Answer a letter: replyTo its number, or no call at all: a line `Answer <topic>#<number>: …` as the last words of your turn. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes lists members herder will try to wake; delivery is not confirmed. asleep lists those it cannot wake and why. With bans in your project (pass cwd), a letter to a banned or unknown account or model is held; ownerSaid carries the owner's word and lets it go.",
         read_only: false,
     },
     Flat {
@@ -187,7 +187,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_set",
         tool: "goal_set",
         action: None,
-        description: "Personal: new text adds a goal; goalId selects one to update or close. Updates only supplied fields; todos replaces the list. Shared: use id; file with state open and a one-line Russian title (80 chars max). Take with state active, finish with state done and proof in note. Use due for later, follow:true for a wake on close. See skill://via-herder/SKILL.md and docs/goal-tree.md.",
+        description: "Personal: new text adds a goal; goalId selects one to update or close. Updates only supplied fields; todos replaces the list. Shared: use id; file with state open and a one-line Russian title (80 chars max). Take with state active, finish with state done and proof in note. Use due for later, follow:true for a wake on close. An assignee your project bans is not filed until ownerSaid carries the owner's word. See skill://via-herder/SKILL.md and docs/goal-tree.md.",
         read_only: false,
     },
     Flat {

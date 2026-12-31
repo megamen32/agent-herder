@@ -42,6 +42,7 @@ pub mod adapters {
     pub mod quota_envelope;
     pub mod plan_pool;
     pub mod quota_providers;
+    pub mod session_record;
     pub mod skill_review;
     #[cfg(unix)]
     pub mod worker_accounts;
@@ -76,6 +77,7 @@ pub mod adapters {
         #[cfg(target_os = "linux")]
         pub mod isolated_worker;
         pub mod read;
+        pub(crate) mod rollout_watch;
     }
     pub mod harness_files;
     pub mod opencode {
