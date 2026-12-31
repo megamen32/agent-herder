@@ -35,7 +35,7 @@ pub(super) fn note(source: &str, why: Option<&str>) {
     static LAST: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(line) = news(source, last.get(source).map(String::as_str), why) {
-        eprintln!("{line}");
+        herder::qlog!("{line}");
     }
     match why {
         Some(why) => last.insert(source.into(), why.into()),
