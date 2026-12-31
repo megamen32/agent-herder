@@ -110,10 +110,24 @@ def queue_mode(repo):
     try:
         value = json.loads(command("gh", "api", f"repos/{repo}/actions/variables/INTEGRATION_CI")[1])["value"]
     except CommandError as error:
-        if "(HTTP 404)" in str(error):
-            return "off"
+        if "(HTTP 404)" not in str(error):
+            raise
+        value = None
+    if value == "off":
+        return "off"
+    if value not in (None, "merge", "check"):
+        raise CommandError("INTEGRATION_CI must be merge, check, or off")
+    try:
+        workflow = json.loads(command("gh", "api", f"repos/{repo}/actions/workflows/{WORKFLOW}")[1])
+    except CommandError as error:
+        if "(HTTP 404)" in str(error) and value is None:
+            return "off"  # No integration wrapper yet: keep that repository's existing checks.
         raise
-    return value if value in ("merge", "check") else "off"
+    if workflow.get("state") != "active":
+        raise CommandError(f"{WORKFLOW} is not active in {repo}; no ref changed")
+    # The wrapper, not an opt-in variable, connects a repository. BezHands
+    # must only be checked: its coordinator merges release sets.
+    return "check" if repo.rsplit("/", 1)[-1] == "bezhands" else value or "merge"
 
 
 class GitHub:
@@ -139,7 +153,13 @@ class GitHub:
         rows = self.git("ls-remote", "--heads", "origin", *(f"refs/heads/{n}" for n in names))[1]
         return {ref.removeprefix("refs/heads/"): sha for sha, ref in map(str.split, rows.splitlines())}
 
+    def ensure_integration_unreserved(self):
+        owner = self.repo.split("/", 1)[0]
+        if self.api(f"pulls?state=open&head={owner}:integration&per_page=1"):
+            raise CommandError("integration is the head of an open PR; leave it untouched")
+
     def snapshot(self):
+        self.ensure_integration_unreserved()
         refs = self.refs("main", "integration")
         self.git("fetch", "--quiet", "--no-tags", "--filter=blob:none", "origin", *refs.values())
         base, tip = refs["main"], refs.get("integration", "")
@@ -199,6 +219,8 @@ class GitHub:
                 raise
 
     def push(self, sha, branch, expected):
+        if branch == "integration":
+            self.ensure_integration_unreserved()
         ref = f"refs/heads/{branch}"
         if self.refs(branch).get(branch, "") == sha:
             return True

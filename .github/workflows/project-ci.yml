@@ -38,7 +38,7 @@ jobs:
     if: >-
       !github.event.pull_request.draft &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository ||
-      (vars.INTEGRATION_CI != 'merge' && vars.INTEGRATION_CI != 'check')) && (!contains(inputs.runner, 'self-hosted') ||
+      vars.INTEGRATION_CI == 'off') && (!contains(inputs.runner, 'self-hosted') ||
       github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ fromJSON(inputs.runner) }}
     timeout-minutes: ${{ inputs.minutes }}

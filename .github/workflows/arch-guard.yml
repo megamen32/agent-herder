@@ -12,7 +12,7 @@ concurrency:
 jobs:
   arch-guard:
     # A draft is only compiled (fleet-session.yml); this begins when it is marked ready, or with the label full-ci.
-    if: ((github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci'))) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || (vars.INTEGRATION_CI != 'merge' && vars.INTEGRATION_CI != 'check'))
+    if: ((github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci'))) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')
     name: Architecture guard
     runs-on: ubuntu-latest
     steps:

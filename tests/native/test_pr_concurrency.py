@@ -63,6 +63,5 @@ def test_integration_mode_allocates_no_runner_for_an_own_pr():
                 continue
             condition = re.search(r"^    if: (.+)$", job, re.M)[1]
             assert ("github.event.pull_request.head.repo.full_name != github.repository" in condition
-                    and "vars.INTEGRATION_CI != 'merge'" in condition
-                    and "vars.INTEGRATION_CI != 'check'" in condition
+                    and "vars.INTEGRATION_CI == 'off'" in condition
                     or condition.startswith(("inputs.integration", "github.event_name == 'push' &&"))), (path.name, condition)

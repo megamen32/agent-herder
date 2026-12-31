@@ -1,7 +1,7 @@
 // Merges the owner's finished pull requests by itself: no model looks, merges or decides. What stands
 // in the way (conflict, red check, unanswered P0/P1 review) becomes an item for the cheap models of
 // the topic `ci-repair` (worker-models.json). It never rolls anything out.
-// Opted-in repositories send ready heads to the standing integration CI lane; no individual run is required.
+// Repositories with an integration wrapper send ready heads to the standing integration CI lane; no individual run is required.
 // Save as merge-green on opencode-noticeplace-local. Needs trusted exec with a signed-in gh.
 // Off for one PR: draft, or "do not merge" in its title or a label. Off for a repository: put its full
 // name into the list `off` of the workflow state (it replaces the list below).
@@ -18,8 +18,6 @@ const quiet = 60 * minute;   // whoever opened it may be repairing it
 const stale = day;           // checks older than this are run again on top of the present base
 const old = 3 * day;         // older heads are sorted by somebody who reads them
 const perRun = 2;            // new repairs in one look
-const many = 1;              // more PRs than this waiting for a machine make a batch
-const most = 20;             // members of one batch
 
 export type Check = { name: string; app: string; state: string; run: number | null };
 export type Pull = {
@@ -196,13 +194,14 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 gh api -H 'Accept: application/vnd.github.raw+json' 'repos/megamen32/agent-herder/contents/scripts/standing-integration.py?ref=main' > "$tmp/build.py"
 python3 "$tmp/build.py" "$@"`;
-const integrationMode = `result=$(gh api "repos/$1/actions/variables/INTEGRATION_CI" --jq .value 2>&1) ||
-  case "$result" in *"(HTTP 404)"*) exit 0;; *) echo "$result" >&2; exit 1;; esac
-printf '%s\n' "$result"`;
+// A legacy batch may not have a parseable Joins line; do not squash its history.
+const legacyBatch = (p: Pull) => /^Batch of \d+ PRs\b/i.test(p.title)
+  || p.branch.startsWith("merge-batch/") || p.labels.includes("merge-batch");
+
 
 // The merge names the head that was judged. PRs built on this branch move to its base before the branch goes.
 async function merge(p: Pull, all: Pull[]) {
-  await press(p, p.joins?.length ? "merge" : "squash"); // only the history closes the members
+  await press(p, p.joins?.length || legacyBatch(p) ? "merge" : "squash"); // only the history closes the members
   const above = aboveOf(p, all);
   await shell(`repo=$1 base=$2 branch=$3; shift 3
 for number in "$@"; do gh api -X PATCH "repos/$repo/pulls/$number" -f base="$base" --silent || exit 0; done
@@ -294,15 +293,16 @@ export default async function main() {
   const admitted = new Map<string, Pull[]>();
   for (const repo of new Set(pulls.filter(p => !p.fork && owners.includes(p.author)).map(p => p.repo))) {
     await attempt(`${repo} CI mode`, async () => {
-      const mode = (await shell(integrationMode, repo)).trim();
+      const mode = (await shell(integration, "mode", repo)).trim();
       modes.set(repo, mode);
-      return mode || "legacy";
+      return mode === "off" || !mode ? "legacy" : mode;
     });
   }
   for (const p of [...pulls].sort((a, b) => a.committedMs - b.committedMs)) {
     const key = keyOf(p), mode = modes.get(p.repo);
     if (!p.fork && owners.includes(p.author) && mode === undefined) continue;
     if (mode === "check" || mode === "merge") {
+      if (legacyBatch(p)) { (waiting["legacy batch left for its owner"] ??= []).push(key); continue; }
       if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration"
         || withdrawn(p) || (mode === "merge" && off.includes(p.repo))
         || pulls.some(other => carries(other, p))) continue;

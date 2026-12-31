@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   package:
-    if: (!github.event.pull_request.draft) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || (vars.INTEGRATION_CI != 'merge' && vars.INTEGRATION_CI != 'check'))
+    if: (!github.event.pull_request.draft) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:

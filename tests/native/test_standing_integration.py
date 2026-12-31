@@ -2,6 +2,8 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
+import re
 
 spec = importlib.util.spec_from_file_location(
     "standing_integration", Path(__file__).parents[2] / "scripts/standing-integration.py")
@@ -138,6 +140,56 @@ class StandingIntegrationTest(unittest.TestCase):
         self.tick(gh, pulls(1))
         self.assertEqual(len(gh.published), 2)
         self.assertEqual(gh.statuses, {})
+
+
+    def test_connected_repo_defaults_on_and_unconnected_stays_legacy(self):
+        def github(*args, **kwargs):
+            path = args[-1]
+            if "/actions/variables/" in path:
+                raise queue.CommandError("gh api: Not Found (HTTP 404)")
+            if "unconnected" in path:
+                raise queue.CommandError("gh api: Not Found (HTTP 404)")
+            self.assertTrue(path.endswith("/actions/workflows/integration-ci.yml"))
+            return 0, '{"path":".github/workflows/integration-ci.yml","state":"active"}'
+        with patch.object(queue, "command", side_effect=github):
+            self.assertEqual(queue.queue_mode("megamen32/agent-herder"), "merge")
+            self.assertEqual(queue.queue_mode("megamen32/universal-userio"), "merge")
+            self.assertEqual(queue.queue_mode("megamen32/vpn-panel"), "merge")
+            self.assertEqual(queue.queue_mode("megamen32/bezhands"), "check")
+            self.assertEqual(queue.queue_mode("megamen32/unconnected"), "off")
+        with patch.object(queue, "command", return_value=(0, '{"value":"off"}')):
+            self.assertEqual(queue.queue_mode("megamen32/agent-herder"), "off")
+        # A stale explicit merge variable cannot grant BezHands auto-merging.
+        with patch.object(queue, "command", side_effect=[
+                (0, '{"value":"merge"}'), (0, '{"state":"active"}')]):
+            self.assertEqual(queue.queue_mode("megamen32/bezhands"), "check")
+
+    def test_existing_integration_pull_prevents_ref_replacement_even_at_main(self):
+        from unittest.mock import Mock
+        gh = object.__new__(queue.GitHub)
+        gh.repo = "megamen32/agent-herder"
+        gh.refs = Mock(return_value={"main":"same", "integration":"same"})
+        gh.api = Mock(return_value=[{"number":2182, "state":"open"}])
+        gh.git = Mock(return_value=(0, "foreign commit"))
+        with self.assertRaises(queue.CommandError):
+            gh.snapshot()
+        gh.git.assert_not_called()
+
+    def test_required_jobs_match_the_integration_runs_for_connected_projects(self):
+        # Actual branch rules read on 31.12: only agent-herder has a required
+        # check, from the GitHub Actions app; the other three are unprotected.
+        requirements = {"agent-herder":[("Browser fixture and ChatGPT recovery",15368)],
+                        "universal-userio":[], "vpn-panel":[], "bezhands":[]}
+        workflow = (Path(__file__).parents[2] / ".github/workflows/integration-ci.yml").read_text()
+        # GitHub prefixes a reusable workflow's jobs with the caller name.
+        # Only a job in this top-level workflow can emit the exact required name.
+        names = re.findall(r"^    name: (.+)$", workflow, re.M)
+        runs = [{"name":name, "conclusion":"success","app":{"id":15368}} for name in names]
+        for repo, required in requirements.items():
+            with self.subTest(repo=repo):
+                self.assertTrue(queue.met_checks(required, [], runs))
+        self.assertIn("needs: fleet", workflow)
+        self.assertIn("needs.fleet.result", workflow)
 
 
 if __name__ == "__main__":

@@ -18,3 +18,16 @@ jobs:
     uses: ./.github/workflows/fleet-session.yml
     with:
       integration: true
+
+  required-browser-receipt:
+    # A reusable workflow prefixes its jobs with "fleet / ...", which cannot
+    # satisfy the existing required GitHub Actions context on main.
+    name: Browser fixture and ChatGPT recovery
+    needs: fleet
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm the integration workflow passed
+        env:
+          FLEET_RESULT: ${{ needs.fleet.result }}
+        run: test "$FLEET_RESULT" = success

@@ -112,7 +112,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     if (script.includes("--paginate")) return done((touches[argv[5]] ?? []).join("\n"));
     if (script.includes("# base\n")) return done(baseRed.join("\n"));
     if (script.includes("/compare/")) return files ? done(JSON.stringify(files)) : done("", 1);
-    if (script.includes("/actions/variables/INTEGRATION_CI")) return done(mode);
+    if (script.includes("standing-integration.py") && argv[4] === "mode") return done(mode);
     const verb = ["standing-integration.py", "/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
     calls.push([verb, ...argv.slice(4)]);
     if (verb === refuse) return done("", 1);
@@ -120,6 +120,18 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
   });
   return { saved, calls, sets, searchScripts };
 }
+
+test("legacy batch without a parseable joins line is never squash merged", async () => {
+  const { calls } = world([{ ...pull, title: "Batch of 6 PRs: #1 #2 #3 #4 #5 #6", branch: "merge-batch/fixture" }]);
+  await main();
+  expect(calls[0]).toEqual(["/merge", "megamen32/App", "9", "abc", "merge"]);
+});
+
+test("standing dispatcher leaves an existing temporary batch to its owner", async () => {
+  const { calls } = world([{ ...pull, title: "Batch of 8 PRs: #1 #2", branch: "merge-batch/fixture" }], { mode: "merge" });
+  await main();
+  expect(calls).toEqual([]);
+});
 
 test("a finished PR is merged at the judged head without a model, PRs above it move to its base", async () => {
   expect(on.cron).toBe("*/5 * * * *");
