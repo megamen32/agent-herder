@@ -1,5 +1,6 @@
 //! The text that reaches a woken session. A short letter comes in full, so the
-//! session needs no call to read it; a longer one is only named.
+//! session needs no call to read it; a longer one is only named. A letter that
+//! hands the reader its next item always comes in full.
 
 use super::{
     channel::{FULL_CHARS, Post, Tag, Wake, Way},
@@ -27,6 +28,12 @@ const NEWS_CHARS: usize = 4096;
 /// What quoting adds to a line.
 const QUOTE: usize = 2;
 
+/// A letter that hands the reader its next item: herder's offer of an open
+/// item. If it is only named, the reader answers without seeing the work.
+fn hands_item(post: &Post) -> bool {
+    post.about.as_ref().is_some_and(|about| about.open)
+}
+
 /// The letters that fit into one notice, the weightiest first.
 fn fitting(letters: &[Post]) -> Vec<u64> {
     let weight = |post: &Post| match post.tag {
@@ -35,7 +42,7 @@ fn fitting(letters: &[Post]) -> Vec<u64> {
         tag => 2 + u8::from(tag.is_some_and(Tag::folds)),
     };
     let mut order: Vec<&Post> = letters.iter().collect();
-    order.sort_by_key(|post| (weight(post), post.seq));
+    order.sort_by_key(|post| (!hands_item(post), weight(post), post.seq));
     let (mut left, mut news) = (FULL_CHARS, NEWS_CHARS);
     let mut given: Vec<u64> = order
         .into_iter()
@@ -43,9 +50,9 @@ fn fitting(letters: &[Post]) -> Vec<u64> {
             // As the notice shows it: ChatGPT takes 24,000 characters.
             let size = quoted(&post.text).chars().count().saturating_sub(QUOTE);
             let folds = post.tag.is_some_and(Tag::folds);
-            let fits = size <= left && (!folds || size <= news);
-            left -= if fits { size } else { 0 };
-            news -= if fits && folds { size } else { 0 };
+            let fits = hands_item(post) || (size <= left && (!folds || size <= news));
+            left = left.saturating_sub(if fits { size } else { 0 });
+            news = news.saturating_sub(if fits && folds { size } else { 0 });
             fits
         })
         .map(|post| post.seq)
@@ -158,6 +165,10 @@ mod tests {
         notice("k3s", &wake, Reader::default(), "https://h/t", "c0de")
     }
 
+    fn item_letter(seq: u64, open: bool, text: String) -> Post {
+        Post { about: Some(super::super::channel::About::of("x", open)), ..letter(seq, Some(Tag::Important), text) }
+    }
+
     #[test]
     fn the_how_to_comes_once_and_only_for_what_the_chat_can_do() {
         let wake = |tag| Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![letter(4, tag, "Up?".into())], lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished: None };
@@ -218,5 +229,23 @@ mod tests {
         let news = |size| shown(vec![big(1, None), letter(2, Some(Tag::Report), "x".repeat(size))]).given;
         assert_eq!((news(NEWS_CHARS), news(NEWS_CHARS + 1)), (vec![1, 2], vec![1]), "what nobody must read stays short");
         assert!(text.contains("no need to read them unless your work depends on one: #1 from a1 [log]."), "{text}");
+    }
+
+    #[test]
+    fn an_item_letter_is_shown_whole_before_other_letters_that_do_not_fit() {
+        let near = vec![letter(1, Some(Tag::Important), "x".repeat(9000)), item_letter(2, true, "y".repeat(9000))];
+        let Notice { text, given } = shown(near);
+        assert_eq!(given, [2], "the item letter wins the room");
+        assert!(text.contains(&format!("#2 from a2 [important]\n> {}", "y".repeat(9000))), "{text}");
+        assert!(text.contains("Too long to show here: #1 from a1 [important]"), "{text}");
+
+        let huge = vec![item_letter(1, true, "z".repeat(FULL_CHARS + 1000)), letter(2, None, "small".into())];
+        let Notice { text, given } = shown(huge);
+        assert_eq!(given, [1], "the item letter is shown whole even past the limit");
+        assert!(text.contains(&format!("#1 from a1 [important]\n> {}", "z".repeat(FULL_CHARS + 1000))), "{text}");
+        assert!(text.contains("Too long to show here: #2 from a2"), "{text}");
+
+        let closed = vec![letter(1, Some(Tag::Important), "x".repeat(9000)), item_letter(2, false, "y".repeat(9000))];
+        assert_eq!(shown(closed).given, [1], "only an open item hands the reader its next item");
     }
 }
