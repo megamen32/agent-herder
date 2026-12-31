@@ -1,4 +1,4 @@
-import { parentOf, type Disk, type DiskItem, type Machine } from "./model.js";
+import { type DiskItem, type Machine } from "./model.js";
 
 export type Scope = { host: Machine; path: string };
 export type ScopeStatus = "complete" | "partial" | "unavailable";
@@ -12,31 +12,11 @@ export type CopyReport = {
   groups: CopyGroup[];
 };
 
-export function comparablePath(path: string) {
-  return path.startsWith("/") && !path.includes("\0")
-    && path.slice(1).split("/").every(part => part && part !== "." && part !== "..");
-}
-
 export type CopyNavigation = {
   report?: CopyReport;
   onReport: (report: CopyReport | undefined) => void;
   showCopy: (member: Scope) => void;
 };
-
-export function copyDestination(member: Scope, host: Machine, disks: Disk[]) {
-  if (member.host !== host || !comparablePath(member.path)) return;
-  let match: { root: string; disk: Disk } | undefined;
-  for (const disk of disks) {
-    const root = disk.measured?.root ?? disk.root;
-    if (root && (member.path === root || parentOf(member.path, root)) && (!match || root.length > match.root.length)) {
-      match = { root, disk };
-    }
-  }
-  // Never route an unavailable nested mount through the shallower root disk.
-  if (!match?.disk.measured) return;
-  const path = parentOf(member.path, match.root);
-  if (path) return { root: match.root, path, copy: member.path, focusList: true };
-}
 
 export function copyLabels(report: CopyReport | undefined, host: Machine, items: DiskItem[]) {
   const paths = new Set(report?.groups.flatMap(group => group.members

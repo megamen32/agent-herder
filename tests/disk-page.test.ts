@@ -1,7 +1,8 @@
 import { addCopyPlan, blockedByCopies, copyPlanProblem, emptyDraft, markDecision, reservedByCopies, undoCopyPlan } from "../src/web-ui/disks/copy-plan.js";
 import { applyReceipt, containsPath, matchesReceipt, maxDecisions, previewSizes, updateDraft, type Batch, type Decision, type Measurement } from "../src/web-ui/disks/review-model.js";
 import { expect, test } from "vitest";
-import { comparablePath, copyDestination, copyLabels, knownCopyInLevel, newestCopy, type CopyGroup } from "../src/web-ui/disks/copies-model.js";
+import { copyLabels, knownCopyInLevel, newestCopy, type CopyGroup } from "../src/web-ui/disks/copies-model.js";
+import { comparablePath, resolveEntry, snapshotDestination } from "../src/web-ui/disks/location.js";
 import {
   type DiskItem, type Folder, candidateKind, diskProblem, diskUrl, idle, kindOf, listAction,
   mapItems, nameOf, parentOf, rectangles, share, size, sortedItems,
@@ -197,19 +198,41 @@ test("preview counts only outermost marked paths and does not claim that unknown
 });
 
 test("opens only absolute file paths below the active disk on the selected machine", () => {
-  const local = { host: "server-100", path: "/fixture/photos/a.mov" } as const;
+  const local = { host: "server-100", kind: "copy", path: "/fixture/photos/a.mov" } as const;
   expect(comparablePath(local.path)).toBe(true);
   for (const path of ["/", "/fixture/../outside", "/fixture//a", "fixture/a", "/fixture/\0a"]) {
     expect(comparablePath(path)).toBe(false);
   }
   const disk = (root: string) => ({ measured: { root, hours_ago: 0, unreadable_folders: 0 } });
-  expect(copyDestination(local, "server-100", [disk("/"), disk("/fixture")])).toEqual({
-    root: "/fixture", path: "/fixture/photos", copy: local.path, focusList: true,
+  expect(snapshotDestination(local, "server-100", [disk("/"), disk("/fixture")])).toEqual({
+    root: "/fixture", path: "/fixture/photos", entry: { kind: "copy", path: local.path }, focusList: true,
   });
-  expect(copyDestination(local, "server-100", [disk("/"), { root: "/fixture" }])).toBeUndefined();
-  expect(copyDestination(local, "server-100", [disk("/"), disk(local.path)])).toBeUndefined();
-  expect(copyDestination(local, "server-100", [disk("/fix")])).toBeUndefined();
-  expect(copyDestination(local, "mac-mini", [disk("/")])).toBeUndefined();
+  expect(snapshotDestination(local, "server-100", [disk("/"), { root: "/fixture" }])).toBeUndefined();
+  expect(snapshotDestination(local, "server-100", [disk("/"), disk(local.path)])).toBeUndefined();
+  expect(snapshotDestination(local, "server-100", [disk("/fix")])).toBeUndefined();
+  expect(snapshotDestination(local, "mac-mini", [disk("/")])).toBeUndefined();
+});
+
+test("locates a proposal on the deepest measured disk, or opens the proposed volume itself", () => {
+  const proposal = { host: "server-100", kind: "proposal", path: dir.path } as const;
+  const disk = (root: string) => ({ measured: { root, hours_ago: 0, unreadable_folders: 0 } });
+  expect(snapshotDestination(proposal, proposal.host, [disk("/"), disk("/fixture")])).toEqual({
+    root: "/fixture", path: "/fixture", entry: { kind: "proposal", path: dir.path }, focusList: true,
+  });
+  expect(snapshotDestination(proposal, proposal.host, [disk("/"), disk(dir.path)])).toEqual({
+    root: dir.path, path: dir.path, focusList: true,
+  });
+  expect(snapshotDestination(proposal, proposal.host, [disk("/"), { root: "/fixture" }])).toBeUndefined();
+});
+
+test("resolves proposal folders but never mistakes a known directory for a matching file copy", () => {
+  const directory = { ...dir, dir: true };
+  expect(resolveEntry([directory], { path: dir.path, kind: "proposal" })).toEqual({ selected: dir.path });
+  expect(resolveEntry([file], { path: file.path, kind: "copy" })).toEqual({ selected: file.path });
+  expect(resolveEntry([directory], { path: dir.path, kind: "copy" })).toEqual({ missing: "В этой папке файла нет в снимке." });
+  expect(resolveEntry([directory], { path: `${dir.path}/missing`, kind: "proposal" })).toEqual({
+    missing: "В этой папке нет предложенного пути в снимке.",
+  });
 });
 
 test("distinguishes a sampled file from folders containing copies, without matching other machines", () => {

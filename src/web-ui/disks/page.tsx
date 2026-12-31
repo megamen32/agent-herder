@@ -4,7 +4,8 @@ import { DiskBrowser, type RequestDisk } from "./browse.js";
 import { DiskReview, type Marks } from "./review.js";
 import { DiskCopies } from "./copies.js";
 import { DiskWarnings } from "./snapshot-warnings.js";
-import { copyDestination, type CopyNavigation, type CopyReport, type Scope } from "./copies-model.js";
+import { type CopyNavigation, type CopyReport } from "./copies-model.js";
+import { snapshotDestination, type DiskLocation } from "./location.js";
 import "./disks.css";
 
 function Candidates({ disk }: { disk: Disk }) {
@@ -28,7 +29,7 @@ function Candidates({ disk }: { disk: Disk }) {
 
 function MachineDisks({ host, request, marks, copiesView, location, clearLocation }: {
   host: Machine; request: RequestDisk; marks: Marks; copiesView: CopyNavigation;
-  location?: Scope; clearLocation: () => void;
+  location?: DiskLocation; clearLocation: () => void;
 }) {
   const diskId = React.useId();
   const [inventory, setInventory] = React.useState<Inventory>();
@@ -47,7 +48,7 @@ function MachineDisks({ host, request, marks, copiesView, location, clearLocatio
     return () => controller.abort();
   }, [host, request, attempt]);
   const jump = React.useMemo(() => location && inventory
-    ? copyDestination(location, host, inventory.disks) : undefined, [location, host, inventory]);
+    ? snapshotDestination(location, host, inventory.disks) : undefined, [location, host, inventory]);
   const savedCopies = copiesView.report && <DiskCopies {...copiesView} host={host} request={request} marks={marks} />;
   if (issue) return <>
     <div className="notice wait" role="status">{issue}{" "}
@@ -59,7 +60,7 @@ function MachineDisks({ host, request, marks, copiesView, location, clearLocatio
   const root = jump?.root ?? chosenRoot ?? inventory.disks.find(disk => disk.measured)?.measured?.root;
   const disk = inventory.disks.find(disk => (disk.measured?.root ?? disk.root) === root);
   return <>
-    {location && !jump && <p className="notice wait" role="status">Нет снимка диска с этой копией.</p>}
+    {location && !jump && <p className="notice wait" role="status">{location.kind === "copy" ? "Нет снимка диска с этой копией." : "Нет снимка диска с предложенным путём."}</p>}
     {inventory.disks.length > 1 && <div className="field disk-picker">
       <label htmlFor={diskId}>Диск</label>
       <select id={diskId} value={root} onChange={event => {
@@ -83,16 +84,16 @@ function MachineDisks({ host, request, marks, copiesView, location, clearLocatio
 
 export function DisksPage({ request }: { request: RequestDisk }) {
   const machineId = React.useId();
-  const [view, setView] = React.useState<{ host: Machine; visited: Machine[]; location?: Scope }>({
+  const [view, setView] = React.useState<{ host: Machine; visited: Machine[]; location?: DiskLocation }>({
     host: "server-100", visited: ["server-100"],
   });
   const [report, setReport] = React.useState<CopyReport>();
   const { host, visited, location } = view;
-  function visit(next: Machine, location?: Scope) {
+  function visit(next: Machine, location?: DiskLocation) {
     setView(current => ({ host: next, location, visited: current.visited.includes(next)
       ? current.visited : [...current.visited, next] }));
   }
-  const copiesView: CopyNavigation = { report, onReport: setReport, showCopy: member => visit(member.host, member) };
+  const copiesView: CopyNavigation = { report, onReport: setReport, showCopy: member => visit(member.host, { ...member, kind: "copy" }) };
   return <div className="disk-page">
     <div className="disk-controls">
       <div className="field disk-picker">
@@ -107,7 +108,8 @@ export function DisksPage({ request }: { request: RequestDisk }) {
       <span className="state wait">Без удаления</span>
     </div>
     {visited.map(machine => <DiskReview key={machine} host={machine} request={request} visible={host === machine}
+      showProposal={path => visit(machine, { host: machine, path, kind: "proposal" })}
       browse={marks => <MachineDisks host={machine} request={request} marks={marks} copiesView={copiesView}
-        location={location} clearLocation={() => visit(machine)} />} />)}
+        location={location?.host === machine ? location : undefined} clearLocation={() => visit(machine)} />} />)}
   </div>;
 }

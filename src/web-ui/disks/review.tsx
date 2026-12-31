@@ -1,5 +1,6 @@
 import * as React from "react";
 import type { RequestDisk } from "./browse.js";
+import { comparablePath } from "./location.js";
 import { type Machine, diskProblem, nameOf } from "./model.js";
 import {
   type Action, type Batch, type Decision, type Measurement, type Review, applyReceipt, decisionLabels,
@@ -45,8 +46,8 @@ export function DecisionPicker({ path, marks, measured }: { path: string; marks:
   </div>;
 }
 
-export function DiskReview({ host, request, browse, visible }: {
-  host: Machine; request: RequestDisk; browse: (marks: Marks) => React.ReactNode; visible: boolean;
+export function DiskReview({ host, request, browse, visible, showProposal }: {
+  host: Machine; request: RequestDisk; browse: (marks: Marks) => React.ReactNode; visible: boolean; showProposal: (path: string) => void;
 }) {
   const [review, setReview] = React.useState<Review>();
   const [selection, setSelection] = React.useState(emptyDraft);
@@ -165,6 +166,8 @@ export function DiskReview({ host, request, browse, visible }: {
             <div className="row-sub disk-candidate-path">{path}</div>
             <div>{reason}</div>
             <div className="row-sub">{advice}</div>
+            {comparablePath(path) && <button className="btn" type="button" aria-label={`Показать в списке: ${path}`}
+              onClick={() => showProposal(path)}>Показать в списке</button>}
             <DecisionPicker path={path} marks={marks} />
           </li>)}
         </ul>

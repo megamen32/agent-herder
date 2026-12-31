@@ -1,7 +1,8 @@
 import * as React from "react";
 import { DecisionPicker, type Marks } from "./review.js";
 import { DiskCopies } from "./copies.js";
-import { copyLabels, knownCopyInLevel, type CopyNavigation } from "./copies-model.js";
+import { copyLabels, type CopyNavigation } from "./copies-model.js";
+import { resolveEntry, type ReadTarget } from "./location.js";
 import { type createApi } from "../codex-navigation.js";
 import {
   type DiskItem, type Group, type Machine, type Level, type Measured,
@@ -52,7 +53,6 @@ function DiskMap({ items, groups, other, selected, copies, select }: {
   </section>;
 }
 
-type ReadTarget = { path: string; select?: string; focusList?: boolean; copy?: string };
 type ReadIssue = { target: ReadTarget; message: string };
 
 export function DiskBrowser({ host, measured, groups, request, marks, copiesView, jump }: {
@@ -63,7 +63,7 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
   const [level, setLevel] = React.useState<Level>();
   const [selected, setSelected] = React.useState<string>();
   const [issue, setIssue] = React.useState<ReadIssue>();
-  const [missingCopy, setMissingCopy] = React.useState(false);
+  const [missingEntry, setMissingEntry] = React.useState<string>();
   const [pending, setPending] = React.useState(false);
   const active = React.useRef<AbortController | null>(null);
   const focusNext = React.useRef(false);
@@ -75,15 +75,15 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
     const controller = new AbortController();
     active.current = controller;
     setIssue(undefined);
-    setMissingCopy(false);
+    setMissingEntry(undefined);
     setPending(true);
     void request<Level>(diskUrl(host, target.path), { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
       focusNext.current = target.focusList === true;
-      const file = target.copy === undefined ? undefined : knownCopyInLevel(data.folder.children, target.copy);
-      setMissingCopy(target.copy !== undefined && !file);
+      const entry = target.entry && resolveEntry(data.folder.children, target.entry);
+      setMissingEntry(entry?.missing);
       setLevel(data);
-      setSelected(file?.path ?? target.select);
+      setSelected(entry?.selected ?? target.select);
     }).catch(error => {
       if (!controller.signal.aborted) setIssue({ target, message: diskProblem(error) });
     }).finally(() => {
@@ -102,10 +102,10 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
   React.useLayoutEffect(() => {
     if (!focusNext.current) return;
     focusNext.current = false;
-    const path = missingCopy ? undefined : (selected ?? items[0]?.path);
+    const path = missingEntry ? undefined : (selected ?? items[0]?.path);
     const target = path !== undefined ? buttons.current.get(path) : undefined;
     (target ?? list.current)?.focus();
-  }, [items, missingCopy, selected]);
+  }, [items, missingEntry, selected]);
 
   const path = folder?.path ?? root;
   const up = parentOf(path, root), choice = items.find(item => item.path === selected);
@@ -150,7 +150,7 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
         <h2 className="section-title">Содержимое папки</h2>
         <p className="hint disk-keyboard">↑ ↓ выбор · → открыть · ← вернуться</p>
         <p className="hint">Доля от размера папки. Время — с последнего изменения, не с открытия.</p>
-        {missingCopy && <p className="notice wait" role="status">В этой папке файла нет в снимке.</p>}
+        {missingEntry && <p className="notice wait" role="status">{missingEntry}</p>}
         {items.length > 0 ? <ul className="rows disk-list">
           {items.map(item => {
             const kind = kindOf(item.path, groups), percent = share(item.gib, folder.gib);

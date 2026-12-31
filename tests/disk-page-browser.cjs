@@ -54,6 +54,8 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         let batch, macAvailable = true;
         const proposal = { host: 'server-100', path: '/target',
           reason: 'Эта сборка осталась от старой версии.', advice: 'Проверьте, нужна ли она для отката.' };
+        const missingProposal = { host: 'server-100', path: '/workspace/photos/short.txt',
+          reason: 'Проверьте старую заметку.', advice: 'В снимке могут отсутствовать мелкие файлы.' };
         await page.route('**/api/**', route => {
           const req = route.request(), url = new URL(req.url());
           if (url.pathname === '/api/disks/review') {
@@ -75,7 +77,7 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
             if (receiptId) receiptReads.push(receiptId);
             const saved = batch && url.searchParams.get('host') === batch.host ? batch : undefined;
             return route.fulfill({ json: {
-              proposals: saved || url.searchParams.get('host') !== 'server-100' ? [] : [proposal],
+              proposals: saved || url.searchParams.get('host') !== 'server-100' ? [] : [proposal, missingProposal],
               batches: saved ? [saved] : [],
               receipt: receiptId && saved?.id === receiptId ? saved : null,
             } });
@@ -221,6 +223,27 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         await showCopy('/workspace/film.mov').click();
         await list.getByRole('button', { name: /photos.*Есть копии/ }).waitFor();
         assert.equal(comparisons.length, 2, 'following a result never starts a new comparison');
+        const proposals = page.getByRole('region', { name: 'Предложения агентов' });
+        await proposals.getByText(proposal.reason).waitFor();
+        const showProposal = file => proposals.getByRole('button', { name: `Показать в списке: ${file}`, exact: true });
+        if (process.env.DISK_PROPOSAL_PICTURES) {
+          await proposals.evaluate(element => element.scrollIntoView({ block: 'center' }));
+          await page.screenshot({ path: path.join(process.env.DISK_PROPOSAL_PICTURES, `${width}-proposals-${theme}.png`) });
+        }
+        await showProposal(missingProposal.path).click();
+        await list.getByText('В этой папке нет предложенного пути в снимке.', { exact: true }).waitFor();
+        assert.equal(await list.getByRole('button', { pressed: true }).count(), 0);
+        await showProposal(proposal.path).click();
+        const proposalRow = list.getByRole('button', { name: /target/ });
+        await proposalRow.waitFor();
+        assert.equal(await proposalRow.getAttribute('aria-pressed'), 'true');
+        assert.equal(await proposalRow.evaluate(element => element === document.activeElement), true);
+        assert.equal(await map.getByRole('button', { name: /target/ }).getAttribute('aria-pressed'), 'true');
+        assert.equal(await proposals.getByLabel('Решение для target').inputValue(), '');
+        assert.deepEqual(writes, [], 'inspecting a proposal makes no decision and never writes');
+        assert.equal(comparisons.length, 2, 'inspecting a proposal does not recompute the comparison');
+        await showCopy('/workspace/film.mov').click();
+        await list.getByRole('button', { name: /photos.*Есть копии/ }).waitFor();
         const markCopies = copies.getByRole('button', { name: 'Отметить копии к удалению' });
         assert.equal(await markCopies.count(), 1, 'a possible backup does not get the bulk action');
         assert.equal(await markCopies.isDisabled(), true, 'the owner must choose which copy to keep');

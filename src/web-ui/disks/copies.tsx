@@ -2,7 +2,8 @@ import * as React from "react";
 import type { RequestDisk } from "./browse.js";
 import type { Marks } from "./review.js";
 import { MACHINES, type DiskItem, type Machine } from "./model.js";
-import { comparablePath, newestCopy, type CopyGroup, type CopyNavigation, type CopyReport, type Scope, type ScopeStatus } from "./copies-model.js";
+import { newestCopy, type CopyGroup, type CopyNavigation, type CopyReport, type Scope, type ScopeStatus } from "./copies-model.js";
+import { comparablePath } from "./location.js";
 
 const statusLabel: Record<ScopeStatus, string> = {
   complete: "Выборка проверена", partial: "Проверено не всё", unavailable: "Недоступно",
