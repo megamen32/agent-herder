@@ -387,3 +387,14 @@ fn wait_label_uses_declared_project_leaf_and_bounded_purpose_not_native_id() {
     let workspace = catalog::SessionWorkspace { project_ref: Some("project-name".into()), purpose: None, ..workspace };
     assert_eq!(wait_label(&workspace), json!({"project":"project-name"}));
 }
+
+#[test]
+fn explicit_native_wait_label_never_uses_preview_or_foreign_session() {
+    let source = json!({"id":"native-id","title":"Actual conversation","cwd":"/private/agent-herder","preview":"first user text","assistant":"private answer"});
+    assert_eq!(super::wait_labels::metadata_label("canonical","native-id", &source),json!({"project":"agent-herder","title":"Actual conversation"}));
+    assert_eq!(super::wait_labels::metadata_label("canonical","wrong-id",&source),Value::Null);
+    let no_title = json!({"id":"native-id","preview":"private first turn","title":"native-id","cwd":"/private/agent-herder"});
+    assert_eq!(super::wait_labels::metadata_label("canonical","native-id",&no_title),json!({"project":"agent-herder"}));
+    let raw = json!({"id":"native-id","title":"canonical","preview":"private content"});
+    assert_eq!(super::wait_labels::metadata_label("canonical","native-id",&raw),json!({}));
+}
