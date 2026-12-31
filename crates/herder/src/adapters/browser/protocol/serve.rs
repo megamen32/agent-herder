@@ -481,6 +481,41 @@ pub(in crate::adapters::browser) async fn serve(
 }
 
 #[tokio::test(start_paused = true)]
+async fn identical_queued_reads_reply_to_both_requests() {
+    struct Fake;
+    impl Dispatcher for Fake {
+        type Busy = ();
+        fn busy(&self) -> Self::Busy {}
+        async fn answer_while_busy(_: &(), _: &str, _: &Value) -> Option<Result<Value, RpcError>> {
+            None
+        }
+        async fn dispatch(&mut self, method: &str, _: &Value) -> Result<Value, RpcError> {
+            if method == "sendMessage" {
+                // The in-memory input is exhausted before virtual time is advanced.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Ok(json!(method))
+        }
+        async fn tab_ask(&self, _: &Value) -> Value { Value::Null }
+        async fn finish(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    let input = ["sendMessage", "getArchiveObservation", "getArchiveObservation"]
+        .into_iter()
+        .enumerate()
+        .map(|(id, method)| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":{"id":"chat"}})))
+        .collect::<String>();
+    let mut replies = Vec::new();
+    serve_with(&mut Fake, tokio::io::BufReader::new(input.as_bytes()), &mut replies, GRACE).await.unwrap();
+    let replies: Vec<Value> = String::from_utf8(replies).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    for id in [1, 2] {
+        let reply = replies.iter().find(|row| row["id"] == json!(id)).unwrap();
+        assert_eq!(reply["result"], "getArchiveObservation", "{reply}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_deadline_is_not_held_by_queued_passive_browser_reads() {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     use tokio::io::AsyncWriteExt;
