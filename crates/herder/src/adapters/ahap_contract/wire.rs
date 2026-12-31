@@ -356,6 +356,9 @@ dto!(SessionMessageView {id:String,role:Role,parts:Vec<SessionMessagePart>;model
     native_message_id:String,native_input_type:InputType,source_command_id:String,session_id:String,
     turn_id:String,phase:String,completion_status:String,end_turn:bool,native_parent_message_id:String,
     input_id:String,timestamp:String,text:String});
+dto!(ArchiveIndexObservation {id:String,metadata:Object;});
+dto!(ArchiveObservation {messages:Vec<SessionMessageView>,
+    #[serde(rename="index_observations")] index_observations:Vec<ArchiveIndexObservation>;});
 choices!(HistorySource, "kebab-case", NativeDb);
 dto!(SessionMessageHistoryPage {session_id:String,source:HistorySource,messages:Vec<SessionMessageView>,complete:bool;});
 dto!(NativeMessageLinkage {;latest_user_id:String,final_assistant_id:String,final_assistant_native_parent_message_id:String});
@@ -409,5 +412,8 @@ dto!(ApplyExtension {options:ExtensionChange;});
 choices!(ExtensionOutcome, "snake_case", Working, NeedsLogin, NotConnected, Disabled, Removed, NotConfirmed);
 // What the harness itself shows after the change; `changed:false` means it was already so.
 dto!(ExtensionReceipt {outcome:ExtensionOutcome,changed:bool,scope:ExtensionScope;status:String,error:String,source:String,login:ExtensionLogin});
+dto!(ApplySkillSwitch {options:SkillSwitchOptions;});
+dto!(SkillSwitchOptions {changes:Vec<ExtensionChange>;});
+dto!(SkillSwitchResult {name:String;receipt:ExtensionReceipt,code:String});
 // The tab that waits for a person's or an agent's login: the page without its query, never a password.
 dto!(ExtensionLogin {url:String,browser_id:String,tab_id:u64;});

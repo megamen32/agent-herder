@@ -37,8 +37,12 @@ enum Plan {
 /// `mine`: the calling session is known, so a listing without a scope is about
 /// its own children, as on this machine.
 fn plan(name: &str, args: &Map<String, Value>, mine: bool, local: &[Owner], others: &[Neighbour]) -> Plan {
-    let tool = routed_tool(name);
-    let action = routed_action(name, &Value::Object(args.clone()));
+    // A neighbour's switch that stands for a joined tool (`discover_instances
+    // kind: "nodes"`) is planned like that tool; it is still sent by its own name.
+    let (route, route_args) = herder::mcp::catalog::joined(name, &Value::Object(args.clone()))
+        .unwrap_or((name, Value::Object(args.clone())));
+    let tool = routed_tool(route);
+    let action = routed_action(route, &route_args);
     let text = |field: &str| args.get(field).and_then(Value::as_str);
     let flat = || FLAT.iter().find(|row| row.name == name || (row.tool == tool && row.action == action.as_deref()));
     let owner = if !matches!(tool, "create" | "deliver" | "discover" | "session" | "sessions" | "stop") {
@@ -211,6 +215,20 @@ fn answer(name: &str, host: Option<&str>, reply: Result<Value, &'static str>, lo
     }
 }
 
+fn fleet_switch_args(name: &str, args: &Map<String, Value>) -> Option<Value> {
+    use herder::mcp::catalog::{self, Discover, Request};
+    let mut args = Value::Object(args.clone());
+    let req = catalog::dispatch(name, args.clone()).ok()?;
+    match req.request {
+        Request::Discover(Discover::SetExtension { instance_ref: None, change, .. })
+            if matches!(change.key(), "enable" | "disable") => {
+                args.as_object_mut()?.remove("action");
+                Some(args)
+            }
+        _ => None,
+    }
+}
+
 /// The MCP handler of this machine with the other machines beside it.
 pub(crate) struct Fleet<H> {
     own: Arc<H>,
@@ -218,13 +236,14 @@ pub(crate) struct Fleet<H> {
     /// The session that launched this herder, if one did, is its caller.
     launched: bool,
     questions:Option<crate::panel::human_question_mcp::Questions>,
+    extension_fleet: Arc<crate::fleet_api::Fleet>,
 }
 
 impl<H> Fleet<H> {
-    pub(crate) fn new(own: Arc<H>, primary: (&str, &str), launched: bool, readers: &[crate::preflight::Reader],questions:Option<crate::panel::human_question_mcp::Questions>) -> Self {
+    pub(crate) fn new(own: Arc<H>, primary: (&str, &str), launched: bool, readers: &[crate::preflight::Reader],questions:Option<crate::panel::human_question_mcp::Questions>, extension_fleet: Arc<crate::fleet_api::Fleet>) -> Self {
         let mut owners: Vec<Owner> = readers.iter().map(|(node, id, ..)| (node.clone(), id.clone())).collect();
         owners.push((primary.0.into(), primary.1.into()));
-        Self { own, owners, launched, questions }
+        Self { own, owners, launched, questions, extension_fleet }
     }
 }
 
@@ -289,11 +308,19 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let Some(all) = shared() else { return self.own.call_tool(request, ctx).await };
         let args = request.arguments.clone().unwrap_or_default();
+        let caller = ctx.extensions.get::<axum::http::request::Parts>().and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>());
+        // The HTTP entry gate has already authenticated the owner. A session-bound
+        // caller still goes through its ordinary scoped authority, not the cabinet.
+        if !self.launched && caller.is_none()
+            && let Some(switch) = fleet_switch_args(&request.name, &args)
+        {
+            let answer = crate::operator::extensions::switch_fleet(&self.extension_fleet, &switch).await;
+            return Ok(CallToolResult::structured(answer).into());
+        }
+        let Some(all) = shared() else { return self.own.call_tool(request, ctx).await };
         let others = all.everyone().await;
         let shape = Shape::of(&args);
-        let caller = ctx.extensions.get::<axum::http::request::Parts>().and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>());
         match plan(&request.name, &args, self.launched || caller.is_some(), &self.owners, &others) {
             Plan::Local => self.own.call_tool(request, ctx).await,
             Plan::Only(field, index) => {

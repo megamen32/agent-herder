@@ -5,6 +5,7 @@
 //! got another note. Todos stay silent.
 
 use super::deferred::{HOLD_MS, parse_due, quiet_for};
+use super::gather::About;
 use super::goal::{GoalLine, GoalState};
 use super::model::Channel;
 use super::parse::line_id;
@@ -26,7 +27,13 @@ fn listens(line: &TaskLine) -> bool {
 
 /// Changes nothing but who follows, so it says nothing of how the work goes.
 pub(super) fn only_follows(line: &TaskLine) -> bool {
+    line.follow.is_some() && line.title.is_none() && no_news(line)
+}
+
+/// Only another name or follower: the item keeps the time of its last movement.
+pub(super) fn no_news(line: &TaskLine) -> bool {
     let bare = TaskLine {
+        title: line.title.clone(),
         cwd: line.cwd.clone(),
         id: line.id.clone(),
         follow: line.follow,
@@ -39,7 +46,7 @@ pub(super) fn only_follows(line: &TaskLine) -> bool {
         },
         ..TaskLine::default()
     };
-    line.follow.is_some() && *line == bare
+    (line.follow.is_some() || line.title.is_some()) && *line == bare
 }
 
 /// What a follower's call means. An open item keeps its words, its state and
@@ -100,7 +107,7 @@ fn happened(before: &Task, after: &Task) -> Option<&'static str> {
         GoalState::Done if was != is => "it is over",
         GoalState::Cancelled if was != is => "it was cancelled, so what you wait for may not have happened",
         _ if is.open() && !was.open() => "it is open again, so the last news no longer holds",
-        GoalState::Blocked if was != is => "it is stuck",
+        GoalState::Blocked => return None, // The blocked-item handoff replaces broadcast news.
         _ if before.goal.note == after.goal.note || after.goal.note.is_none() => return None,
         _ if is.open() => "news, it is not over yet",
         _ => "it stays closed, but the result is told anew",
@@ -170,8 +177,8 @@ pub fn follow_hint(task: &Task) -> Option<String> {
 }
 
 /// A worker that said nothing for a day may be gone: those who wait are told
-/// once, and so is the worker. Addressee, text and nonce.
-pub(super) fn silent(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<(Vec<String>, String, String)> {
+/// once, and so is the worker. Addressee, text, nonce and the item.
+pub(super) fn silent(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<(Vec<String>, String, String, About)> {
     let quiet = |task: &&Task| {
         task.goal.state == GoalState::Active && !task.needs_owner && !task.followers.is_empty() && quiet_for(task, clock.now_ms) >= HOLD_MS
     };
@@ -186,7 +193,7 @@ pub(super) fn silent(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<(
             text = start_of(&task.goal.text),
         );
         let nonce = format!("silent-{}", line_id(&format!("{}|{at}", task_key(&task.id))));
-        Some((to, text, nonce))
+        Some((to, text, nonce, About::of(&task.id, false)))
     };
     channel.tasks.values().filter(quiet).filter_map(letter).collect()
 }

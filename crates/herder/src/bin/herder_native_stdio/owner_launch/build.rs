@@ -268,6 +268,15 @@ pub(crate) fn build_owner(
         native_exec,
     )?;
     activate_workflows(&workflows);
+    if let Some(home) = &metadata_inventory_home {
+        super::metadata_registration::start(
+            home.clone(),
+            instance.clone(),
+            authority.clone(),
+            identity.clone(),
+            grants.clone(),
+        );
+    }
     let app = Arc::new(OwnerApp {
         models: super::super::owner_policy::models::Reader::new(
             super::super::owner_policy::models::Source::codex(catalog_process, timeout),

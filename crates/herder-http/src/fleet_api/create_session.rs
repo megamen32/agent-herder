@@ -2,6 +2,16 @@
 
 use super::*;
 
+fn named_create_args(instance_ref: &str, name: &Value, cwd: &str, request: &Value) -> Value {
+    let mut args = json!({"instance_ref": instance_ref, "name": name, "cwd": cwd});
+    for field in ["model", "reasoningEffort", "serviceTier"] {
+        if let Some(value) = request.get(field) {
+            args[field] = value.clone();
+        }
+    }
+    args
+}
+
 pub(super) async fn create(
     State(fleet): State<Arc<Fleet>>,
     Json(request): Json<Value>,
@@ -44,12 +54,7 @@ pub(super) async fn create(
     if peer.metadata().await.is_err() {
         return Ok(reject("native_preflight_read_failed"));
     }
-    let mut args = json!({"instance_ref":peer.instance,"name":request["name"],"cwd":cwd});
-    for field in ["model", "reasoningEffort", "serviceTier"] {
-        if let Some(value) = request.get(field) {
-            args[field] = value.clone();
-        }
-    }
+    let args = named_create_args(&peer.instance, &request["name"], cwd, &request);
     let result = peer.call("session_create_named",args).await.map(|row| {
         if row["effect"] == "none" {
             json!({"inputId":id,"state":"not_attempted","reason":row["code"],"retryable":false})
@@ -83,4 +88,17 @@ pub(super) async fn create(
             json!({"inputId":id,"state":"unknown","retryable":false,"reason":"native_creation_receipt_unverified"}),
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_create_args_does_not_forward_request_key() {
+        let request = json!({"name":"worker","request_key":"idempotency","model":"m"});
+        let args = named_create_args("instance", &request["name"], "/tmp/work", &request);
+        assert!(args.get("request_key").is_none());
+        assert_eq!(args["model"], "m");
+    }
 }

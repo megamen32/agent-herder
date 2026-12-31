@@ -42,7 +42,7 @@ fn fingerprint(points: &[Value]) -> String {
 
 pub fn enabled(harness: &str) -> bool {
     let config = settings();
-    if !migration_active(&config) || config["options"]["enabled"] != true || config["options"]["harnesses"][harness] != true {
+    if !migration_active(&config) || !scope::supports_semantic(harness) || !scope::switched_on(&config["options"], harness) {
         return false;
     }
     background_enabled()
@@ -93,6 +93,13 @@ fn points(
     }
     Ok(points)
 }
+// Resolving an old indeterminate batch is progress, but when the latest
+// prepared snapshot contains a newer edit, it is not current coverage yet.
+fn completed_attempt(prepared: bool, target: &Points, desired: &Points, count: usize) -> Result<usize, &'static str> {
+    if prepared && target != desired { return Err("RAG latest revision pending"); }
+    Ok(count)
+}
+
 fn active(permit: &scope::SourcePermit, harness: &str) -> Result<(), &'static str> {
     if !enabled(harness) {
         return Err("indexing paused");
@@ -151,7 +158,7 @@ struct PreparedReceipt {
     fingerprint: Option<super::source::SourceFingerprint>,
     prepared_at_ms: Option<i64>,
 }
-const STABLE_MS: i64 = 10 * 60 * 1000;
+pub(super) const STABLE_MS: i64 = 10 * 60 * 1000;
 const DAILY_MS: i64 = 24 * 60 * 60 * 1000;
 fn settled(fingerprint:Option<&super::source::SourceFingerprint>,now:i64)->bool {
     now>=0 && fingerprint.is_none_or(|fp|now.checked_sub(fp.last_changed_ms).is_some_and(|age|age>=STABLE_MS))
@@ -172,16 +179,34 @@ fn finish_source(state:&mut index_receipt::State,digest:Option<&str>,prepared_at
 
 /// Discovery has no authority to read or write a transcript. It can only
 /// avoid a fresh permit for a not-due candidate using a read-only receipt.
-pub(super) fn should_prepare(source:&scope::DiscoveredSource,now_ms:i64)->Result<bool,&'static str> {
-    if !settled(source.fingerprint.as_ref(),now_ms) {return Ok(false);}
+pub(super) fn should_prepare(source:&scope::DiscoveredSource,now_ms:i64)->Result<super::quiet_schedule::CandidateDue,&'static str> {
+    use super::quiet_schedule::{CandidateDue,QUIET_WAIT};
+    if !settled(source.fingerprint.as_ref(),now_ms) {return Ok(CandidateDue::Waiting(QUIET_WAIT));}
     let state=Checkpoint::peek(&source.checkpoints,&source.checkpoint_scope,&source.source_scope)?;
-    Ok(due(source.fingerprint.as_ref(),state.as_ref(),now_ms))
+    Ok(if due(source.fingerprint.as_ref(),state.as_ref(),now_ms) {CandidateDue::Due} else {CandidateDue::Current})
 }
 
 /// The real background selection boundary, with injected clock and read observation so
 /// the integration fixture can witness exactly which source bodies were read.
 pub fn prepare_source(
     permit: scope::SourcePermit, now_ms: i64,
+    on_read: impl FnMut(),
+) -> Result<Option<PreparedSource>, &'static str> {
+    prepare_source_inner(permit, now_ms, None, on_read)
+}
+
+// Background callers must bind the fresh authorized revision to the observed
+// quiet witness before the existing checkpoint and body-read boundary.
+pub(super) fn prepare_scheduled_source(
+    permit: scope::SourcePermit, now_ms: i64,
+    gate: &super::quiet_schedule::BackgroundGate,
+) -> Result<Option<PreparedSource>, &'static str> {
+    prepare_source_inner(permit, now_ms, Some(gate), ||{})
+}
+
+fn prepare_source_inner(
+    permit: scope::SourcePermit, now_ms: i64,
+    gate: Option<&super::quiet_schedule::BackgroundGate>,
     mut on_read: impl FnMut(),
 ) -> Result<Option<PreparedSource>, &'static str> {
     active(&permit,permit.harness())?;
@@ -189,7 +214,13 @@ pub fn prepare_source(
     if fingerprint.as_ref().is_some_and(|fp|fp.digest.len()!=64 || !fp.digest.bytes().all(|b|b.is_ascii_hexdigit())) {
         return Err("RAG source fingerprint unavailable");
     }
-    if !settled(fingerprint.as_ref(),now_ms) {return Ok(None);}
+    if let Some(gate)=gate {
+        gate.verify_fresh(&permit.checkpoint_scope(),&permit.source_scope(),fingerprint.as_ref())?;
+    }
+    if !settled(fingerprint.as_ref(),now_ms) {
+        if gate.is_some() {return Err(super::quiet_schedule::QUIET_WAIT);}
+        return Ok(None);
+    }
     let key=permit.checkpoint_scope();
     let scope=permit.source_scope();
     let peek=Checkpoint::peek(permit.checkpoints(),&key,&scope)?;
@@ -345,7 +376,7 @@ impl VectorIndex {
         }
         if state.committed!=target||state.pending.is_some(){return Err(RECONCILE);}
         permit.recheck()?;
-        Ok(changed.len()+deleted.len())
+        completed_attempt(prepared_at_ms.is_some(), &target, &desired, changed.len()+deleted.len())
     }
 
     /// A single exact batch receipt, not an entire source intent. Known
@@ -430,6 +461,20 @@ mod tests {
         state.pending=Some(Points::new());
         assert!(due(None,Some(&state),now));
         assert!(due(Some(&fp),Some(&state),now));
+    }
+    #[test]
+    fn a_recovered_old_batch_is_not_complete_current_coverage() {
+        let pending = Points::from([("old-batch".into(), "old-hash".into())]);
+        let latest = Points::from([("old-batch".into(), "old-hash".into()), ("new-edit".into(), "new-hash".into())]);
+        let result = completed_attempt(true, &pending, &latest, 1);
+        assert_eq!(result, Err("RAG latest revision pending"));
+        let mut coverage = super::super::coverage::Coverage::default();
+        coverage.due(false);
+        coverage.settle(super::super::coverage::outcome(result.map(|_| ())));
+        assert_eq!((coverage.indexed, coverage.waiting), (0, 1));
+        assert_eq!(completed_attempt(true, &latest, &latest, 1), Ok(1));
+        // Explicit snapshot callers retain the legacy exact effect count.
+        assert_eq!(completed_attempt(false, &pending, &latest, 1), Ok(1));
     }
     #[test]
     fn native_chunks_fit_operator_text_bound() {

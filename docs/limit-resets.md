@@ -30,7 +30,7 @@ Existing sign-ins are used; herder never signs in anew.
 
 | Provider | Sign-in |
 | --- | --- |
-| Claude | `HERDER_CLAUDE_WEB_CONFIG_DIRS`, `HERDER_CLAUDE_WEB_CONFIG_DIR`, `~/.claude`; the CLI renews an expired token |
+| Claude | `HERDER_CLAUDE_WEB_CONFIG_DIRS`, `HERDER_CLAUDE_WEB_CONFIG_DIR`; `~/.claude` when neither names a folder; the CLI renews an expired token |
 | ChatGPT (Codex) | Codex CLI, OpenCodex, OmniRoute connections through its local API |
 | Z.AI | herder's own key or the OpenCode one, OmniRoute `glm` connections |
 | MiniMax | MiniMax Code sign-in (`~/.minimax`), renewed by herder the way MiniMax Code does it, because the token lives twelve hours; the plan's API key cannot see the cards |

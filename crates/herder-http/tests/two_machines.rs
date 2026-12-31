@@ -64,6 +64,7 @@ impl Machine {
             .replace("http-session", &format!("{name}-session"))
             // A chat is listed only once it exists, as in a real harness.
             .replace("result = [session]", "result = slow(\"list-delay\", [session] if messages else [])")
+            .replace("result = session\n", "result = slow(\"create-delay\", session)\n")
             .replace("        result = messages\n", "        result = slow(\"delay\", messages)\n");
         // A harness as slow as the file `name` says, in seconds.
         let slow = "import os, time\nfrom pathlib import Path\ndef slow(name, value):\n    wait = Path(os.environ[\"HOME\"]) / name\n    time.sleep(float(wait.read_text()) if wait.exists() else 0)\n    return value\n";
@@ -379,6 +380,36 @@ async fn an_agent_reaches_the_chats_of_the_neighbour_through_mcp() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_create_and_delivery_survive_a_slow_neighbour_once() {
+    let (a, b) = linked_pair().await;
+    fs::write(b.path("create-delay"), "4").unwrap();
+    let created = a
+        .tool(
+            "session_create",
+            json!({"instance_ref":"spare-machine-b","request_key":"slow-create","prompt":"slow hello","on_complete":"none"}),
+        )
+        .await;
+    fs::remove_file(b.path("create-delay")).unwrap();
+    // With a first message the answer has two parts: the chat itself and its delivery.
+    assert_eq!(created["create"]["effect"], "confirmed", "{created}");
+    assert_eq!(created["prompt"]["outcome"], "confirmed", "{created}");
+    let session = created["create"]["session_ref"].as_str().unwrap_or_else(|| panic!("{created}"));
+
+    fs::write(b.path("delay"), "4").unwrap();
+    let sent = a
+        .tool(
+            "deliver_message",
+            json!({"session_ref":session,"message":"slow delivery","mode":"queue","request_key":"slow-delivery"}),
+        )
+        .await;
+    fs::remove_file(b.path("delay")).unwrap();
+    assert_eq!(sent["outcome"], "confirmed", "{sent}");
+
+    // Each machine has its first chat, and the slow call made exactly one more.
+    a.chats_when(|page| hosts(page) == ["machine-a", "machine-b", "machine-b"]).await;
+}
+
 /// Live, the roster held machines without a herder: each listing names them,
 /// and they must not make every listing incomplete for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -451,7 +482,7 @@ async fn the_progress_board_reads_for_the_owner_and_passes_only_an_answer() {
     let question = json!({"text":"Удалить?","options":["Да","Нет"]});
     machine.tool("goal_set", json!({"topic":"t","me":"a","id":"i","text":"Goal: x","needsOwner":true,"question":question})).await;
 
-    let (status, list) = machine.get("/api/progress?tool=goal_list").await;
+    let (status, list) = machine.get("/api/progress?tool=goal_list&arguments=%7B%22brief%22:false%7D").await;
     assert_eq!((status, &list["structuredContent"]["tasks"][0]["question"]["text"]), (200, &json!("Удалить?")), "{list}");
     let (_, asked) = machine.call_tool("workflow_runs", json!({"state":"waiting"})).await;
     let (_, runs) = machine.get("/api/progress?tool=workflow_runs&arguments=%7B%22state%22:%22waiting%22%7D").await;
@@ -460,7 +491,7 @@ async fn the_progress_board_reads_for_the_owner_and_passes_only_an_answer() {
 
     let (status, said) = machine.post("/api/progress", json!({"topic":"t","id":"i","choice":{"answer":"Нет","question":"Удалить?"}})).await;
     assert_eq!((status, &said["isError"]), (200, &json!(false)), "{said}");
-    let (_, list) = machine.get("/api/progress?tool=goal_list").await;
+    let (_, list) = machine.get("/api/progress?tool=goal_list&arguments=%7B%22brief%22:false%7D").await;
     assert_ne!(list["structuredContent"]["tasks"][0]["needsOwner"], true, "{list}");
 
     let unsigned = reqwest::Client::new().get(format!("{}/api/progress?tool=goal_list", machine.url)).send().await.unwrap();

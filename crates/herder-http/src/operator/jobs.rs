@@ -219,7 +219,7 @@ async fn list(State(registry): State<Registry>, Query(params): Query<Params>) ->
         .filter(|n| n.is_finite())
         .unwrap_or(100.)
         .clamp(1., 500.) as usize;
-    let mut jobs = match owner(&registry, "job_list", json!({"limit":limit})).await? {
+    let mut jobs = match owner(&registry, "workflow_runs", json!({"jobs":true,"full":true,"limit":limit})).await? {
         Some(mut response) => {
             let rows = response["jobs"]
                 .as_array_mut()
@@ -278,7 +278,7 @@ async fn detail(
             return Err(unavailable("Владелец durable job недоступен."));
         }
     }
-    if let Some(response) = owner(&registry, "job_get", json!({"jobId":id})).await? {
+    if let Some(response) = owner(&registry, "workflow_status", json!({"job_id":id})).await? {
         if let Some(job) = owner_record(response, &id)? {
             if !host.is_empty()
                 && (job["ownerSessionId"] != session
@@ -320,7 +320,7 @@ async fn cancel(
     {
         return Err(unavailable("Scoped queue cancellation is unavailable"));
     }
-    let response = owner(&registry, "job_cancel", json!({"jobId":id}))
+    let response = owner(&registry, "workflow_cancel", json!({"job_id":id}))
         .await?
         .ok_or_else(|| unavailable("Active job cancellation owner unavailable"))?;
     let job = owner_record(response, &id)?.ok_or_else(|| {

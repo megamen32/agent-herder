@@ -160,7 +160,7 @@ fn a_dead_process_entry_yields_one_resume_and_a_live_one_never_does(){
     let (channel,mut live)=OwnerChannel::spawn(fixture("hold"),&owner(),&address(),
         "fixture-turn","fixture-generation").unwrap();
     registry.register("fixture-session".into(),"fixture-turn".into(),channel).unwrap();
-    assert!(!registry.claim_resume("fixture-session","fixture-turn").unwrap());
+    assert!(!registry.claim_resume("fixture-session","fixture-turn",false).unwrap());
     drop(registry);
     assert!(live.wait().unwrap().success());
     // The closed entry of the dead helper yields exactly one resume and is
@@ -171,14 +171,14 @@ fn a_dead_process_entry_yields_one_resume_and_a_live_one_never_does(){
     registry.register("fixture-session".into(),"fixture-turn".into(),channel).unwrap();
     assert!(dead.wait().unwrap().success());
     let deadline=std::time::Instant::now()+Duration::from_secs(5);
-    while !registry.claim_resume("fixture-session","fixture-turn").unwrap(){
+    while !registry.claim_resume("fixture-session","fixture-turn",false).unwrap(){
         assert!(std::time::Instant::now()<deadline,"the dead helper's entry never yielded the resume");
         std::thread::sleep(Duration::from_millis(10));
     }
     let (replacement,mut next)=OwnerChannel::spawn(fixture("hold"),&owner(),&address(),
         "fixture-turn","fixture-generation").unwrap();
     registry.register("fixture-session".into(),"fixture-turn".into(),replacement).unwrap();
-    assert!(!registry.claim_resume("fixture-session","fixture-turn").unwrap());
+    assert!(!registry.claim_resume("fixture-session","fixture-turn",false).unwrap());
     drop(registry);
     assert!(next.wait().unwrap().success());
 }

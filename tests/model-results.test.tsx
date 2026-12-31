@@ -11,16 +11,16 @@ const cell = (over: Partial<ResultCell>): ResultCell => ({
 describe("результаты моделей", () => {
   it("пишет числа с долями только от 20 дел, а редкие клетки помечает", () => {
     const [few, full] = resultLines([cell({}), cell({ model: "glm-5-3", size: "S", given: 3, first: 2, repaired: 0, givenOn: 1, notDone: 0, cut: 0, percent: null, minutes: null, usd: null, sparse: true })]);
-    expect(full.name).toBe("GPT Terra");
+    expect(full.name).toBe("GPT-6 Terra");
     expect(full.figures.map(f => f.value)).toEqual(["24", "15 · 68 %", "3 · 14 %", "2 · 9 %", "2 · 9 %", "2", "42 мин", "$0.42"]);
     expect(full.note).toBeUndefined();
-    expect(few.name).toBe("GLM 5 3");
+    expect(few.name).toBe("GLM 5.3");
     expect(few.figures.map(f => f.value)).toEqual(["3", "2", "0", "1", "0", "0", "нет данных", "нет цены"]);
     expect(few.note).toBe("мало данных");
   });
   it("сортирует модели по имени и размеры S, M, L", () => {
     const lines = resultLines([cell({ size: "L" }), cell({ model: "deepseek-v4-flash", size: "M" }), cell({ size: "S" })]);
-    expect(lines.map(l => `${l.name} ${l.size}`)).toEqual(["DeepSeek Flash M", "GPT Terra S", "GPT Terra L"]);
+    expect(lines.map(l => `${l.name} ${l.size}`)).toEqual(["DeepSeek V4 Flash M", "GPT-6 Terra S", "GPT-6 Terra L"]);
   });
   it("пишет время по-человечески", () => {
     expect([minutesRu(0.4), minutesRu(42.4), minutesRu(130)]).toEqual(["меньше минуты", "42 мин", "2 ч 10 мин"]);

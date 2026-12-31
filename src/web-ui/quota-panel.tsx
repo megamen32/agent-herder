@@ -1,7 +1,9 @@
 // Страница «Лимиты»: все подписки с отметкой прошедшего времени, расход по моделям и ключам.
 // Линза расхода включается на сервере; когда она выключена, её ручки отдают enabled:false.
 import React from "react";
+import { createPortal } from "react-dom";
 import "./model-results.css";
+import { AccountOwner, accountMail, useAccountNames, type AccountName } from "./codex-quota-settings.js";
 export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string};
 export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
 
@@ -79,9 +81,17 @@ async function getJson<T>(path: string): Promise<T> {
 /** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). */
 export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null };
 export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
-export type Subscription = { id: string; title: string; account?: string | null; plan?: string | null; known: boolean; windows: LimitWindow[] };
+export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; left?: Array<{ model: string; tokens: number }> };
+type Band = { low: number; high: number };
+type ModelRate = {
+  model: string; level: "good" | "rough" | "none"; estimated: boolean; accuracy: string; steps: number;
+  tokensPerPercent?: number | null; dollarsPerPercent?: number | null; dollarsPerPercentInterval?: Band | null;
+  ratioTo?: string | null; ratio?: number | null; ratioInterval?: Band | null;
+};
+/** One subscription of crates/herder/src/application/limit_rates.rs. `timeline`: pieces of [time, percent], cut at each reset. */
+export type AccountRates = { account: string; accountId?: string; title: string; steps: number; days: number; outsideUse: number; models: ModelRate[]; timeline?: Array<Array<[number, number]>> };
 /** The answer of /api/settings/worker-models/subscriptions (application/coordination/limit_board.rs). */
-export type LimitBoard = { headline: string; subscriptions: Subscription[]; checkedAt?: string | null };
+export type LimitBoard = { headline: string; subscriptions: Subscription[]; modelRates?: AccountRates[]; checkedAt?: string | null };
 
 const WEEKDAY_IN = ["в воскресенье", "в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу"];
 /** «Обновится в среду, 00:00»; today and tomorrow by name, farther by date. */
@@ -98,6 +108,79 @@ export function resetText(resetAt: number, now: Date): string {
 export const subscriptionName = (s: Pick<Subscription, "title" | "account">): string => s.account ? `${s.title} · ${s.account}` : s.title;
 const share = (value: number) => Math.min(100, Math.max(0, value));
 
+const numberRu = (value: number, digits = 1) => value.toLocaleString("ru-RU", { maximumFractionDigits: digits });
+const tokensShort = (value: number) => value >= 1e9 ? `${numberRu(value / 1e9)} млрд` : `${numberRu(value / 1e6, value < 1e7 ? 1 : 0)} млн`;
+const leftRows = (s: Subscription) => s.known && Array.isArray(s.left) ? s.left.filter(row => row && typeof row.model === "string" && !!row.model.trim() && Number.isFinite(row.tokens) && row.tokens >= 0) : [];
+export const leftScale = (subs: readonly Subscription[]) => subs.flatMap(leftRows).reduce((max, row) => Math.max(max, row.tokens), 0) || 1;
+const leftCount = (tokens: number, compact = true) => tokens > 0 && tokens < 1 ? "< 1 токена" : `${compact && tokens >= 1e6 ? tokensShort(tokens) : numberRu(tokens, 0)} токенов`;
+const leftDetails = "Оценка по прошлому расходу недельного лимита; не учитывает окно 5 ч.";
+export function LimitTokensLeft({ sub, scale }: { sub: Subscription; scale: number }) {
+  const rows = leftRows(sub);
+  if (!rows.length) return sub.known ? <div className="limit-left-unknown" title={leftDetails}>Нет оценки остатка токенов</div> : null;
+  return <div className="limit-left" title={leftDetails}>
+    <small>Примерно осталось до сброса недели</small>
+    {rows.map(({ model, tokens }) => <div key={model} className="limit-left-row">
+      <div className="limit-left-label"><span>{humanModelName(model)}</span><b>{leftCount(tokens)}</b></div>
+      <div className="limit-left-track" role="img" aria-label={`${humanModelName(model)}: примерно ${leftCount(tokens, false)}; ${leftDetails}`}><div className="limit-left-fill" style={{ width: `${share(tokens / scale * 100)}%` }} /></div>
+    </div>)}
+  </div>;
+}
+const span = (band: Band | null | undefined, unit = "") => band ? ` (от ${unit}${numberRu(band.low)} до ${unit}${numberRu(band.high)})` : "";
+const DAY = 86_400_000;
+
+/** The last 14 days of the used percent beside an even use of the week. */
+export function RateTimeline({ pieces, title }: { pieces: Array<Array<[number, number]>>; title: string }) {
+  const all = pieces.flat();
+  if (all.length < 3) return null;
+  const last = Math.max(...all.map(([at]) => at));
+  const from = last - 14 * DAY;
+  const x = (at: number) => ((at - from) / (14 * DAY) * 100).toFixed(2);
+  const y = (percent: number) => (30 - Math.min(100, percent) * 0.28).toFixed(2);
+  return <figure className="qp-rate-timeline">
+    <figcaption>Использовано недели за последние 14 дней. Тонкая линия: ровный расход.</figcaption>
+    <svg viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label={`${title}: сейчас использовано ${numberRu(all[all.length - 1][1], 0)} % недели`}>
+      {pieces.map((piece, index) => {
+        // Even use passes through nothing at the start of the week; its start is the first point of the piece.
+        const end = Math.min(last, piece[0][0] + 7 * DAY);
+        const even = piece[0][1] + (end - piece[0][0]) / (7 * DAY) * 100;
+        return <React.Fragment key={index}>
+          <line x1={x(piece[0][0])} y1={y(piece[0][1])} x2={x(end)} y2={y(even)} />
+          <polyline points={piece.map(([at, percent]) => `${x(at)},${y(percent)}`).join(" ")} />
+        </React.Fragment>;
+      })}
+    </svg>
+  </figure>;
+}
+
+function RateDetails({ account }: { account: AccountRates }) {
+  const known = account.models.filter(rate => rate.level !== "none" && rate.tokensPerPercent);
+  const unknown = account.models.filter(rate => !known.includes(rate));
+  return <details className="qp-rate-details"><summary>Подробности</summary>
+    {known.map(rate => <div className="qp-model-limit-row" key={rate.model}>
+      <div className="row-top"><span>{humanModelName(rate.model)}</span><span className="qp-muted">{rate.accuracy}</span></div>
+      <p>1 % недели = {tokensShort(rate.tokensPerPercent ?? 0)} токенов{rate.ratio && rate.ratioTo ? <>. За те же токены берёт в {numberRu(rate.ratio)} раза больше, чем {humanModelName(rate.ratioTo)}</> : null}</p>
+      <p>1 % недели = ${numberRu(rate.dollarsPerPercent ?? 0)} по ценам API{span(rate.dollarsPerPercentInterval, "$")}{rate.ratio ? `, отношение ${numberRu(rate.ratio)}${span(rate.ratioInterval)}` : ""}.</p>
+    </div>)}
+    {unknown.length > 0 && <p className="qp-muted">{known.length ? "Мало данных: " : "Данных пока мало: "}{unknown.map(rate => humanModelName(rate.model)).join(", ")}.</p>}
+    {account.outsideUse >= 0.05 && <p className="qp-muted">Часть лимита тратится мимо пастуха (около {Math.round(account.outsideUse * 100)} %), поэтому цифры примерные.</p>}
+    <p>Посчитано по {account.steps} изменениям процента за {account.days} дней. У каждого запроса записана его модель, поэтому параллельные чаты счёту не мешают.{known.some(rate => rate.estimated) ? " «По цене» значит, что сама модель не измерена и взята общая цифра аккаунта." : ""}</p>
+    <RateTimeline pieces={account.timeline ?? []} title={account.title} />
+  </details>;
+}
+export function ModelLimitSection({ accounts, subscriptions = [] }: { accounts?: AccountRates[]; subscriptions?: Subscription[] }) {
+  const shown = accounts?.filter(account => account.models?.length) ?? [], subs = subscriptions.filter(sub => sub.known), scale = leftScale(subs);
+  const attached = (a: AccountRates) => !!a.accountId && shown.filter(r => r.accountId === a.accountId).length === 1 && subscriptions.filter(s => s.accountId === a.accountId).length === 1 && subs.some(s => s.accountId === a.accountId);
+  if (!shown.length && !subs.length) return null;
+  return <div className="qp-model-limits">
+    <h2 className="section-title">Остаток токенов по моделям</h2>
+    {subs.map(sub => {
+      const details = shown.find(a => a.accountId === sub.accountId && attached(a));
+      return <div className="qp-model-limit-account" key={sub.id}><strong>{subscriptionName(sub)}</strong><LimitTokensLeft sub={sub} scale={scale} />{details && <RateDetails account={details} />}</div>;
+    })}
+    {shown.filter(a => !attached(a)).map(a => <div className="qp-model-limit-account" key={a.account}><strong>{a.title}</strong><RateDetails account={a} /></div>)}
+  </div>;
+}
+
 /** A limit bar: the filled part is what was used, the thin line is how much of the period has passed. */
 export function LimitBar({ window: w, now = new Date() }: { window: LimitWindow; now?: Date }) {
   const used = Math.round(w.usedPercent);
@@ -113,8 +196,121 @@ export function LimitBar({ window: w, now = new Date() }: { window: LimitWindow;
   </div>;
 }
 
+/** The fullest window of the subscription a chat's model belongs to; of all subscriptions when none fits. */
+export function ringLimit(subs: readonly Subscription[], model?: string): { sub: Subscription; window: LimitWindow } | undefined {
+  const brand = model ? humanModelName(model).split(" ")[0].replace("GPT", "ChatGPT") : undefined;
+  const all = subs.flatMap(sub => sub.windows.map(window => ({ sub, window })));
+  const own = all.filter(({ sub }) => sub.title === brand);
+  return (own.length ? own : all).reduce<{ sub: Subscription; window: LimitWindow } | undefined>((top, next) => !top || next.window.usedPercent > top.window.usedPercent ? next : top, undefined);
+}
+
+export function peekReset(resetAt: number, now: Date): string {
+  const at = new Date(resetAt * 1000);
+  const time = at.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  const midnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round((midnight(at) - midnight(now)) / DAY);
+  if (days <= 0) return `сброс в ${time}`;
+  if (days === 1) return `сброс завтра в ${time}`;
+  if (days < 7) return `сброс в ${at.toLocaleDateString("ru-RU", { weekday: "short" })}, ${time}`;
+  return `сброс ${at.toLocaleDateString("ru-RU", { day: "numeric", month: "short" })}, ${time}`;
+}
+
+type Box = { left: number; top: number; right: number; bottom: number };
+type Size = { width: number; height: number };
+/** Where the panel goes: beside or above its button, always inside the screen. */
+export function peekPlace(anchor: Box, size: Size, view: Size, side: "right" | "top"): { left: number; top: number } {
+  const inside = (at: number, length: number, room: number) => Math.max(12, Math.min(at, room - length - 12));
+  if (side === "right") return { left: inside(anchor.right + 8, size.width, view.width), top: inside(anchor.top, size.height, view.height) };
+  const above = anchor.top - size.height - 8;
+  return { left: inside(anchor.left, size.width, view.width), top: above >= 12 ? above : inside(anchor.bottom + 8, size.height, view.height) };
+}
+
+export function LimitPeekBody({ board, accounts = [], now = new Date() }: { board?: LimitBoard | null; accounts?: readonly AccountName[]; now?: Date }) {
+  if (board === undefined) return <p role="status">Читаю лимиты…</p>;
+  if (!board) return <p>Лимиты сейчас не прочитать.</p>;
+  const scale = leftScale(board.subscriptions);
+  return <>{board.subscriptions.map(sub => <div className="limit-peek-sub" key={sub.id}>
+    <div className="limit-peek-name"><strong>{subscriptionName(sub)}</strong><small>{accountMail(accounts, sub.accountId)}</small></div>
+    {sub.windows.length ? sub.windows.map(w => <div className={`limit-peek-row tone-${w.tone ?? "neutral"}`} key={w.name}>
+      <span>{w.name}</span>
+      <div className="limit-bar-track"><div className="limit-bar-fill" style={{ width: `${share(w.usedPercent)}%` }} />{w.passedPercent != null && <span className="limit-bar-mark" style={{ left: `${share(w.passedPercent)}%` }} />}</div>
+      <b>{Math.round(w.usedPercent)} %</b>
+      <small>{w.resetAt ? peekReset(w.resetAt, now) : ""}</small>
+    </div>) : <small>{sub.reason ?? "Остаток неизвестен"}</small>}
+    <LimitTokensLeft sub={sub} scale={scale} />
+  </div>)}
+  <small className="limit-peek-legend">Черта на полоске: сколько времени уже прошло.</small></>;
+}
+
+const boardStore: { board?: LimitBoard | null; at: number; reading: boolean; tell: Set<() => void> } = { at: 0, reading: false, tell: new Set() };
+/** One reading for every ring on the page; the server itself reads the plans at most every 3 minutes. */
+function readBoard() {
+  if (boardStore.reading || Date.now() - boardStore.at < 60_000) return;
+  boardStore.reading = true;
+  void getJson<LimitBoard>("/api/settings/worker-models/subscriptions")
+    .then(data => Array.isArray(data?.subscriptions) ? data : undefined, () => undefined)
+    .then(board => {
+      boardStore.board = board ?? boardStore.board ?? null;
+      boardStore.at = Date.now(); boardStore.reading = false;
+      boardStore.tell.forEach(tell => tell());
+    });
+}
+function useLimitBoard() {
+  React.useEffect(() => {
+    readBoard();
+    const timer = setInterval(() => { if (!document.hidden) readBoard(); }, 180_000);
+    return () => clearInterval(timer);
+  }, []);
+  return React.useSyncExternalStore(tell => { boardStore.tell.add(tell); return () => boardStore.tell.delete(tell); }, () => boardStore.board, () => undefined);
+}
+
+/** Every limit at once while the pointer or the keyboard is on `children`; no click needed. A tap opens and closes it. */
+export function LimitPeek({ side, tap = false, children }: { side: "right" | "top"; tap?: boolean; children: React.ReactNode }) {
+  const board = useLimitBoard(), accounts = useAccountNames();
+  const anchor = React.useRef<HTMLSpanElement>(null), panel = React.useRef<HTMLDivElement>(null), closing = React.useRef(0);
+  const [open, setOpen] = React.useState(false);
+  const [place, setPlace] = React.useState<{ left: number; top: number }>();
+  const show = () => { clearTimeout(closing.current); readBoard(); setOpen(true); };
+  // Time enough to move the pointer over the gap into the panel.
+  const hide = () => { clearTimeout(closing.current); closing.current = window.setTimeout(() => setOpen(false), 150); };
+  React.useEffect(() => () => clearTimeout(closing.current), []);
+  React.useLayoutEffect(() => {
+    // The wrapper has no box of its own: the button inside it is the anchor.
+    const button = anchor.current?.firstElementChild;
+    if (!open || !button || !panel.current) return setPlace(undefined);
+    const { width, height } = panel.current.getBoundingClientRect();
+    setPlace(peekPlace(button.getBoundingClientRect(), { width, height }, { width: window.innerWidth, height: window.innerHeight }, side));
+  }, [open, board, side]);
+  React.useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => { if (![anchor.current, panel.current].some(box => box?.contains(event.target as Node))) setOpen(false); };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") setOpen(false); };
+    document.addEventListener("pointerdown", outside); document.addEventListener("keydown", escape);
+    return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", escape); };
+  }, [open]);
+  return <span className="limit-peek-anchor" ref={anchor}
+    onPointerEnter={event => { if (event.pointerType === "mouse") show(); }} onPointerLeave={event => { if (event.pointerType === "mouse") hide(); }}
+    onFocus={event => { if (event.target.matches(":focus-visible")) show(); }} onBlur={hide}
+    onClick={event => { if (tap && !panel.current?.contains(event.target as Node)) { if (open && (event.nativeEvent as PointerEvent).pointerType !== "mouse") setOpen(false); else show(); } }}>
+    {children}
+    {open && createPortal(<div ref={panel} className="limit-peek" role="group" aria-label="Лимиты подписок" style={place ?? { left: 0, top: 0, visibility: "hidden" }}><LimitPeekBody board={board} accounts={accounts} /></div>, document.body)}
+  </span>;
+}
+
+/** The small ring beside the model of a chat, like the one of Claude Code. */
+export function LimitRing({ model }: { model?: string }) {
+  const board = useLimitBoard();
+  const top = board ? ringLimit(board.subscriptions, model) : undefined;
+  const used = top ? share(top.window.usedPercent) : 0;
+  return <LimitPeek side="top" tap><button type="button" className={`limit-ring tone-${top?.window.tone ?? "neutral"}`} aria-label={top ? `Лимиты. ${subscriptionName(top.sub)}, ${top.window.name.toLowerCase()}: использовано ${Math.round(used)} %` : "Лимиты"}>
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" strokeWidth="3"><circle className="limit-ring-track" cx="12" cy="12" r="8" /><circle className="limit-ring-used" cx="12" cy="12" r="8" pathLength={100} strokeDasharray={`${used} 100`} transform="rotate(-90 12 12)" /></svg>
+  </button></LimitPeek>;
+}
+
 export function SubscriptionLimits({ request }: { request: <T>(path: string) => Promise<T> }) {
   const [board, setBoard] = React.useState<LimitBoard | null>();
+  const [saved, setSaved] = React.useState(0);
+  const accounts = useAccountNames();
   React.useEffect(() => {
     let active = true;
     const load = () => request<LimitBoard>("/api/settings/worker-models/subscriptions")
@@ -124,7 +320,7 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
     // The server reads the plans at most every 3 minutes.
     const timer = setInterval(() => { void load(); }, 180_000);
     return () => { active = false; clearInterval(timer); };
-  }, [request]);
+  }, [request, saved]);
   return <section className="card limit-board">
     <h2 className="section-title">Подписки</h2>
     {board === undefined ? <p role="status">Читаю лимиты подписок…</p>
@@ -133,8 +329,10 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
         <p className="limit-headline">{board.headline}</p>
         {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
           <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
-          {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">Остаток неизвестен</span>}
+          <AccountOwner account={accounts.find(account => account.id === s.accountId)} onSaved={() => setSaved(count => count + 1)} />
+          {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
         </div>)}
+        <ModelLimitSection accounts={board.modelRates} subscriptions={board.subscriptions} />
       </>}
   </section>;
 }
@@ -355,14 +553,19 @@ export function dayTicks(count: number, fit: number): number[] {
 }
 const MODEL_BRANDS: Record<string, string> = { gpt: "GPT", glm: "GLM", minimax: "MiniMax", deepseek: "DeepSeek", grok: "Grok", claude: "Claude", mimo: "MiMo", gemini: "Gemini", qwen: "Qwen", kimi: "Kimi" };
 const capital = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
-/** One human name per model, as the settings page writes it: «GPT Terra», «GLM 5.4», «MiniMax M4». */
+/**
+ * The one human name of a model, everywhere on the site, always with the recorded version: «GPT-6.2 Sol», «GLM 5.4»,
+ * «MiniMax M4». A record without a version gets none. The way it runs (provider, effort, fast, free) is no part of the name.
+ */
 export function humanModelName(raw: string): string {
-  const base = (raw.split("/").pop() || raw).toLowerCase().replace(/^(free|opencode)-/, "").replace(/-(free|worker|native-api)$/, "");
-  const words = base.split("-").filter(Boolean);
-  if (["haiku", "sonnet", "opus"].includes(base)) return `Claude ${capital(base)}`;
-  if (words[0] === "gpt" && words.length > 2) return ["GPT", ...words.slice(2).map(capital)].join(" ");
-  if (words[0] === "deepseek") return ["DeepSeek", ...words.slice(1).filter((word) => !/^v\d/.test(word)).map(capital)].join(" ");
-  return words.map((word) => MODEL_BRANDS[word] ?? (/^[a-z]\d/.test(word) ? word.toUpperCase() : capital(word))).join(" ") || raw;
+  const base = (raw.trim().split("/").pop() || raw).toLowerCase().replace(/\$\w+$|\[\w+\]$/, "").replace(/--fast$/, "")
+    .replace(/^(free|opencode)-/, "").replace(/-(free|worker|native-api)$/, "").replace(/-20\d{6}$/, "")
+    .replace(/^(gpt-.+)-(minimal|low|medium|high|xhigh|max)$/, "$1");
+  if (["haiku", "sonnet", "opus", "fable"].includes(base)) return `Claude ${capital(base)}`;
+  const words = base.replace(/(?<=-\d+)-(?=\d+(-|$))/g, ".").split(/[-_\s]+/).filter(Boolean)
+    .map((word) => MODEL_BRANDS[word] ?? (/^[a-z]\d/.test(word) ? word.toUpperCase() : capital(word)));
+  if (words[0] === "GPT" && /^\d/.test(words[1] ?? "")) words.splice(0, 2, `GPT-${words[1]}`);
+  return words.join(" ") || raw;
 }
 export function modelTotals(models: Array<{ name: string; count: number }>): Array<{ name: string; count: number }> {
   const totals = models.reduce((sum, item) => sum.set(humanModelName(item.name), (sum.get(humanModelName(item.name)) || 0) + item.count), new Map<string, number>());
@@ -498,12 +701,13 @@ export function CostSection({ days, setDays, reload, report }: {
       <summary style={target}>${job.apiUsd.toFixed(4)} · {job.line}</summary>
       {job.branches.map(b => <div key={b.session} style={{ padding: "6px 12px" }}>
         <strong>{b.parent ? `${b.parent} → ` : ""}{b.session}</strong>
-        {Object.entries(b.models).map(([model, a]) => <div key={model}>{model} · {a.unpriced ? "нет цены" : `$${a.apiUsd.toFixed(4)}`} · вызовов: {a.calls - a.subagentCalls}, у подагентов: {a.subagentCalls}</div>)}
+        {Object.entries(b.models).map(([model, a]) => <div key={model} title={model}>{humanModelName(model)} · {a.unpriced ? "нет цены" : `$${a.apiUsd.toFixed(4)}`} · вызовов: {a.calls - a.subagentCalls}, у подагентов: {a.subagentCalls}</div>)}
       </div>)}
     </details>)}
   </section>;
 }
 import "./quota-page.css";
+export { ClaudeSigninPanel } from "./claude-signin-panel.js";
 
 // «Что модели доводят до конца»: результаты дел, которые раздал пастух, по моделям и размерам.
 

@@ -26,6 +26,8 @@ fn a_call_goes_to_the_machine_that_owns_what_it_names() {
         ("sessions", json!({"action":"list"}), Plan::Join("sessions")),
         ("discover_nodes", json!({}), Plan::Join("nodes")),
         ("discover_instances", json!({}), Plan::Join("instances")),
+        ("discover_instances", json!({"kind":"nodes"}), Plan::Join("nodes")),
+        ("session_messages", json!({"session_ref":"s-c","last_assistant":true}), Plan::Forward(1, "session_messages")),
         ("session_list", json!({"node_ref":"here"}), Plan::Local),
         ("session_list", json!({"node_ref":"c"}), Plan::Only("sessions", 1)),
         ("session_list", json!({"node_ref":"nowhere"}), Plan::Local),
@@ -129,4 +131,16 @@ fn a_machine_that_never_answered_is_no_row_and_a_gap_only_until_it_is_tried() {
         assert_eq!((&all["complete"], &all["nodes"]), (&json!(complete), &page["nodes"]));
         assert_eq!(all["sources"], json!([{"node_ref":null,"peer":"k","ok":false,"error":code}]));
     }
+}
+
+
+#[test]
+fn only_an_unscoped_enable_or_disable_fans_out() {
+    let request = |args: Value| args.as_object().cloned().unwrap();
+    let switch = request(json!({"kind":"skill","change":"disable","names":["one"]}));
+    assert!(fleet_switch_args("extension_set", &switch).is_some());
+    let scoped = request(json!({"kind":"skill","change":"enable","name":"one","instance_ref":"one"}));
+    assert!(fleet_switch_args("extension_set", &scoped).is_none());
+    let add = request(json!({"kind":"skill","change":"add","name":"one"}));
+    assert!(fleet_switch_args("extension_set", &add).is_none());
 }
