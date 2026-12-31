@@ -1,4 +1,4 @@
-mod decide;
+pub(super) mod decide;
 #[cfg(test)]
 mod decide_tests;
 mod intent;
@@ -56,7 +56,9 @@ impl WaitAutomationApplication {
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
-        if unknown_recovery(recover(Wait::snapshot(rule, &state), None)?) {
+        if retry_decision(recover(Wait::snapshot(rule, &state), None)?)
+            == RetryDecision::PreserveUnknown
+        {
             state.phase = "delivery_unknown".into();
             state.detail = Some(
                 "dispatch admission receipt unavailable; automatic resend is forbidden".into(),
@@ -64,19 +66,24 @@ impl WaitAutomationApplication {
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
-        if resume_after::expired(&rule.rule, now_ms()?)? {
-            state.cancel("wait_expired");
-            let _ = self.state_cas(rule, revision, &state)?;
-            return self.snapshot(rule);
-        }
-        match self.validate_proofs(identity, rule) {
-            Ok(locked) => drop(locked),
-            Err(code) if cancel_validation_error(code) => {
-                state.cancel(code);
+        match close_decision(None, resume_after::expired(&rule.rule, now_ms()?)?) {
+            CloseDecision::Expired => {
+                state.cancel("wait_expired");
                 let _ = self.state_cas(rule, revision, &state)?;
                 return self.snapshot(rule);
             }
-            Err(code) => return Err(code),
+            CloseDecision::Continue | CloseDecision::CancelValidation(_) => {}
+        }
+        match self.validate_proofs(identity, rule) {
+            Ok(locked) => drop(locked),
+            Err(code) => match close_decision(Some(code), false) {
+                CloseDecision::CancelValidation(reason) => {
+                    state.cancel(reason);
+                    let _ = self.state_cas(rule, revision, &state)?;
+                    return self.snapshot(rule);
+                }
+                _ => return Err(code),
+            },
         }
         let external_evidence = self.external_condition(identity, rule).await?;
         match reconcile_trigger(rule.due_unix_ms.is_some(), rule.kind()) {
@@ -155,7 +162,9 @@ impl WaitAutomationApplication {
             }
             ReconcileTrigger::ExternalObservation => {}
         }
-        if resume_after::expired(&rule.rule, now_ms()?)? {
+        if close_decision(None, resume_after::expired(&rule.rule, now_ms()?)?)
+            == CloseDecision::Expired
+        {
             state.cancel("wait_expired");
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
@@ -195,13 +204,13 @@ impl WaitAutomationApplication {
                 state.delivery_task = Some(Self::task_id(rule));
                 state.apply_intent(rule, &intent)?;
             } else if !state.wake_cancelled {
-                let none = delivery_has_no_effect(
+                let delivery = delivery_decision(
                     result
                         .as_ref()
                         .and_then(|r| r.structured_content.as_ref())
                         .and_then(|v| v.get("effect")),
                 );
-                state.missing_intent(none);
+                state.missing_intent(delivery == DeliveryDecision::Retry);
             }
             if needs_completion_timestamp(&state.phase, state.completed_at.as_deref()) {
                 state.completed_at = Some(utc_millis(now_ms()?)?);
@@ -213,12 +222,14 @@ impl WaitAutomationApplication {
         // gates stay held through handoff, while the parent gate serializes with stop.
         let mut locked = match self.validate_proofs(identity, rule) {
             Ok(v) => v,
-            Err(code) if cancel_validation_error(code) => {
-                state.cancel(code);
-                let _ = self.state_cas(rule, revision, &state)?;
-                return self.snapshot(rule);
-            }
-            Err(code) => return Err(code),
+            Err(code) => match close_decision(Some(code), false) {
+                CloseDecision::CancelValidation(reason) => {
+                    state.cancel(reason);
+                    let _ = self.state_cas(rule, revision, &state)?;
+                    return self.snapshot(rule);
+                }
+                _ => return Err(code),
+            },
         };
         state.begin_dispatch()?;
         if !Self::state_cas_locked(
@@ -315,13 +326,13 @@ impl WaitAutomationApplication {
             state.delivery_task = Some(Self::task_id(rule));
             state.apply_intent(rule, &intent)?;
         } else if !state.wake_cancelled {
-            let none = delivery_has_no_effect(
+            let delivery = delivery_decision(
                 result
                     .as_ref()
                     .and_then(|r| r.structured_content.as_ref())
                     .and_then(|v| v.get("effect")),
             );
-            state.missing_intent(none);
+            state.missing_intent(delivery == DeliveryDecision::Retry);
         }
         if needs_completion_timestamp(&state.phase, state.completed_at.as_deref()) {
             state.completed_at = Some(utc_millis(now_ms()?)?);

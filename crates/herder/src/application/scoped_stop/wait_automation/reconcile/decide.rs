@@ -24,8 +24,35 @@ pub(super) fn cancel_validation_error(code: &str) -> bool {
     )
 }
 
-pub(super) fn unknown_recovery(recovery: &str) -> bool {
-    recovery == "delivery_unknown"
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetryDecision {
+    Retry,
+    PreserveUnknown,
+}
+
+pub(super) fn retry_decision(recovery: &str) -> RetryDecision {
+    if recovery == "delivery_unknown" {
+        RetryDecision::PreserveUnknown
+    } else {
+        RetryDecision::Retry
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseDecision<'a> {
+    Continue,
+    CancelValidation(&'a str),
+    Expired,
+}
+
+pub(super) fn close_decision(validation_error: Option<&str>, expired: bool) -> CloseDecision<'_> {
+    if let Some(code) = validation_error.filter(|code| cancel_validation_error(code)) {
+        CloseDecision::CancelValidation(code)
+    } else if expired {
+        CloseDecision::Expired
+    } else {
+        CloseDecision::Continue
+    }
 }
 
 pub(super) fn dependency_turn_selection(
@@ -53,8 +80,18 @@ pub(super) fn dependency_waiting_message(next: bool) -> &'static str {
     }
 }
 
-pub(super) fn delivery_has_no_effect(effect: Option<&Value>) -> bool {
-    effect == Some(&json!("none"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeliveryDecision {
+    Retry,
+    PreserveUnknown,
+}
+
+pub(super) fn delivery_decision(effect: Option<&Value>) -> DeliveryDecision {
+    if effect == Some(&json!("none")) {
+        DeliveryDecision::Retry
+    } else {
+        DeliveryDecision::PreserveUnknown
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,5 +158,33 @@ pub(super) fn dependency_update(
         (false, true) => DependencyUpdate::Completed,
         (true, false) => DependencyUpdate::PinnedAndWaiting,
         (true, true) => DependencyUpdate::PinnedAndCompleted,
+    }
+}
+
+/// Whether a registered rule needs another reconciliation pass.
+/// The driver owns the cadence; a retry means its next ordinary tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::application::scoped_stop::wait_automation) enum NextCheck {
+    NothingUntilChange,
+    ReconcileOnNextDriverTick,
+}
+
+pub(in crate::application::scoped_stop::wait_automation) fn next_check(
+    state: Result<(u64, WaitState)>,
+    intent: Result<Option<String>>,
+) -> NextCheck {
+    let (Ok((_, state)), Ok(intent)) = (state, intent) else {
+        return NextCheck::ReconcileOnNextDriverTick;
+    };
+    match intent.as_deref() {
+        None if state.settled() && state.delivery_task.is_none() => NextCheck::NothingUntilChange,
+        Some(phase @ ("confirmed" | "rejected"))
+            if state.phase == phase
+                && state.delivery_task.is_some()
+                && state.completed_at.is_some() =>
+        {
+            NextCheck::NothingUntilChange
+        }
+        _ => NextCheck::ReconcileOnNextDriverTick,
     }
 }

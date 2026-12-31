@@ -46,18 +46,49 @@ fn validation_errors_cancel_only_the_three_existing_stop_conditions() {
 }
 
 #[test]
-fn recovery_marks_unknown_only_for_the_exact_unknown_phase() {
+fn retry_decision_preserves_unknown_and_retries_only_proven_non_unknown_states() {
+    use RetryDecision as R;
     let cases = [
-        ("delivery_unknown", true),
-        ("armed", false),
-        ("dispatching", false),
-        ("confirmed", false),
-        ("rejected", false),
-        ("failed", false),
-        ("", false),
+        ("delivery_unknown", R::PreserveUnknown),
+        ("armed", R::Retry),
+        ("dispatching", R::Retry),
+        ("confirmed", R::Retry),
+        ("rejected", R::Retry),
+        ("failed", R::Retry),
+        ("", R::Retry),
     ];
     for (phase, expected) in cases {
-        assert_eq!(unknown_recovery(phase), expected, "{phase}");
+        assert_eq!(retry_decision(phase), expected, "{phase}");
+    }
+}
+
+#[test]
+fn close_decision_prioritizes_validation_cancellation_then_expiry() {
+    use CloseDecision as C;
+    let cases = [
+        (None, false, C::Continue),
+        (None, true, C::Expired),
+        (
+            Some("human_stop_active"),
+            false,
+            C::CancelValidation("human_stop_active"),
+        ),
+        (
+            Some("human_stop_generation_changed"),
+            false,
+            C::CancelValidation("human_stop_generation_changed"),
+        ),
+        (
+            Some("session_binding_changed"),
+            false,
+            C::CancelValidation("session_binding_changed"),
+        ),
+        (Some("unauthorized"), false, C::Continue),
+        (Some("store_unavailable"), true, C::Expired),
+        (Some("unauthorized"), false, C::Continue),
+    ];
+    for (validation, expired, expected) in cases {
+        assert_eq!(close_decision(validation, expired), expected);
     }
 }
 
@@ -107,12 +138,19 @@ fn dependency_waiting_text_preserves_both_existing_messages() {
 }
 
 #[test]
-fn delivery_no_effect_requires_the_exact_none_value() {
+fn delivery_decision_retries_only_an_exact_proven_none_effect() {
+    use DeliveryDecision as D;
     let none = json!("none");
     let other = json!("queued");
-    let cases = [(Some(&none), true), (Some(&other), false), (None, false)];
+    let accepted = json!("accepted");
+    let cases = [
+        (Some(&none), D::Retry),
+        (Some(&other), D::PreserveUnknown),
+        (Some(&accepted), D::PreserveUnknown),
+        (None, D::PreserveUnknown),
+    ];
     for (effect, expected) in cases {
-        assert_eq!(delivery_has_no_effect(effect), expected);
+        assert_eq!(delivery_decision(effect), expected);
     }
 }
 
@@ -222,4 +260,81 @@ fn every_terminal_native_status_counts_as_completion_but_running_does_not() {
             expected
         );
     }
+}
+
+#[test]
+fn next_check_table_preserves_quiet_retry_and_delivery_reconciliation() {
+    use NextCheck as N;
+    let rule = super::super::resume_after::tests::timer();
+    let cases: Vec<(&str, WaitState, Result<Option<String>>, N)> = {
+        let mut cancelled = WaitState::new(&rule);
+        cancelled.phase = "cancelled".into();
+
+        let mut confirmed = WaitState::new(&rule);
+        confirmed.phase = "confirmed".into();
+        confirmed.delivery_task = Some("task".into());
+        confirmed.completed_at = Some("done".into());
+
+        let mut missing_timestamp = confirmed.clone();
+        missing_timestamp.completed_at = None;
+
+        let mut mismatched = confirmed.clone();
+        mismatched.phase = "rejected".into();
+
+        let mut unknown = confirmed.clone();
+        unknown.phase = "cancelled".into();
+
+        vec![
+            (
+                "settled without delivery",
+                cancelled,
+                Ok(None),
+                N::NothingUntilChange,
+            ),
+            (
+                "confirmed receipt",
+                confirmed,
+                Ok(Some("confirmed".into())),
+                N::NothingUntilChange,
+            ),
+            (
+                "missing completion timestamp",
+                missing_timestamp,
+                Ok(Some("confirmed".into())),
+                N::ReconcileOnNextDriverTick,
+            ),
+            (
+                "mismatched delivery",
+                mismatched,
+                Ok(Some("confirmed".into())),
+                N::ReconcileOnNextDriverTick,
+            ),
+            (
+                "unknown delivery",
+                unknown,
+                Ok(Some("unknown".into())),
+                N::ReconcileOnNextDriverTick,
+            ),
+            (
+                "active wait",
+                WaitState::new(&rule),
+                Ok(None),
+                N::ReconcileOnNextDriverTick,
+            ),
+            (
+                "intent read failure",
+                WaitState::new(&rule),
+                Err("store_unavailable"),
+                N::ReconcileOnNextDriverTick,
+            ),
+        ]
+    };
+    for (name, state, intent, expected) in cases {
+        assert_eq!(next_check(Ok((1, state)), intent), expected, "{name}");
+    }
+    assert_eq!(
+        next_check(Err("wait_state_missing"), Ok(None)),
+        N::ReconcileOnNextDriverTick,
+        "missing state must remain eligible for reconciliation"
+    );
 }
