@@ -101,6 +101,155 @@ async fn a_cut_write_nobody_can_check_still_ends_the_run() {
     assert_eq!((done.state, done.error.as_deref()), (JobState::Failed, Some(UNCONFIRMED_EXTERNAL_EFFECT)));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_exec_cut_by_restart_repeats_only_when_declared() {
+    use crate::application::process_bindings::ProcessRuntimeConfig;
+    use crate::process::{
+        capture_process, CompletionReason, CompletionReceipt, ExecutionState, ExecutionStore,
+    };
+    use native_policy::{NativeExecConfig, NativeExecPolicy};
+
+    for repeat in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let runtime: ProcessRuntimeConfig = serde_json::from_value(json!({
+            "version":1,"node_ref":"test-node","worker":std::env::current_exe().unwrap(),
+            "execution_root":directory.path().join("processes"),"administrators":["owner"],
+            "resources":{"storage_id":"test","authority_node":"test-node","root":directory.path().join("resources"),"schema":"v1","route":{"type":"local"}}
+        })).unwrap();
+        let config: NativeExecConfig = serde_json::from_value(json!({
+            "enabled":true,"uid":unsafe{libc::geteuid()},"gid":unsafe{libc::getegid()},
+            "allowed_cwds":[workspace],"default_cwd":workspace,"isolation":{"kind":"trusted_user"}
+        }))
+        .unwrap();
+        let port = Arc::new(FakeChild(Arc::new(AtomicUsize::new(0))));
+        let open = || {
+            let policy = NativeExecPolicy::new(
+                config.clone(),
+                "owner",
+                "test-node",
+                "test-instance",
+                "test-generation",
+                &runtime,
+                vec![directory.path().join("owner.db")],
+            )
+            .unwrap();
+            let store = ExecutionStore::open(&runtime.execution_root, &runtime.node_ref).unwrap();
+            let executor = Arc::new(NativeExec::new(
+                store,
+                runtime.worker.clone(),
+                policy,
+                principal(),
+                "test-instance".into(),
+            ));
+            let Ok(app) = Arc::try_unwrap(hosted(directory.path(), port.clone())) else {
+                panic!("fixture owns its engine");
+            };
+            (app.with_native_exec(executor.clone()), executor)
+        };
+        let (app, executor) = open();
+        let options = if repeat {
+            json!({"argv":["/bin/true"],"onCut":"repeat"})
+        } else {
+            json!({"argv":["/bin/true"]})
+        };
+        let script =
+            format!("async function main() {{ return (await exec({options})).exitCode; }}");
+        let (run, source) = immediate_fixture(&app, "native-cut", &script);
+        app.jobs
+            .update(&run.id, |job| {
+                let metadata = job.metadata.as_mut().unwrap();
+                metadata["owner_principal"] = json!("owner");
+                metadata["owner_instance_id"] = json!("test-instance");
+                metadata["native_exec_policy"] = json!(executor.policy_generation());
+            })
+            .unwrap();
+        app.advance_with_cursor(run.id.clone(), source, Journal::new(), None)
+            .await;
+        let waiting = app.jobs.get(&run.id).unwrap().unwrap();
+        assert_eq!(waiting.state, JobState::Waiting);
+        let original = waiting.result.unwrap()["dispatch"]["0:exec"]["nativeExec"]["executionId"]
+            .as_str()
+            .expect("first attempt is prepared")
+            .to_owned();
+        let store = ExecutionStore::from_existing_root(&runtime.execution_root).unwrap();
+        let mut lost = store.load_record(&original).unwrap();
+        let mut gone = capture_process(std::process::id(), "test-node").unwrap();
+        gone.start_ticks += 1;
+        lost.state = ExecutionState::Running;
+        lost.started_at_unix_ms = Some(lost.created_at_unix_ms);
+        lost.worker = Some(gone.clone());
+        // The supervisor can disappear before recording the root identity.
+        lost.process = (!repeat).then_some(gone);
+        store.save_record(&lost).unwrap();
+        drop((app, executor));
+
+        let (app, _) = open();
+        if repeat {
+            app.tick();
+            let replacement = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let saved = app.jobs.get(&run.id).unwrap().unwrap();
+                    assert!(!saved.state.terminal(), "{saved:?}");
+                    if let Some(id) = saved
+                        .result
+                        .as_ref()
+                        .and_then(|result| {
+                            result["dispatch"]["0:exec"]["nativeExec"]["executionId"].as_str()
+                        })
+                        .filter(|id| *id != original.as_str())
+                    {
+                        break id.to_owned();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("restart must durably prepare the replacement");
+            let mut record = store.load_record(&replacement).unwrap();
+            assert_eq!(record.state, ExecutionState::Prepared);
+            let execution = store.execution_directory(&replacement).unwrap();
+            let receipt = CompletionReceipt {
+                execution_ref: replacement,
+                node_ref: record.node_ref.clone(),
+                reason: CompletionReason::Exited,
+                started_at_unix_ms: None,
+                finished_at_unix_ms: record.created_at_unix_ms,
+                exit_code: Some(0),
+                signal: None,
+                descendant_failure: false,
+                tree_complete: true,
+                process_may_be_running: false,
+                evidence_source: "test".into(),
+                stdout_path: execution.join("stdout.log"),
+                stderr_path: execution.join("stderr.log"),
+                detail: None,
+                io_result: None,
+            };
+            store.finish(&mut record, receipt).unwrap();
+        }
+
+        let finished = terminal_with_ticks(&app, &run.id).await;
+        if repeat {
+            assert_eq!(
+                finished.metadata.as_ref().unwrap()["dispatch"]["0:exec"]["cutExec"]["executionId"],
+                original
+            );
+            assert_eq!(
+                (finished.state, finished.result, finished.error),
+                (JobState::Completed, Some(json!(0)), None)
+            );
+        } else {
+            assert_eq!(finished.state, JobState::Failed);
+            assert!(finished.error.as_deref().is_some_and(
+                |error| error.contains("original execution outcome cannot be confirmed")
+            ));
+        }
+        assert!(store.load_record(&original).unwrap().receipt.is_none());
+    }
+}
 struct GoalItem {
     item: std::sync::Mutex<Value>,
     writes: AtomicUsize,
