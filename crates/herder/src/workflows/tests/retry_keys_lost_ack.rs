@@ -523,7 +523,7 @@ impl ApplicationPort for MissingReceiptChat {
                     ).unwrap().to_rfc3339();
                     if matches!(self.case, EvidenceCase::MissingAnchor) { state.rows.clear(); }
                     state.rows.push(json!({"role":"user","id":"new-prompt","text":message,"timestamp":sent}));
-                    if !matches!(self.case, EvidenceCase::PendingAnswer) {
+                    if !matches!(self.case, EvidenceCase::PendingAnswer | EvidenceCase::LateRead) {
                         let answer = if matches!(self.case, EvidenceCase::WrongSchema) { "{\"ok\":\"bad\"}" } else { "{\"ok\":true}" };
                         state.rows.push(json!({"role":"assistant","id":"new-answer","text":answer,
                             "timestamp":answered,"endTurn":true,"completionStatus":"finished_successfully"}));
@@ -551,6 +551,12 @@ impl ApplicationPort for MissingReceiptChat {
                         if matches!(self.case, EvidenceCase::ReadError)
                             || matches!(self.case, EvidenceCase::LateRead) && state.later_reads == 1 {
                             return Some(CallToolResult::structured_error(json!({"code":"provider_unreachable"})));
+                        }
+                        if matches!(self.case, EvidenceCase::LateRead) && state.later_reads == 2 {
+                            let answered = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms() as i64)
+                                .unwrap().to_rfc3339();
+                            state.rows.push(json!({"role":"assistant","id":"new-answer","text":"{\"ok\":true}",
+                                "timestamp":answered,"endTurn":true,"completionStatus":"finished_successfully"}));
                         }
                     }
                     let ended = if state.sent.is_empty() || matches!(self.case, EvidenceCase::PendingAnswer) { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };
