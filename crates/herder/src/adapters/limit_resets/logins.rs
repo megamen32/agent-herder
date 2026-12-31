@@ -209,7 +209,7 @@ fn zai_logins(own: Option<String>, routed: Vec<(String, String, Option<String>)>
 /// The Claude profile folders herder knows; also listed on the sign-in page.
 /// A profile the owner switched off on the site is left out.
 pub(crate) fn claude_dirs() -> Vec<PathBuf> {
-let dirs = claude_folders(
+    let dirs = claude_folders(
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
@@ -231,7 +231,6 @@ fn claude_folders(listed: Option<&str>, single: Option<&str>, home: Option<&str>
         .filter(|dir| !dir.is_empty()).map(PathBuf::from).collect();
     if !named.is_empty() { return named; }
     home.map(|home| PathBuf::from(home).join(".claude")).into_iter().collect()
-}
 }
 
 fn minimax_login() -> Option<Login> {
