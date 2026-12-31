@@ -113,7 +113,7 @@ pub(super) fn resume_only(idle_only: bool) -> bool {
 }
 
 pub(super) fn watch_closely(running: bool, action: &Action) -> bool {
-    running || action == Action::StopAndContinue
+    running || *action == Action::StopAndContinue
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
