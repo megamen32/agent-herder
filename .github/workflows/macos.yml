@@ -37,6 +37,7 @@ jobs:
       herder: ${{ steps.platform.outputs.herder }}
       watch: ${{ steps.platform.outputs.watch }}
       targets: ${{ steps.platform.outputs.targets }}
+      archive: ${{ steps.platform.outputs.archive }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,6 +59,6 @@ jobs:
     with:
       os: ${{ matrix.os }}
       macos_target: ${{ matrix.target }}
-      macos_archive: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'merge-batch/')) }}
+      macos_archive: ${{ needs.select.outputs.archive == 'true' }}
       native_herder: ${{ needs.select.outputs.herder == 'true' }}
       native_watch: ${{ needs.select.outputs.watch == 'true' }}
