@@ -1,7 +1,7 @@
 use super::*;
 
 /// Read-only observation of a pending native question, not a delivery admission.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NativeQuestion {
     pub form_id: String,
     pub field_key: String,
@@ -10,7 +10,7 @@ pub struct NativeQuestion {
     pub question: ChildQuestion,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AskObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_question: Option<NativeQuestion>,
@@ -22,7 +22,7 @@ pub struct AskObservation {
     pub read_error: Option<WorkflowReadError>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowReadError {
     ConnectionUnavailable,
