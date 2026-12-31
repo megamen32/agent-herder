@@ -12,6 +12,7 @@ use std::cmp::Reverse;
 mod accounts;
 mod ladder;
 mod pace;
+mod route;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
@@ -237,7 +238,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if planner && planning { return None; }
         let names = names(models, topic, task, if planner { Size::L } else { task.size? });
         let steps = if planner { vec![] } else { steps(models, topic, task) };
-        let mut route = worker_models::project_route(models, topic, &every_name(&steps, names));
+        let mut route = route::skip_returned_member(worker_models::project_route(models, topic, &every_name(&steps, names)), task.returned_by.as_deref());
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;

@@ -65,6 +65,27 @@ fn only_leaf_starts_and_cancellation_is_reversible() {
 }
 
 #[test]
+fn an_item_returned_by_a_member_skips_that_member_in_the_route() {
+    let models: WorkerModels = serde_json::from_value(json!({
+        "sizes": {"S": ["Dots", "GLM"]},
+        "projects": {"p": {"folder": "/srv/p"}},
+        "places": {
+            "Dots": {"members": ["author", "other"]},
+            "GLM": {"instance": "oc", "model": "glm"}
+        }
+    })).unwrap();
+    let file = r#"{"type":"task","id":"one","from":"author","text":"do","size":"S","state":"active","assignee":"author"}
+{"type":"task","id":"one","from":"author","state":"open","note":"give it to a worker, not to me"}"#;
+    let mut slots = Slots::default();
+    slots.free_members(1);
+
+    let starts = startable(configured, &fold(file), "p", &models, 1, 0, "r1", &[], &mut slots);
+
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].route[0].members, ["other"]);
+}
+
+#[test]
 fn what_a_free_member_takes_costs_the_project_no_number() {
     let models: WorkerModels = serde_json::from_value(json!({"sizes":{"M":["Dot","GLM"]},"projects":{"p":{"folder":"/srv/p"}},
         "places":{"Dot":{"members":["pro100-dot"]},"GLM":{"instance":"oc","model":"glm"}}})).unwrap();

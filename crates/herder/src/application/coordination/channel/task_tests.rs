@@ -321,6 +321,7 @@ fn an_author_release_does_not_reassign_the_item_to_that_author() {
     release.goal.note = Some("give it to a worker, not to me".into());
     let released = after(&file, release).1;
     assert_eq!(released.task.assignee, None);
+    assert_eq!(released.task.returned_by.as_deref(), Some("coordinator"));
     assert_eq!(released.asked, None);
 }
 

@@ -168,6 +168,9 @@ pub struct Task {
     /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
     pub without_gpt: bool,
+    /// The last member who returned this item; hand-out skips it for the next route.
+    #[serde(skip)]
+    pub returned_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "kindBy")]
@@ -299,6 +302,13 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
             (None, None) => holder,
         }
     };
+    let returned_by = if released_by_holder {
+        Some(line.goal.from.clone())
+    } else if asked == Some(GoalState::Active) || given(&line.assignee).is_some() || given(&line.due).is_some() {
+        None
+    } else {
+        current.and_then(|task| task.returned_by.clone())
+    };
     let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
     let kept = |new: &Option<String>, old: Option<String>| match new {
         Some(_) => given(new).map(Into::into),
@@ -344,6 +354,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         }).flatten(),
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
+        returned_by,
         kind: new_kind,
         kind_by: new_kind_by,
         kind_reason: new_kind_reason,
