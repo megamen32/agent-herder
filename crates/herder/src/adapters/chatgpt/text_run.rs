@@ -2,7 +2,7 @@
 //! the run of a block through herder's GPT Admin connection, and the ledger of blocks on disk. The decisions are pure and
 //! live in the shared module; here are only the edges.
 
-use crate::application::text_commands::{ask::Target, ledger::Record, pace::Pace, sent::Awaited, turn::RememberedAsk, wrap};
+use crate::application::text_commands::{ask::Target, checks, ledger::Record, pace::Pace, sent::Awaited, turn::RememberedAsk, wrap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 const WAIT_MS: u64 = 20_000;
 /// How long the host lets one block run, in seconds.
 const RUN_LIMIT_S: u64 = 3_600;
+/// The host stops a read of the checks when the runner stops waiting for it: no task outlives its read.
+const READ_LIMIT_S: u64 = WAIT_MS / 1000;
 
 /// The runtime settings, from the environment of the runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,8 +23,6 @@ pub(crate) struct Settings {
     pub pace: Pace,
     /// A local command that stands for the host (`<command> <host> <script>`): only for the stand of herder.
     pub local_shell: Option<PathBuf>,
-    /// The `gh` that reads a pull request's checks: the runner has a short PATH of its own.
-    pub gh: PathBuf,
     /// How long a chat waits on the same last message before its tab is loaded again, in seconds (`stall`).
     pub stall_s: u64,
     /// How long a block may run, in seconds, when not `wrap::LIMIT_S`: only the stand makes it short.
@@ -40,7 +40,6 @@ pub(crate) fn settings_from(lookup: impl Fn(&str) -> Option<String>) -> Settings
             per_hour: number("AGENT_HERDER_TEXT_RUN_PER_HOUR").map_or(default.per_hour, |n: u64| n as usize),
         },
         local_shell: lookup("AGENT_HERDER_TEXT_RUN_LOCAL_SHELL").map(PathBuf::from).filter(|path| path.is_absolute()),
-        gh: lookup("AGENT_HERDER_TEXT_RUN_GH").map(PathBuf::from).filter(|path| path.is_absolute()).unwrap_or_else(|| "gh".into()),
         stall_s: number("AGENT_HERDER_TEXT_RUN_STALL_S").filter(|s: &u64| *s > 0).unwrap_or(crate::application::text_commands::stall::FIRST_S),
         block_limit_s: number("AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S").filter(|&s: &u64| s > 0),
     }
@@ -73,8 +72,8 @@ pub(crate) fn reply_of(value: &Value) -> Option<Reply> {
     Some(Reply { task, exit: out["exit_code"].as_i64(), stdout: text("stdout"), stderr: text("stderr"), running: false })
 }
 
-fn shell_args(settings: &Settings, script: &str) -> Value {
-    let mut args = json!({"cmd": script, "timeout": RUN_LIMIT_S});
+fn shell_args(settings: &Settings, script: &str, limit_s: u64) -> Value {
+    let mut args = json!({"cmd": script, "timeout": limit_s});
     if let Some(user) = &settings.run_as_user {
         args["run_as_user"] = json!(user);
     }
@@ -82,11 +81,11 @@ fn shell_args(settings: &Settings, script: &str) -> Value {
 }
 
 /// Pure: the hub code that starts `shell_exec` as a durable task, or reads the task `task`, and waits for it a while.
-pub(crate) fn hub_code(settings: &Settings, target: &Target, script: &str, task: Option<&str>) -> String {
+pub(crate) fn hub_code(settings: &Settings, target: &Target, script: &str, task: Option<&str>, limit_s: u64) -> String {
     let start = format!(
         "const t=await mcp.tasks.start({},'shell_exec',{});id=t.taskId||t.id||(t.task&&t.task.taskId);",
         json!(format!("shell:{}", target.host)),
-        shell_args(settings, script)
+        shell_args(settings, script, limit_s)
     );
     let begin = match task {
         Some(task) => format!("let id={};", json!(task)),
@@ -101,6 +100,10 @@ return {{task_id:id,out:(w&&w.result)||null}};"
 /// Runs the script of a block on its host, or reads the task that runs it. A block the host already ran is only read: the
 /// script itself keeps it to one run (`wrap::script`).
 pub(crate) async fn run(settings: &Settings, target: &Target, script: &str, task: Option<&str>) -> Result<Reply, String> {
+    run_within(settings, target, script, task, RUN_LIMIT_S).await
+}
+
+async fn run_within(settings: &Settings, target: &Target, script: &str, task: Option<&str>, limit_s: u64) -> Result<Reply, String> {
     let limited = settings.block_limit_s.map(|limit_s| wrap::limited(script, limit_s));
     let script = limited.as_deref().unwrap_or(script);
     if let Some(local) = &settings.local_shell {
@@ -108,19 +111,35 @@ pub(crate) async fn run(settings: &Settings, target: &Target, script: &str, task
     }
     let link = crate::application::fleet::relay::Relay::link();
     let relay = link.relay()?;
-    let read = relay.exec_code(hub_code(settings, target, script, task)).await;
+    let read = relay.exec_code(hub_code(settings, target, script, task, limit_s)).await;
     match read {
         Ok(value) => reply_of(&value).ok_or_else(|| "the hub's answer has no task".to_owned()),
         // A task the hub no longer knows: the same script reads the outcome on the host by the block's key.
         Err(_) if task.is_some() => {
             let value = relay
-                .call(&format!("shell:{}", target.host), "shell_exec", shell_args(settings, script))
+                .call(&format!("shell:{}", target.host), "shell_exec", shell_args(settings, script, limit_s))
                 .await
                 .map_err(str::to_owned)?;
             reply_of(&json!({"task_id": task, "out": value})).ok_or_else(|| "no reply".to_owned())
         }
         Err(failure) => Err(failure.code().to_owned()),
     }
+}
+
+/// Reads the head of a pull request on the host of the chat, the way its blocks run: with the `gh` of the user there, for
+/// the runner itself has no GitHub login.
+pub(crate) async fn read_checks(settings: &Settings, target: &Target, url: &str) -> Result<Value, String> {
+    // shortcut: the answer of gh travels through the relay's 64 KB like the output of a block; a PR with some 200 checks
+    // is told as unreadable after five reads, never shown green — project the rollup on the host when such a PR is waited for.
+    reading_of(&run_within(settings, target, &checks::read_command(url), None, READ_LIMIT_S).await?)
+}
+
+/// Pure: the rollup out of what the host answered to `checks::read_command`.
+pub(crate) fn reading_of(reply: &Reply) -> Result<Value, String> {
+    if reply.running {
+        return Err(format!("the host did not answer within {} s", WAIT_MS / 1000));
+    }
+    checks::read_of(reply.exit, &reply.stdout, &reply.stderr)
 }
 
 async fn run_locally(command: &Path, target: &Target, script: &str) -> Result<Reply, String> {
@@ -212,17 +231,16 @@ mod tests {
     #[test]
     fn table_the_settings_come_from_the_environment() {
         let values = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned());
-        assert_eq!(settings_from(values(&[])), Settings { run_as_user: None, pace: Pace::default(), local_shell: None, gh: "gh".into(), stall_s: 60, block_limit_s: None });
+        assert_eq!(settings_from(values(&[])), Settings { run_as_user: None, pace: Pace::default(), local_shell: None, stall_s: 60, block_limit_s: None });
         let set = settings_from(values(&[
             ("AGENT_HERDER_TEXT_RUN_USER", "roomhacker"),
             ("AGENT_HERDER_TEXT_RUN_GAP_S", "7"),
             ("AGENT_HERDER_TEXT_RUN_PER_HOUR", "30"),
             ("AGENT_HERDER_TEXT_RUN_LOCAL_SHELL", "relative/shell"),
             ("AGENT_HERDER_TEXT_RUN_STALL_S", "5"),
-            ("AGENT_HERDER_TEXT_RUN_GH", "/opt/homebrew/bin/gh"),
             ("AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S", "3"),
         ]));
-        let expected = Settings { run_as_user: Some("roomhacker".into()), pace: Pace { gap_s: 7, per_hour: 30 }, local_shell: None, gh: "/opt/homebrew/bin/gh".into(), stall_s: 5, block_limit_s: Some(3) };
+        let expected = Settings { run_as_user: Some("roomhacker".into()), pace: Pace { gap_s: 7, per_hour: 30 }, local_shell: None, stall_s: 5, block_limit_s: Some(3) };
         assert_eq!(set, expected);
         assert_eq!(settings_from(values(&[("AGENT_HERDER_TEXT_RUN_STALL_S", "0")])).stall_s, 60, "no zero pause");
         for zero in ["0", "x", ""] {
@@ -246,12 +264,20 @@ mod tests {
 
     #[test]
     fn the_hub_code_starts_a_task_once_and_then_reads_it() {
-        let settings = Settings { run_as_user: Some("u".into()), pace: Pace::default(), local_shell: None, gh: "gh".into(), stall_s: 60, block_limit_s: None };
+        let settings = Settings { run_as_user: Some("u".into()), pace: Pace::default(), local_shell: None, stall_s: 60, block_limit_s: None };
         let target = Target { host: "server-100".into(), folder: "/w".into() };
-        let start = hub_code(&settings, &target, "echo 'x'", None);
+        let start = hub_code(&settings, &target, "echo 'x'", None, RUN_LIMIT_S);
         assert!(start.contains(r#"mcp.tasks.start("shell:server-100",'shell_exec',{"cmd":"echo 'x'","run_as_user":"u","timeout":3600})"#), "{start}");
-        let read = hub_code(&settings, &target, "echo 'x'", Some("t1"));
+        let read = hub_code(&settings, &target, "echo 'x'", Some("t1"), RUN_LIMIT_S);
         assert!(read.starts_with(r#"let id="t1";const w=await mcp.tasks.wait(id"#) && !read.contains("tasks.start"), "{read}");
+    }
+
+    #[test]
+    fn a_read_of_the_checks_stops_on_the_host_when_the_runner_stops_waiting() {
+        let settings = Settings { run_as_user: None, pace: Pace::default(), local_shell: None, stall_s: 60, block_limit_s: None };
+        let target = Target::default();
+        let read = hub_code(&settings, &target, "gh pr view", None, READ_LIMIT_S);
+        assert!(read.contains(r#"{"cmd":"gh pr view","timeout":20})"#) && read.contains(&format!("timeout_ms:{WAIT_MS}")), "{read}");
     }
 
     #[test]
@@ -279,12 +305,21 @@ mod tests {
     fn a_check_wait_keeps_its_chat_even_after_a_day_offline() {
         let mut ledger = Ledger::default();
         ledger.working.insert("chat".into(), ("session".into(), 5));
-        let wait = crate::application::text_commands::checks::Wait::new("checks:a".into(), "url".into(), 5);
+        let wait = crate::application::text_commands::checks::Wait::new("checks:a".into(), "url".into(), Target::default(), 5);
         ledger.checks.insert("chat".into(), wait.clone());
         let mut restored: Ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
         restored.expire(100_000);
         assert!(restored.working.contains_key("chat"));
         assert_eq!(restored.checks["chat"], wait);
+    }
+
+    #[test]
+    fn a_check_read_the_host_has_not_answered_is_a_failed_read() {
+        let rollup = json!({"state":"OPEN","statusCheckRollup":[]});
+        let said = Reply { exit: Some(0), stdout: rollup.to_string(), ..Reply::default() };
+        assert_eq!(reading_of(&said), Ok(rollup));
+        assert_eq!(reading_of(&Reply { running: true, ..Reply::default() }), Err("the host did not answer within 20 s".into()));
+        assert_eq!(reading_of(&Reply { exit: Some(4), stderr: "refused".into(), ..Reply::default() }), Err("gh pr view failed (exit 4): refused".into()));
     }
 
     #[test]

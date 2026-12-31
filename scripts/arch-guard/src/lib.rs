@@ -47,7 +47,7 @@ pub fn violations(changes: &[Change<'_>]) -> Vec<String> {
                 "{}: new file exceeds 800 lines ({})",
                 change.path, change.head
             ));
-        } else if change.status != Status::Added && change.base > 800 && change.head > change.base {
+        } else if change.status != Status::Added && change.head > 800 && change.head > change.base {
             result.push(format!(
                 "{}: oversized file grew ({} -> {})",
                 change.path, change.base, change.head
@@ -76,7 +76,9 @@ mod tests {
             ("src/a.ts", Status::Modified, 10, 9, false),
             ("other/a.rs", Status::Added, 0, 800, false),
             ("other/a.rs", Status::Added, 0, 801, true),
-            ("other/a.rs", Status::Modified, 800, 801, false),
+            ("other/a.rs", Status::Modified, 799, 800, false),
+            ("other/a.rs", Status::Modified, 799, 801, true),
+            ("other/a.rs", Status::Modified, 800, 801, true),
             ("other/a.rs", Status::Modified, 801, 802, true),
             ("other/a.rs", Status::Modified, 801, 801, false),
             ("other/a.rs", Status::Modified, 801, 800, false),

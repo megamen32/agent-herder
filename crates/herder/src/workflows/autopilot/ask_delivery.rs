@@ -91,10 +91,13 @@ pub fn warnings(chat: &str, pending: &[Intent], runs: &[RunView], now_ms: u64) -
                         ask_run::attempt_of(latest)
                     ),
                 },
-                Delivery::Unknown | Delivery::Sent => format!(
-                    "chat {chat}: ask {} ended with an unknown delivery outcome; not resent, reconcile by key",
-                    intent.key
-                ),
+                Delivery::Unknown | Delivery::Sent => {
+                    if super::unknown_ask::Recovery::for_attempt(None, &intent.key, latest).is_some() {
+                        format!("chat {chat}: checking the {}'s chat after an unknown delivery outcome", role_name(&intent.effect))
+                    } else {
+                        format!("chat {chat}: ask {} ended with an unknown delivery outcome; not resent, reconcile by key", intent.key)
+                    }
+                },
             })
         })
         .collect()
@@ -103,6 +106,14 @@ pub fn warnings(chat: &str, pending: &[Intent], runs: &[RunView], now_ms: u64) -
 /// Pure: when the next attempt goes, in the words of a warning.
 fn when(wait_min: u64) -> String {
     if wait_min <= 1 { "on the next minute".into() } else { format!("in {wait_min} min") }
+}
+
+fn role_name(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::AskSummarizer { .. } => "summarizer",
+        Effect::AskLeader { .. } => "leader",
+        _ => "role",
+    }
 }
 
 fn is_ask(effect: &Effect) -> bool {
