@@ -185,6 +185,12 @@ mod tests {
     }
 
     #[test]
+    fn accepts_a_new_minor_adapter_version_with_the_same_major() {
+        let config = parse(&pairs(&[("AHAP_VERSION", "0.2")], &["AHAP_VERSION"]));
+        assert!(config.is_ok(), "a compatible minor AHAP version must work: {config:?}");
+    }
+
+    #[test]
     fn valid_env_gets_documented_defaults() {
         let config = parse(&pairs(&[], &[])).unwrap();
         assert_eq!(config.host, "local");
