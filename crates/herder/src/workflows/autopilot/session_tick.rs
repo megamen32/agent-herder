@@ -129,7 +129,8 @@ pub async fn run_account(
                 Ok(Some(snapshot))
             }
         };
-        let goal = goals.get(chat);
+        let run = known.and_then(|record| record.runtime.run.as_ref());
+        let goal = goals.get(chat).and_then(|goals| declared::for_run(goals, run));
         let seen = match &reading {
             Ok(Some(snapshot)) if facts::due(known, snapshot) => {
                 facts::collect(row.and_then(|row| row.cwd.as_deref()), &facts::claimed_text(snapshot, goal.map(|declared| &declared.goal))).await
@@ -137,7 +138,7 @@ pub async fn run_account(
             _ => None,
         };
         let read_ok = matches!(reading, Ok(Some(_)));
-        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &reading, Brief { goal: goal.map(|declared| &declared.goal), facts: seen.as_ref() }, &runs, at_ms, now_ms).await?;
+        let (ran, chat_warnings) = settle(app, definition, account, &port, identity, chat, &reading, Brief { goal: goal.map(|declared| &declared.goal), topic: goal.map(|declared| declared.topic.as_str()), facts: seen.as_ref() }, &runs, at_ms, now_ms).await?;
         warnings.extend(chat_warnings);
         if ran && read_ok && !row.is_some_and(|row| row.stopped) && report_first_turn(app, definition, account, chat, page, &status)? {
             // The report is owed by the record now: this settle sends it without waiting for the next minute.

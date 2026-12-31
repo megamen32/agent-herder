@@ -18,7 +18,7 @@ Code that checks whether a resource is taken must never block: a taken, expired 
 
 ## Letters
 
-As few as possible. What can be undone you do at once and silently: roll out what is ready yourself with `herder-rollout apply`, without waiting for someone else's rollout or agreeing it. Write only if something others use is broken (`important`) or your work stands still without the answer (`question`), and put the whole context into that one letter. Only the owner can forbid something or order waiting. Ask them before deleting data, spending, changing keys or stopping a shared service.
+Work in parallel and send as few letters as possible. There is no numerical limit: one letter with the whole context costs less than waking someone twice. What can be undone you do at once and silently: roll out what is ready yourself with `herder-rollout apply`, without waiting for someone else's rollout or agreeing it. Write only if something others use is broken (`important`) or your work stands still without the answer (`question`), and put the whole context into that one letter. Only the owner can forbid something or order waiting. Ask them before deleting data, spending, changing keys or stopping a shared service.
 
 ## Coordination decision checks
 

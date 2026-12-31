@@ -5,6 +5,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}}
 use serde::Deserialize;
 use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
+mod why;
 mod forms;
 mod common;
 pub(crate) mod shared;
@@ -109,26 +110,22 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
     for (source,result) in sources.iter().zip(ordinary) {
         let name=format!("human_request:{}:{}",source.host,source.instance);
         asked.insert(name.clone());
-        failed.insert(name.clone());
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
-        let Some(rows)=data["questions"].as_array() else {continue};
-        let mut partial=data["partial"]==true;
-        for row in rows {
-            if let Some(item)=ordinary_row(row) {insert(item,&name);} else {partial=true;}
+        let (rows,mut said)=why::rows(result.as_ref());
+        for row in &rows {
+            if let Some(item)=ordinary_row(row) {insert(item,&name);} else {said=Some(why::UNREADABLE_ROW.into());}
         }
-        if !partial {failed.remove(&name);}
+        why::note(&name,said.as_deref());
+        if said.is_some() {failed.insert(name);}
     }
     for (source,result) in codex {
         let name=format!("codex:{}:{}",source.host,source.instance);
         asked.insert(name.clone());
-        failed.insert(name.clone());
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
-        let Some(rows)=data["questions"].as_array() else {continue};
-        let mut partial=data["partial"]==true;
-        for row in rows {
-            if let Some(item)=codex_row(row) {insert(item,&name);} else {partial=true;}
+        let (rows,mut said)=why::rows(result.as_ref());
+        for row in &rows {
+            if let Some(item)=codex_row(row) {insert(item,&name);} else {said=Some(why::UNREADABLE_ROW.into());}
         }
-        if !partial {failed.remove(&name);}
+        why::note(&name,said.as_deref());
+        if said.is_some() {failed.insert(name);}
     }
     // Reject duplicate Claude question IDs rather than silently choosing a
     // different owner source. The native ID binds the registered target.
@@ -138,18 +135,16 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         let host=&source.host;
         let name=format!("claude:{host}:{}",source.instance);
         asked.insert(name.clone());
-        failed.insert(name.clone());
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
-        let Some(rows)=data["questions"].as_array() else {continue};
-        let mut partial=data["partial"]==true;
-        for row in rows {
+        let (rows,mut said)=why::rows(result.as_ref());
+        for row in &rows {
             if let Some(mut item)=claude_row(row,host) {
                 item["origin"]=json!(name);
                 let id=item["id"].as_str().unwrap().to_owned();
-                if claude_items.insert(id.clone(),item).is_some() {ambiguous.insert(id);partial=true;}
-            } else {partial=true;}
+                if claude_items.insert(id.clone(),item).is_some() {ambiguous.insert(id);said=Some("the same question from two sources".into());}
+            } else {said=Some(why::UNREADABLE_ROW.into());}
         }
-        if !partial {failed.remove(&name);}
+        why::note(&name,said.as_deref());
+        if said.is_some() {failed.insert(name);}
     }
     for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item,"claude");}}
     // Dot pickers come from reads herder already made: a local memory, never a
