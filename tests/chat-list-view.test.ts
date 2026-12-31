@@ -94,6 +94,9 @@ describe('chat list: what the page says', () => {
     expect(odd?.reason).not.toContain('E42');
     expect(odd?.hint).not.toContain('E42');
     expect(sessionDetailsErrorText('request timed out')?.reason).toBe('Чат не ответил вовремя');
+    const busy = sessionDetailsErrorText('node_busy');
+    expect(busy?.reason).toBe('Сервер занят');
+    expect(busy?.hint).toBe('Нажмите «Повторить», чтобы открыть чат.');
     for (const text of [missing, odd].flatMap(item => [item?.reason, item?.hint])) expect(text).not.toMatch(/сесси|herder/i);
     expect(emptyInspectorText(undefined, undefined)).toBe('Чат не выбран.');
     expect(emptyInspectorText('codex:a', 'Session not found')).not.toContain('Этого чата нет');

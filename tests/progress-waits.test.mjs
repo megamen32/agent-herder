@@ -104,3 +104,37 @@ test("the way includes the card, its ancestors and its descendants, not side bra
     ["announce", "check", "prepare", "ship", "start"]);
   assert.deepEqual(page.waitWay(c.boxes, null), new Set());
 });
+
+test("all members of a cross-project cycle are marked, not its downstream dependents", () => {
+  const tasks = [task("a", { after: ["u/b"] }), task("b", { topic: "u", after: ["v/c"] }),
+    task("c", { topic: "v", after: ["t/a"] }), task("next", { after: ["a"] })];
+  const nodes = page.waitGraph(items(tasks)).flatMap(c => c.boxes.flatMap(b => b.items));
+  assert.deepEqual(nodes.filter(i => i.loop).map(i => i.key).sort(), ["t/a", "u/b", "v/c"]);
+  assert.equal(nodes.find(i => i.key === "t/next").loop, undefined);
+  assert.equal(page.waitMap(items(tasks), "").waiting, 4);
+});
+
+test("a self-wait stays visible as a marked cycle", () => {
+  const [cluster] = page.waitGraph(items([task("self", { after: ["self"] })]));
+  assert.equal(cluster.boxes.length, 1);
+  assert.equal(cluster.boxes[0].items[0].loop, true);
+  assert.equal(cluster.boxes[0].holds, 0);
+  assert.deepEqual(cluster.boxes[0].from, []);
+  assert.deepEqual(cluster.boxes[0].to, []);
+  assert.equal(page.waitMap(items([task("self", { after: ["self"] })]), "").waiting, 1);
+});
+
+test("equivalent reorderings of visible tasks and references yield the same graph", () => {
+  const tasks = [task("a", { after: ["u/b"] }), task("b", { topic: "u", after: ["v/c"] }),
+    task("c", { topic: "v", after: ["t/a"] }), task("d", { after: ["u/b", "a"] }),
+    task("e", { after: ["u/b", "a"] }), task("x", { topic: "w" }), task("y", { topic: "w", after: ["x"] }),
+    task("missing", { standing: "after", after: ["unlisted/opaque"] })];
+  const shapeOf = list => page.waitGraph(items(list)).map(c => ({holds:c.holds, boxes:c.boxes.map(b => ({
+    id:b.id, col:b.col, holds:b.holds, from:b.from, to:b.to, items:b.items.map(i => [i.key, !!i.loop])
+  }))}));
+  const reversed = [...tasks].reverse().map(t => ({...t, after:[...(t.after || [])].reverse()}));
+  assert.deepEqual(shapeOf(tasks), shapeOf(reversed));
+  const map = page.waitMap(items(tasks), "");
+  assert.ok(map.stuck.some(i => i.key === "t/missing"));
+  assert.ok(!JSON.stringify(shapeOf(tasks)).includes("unlisted/opaque"));
+});

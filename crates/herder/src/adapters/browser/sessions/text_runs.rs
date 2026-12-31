@@ -422,7 +422,7 @@ impl Sessions {
                 }
                 Action::Nothing => self.look_later(remote, LOOK),
             },
-            Next::Checks { key, url } => self.watch_checks(config, settings, path, ledger, remote, session, key, url).await,
+            Next::Checks { key, url, target } => self.watch_checks(config, settings, path, ledger, remote, session, key, url, target).await,
             Next::Remind => {
                 let answer = messages.last().map_or_else(String::new, |m| m.id.to_owned());
                 if ledger.reminded.contains(&answer) {

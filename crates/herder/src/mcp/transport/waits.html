@@ -61,14 +61,33 @@ function waitItems(tasks, going, lost, now) {
 }
 /* Связки: кто держит слева, кто ждёт правее; круг разрывается и помечается. */
 function waitGraph(items) {
-  const node = new Map(items.map(n => [n.key, { ...n }])), down = new Map(items.map(n => [n.key, new Set()]));
-  for (const n of items) for (const a of n.after) if (a !== n.key && node.has(a)) down.get(a).add(n.key);
+  // Stable keys preserve the same cycle cut and ranked layout across refreshes.
+  const ordered = [...items].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const node = new Map(ordered.map(n => [n.key, { ...n }])), down = new Map(ordered.map(n => [n.key, new Set()]));
+  for (const n of ordered) for (const a of n.after) if (node.has(a)) down.get(a).add(n.key);
+  // Mark the entire strongly connected component before cutting layout edges.
+  // A DFS back edge alone marks only its two endpoints and misses other members.
+  const index = new Map(), low = new Map(), stack = [], onStack = new Set();
+  let next = 0;
+  const component = k => {
+    index.set(k, next); low.set(k, next++); stack.push(k); onStack.add(k);
+    for (const c of down.get(k)) {
+      if (!index.has(c)) { component(c); low.set(k, Math.min(low.get(k), low.get(c))); }
+      else if (onStack.has(c)) low.set(k, Math.min(low.get(k), index.get(c)));
+    }
+    if (low.get(k) !== index.get(k)) return;
+    const group = [];
+    let c;
+    do { c = stack.pop(); onStack.delete(c); group.push(c); } while (c !== k);
+    if (group.length > 1 || down.get(k).has(k)) for (const member of group) node.get(member).loop = true;
+  };
+  for (const k of node.keys()) if (!index.has(k)) component(k);
   const state = new Map();
-  const walk = k => { state.set(k, 1); for (const c of [...down.get(k)]) { if (state.get(c) === 1) { down.get(k).delete(c); node.get(c).loop = node.get(k).loop = true; } else if (!state.has(c)) walk(c); } state.set(k, 2); };
+  const walk = k => { state.set(k, 1); for (const c of [...down.get(k)]) { if (state.get(c) === 1) down.get(k).delete(c); else if (!state.has(c)) walk(c); } state.set(k, 2); };
   for (const k of node.keys()) if (!state.has(k)) walk(k);
   const below = (k, seen = new Set()) => { for (const c of down.get(k)) if (!seen.has(c)) { seen.add(c); below(c, seen); } return seen; };
   /* Подписка на свой же итог не ожидание: такая связь замкнула бы круг. */
-  for (const n of items) for (const a of n.heard) if (node.has(a) && !below(n.key).has(a)) down.get(a).add(n.key);
+  for (const n of ordered) for (const a of [...n.heard].sort()) if (node.has(a) && !below(n.key).has(a)) down.get(a).add(n.key);
   const all = new Map([...node.keys()].map(k => [k, below(k)]));
   /* Ожидание, которое уже сказано через другое дело, второй линией не рисуется. */
   for (const to of down.values()) for (const c of [...to]) if ([...to].some(o => o !== c && all.get(o).has(c))) to.delete(c);
@@ -101,7 +120,9 @@ function waitMap(items, project) {
   const chains = clusters.map(c => ({ ...c, holder: c.boxes.reduce((a, b) => b.holds > a.holds ? b : a) }));
   const drawn = new Set(clusters.flatMap(c => c.boxes.flatMap(b => b.items.map(i => i.key))));
   return { asks: items.filter(i => i.kind === "ask" && mine(i)), chains,
-    stuck: items.filter(i => i.kind === "stuck" && mine(i) && !drawn.has(i.key)), waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : 0), 0), 0) };
+    big: clusters.filter(wide), few: clusters.filter(c => !wide(c)),
+    stuck: items.filter(i => i.kind === "stuck" && mine(i) && !drawn.has(i.key)),
+    waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : b.items.filter(i => i.loop).length), 0), 0) };
 }
 /* За выбранным делом идём только по стрелкам, перед ним — только против. */
 function waitWay(boxes, id) {
@@ -156,7 +177,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   const more = (b, i) => {
     const part = el("div");
     if (b.items.length > 1) part.append(el("p", "", i.title));
-    [i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    [i.topic, i.who, i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
     if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
     return part;
   };
