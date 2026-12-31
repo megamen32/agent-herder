@@ -21,6 +21,12 @@ impl Fleet {
         with_neighbours(&configured, super::neighbours::peers().await)
     }
 
+    /// One bounded, read-only snapshot of pending callback edges from the
+    /// configured owners and authenticated mesh peers, not inventory metadata.
+    pub(crate) async fn callback_waits(&self) -> Value {
+        callback_waits_from(self.everyone().await).await
+    }
+
     pub(super) async fn session(&self, q: &Params) -> Result<(Arc<Peer>, String, Value), ApiError> {
         let host = q
             .get("hostId")
@@ -76,6 +82,91 @@ impl Fleet {
             Json(json!({"reason":"fleet_session_not_found"})),
         ), invalid))
     }
+}
+
+/// The explicitly addressed owner may answer directly or through meshd's
+/// one-source bounded-list envelope. An ordinary or unproven listing is not
+/// callback evidence, even if it happens to contain similarly named fields.
+fn scoped_callback_page(page: &Value, peer: &Peer) -> bool {
+    if page["scope"] == "authorized_callback_waits" {
+        return true;
+    }
+    let Some(sources) = page["sources"].as_array() else { return false };
+    page["scope"] == "configured_owner_instances" && sources.len() == 1
+        && sources[0]["instance_ref"] == peer.instance
+        && sources[0]["ok"] == true
+        && sources[0]["result"]["scope"] == "authorized_callback_waits"
+}
+
+fn valid_callback_ref(reference: &str) -> bool {
+    !reference.is_empty() && reference.len() <= 4096 && !reference.chars().any(char::is_control)
+}
+
+/// Keep only the approved graph fields, not source metadata, native records,
+/// delivery receipts, or contents. A refused endpoint was already omitted by
+/// the authoritative owner's projection; no host is asked to grant it here.
+pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
+    let reads = futures_util::future::join_all(peers.iter().map(|peer| async move {
+        peer.read("session_list", json!({
+            "scope":"callback_waits","instance_ref":peer.instance,"node_ref":peer.host,
+        })).await
+    })).await;
+    let mut complete = !peers.is_empty();
+    let mut children = BTreeMap::<String, (bool, BTreeMap<String, (u64, u64)>)>::new();
+    for (peer, read) in peers.iter().zip(reads) {
+        let Ok(page) = read else { complete = false; continue };
+        if !scoped_callback_page(&page, peer) {
+            complete = false;
+            continue;
+        }
+        let Some(rows) = page["sessions"].as_array() else { complete = false; continue };
+        complete &= page["complete"] == true && page["next_cursor"].is_null();
+        for row in rows {
+            let Some(target) = row["session_ref"].as_str().filter(|r| valid_callback_ref(r)) else { complete = false; continue };
+            if row.get("instance_ref").is_some_and(|id| id != &json!(peer.instance))
+                || row.get("node_ref").is_some_and(|id| id != &json!(peer.host)) {
+                complete = false;
+                continue;
+            }
+            let graph = &row["callback_wait_graph"];
+            let Some(edges) = graph["edges"].as_array().filter(|_| graph["scope"] == "authorized_child_instance") else {
+                complete = false;
+                continue;
+            };
+            let (child_complete, parents) = children.entry(target.into()).or_insert_with(|| (true, BTreeMap::new()));
+            *child_complete &= graph["complete"] == true;
+            for edge in edges {
+                let Some(waiter) = edge["waiter"].as_str().filter(|r| valid_callback_ref(r) && *r != target) else {
+                    *child_complete = false;
+                    continue;
+                };
+                let (Some(queued), Some(in_flight)) = (edge["queued"].as_u64(), edge["in_flight"].as_u64()) else {
+                    *child_complete = false;
+                    continue;
+                };
+                if edge["target"] != target || queued > 256 || in_flight > 256 || queued + in_flight == 0
+                    || queued + in_flight > 256 {
+                    *child_complete = false;
+                    continue;
+                }
+                if let Some(previous) = parents.get(waiter) {
+                    // Duplicate observations must not double count a callback.
+                    *child_complete &= *previous == (queued, in_flight);
+                } else {
+                    parents.insert(waiter.into(), (queued, in_flight));
+                }
+            }
+            complete &= *child_complete;
+        }
+    }
+    let sessions: Vec<_> = children.into_iter().filter_map(|(target, (child_complete, parents))| {
+        let edges: Vec<_> = parents.into_iter().map(|(waiter, (queued, in_flight))|
+            json!({"waiter":waiter,"target":target,"queued":queued,"in_flight":in_flight})
+        ).collect();
+        (!edges.is_empty()).then(|| json!({"session_ref":target,
+            "callback_wait_graph":{"scope":"authorized_child_instance","complete":child_complete,"edges":edges}}))
+    }).collect();
+    json!({"scope":"authorized_callback_waits","sessions":sessions,"complete":complete,"next_cursor":null})
 }
 
 #[cfg(test)]

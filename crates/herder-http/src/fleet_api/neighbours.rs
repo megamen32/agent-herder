@@ -20,6 +20,13 @@ fn known(tool: &str, neighbour: &Neighbour, instance: &str) -> Option<Result<Val
     }))
 }
 
+// Inventory snapshots do not contain the scoped receipt graph: this read must
+// be answered by the actual registered owner, even when the cache is fresh.
+fn snapshot_answers(tool: &str, args: &Value) -> bool {
+    matches!(tool, "discover_instances" | "session_list")
+        && !(tool == "session_list" && args["scope"] == "callback_waits")
+}
+
 fn peer(all: &Arc<Neighbours>, neighbour: &Arc<Neighbour>, row: &Value) -> Option<Arc<Peer>> {
     let (all, neighbour) = (all.clone(), neighbour.clone());
     let instance = row["instance_ref"].as_str()?.to_owned();
@@ -27,7 +34,7 @@ fn peer(all: &Arc<Neighbours>, neighbour: &Arc<Neighbour>, row: &Value) -> Optio
         host: neighbour.host.clone()?,
         instance: instance.clone(),
         harness: row["harness"].as_str()?.to_owned(),
-        call: Box::new(move |tool, args| match known(tool, &neighbour, &instance) {
+        call: Box::new(move |tool, args| match snapshot_answers(tool, &args).then(|| known(tool, &neighbour, &instance)).flatten() {
             Some(answer) => Box::pin(async move { answer }),
             None => all.call(&neighbour.key, tool, args),
         }),

@@ -79,6 +79,12 @@ fn plan(name: &str, args: &Map<String, Value>, mine: bool, local: &[Owner], othe
     }
 }
 
+/// Only the same unbound owner context as the cabinet may request a fleet view.
+fn callback_waits_request(name: &str, args: &Map<String, Value>, owner: bool) -> bool {
+    owner && name == "session_list" && args.len() == 1
+        && args.get("scope").and_then(Value::as_str) == Some("callback_waits")
+}
+
 /// The rows one machine adds to a listing. The native record stays behind: it
 /// is large, and the session can be read by its reference.
 fn rows(field: &str, other: &Neighbour) -> Vec<Value> {
@@ -317,6 +323,10 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
         {
             let answer = crate::operator::extensions::switch_fleet(&self.extension_fleet, &switch).await;
             return Ok(CallToolResult::structured(answer).into());
+        }
+        if callback_waits_request(&request.name, &args, !self.launched && caller.is_none()) {
+            let page = self.extension_fleet.callback_waits().await;
+            return Ok(CallToolResult::structured(page).into());
         }
         let Some(all) = shared() else { return self.own.call_tool(request, ctx).await };
         let others = all.everyone().await;
