@@ -136,6 +136,16 @@ fn context_orders_and_isolates_inputs() {
 }
 
 #[test]
+fn context_tells_the_leader_that_original_task_constraints_win() {
+    let task = "Do NOT run cargo or Rust builds here.";
+    let text = review_context_with_task(
+        Some("goal"), Some("result"), &[], None, &[], 18, None, None, Some(task),
+    );
+    assert!(text.contains(TASK_CONSTRAINTS_RULE));
+    assert!(text.contains(task));
+}
+
+#[test]
 fn incomplete_context_forbids_done() {
     for (goal, result) in [
         (None, Some("result")),
