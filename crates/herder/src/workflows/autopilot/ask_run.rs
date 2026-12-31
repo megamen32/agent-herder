@@ -204,17 +204,26 @@ pub fn latest_attempt<'a>(runs: &'a [RunView], key: &str) -> Option<&'a RunView>
     attempts(runs, key).max_by_key(|run| attempt_of(run))
 }
 
-/// Pure: the attempt to admit for the ask `key` now, or `None` when nothing may be admitted.
-/// A never admitted ask gets attempt 1. Only an ended attempt that is known not sent (`effect:
-/// none`) gets the next one, up to the end of `RETRY_AT_MIN`; an open, answered or unknown attempt is
-/// never admitted again. Whether its time has come is `retry_due`.
+/// Pure: the next attempt under the existing counter. An ambiguous delivery may
+/// advance only when a fresh chat look authorized this exact failed attempt.
 pub fn next_attempt(runs: &[RunView], key: &str) -> Option<u32> {
+    next_attempt_after_look(runs, key, None)
+}
+
+pub fn next_attempt_after_look(runs: &[RunView], key: &str, looked: Option<u32>) -> Option<u32> {
     match latest_attempt(runs, key) {
-        None => Some(1),
-        Some(run) => match ask_delivery::delivery_of(run.phase, &run.dispatches) {
-            Delivery::NotSent => Some(attempt_of(run) + 1).filter(|next| retry_at_min(*next).is_some()),
-            Delivery::Sent | Delivery::Unknown => None,
-        },
+        None if looked.is_none() => Some(1),
+        Some(run) if looked == Some(attempt_of(run))
+            && super::unknown_ask::Recovery::for_attempt(None, key, run).is_some() =>
+        {
+            attempt_of(run).checked_add(1).filter(|next| *next <= super::unknown_ask::MAX_ATTEMPT)
+        }
+        Some(run) if looked.is_none()
+            && ask_delivery::delivery_of(run.phase, &run.dispatches) == Delivery::NotSent =>
+        {
+            attempt_of(run).checked_add(1).filter(|next| retry_at_min(*next).is_some())
+        }
+        _ => None,
     }
 }
 

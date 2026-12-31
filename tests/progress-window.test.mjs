@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress-view.html", import.meta.url), "utf8");
+const renderHtml = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
 const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
 const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once,about,trouble}`)();
 
@@ -308,4 +309,46 @@ test("blocked handoff tells the owner who handles it, not machine names or raw n
     ["Разбирает планировщик направления. С вас ничего не нужно.", "", true],
     ["Разбирает координатор проекта. С вас ничего не нужно.", "", true],
   ]);
+});
+
+
+// Execute the actual card renderers with a tiny DOM surface. The RPC/choice
+// boundary is inert: these tests exercise visible text, not owner actions.
+function renderedCards() {
+  const document = { createElement: tag => ({
+    tag, textContent: "", children: [],
+    append(...children) { this.children.push(...children); },
+  }) };
+  const make = renderHtml.match(/^const el = .*;$/m)[0];
+  const line = renderHtml.slice(renderHtml.indexOf("\nconst line = (r, right) =>"), renderHtml.indexOf("\nconst link = url =>"));
+  const decide = renderHtml.slice(renderHtml.indexOf("\nconst decide = r =>"), renderHtml.indexOf("\nconst told = r =>"));
+  return new Function("document", "about", `${make};const forms=new Map(), choices=()=>{};${line}${decide};return{line,decide}`)(document, page.about);
+}
+const visible = node => [node.textContent, ...node.children.flatMap(visible)].filter(Boolean);
+
+test("rendered titled ordinary and blocked cards show the task ID by the project", () => {
+  const render = renderedCards();
+  const titled = task("ordinary-id", { title: "Обычное дело", text: "private worker text", size: "S" });
+  const blocked = task("blocked-id", { title: "Застряло дело", text: "private worker text", state: "blocked",
+    note: "internal error", blockedHandler: { kind: "coordinator", name: "internal-session-id" } });
+  const seen = page.view([titled, blocked], [], [], [], now, "t");
+  assert.deepEqual(visible(render.line(seen.queue[0], "t")), ["Обычное дело", "t · ordinary-id"]);
+  assert.deepEqual(visible(render.line(seen.stuck[0], "t · 30 мин")), ["Застряло дело", "t · 30 мин · blocked-id"]);
+});
+
+test("rendered titled owner question retains its ID without showing worker text", () => {
+  const render = renderedCards();
+  const question = { text: "Продолжать?", options: ["Да", "Нет"] };
+  const titled = task("decision-id", { title: "Выбор владельца", text: "private worker text", state: "blocked",
+    note: "internal error", needsOwner: true, blockedHandler: { kind: "owner", name: "internal-session-id" }, question });
+  const row = page.view([titled], [], [], [], now, "t").asks[0];
+  assert.deepEqual(visible(render.decide(row)), ["Выбор владельца", "t · decision-id · ждёт " + row.age, "Продолжать?"]);
+});
+
+test("rendered legacy untitled task and question keep their prior labels", () => {
+  const render = renderedCards();
+  const ordinary = { id: "legacy-id", topic: "t", what: "Old worker text" };
+  assert.deepEqual(visible(render.line(ordinary, "t")), ["legacy-id", "t", "Old worker text"]);
+  const question = { id: "legacy-question", topic: "t", what: "Old worker text", age: "1 ч", question: "Продолжать?", options: ["Да", "Нет"] };
+  assert.deepEqual(visible(render.decide(question)), ["Продолжать?", "t · legacy-question · ждёт 1 ч"]);
 });

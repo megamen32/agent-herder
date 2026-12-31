@@ -472,7 +472,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             if args.inspector {
                 let topic = picked.as_deref().ok_or("topic_or_cwd_required")?;
                 let id = args.id.as_deref().ok_or("id_required")?;
-                return item_inspector::read(store, topic, id, jobs, ctx.now_ms);
+                return item_inspector::read(store, topic, id, jobs, ctx.now_ms).map_err(Refusal::from);
             }
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
