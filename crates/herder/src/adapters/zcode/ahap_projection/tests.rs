@@ -126,6 +126,34 @@ fn persisted_activity_and_lifecycle() {
 }
 
 #[test]
+fn terminal_or_explicit_state_skips_last_message_read_without_changing_status() {
+    for raw in [
+        "completed", "ABORTED", "cancelled", "canceled", "stopped",
+        "ERROR", "waiting", "NEEDS_INPUT",
+    ] {
+        let skipped = tail_for_status(raw, || panic!("unused tail must not be read"));
+        assert_eq!(skipped, 0);
+        for mark in [None, Some((Running, 999_999)), Some((Idle, 999_999))] {
+            for native in [0, 999_999] {
+                assert_eq!(
+                    status(raw, 999_990, native, mark, skipped, 1_000_000, 300_000),
+                    status(raw, 999_990, native, mark, 999_999, 1_000_000, 300_000),
+                );
+            }
+        }
+    }
+    let count = std::cell::Cell::new(0);
+    for raw in ["running", "unknown", ""] {
+        let tail = tail_for_status(raw, || {
+            count.set(count.get() + 1);
+            999_999
+        });
+        assert_eq!(status(raw, 1, 0, None, tail, 1_000_000, 300_000), Running);
+    }
+    assert_eq!(count.get(), 3);
+}
+
+#[test]
 fn projects_require_native_catalog_and_ids() {
     for bad in [json!({}), json!({"projects":[{"id":" "}]})] {
         assert!(projects(&bad).is_err());

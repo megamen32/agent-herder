@@ -144,3 +144,60 @@ fn goal_list_without_a_topic_answers_under_20_kb_and_everything_on_demand() {
     let one = call(&store, "goal_list", json!({"topic":"topic-3"}), &ctx("read")).unwrap();
     assert_eq!(one["tasks"].as_array().unwrap().len(), 150);
 }
+
+#[test]
+fn blocked_items_have_one_named_handler_through_mailbox_and_goal_list() {
+    use crate::application::coordination::{mailbox_wake::{self, Scan}, timestamp};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let run = |ms, tool, mut args: serde_json::Value| {
+        args["topic"] = json!("t");
+        let mut context = ctx(&format!("call-{ms}"));
+        context.at = timestamp(ms);
+        context.now_ms = ms;
+        call(&store, tool, args, &context).unwrap()
+    };
+    let join = |ms, me| {
+        run(ms, "mailbox_join", json!({"me":me,"session":format!("codex:{me}")}));
+    };
+    join(1, "reader");
+    join(2, "gone");
+    join(3, "direction-lead");
+    run(4, "goal_set", json!({"me":"workflow","id":"direction","level":"direction","lead":"direction-lead","text":"Repair diagnostics"}));
+    for (ms, id, parent, follower) in [
+        (5, "with-reader", None, "reader"),
+        (7, "with-direction", Some("direction"), "gone"),
+        (9, "without-direction", None, "gone"),
+    ] {
+        run(ms, "goal_set", json!({"me":"workflow","id":id,"text":"Repair nightly check","parent":parent,"state":"blocked","assignee":"workflow"}));
+        run(ms+1, "goal_set", json!({"me":follower,"id":id,"follow":true}));
+    }
+    let path = store.topic_path("t").unwrap();
+    let mut scan = Scan::default();
+    let mut scan_at = |ms| scan.due(&store, ms, true).unwrap();
+    let wakes = scan_at(12);
+    let wake = wakes.iter().find(|wake| wake.wake.member == "gone").expect("the bound follower gets the first attempt");
+    mailbox_wake::record(&store, wake, &[], Some("session_not_found"), 13).unwrap();
+    scan_at(14);
+    run(15, "goal_set", json!({"me":"workflow","id":"with-direction","note":"Still no result"}));
+    scan_at(16);
+    let channel = store.read(&path).unwrap();
+    let targets = |id| channel.posts.iter().filter(|post| post.about.as_ref().is_some_and(|about| about.item == id))
+        .flat_map(|post| post.to.clone()).collect::<Vec<_>>();
+    assert_eq!(targets("with-reader"), ["reader"]);
+    assert_eq!(targets("with-direction"), ["gone", "direction-lead"]);
+    assert_eq!(targets("without-direction"), ["gone", "coordinator"]);
+    assert!(channel.refused.contains_key("gone"));
+    assert!(channel.posts.iter().all(|post| post.to != ["workflow"]));
+    for (id, kind, name) in [
+        ("with-reader", "follower", "reader"),
+        ("with-direction", "planner", "direction-lead"),
+        ("without-direction", "coordinator", "coordinator"),
+    ] {
+        let detail = run(17, "goal_list", json!({"id":id}));
+        assert_eq!(detail["item"]["blockedHandler"]["kind"], kind);
+        assert_eq!(detail["item"]["blockedHandler"]["name"], name);
+    }
+    let listed = run(18, "goal_list", json!({}));
+    assert_eq!(listed["tasks"].as_array().unwrap().iter().filter(|item| item["blockedHandler"].is_object()).count(), 3);
+}

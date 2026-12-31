@@ -4,12 +4,30 @@
 //! the delivery loop looked through every one of them twice in two seconds.
 use rusqlite::Connection;
 
-/// Rows a delivery pass can act on: open ones, and refused ones whose parent may still need a
-/// notice. An unreadable row is never sent, so it is not one of them.
-macro_rules! live {
+// Keep the predicates identical in the partial indexes and their queries.
+// CASE guards JSON extraction even if the store contains a damaged row.
+macro_rules! unfinished {
     () => {
-        "CASE WHEN json_valid(value_json) THEN json_extract(value_json,'$.finished') IS NOT 1
-              OR json_extract(value_json,'$.receipt.outcome') IS 'unsupported' ELSE 0 END"
+        "CASE WHEN json_valid(value_json) THEN json_extract(value_json,'$.finished') IS NOT 1 ELSE 0 END"
+    };
+}
+macro_rules! notifiable {
+    () => {
+        "CASE WHEN json_valid(value_json) THEN
+            (json_extract(value_json,'$.finished') IS NOT 1
+                OR json_extract(value_json,'$.receipt.outcome') IS 'unsupported')
+            AND json_extract(value_json,'$.bundle_missing') IS NOT 1 ELSE 0 END"
+    };
+}
+macro_rules! ready_at {
+    () => {
+        "CASE WHEN json_valid(value_json) THEN json_extract(value_json,'$.ready_at') END"
+    };
+}
+macro_rules! created_at {
+    () => {
+        "CASE WHEN json_valid(value_json) THEN
+            COALESCE(json_extract(value_json,'$.created_at'),json_extract(value_json,'$.attempt_log[0].started_at')) END"
     };
 }
 macro_rules! child {
@@ -18,25 +36,49 @@ macro_rules! child {
     };
 }
 
-/// The scope is spelled out: SQLite uses a partial index only for a query that names its condition.
-pub(super) const LIVE_ROWS: &str = concat!(
-    "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ", live!(),
-    "=1 ORDER BY setting_key"
+// The unary plus preserves key order but prevents the planner from picking
+// the primary key just to satisfy ORDER BY and scanning the whole scope.
+pub(super) const READY_ROWS: &str = concat!(
+    "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ",
+    unfinished!(), "=1 AND ", ready_at!(), "<=?1 ORDER BY +setting_key"
 );
-pub(super) const CHILD_KEYS: &str = concat!(
-    "SELECT setting_key FROM settings WHERE scope='completion-outbox-v1' AND ", child!(),
+pub(super) const OVERDUE_ROWS: &str = concat!(
+    "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ",
+    notifiable!(), "=1 AND ", created_at!(), "<=?1 ORDER BY +setting_key"
+);
+pub(super) const CHILD_ROWS: &str = concat!(
+    "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ", child!(),
     "=?1 ORDER BY updated_at DESC, setting_key"
 );
 
-/// Optional: without the indexes the same queries read the whole outbox. Their names are outside
-/// the schema fence of older builds, like that of the receipt index.
+// JSON1 represents unsigned integers above SQLite's signed range as REAL.
+// The SQL bound is a prefilter; the decoded u64 still decides eligibility.
+pub(super) fn time_bound(time: u64) -> rusqlite::types::Value {
+    use rusqlite::types::Value;
+    match i64::try_from(time) {
+        Ok(time) => Value::Integer(time),
+        Err(_) => Value::Real(time as f64),
+    }
+}
+
+/// For zero timeout, even a future creation time is overdue by the
+/// saturating age check. Otherwise do not query when no age can qualify.
+pub(super) fn notice_cutoff(now: u64, timeout: u64) -> Option<u64> {
+    if timeout == 0 { Some(u64::MAX) } else { now.checked_sub(timeout) }
+}
+
+/// Optional: readers keep working without the indexes. Their names are
+/// outside the schema fence of older builds, like that of the receipt index.
 pub(crate) fn index_outbox(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(concat!(
-        "CREATE INDEX IF NOT EXISTS sqliteHerder_outbox_live ON settings(scope,", live!(),
-        ",setting_key) WHERE scope='completion-outbox-v1';
+        "CREATE INDEX IF NOT EXISTS sqliteHerder_outbox_ready ON settings(scope,",
+        ready_at!(), ") WHERE scope='completion-outbox-v1' AND ", unfinished!(), "=1;
+         CREATE INDEX IF NOT EXISTS sqliteHerder_outbox_overdue ON settings(scope,",
+        created_at!(), ") WHERE scope='completion-outbox-v1' AND ", notifiable!(), "=1;
          CREATE INDEX IF NOT EXISTS sqliteHerder_outbox_child ON settings(scope,", child!(),
         ",updated_at DESC,setting_key) WHERE scope='completion-outbox-v1'"
-    ))
+    ))?;
+    super::discovery::index_callback_discovery(db)
 }
 
 #[cfg(test)]
@@ -66,21 +108,47 @@ mod tests {
     }
 
     #[test]
-    fn settled_rows_cost_the_readers_of_the_outbox_nothing() {
+    fn notice_cutoff_matches_saturating_age() {
+        assert_eq!(notice_cutoff(10, 0), Some(u64::MAX));
+        assert_eq!(notice_cutoff(10, 3), Some(7));
+        assert_eq!(notice_cutoff(10, 10), Some(0));
+        assert_eq!(notice_cutoff(10, 11), None);
+    }
+
+    #[test]
+    fn time_bounds_preserve_the_signed_range_and_allow_larger_json_integers() {
+        use rusqlite::types::Value;
+        assert_eq!(time_bound(i64::MAX as u64), Value::Integer(i64::MAX));
+        assert_eq!(time_bound(u64::MAX), Value::Real(u64::MAX as f64));
+    }
+
+    #[test]
+    fn outbox_readers_skip_settled_receipts_and_future_work() {
         let writer = Writer::temporary().unwrap();
         let db = writer.connection();
         insert(db, "open", false, Value::Null);
         insert(db, "refused", true, json!({"outcome":"unsupported"}));
         put(db, "broken", "{");
+        let key = outbox_key("legacy", "turn");
+        put(db, &key, &json!({"item":{"child":"legacy","parent":"claude-web:parent","event_id":"turn","request_key":key,"payload":{}},
+            "attempts":1,"ready_at":11,"finished":false,
+            "attempt_log":[{"attempt":1,"started_at":9,"finished_at":9,"outcome":"failed"}]}).to_string());
         for row in 0..500 {
             insert(db, &format!("settled-{row}"), true, json!({"outcome":"delivered"}));
+            let child = format!("future-{row}");
+            let key = outbox_key(&child, "turn");
+            put(db, &key, &json!({"item":{"child":child,"parent":"claude-web:parent","event_id":"turn","request_key":key,"payload":{}},
+                "created_at":11,"attempts":0,"ready_at":11,"finished":false}).to_string());
         }
         let steps = Arc::new(AtomicU64::new(0));
         let count = steps.clone();
         db.progress_handler(1, Some(move || { count.fetch_add(1, Ordering::Relaxed); false })).unwrap();
         let slow = answers(db);
         let without = steps.swap(0, Ordering::Relaxed);
-        assert_eq!((&slow["pending"], &slow["overdue"]), (&json!(["open"]), &json!(["refused", "open"])));
+        assert_eq!(slow["pending"], json!(["open"]));
+        let mut overdue = slow["overdue"].as_array().unwrap().clone();
+        overdue.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        assert_eq!(overdue, vec![json!("legacy"), json!("open"), json!("refused")]);
         assert_eq!((slow["child"].as_array().unwrap().len(), &slow["nobody"]), (1, &json!([])));
 
         index_outbox(db).unwrap();
