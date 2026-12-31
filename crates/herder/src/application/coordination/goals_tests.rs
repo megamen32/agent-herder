@@ -242,3 +242,50 @@ fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
     assert_eq!(set(None, 15, json!({"goalId":new["goal"]["id"],"state":"cancelled"}))["goal"]["state"], "cancelled");
     assert_eq!(list(16)["goals"], json!([]));
 }
+
+#[cfg(unix)]
+#[test]
+fn reopening_frees_a_hand_out_wait_but_keeps_an_explicit_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let invoke = |tool, mut args: Value, step: i64| {
+        let ctx = Context {
+            now_ms: step, at: format!("1970-01-01T00:00:0{step}Z"),
+            new_id: format!("m-{step}"), new_key: "test".into(),
+            via: "test".into(), session: None, mark: None,
+            public_base: "https://herder.example".into(), harnesses: Default::default,
+        };
+        args["topic"] = json!("p");
+        super::super::mailbox::call(&store, tool, args, &ctx).unwrap()
+    };
+    let due = "1970-01-01T06:00:00Z";
+    for (id, automatic, replace, expected) in [
+        ("automatic", true, false, "free"),
+        ("explicit", false, false, "later"),
+        ("replaced", true, true, "later"),
+    ] {
+        invoke("goal_set", json!({
+            "id": id, "me": "herder-hands-job", "text": "Finish the fix", "state": "active",
+        }), 1);
+        let mut wait = json!({
+            "id": id, "me": "herder-hands-job", "state": "open", "assignee": "", "due": due,
+            "note": "Waits, nothing to do until then: checks",
+        });
+        if automatic {
+            wait["dueForHandOut"] = json!(true);
+        }
+        let waiting = invoke("goal_set", wait, 2);
+        assert_eq!(waiting["task"]["standing"], "later", "{waiting}");
+        if replace {
+            invoke("goal_set", json!({"id": id, "me": "dot", "due": due}), 3);
+        }
+
+        let reopened = invoke("goal_set", json!({
+            "id": id, "me": "dot", "state": "open", "assignee": "", "note": "New work",
+        }), 4);
+        assert_eq!(reopened["task"]["standing"], expected, "{reopened}");
+        let reread = invoke("goal_list", json!({"id": id, "me": "dot"}), 5);
+        assert_eq!(reread["item"]["standing"], expected, "{reread}");
+        assert_eq!(reread["item"]["due"].as_str(), (expected == "later").then_some(due));
+    }
+}
