@@ -75,6 +75,7 @@ pub mod adapters {
         #[cfg(target_os = "linux")]
         pub mod isolated_worker;
         pub mod read;
+        pub(crate) mod rollout_watch;
     }
     pub mod harness_files;
     pub mod opencode {
