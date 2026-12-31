@@ -356,7 +356,7 @@ jobs:
               lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
               cargo test --locked --manifest-path "$m" $lib --bins --no-fail-fast
             elif [ "$c" = herder ] && [ "${{ matrix.part }}" = herder ]; then
-              cargo test --locked --manifest-path "$m" --lib --bins --test ahap_opencode_lifecycle --test qoder_ahap --no-fail-fast
+              cargo test --locked --manifest-path "$m" --lib --bins --test ahap_opencode_lifecycle --test ahap_turn_observation --test qoder_ahap --no-fail-fast
               # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
               cargo test --locked --manifest-path "$m" --test canonical_waits --test claude_worker --test fast_agent_worker
               cargo test --locked --manifest-path "$m" --test zcode_owner_first_message running_app_session_overrides_completed_index_and_accepts_one_queue_input
