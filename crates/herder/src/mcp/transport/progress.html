@@ -647,7 +647,7 @@ async function read(name, tool, input, take) {
 async function readCallbacks() {
   try {
     const { failed, data } = await call("session_list", {scope: "callback_waits"});
-    if (failed || !Array.isArray(data?.sessions)) throw new Error("callback: недоступно");
+    if (failed || data?.scope !== "authorized_callback_waits" || !Array.isArray(data.sessions)) throw new Error("callback: недоступно");
     got.callbacks = data.sessions;
     got.externalWaits = arr(data.external_waits);
     got.callbacksComplete = data.complete === true && !data.next_cursor && Array.isArray(data.external_waits);
