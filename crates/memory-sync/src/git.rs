@@ -61,10 +61,22 @@ impl Repo<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let written = input.map_or(Ok(()), |bytes| {
-            child.stdin.take().expect("piped stdin").write_all(bytes)
-        });
-        let result = child.wait_with_output()?;
+        // Batch Git commands can produce output before consuming all the input.
+        // Drain stdout while another thread feeds stdin so neither pipe can stall.
+        let (result, written) = match input {
+            Some(bytes) => {
+                let mut stdin = child.stdin.take().expect("piped stdin");
+                std::thread::scope(|scope| {
+                    let writer = scope.spawn(move || stdin.write_all(bytes));
+                    (
+                        child.wait_with_output(),
+                        writer.join().expect("Git input writer"),
+                    )
+                })
+            }
+            None => (child.wait_with_output(), Ok(())),
+        };
+        let result = result?;
         if !result.status.success() {
             return Err(io::Error::other(format!(
                 "{operation}: Git exited {}",
@@ -174,17 +186,34 @@ impl Repo<'_> {
     fn publish_tree(&self, facts: &Tree, parents: &[&str]) -> io::Result<String> {
         let current = self.read_tree(parents[0])?;
         let mut entries = facts.clone();
+        let indexed: Vec<_> = facts
+            .iter()
+            .filter(|(path, _)| plan::kind(path) == Some(Kind::Fact))
+            .collect();
+        let mut request = String::new();
+        for (_, oid) in &indexed {
+            request.push_str(oid);
+            request.push('\n');
+        }
+        let batch = self.call(
+            None,
+            &[OsStr::new("cat-file"), OsStr::new("--batch")],
+            Some(request.as_bytes()),
+            "read facts for indexes",
+        )?;
+        let mut remaining = batch.as_slice();
         let mut indexes: BTreeMap<&str, String> = BTreeMap::new();
-        for (path, blob) in facts {
-            if plan::kind(path) != Some(Kind::Fact) {
-                continue;
-            }
+        for (path, oid) in indexed {
             let (project, name) = path.split_once('/').expect("validated fact path");
-            let data = self.run(&["cat-file", "blob", blob], "read fact for index")?;
+            let (data, rest) = batch_blob(remaining, oid)?;
+            remaining = rest;
             indexes
                 .entry(project)
                 .or_default()
-                .push_str(&plan::index_line(name, &data));
+                .push_str(&plan::index_line(name, data));
+        }
+        if !remaining.is_empty() {
+            return Err(io::Error::other("unexpected trailing Git batch data"));
         }
         for (project, lines) in indexes {
             let output = self.call(
@@ -306,6 +335,27 @@ impl Drop for Scratch {
     }
 }
 
+fn batch_blob<'a>(input: &'a [u8], oid: &str) -> io::Result<(&'a str, &'a [u8])> {
+    let bad = || io::Error::other("invalid Git batch blob");
+    let header_end = input
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or_else(bad)?;
+    let header = std::str::from_utf8(&input[..header_end]).map_err(|_| bad())?;
+    let mut fields = header.split(' ');
+    if fields.next() != Some(oid) || fields.next() != Some("blob") {
+        return Err(bad());
+    }
+    let size: usize = fields.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+    let body = &input[header_end + 1..];
+    if fields.next().is_some() || body.get(size) != Some(&b'\n') {
+        return Err(bad());
+    }
+    let content =
+        std::str::from_utf8(&body[..size]).map_err(|_| io::Error::other("non-UTF-8 Git result"))?;
+    Ok((content, &body[size + 1..]))
+}
+
 fn text(bytes: Vec<u8>) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|_| io::Error::other("non-UTF-8 Git result"))
 }
@@ -323,6 +373,24 @@ fn hash(value: String) -> io::Result<String> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn batch_blob_respects_object_ids_byte_counts_and_record_boundaries() {
+        let input = "a blob 4\nж\nZ\nb blob 0\n\n".as_bytes();
+        let (content, rest) = batch_blob(input, "a").unwrap();
+        assert_eq!(content, "ж\nZ");
+        assert_eq!(batch_blob(rest, "b").unwrap(), ("", &[][..]));
+        for invalid in [
+            &b"b blob 0\n\n"[..],
+            b"a missing\n",
+            b"a tree 0\n\n",
+            b"a blob 0 extra\n\n",
+            b"a blob 4\nabc\n",
+            b"a blob 1\n\xff\n",
+        ] {
+            assert!(batch_blob(invalid, "a").is_err());
+        }
+    }
 
     struct Fixture(PathBuf);
 
@@ -360,7 +428,9 @@ mod tests {
 
         let down = dir.0.join("hub-offline");
         fs::rename(&hub, &down)?;
-        fs::write(a.join("common/one.md"), "---\nname: one\n---\nFirst host\n")?;
+        // The batch reader must drain a fact larger than a pipe buffer.
+        let first = format!("---\nname: one\n---\n{}", "First host\n".repeat(12_000));
+        fs::write(a.join("common/one.md"), first)?;
         fs::write(a.join("common/shared.md"), "---\nname: edit A\n---\nA\n")?;
         assert!(repo.reconcile(Destination::PrivateLocal(&hub)).is_err());
         assert!(fs::read_to_string(a.join("common/MEMORY.md"))?.contains("one.md"));
