@@ -18,7 +18,7 @@ mod recovery;
 use recovery::{follow, follow_dir, mark_unknown, reconcile, snapshot};
 use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
-pub(in crate::adapters) use turn::{Outcome, ended, prompt, record_process, supervise};
+pub(in crate::adapters) use turn::{CliExit, IdleLimit, Outcome, ended, prompt, record_process, supervise};
 type ResumeError = fn(&Value) -> Option<&'static str>;
 /// What differs between the command line workers that share this runner.
 pub(in crate::adapters) struct Driver {

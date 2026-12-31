@@ -8,6 +8,10 @@ use std::{
     time::Duration,
 };
 fn runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
+    runner_with_idle_limit(root, 3600)
+}
+
+fn runner_with_idle_limit(root: &Path, seconds: u64) -> impl FnMut(&str, Value) -> Value + use<> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
         .env_clear()
         .env("HOME", root)
@@ -19,6 +23,10 @@ fn runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
             "--instance",
             "fast-agent-local",
         ])
+        .env(
+            "HERDER_DURABLE_WORKER_IDLE_TIMEOUT_SECS",
+            seconds.to_string(),
+        )
         .env("FAST_AGENT_HOME", root)
         .env("FAST_AGENT_BIN", root.join("fast-agent"))
         .stdin(Stdio::piped())
@@ -193,7 +201,12 @@ print('ok')
         1
     );
     let calls = fs::read_to_string(root.join("calls")).unwrap();
-    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 3)] {
+    for (prompt, count) in [
+        ("firstcut", 1),
+        ("latercut", 1),
+        ("termcut", 1),
+        ("Your tur", 3),
+    ] {
         assert_eq!(
             calls.lines().filter(|line| *line == prompt).count(),
             count,
@@ -273,4 +286,117 @@ fn send_right_after_reported_end_is_admitted() {
         .unwrap()
         .lock()
         .unwrap();
+}
+
+#[test]
+fn rare_turn_fails_when_fast_agent_hangs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cli = root.join("fast-agent");
+    // Finite backstop even on a broken build; the supervisor should kill it first.
+    fs::write(
+        &cli,
+        "#!/bin/sh\necho started > calls\nexec /bin/sleep 20\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rpc = runner_with_idle_limit(root, 1);
+    let created = rpc(
+        "createSession",
+        json!({"options":{"cwd":root,"name":"hang"}}),
+    );
+    let receipt = rpc(
+        "sendMessage",
+        json!({"id":created["id"],"options":{"message":"hang","inputId":"hang"}}),
+    );
+    assert_eq!(receipt["ok"], true);
+    let key = json!({"id":created["id"]});
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let row = loop {
+        let row = rpc("getSession", key.clone());
+        if row["status"] != "running" || std::time::Instant::now() >= deadline {
+            break row;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Do not leave a hanging fixture behind in the red run.
+    if row["status"] == "running" {
+        rpc("stopSession", key);
+        File::options()
+            .write(true)
+            .open(
+                root.join("herder-workers")
+                    .join(created["id"].as_str().unwrap())
+                    .join("lock"),
+            )
+            .unwrap()
+            .lock()
+            .unwrap();
+    }
+    assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "started\n");
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["nativeLastTurn"]["status"], "failed");
+    assert!(
+        row["failure"].as_str().unwrap().contains("no CLI activity"),
+        "{row}"
+    );
+}
+
+#[test]
+fn rare_turn_counts_silent_fast_agent_session_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cli = root.join("fast-agent");
+    fs::write(
+        &cli,
+        r#"#!/usr/bin/python3
+import datetime, hashlib, json, os, pathlib, socket, sys, time
+args = sys.argv
+def arg(key): return args[args.index(key)+1]
+home = pathlib.Path(arg('--home'))
+sid = 'native-active'
+sessions = home/'sessions'
+data = sessions/sid
+data.mkdir(parents=True)
+locks = sessions/'.locks'
+locks.mkdir()
+now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+digest = hashlib.sha256(sid.encode()).hexdigest()[:12]
+(locks/f'{sid}-{digest}.owner.json').write_text(json.dumps(dict(
+    pid=os.getpid(), host=socket.gethostname(), started_at=now, surface='harness')))
+(data/'session.json').write_text(json.dumps(dict(session_id=sid)))
+for index in range(16):
+    (data/'history_agent.json').write_text(json.dumps([index]))
+    time.sleep(.2)
+pathlib.Path(arg('--trajectory-output')).write_text(json.dumps(dict(session_id=sid)))
+print('finished after session writes')
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rpc = runner_with_idle_limit(root, 2);
+    let created = rpc(
+        "createSession",
+        json!({"options":{"cwd":root,"name":"active"}}),
+    );
+    let receipt = rpc(
+        "sendMessage",
+        json!({"id":created["id"],"options":{"message":"active","inputId":"active"}}),
+    );
+    assert_eq!(receipt["ok"], true);
+    let key = json!({"id":created["id"]});
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let row = loop {
+        let row = rpc("getSession", key.clone());
+        if row["status"] != "running" || std::time::Instant::now() >= deadline {
+            break row;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(row["status"], "idle", "{row}");
+    assert_eq!(row["nativeLastTurn"]["status"], "completed", "{row}");
+    assert_eq!(
+        fs::read_to_string(root.join("sessions/native-active/history_agent.json")).unwrap(),
+        "[15]"
+    );
 }
