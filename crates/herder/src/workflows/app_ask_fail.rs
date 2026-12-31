@@ -66,12 +66,22 @@ impl WorkflowApplication {
             super::busy_retry::busy_step(error, proven_unsent, call.args["attempt"].as_u64().unwrap_or(1),
                 call.args["backoff_ms"].as_u64(), started.map_or(0, |started| now.saturating_sub(started)))
         }).flatten();
-        let decision = match busy {
-            Some(super::busy_retry::Busy::Wait(pause)) => {
-                Some(RetryDecision::RetryAt(now.saturating_add(pause)))
+        let decision = if allow_retry && error.starts_with(super::opencode_model_quota::EXHAUSTED) {
+            // The route should move now, not spend the ordinary retry budget on a
+            // skipped place. Only a last place with release enabled needs a wake-up.
+            if call.args["has_fallback"] != true && call.args["release_long_quota"] == true {
+                quota_reset_ms(error).map(RetryDecision::ReleaseLongQuota)
+            } else {
+                None
             }
-            Some(super::busy_retry::Busy::GiveUp) => None,
-            None => (allow_retry && !unavailable).then(|| retry_decision(call, class, error, now, id)),
+        } else {
+            match busy {
+                Some(super::busy_retry::Busy::Wait(pause)) => {
+                    Some(RetryDecision::RetryAt(now.saturating_add(pause)))
+                }
+                Some(super::busy_retry::Busy::GiveUp) => None,
+                None => (allow_retry && !unavailable).then(|| retry_decision(call, class, error, now, id)),
+            }
         };
         let (next_at, resets_at) = match decision {
             Some(RetryDecision::RetryAt(at)) => (Some(at), None),

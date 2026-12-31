@@ -18,13 +18,17 @@ A ChatGPT Dot's own question picker (`user_message.ask_question`: a question and
 
 `goal_list` without a topic supplies shared items. Their `answer` field becomes `goal_set` → `choice` with the original question text, so a stale window cannot answer a replacement question. The normal shared-item transaction records the note and wakes the asker.
 
-A question with one single-choice field and no conditions shows each option as a large button (at least 44 px, with its description); one tap sends it. Several fields, multiple choice and conditional fields keep the form with radio buttons, checkboxes and «Ответить». The question opened from a notification comes first. After an answer the page keeps «<title>: Ответ принят.» (or «Уже отвечено.») even though the card is gone. Secret questions never display their text in this list.
+The page and the card above the chat composer use the same question turn. «Далее» and «Назад» move through the questions without sending; only «Отправить» sends. The browser keeps each draft by question, including on reload. Before sending, the last step names unanswered questions. Native forms keep their required fields and option restrictions; a form that permits custom text has a text field beside its options. The question opened from a notification comes first. The push notification's own action buttons still use the one-tap protocol below.
 
 The page shows partial/unavailable separately from an empty confirmed queue. It refreshes while visible, and the originating session link binds the exact host, harness and native session ID through the existing cabinet route. Duplicate identities cannot be answered. Only an explicit user click can request browser permission or subscribe; no subscription is considered confirmed until the server acknowledges it.
 
 ### In the chat that asks
 
-The chat itself shows its open questions right above the message box (`src/web-ui/session-questions.tsx`, local and remote chats), matched by machine, harness and native session ID. It uses the same form as the Questions page (`human-question-card.tsx`): the pressed option is filled and marked at once, the others step back; a confirmed answer folds the card to one row (question, ✓ answer); an unconfirmed one brings the options back with the reason under them.
+The chat lists its own open questions right above the message box, matched by machine, harness and native session ID. «Открыть чат» on «Вопросы» opens the same exact session. Both surfaces use \`QuestionCard\` in \`src/web-ui/human-question-card.tsx\`.
+
+Legacy, plain agent requests with no native form or protected incident are marked \`reply_in_chat\`. Those from the same exact session make one turn. «Отправить» sends one ordinary composer message: each answered question as a Markdown quote, its answer underneath, then the next pair. Blank questions are left open. The browser keeps the input ID before sending and checks the existing message receipt after a lost response; it does not resend a message of unknown outcome. Confirmed answers leave a short status in place of their editor; if an older source still lists the row, the browser remembers that it was sent. Native answers still use \`/api/human-questions/reply\`. Secret prompts, protected Notice Place incidents, and external native pickers remain on their existing paths.
+
+The browser fixture and screenshots for both widths and both surfaces are in [the question-turn check](question-turn/README.md).
 
 ### One look for the loop and the pages
 

@@ -98,6 +98,22 @@ impl WorkflowApplication {
         let instance = remote_instance.unwrap_or(&host.instance_ref);
         let harness = harness.unwrap_or(if is_codex { manifest::DEFAULT } else { "" });
         let model = args["model"].as_str();
+        let asked_model = model.filter(|_| !role_session && (is_codex || remote_instance.is_some() || bound));
+        // An existing create or send has to be read back, never discarded because a
+        // different turn exhausted this place while the receipt was in flight.
+        if current["create_request"].is_null()
+            && current["session_ref"].is_null()
+            && current["dispatched"] != true
+            && let Some(at) = self.opencode_quota_skip(instance, asked_model, &id, &call.key, unix_ms())
+        {
+            unsent(&format!(
+                "{}: {} on {instance}; {}",
+                super::opencode_model_quota::EXHAUSTED,
+                model.unwrap_or_default(),
+                json!({"reset_at_ms": at})
+            ));
+            return;
+        }
         let cwd = args["cwd"]
             .as_str()
             .filter(|cwd| !cwd.is_empty())
@@ -317,6 +333,7 @@ impl WorkflowApplication {
                     dispatch["remote"] = json!(via_fleet);
                     dispatch["harness"] = json!(harness);
                     dispatch["model"] = json!(model);
+                    dispatch["asked_model"] = json!(asked_model);
                     dispatch["cwd"] = json!(cwd);
                     dispatch["started_at"] = json!(started_at);
                     dispatch["continued_from"] =

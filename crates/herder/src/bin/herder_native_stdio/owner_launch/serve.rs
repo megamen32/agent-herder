@@ -1,7 +1,7 @@
 use super::*;
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
-    if opened.owner.is_extra_harness() {
+    if opened.adapter_offline_at_launch() || opened.owner.is_extra_harness() {
         return super::super::owner_multi::serve(vec![opened]).await;
     }
     if has_native_opencode_binding(&opened.owner) {
