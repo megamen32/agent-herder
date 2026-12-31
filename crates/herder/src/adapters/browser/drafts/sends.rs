@@ -222,6 +222,19 @@ mod tests {
         assert_eq!(read(&[("older", "user", "hello")], false), Unknown);
     }
 
+    /// A chat that had no prompt when its send was marked: whatever the read shows came after the click, and a read
+    /// that shows nothing, with nothing writing, proves the send lost.
+    #[test]
+    fn a_chat_without_prompts_is_a_mark_too() {
+        use Landed::*;
+        let blank = Mark::new(&[], "hello");
+        let rows = |rows: &[(&str, &str)]| serde_json::json!(rows.iter().map(|(id, text)| serde_json::json!({"id":id,"role":"user","text":text})).collect::<Vec<_>>());
+        assert_eq!(landed(&blank, &rows(&[("native-1", "hello")]), false), There("native-1".into()));
+        assert_eq!(landed(&blank, &rows(&[]), false), Absent);
+        assert_eq!(landed(&blank, &rows(&[]), true), Unknown, "the chat is writing: the prompt may be on its way");
+        assert_eq!(landed(&blank, &rows(&[("other", "typed by a person")]), false), Unknown);
+    }
+
     /// The site's editor escapes the markup of what we typed and writes a link's address twice: the live receipt takes
     /// that as our text, and so does the read that settles a crashed send.
     #[test]

@@ -9,7 +9,8 @@ const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 /// One message of the fake chat.
 struct Said { id: String, role: &'static str, text: String }
 
-/// A ChatGPT page with one open chat that already holds a prompt and its answer. A click lands the next prompt (`landing`;
+/// A ChatGPT page with one open chat that already holds a prompt and its answer (or nothing, for a chat without
+/// prompts). A click lands the next prompt (`landing`;
 /// none: the page lost it) and shows its receipt, except for click number `unreceipted` (0: none), the send whose runner
 /// died at its click: that one could not have come back on its own.
 struct Chat {
@@ -186,20 +187,36 @@ async fn lost_answer() {
 /// of the chat settles the send. The same input is never clicked twice.
 #[test]
 fn a_send_whose_runner_died_after_its_click_is_settled_by_one_read_of_the_chat() {
-    deep(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(died_at_click(true)));
+    deep(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(died_at_click(true, false)));
 }
 
 /// The same death, and the prompt never reached the chat: the read proves it, the admission is `not_found`, and the
 /// input is sent again.
 #[test]
 fn a_send_whose_runner_died_before_its_prompt_landed_is_not_found_and_sent_again() {
-    deep(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(died_at_click(false)));
+    deep(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(died_at_click(false, false)));
 }
 
-async fn died_at_click(landed: bool) {
+/// The same death in a chat that had no prompt of its own, and the prompt landed: a chat empty before the click is a
+/// mark too.
+#[test]
+fn a_send_into_a_chat_without_prompts_whose_runner_died_is_settled_by_one_read_too() {
+    deep(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(died_at_click(true, true)));
+}
+
+/// The same, and the prompt never reached the empty chat: `not_found`, and the input is sent again.
+#[test]
+fn a_send_into_a_chat_without_prompts_that_never_landed_is_not_found_and_sent_again() {
+    deep(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(died_at_click(false, true)));
+}
+
+/// `blank`: the chat holds no prompt before the send.
+async fn died_at_click(landed: bool, blank: bool) {
     let home = tempfile::tempdir().unwrap();
     let route = DraftStore::target_binding("chatgpt", &"a".repeat(64), "fixture", "node", "instance", &format!("conversation/{REMOTE}"));
-    let browser = Arc::new(Chat::new(format!("chatgpt:{route}"), landed.then_some("hello"), 1));
+    let mut chat = Chat::new(format!("chatgpt:{route}"), landed.then_some("hello"), 1);
+    if blank { chat.said.lock().unwrap().clear(); }
+    let browser = Arc::new(chat);
 
     let mut first = started(chat_config(home.path(), browser.clone())).await;
     let dying = send("died", "hello");
