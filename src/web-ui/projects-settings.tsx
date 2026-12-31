@@ -921,7 +921,7 @@ export function ProjectModelPolicyEditor({
       caption={MODEL_CONCEPT_CAPTIONS.denied}
       hint="Что никогда не запускается в проекте. Запрет сильнее разрешения: запрещённая модель не используется, даже если она указана в разрешённых."
       suggestions={suggestions} knownIds={knownIds} statusOf={statusOf} disabled={disabled} onChange={onChange} />
-    <ProjectModelPriorities project={project} route={route} policy={policy} catalog={catalog}
+    <ProjectModelPriorities project={project} route={route} policy={policy} catalog={catalog} fallbackHarnesses={new Set(runtimes.filter(row => row.capabilities?.quotaFallback === true).map(row => row.id))}
       disabled={disabled} onChange={onChange} />
     {conflicts.length > 0 && <p className="autopilot-error" role="alert">{`Модель «${conflicts[0]}» указана и как разрешённая, и как запрещённая. Уберите её из одного из списков, иначе правила не сохранятся.`}</p>}
     <div className="projects-field">
@@ -1264,11 +1264,11 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
   // The closed projects are decided by the server: the panel asks it about
   // every rule it shows and writes the answer, never a guess of its own.
   const verdictRequests = routes.flatMap(([project, route]): LeafVerdictRequest[] => {
-    if (!isRestrictedProject(project) || !route.harnesses.includes("opencode")) return [];
-    const current = (route.models?.opencode ?? policy.models.opencode ?? "").trim();
-    const modelIds = modelCandidates("opencode", { policyModels: policy.models, confirmed: confirmed.opencode ?? [], current });
-    return modelIds.length > 0 ? [{ project, harness: "opencode", modelIds }] : [];
-  });
+    return !isRestrictedProject(project) ? [] : route.harnesses.flatMap(harness => {
+      const current = (route.models?.[harness] ?? policy.models[harness] ?? "").trim();
+      const modelIds = modelCandidates(harness, { policyModels: policy.models, confirmed: confirmed[harness] ?? [], current });
+      return modelIds.length ? [{ project, harness, modelIds }] : [];
+    }); });
   const { verdicts: leafVerdicts } = useModelLaunchVerdicts(verdictRequests);
   const valid = routes.every(([project, route]) =>
     project.startsWith("/") && route.harnesses.length > 0

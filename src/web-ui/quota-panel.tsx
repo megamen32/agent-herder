@@ -4,8 +4,8 @@ import React from "react";
 import { createPortal } from "react-dom";
 import "./model-results.css";
 import { AccountOwner, accountMail, useAccountNames, type AccountName } from "./codex-quota-settings.js";
-export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string};
-export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
+export type ActivitySource={harness:string;state:'ready'|'unavailable'|'partial'|'pending';reason?:string};
+export type ActivityProgress={processed:number;total:number;harness:string};
 
 export type DistributionSummary = {
   count: number;

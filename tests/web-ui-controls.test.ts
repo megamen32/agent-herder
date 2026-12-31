@@ -94,11 +94,11 @@ describe("mobile chat and session controls", () => {
     expect(main).not.toContain('/api/autopilot/choices/select');
     expect(main).toContain('AutopilotChoiceStatus');
     expect(automationSettings).toContain('role="switch"');
-    expect(main).toContain('useSessionAutomation(api, activeSession, nativeCapabilities?.autopilot === true)');
+    expect(main).toContain('useSessionAutomation(api, activeSession, nativeCapabilities)');
     expect(inspectorSource).toContain('"autopilot", Boolean(scope');
     expect(inspectorSource).toContain('aria-label="Автопилот для текущей сессии"');
     expect(inspectorSource).toContain('"session-autostart", Boolean(scope');
-    expect(automationSettings).toContain('loadAutocontinueHarnesses(api)');
+    expect(automationSettings).toContain('loadAutocontinueHarnesses(api, recoverableHarnesses)');
     expect(inspectorSource).toContain('aria-label="Автопродолжение для текущей сессии"');
     expect(automationSettings).toContain('Где разрешено восстановление');
     expect(automationSettings).toContain('Если автопилот выключен, восстановление после сбоя всё равно работает');
@@ -202,7 +202,7 @@ describe("mobile chat and session controls", () => {
 
     expect(headerStart).toBeGreaterThan(-1);
     expect(menuStart).toBeGreaterThan(-1);
-    expect(automationSettings).toContain('const AUTOCONTINUE_HARNESSES = new Set<string>(AUTOCONTINUE_HARNESS_IDS)');
+    expect(main).toContain('row.capabilities?.recover === true');
     expect(header).toContain('aria-label="Панель чата"');
     expect(main).toContain('className="chat-menu nav-flyout"');
     for (const label of ['>Машины<', '>Задачи<', '>Статистика<', '>Автопилот<', '>Автопродолжение<']) expect(header).not.toContain(label);
