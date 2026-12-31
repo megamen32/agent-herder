@@ -148,7 +148,7 @@ mod tests {
                 None,
             );
             let req = Request::Discover(Discover::Models {
-                instance_ref: "qa".into(),
+                instance_ref: Some("qa".into()),
                 name: None, include_all: None, limit: None, cursor: None,
             });
             let reply = reader

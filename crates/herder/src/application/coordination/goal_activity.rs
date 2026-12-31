@@ -10,7 +10,12 @@ pub(super) fn goal_thread(mark: Option<&str>, session: Option<&str>) -> Option<S
     let source = mark
         .map(|m| ("mark", m))
         .or_else(|| session.filter(|s| !s.is_empty()).map(|s| ("session", s)));
-    source.map(|(kind, id)| format!("{:x}", Sha256::digest(format!("{kind}\0{id}"))))
+    source.map(|(kind, id)| {
+        Sha256::digest(format!("{kind}\0{id}"))
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    })
 }
 
 /// Only callers without a mark fall back to a unique exact session match.
