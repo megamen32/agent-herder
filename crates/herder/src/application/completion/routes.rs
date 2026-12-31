@@ -211,7 +211,7 @@ pub fn callback_descriptor(
             .ok()
             .flatten()
             .flatten()
-            .filter(|turn| !turn.is_empty())
+            .and_then(|receipt| crate::adapters::ahap_opencode::completion_event_id(&receipt))
     });
     // The key names the stored notification in either state, so the caller
     // can read what happened to it.
