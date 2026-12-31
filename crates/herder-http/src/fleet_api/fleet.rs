@@ -139,6 +139,8 @@ pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
     let mut complete = !peers.is_empty();
     let mut children = BTreeMap::<String, (bool, BTreeMap<String, (u64, u64, u64, u64)>)>::new();
     let mut labels = BTreeMap::<String, Option<Value>>::new();
+    let mut external = herder::application::scoped_stop::wait_automation::ExternalWaitProjection::default();
+    let limit = herder::application::scoped_stop::wait_automation::EXTERNAL_WAIT_LIMIT;
     for (peer, read) in peers.iter().zip(reads) {
         let Ok(page) = read else { complete = false; continue };
         if !scoped_callback_page(&page, peer) {
@@ -147,6 +149,18 @@ pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
         }
         let Some(rows) = page["sessions"].as_array() else { complete = false; continue };
         complete &= page["complete"] == true && page["next_cursor"].is_null();
+        // The mesh merge lifts arrays out of the verified one-source result,
+        // exactly like sessions. The preceding scope check binds the owner.
+        if let Some(rows) = page["external_waits"].as_array() {
+            complete &= rows.len() <= limit;
+            for row in rows.iter().take(limit) {
+                if external.insert(row) {
+                    if let Some(waiter) = row["waiter"].as_str() {
+                        record_wait_label(&mut labels,waiter,&row["waiter_label"]);
+                    }
+                } else {complete = false;}
+            }
+        } else {complete = false;}
         for row in rows {
             let Some(target) = row["session_ref"].as_str().filter(|r| valid_callback_ref(r)) else { complete = false; continue };
             if row.get("instance_ref").is_some_and(|id| id != &json!(peer.instance))
@@ -208,7 +222,13 @@ pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
             row
         })
     }).collect();
-    json!({"scope":"authorized_callback_waits","sessions":sessions,"complete":complete,"next_cursor":null})
+    let mut external_waits = external.into_rows();
+    for row in &mut external_waits {
+        if let Some(Some(label)) = row["waiter"].as_str().and_then(|waiter| labels.get(waiter)) {
+            row["waiter_label"] = label.clone();
+        }
+    }
+    json!({"scope":"authorized_callback_waits","sessions":sessions,"external_waits":external_waits,"complete":complete,"next_cursor":null})
 }
 
 #[cfg(test)]

@@ -193,19 +193,21 @@ async fn fleet_map_merges_only_typed_external_waits_from_exact_owner_scope() {
     let run=json!({"waiter":"owner","kind":"workflow_run","target_ref":"same","waiter_label":{"title":"Actual chat","preview":"private preview"}});
     let direct=json!({"scope":"authorized_callback_waits","complete":true,"next_cursor":null,"sessions":[],
         "external_waits":[timer.clone(),run.clone(),{"waiter":"owner","kind":"process","target_ref":"forbidden"}]});
-    let mesh=json!({"scope":"configured_owner_instances","complete":true,"next_cursor":null,"sessions":[],
-        "external_waits":[{"waiter":"wrong","kind":"workflow_run","target_ref":"outer injection"}],
-        "sources":[{"instance_ref":"two","ok":true,"result":{"scope":"authorized_callback_waits","complete":true,"external_waits":[timer,run]}}]});
-    let wrong=json!({"scope":"configured_owner_instances","complete":true,"next_cursor":null,"sessions":[],
-        "sources":[{"instance_ref":"not-three","ok":true,"result":{"scope":"authorized_callback_waits","complete":true,
-            "external_waits":[{"waiter":"wrong","kind":"workflow_run","target_ref":"foreign run"}]}}]});
+    let mesh=herder::application::fleet::meshd::fanout::merge([("two",Ok(json!({
+        "scope":"authorized_callback_waits","complete":true,"next_cursor":null,"sessions":[],"external_waits":[timer,run]
+    })))]);
+    let wrong=herder::application::fleet::meshd::fanout::merge([("not-three",Ok(json!({
+        "scope":"authorized_callback_waits","complete":true,"next_cursor":null,"sessions":[],
+        "external_waits":[{"waiter":"wrong","kind":"workflow_run","target_ref":"foreign run"}]
+    })))]);
+    assert!(mesh["external_waits"].is_array() && mesh["sources"][0]["result"]["external_waits"].is_null());
     let result=super::fleet::callback_waits_from(vec![peer("a","one",direct),peer("b","two",mesh),peer("c","three",wrong)]).await;
     assert_eq!(result["sessions"],json!([]));
     assert_eq!(result["complete"],false);
     assert_eq!(result["external_waits"],json!([
         {"waiter":"owner","kind":"timer","target_ref":"same","due_unix_ms":123,"waiter_label":{"title":"Actual chat"}},
         {"waiter":"owner","kind":"workflow_run","target_ref":"same","waiter_label":{"title":"Actual chat"}}]));
-    for forbidden in ["private","forbidden","foreign run","outer injection"] {
+    for forbidden in ["private","forbidden","foreign run"] {
         assert!(!result.to_string().contains(forbidden));
     }
 }

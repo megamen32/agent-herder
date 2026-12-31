@@ -24,6 +24,9 @@ pub(super) fn targets(result: &CallToolResult, identity: &ConnectionIdentity,
             refs.extend([target,waiter]);
         }
     }
+    for row in page["external_waits"].as_array().into_iter().flatten() {
+        if let Some(waiter) = row["waiter"].as_str() {refs.insert(waiter);}
+    }
     refs.into_iter().take(MAX_LABEL_READS).filter_map(|reference| {
         let address = authorize(identity,policy,instance,&SessionRef(reference.to_owned())).ok()?;
         (address.instance == *instance).then(|| (reference.to_owned(),address))
@@ -68,6 +71,11 @@ pub(super) fn attach(mut result: CallToolResult, labels: &BTreeMap<String,Value>
             if let Some(reference) = edge["waiter"].as_str().map(str::to_owned) {
                 merge(edge,"waiter_label",&reference,labels);
             }
+        }
+    }
+    for edge in page["external_waits"].as_array_mut().into_iter().flatten() {
+        if let Some(reference) = edge["waiter"].as_str().map(str::to_owned) {
+            merge(edge,"waiter_label",&reference,labels);
         }
     }
     CallToolResult::structured(page)

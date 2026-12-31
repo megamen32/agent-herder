@@ -607,7 +607,7 @@ function fresh() {
 /* «Кто кого ждёт» рисует waits.html; места карточек считаются, когда они уже на странице. */
 function drawMap(box, v) {
   const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
-  const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks, got.questions, got.resources), project);
+  const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks, got.questions, got.resources, got.externalWaits), project);
   $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
   if (got.callbacksComplete !== true) $("head").textContent += " · callback: неполные данные";
   if (got.resourcesComplete !== true) $("head").textContent += " · ресурсы: неполные данные";
@@ -649,9 +649,11 @@ async function readCallbacks() {
     const { failed, data } = await call("session_list", {scope: "callback_waits"});
     if (failed || !Array.isArray(data?.sessions)) throw new Error("callback: недоступно");
     got.callbacks = data.sessions;
-    got.callbacksComplete = data.complete === true && !data.next_cursor;
+    got.externalWaits = arr(data.external_waits);
+    got.callbacksComplete = data.complete === true && !data.next_cursor && Array.isArray(data.external_waits);
   } catch {
     got.callbacks = [];
+    got.externalWaits = [];
     got.callbacksComplete = false;
   }
 }

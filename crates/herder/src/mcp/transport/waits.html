@@ -36,7 +36,7 @@ const inChecks = (t, going) => { const { full, short } = pullsOf(t); return goin
 const goingOf = runs => { const last = arr(runs).filter(r => r.result).sort((a, b) => b.updated_at_ms - a.updated_at_ms)[0]?.result; return arr(last?.going || last?.waiting?.["checks are running"]); };
 const CHECKS = "github/checks";
 /* Rows are the owner's scoped callback listing, not raw delivery receipts. */
-function callbackItems(rows) {
+function callbackItems(rows, externalRows = []) {
   const nodes = new Map(), valid = s => typeof s === "string" && s.length > 0 && s.length <= 4096 && !/[\x00-\x1f\x7f]/.test(s);
   const count = n => Number.isSafeInteger(n) && n >= 0;
   const labelValue = (s, max) => valid(s) && s.length <= max ? s : "";
@@ -64,7 +64,22 @@ function callbackItems(rows) {
       if (!waiter.after.includes(child.key)) waiter.after.push(child.key);
     }
   }
-  return [...nodes.values()];
+  const external = new Map();
+  for (const row of arr(externalRows).slice(0,200)) {
+    if (!valid(row?.waiter) || !valid(row?.target_ref)) continue;
+    const timer = row.kind === "timer", workflow = row.kind === "workflow_run";
+    if (!timer && !workflow || timer && (!count(row.due_unix_ms) || row.due_unix_ms > 8640000000000000) || workflow && row.due_unix_ms !== undefined) continue;
+    const key = "external-wait/" + row.kind + "/" + encodeURIComponent(row.target_ref);
+    if (!external.has(key)) external.set(key, {key,id:row.target_ref,topic:"",
+      title:timer ? "Таймер" : "Выполнение workflow",kind:timer ? "later" : "open",
+      said:"Ожидание зарегистрировано",note:timer ? "Срок (UTC): " + new Date(row.due_unix_ms).toISOString() : "",
+      who:"",still:"",question:"",until:"",after:[],heard:[]});
+    const waiter = node(row.waiter,row.waiter_label), status = timer ? "ожидает таймер" : "ожидает workflow";
+    if (waiter.said === "callback") waiter.said = "";
+    if (!waiter.said.includes(status)) waiter.said = [waiter.said,status].filter(Boolean).join("; ");
+    if (!waiter.after.includes(key)) waiter.after.push(key);
+  }
+  return [...nodes.values(),...external.values()];
 }
 /* Only the bounded outstanding question projection from goal_list. */
 function questionItems(rows) {
@@ -125,7 +140,7 @@ function resourceItems(callbacks, rows) {
   }
   return [...nodes.values()];
 }
-function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], resources = []) {
+function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], resources = [], externalRows = []) {
   const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
   const short = text => { const s = text.split(/(?<=[^\d\s]{2})[.:;]\s/)[0]; return s.length > 80 ? s.slice(0, 79).trimEnd() + "…" : s; };
   const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
@@ -148,7 +163,7 @@ function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], r
     items.push({ key: CHECKS, id: "", topic: "", title: "Очередь проверок GitHub", note: "", who: "", kind: "active", said: "На проверке: " + plural(going.length, "изменение", "изменения", "изменений"), still: "", question: "", until: "", after: [], heard: [] });
     for (const i of items) if (held.includes(i.key)) i.after.push(CHECKS);
   }
-  return [...items, ...resourceItems(callbackItems(callbackRows), resources), ...questionItems(questions)];
+  return [...items, ...resourceItems(callbackItems(callbackRows,externalRows), resources), ...questionItems(questions)];
 }
 /* Связки: кто держит слева, кто ждёт правее; круг разрывается и помечается. */
 function waitGraph(items) {

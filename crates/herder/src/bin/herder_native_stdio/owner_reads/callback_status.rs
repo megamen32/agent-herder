@@ -176,6 +176,10 @@ fn wait_label(workspace: &catalog::SessionWorkspace) -> Value {
 }
 
 fn annotate_wait_labels(page: &mut Value, mut label: impl FnMut(&str) -> Value) {
+    for edge in page["external_waits"].as_array_mut().into_iter().flatten() {
+        let value = edge["waiter"].as_str().map(&mut label).unwrap_or(Value::Null);
+        if value.as_object().is_some_and(|v| !v.is_empty()) {edge["waiter_label"] = value;}
+    }
     for row in page["sessions"].as_array_mut().into_iter().flatten() {
         let value = row["session_ref"].as_str().map(&mut label).unwrap_or(Value::Null);
         if value.as_object().is_some_and(|v| !v.is_empty()) { row["label"] = value; }
@@ -242,6 +246,13 @@ fn merge_wait_sources(mut page: Value, registered: Vec<Value>, registered_comple
             }
         }
     } else { complete = false; }
+    let mut external = herder::application::scoped_stop::wait_automation::ExternalWaitProjection::default();
+    let limit = herder::application::scoped_stop::wait_automation::EXTERNAL_WAIT_LIMIT;
+    if let Some(rows) = armed["external_waits"].as_array().filter(|_| armed["scope"] == "authorized_armed_session_waits") {
+        complete &= rows.len() <= limit;
+        for row in rows.iter().take(limit) {complete &= external.insert(row);}
+    } else {complete = false;}
+    page["external_waits"] = json!(external.into_rows());
     let Some(sessions) = page["sessions"].as_array_mut() else {
         return json!({"sessions":[],"complete":false,"next_cursor":null,"scope":"authorized_callback_waits"});
     };

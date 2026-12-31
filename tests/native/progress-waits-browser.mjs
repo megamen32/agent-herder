@@ -61,6 +61,8 @@ try {
     const got = {tasks:[],merges:[],callbacksComplete:true,resourcesComplete:true,
       callbacks:[{session_ref:"opaque:owner",label:{project:"test-project",title:"Resource owner"},
         callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges:[{waiter:"opaque:callback-waiter",target:"opaque:owner",queued:1,in_flight:0}]}}],
+      externalWaits:[{waiter:"opaque:external-owner",kind:"timer",target_ref:"opaque:external",due_unix_ms:1767323045000,waiter_label:{title:"Scheduled chat"},payload:"private canary"},
+        {waiter:"opaque:external-owner",kind:"workflow_run",target_ref:"opaque:external",waiter_label:{title:"Scheduled chat"}}],
       resources:[{resource:"synthetic resource with long queue",holder:"opaque:owner",queue:Array.from({length:60},(_,i)=>"opaque:resource-"+i),unavailable:false}],
       questions:Array.from({length:32},(_,i)=>({topic:"synthetic",seq:i+1,from:"asking-member",to:["holding-member"],question:"Synthetic question "+i+" "+("long word ".repeat(9)),at:"2026-01-02T00:00:00Z"}))
     };
@@ -81,6 +83,7 @@ try {
     window.fixture={render,frame,geometry,choose(name){const b=[...document.querySelectorAll(".wait-chains button")].find(b=>b.textContent.includes(name)); b.click();return b.getAttribute("aria-pressed")},
       many(){const card=document.querySelector(".wait.many");const face=card.firstElementChild,dots=face.querySelectorAll(".dots .mark").length;face.click();const details=card.querySelector(".told>details");return {dots,fold:!!details,open:!!details?.open,expanded:face.getAttribute("aria-expanded")}},
       question(){const card=[...document.querySelectorAll(".map .wait")].find(c=>c.firstElementChild.textContent.includes("asking-member"));card.firstElementChild.click();const details=card.querySelector("details");details.querySelector("summary").focus();return {open:details.open,expanded:card.firstElementChild.getAttribute("aria-expanded")}},
+      externalState(){const text=document.querySelector(".map").textContent;return {timer:text.includes("Таймер"),workflow:text.includes("Выполнение workflow"),waiter:text.includes("Scheduled chat"),raw:text.includes("opaque:external")||text.includes("private canary"),...geometry()}},
       questionState(){const details=document.querySelector(".map .wait.open details");return {open:!!details?.open,focused:document.activeElement===details?.querySelector("summary"),...geometry()}}
     };
     return true;
@@ -93,6 +96,8 @@ try {
     assert.ok(initial.globalWidth<=width+1,`horizontal page overflow: ${JSON.stringify(initial)}`);
     assert.ok(!initial.clipped && !initial.overlap,`initial layout: ${JSON.stringify(initial)}`);
     if (width===390) assert.ok(initial.scrollWidth>initial.mapWidth && initial.minTap>=44,`mobile map/tap: ${JSON.stringify(initial)}`);
+    const external=await evaluate(`(async()=>{fixture.choose("Таймер");await fixture.frame();return fixture.externalState()})()`);
+    assert.ok(external.timer && external.workflow && external.waiter && !external.raw && !external.clipped && !external.overlap,`typed external map: ${JSON.stringify(external)}`);
     const many=await evaluate(`fixture.choose("Resource owner");fixture.many()`);
     assert.ok(many.dots<=12 && many.fold && !many.open && many.expanded==="true",`long grouped queue not folded: ${JSON.stringify(many)}`);
     const question=await evaluate(`fixture.choose("holding-member");fixture.question()`);
