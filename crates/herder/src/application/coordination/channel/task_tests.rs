@@ -312,3 +312,31 @@ fn a_new_name_is_no_news_of_the_work() {
     let next = next_task(Some(&before), named).unwrap();
     assert_eq!(next, Task { title: Some("Починить доску".into()), ..before });
 }
+
+#[test]
+fn an_author_release_does_not_reassign_the_item_to_that_author() {
+    let (file, created) = after("", filed("coordinator", "old work", None));
+    let (file, _) = after(&file, TaskLine { assignee: Some("coordinator".into()), ..line("coordinator", &created.task.id, Some(GoalState::Active)) });
+    let mut release = line("coordinator", &created.task.id, Some(GoalState::Open));
+    release.goal.note = Some("give it to a worker, not to me".into());
+    let (file, released) = after(&file, release);
+    assert_eq!(released.task.assignee, None);
+    assert_eq!(released.task.returned_by.as_deref(), Some("coordinator"));
+    assert_eq!(released.asked, None);
+
+    let (_, claimed) = after(&file, line("herder-hands-r", &created.task.id, Some(GoalState::Active)));
+    assert_eq!(claimed.task.assignee.as_deref(), Some("herder-hands-r"));
+    assert_eq!(claimed.task.returned_by.as_deref(), Some("coordinator"));
+}
+
+#[test]
+fn an_author_postponement_with_due_keeps_the_author() {
+    let (file, created) = after("", filed("coordinator", "old work", None));
+    let (file, _) = after(&file, TaskLine { assignee: Some("coordinator".into()), ..line("coordinator", &created.task.id, Some(GoalState::Active)) });
+    let mut postpone = line("coordinator", &created.task.id, Some(GoalState::Open));
+    postpone.due = Some("2030-01-02T00:00:00Z".into());
+    postpone.goal.note = Some("напомнить позже".into());
+    let postponed = after(&file, postpone).1;
+    assert_eq!(postponed.task.assignee.as_deref(), Some("coordinator"));
+    assert_eq!(postponed.task.returned_by, None);
+}
