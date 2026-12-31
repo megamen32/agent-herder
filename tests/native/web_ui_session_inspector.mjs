@@ -48,7 +48,7 @@ try {
         if(quick)quickReads++;else {fullReads++;if(holdFull){heldReads++;enteredHistory();await held;return route.fulfill({status:503,json:{error:'fixture full history refused'}}).catch(()=>{});}}
         return route.fulfill({json:{session:{...session,messageCount:newest},messages:quick?messages().slice(-12):messages(),history:{source:'native',complete:!quick}}}).catch(()=>{});
       }
-      return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
+      return route.fulfill({json:{sessions:[session],total:1,applied:{},options:{hosts:[],cwds:[],projects:[],harnesses:[]},counts:{total:1,working:0,waiting:0,byHarness:[]},nextCursor:null,warming:false,hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     const cacheKey=JSON.stringify([scope,hostId,harness,id]);
     const cached=async n=>historyPage.waitForFunction(async({cacheKey,n})=>{
