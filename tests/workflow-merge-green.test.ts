@@ -223,6 +223,7 @@ test("a cheap worker only proposes to close, the stronger look is asked once", a
   await main();
   await main();
   expect(sets).toMatchObject([{ topic: "pr-second-look", id: "close-pr-app-9", size: "S", text: expect.stringContaining("main has it since abc") }]);
+  expect(sets[0].text).toContain('goal_list with {"topic":"app"}');
   expect(calls).toEqual([]);
 });
 

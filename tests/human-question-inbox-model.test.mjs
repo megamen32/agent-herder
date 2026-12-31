@@ -70,3 +70,38 @@ test('silent sources are named in words, once, without ids',()=>{
  assert.equal(model.silentSources(['human_request:host:chatgpt-maha','human_request:host:x','opencode:h:i','claude-web','odd:1']),'запросы агентов, OpenCode, claude.ai, другие');
  assert.equal(model.silentSources(undefined),'');
 });
+
+test('only marked plain questions share a turn, scoped to the exact session', () => {
+  const plain = {source:'human_request', kind:'user', status:'pending', read_only:true, reply_in_chat:true,
+    question:'Which?', session:{hostId:'h',harness:'chatgpt',nativeSessionId:'n'}};
+  const rows = [
+    {...plain,id:'a'}, {...plain,id:'b'}, {...plain,id:'c',session:{...plain.session,hostId:'other'}},
+    {...plain,id:'d',kind:'secret'}, {...plain,id:'e',reply_in_chat:false}, {...plain,id:'f',read_only:false},
+  ];
+  assert.deepEqual(model.questionTurns(rows).map(turn=>[!!turn.session,turn.rows.map(r=>r.id)]),
+    [[true,['a','b']],[true,['c']],[false,['d']],[false,['e']],[false,['f']]]);
+});
+
+test('one ordinary reply quotes every line and skips empty answers in source order', () => {
+  const rows = [{id:'a',question:'Which?\r\nDetails?'},{id:'b',question:'Skip?'},{id:'c',question:'When?'}];
+  assert.deepEqual(model.ordinaryReply(rows,{c:' Now ',a:' Blue\nGreen ',b:'  '}),
+    {ids:['a','c'],message:'> Which?\n> Details?\nBlue\nGreen\n\n> When?\nNow'});
+  assert.deepEqual(model.ordinaryReply(rows,{}),{ids:[],message:''});
+});
+
+test('native answers omit hidden and blank fields and never submit unsupported text', () => {
+  const fields = [one({id:'a',allow_free_text:false}), one({id:'b',when:[{key:'a',op:'eq',value:'Blue'}]}),
+    one({id:'c',when:[{key:'a',op:'neq',value:'Blue'}]}), one({id:'d',required:false})];
+  const reply = model.nativeReply(fields,{choices:{a:['Blue']},text:{a:'not allowed',b:' Mine ',c:'stale'}});
+  assert.deepEqual(reply.visible.map(f=>f.id),['a','b','d']);
+  assert.deepEqual(reply.answers,{a:['Blue'],b:['Mine']});
+  assert.deepEqual(reply.missing.map(f=>f.id),['d']);
+});
+
+test('ordinary delivery only settles on a matching receipt', () => {
+  for (const [body,expected] of [
+    [{inputId:'i',admitted:true},'sent'], [{inputId:'other',admitted:true},'unknown'],
+    [{inputId:'i',error:'delivery rejected'},'failed'], [{inputId:'i',pending:true},'pending'],
+    [{inputId:'i',admissionUnknown:true},'unknown'], [undefined,'unknown'],
+  ]) assert.equal(model.messageReceipt(body,'i'),expected);
+});
