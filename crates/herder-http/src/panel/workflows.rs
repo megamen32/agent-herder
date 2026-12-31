@@ -398,7 +398,7 @@ mod tests {
         let mut events = String::new();
         async fn next_graph(stream: &mut reqwest::Response, pending: &mut String) -> Value {
             loop {
-                while let Some(end) = pending.find("\\n\\n") {
+                while let Some(end) = pending.find("\n\n") {
                     let frame: String = pending.drain(..end + 2).collect();
                     if let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) {
                         return serde_json::from_str::<Value>(data).unwrap()["graph"].clone();
