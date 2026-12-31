@@ -21,8 +21,14 @@ export type RagIndexNotice = { text: string; tone: "status" | "warning" };
  * Статус индекса поиска — по-русски и без сырых счётчиков: пустой индекс
  * называется прямо, иначе владелец не понимает, ищет панель или нет.
  */
-export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice | undefined {
+export function ragIndexNoticeRu(run: RagIndexRun | undefined, coverage?: RagCoverage | null): RagIndexNotice | undefined {
   if (!run) return undefined;
+  // A background response carries coverage independently of the old run
+  // counters. Null means no snapshot yet, not an empty vector collection.
+  if (coverage !== undefined && (run.status === "running" || run.status === "idle")) {
+    const status = run.status === "running" ? "Идёт фоновый обход индекса поиска." : "Сейчас фоновый обход индекса не выполняется.";
+    return { tone: "status", text: coverage === null ? status + " Сведения об охвате ещё не получены." : status };
+  }
   const processed = typeof run.processed === "number" && Number.isFinite(run.processed) ? Math.max(0, Math.floor(run.processed)) : 0;
   const indexed = typeof run.indexed === "number" && Number.isFinite(run.indexed) ? Math.max(0, Math.floor(run.indexed)) : 0;
   if (run.status === "running") {
@@ -49,15 +55,38 @@ export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice |
   return undefined;
 }
 
-export type RagCoverage = { seen: number; indexed: number; waiting: number; refused: number; waiting_reasons: Record<string, number>; refused_reasons: Record<string, number>; complete: boolean };
+export type RagCoverage = { seen: number; indexed: number; waiting: number; refused: number; refused_profiles?: number; truncated_profiles?: number; waiting_reasons: Record<string, number>; refused_reasons: Record<string, number>; complete: boolean };
+
+function waitingReasonRu(reason: string): string {
+  switch (reason) {
+    case "RAG source quiet period": return "ожидание неизменной ревизии (10 минут)";
+    case "RAG quiet observation unavailable": return "стабильность ревизии не подтверждена";
+    case "queued for indexing": return "в очереди на индексацию";
+    case "indexing paused": return "индексация приостановлена";
+    default: return reason;
+  }
+}
 
 /** Сколько сессий индекс видит, держит, ждёт и не берёт — и почему. */
 export function ragCoverageRu(coverage: RagCoverage | null | undefined): string[] {
   if (!coverage) return [];
-  const reasons = (map: Record<string, number>) => Object.entries(map).map(([reason, count]) => `${reason}: ${count}`).join("; ");
+  const reasons = (map: Record<string, number>, label = (reason: string) => reason) => Object.entries(map).map(([reason, count]) => `${label(reason)}: ${count}`).join("; ");
   const lines = [`Сессий видно: ${coverage.seen}, в индексе: ${coverage.indexed}, ждут: ${coverage.waiting}, не взято: ${coverage.refused}${coverage.complete ? "" : " (обход идёт)"}.`];
-  if (coverage.waiting > 0) lines.push(`Ждут — ${reasons(coverage.waiting_reasons)}.`);
-  if (coverage.refused > 0) lines.push(`Не взято — ${reasons(coverage.refused_reasons)}.`);
+  if (coverage.waiting > 0) {
+    lines.push(`Ждут — ${reasons(coverage.waiting_reasons, waitingReasonRu)}.`);
+    if ((coverage.waiting_reasons["RAG source quiet period"] ?? 0) > 0 ||
+        (coverage.waiting_reasons["RAG quiet observation unavailable"] ?? 0) > 0) {
+      lines.push("Текущие ревизии ожидающих стабильности сессий ещё не проиндексированы.");
+    }
+  }
+  const refusedProfiles = coverage.refused_profiles ?? 0;
+  if (refusedProfiles > 0) {
+    lines.push(`Охват неполный. Не проверено профилей: ${refusedProfiles}. Число сессий в них неизвестно.`);
+    lines.push(`Причины отказов: ${reasons(coverage.refused_reasons)}.`);
+  } else if (coverage.refused > 0) lines.push(`Не взято — ${reasons(coverage.refused_reasons)}.`);
+  if ((coverage.truncated_profiles ?? 0) > 0) {
+    lines.push(`Охват неполный: достигнут предел просмотра регистраций у профилей: ${coverage.truncated_profiles}. Есть непроверенные регистрации за пределами лимита.`);
+  }
   return lines;
 }
 
@@ -121,7 +150,8 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
   React.useEffect(() => {
     writeAdvancedSearchPreferences(window.localStorage, { query, harnesses: selected, from, to, project });
     const url = new URL(window.location.href);
-    url.searchParams.set("page", "search");
+     url.pathname = "/search";
+     url.searchParams.delete("page");
     url.searchParams.set("q", query);
     url.searchParams.delete("harness");
     for (const harness of selected) url.searchParams.append("harness", harness);
@@ -230,6 +260,6 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
       </form>
       {(busy || timings || searchEvidence) ? <div className="rag-results" aria-live="polite">{exactPending ? <p className="empty">Ищу совпадения в чатах…</p> : exactResults.length ? renderHits(exactResults) : searchEvidence?.exact ? <p className="empty">Ничего не найдено. Попробуйте другие слова.</p> : null}{semanticResults.length > 0 && <section><h2 className="section-title">Похожие по смыслу</h2>{renderHits(semanticResults)}</section>}</div> : <div className="rag-examples"><p>Попробуйте найти:</p>{["как исправили ошибку", "подключение ZCode", "последний запуск процесса"].map((example) => <button className="btn" key={example} onClick={() => setQuery(example)}>{example}</button>)}</div>}
     {error && <p className="rag-index-error" role="alert">{error}</p>}
-    {settings?.enabled && <details className="rag-search-footer"><summary>Подробности</summary><p>Поиск по смыслу включён.</p>{ragIndexNoticeRu(settings.run)?.text}{settings.run?.status === "error" && <p title={settings.run.error || ""}>Не удалось обновить поиск по смыслу. Поиск по словам работает.</p>}{ragCoverageRu(settings.coverage).map((line) => <p key={line}>{line}</p>)}</details>}
+    {settings?.enabled && <details className="rag-search-footer"><summary>Подробности</summary><p>Поиск по смыслу включён.</p>{ragIndexNoticeRu(settings.run, settings.coverage)?.text}{settings.run?.status === "error" && <p title={settings.run.error || ""}>Не удалось обновить поиск по смыслу. Поиск по словам работает.</p>}{ragCoverageRu(settings.coverage).map((line) => <p key={line}>{line}</p>)}</details>}
   </section>;
 }

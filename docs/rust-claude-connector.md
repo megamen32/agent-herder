@@ -32,9 +32,9 @@ must use the advertised flat name, such as session_list.
 2. Follow tools/list until nextCursor is absent. Each inputSchema has an
    object root. Flat schemas contain only the fields for one verb and reject
    extra fields; the legacy multiplexed names are not listed. Typical native
-   names are discover_nodes, session_list, session_status, session_create,
+   names are discover_instances, session_list, session_status, session_create,
    deliver_message, session_resume, session_stop, search_sessions,
-   session_export, watch_list, automation_list, resource_status, config_get,
+   session_export, watch_status, wait_register, resource_status, config_get,
    permission_get and human_request_get. The last page adds compat_task for
    Tasks, compat_skill for Skills and compat_changes for Resources according to
    upstream capabilities.
@@ -108,8 +108,9 @@ Any combination of model, reasoningEffort and serviceTier is accepted. Example:
     {"session_ref":"<ref>","settings":{"reasoningEffort":"low"}}
 
 The owner reads the exact thread, pages through its app-server model/list,
-then uses thread/settings/update. Unsupported effort returns unsupported_effort
-and the model's allowed values. A successful response says “applies from the
+then uses thread/settings/update. An unsupported effort or tier returns
+unsupported_effort / unsupported_service_tier with the rejected field and the
+allowed values for the chosen instance and model. A successful response says “applies from the
 next turn” and returns observed settings from thread/settings/updated. This operation sends no input and does not interrupt active work.
 
 Pass the same settings object on session_create, deliver_message or an addressed

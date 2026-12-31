@@ -2,7 +2,7 @@
 #[cfg(test)]
 use crate::domain::extensions::ExtensionCaps;
 use crate::domain::harness_caps::HarnessCaps;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::LazyLock;
 
 pub(crate) const DEFAULT: &str = "codex";
@@ -16,11 +16,13 @@ pub(crate) fn declarations(name: &str) -> Value {
             json!({"create":true,"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true,"idleSessionCosts":true,
                 "extensions":{
                     "mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add","remove","enable","disable"]},
-                    "skill":{"scopes":["global","project"],"actions":["list","add","remove"]}}})
+                     "skill":{"scopes":["global","project"],"actions":["list","add","remove","enable","disable"]}}})
         }
         "claude" => json!({"cloudParentHost":"claude-web"}),
-        "chatgpt" => json!({"singleTurn":true,"idleSessionCosts":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
-            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove"]}}}),
+        "chatgpt" => {
+            json!({"singleTurn":true,"idleSessionCosts":true,"oneContinueInARow":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
+            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove"]}}})
+        }
         "zai" => json!({"preclickDiagnostics":true}),
         _ => json!({}),
     }
@@ -52,7 +54,9 @@ pub(crate) fn caps(name: &str) -> &'static HarnessCaps {
 }
 
 pub(crate) fn callback_owner(name: &str) -> &str {
-    local().iter().find(|c| c.callback_alias.as_deref() == Some(name))
+    local()
+        .iter()
+        .find(|c| c.callback_alias.as_deref() == Some(name))
         .map_or(name, |c| c.harness.as_str())
 }
 
@@ -118,10 +122,14 @@ fn local_port_contracts() {
         );
         assert_eq!(c.single_turn, name == "chatgpt");
         assert_eq!(c.idle_continuation, name == CREATE_MODEL_OWNER);
+        assert_eq!(c.one_continue_in_a_row, name == "chatgpt");
         assert_eq!(c.foreign_draft_warnings, name == "chatgpt");
         assert_eq!(c.send_diagnostics, name == "chatgpt");
         assert_eq!(c.preclick_diagnostics, name == "zai");
-        assert_eq!(local_extensions(name)["create"] == true, name == CREATE_MODEL_OWNER);
+        assert_eq!(
+            local_extensions(name)["create"] == true,
+            name == CREATE_MODEL_OWNER
+        );
         assert_eq!(
             ExtensionCaps::declared(&local_extensions(name)) != ExtensionCaps::default(),
             matches!(name, CREATE_MODEL_OWNER | "chatgpt")

@@ -49,9 +49,27 @@ def has_platform_patch(patch):
     return any(PLATFORM.search(line) for line in changed_lines(patch))
 
 
+def forced(pr):
+    """Full CI on a batch asks for full Linux tests, not speculative Mac archives."""
+    if not any(row.get('name')=='full-ci' for row in pr.get('labels',())):
+        return False
+    head = pr.get('head') or {}
+    if head.get('ref','').startswith('merge-batch/'):
+        return False
+    # Match the hand-built batch marker from merge-green on same-repo branches.
+    # A fork cannot opt out by editing its PR body.
+    head_repo = (head.get('repo') or {}).get('full_name')
+    base_repo = ((pr.get('base') or {}).get('repo') or {}).get('full_name')
+    joined = re.search(r'^Joins:[^\r\n]*#[0-9]+', pr.get('body') or '', re.I | re.M)
+    return not bool(head_repo and head_repo == base_repo and joined)
+
+
+def archive_for(event, payload):
+    return event != 'pull_request' or forced(payload.get('pull_request',{}))
+
+
 def targets_for(event,ref,payload,*,intel=False):
-    if ref.startswith('refs/tags/') or (event=='pull_request' and any(
-            row.get('name')=='full-ci' for row in payload.get('pull_request',{}).get('labels',()))):
+    if ref.startswith('refs/tags/') or (event=='pull_request' and forced(payload.get('pull_request',{}))):
         return [ARM,X86]
     if event=='schedule':
         return [X86] if payload.get('schedule')==WEEKLY_INTEL else [ARM]
@@ -88,10 +106,15 @@ def git(*args, cwd=None):
 def plan(event, ref, payload, *, cwd=None):
     if event in ('schedule','workflow_dispatch') or ref.startswith('refs/tags/'):
         return FULL,targets_for(event,ref,payload)
+    # Every dev release must have an exact-source arm64 archive. The dev
+    # publisher follows every successful main build, so platform selection
+    # cannot skip ordinary main pushes.
+    if event == 'push' and ref == 'refs/heads/main':
+        return FULL,[ARM]
     try:
         if event == 'pull_request':
             pr = payload['pull_request']
-            if any(label['name']=='full-ci' for label in pr.get('labels',())):
+            if forced(pr):
                 return FULL,targets_for(event,ref,payload)
             base, head = pr['base']['sha'], pr['head']['sha']
         elif event == 'push':
@@ -152,11 +175,15 @@ def decide(event,ref,payload,*,cwd=None):
 def main():
     try:
         with open(os.environ['GITHUB_EVENT_PATH'],encoding='utf-8') as file:
-            (mac,herder,watch),targets=plan(os.environ['GITHUB_EVENT_NAME'],os.environ['GITHUB_REF'],json.load(file))
+            payload=json.load(file)
+        event=os.environ['GITHUB_EVENT_NAME']
+        (mac,herder,watch),targets=plan(event,os.environ['GITHUB_REF'],payload)
+        archive=archive_for(event,payload)
     except (OSError,ValueError,KeyError,TypeError):
         mac,herder,watch=FULL
         targets=[ARM,X86]
-    for name,value in [('macos',mac),('herder',herder),('watch',watch)]:
+        archive=os.environ.get('GITHUB_EVENT_NAME') != 'pull_request'
+    for name,value in [('macos',mac),('herder',herder),('watch',watch),('archive',archive)]:
         print(f'{name}={str(value).lower()}')
     print('targets='+json.dumps(targets,separators=(',',':')))
 

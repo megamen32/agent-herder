@@ -34,6 +34,7 @@ name = "herder_zcode_ahap"
 path = "src/bin/herder_zcode_ahap.rs"
 
 [dependencies]
+work-graph = { path = "../work-graph" }
 workflows-core = { path = "../workflows-core", features = ["quickjs"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 base64 = "0.22"
@@ -58,6 +59,7 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "proc
 tempfile = "3.27"
 notify = "8.2.0"
 ruzstd = "0.9.1"
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }

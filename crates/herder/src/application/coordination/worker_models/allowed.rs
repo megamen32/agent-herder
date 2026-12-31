@@ -3,7 +3,7 @@
 //! here knows a harness: a place is an instance, or an instance and the start
 //! of a model id.
 
-use super::{Project, WorkerModels, topic_for_workspace};
+use super::{Project, WorkerModels, pick, topic_for_workspace};
 use std::path::{Component, Path, PathBuf};
 
 /// Where a session works, as far as its adapter can tell.
@@ -25,7 +25,8 @@ impl Refusal {
     pub fn text(&self) -> String {
         let shown = |account: &str| account.replace('/', " ");
         let allowed = self.allowed.iter().map(|account| shown(account)).collect::<Vec<_>>().join(", ");
-        format!("account_not_allowed: project {} takes only {allowed}, this session runs on {}", self.project, shown(&self.account))
+        let rule = if allowed.is_empty() { format!("does not take {}", shown(&self.account)) } else { format!("takes only {allowed}") };
+        format!("account_not_allowed: project {} {rule}, this session runs on {}", self.project, shown(&self.account))
     }
 }
 
@@ -34,14 +35,16 @@ fn begins(whole: &str, part: &str) -> bool {
     whole.strip_prefix(part).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The account of an instance and model; the most exact place wins.
-pub(super) fn account<'a>(models: &'a WorkerModels, instance: &str, model: Option<&str>) -> Option<&'a str> {
+/// The account of an instance and model; the most exact place wins. An account
+/// named inside the model id needs no place of its own.
+pub(super) fn account(models: &WorkerModels, instance: &str, model: Option<&str>) -> Option<String> {
     let place = model.map_or(instance.to_owned(), |model| format!("{instance}/{model}"));
-    models.account_places.iter()
+    let (_, found) = models.account_places.iter()
         .flat_map(|(account, places)| places.iter().map(move |known| (known, account)))
         .filter(|(known, _)| begins(&place, known))
-        .max_by_key(|(known, _)| known.len())
-        .map(|(_, account)| account.as_str())
+        .max_by_key(|(known, _)| known.len())?;
+    let named = model.and_then(|model| pick::named(models, model));
+    Some(named.map_or(found.clone(), |alias| format!("{}/{alias}", service(found))))
 }
 
 pub(super) fn service(account: &str) -> &str {
@@ -50,7 +53,9 @@ pub(super) fn service(account: &str) -> &str {
 
 /// The names of one service limit only that service: `gpt/pro100` says
 /// nothing about Claude.
-fn permits(allowed: &[String], account: &str) -> bool {
+fn permits(project: &Project, account: &str) -> bool {
+    let allowed = &project.only_accounts;
+    if project.except_accounts.iter().any(|name| name == account) { return false; }
     allowed.iter().any(|name| name == account) || !allowed.iter().any(|name| service(name) == service(account))
 }
 
@@ -71,12 +76,12 @@ fn holds(topic: &str, project: &Project, path: &Path) -> bool {
 pub fn refusal(models: &WorkerModels, paths: &[PathBuf], instance: &str, model: Option<&str>) -> Option<Refusal> {
     let account = account(models, instance, model)?;
     models.projects.iter()
-        .filter(|(_, project)| !permits(&project.only_accounts, account))
+        .filter(|(_, project)| !permits(project, &account))
         .find(|(topic, project)| paths.iter().any(|path| holds(topic, project, path)))
         .map(|(topic, project)| Refusal {
             project: topic.clone(),
-            account: account.to_owned(),
-            allowed: project.only_accounts.iter().filter(|name| service(name) == service(account)).cloned().collect(),
+            allowed: project.only_accounts.iter().filter(|name| service(name) == service(&account)).cloned().collect(),
+            account: account.clone(),
         })
 }
 
@@ -85,14 +90,32 @@ pub fn refusal(models: &WorkerModels, paths: &[PathBuf], instance: &str, model: 
 pub fn concerns(models: &WorkerModels, instance: &str) -> bool {
     models.account_places.iter()
         .filter(|(_, places)| places.iter().any(|place| begins(place, instance)))
-        .any(|(account, _)| models.projects.values().any(|project| !permits(&project.only_accounts, account)))
+        .map(|(account, _)| service(account))
+        .any(|service| models.projects.values().any(|project| project.only_accounts.iter().chain(&project.except_accounts).any(|name| self::service(name) == service)))
 }
 
 /// Whether the project takes this place of the hand-out.
 pub fn takes(models: &WorkerModels, topic: &str, instance: &str, model: Option<&str>) -> bool {
     account(models, instance, model).is_none_or(|account| {
-        models.projects.iter().filter(|(name, project)| called(name, project, topic)).all(|(_, project)| permits(&project.only_accounts, account))
+        models.projects.iter().filter(|(name, project)| called(name, project, topic)).all(|(_, project)| permits(project, &account))
     })
+}
+
+/// All projects with a rule that these paths belong to (`refusal`).
+pub fn owners(models: &WorkerModels, paths: &[PathBuf]) -> Vec<String> {
+    models.projects.iter()
+        .filter(|(_, project)| !project.only_accounts.is_empty() || !project.except_accounts.is_empty())
+        .filter(|(topic, project)| paths.iter().any(|path| holds(topic, project, path)))
+        .map(|(topic, _)| topic.clone())
+        .collect()
+}
+
+/// Whether the project refuses this model id on an instance that serves its provider.
+pub fn refused_model(models: &WorkerModels, topic: &str, model: &str) -> bool {
+    let provider = model.split('/').next();
+    models.account_places.values().flatten().filter_map(|place| place.split_once('/'))
+        .filter(|(_, start)| start.split('/').next() == provider)
+        .any(|(instance, _)| !takes(models, topic, instance, Some(model)))
 }
 
 /// The repository of a linked worktree, from the text of its `.git` file.
@@ -129,6 +152,7 @@ mod tests {
 
     fn models() -> WorkerModels {
         super::super::tidy(serde_json::from_value(json!({
+            "accounts": {"maha": {"pool": "main"}},
             "accountPlaces": {
                 "gpt/maha": ["codex", "oc/pool/main", "maha-dot"],
                 "gpt/pro100": ["oc/pool"],
@@ -137,6 +161,7 @@ mod tests {
             "projects": {
                 "video_watching": {"onlyAccounts": [" gpt/pro100 ", "gpt/pro100"], "folder": "/srv/films", "parts": ["/x/Film_Tools"]},
                 "free": {"folder": "/srv/free"},
+                "no-maha": {"exceptAccounts": ["gpt/maha"]},
             },
         })).unwrap())
     }
@@ -155,6 +180,10 @@ mod tests {
             ("/w/video_watching", "codex-2", None, false),
             ("/w/video_watching", "oc", Some("pool/gpt-6"), false),
             ("/w/video_watching", "oc", Some("pool/main/gpt-6"), true),
+            ("/w/video_watching", "oc", Some("pool/maha/gpt-6"), true),
+            ("/w/no-maha", "oc", Some("pool/maha/gpt-6"), true),
+            ("/w/no-maha", "oc", Some("pool/gpt-6"), false),
+            ("/w/no-maha", "codex", None, true),
             ("/w/video_watching", "oc", Some("zai/glm"), false),
             ("/w/video_watching", "oc", None, false),
             ("/w/video_watching", "claude-code", Some("opus"), false),
@@ -164,7 +193,16 @@ mod tests {
         }
         let found = refusal(&set, &["/tmp/tree".into(), "/w/video_watching".into()], "codex", None).unwrap();
         assert_eq!(found.text(), "account_not_allowed: project video_watching takes only gpt pro100, this session runs on gpt maha");
+        assert_eq!(refusal(&set, &["/w/no-maha".into()], "codex", None).unwrap().text(), "account_not_allowed: project no-maha does not take gpt maha, this session runs on gpt maha");
         assert_eq!(crate::error::delivery_refusal_reason(&found.text(), "hello"), Some(found.text()));
+    }
+
+    #[test]
+    fn a_part_belongs_to_the_project_with_the_rule() {
+        let set = models();
+        for (path, expected) in [("/w/film_tools", vec!["video_watching"]), ("/srv/films/x", vec!["video_watching"]), ("/srv/free", vec![]), ("/w", vec![])] {
+            assert_eq!(owners(&set, &[path.into()]), expected, "{path}");
+        }
     }
 
     #[test]

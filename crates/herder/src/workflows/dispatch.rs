@@ -24,14 +24,12 @@ impl WorkflowApplication {
             .and_then(|value| value.as_array())
             .cloned()
             .unwrap_or_default();
-        // A saved pending read did not mutate anything, so a crash between its
-        // intent and reply can safely run that same call again. Keep effects strict.
-        if let Some(pending) = stored.as_ref().and_then(|job| job.result.as_ref())
-            .and_then(|result| serde_json::from_value::<Vec<PendingCall>>(result["pending"].clone()).ok())
+        // An intent without an answer is a call that a stop of herder cut.
+        if let Some((pending, saved)) = stored.as_ref().and_then(|job| job.result.as_ref())
+            .and_then(|result| Some((serde_json::from_value::<Vec<PendingCall>>(result["pending"].clone()).ok()?, result)))
         {
-            for key in dispatch_decide::replayable_interrupted_reads(&journal, &pending) {
-                journal.remove(&key);
-            }
+            self.reconcile_cut_goal_sets(&id, &mut journal, &pending, saved).await;
+            cut_call::reopen(&mut journal, &pending, stable_exec_order);
         }
         let args = stored
             .as_ref()
@@ -271,7 +269,7 @@ impl WorkflowApplication {
                                 }
                                 // The external effect can happen before a reply is
                                 // durable. Commit an intent first; after an owner
-                                // crash, an unconfirmed call must NOT be replayed.
+                                // crash `cut_call` decides what an unconfirmed call may do.
                                 stamp_journal(
                                     &mut journal,
                                     call,
@@ -285,7 +283,8 @@ impl WorkflowApplication {
                                 if stable_exec_order {
                                     sequence_journal(&mut journal);
                                 }
-                                let (intent, metadata) = self.snapshot(
+                                let item_before = self.goal_item_before(&id, call).await;
+                                let (mut intent, metadata) = self.snapshot(
                                     &id,
                                     &source,
                                     &journal,
@@ -294,6 +293,9 @@ impl WorkflowApplication {
                                     Some((&pending, due_at)),
                                     completion_cursor,
                                 );
+                                if let Some(item) = item_before {
+                                    intent["goal_set_before"][&call.key] = item;
+                                }
                                 if !self.record(
                                     &id,
                                     JobState::Running,

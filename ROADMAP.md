@@ -131,7 +131,7 @@
 ## Разбиение файлов: остаток смешанной логики (codex control)
 
 ## Разбиение файлов: остаток смешанной логики (owner_launch)
-- **`owner_launch/app.rs` (`OwnerApp::call`, ~550 строк):** маршрутизация MCP-вызовов смешана с I/O и решениями доступа в одной `call`. Перенесено без переписывания (585 строк, в пределе 600); выделить чистые решения маршрута за прежним интерфейсом отдельным PR, зафиксировав поведение тестом.
+- **`owner_launch/app.rs` (`OwnerApp::call`):** remaining route decisions and effects still share the dispatcher; continue extracting decisions without changing check order.
 
 ## Разбиение файлов: остаток смешанной логики (project_release_bridge)
 - **`Bridge::handle`:** решения маршрута release, очереди, занятости, отключённого режима и повтора вынесены в `project_release_bridge/release_decide.rs` с таблицами тестов; эффекты оставлены на краях.
@@ -139,10 +139,10 @@
 ## Разбиение файлов: остаток смешанной логики (process/storage)
 
 ## Разбиение файлов: остаток смешанной логики (owner_multi)
-- **`owner_multi.rs` (`MultiOwner::route_call`):** корень сведён к 127 строкам. Выбор ветки и владельца вынесен в чистые функции `owner_multi/route_decide.rs` (таблица в `route_decide_tests.rs`), сборка ответов и слияние строк списков в `owner_multi/route_assemble.rs` (тесты в `route_assemble_tests.rs`). Эффекты в `route_effects.rs` и `route_listing.rs`. Осталось смешанным и не вынесено без риска смены поведения: (1) `route_listing.rs::fanout`: чтение владельцев, постраничные вызовы и `registry_cleanup::maintain` чередуются с ранними возвратами по ошибкам источников; (2) `chat_registry::project` пишет архив дублей в БД внутри сборки списка; (3) `route_effects.rs::await_workflow`: дедлайн и ветка отмены зависят от часов и `ctx.ct`; (4) выбор владельца по ACL (`owner_reads::authorize_reference`, `by_session`, `resolve_native`) читает базу на каждом шаге, поэтому решения принимаются по результатам чтения, а не до него.
+- **`owner_multi.rs` (`MultiOwner::route_call`):** корень сведён к 127 строкам. Выбор ветки и владельца вынесен в чистые функции `owner_multi/route_decide.rs` (таблица в `route_decide_tests.rs`), сборка ответов и слияние строк списков в `owner_multi/route_assemble.rs` (тесты в `route_assemble_tests.rs`). Решения fanout (ошибки начальной и последующих страниц, лимит пагинации, итоговый отказ и момент cleanup) вынесены в `owner_multi/route_listing_decide.rs` с таблицами в `route_listing_decide_tests.rs`; I/O остаётся в `route_listing.rs`. Эффекты также в `route_effects.rs`. Осталось смешанным: (1) `chat_registry::project` пишет архив дублей в БД внутри сборки списка; (2) `route_effects.rs::await_workflow`: дедлайн и ветка отмены зависят от часов и `ctx.ct`; (3) выбор владельца по ACL (`owner_reads::authorize_reference`, `by_session`, `resolve_native`) читает базу на каждом шаге, поэтому решения принимаются по результатам чтения, а не до него.
 
 ## Разбиение файлов: остаток смешанной логики (mcp_create)
-- **`scoped_stop/mcp_create/port.rs` (`ApplicationPort::call`, ~540 строк):** одна async-функция смешивает разбор запроса, решения о допуске, отмене без эффектов и выбор пути (именованный create, очередь, синхронный путь) с записью в БД и вызовами создания. Перенесено без переписывания, в пределе 600 строк; выделить решения в чистые функции с таблицей тестов отдельным PR, поведение не менять.
+- **`scoped_stop/mcp_create/port.rs` (`ApplicationPort::call`):** решения о допустимости target/project, child create, sender, prompt, request key, service tier, named create, admission errors, queued failures, completion opt-out и выборе синхронного/ограниченного/отложенного пути вынесены в `port/decide.rs` с табличными тестами в `port/decide_tests.rs`. Эффекты БД, admission reservation, runtime, создание и callback остаются в порту. Сохранено историческое поведение, включая whitespace-only root prompt, byte-length request key и неизвестный результат queued create с `effect=unknown`.
 
 ## Разбиение файлов: остаток смешанной логики (scoped_profile)
 

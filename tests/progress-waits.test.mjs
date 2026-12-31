@@ -1,0 +1,108 @@
+// «Кто кого ждёт»: the pure part of the waiting map of the progress page.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const pureOf = name => readFileSync(new URL(`../crates/herder/src/mcp/transport/${name}`, import.meta.url), "utf8")
+  .split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
+const page = new Function(`${pureOf("progress.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,goingOf}`)();
+
+const now = Date.parse("2026-12-30T02:00:00Z"), at = "2026-12-30T01:30:00Z";
+const task = (id, more) => ({ id, topic: "t", text: id, title: id, at, state: "open", ...more });
+const items = (tasks, going = [], lost = new Set()) => page.waitItems(tasks, going, lost, now);
+const names = b => b.items.map(i => i.id).join("+");
+const shape = clusters => clusters.map(c => c.boxes.map(b => [names(b), b.col, b.holds]).sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0])));
+
+test("what holds stands left, equal waits are one pile, a wait said twice is one line", () => {
+  const [c] = page.waitGraph(items([task("a", { state: "active" }), task("b", { after: ["a"] }), task("c", { after: ["a"] }), task("d", { after: ["a", "b", "c"] })]));
+  assert.deepEqual(shape([c]), [[["a", 0, 3], ["b+c", 1, 1], ["d", 2, 0]]]);
+  assert.deepEqual(c.boxes.find(b => names(b) === "a").to.length, 1);
+});
+
+test("free items are not on the map, closed blockers do not hold", () => {
+  assert.deepEqual(page.waitGraph(items([task("free"), task("late", { after: ["finished"] }), task("done", { state: "done" }), task("x", { after: ["done"] })])), []);
+});
+
+test("the greatest blocker comes first and another project is reached by its full name", () => {
+  const seen = page.waitGraph(items([task("small"), task("s1", { after: ["small"] }), task("big", { topic: "u" }), task("b1", { after: ["u/big"] }), task("b2", { after: ["b1"] })]));
+  assert.deepEqual(seen.map(c => c.holds), [2, 1]);
+});
+
+test("a wait in words belongs to the item its holder follows", () => {
+  const [c] = page.waitGraph(items([task("release", { topic: "u", state: "active", followers: ["me"] }), task("start", { assignee: "me", standing: "later", until: "the release is out" }),
+    task("accept", { topic: "t", after: ["start"], followers: ["me"] })]));
+  assert.deepEqual(shape([c]), [[["release", 0, 2], ["start", 1, 1], ["accept", 2, 0]]]);
+});
+
+test("a circle is cut and marked, not followed for ever", () => {
+  const [c] = page.waitGraph(items([task("a", { after: ["b"] }), task("b", { after: ["a"] })]));
+  assert.deepEqual(c.boxes.flatMap(b => b.items.map(i => i.loop)), [true, true]);
+});
+
+test("items whose PR is in GitHub's checks wait for the queue", () => {
+  const going = page.goingOf([{ updated_at_ms: 2, result: { waiting: { "checks are running": ["o/t#7", "o/u#8"] } } }, { updated_at_ms: 3 }, { updated_at_ms: 1, result: { waiting: {} } }]);
+  assert.deepEqual(going, ["o/t#7", "o/u#8"]);
+  const held = { state: "active" };
+  const [c] = page.waitGraph(items([task("mine", { ...held, note: "PR 7 is ready" }), task("full", { ...held, note: "https://github.com/o/u/pull/8" }), task("not", { ...held, note: "#8 of another project" }), task("next", { after: ["mine"] })], going));
+  assert.equal(c.holds, 3);
+  assert.equal(c.boxes.find(b => !b.from.length).items[0].said, "2 PR проверяются");
+});
+
+test("stuck, lost, silent and dead waits are marked", () => {
+  const old = "2026-12-29T01:00:00Z";
+  const seen = Object.fromEntries(items([task("blocked", { state: "blocked", at: old }), task("lost", { state: "active" }), task("dead", { standing: "after", after: ["nothing"] }),
+    task("put-off", { standing: "later", due: "2027-01-14" }), task("yours", { state: "blocked", needsOwner: true })], [], new Set(["t/lost"])).map(i => [i.id, [i.kind, i.said || i.still]]));
+  assert.deepEqual(seen, { blocked: ["stuck", "без новостей 25 ч"], lost: ["stuck", "работа оборвалась"], dead: ["stuck", "ждёт дела, которого нет"], "put-off": ["later", "отложено до 14.01.2027"], yours: ["ask", ""] });
+});
+
+test("a project shows its clusters, questions and stuck items", () => {
+  const all = items([task("a"), task("b", { after: ["a"] }), task("c", { topic: "u" }), task("d", { topic: "u", after: ["c"] }), task("q", { needsOwner: true }), task("s", { topic: "u", state: "blocked" })]);
+  const only = page.waitMap(all, "u");
+  assert.deepEqual([only.few.length, only.big.length, only.asks.length, only.stuck.length, only.waiting], [1, 0, 0, 1, 1]);
+  assert.equal(page.waitMap(all, "").waiting, 2);
+});
+
+test("cards of a column never overlap", () => {
+  const [c] = page.waitGraph(items([task("r"), ...["a", "b", "c", "d"].flatMap(x => [task(x, { after: ["r"] }), task(x + "1", { after: [x] })])]));
+  const { at, height, cols } = page.placeWaits(c.boxes, () => 40, 12);
+  assert.equal(cols, 3);
+  for (const col of [0, 1, 2]) {
+    const ys = c.boxes.filter(b => b.col === col).map(b => at.get(b)).sort((a, b) => a - b);
+    ys.forEach((y, i) => assert.ok(!i || y - ys[i - 1] >= 52 - 1e-6));
+  }
+  assert.ok(height >= 4 * 40 + 3 * 12 - 1e-6);
+});
+
+test("all members of a cross-project cycle are marked, not its downstream dependents", () => {
+  const tasks = [task("a", { after: ["u/b"] }), task("b", { topic: "u", after: ["v/c"] }),
+    task("c", { topic: "v", after: ["t/a"] }), task("next", { after: ["a"] })];
+  const nodes = page.waitGraph(items(tasks)).flatMap(c => c.boxes.flatMap(b => b.items));
+  assert.deepEqual(nodes.filter(i => i.loop).map(i => i.key).sort(), ["t/a", "u/b", "v/c"]);
+  assert.equal(nodes.find(i => i.key === "t/next").loop, undefined);
+  assert.equal(page.waitMap(items(tasks), "").waiting, 4);
+});
+
+test("a self-wait stays visible as a marked cycle", () => {
+  const [cluster] = page.waitGraph(items([task("self", { after: ["self"] })]));
+  assert.equal(cluster.boxes.length, 1);
+  assert.equal(cluster.boxes[0].items[0].loop, true);
+  assert.equal(cluster.boxes[0].holds, 0);
+  assert.deepEqual(cluster.boxes[0].from, []);
+  assert.deepEqual(cluster.boxes[0].to, []);
+  assert.equal(page.waitMap(items([task("self", { after: ["self"] })]), "").waiting, 1);
+});
+
+test("equivalent reorderings of visible tasks and references yield the same graph", () => {
+  const tasks = [task("a", { after: ["u/b"] }), task("b", { topic: "u", after: ["v/c"] }),
+    task("c", { topic: "v", after: ["t/a"] }), task("d", { after: ["u/b", "a"] }),
+    task("e", { after: ["u/b", "a"] }), task("x", { topic: "w" }), task("y", { topic: "w", after: ["x"] }),
+    task("missing", { standing: "after", after: ["unlisted/opaque"] })];
+  const shapeOf = list => page.waitGraph(items(list)).map(c => ({holds:c.holds, boxes:c.boxes.map(b => ({
+    id:b.id, col:b.col, holds:b.holds, from:b.from, to:b.to, items:b.items.map(i => [i.key, !!i.loop])
+  }))}));
+  const reversed = [...tasks].reverse().map(t => ({...t, after:[...(t.after || [])].reverse()}));
+  assert.deepEqual(shapeOf(tasks), shapeOf(reversed));
+  const map = page.waitMap(items(tasks), "");
+  assert.ok(map.stuck.some(i => i.key === "t/missing"));
+  assert.ok(!JSON.stringify(shapeOf(tasks)).includes("unlisted/opaque"));
+});

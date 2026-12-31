@@ -1,6 +1,6 @@
 use super::address::{fold_address, fold_post, fold_read, fold_wake, valid_line};
-use super::goal::{check_goal_line, next_goal};
-use super::memory::{check_memory_line, next_memory};
+use super::goal::{Goal, check_goal_line};
+use super::personal;
 use super::task::{check_areas, check_task_line, next_task, task_key};
 use super::session::split;
 use super::model::{Channel, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Refusal};
@@ -67,13 +67,8 @@ pub fn parse_line(line: &str) -> Parsed {
             !answer.from.trim().is_empty() && answer.text.len() <= MAX_TEXT_BYTES
         }
         Entry::Goal(goal) => check_goal_line(goal).is_ok(),
+        Entry::PersonalGoal(line) => personal::valid(line),
         Entry::Task(task) => check_task_line(task).is_ok(),
-        Entry::Memory(memory) => {
-            if memory.id.is_empty() {
-                memory.id = line_id(trimmed);
-            }
-            check_memory_line(memory).is_ok()
-        }
         Entry::Address(line) => valid_line(line),
         Entry::Share { .. } => true,
     };
@@ -116,6 +111,13 @@ fn post_by<'a>(channel: &'a mut Channel, id: &str, author: Option<&str>) -> Opti
         .posts
         .iter_mut()
         .find(|post| post.id == id && author.is_none_or(|a| a == post.from))
+}
+
+fn record_goal(channel: &mut Channel, key: String, goal: Goal) {
+    channel.members.entry(goal.from.clone()).or_insert_with(|| Member {
+        from: goal.from.clone(), at: goal.at.clone(), ..Member::default()
+    });
+    channel.goals.insert(key, goal);
 }
 
 fn apply(channel: &mut Channel, entry: Entry) -> bool {
@@ -198,29 +200,23 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             question.answered_by = Some(answer.from);
             question.closed = answer.close;
         }
-        Entry::Memory(line) => {
-            let id = line.id.clone();
-            match next_memory(channel.memory.get(&id), line) {
-                Ok(Some(memory)) => channel.memory.insert(id, memory),
-                Ok(None) => channel.memory.remove(&id),
-                Err(_) => return false,
-            };
-        }
         Entry::Goal(line) => {
             let from = line.from.clone();
-            let at = line.at.clone();
-            let Some(goal) = next_goal(channel.goals.get(&from), line) else {
+            let Some(goal) = personal::legacy(channel.goals.get(&from), line) else {
                 return false;
             };
-            channel
-                .members
-                .entry(from.clone())
-                .or_insert_with(|| Member {
-                    from: from.clone(),
-                    at,
-                    ..Member::default()
-                });
-            channel.goals.insert(from, goal);
+            record_goal(channel, from, goal);
+        }
+        Entry::PersonalGoal(line) => {
+            let key = personal::key(&line.id);
+            let current = channel.goals.get(&key);
+            if current.is_some_and(|goal| goal.from != line.goal.from) {
+                return false;
+            }
+            let Some(goal) = personal::next(current, line) else {
+                return false;
+            };
+            record_goal(channel, key, goal);
         }
         Entry::Task(line) => {
             let key = task_key(&line.id);
@@ -259,7 +255,11 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             from, up_to, at_ms, given, unconfirmed, failed,
         } => {
             let up_to = up_to.min(channel.last_seq);
-            fold_wake(channel, &from, up_to, at_ms, &given, failed.is_none() && !unconfirmed);
+            let sure = failed.is_none() && !unconfirmed;
+            fold_wake(channel, &from, up_to, at_ms, &given, sure);
+            if sure {
+                channel.told.insert(from.clone(), at_ms);
+            }
             match failed {
                 Some(why) => {
                     let before = channel.woken.get(&from).map_or(0, |(seq, _)| *seq);

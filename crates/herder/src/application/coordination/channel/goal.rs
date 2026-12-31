@@ -3,8 +3,7 @@
 //! one by hand. Lines replace the state, the file keeps the history.
 
 use super::decide::{Code, validate_member};
-use super::model::{Channel, Entry, MAX_TEXT_BYTES};
-use super::parse::render_entry;
+use super::model::MAX_TEXT_BYTES;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_TODOS: usize = 200;
@@ -71,10 +70,14 @@ pub struct GoalLine {
     pub at: Option<String>,
 }
 
-/// The current goal of one member.
+/// The current state of a goal.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Goal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip)]
+    pub(crate) mark: Option<String>,
     pub from: String,
     pub text: String,
     /// How the result is checked.
@@ -154,6 +157,7 @@ pub fn next_goal(current: Option<&Goal>, line: GoalLine) -> Option<Goal> {
             since: line.at.clone(),
             at: line.at,
             from: line.from,
+            ..Goal::default()
         });
     };
     let mut goal = goal.clone();
@@ -178,26 +182,6 @@ pub fn next_goal(current: Option<&Goal>, line: GoalLine) -> Option<Goal> {
     }
     goal.at = line.at.or(goal.at);
     Some(goal)
-}
-
-/// Decides a goal change: the goal it leads to and the line to append, if
-/// anything changes. A repeated call therefore writes nothing.
-pub fn decide_goal(channel: &Channel, line: GoalLine) -> Result<(Goal, Option<String>), Code> {
-    check_goal_line(&line)?;
-    let current = channel.goals.get(&line.from);
-    let next = next_goal(current, line.clone()).ok_or("goal_not_set")?;
-    let same = current.is_some_and(|goal| {
-        *goal
-            == Goal {
-                at: goal.at.clone(),
-                since: goal.since.clone(),
-                ..next.clone()
-            }
-    });
-    Ok(match current {
-        Some(goal) if same => (goal.clone(), None),
-        _ => (next, Some(render_entry(&Entry::Goal(line)))),
-    })
 }
 
 #[cfg(test)]

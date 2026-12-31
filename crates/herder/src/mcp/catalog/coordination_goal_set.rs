@@ -26,6 +26,9 @@ pub(super) struct GoalSet {
     /// Changes the shared item with this id instead of your own goal. A new id
     /// with `text` files a new item; without an id, `state: open` files one.
     id: Option<String>,
+    /// Personal goal id returned by goal_set/goal_list (not a shared item id).
+    /// Omit for a new goal; include it to update or close that exact goal.
+    goal_id: Option<String>,
     /// Shared item: the part of the project it belongs to, e.g. `UserIO`.
     area: Option<String>,
     /// When filing a shared item, always supply a plain Russian title, one line, up to 80 characters, for the owner.
@@ -55,9 +58,12 @@ pub(super) struct GoalSet {
     after: Option<Vec<String>>,
     /// Shared item put off until a condition in words that no clock can see,
     /// e.g. `when there are more limits`; give the reason in note. The planner
-    /// of its branch looks at it again on due, or a week after its last
-    /// change. Empty string: no condition.
+    /// of its branch looks at it again on due; without due that is a week
+    /// later. Empty string: no condition.
     until: Option<String>,
+    /// Shared item: true when the owner puts it off. On due (default: a week
+    /// later) herder asks the owner: do it now, put it off again or drop it.
+    remind: Option<bool>,
     /// Shared item: S routine, M clear but real work, L hard or unclear.
     /// Join jobs of a few minutes into one item: every worker pays for its start.
     size: Option<GoalSize>,
@@ -65,6 +71,9 @@ pub(super) struct GoalSet {
     /// owner notices the result. upkeep (the default): herder keeps working.
     /// tidy: only the code or its tests and texts look better, e.g. a file split.
     gain: Option<GoalGain>,
+    /// Shared item: true only when the owner says so, e.g. «это форсированная задача».
+    /// It begins at once, past the time mark of the limits; all else waits. false ends it.
+    urgent: Option<bool>,
     /// Shared item: id of the item it serves, in this topic; any depth. Empty string: none.
     parent: Option<String>,
     /// Shared item: goal (what the owner wants) or direction (a way there).

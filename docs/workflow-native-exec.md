@@ -27,7 +27,9 @@ The existing `workflow_save`, `workflow_run`, `workflow_status` and
 `workflow_cancel` tools are the public interface; there is no separate public
 exec MCP tool. Native workflows can run without a `WorkflowHost` or an AI
 session binding when the trusted owner launcher supplies a native executor.
-The generic `job_get`, `job_cancel` and `job_list` entry points enforce the same
+The generic job entry points (`workflow_status` and `workflow_cancel` with
+`job_id`, `workflow_runs` with `jobs: true`; formerly `job_get`, `job_cancel`
+and `job_list`) enforce the same
 native owner and current-policy checks. Listings omit inaccessible runs before
 applying their limit. Legacy workflows without native capability keep their
 existing same-principal access across owner profiles.
@@ -248,6 +250,19 @@ native execution key. A same-source resume therefore observes the original
 decisions, including a later recorded failure. An uncertain native receipt
 returns `exec_reconcile_required`.
 
+A script can opt a read or otherwise safe-to-repeat command into one
+replacement attempt with `exec({ argv: [...], onCut: "repeat" })`. Herder
+first checks the original receipt. A completed command is not repeated, and a
+command with a still-visible supervisor or recorded process is not repeated.
+If the supervisor was lost and the recorded processes are gone, Herder saves
+the original attempt and prepares a replacement with a separate durable
+execution key. Restarting again does not grant another attempt. This option
+does not apply to ordinary command failures, timeouts or explicit STOP. If
+cleanup cannot confirm an execution's outcome, a workflow finishing
+automatically can fail with an error without reporting the process as stopped
+or freeing its reserved process slot. Explicit STOP still waits for evidence
+that the process has stopped.
+
 For a run that has already admitted native work, changing the source with
 `source: "latest"` or requesting `rerun` is refused with
 `exec_idempotency_conflict`. Start a new run explicitly when a new execution is
@@ -255,9 +270,20 @@ intended. Legacy runs without native work retain the existing resume behavior.
 The artifact and resume entry points check the same owner, instance and current
 native policy as status and cancellation.
 
-If an external call (MCP, deliver, callback, git or Herder) may have executed
-before its reply became durable, the workflow stops rather than replaying
-that effect. Resume without independent evidence returns
+A stop of herder can cut an external call (MCP, deliver, callback, git or
+Herder) before its reply became durable. The next start decides by the call
+(`crates/herder/src/workflows/cut_call.rs`):
+
+- a read of herder or git, a tick of the autopilot, and a call of herder with a
+  `request_key` or `nonce` is asked again and the run goes on: the key makes the
+  second call answer with the outcome of the first;
+- any other call follows the script's own word in the last argument of `mcp`,
+  `herder` and `callback`. `{ onCut: "repeat" }` is for a read. `{ onCut: "throw" }`
+  is for a write: the call throws `workflow_call_cut`, and the script reads back
+  whether it happened before it writes again;
+- without a word the workflow stops rather than replaying that effect.
+
+Resume without independent evidence returns
 `workflow_resume_requires_reconciliation`. After the run is Failed and the
 original call's successful result has been independently verified, an
 authorized operator can use same-source resume with its saved

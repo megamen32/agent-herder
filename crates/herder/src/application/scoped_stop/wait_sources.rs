@@ -80,6 +80,17 @@ pub trait NativeTurnReader: Send + Sync + 'static {
         self.current_turn(target)
             .map(|turn| turn.filter(|t| t.turn_id == turn_id))
     }
+    /// Every turn a parent may still wait for, oldest first: the newest turn
+    /// (also while it runs) and earlier turns that ended at `since_ms` or later.
+    /// Readers with ordered history override this, so that a turn that ended
+    /// just before the next one started is not lost behind it.
+    fn recent_turns(
+        &self,
+        target: &SessionAddress,
+        _since_ms: u64,
+    ) -> std::result::Result<Vec<NativeTurn>, ReadError> {
+        self.current_turn(target).map(|turn| turn.into_iter().collect())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,21 +320,23 @@ impl DependencySource {
     }
     /// Observe a terminal native turn through the same protected session
     /// binding as session waits. Used by the background parent notifier.
+    /// A person's stop does not hide the stopped turn from the parent: the read
+    /// only reports, it never acts, so it does not need the stop to be clear.
     pub fn callback_turn(
         &self,
         identity: &ConnectionIdentity,
         session: &SessionRef,
         enrolled_turn: Option<&str>,
-    ) -> Result<Option<NativeTurn>> {
-        let proof = self.capture(identity, session, false)?;
+        since_ms: u64,
+    ) -> Result<Vec<NativeTurn>> {
+        let proof = self.capture_observation(identity, session)?;
         let target = proof.owner.address();
         crate::application::read_census::record_internal(crate::application::read_census::InternalOrigin::CallbackHistory);
-        enrolled_turn
-            .map_or_else(
-                || self.reader.current_turn(&target),
-                |turn| self.reader.observed_turn(&target, turn),
-            )
-            .map_err(|_| "terminal_events_unavailable")
+        match enrolled_turn {
+            Some(turn) => self.reader.observed_turn(&target, turn).map(|turn| turn.into_iter().collect()),
+            None => self.reader.recent_turns(&target, since_ms),
+        }
+        .map_err(|_| "terminal_events_unavailable")
     }
     pub(super) fn capture_cloud(
         &self,
@@ -349,6 +362,11 @@ impl DependencySource {
         Ok(proof)
     }
     pub(super) fn validate_locked(&self, proof: &SessionProof, writer: &Writer) -> Result<()> {
+        self.validate_with(proof, writer, true)
+    }
+    /// `stop_blocks`: a person's stop refuses the proof. Only an observation
+    /// that reports and never acts passes `false` (see `stop_blocks_read`).
+    pub(super) fn validate_with(&self, proof: &SessionProof, writer: &Writer, stop_blocks: bool) -> Result<()> {
         if proof.authority_ref != self.authority_ref()?
             || proof.authority_generation != self.authority.generation
             || proof.owner.harness != self.harness
@@ -365,7 +383,7 @@ impl DependencySource {
                  OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",
                 [], |row| row.get::<_, bool>(0),
             ).map_err(|_| "store_unavailable")?;
-            return if held {
+            return if held && stop_blocks {
                 Err("human_stop_active")
             } else {
                 Ok(())
@@ -388,6 +406,9 @@ impl DependencySource {
         .map_err(|_| "scope_unavailable")?
         {
             return Err("session_binding_changed");
+        }
+        if !stop_blocks {
+            return Ok(());
         }
         if super::scope_held(writer.connection(), &binding).map_err(|_| "scope_unavailable")? {
             return Err("human_stop_active");

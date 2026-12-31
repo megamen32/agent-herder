@@ -18,7 +18,7 @@ import React from "react";
  * requests on the next tick of its poller, and a silenced harness answers the
  * next run of its plugin with an empty decision. No restart, no redeploy.
  *
- * Each harness has a page of its own — ?page=harnesses&h=<id> — with its
+ * Each harness has a page of its own — /harnesses?h=<id> — with its
  * switches, its durable inventory and the exact requests it makes in each
  * state. The link opens anywhere: the address bar always names the page.
  */
@@ -27,6 +27,7 @@ import React from "react";
 export interface HarnessRuntimeHarnessView {
   id: string;
   name: string | null;
+  availability?: "active" | "not_installed" | "unavailable" | null;
   pollingEnabled: boolean;
   pollingOverride: boolean | null;
   promptPollingEnabled: boolean;
@@ -53,7 +54,7 @@ export interface HarnessRuntimeView {
 
 /** The harnesses whose sessions live on a site the herder can watch. */
 export function environmentName({id, name}: Pick<HarnessRuntimeHarnessView, 'id' | 'name'>): string {
-  return ({chatgpt: 'ChatGPT', codex: 'Codex', zai: 'Z.ai'} as Record<string, string>)[id] || name || 'Среда без названия';
+  return ({none: 'Без среды', chatgpt: 'ChatGPT', codex: 'Codex', zai: 'Z.ai'} as Record<string, string>)[id] || name || 'Среда без названия';
 }
 
 export function environmentText(enabled: boolean, scannedAt?: number): string {
@@ -62,7 +63,9 @@ export function environmentText(enabled: boolean, scannedAt?: number): string {
 }
 
 /** Whether an environment works, in a word and a coloured dot. */
-export function environmentState(harness: Pick<HarnessRuntimeHarnessView, 'hooksEnabled' | 'inventory'>): { tone: 'ok' | 'wait'; word: string; detail: string } {
+export function environmentState(harness: Pick<HarnessRuntimeHarnessView, 'hooksEnabled' | 'inventory' | 'availability'>): { tone: 'ok' | 'wait'; word: string; detail: string } {
+  if (harness.availability === 'not_installed') return { tone: 'wait', word: 'Не установлена', detail: 'Можно работать без среды или установить только ту, которой пользуетесь.' };
+  if (harness.availability === 'unavailable') return { tone: 'wait', word: 'Недоступна', detail: 'Остальные среды и функции пастуха работают независимо.' };
   return {
     tone: harness.hooksEnabled ? 'ok' : 'wait',
     word: harness.hooksEnabled ? 'Работает' : 'Не работает',
@@ -142,19 +145,19 @@ function useHarnessRuntimeView() {
   return { view, busy, error, notice, reload, apply };
 }
 
-/** The harness page link: ?page=harnesses&h=<id>. */
+/** The harness page link: /harnesses?h=<id>. */
 export function harnessPageHref(harnessId: string): string {
   const url = new URL(window.location.href);
-  url.searchParams.set("page", "harnesses");
+  url.pathname = "/harnesses";
   url.searchParams.set("h", harnessId);
   url.hash = "";
   return `${url.pathname}${url.search}`;
 }
 
-/** The hub link: ?page=harnesses. */
+/** The hub link: /harnesses. */
 export function harnessHubHref(): string {
   const url = new URL(window.location.href);
-  url.searchParams.set("page", "harnesses");
+  url.pathname = "/harnesses";
   url.searchParams.delete("h");
   url.hash = "";
   return `${url.pathname}${url.search}`;
@@ -178,7 +181,7 @@ export function useHarnessFocus(): [string | null, (next: string | null) => void
   }, []);
   const open = React.useCallback((next: string | null) => {
     const url = new URL(window.location.href);
-    url.searchParams.set("page", "harnesses");
+    url.pathname = "/harnesses";
     if (next) url.searchParams.set("h", next);
     else url.searchParams.delete("h");
     url.hash = "";
@@ -281,7 +284,7 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
             </a>
             <label className="switch-label">
               <span>События</span>
-              <input type="checkbox" role="switch" className="switch" checked={harness.hooksEnabled} disabled={busy}
+              <input type="checkbox" role="switch" className="switch" checked={harness.hooksEnabled} disabled={busy || harness.availability === 'not_installed'}
                 aria-label={`События: ${name}`}
                 onChange={() => void changeHarness(harness.id, 'hooksEnabled', !harness.hooksEnabled, harness.hooksEnabled ? `События ${name} выключены.` : `События ${name} включены.`)} />
             </label>
@@ -583,7 +586,7 @@ function HarnessDetail({ harnessId, open }: { harnessId: string; open: (next: st
         <p className="herder-settings-hint">
           Переключатели конкретной сессии — панель сессии справа (АВТОПИЛОТ и
           АВТОПРОДОЛЖЕНИЕ). Общие настройки:{" "}
-          <a href="?page=autopilot">Автопилот</a> · <a href="?page=autocontinue">Автопродолжение</a>.
+          <a href="/autopilot">Автопилот</a> · <a href="/autocontinue">Автопродолжение</a>.
         </p>
       </section>
     </div>

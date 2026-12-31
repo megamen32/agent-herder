@@ -23,9 +23,15 @@ declare function sleep(value: number): Promise<null>;
 interface WorkflowResourceWait { kind: "mcpResource"; target: string; uri: string; deadlineMs?: number }
 declare function wait(condition: unknown): Promise<any>;
 /** Call an MCP tool through the owner's GPTAdmin binding; `target` is the server reference, for example "shell:<host>". Not limited to reads and not idempotent. */
-declare function mcp(target: string, tool: string, args: unknown): Promise<any>;
+declare function mcp(target: string, tool: string, args: unknown, options?: CutOptions): Promise<any>;
+/** herder may stop before the answer of a call is saved. Reads and keyed calls of herder itself are then asked again.
+ * Any other call ends the run, unless the script says what is right: "repeat" when a second call does no harm (a read);
+ * "throw" for a write: the call throws workflow_call_cut and the script reads back whether it happened. */
+interface CutOptions { onCut?: "repeat" | "throw" }
 /** Native local process execution, enabled only by trusted owner policy. No implicit shell. */
 interface ExecOptions {
+  /** Retry once if the original command was cut and its result is lost. For safe-to-repeat commands only. */
+  onCut?: "repeat";
   argv: string[];
   cwd?: string;
   stdin?: string;
@@ -52,7 +58,7 @@ declare function exec(options: ExecOptions): Promise<ExecResult>;
 /** A supplied key is stable across runs of this owner's workflow. Otherwise the call position determines it. */
 declare function deliver(value: ({ session_ref: string } | { sessionRef: string }) & { message: string; request_key?: string }): Promise<null>;
 /** Send `text` to a Claude cloud session. */
-declare function callback(sessionId: string, text: string): Promise<null>;
+declare function callback(sessionId: string, text: string, options?: CutOptions): Promise<null>;
 /** Current time in milliseconds since the Unix epoch; journaled, so a replay sees the same value. */
 declare function now(): Promise<number>;
 // Cron body of the autopilot discovery workflow; the host returns before any read when the flag is off.
@@ -101,7 +107,7 @@ interface AskStep {
  *   { instance: "opencode-noticeplace-local", model: "zai-coding-plan/glm-5.4" }] }).
  * Transient errors continue the same session. Quota errors advance the route or wait for reset.
  */
-declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number; maxMs?: number; effort?: string; schema?: object; schemaRetries?: number; mutating?: boolean; questions?: boolean; session?: string; onlyUnsent?: boolean }): Promise<T>;
+declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number; maxMs?: number; effort?: string; schema?: object; schemaRetries?: number; mutating?: boolean; questions?: boolean; session?: string; onlyUnsent?: boolean; releaseLongQuota?: boolean }): Promise<T>;
 declare const REVIEW_SCHEMA: object;
 declare function review(options: { path: string; base: string; head: string; files?: string[]; focus: string; acceptance: string; route?: AskStep[]; schema?: object; mode?: "bounded" | "full" }): Promise<{ verdict: "approve" | "request_changes"; findings: Array<{ file: string; line: number; severity: "blocker" | "major" | "minor"; message: string; fix: string }> }>;
 interface GitDiffFile { path: string; status: string; additions: number; deletions: number; }
@@ -141,7 +147,9 @@ interface GitBranch {
   worktree_path: string | null;
 }
 /** Local reads under the caller's rights, plus goal_set, mailbox_join and mailbox_post with a nonce. One call is limited to 20 s. */
-declare function herder(tool: string, args: { [key: string]: unknown }): Promise<any>;
+/** Select fields of a successful read before journaling; [selection] maps over arrays. */
+type WorkflowReadSelection = true | { [field: string]: WorkflowReadSelection } | [WorkflowReadSelection];
+declare function herder(tool: string, args: { [key: string]: unknown }, options?: CutOptions & { select?: WorkflowReadSelection }): Promise<any>;
 type WorkflowSecretValue = string | { secretRef: string };
 interface WorkflowHttpRequest {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS";

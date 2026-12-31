@@ -20,6 +20,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             | Request::Session(
                 Session::Recent { .. } | Session::Context { .. } | Session::Messages { .. }
                 | Session::Status { include_limit: Some(true), .. }
+                | Session::ObserveForArchive { .. }
             )
             | Request::Discover(Discover::Projects { .. })
     ) {
@@ -75,7 +76,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             if options.observation_only && super::super::owner_enroll::profiles::profile(&policy.harness).cached_status {
                 let id = &address.native_session_id;
                 let read = native("watchdogObserve", json!({"id":id,"statusOnly":true})).map_err(Into::into);
-                return Ok(owner_status::snapshot(&policy.harness, &instance.instance_id, id, read));
+                let seen = owner_status::snapshot(&policy.harness, &instance.instance_id, id, read);
+                return Ok(callback_status::observe(policy, &canonical.0, seen));
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
             let mut raw = match native("getRawTranscript", json!({"id":address.native_session_id})).map_err(Into::into) {
@@ -123,6 +125,17 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 revision.as_ref(),
             ));
             Ok(exported)
+        }
+        Request::Session(Session::ObserveForArchive { session_ref }) => {
+            let (session, address, _) = authorize_reference(identity, policy, instance, session_ref)?;
+            let expected = observation_revision(identity, policy, &session)?;
+            let raw = native("getArchiveObservation", json!({"id":address.native_session_id}))
+                .map_err(|_| "archive_observation_unavailable")?;
+            let (_, rows) = native_messages_with_observation(raw, true)?;
+            if !rows.is_empty() {
+                observe_messages_at(identity, policy, &session, &rows, false, &expected);
+            }
+            Ok(json!({"session_ref":session.0,"observed":rows.len()}))
         }
         Request::Session(
             Session::Messages {

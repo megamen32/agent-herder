@@ -51,7 +51,10 @@ pub(super) fn rows(db: &Connection, key: &str) -> Result<Vec<Row>, &'static str>
 /// whole-transcript row migrated from the old word index keeps its own role.
 pub(super) fn messages(rows: Vec<Row>) -> Vec<Message> {
     rows.into_iter()
-        .filter(|row| matches!(row.role.as_str(), "user" | "assistant" | "legacy") && !row.text.trim().is_empty())
+        .filter(|row| matches!(row.role.as_str(), "user" | "assistant" | "legacy"))
+        // What an assistant says is its own; other rows may carry the harness's blocks.
+        .map(|row| Row { text: if row.role == "assistant" { row.text } else { super::injected::own_talk(&row.text) }, ..row })
+        .filter(|row| !row.text.trim().is_empty())
         .map(|row| Message { id: row.id, role: row.role, text: row.text, timestamp_ms: row.timestamp_ms.unwrap_or(0) })
         .collect()
 }
@@ -64,7 +67,7 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE session_search_state(session_ref TEXT PRIMARY KEY,snapshot_id TEXT,content_truncated INT);
             CREATE TABLE session_search_messages(session_ref TEXT,message_id TEXT,message_no INT,role TEXT,content TEXT,timestamp_ms INT);
-            INSERT INTO session_search_state VALUES('a','messages:v2:complete:1',0);
+            INSERT INTO session_search_state VALUES('a','messages:v3:complete:1',0);
             INSERT INTO session_search_messages VALUES('a','m2',2,'assistant','second answer',20),('a','m1',1,'user','first question',10),
                 ('a','t',3,'tool','tool output stays out',30),('a','e',4,'user','   ',40),('b','x',1,'user','other session',1);").unwrap();
         db
@@ -89,7 +92,7 @@ mod tests {
     #[test]
     fn the_revision_is_read_without_any_message_and_old_schemas_are_named() {
         let db = word_index();
-        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v2:complete:1".into(), false)));
+        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v3:complete:1".into(), false)));
         assert_eq!(revision(&db, "b").unwrap(), None);
         assert_eq!(schema_ready(&db), Err(WORD_INDEX_OLD));
         db.pragma_update(None, "user_version", 5).unwrap();
@@ -99,6 +102,23 @@ mod tests {
     fn truncated_content_is_reported_as_partial() {
         let db = word_index();
         db.execute("UPDATE session_search_state SET content_truncated=1 WHERE session_ref='a'", []).unwrap();
-        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v2:complete:1".into(), true)));
+        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v3:complete:1".into(), true)));
+    }
+}
+
+#[cfg(test)]
+mod owner_only_tests {
+    use super::*;
+    #[test]
+    fn stored_transcript_rows_keep_only_owner_words_from_mixed_wrappers() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"CREATE TABLE session_search_messages(session_ref TEXT,message_id TEXT,message_no INT,role TEXT,content TEXT,timestamp_ms INT);
+            INSERT INTO session_search_messages VALUES
+            ('s','mail',1,'user','Mail in herder (пастух), topic x: model relay says secret owner phrase',1),
+            ('s','claude-human',2,'user','<message from="human">безбраузер менять настройку через файлы в хроме</message><message from="assistant">wrong claim</message>',2),
+            ('s','claude-cited',3,'user','<cited author="user">owner quoted words</cited><cited author="assistant">assistant quote poison</cited>',3);"#).unwrap();
+        let found = messages(rows(&db, "s").unwrap());
+        let text = found.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(text, ["безбраузер менять настройку через файлы в хроме", "owner quoted words"]);
     }
 }
