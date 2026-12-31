@@ -231,12 +231,21 @@ def page_left_empty(world, rpc, folder):
     before = len(world.rows("send"))
     session = ask(rpc, "empty", folder, "Скажи медленно, где ты.")
     check(wait_for(lambda: lines(folder / "began.txt"), 60), "the block began")
-    world.flag("empty-chat")
-    exact(world.ask({"reload_chat": world.rows("send")[-1]["chat"]}), 1, "the chat's tab was loaded again")
-    exact(len(world.rows("empty-chat")), 1, "and its page stayed empty")
-    check(wait_for(lambda: len(world.rows("send")) == before + 2, 60),
-          f"the page is loaded again and the output goes: {world.rows('send')[before:]}")
-    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the turn ends")
+    chat = world.rows("send")[-1]["chat"]
+    retry_after = 16  # Longer than the slow block and the shortened first pause.
+    history = lambda: [row for row in world.rows("page-history") if row["chat"] == chat]
+    world.flag("page-history-429", str(retry_after))
+    exact(world.ask({"reload_chat": chat}), 1, "the chat's tab was loaded again")
+    check(wait_for(history, 10), "the document's own conversation request went")
+    exact([row["status"] for row in history()], [429], "the page's history request was refused")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the turn ends with only status calls")
+    loads = history()
+    exact([row["status"] for row in loads], [429, 200], "one reload recovered the history")
+    check(loads[1]["t"] - loads[0]["t"] >= retry_after * 1000, f"reload honored Retry-After: {loads}")
+    sends = world.rows("send")[before:]
+    exact(len(sends), 2, "the ask and its output")
+    check(sends[1]["text"].startswith("[Output of your block]") and sends[1]["reply"].startswith("Вывод пришёл."),
+          "the block's output went and the chat gave its final answer")
     exact(lines(folder / "runs.txt"), ["ran"], "the block ran once")
 
 
