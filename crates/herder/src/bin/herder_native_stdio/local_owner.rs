@@ -12,6 +12,8 @@ mod owner_codex_inventory;
 mod owner_coordination;
 #[path = "owner_enroll.rs"]
 pub mod owner_enroll;
+#[path = "owner_extra_harnesses.rs"]
+mod owner_extra_harnesses;
 #[path = "owner_exec.rs"]
 mod owner_exec;
 #[path = "owner_launch.rs"]
@@ -64,6 +66,8 @@ pub fn stop_callback_scans() {
 
 #[path = "transcript_archive.rs"]
 mod transcript_archive;
+#[path = "session_copies.rs"]
+mod session_copies;
 
 #[path = "transcript_digest.rs"]
 mod transcript_digest;
@@ -81,7 +85,9 @@ pub async fn server(
     use herder::application::scoped_stop::mcp_task_server::node_list_slots::{NODE_READ_SLOTS, NODE_SLOTS};
     let list_slots = herder::application::scoped_stop::mcp_task_server::node_list_slots::configured_node_list_slots(opened.owner.session_list_node_slots.as_ref());
     let fallback = opened.clone();
-    let result = if owner_launch::has_native_opencode_binding(&opened.owner) {
+    let result = if opened.adapter_offline_at_launch() || opened.owner.is_extra_harness() {
+        owner_unavailable::build(opened, registry.clone())
+    } else if owner_launch::has_native_opencode_binding(&opened.owner) {
         owner_native_opencode::build(opened, registry.clone()).await
     } else if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
         owner_opencode::build_with_registry(opened, registry.clone())

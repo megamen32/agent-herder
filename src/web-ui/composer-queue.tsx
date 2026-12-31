@@ -396,14 +396,14 @@ export function creationPayload(draft: CreationDraft, nowIso: string, uuid: stri
 
 
 const agentNames: Readonly<Record<string, string>> = {opencode:'OpenCode', codex:'Codex', zcode:'ZCode'};
-const agentLabel = (harness: string) => Object.hasOwn(agentNames, harness) ? agentNames[harness] : harness;
+export const agentLabel = (harness: string) => Object.hasOwn(agentNames, harness) ? agentNames[harness] : harness;
 export const projectName = (path:string) => path.split('/').filter(Boolean).pop() || path;
 export const availableHosts = (hosts:FleetHost[],now:number) => hosts.filter(h=>h.state==='ready' && h.createHarnesses.length && (h.expiresAt??0)>now);
 /** The machine just picked on «Машины» wins over the remembered one. */
 export const creationHost = (hosts:FleetHost[],{picked,saved,fallback}:{picked?:string;saved?:string;fallback?:string}) =>
   [picked,saved,fallback].map(id=>hosts.find(h=>h.hostId===id)).find(Boolean) ?? hosts[0];
 export const creationSummary = (host:FleetHost,agent:FleetHarness,cwd:string) =>
-  `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'проект не выбран'}`;
+  `${agentLabel(agent)} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'проект не выбран'}`;
 /** What a failed start means. The task goes out only into a created chat, so trying again never sends it twice. */
 export const startFailure = (error:unknown) => error instanceof FleetClientError && error.status>=400 && error.status<500
   ? ['Чат не создан, задача не начата.',readProblem(error),'Текст сохранён здесь.'].filter(Boolean).join(' ')

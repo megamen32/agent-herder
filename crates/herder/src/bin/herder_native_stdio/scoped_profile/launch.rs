@@ -7,7 +7,7 @@ use super::{
     browser_backend, launch_decide,
     trust::{invalid, trusted_executable},
     types::OwnerProfile,
-    OpenedOwner, THREAD_OWNER,
+    AdapterStartup, OpenedOwner, Reader, THREAD_OWNER,
 };
 use herder::{
     application::{
@@ -32,6 +32,8 @@ struct Profile {
     generation: String,
     #[serde(default)]
     owner: Option<OwnerProfile>,
+    #[serde(default)]
+    local_cabinet: bool,
 }
 
 /// The profile is a local protected file, not MCP arguments or request metadata.
@@ -102,12 +104,9 @@ fn open_bound_owner(
     ) {
         return Err(invalid().into());
     }
-    if !herder::adapters::profiles::valid_harness_id(&owner.kind) {
-        return Err(invalid().into());
-    }
     let caps = adapter(&owner.kind);
     let mode = launch_decide::launch_mode(
-        owner.ahap_args.is_some(),
+        caps.reader,
         caps.thread_binding,
         caps.browser,
         caps.http_binding,
@@ -119,90 +118,43 @@ fn open_bound_owner(
         owner.ahap_base_url.is_some(),
         owner.ahap_env.is_empty(),
     );
-    match mode {
-        launch_decide::LaunchMode::Direct => {
-            if !owner.ahap_args.as_deref().is_some_and(launch_decide::direct_args_valid) {
-                return Err(invalid().into());
-            }
-            trusted_executable(&owner.executable)?;
-            validate_adapter_env(&owner)?;
-        }
-        launch_decide::LaunchMode::ThreadNative => {}
-        launch_decide::LaunchMode::BrowserNative => validate_native_browser(&owner)?,
-        launch_decide::LaunchMode::HttpNative => {
-            trusted_executable(&owner.executable)?;
-            let raw = owner.ahap_base_url.as_deref().ok_or_else(invalid)?;
-            let url = reqwest::Url::parse(raw)?;
-            if !launch_decide::http_url_valid(&url) {
-                return Err(invalid().into());
-            }
-            if let Some(launch_decide::EnvIssue::Unsupported(key)) =
-                launch_decide::adapter_env_issue(&owner.kind, &owner.ahap_env, allowed_adapter_env)
-            {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                    format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")).into());
-            }
-        }
-        launch_decide::LaunchMode::LeaseNative | launch_decide::LaunchMode::NativeRunner => {
-            trusted_executable(&owner.executable)?;
-            validate_adapter_env(&owner)?;
-        }
-        launch_decide::LaunchMode::Scripted => {
-            trusted_executable(&owner.executable)?;
-            if !launch_decide::script_path_valid(
-                owner.ahap_script.is_some(),
-                owner
-                    .ahap_script
-                    .as_ref()
-                    .is_some_and(|path| path.is_absolute()),
-            ) {
-                return Err(invalid().into());
-            }
-            trusted_executable(owner.ahap_script.as_ref().ok_or_else(invalid)?)?;
-            if !launch_decide::scripted_url_binding_valid(
-                caps.http_binding,
-                owner.ahap_base_url.is_some(),
-            ) {
-                if !caps.http_binding && owner.ahap_base_url.is_some() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                        "ahap_base_url belongs to opencode; configure the selected adapter through ahap_env").into());
-                }
-                return Err(invalid().into());
-            }
-            if caps.http_binding {
-                let raw = owner.ahap_base_url.as_deref().ok_or_else(invalid)?;
-                let url = reqwest::Url::parse(raw)?;
-                if !launch_decide::http_url_valid(&url) {
-                    return Err(invalid().into());
-                }
-            }
-            match launch_decide::scripted_env_issue(
-                &owner.kind,
-                &owner.ahap_env,
-                allowed_adapter_env,
-            ) {
-                Some(launch_decide::EnvIssue::WorkloadIsolation) => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                        "AGENT_HERDER_WORKLOAD_ISOLATION only accepts the exact value \"off\" (direct-child launch without the isolation wrapper)").into());
-                }
-                Some(launch_decide::EnvIssue::Unsupported(key)) => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                        format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")).into());
-                }
-                None => {}
-            }
-            if caps.browser {
-                validate_browser_binding(&owner.ahap_env)?;
+    // A personal cabinet can retain its protected authority without a binding.
+    // Configured bindings still pass the same validation, and an untrusted
+    // executable is never launched.
+    let mut adapter_startup = if profile.local_cabinet
+        && owner.ahap_env.is_empty()
+        && owner.ahap_script.is_none()
+        && owner.ahap_base_url.is_none()
+        && owner.adapter_backend.is_none()
+    {
+        let executable = owner.executable.metadata().ok();
+        Some(launch_decide::local_adapter(
+            mode,
+            owner.executable == Path::new("/bin/false"),
+            executable.is_some_and(|file| file.is_file() && file.mode() & 0o111 != 0),
+            trusted_executable(&owner.executable).is_ok(),
+            caps.runner_paths.is_empty(),
+        ))
+    } else {
+        None
+    };
+    if matches!(adapter_startup, None | Some(AdapterStartup::Ready)) {
+        if let Err(error) = validate_launch_binding(&owner, mode) {
+            if error.downcast_ref::<io::Error>().is_some_and(|io| io.kind() == io::ErrorKind::NotFound) {
+                adapter_startup = Some(AdapterStartup::NotInstalled);
+            } else {
+                return Err(error);
             }
         }
-        launch_decide::LaunchMode::Reject => {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "invalid runner binding: set ahap_args (even []) for a direct AHAP executable, or ahap_script for a scripted runner; do not combine them with another launch binding").into());
+        if let Err(error) = validate_codex_native_binding(&owner) {
+            if error.kind() == io::ErrorKind::NotFound {
+                adapter_startup = Some(AdapterStartup::NotInstalled);
+            } else {
+                return Err(error.into());
+            }
         }
-
     }
     validate_existing_sessions(&owner)?;
-    validate_codex_native_binding(&owner)?;
     let autopilot_present = owner.codex_autopilot.is_some();
     let autopilot_valid = owner
         .codex_autopilot
@@ -279,8 +231,105 @@ fn open_bound_owner(
         profile.generation,
     )
     .with_fingerprint(fingerprint);
+    opened.adapter_startup = adapter_startup;
+    opened.local_cabinet = profile.local_cabinet;
+    opened.legacy_workflow_owner |= opened.local_cabinet;
     opened.profile_path = Some(path.to_path_buf());
     Ok(opened)
+}
+fn validate_launch_binding(
+    owner: &OwnerProfile,
+    mode: launch_decide::LaunchMode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let caps = adapter(&owner.kind);
+    match mode {
+        launch_decide::LaunchMode::Reader => {
+            if !launch_decide::reader_profile_valid(
+                caps.reader,
+                owner.ahap_base_url.is_some(),
+                owner.ahap_script.is_some(),
+                &owner.ahap_env,
+            ) {
+                return Err(invalid().into());
+            }
+            if launch_decide::reader_requires_trusted_executable(caps.reader) {
+                trusted_executable(&owner.executable)?;
+            }
+            if let Some(script) = &owner.ahap_script {
+                trusted_executable(script)?;
+            }
+        }
+        launch_decide::LaunchMode::ThreadNative => {}
+        launch_decide::LaunchMode::BrowserNative => validate_native_browser(&owner)?,
+        launch_decide::LaunchMode::HttpNative => {
+            trusted_executable(&owner.executable)?;
+            let raw = owner.ahap_base_url.as_deref().ok_or_else(invalid)?;
+            let url = reqwest::Url::parse(raw)?;
+            if !launch_decide::http_url_valid(&url) {
+                return Err(invalid().into());
+            }
+            if let Some(launch_decide::EnvIssue::Unsupported(key)) =
+                launch_decide::adapter_env_issue(&owner.kind, &owner.ahap_env, allowed_adapter_env)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                    format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")).into());
+            }
+        }
+        launch_decide::LaunchMode::LeaseNative | launch_decide::LaunchMode::NativeRunner => {
+            trusted_executable(&owner.executable)?;
+            validate_adapter_env(&owner)?;
+        }
+        launch_decide::LaunchMode::Scripted => {
+            trusted_executable(&owner.executable)?;
+            if !launch_decide::script_path_valid(
+                owner.ahap_script.is_some(),
+                owner
+                    .ahap_script
+                    .as_ref()
+                    .is_some_and(|path| path.is_absolute()),
+            ) {
+                return Err(invalid().into());
+            }
+            trusted_executable(owner.ahap_script.as_ref().ok_or_else(invalid)?)?;
+            if !launch_decide::scripted_url_binding_valid(
+                caps.http_binding,
+                owner.ahap_base_url.is_some(),
+            ) {
+                if !caps.http_binding && owner.ahap_base_url.is_some() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        "ahap_base_url belongs to opencode; configure the selected adapter through ahap_env").into());
+                }
+                return Err(invalid().into());
+            }
+            if caps.http_binding {
+                let raw = owner.ahap_base_url.as_deref().ok_or_else(invalid)?;
+                let url = reqwest::Url::parse(raw)?;
+                if !launch_decide::http_url_valid(&url) {
+                    return Err(invalid().into());
+                }
+            }
+            match launch_decide::scripted_env_issue(
+                &owner.kind,
+                &owner.ahap_env,
+                allowed_adapter_env,
+            ) {
+                Some(launch_decide::EnvIssue::WorkloadIsolation) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        "AGENT_HERDER_WORKLOAD_ISOLATION only accepts the exact value \"off\" (direct-child launch without the isolation wrapper)").into());
+                }
+                Some(launch_decide::EnvIssue::Unsupported(key)) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")).into());
+                }
+                None => {}
+            }
+            if caps.browser {
+                validate_browser_binding(&owner.ahap_env)?;
+            }
+        }
+        launch_decide::LaunchMode::Reject => return Err(invalid().into()),
+    }
+    Ok(())
 }
 /// A protected profile grants only exact existing native identities in its
 /// pinned account. No wildcard, native draft alias, or cross-provider import.
