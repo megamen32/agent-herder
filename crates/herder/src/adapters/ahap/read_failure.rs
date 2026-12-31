@@ -124,6 +124,7 @@ fn the_remote_line_carries_codes_and_never_the_message() {
 }
 
 impl ReadFailure {
+    #[cfg(test)]
     pub(super) fn remote(error: &Value) -> Self {
         Self::remote_of(error, "-", "instance=- chat=-")
     }

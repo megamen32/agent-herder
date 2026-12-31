@@ -37,6 +37,36 @@ pub(super) trait Dispatcher {
     async fn finish(&mut self) -> io::Result<()>;
 }
 
+// A status poll has no work for the page, even when a caller omitted the background flag.
+fn tab_asker(method: &str, params: &Value) -> read_gap::Asker {
+    match method {
+        "watchdogObserve" | "listSessions" | "getSession" => read_gap::Asker::Background,
+        _ => read_gap::Asker::of(params),
+    }
+}
+
+#[test]
+fn status_polls_do_not_extend_the_tab_lifetime() {
+    use read_gap::Asker::*;
+    for (method, background, expected) in [
+        ("watchdogObserve", false, Background),
+        ("getSession", false, Background),
+        ("listSessions", false, Background),
+        ("getSessionMessages", true, Background),
+        ("getSessionMessages", false, Requested),
+        ("sendMessage", false, Requested),
+    ] {
+        assert_eq!(tab_asker(method, &json!({"background": background})), expected, "{method}");
+    }
+}
+
+impl Runner {
+    fn maintains_tabs(&self) -> bool {
+        !cfg!(test) && self.ready && self.config.provider == super::super::Provider::ChatGpt
+            && self.config.browser_id.is_some() && self.config.bezbrowser.is_some()
+    }
+}
+
 impl Dispatcher for Runner {
     type Busy = Config;
     fn busy(&self) -> Config {
@@ -67,7 +97,7 @@ impl Dispatcher for Runner {
         if method == "getSessionMessages" && super::read_refusals::recently_refused(params) {
             return Err(RpcError::Unavailable);
         }
-        let asker = read_gap::Asker::of(params);
+        let asker = tab_asker(method, params);
         let mark = |step| super::outcome_line::write_step(method, step).inspect(|line| crate::adapters::chatgpt::diag_emit(line));
         mark("begins");
         // On the heap: the future of a call is large, and a stack that holds copies of it overflows.
@@ -75,7 +105,6 @@ impl Dispatcher for Runner {
         mark("ends");
         if method == "getSessionMessages" { super::read_refusals::note(params, matches!(result, Err(RpcError::Unavailable))); }
         if matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions") {
-            super::super::tab_room::sweep_idle_if_due(&self.config).await;
             super::super::sessions::site_archive::sweep_if_due(&self.config, self.sessions.as_mut()).await;
         }
         if let Some(line) = super::outcome_line::of(method, &result) {
@@ -89,7 +118,7 @@ impl Dispatcher for Runner {
         Runner::tab_ask(self, id).await
     }
     fn restless(&self) -> bool {
-        !self.closing.active() && self.sessions.as_ref().map_or(self.reopen.is_some(), |sessions| sessions.tools_run() || sessions.text_runs_wait())
+        !self.closing.active() && (self.maintains_tabs() || self.sessions.as_ref().map_or(self.reopen.is_some(), |sessions| sessions.tools_run() || sessions.text_runs_wait()))
     }
     async fn tick(&mut self) {
         if self.closing.active() { return; }
@@ -100,6 +129,10 @@ impl Dispatcher for Runner {
             if let Err(error) = result {
                 let _ = Box::pin(self.recover_anchor(error)).await;
             }
+        }
+        if self.maintains_tabs() {
+            // Keep the sweep's page-probe state out of the server loop's future.
+            Box::pin(super::super::tab_room::sweep_idle_if_due(&self.config)).await;
         }
     }
     async fn finish(&mut self) -> io::Result<()> {
