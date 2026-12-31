@@ -374,6 +374,8 @@ async fn crash_between_click_and_receipt_recovers_without_a_second_click() {
     let draft = sessions.drafts.create("fixture").unwrap();
     sessions.drafts.begin(&draft.id).unwrap();
     sessions.drafts.arm_chatgpt(&draft.id, "input", "hello there", "ticket", "bezbrowser-tab-1", vec![REMOTE.into()]).unwrap();
+    // Clicked, receipt never came: the runner leaves the draft uncertain, as every sibling does.
+    sessions.drafts.uncertain(&draft.id).unwrap();
     // The outer fake has accepted the click, then the runner disappears before receipt.
     browser.clicks.store(1, Ordering::SeqCst);
     let id = config.provider.public_draft(&draft);
