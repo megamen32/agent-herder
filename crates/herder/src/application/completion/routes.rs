@@ -237,10 +237,10 @@ pub(super) fn ready_records(
     now: u64,
 ) -> Result<Vec<Record>, OutboxError> {
     let mut statement = connection
-        .prepare(super::index::LIVE_ROWS)
+        .prepare(super::index::READY_ROWS)
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let rows = statement
-        .query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+        .query_map([super::index::time_bound(now)], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let mut pending = Vec::new();
     for row in rows {
