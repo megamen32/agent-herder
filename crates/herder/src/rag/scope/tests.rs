@@ -51,12 +51,12 @@ fn the_word_index_revision_alone_moves_the_witness() {
         owner_profile:PathBuf::from("/synthetic/owner.json"),principal:"fixture".into(),
         address:SessionAddress{instance:InstanceRef{node:crate::domain::address::NodeRef("node".into()),instance_id:"instance".into()},native_session_id:"native".into()},
         session_ref:SessionRef("registered".into())};
-    let first=corpus_witness(&record(""),"generation","messages:v2:complete:1").unwrap();
-    assert_eq!(first,corpus_witness(&record(""),"generation","messages:v2:complete:1").unwrap());
+    let first=corpus_witness(&record(""),"generation","messages:v3:complete:1").unwrap();
+    assert_eq!(first,corpus_witness(&record(""),"generation","messages:v3:complete:1").unwrap());
     assert_eq!(first.last_changed_ms,0);
-    assert_ne!(first,corpus_witness(&record(""),"generation","messages:v2:complete:2").unwrap());
-    assert_ne!(first,corpus_witness(&record("/synthetic/p"),"generation","messages:v2:complete:1").unwrap());
-    assert_ne!(first,corpus_witness(&record(""),"new-generation","messages:v2:complete:1").unwrap());
+    assert_ne!(first,corpus_witness(&record(""),"generation","messages:v3:complete:2").unwrap());
+    assert_ne!(first,corpus_witness(&record("/synthetic/p"),"generation","messages:v3:complete:1").unwrap());
+    assert_ne!(first,corpus_witness(&record(""),"new-generation","messages:v3:complete:1").unwrap());
 }
 
 #[test]
