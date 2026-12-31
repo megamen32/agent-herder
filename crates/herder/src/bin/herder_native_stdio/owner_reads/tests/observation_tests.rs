@@ -355,7 +355,7 @@ use super::*;
             let count: i64 = db.query_row("SELECT count(*) FROM session_search_messages WHERE session_ref=?1 AND message_no>0", [&key], |row| row.get(0)).unwrap();
             assert_eq!(count, 2, "{harness}");
             let (revision, truncated): (String, bool) = db.query_row("SELECT snapshot_id,content_truncated FROM session_search_state WHERE session_ref=?1", [key], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-            assert!(revision.starts_with("messages:v2:complete:"), "{harness}");
+            assert!(revision.starts_with("messages:v3:complete:"), "{harness}");
             assert!(!truncated, "{harness}");
         }
     }

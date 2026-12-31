@@ -30,6 +30,18 @@ it("draws the used share and a mark at the passed share of the period", () => {
   expect(plain).not.toContain("осталось");
 });
 
+it("counts a bar to the held reset that comes first, and says why one is left to burn", () => {
+  const now = new Date(2026, 11, 29, 6);
+  const at = (d: Date) => d.getTime() / 1000;
+  const cut = renderToStaticMarkup(<LimitBar now={now} window={{ name: "Неделя", usedPercent: 50, passedPercent: 100,
+    caption: "Сейчас: 1 дн 16 ч из 1 дн 16 ч · сброс 31 декабря, сгорает", endAt: at(new Date(2026, 11, 31, 2)), resetAt: at(new Date(2027, 0, 5, 9)) }} />);
+  for (const text of ["left:100%", "сброс 31 декабря, сгорает", "Обновится в четверг, 02:00"]) expect(cut).toContain(text);
+  expect(cut).not.toContain("5 января");
+  const unspent = renderToStaticMarkup(<LimitBar now={now} window={{ name: "Неделя", usedPercent: 50, passedPercent: 24, note: "Сброс сгорит: вход в аккаунт не работает",
+    resetAt: at(new Date(2027, 0, 5, 9)), endAt: null }} />);
+  for (const text of ["Сброс сгорит: вход в аккаунт не работает", "Обновится 5 января, 09:00"]) expect(unspent).toContain(text);
+});
+
 it("groups repeated missing-cost explanations under details", () => {
   const html = renderToStaticMarkup(<CostSection days={1} setDays={() => {}} reload={() => {}} report={{ jobs: [], issues: ["Codex rollout missing · one", "Codex rollout missing · two", "Other issue"] }} />);
   expect(html).toContain("По 2 чатам расход неизвестен");
