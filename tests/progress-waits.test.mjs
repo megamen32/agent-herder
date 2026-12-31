@@ -293,3 +293,30 @@ test("armed timer past its observed due is overdue, not completed or failed", ()
   assert.equal(byId["opaque:owner"].after.length,3);
   assert.equal(page.waitMap(graph,"").chains.length,1);
 });
+
+
+test("callback snapshot admits only canonical scope and marks valid partial data without keeping stale rows", async () => {
+  const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
+  const source = html.slice(html.indexOf("async function readCallbacks() {"), html.indexOf("async function findHosts() {"));
+  const makeReader = new Function("got", "call", "arr", `${source};return readCallbacks;`);
+  const callback = {session_ref:"opaque:owner",callback_wait_graph:{scope:"authorized_child_instance",edges:[]}};
+  const external = {waiter:"opaque:owner",kind:"timer",target_ref:"timer",due_unix_ms:now};
+  const page = {scope:"authorized_callback_waits",sessions:[callback],external_waits:[external],complete:true,next_cursor:null};
+  const got = {};
+  let answer = {data:page};
+  const read = makeReader(got, async (tool,args) => {
+    assert.equal(tool,"session_list");assert.deepEqual(args,{scope:"callback_waits"});return answer;
+  }, value => Array.isArray(value)?value:[]);
+  const complete = expected => assert.deepEqual(got,{callbacks:[callback],externalWaits:[external],callbacksComplete:expected});
+  const empty = () => assert.deepEqual(got,{callbacks:[],externalWaits:[],callbacksComplete:false});
+  await read();complete(true);
+  answer = {data:{...page,complete:false}};await read();complete(false);
+  answer = {data:{...page,next_cursor:"pending-page"}};await read();complete(false);
+  answer = {data:{...page,external_waits:undefined}};await read();
+  assert.deepEqual(got,{callbacks:[callback],externalWaits:[],callbacksComplete:false});
+  for (const scope of [undefined,"configured_owner_instances","ordinary_sessions"]) {
+    answer = {data:page};await read();complete(true);
+    answer = {data:{...page,scope}};await read();empty();
+  }
+  answer = {failed:true,data:page};await read();empty();
+});
