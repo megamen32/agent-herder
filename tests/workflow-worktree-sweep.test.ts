@@ -91,14 +91,14 @@ function world() {
     [path, entries].flatMap(below).forEach(one => lutimesSync(one, then, then));
     logs.forEach(log => utimesSync(log, new Date(), new Date()));
   };
-  const saved = new Map<string, any>(), items: any[] = [], asked: string[] = [];
+  const saved = new Map<string, any>(), items: any[] = [], asked: string[] = [], routes: any[] = [];
   let answer = (text: string): unknown => ({ works: [...text.matchAll(/ref (\S+):/g)].map(found => ({ ...judged(work("x"), "useful"), ref: found[1] })) });
   vi.stubGlobal("state", { get: async (key: string) => structuredClone(saved.get(key) ?? null), set: async (key: string, value: any) => void saved.set(key, structuredClone(value)) });
   vi.stubGlobal("now", async () => Date.now());
   vi.stubGlobal("report", async () => null);
   vi.stubGlobal("retry", async (_: number, act: any) => act(1));
   vi.stubGlobal("herder", async (_: string, args: any) => void items.push(args));
-  vi.stubGlobal("ask", async (text: string) => { asked.push(text); return answer(text); });
+  vi.stubGlobal("ask", async (text: string, options: any) => { asked.push(text); routes.push(options.route); return answer(text); });
   vi.stubGlobal("exec", async ({ argv, stdin }: any) => {
     const script = argv[2].replace("export HOME=~\n", "").replace("/usr/bin/python3", "python3");
     // Units, containers and pods of the machine that runs the test are not part of it.
@@ -106,7 +106,7 @@ function world() {
     const r = spawnSync(argv[0], ["-c", script, argv[3], quietTool, argv[5]], { env, input: stdin, encoding: "utf8" });
     return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr, timedOut: false, truncated: false };
   });
-  return { home, repo, at, git, add, age, saved, items, asked, say: (next: typeof answer) => { answer = next; }, end: () => rmSync(home, { recursive: true, force: true }) };
+  return { home, repo, at, git, add, age, saved, items, asked, routes, say: (next: typeof answer) => { answer = next; }, end: () => rmSync(home, { recursive: true, force: true }) };
 }
 
 test.each([
@@ -161,7 +161,10 @@ test("what is only in the folder goes into git, then the folder goes, and unfini
     expect(w.git(w.repo, "rev-parse", "local")).toBe(head);
 
     // Luna read both works; the pushed branches never carry the ignored file.
-    expect(w.asked).toHaveLength(1);
+    expect(w.routes).toEqual([[
+      { instance: "fast-agent-local", model: "opencodex/gpt-6-luna", retries: 2, cwd: w.repo },
+      { instance: "claude-code-local", model: "haiku", retries: 2, cwd: w.repo },
+    ]]);
     expect(w.items).toMatchObject([{ topic: "app", state: "open", needsOwner: true, text: expect.stringContaining("on origin") }]);
     const branches = w.git(join(w.home, origin), "for-each-ref", "--format=%(refname:short)", "refs/heads/leftover").split("\n");
     expect(branches).toHaveLength(2);
