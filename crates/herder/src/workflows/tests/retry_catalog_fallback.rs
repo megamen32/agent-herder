@@ -23,7 +23,9 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
                     };
                     if first {
                         return Some(CallToolResult::structured_error(
-                            json!({"code":self.code,"effect":"none","message":"catalog unavailable"}),
+                            json!({"code":self.code,"effect":"none","message":if self.code == "auth" {
+                                "worker start refused: 401"
+                            } else { "catalog unavailable" }}),
                         ));
                     }
                 }
@@ -45,6 +47,12 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
         }
     }
     for (code, route, expected, state) in [
+        (
+            "auth",
+            "[{ model: 'gpt-6.1-terra' }, { model: 'gpt-6.2-sol' }]",
+            vec!["gpt-6.1-terra", "gpt-6.2-sol"],
+            JobState::Completed,
+        ),
         (
             "502",
             "[{ model: 'gpt-6.1-terra', retries: 0 }, { model: 'gpt-6.2-sol' }]",
@@ -99,7 +107,7 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
         Arc::get_mut(application.host.as_mut().unwrap())
             .unwrap()
             .create = catalog.clone();
-        let guarded = matches!(code, "502" | "busy");
+        let guarded = matches!(code, "auth" | "502" | "busy");
         let source = format!(
             "async function main() {{ return await ask('work', {{ onlyUnsent: {guarded}, route: {route} }}); }}"
         );
@@ -134,6 +142,17 @@ async fn workflow_refused_place_goes_on_to_the_next_model() {
         ),
         (
             r#"OpenCode turn reported an error: {"cause":"auth","class":null,"httpStatus":403,"message":"forbidden"}"#,
+            route,
+            true,
+        ),
+        // The ask died at once with the adapter's auth refusal: the new place never started.
+        (
+            r#"Error: {"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#,
+            route,
+            true,
+        ),
+        (
+            r#"{"kind":"auth","message":"auth: the CLI sign-in refused: 403"}"#,
             route,
             true,
         ),

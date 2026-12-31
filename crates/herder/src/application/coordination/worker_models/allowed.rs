@@ -37,7 +37,7 @@ fn begins(whole: &str, part: &str) -> bool {
 
 /// The account of an instance and model; the most exact place wins. An account
 /// named inside the model id needs no place of its own.
-pub(super) fn account(models: &WorkerModels, instance: &str, model: Option<&str>) -> Option<String> {
+pub(in crate::application::coordination) fn account(models: &WorkerModels, instance: &str, model: Option<&str>) -> Option<String> {
     let place = model.map_or(instance.to_owned(), |model| format!("{instance}/{model}"));
     let (_, found) = models.account_places.iter()
         .flat_map(|(account, places)| places.iter().map(move |known| (known, account)))

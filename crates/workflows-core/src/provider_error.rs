@@ -15,13 +15,23 @@ pub enum AskError {
 /// The words a harness puts before the failure that ended its turn.
 const TURN_FAILURE: &str = "turn reported an error:";
 
-/// Pure: whether the harness itself ended the turn with a refused sign-in (its failure names
-/// the cause `auth`). A refusal read anywhere else is not the end of a turn.
+/// The words the workflow runtime puts before a thrown error.
+const THROWN: &str = "Error: ";
+/// A diagnostic safe to forward: never embed raw provider credential errors.
+pub const SIGN_IN_REFUSAL: &str = r#"{"kind":"auth","message":"Provider sign-in refused"}"#;
+
+/// A typed adapter/catalog fault; a bare HTTP status or free text is not enough.
+pub fn declared_sign_in_refusal(failure: &Value) -> bool {
+    failure["cause"] == "auth" || failure["kind"] == "auth" || failure["code"] == "auth"
+}
+
+/// Pure: whether the adapter reports a sign-in fault, not a worker quoting one.
 pub fn sign_in_refused(error: &str) -> bool {
-    error
-        .split_once(TURN_FAILURE)
-        .and_then(|(_, failure)| serde_json::from_str::<Value>(failure.trim()).ok())
-        .is_some_and(|failure| failure["cause"] == "auth")
+    let payload = error.trim().strip_prefix(THROWN).unwrap_or(error.trim());
+    let payload = payload.split_once(TURN_FAILURE).map_or(payload, |(_, failure)| failure);
+    serde_json::from_str::<Value>(payload.trim())
+        .ok()
+        .is_some_and(|failure| declared_sign_in_refusal(&failure))
 }
 
 pub fn has_status(error: &str, status: &str) -> bool {
@@ -215,16 +225,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_turn_ended_by_a_refused_sign_in_is_a_sign_in_refusal() {
+    fn only_a_work_ended_by_a_refused_sign_in_is_a_sign_in_refusal() {
         for (error, expected) in [
             (r#"OpenCode turn reported an error: {"cause":"auth","class":null,"httpStatus":401,"message":"x"}"#, AskError::SignIn),
             (r#"turn reported an error: {"cause":"auth","httpStatus":403}"#, AskError::SignIn),
+            // The ask died at once: the adapter's auth refusal, thrown to the workflow.
+            (r#"Error: {"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#, AskError::SignIn),
+            (r#"Error: {"cause":"auth","class":null,"httpStatus":401,"message":"x"}"#, AskError::SignIn),
+            (r#"{"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#, AskError::SignIn),
             (r#"turn reported an error: {"cause":"other","class":"provider.free-limit","httpStatus":429}"#, AskError::Transient),
             (r#"turn reported an error: {"cause":"other","httpStatus":400,"message":"invalid_request"}"#, AskError::Permanent),
             (r#"turn reported an error: {"cause":"other","httpStatus":503}"#, AskError::Transient),
             (r#"turn reported an error: not json, cause auth"#, AskError::Permanent),
             ("unauthorized 401", AskError::Permanent),
             (r#"failure {"cause":"auth"}"#, AskError::Permanent),
+            (r#"Error: {"kind":"quota","message":"the day is over"}"#, AskError::Permanent),
         ] {
             assert_eq!(classify(error), expected, "{error}");
         }

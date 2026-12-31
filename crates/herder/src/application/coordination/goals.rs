@@ -211,7 +211,7 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
                 value["notStarted"] = json!("GPT refused it (cyber_policy); it waits for a model that is not GPT.");
             } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
                 value["notStarted"] = json!(reason);
-            } else if slots.fitting(route, task.urgent).is_none() {
+            } else if slots.fitting(route, models, task.urgent).is_none() {
                 value["notStarted"] = json!("The accounts on this route are at the time mark of their week, at their own number of items, or have nearly used their short window. It begins by itself when the mark moves on; urgent: true begins it now.");
             }
         }
@@ -574,7 +574,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     slots.free_members(hand_out_member::room(&hand_out_member::seen(&members, &all()?, &Default::default(), ctx.now_ms)));
                 }
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
-                let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
+                let letters: Vec<_> = slots.read_refused(jobs, &models, ctx.now_ms).map_err(io)?
                     .iter().filter_map(hand_out::refusal_letter).collect();
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();

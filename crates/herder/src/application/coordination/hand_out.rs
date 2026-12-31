@@ -14,6 +14,8 @@ mod ladder;
 mod pace;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
+#[cfg(test)]
+use accounts::SignInScope;
 
 /// Every start has its own id, so a second run cannot take over an item.
 const HANDS: &str = "herder-hands-";
@@ -30,21 +32,30 @@ pub struct Letter {
     pub nonce: String,
 }
 
-/// Pure: the one letter about a place that refused the sign-in, to the coordinator of the topic that met it first.
+/// Pure: a single account-fault line for the owner, never a request to the item author.
 pub(super) fn refusal_letter(refusal: &Refused) -> Option<Letter> {
     // Too many requests pass by themselves: nobody has to do anything.
-    let topic = refusal.topic.clone().filter(|_| !refusal.rate)?;
-    let place = refusal.place();
-    let item = refusal.item.as_deref().map_or_else(String::new, |id| format!(" (first at the item {id})"));
+    let topic = refusal.topic.clone().filter(|_| !refusal.is_rate())?;
+    let place = refusal.scope.name();
+    let item = refusal.item.as_deref().map_or_else(String::new, |id| format!(" (первая задача: {id})"));
     Some(Letter {
         topic,
         me: REFUSALS.into(),
-        to: vec![super::channel::address::COORDINATOR.into()],
+        to: vec!["owner".into()],
         text: format!(
-            "{place}: sign-in refused{item}. Its provider refused the sign-in, so the hand-out gives the items to the next model of the same size and passes {place} over for an hour. Renew the sign-in of {place} to have it back."
+            "{place}: вход отклонён{item}. Задачи остаются свободными или уходят на другую модель того же размера; повторим после паузы. Проверьте вход в эту учётную запись."
         ),
         nonce: format!("sign-in-refused-{place}-{}", refusal.since_ms),
     })
+}
+
+/// Recheck a chosen route before launching its next worker. A fallback route
+/// can already be in progress when its first worker reports the auth fault.
+#[cfg(unix)]
+pub(crate) fn sign_in_paused(run: &serde_json::Value, instance: &str, model: Option<&str>, now_ms: u64) -> bool {
+    use super::channel_store::ChannelStore;
+    let models = ChannelStore::from_env().map_or_else(WorkerModels::default, |store| worker_models::file::read(&store).0);
+    accounts::sign_in_paused(run, &models, instance, model, now_ms)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -241,7 +252,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
-        let route = slots.fitting(in_folder(models, route, &folder), task.urgent)?;
+        let route = slots.fitting(in_folder(models, route, &folder), models, task.urgent)?;
         let by_member = slots.by_member(&route);
         if full && !by_member { return None; }
         slots.take(&route);
@@ -391,6 +402,8 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None, tries: None },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None, tries: None },
         (Ended::NotDone, None) => again("Not finished by the strongest models", None),
+        (Ended::Lost, _) if workflows_core::provider_error::sign_in_refused(result) =>
+            free(format!("The place's sign-in was refused; the next run tries an available place of the same size: {result}")),
         (Ended::Lost, _) => again("The worker did not answer; look for its branch or PR first and go on from there", time(now_ms + LOST_PAUSE_MS)),
         (Ended::Broken, _) => again("Its draft PR does not pass; go on in that PR, repair what is red, and mark it ready when its narrow tests pass", Some(String::new())),
         // No place answered, so it says nothing about the item and is not counted.
@@ -684,14 +697,14 @@ mod tests {
     }
 
     #[test]
-    fn one_letter_per_refused_place_to_the_coordinator() {
+    fn one_letter_per_sign_in_fault_for_the_owner() {
         let refusal = |topic: Option<&str>, item: Option<&str>| Refused {
-            instance: Some("oc".into()), model: "p/flash".into(), topic: topic.map(str::to_owned),
-            item: item.map(str::to_owned), since_ms: 7, rate: false,
+            scope: SignInScope::Account("provider/work".into()), topic: topic.map(str::to_owned),
+            item: item.map(str::to_owned), since_ms: 7, last_ms: 7,
         };
         for (given, wanted) in [
-            (refusal(Some("t"), Some("a")), Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-oc/p/flash-7"))),
-            (refusal(Some("t"), None), Some(("t", "oc/p/flash: sign-in refused.", "sign-in-refused-oc/p/flash-7"))),
+            (refusal(Some("t"), Some("a")), Some(("t", "provider/work: вход отклонён (первая задача: a).", "sign-in-refused-provider/work-7"))),
+            (refusal(Some("t"), None), Some(("t", "provider/work: вход отклонён.", "sign-in-refused-provider/work-7"))),
             (refusal(None, Some("a")), None),
             (Refused { rate: true, ..refusal(Some("t"), Some("a")) }, None),
         ] {
@@ -699,7 +712,7 @@ mod tests {
             assert_eq!(letter.as_ref().map(|l| l.topic.as_str()), wanted.map(|w| w.0));
             if let (Some(letter), Some((_, start, nonce))) = (letter, wanted) {
                 assert!(letter.text.starts_with(start), "{}", letter.text);
-                assert_eq!((letter.me.as_str(), letter.to, letter.nonce.as_str()), (REFUSALS, vec!["coordinator".to_owned()], nonce));
+                assert_eq!((letter.me.as_str(), letter.to, letter.nonce.as_str()), (REFUSALS, vec!["owner".to_owned()], nonce));
             }
         }
     }
@@ -752,5 +765,23 @@ mod tests {
             let freed = format!(r#"{{"type":"task","id":"a","from":"{from}","state":"open","assignee":""}}"#);
             assert_eq!(fold(&format!("{}{freed}\n", item("a", r#","tries":2"#))).tasks["a"].tries, left, "{from}");
         }
+    }
+    #[test]
+    fn a_lost_auth_refusal_reopens_the_item_for_another_place() {
+        for result in [
+            r#"Error: {"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#,
+            r#"turn reported an error: {"cause":"auth","httpStatus":403}"#,
+        ] {
+            let channel = fold(&item("a", r#","size":"M""#));
+            let answer = Answer { outcome: Ended::Lost, result: result.into(), again: 0, gpt_refused: false };
+            let got = change(&channel.tasks["a"], &answer);
+            assert_eq!((got.state, got.size, got.assignee.as_deref()), (GoalState::Open, None, None), "{result}");
+            assert!(got.note.contains("sign-in was refused"), "{}", got.note);
+            assert_eq!(tried(&answer, &got), Try::Lost);
+        }
+        let channel = fold(&item("a", r#","size":"M""#));
+        let answer = Answer { outcome: Ended::Lost, result: "killed by oom".into(), again: 0, gpt_refused: false };
+        let got = change(&channel.tasks["a"], &answer);
+        assert_eq!((got.state, got.assignee.as_deref()), (GoalState::Blocked, Some("lead")));
     }
 }
