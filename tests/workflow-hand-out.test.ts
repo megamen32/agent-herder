@@ -275,7 +275,7 @@ test("a refused item with no place but GPT waits and is not asked on GPT again",
 test("a worker whose receipt is unknown stays assigned instead of being handed out again", async () => {
   const { sets, asked } = await run(["a"], [new Error("prompt delivery outcome unknown: receipt deadline elapsed")]);
   expect(asked).toHaveLength(1);
-  expect(sets.some(set => set.state === "active" && set.assignee === "herder-hands-run")).toBe(true);
+  expect(sets.some(set => set.state === "active" && set.assignee === "herder-hands-1")).toBe(true);
   expect(sets.some(set => set.answer?.outcome === "lost")).toBe(false);
 });
 
