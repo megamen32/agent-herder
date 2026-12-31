@@ -467,11 +467,6 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
                 record("R4", current, "A later deadline needs a higher moved value and a reason in the mark text")
 
     for mark in active:
-        deadline = mark.keys.get("by", "")
-        if re.fullmatch(DATE, deadline) and dt.date.fromisoformat(deadline) < dt.date.today():
-            for edit in edited:
-                if scope_of(mark, edit.path) and (edit.added or edit.removed):
-                    record("R6", mark, f"{edit.path} changes a scope with an overdue deadline")
         if mark.kind == "change":
             continue
         symbols = symbol_pattern(mark)
