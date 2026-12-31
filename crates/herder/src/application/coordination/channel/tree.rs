@@ -25,6 +25,7 @@ pub const ALL_STUCK: &str = "everything under it stuck";
 pub const QUIET: &str = "nothing below changed for a day";
 pub const OWNER_SAID: &str = "the owner said their word";
 pub const CONDITION: &str = "its condition is due for a look";
+pub const DATE: &str = "its scheduled review is due";
 
 /// What an open branch needs now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,13 +185,20 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if let Some(at) = look_at(task) {
         return if at > now_ms { Need::Later } else { Need::Decide { reason: CONDITION } };
     }
-    if ms(&task.due).is_some_and(|due| due > now_ms) {
-        return Need::Later;
+    let own = ms(&task.goal.at);
+    if let Some(due) = ms(&task.due) {
+        if due > now_ms {
+            return Need::Later;
+        }
+        // A scheduled review is independent of progress below the branch.
+        // As with other branch decisions, a branch update records the review.
+        if own.is_none_or(|at| at < due) {
+            return Need::Decide { reason: DATE };
+        }
     }
     let under = children(channel, task);
     let open: Vec<&Task> = under.iter().copied().filter(|child| child.goal.state.open()).collect();
     let last_below = below(channel, task).iter().filter_map(|child| ms(&child.goal.at)).max();
-    let own = ms(&task.goal.at);
     let decided = match last_below {
         Some(below) => own.is_some_and(|own| own > below),
         None => own.zip(ms(&task.goal.since)).is_some_and(|(own, since)| own > since),

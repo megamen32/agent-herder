@@ -155,6 +155,21 @@ fn a_branch_put_off_with_a_condition_is_later_until_its_look() {
 }
 
 #[test]
+fn a_dated_direction_needs_one_review_even_while_its_child_moves() {
+    use super::super::deferred::standing;
+    let file = r#"{"type":"task","id":"d","level":"direction","from":"a","text":"Grow","due":"2026-01-02","at":"2026-01-01T22:00:00Z"}
+{"type":"task","id":"x","parent":"d","from":"a","text":"Work","state":"active","at":"2026-01-01T23:00:00Z"}
+"#;
+    let due = parse_due("2026-01-02").unwrap();
+    let c = fold(file);
+    assert_eq!(need(&c, &c.tasks["d"], due - 1), Need::Later);
+    assert_eq!(standing(&c, &c.tasks["d"], due - 1), Standing::Later);
+    assert_eq!(need(&c, &c.tasks["d"], due), Need::Decide { reason: DATE });
+    let reviewed = fold(&(file.to_owned() + r#"{"type":"task","id":"d","from":"p","note":"continue","at":"2026-01-02"}"#));
+    assert_eq!(need(&reviewed, &reviewed.tasks["d"], due + 1), Need::Moving);
+}
+
+#[test]
 fn the_planner_prompt_names_the_condition() {
     use super::super::planner::prompt;
     let c = fold(&put_off_until(""));

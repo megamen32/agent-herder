@@ -48,6 +48,50 @@ fn planner_workflow_with_fake_model() {
 }
 
 #[test]
+fn goal_list_hands_a_due_direction_to_a_planner_other_than_its_author() {
+    use crate::application::coordination::timestamp;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let settings = json!({
+        "sizes":{"L":["large"]},
+        "places":{"large":{"instance":"oc"}},
+        "projects":{"t":{"folder":dir.path()}}
+    });
+    std::fs::write(dir.path().join("worker-models.json"), settings.to_string()).unwrap();
+    let invoke = |ms: i64, name: &str, mut args: Value| {
+        args["topic"] = json!("t");
+        let mut context = ctx(&format!("run-{ms}"));
+        context.at = timestamp(ms);
+        context.now_ms = ms;
+        call(&store, name, args, &context).unwrap()
+    };
+
+    let due = "1970-01-01T00:01:00Z";
+    invoke(1_000, "goal_set", json!({
+        "id":"d","me":"author","text":"Reach","level":"direction","due":due
+    }));
+    invoke(2_000, "goal_set", json!({
+        "id":"child","me":"worker","text":"Do","parent":"d","state":"active"
+    }));
+    assert_eq!(invoke(59_999, "goal_list", json!({"start":4}))["start"], json!([]));
+    let early = invoke(59_999, "goal_list", json!({}));
+    let direction = early["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "d").unwrap();
+    assert_eq!(direction["due"], due);
+    assert_eq!(direction["standing"], "later");
+    let ready = invoke(60_000, "goal_list", json!({"start":4}));
+    assert_eq!(ready["start"][0]["id"], "d");
+    assert_eq!(ready["start"][0]["planner"], true);
+    let planner = ready["start"][0]["me"].as_str().unwrap();
+    assert_ne!(planner, "author");
+    let taken = invoke(60_000, "goal_set", json!({"id":"d","me":planner,"state":"active"}));
+    assert_eq!(taken["task"]["assignee"], planner);
+    invoke(61_000, "goal_set", json!({
+        "id":"d","me":planner,"answer":{"outcome":"done","result":"continue"}
+    }));
+    assert_eq!(invoke(62_000, "goal_list", json!({"start":4}))["start"], json!([]));
+}
+
+#[test]
 fn file_tree_and_update_one_reading() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path());
