@@ -88,6 +88,14 @@ pub fn green_build(pages: &Value) -> bool {
     count == total && succeeded
 }
 
+/// Only a name collision on our fixed systemd unit is an automatic no-op.
+pub fn rollout_unit_conflict(stderr: &str) -> bool {
+    stderr.lines().map(str::trim).any(|line| matches!(line,
+        "Failed to start transient service unit: Unit herder-rollout.service already exists."
+        | "Failed to start transient service unit: Unit herder-rollout.service was already loaded or has a fragment file."
+    ))
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Artifact {
     pub id: u64,

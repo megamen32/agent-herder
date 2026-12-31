@@ -54,6 +54,17 @@ fn green_build_exempts_macos_but_no_waiting_or_failed_linux_job() {
 }
 
 #[test]
+fn only_our_rollout_unit_collision_is_a_no_op() {
+    for reason in ["already exists.", "was already loaded or has a fragment file."] {
+        assert!(rollout_unit_conflict(&format!(
+            "Failed to start transient service unit: Unit herder-rollout.service {reason}\n"
+        )));
+    }
+    assert!(!rollout_unit_conflict("Failed to start transient service unit: Access denied"));
+    assert!(!rollout_unit_conflict("Failed to start transient service unit: Unit another.service already exists."));
+}
+
+#[test]
 fn an_artifact_needs_its_digest_and_must_still_exist() {
     let list = json!({"artifacts": [
         {"id": 7, "name": "web-static", "digest": "sha256:ab", "expired": false},

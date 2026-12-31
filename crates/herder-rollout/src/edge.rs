@@ -106,6 +106,10 @@ pub fn write(path: &Path, bytes: &[u8], mode: u32) -> Res<()> {
     at(path, fs::rename(&part, path))
 }
 
+pub fn sync_directory(path: &Path) -> Res<()> {
+    at(path, File::open(path).and_then(|dir| dir.sync_all()))
+}
+
 pub fn install(from: &Path, to: &Path) -> Res<()> {
     write(to, &at(from, fs::read(from))?, 0o700)
 }

@@ -116,7 +116,11 @@ fn auto_here(place: &Place, scheduled: Option<&str>) -> Res<bool> {
         say(&format!("automatic rollout: {} is not ahead of {running}", build.sha));
         return Ok(true);
     }
-    activate(place, &steps::prepare(place, &build, &running, &[])?)
+    let ready = steps::prepare(place, &build, &running, &[])?;
+    let record = activation_record(place, &ready.sha);
+    edge::write(&record, b"restart attempted\n", 0o600)?;
+    edge::sync_directory(&place.work(&ready.sha))?;
+    steps::apply(place, &ready)
 }
 
 /// Runs in a unit of its own: whoever asked may be an agent that herder started, and the restart
@@ -143,7 +147,15 @@ fn detached(place: &Place, action: &str, sha: &str, drop: &[String]) -> Res<bool
     .map(str::to_owned);
     let sha = if ["apply-here", "auto-here"].contains(&action) { vec![sha.to_owned()] } else { vec![] };
     let drop = drop.iter().flat_map(|name| ["--drop-owner".to_owned(), name.clone()]).collect();
-    let (good, _, err) = edge::output(&mut edge::command("systemd-run", &[args.to_vec(), sha, drop].concat()))?;
+    let mut command = edge::command("systemd-run", &[args.to_vec(), sha, drop].concat());
+    if automatic {
+        command.env("LC_ALL", "C");
+    }
+    let (good, _, err) = edge::output(&mut command)?;
+    if automatic && !good && plan::rollout_unit_conflict(&err) {
+        say("automatic rollout: herder-rollout unit already exists; skipping this tick");
+        return Ok(true);
+    }
     // A scheduled workflow exits on admission, before the unit waits for quiet.
     if !automatic {
         say(edge::read(&log)?.trim_end());

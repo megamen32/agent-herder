@@ -17,6 +17,7 @@ name=$(basename "$0"); M=@M@
 [ "$name" = nice ] && { shift; exec "$@"; }
 echo "$name $*" >> "$M/calls"
 case "$name $*" in
+  *"runs?"*"&page=2") cat "$M/runs-2.json";;
   *"runs?"*) cat "$M/runs.json";;
   *"/jobs?"*) printf '['; cat "$M/jobs.json"; printf ']';;
   *"/compare/"*) echo '{"status":"ahead"}';;
@@ -30,6 +31,12 @@ case "$name $*" in
   "systemctl "*InvocationID*) echo run-old;;
   "journalctl "*) cat "$M/journal" 2>/dev/null;;
   "systemd-run "*)
+    if [ -e "$M/unit-busy" ]; then
+      echo 'Failed to start transient service unit: Unit herder-rollout.service already exists.' >&2; exit 1
+    fi
+    if [ -e "$M/unit-denied" ]; then
+      echo 'Failed to start transient service unit: Access denied' >&2; exit 1
+    fi
     while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
       case "$1" in *StandardOutput=append:*) log=${1#*append:};; esac; shift; done
     "$@" >> "$log" 2>&1;;
@@ -199,7 +206,12 @@ fn status_and_auto_accept_linux_ready_while_macos_is_queued() {
         "id": 9, "head_sha": NEW, "head_branch": "main",
         "event": "push", "status": "in_progress", "conclusion": null
     }]});
-    file(&m.at("runs.json"), runs.to_string().as_bytes());
+    let skipped: Vec<_> = (10..40).rev().map(|id| json!({
+        "id": id, "head_sha": NEW, "head_branch": "main",
+        "event": "push", "status": "completed", "conclusion": "skipped"
+    })).collect();
+    file(&m.at("runs.json"), json!({"workflow_runs": skipped}).to_string().as_bytes());
+    file(&m.at("runs-2.json"), runs.to_string().as_bytes());
     let jobs = json!({"total_count": 2, "jobs": [
         {"name": "Linux release", "labels": ["ubuntu-22.04"], "status": "completed", "conclusion": "success"},
         {"name": "macOS checks", "labels": ["macos-15"], "status": "queued", "conclusion": null}
@@ -208,6 +220,18 @@ fn status_and_auto_accept_linux_ready_while_macos_is_queued() {
     let (code, said) = m.run(&["status"]);
     assert_eq!(code, 0, "{said}");
     assert!(said.contains(&format!("newest green main: {NEW}")), "{said}");
+
+    file(&m.at("unit-busy"), b"");
+    let (code, said) = m.run(&["auto"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("unit already exists; skipping this tick"), "{said}");
+    fs::remove_file(m.at("unit-busy")).unwrap();
+    file(&m.at("unit-denied"), b"");
+    let (code, said) = m.run(&["auto"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("Access denied"), "{said}");
+    fs::remove_file(m.at("unit-denied")).unwrap();
+
     let (code, said) = m.run(&["auto"]);
     assert_eq!(code, 0, "{said}\n{}", m.calls());
     let log = fs::read_to_string(m.at(&format!("herder-artifacts/rollouts/{NEW}/auto-here.log"))).unwrap();
