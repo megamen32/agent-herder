@@ -340,12 +340,21 @@ pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Ve
 const OWNERS_RESERVE: f64 = 70.;
 
 /// How far use is behind the mark of the time, in points: of the week, else of the tightest window.
+/// A held reset (`weekSpendAt`, `spendAt`) ends the period the mark runs along.
 pub(super) fn lag(limit: &serde_json::Value, now: i64) -> Option<f64> {
-    use crate::domain::limit_period::behind;
+    use crate::domain::limit_period::{behind, period};
     let used = |left: f64, size: &serde_json::Value| 100. - left / size.as_f64().unwrap_or(1.).max(f64::MIN_POSITIVE);
     match limit["weekLeft"].as_f64() {
-        Some(week) => behind(used(week, &limit["weekSize"]), limit["weekReset"].as_i64(), super::limit_board::week_period(limit), now),
-        None => behind(used(limit["remainingPercent"].as_f64()?, &limit["windowSize"]), limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), now),
+        Some(week) => behind(
+            used(week, &limit["weekSize"]),
+            period(limit["weekReset"].as_i64(), super::limit_board::week_period(limit), limit["weekSpendAt"].as_i64(), now),
+            now,
+        ),
+        None => behind(
+            used(limit["remainingPercent"].as_f64()?, &limit["windowSize"]),
+            period(limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), limit["spendAt"].as_i64(), now),
+            now,
+        ),
     }
 }
 
@@ -576,6 +585,9 @@ mod tests {
             ("all past the mark", json!({"claude":week(0.1, 20., 1.),"gpt":week(0.1, 60., 1.),"other":week(0.1, 11., 1.)}), ["Astra","Opus","Other"]),
             // Both 10 points behind, with different speeds: the owner's order.
             ("tie", json!({"claude":week(0.5, 40., 1.),"gpt":week(0.25, 15., 1.)}), ["Astra","Opus","Other"]),
+            // The tie, but a held reset ends Claude's week halfway through what is left: 2 of 3 days gone.
+            ("a held reset cuts the week", json!({"claude":with(week(0.5, 40., 1.), "weekSpendAt", json!(NOW + 151_200)),
+                "gpt":week(0.25, 15., 1.)}), ["Opus","Astra","Other"]),
         ] {
             let ordered = ranked(set.clone(), &limits, NOW, |_, _| None);
             assert_eq!(for_item(&ordered, "p", Size::L), ["first",order[0],order[1],order[2],"last"], "{case}");
