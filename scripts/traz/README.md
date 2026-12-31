@@ -8,6 +8,27 @@ Works on the copy of the sessions (`scripts/session_copy`), on the server that h
 4. The rounds of the test ask for the next move in a held-back case and let a judge compare it blind with what in fact helped: `try` (the situation retold), `go-on` (the raw record broken off inside the difficulty), `told` (a word from a watcher), `self` (from the model's own hand-over), `fresh` (the method on the cases it was not written from).
 5. `evolve.py DIR ROUNDS AGENT JUDGE EDITOR` lets a model edit the method; an edit stays only when it scores better on cases that were not used for it.
 
+## Один разбор для текущей задачи
+
+Запускайте `/traz:solve` в Claude Code с плагином `plugins/traz`. Скилл даёт
+один объяснимый следующий ход и показывает два независимых разбора одних и
+тех же фактов — Opus и Sonnet. Он не выполняет выбранный ход, не читает
+архив и не меняет сессию. Из корня репозитория:
+
+```sh
+claude -p --plugin-dir "$PWD/plugins/traz" --model sonnet \
+  --tools Agent --allowedTools Agent --strict-mcp-config --setting-sources '' \
+  --no-session-persistence \
+  '/traz:solve Вход: дата, точная модель, семейство, программа; пронумерованные факты до точки выбора. …'
+```
+
+Замените пример коротким отрывком, который разрешено передавать обоим
+читателям. Не передавайте сырой архив или ответ из будущего. Если версия
+модели или программа неизвестна, так и укажите. Можно добавить `Вариант
+подсказки <имя>: <формулировка>`: оба читателя получат её одинаково. Вывод
+одного запуска не объявляет победителя среди моделей или формулировок.
+Проверка вариантов на отложенных случаях остаётся в `evolve.py`.
+
 ## What the first run showed (29.12.2026)
 
 - The catalogue pasted into the prompt helped none of five models. Naming the trouble is the hard part: with the situation retold, a model found the move that worked in about half of the cases; from the raw record in about one of ten.
