@@ -53,7 +53,7 @@ fn without_anchor(method: &str, error: &RpcError) -> NoAnchor {
 pub(super) fn account_sync(config: &Config, params: &Value) -> Result<Value, RpcError> {
     if !config.has_session_waits() { return Err(RpcError::Unsupported); }
     if let Some(limits) = params.get("limits") {
-        crate::adapters::deepseek::pace::configure(limits).map_err(|_| RpcError::Protocol)?;
+        crate::adapters::deepseek::pace::configure(&config.scope, limits).map_err(|_| RpcError::Protocol)?;
     }
     Ok(json!({"wait":config.session_wait(""),"hostId":config.identity.node_id}))
 }
