@@ -174,6 +174,21 @@ impl Sessions {
         files: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>, model: Option<&str>,
     ) -> Result<String, BrowserSubmitError> {
+        self.send_armed(config, id, input, text, files, recovery, model, None).await
+    }
+
+    /// `journal`: the row of this send in the journal. Between the page's list of the chat's prompts and the click it is
+    /// marked, so that one read of the chat settles the send when its receipt never comes.
+    pub(in crate::adapters::browser) async fn send_armed(
+        &mut self,
+        config: &Config,
+        id: &str,
+        input: &str,
+        text: &str,
+        files: &[BrowserAttachment],
+        recovery: Option<&RecoveryInput>, model: Option<&str>,
+        journal: Option<&super::super::protocol::admission::Journal>,
+    ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
         self.foreign_warning = None;
         self.foreign_copy = None;
@@ -235,7 +250,12 @@ impl Sessions {
         // A status poll must not hand out the idle read that was kept before this send.
         super::super::protocol::quiet_poll::forget(remote);
         let broken = writer.target().to_owned();
-        let mut submitted = Box::pin(submit_on_page(writer, config.provider, remote, &place, text, files, recovery, model)).await;
+        // The click may land the final text: the journal marks it, before the click.
+        let mut mark = journal.map(|journal| move |before: &[String], _: &str| -> Result<(), BrowserSubmitError> {
+            journal.mark(config, before, text);
+            Ok(())
+        });
+        let mut submitted = Box::pin(submit_on_page(writer, config.provider, remote, &place, text, files, recovery, model, mark.as_mut())).await;
         let ordinary = config.provider == Provider::ChatGpt && config.bezbrowser.is_some()
             && task.is_none() && !crate::adapters::chatgpt::dots::is_session(remote) && recovery.is_none()
             && Instant::now() < deadline;
@@ -244,7 +264,7 @@ impl Sessions {
             crate::adapters::chatgpt::diag_emit("chatgpt editor unavailable before input; trying another tab once");
             if let Ok(another) = Box::pin(super::super::page::SENDING.scope(true, self.alternate_writer(config, remote, &broken))).await {
                 replacement = Some(another.target().to_owned());
-                submitted = Box::pin(submit_on_page(another, config.provider, remote, &place, text, files, recovery, model)).await;
+                submitted = Box::pin(submit_on_page(another, config.provider, remote, &place, text, files, recovery, model, mark.as_mut())).await;
             }
         }
         let (submitted, warning) = submitted;
@@ -279,6 +299,22 @@ impl Sessions {
         }
         requested.map(str::to_owned)
     }
+
+    /// One read of the chat for a send whose click was marked and whose receipt never came: what the chat shows, decided.
+    /// Only the page's own answer: a refused read stays a refusal, for rows made up from what a stream carried may lack
+    /// the very prompt in question, and "it is not there" sends again.
+    pub(in crate::adapters::browser) async fn landed(
+        &mut self,
+        config: &Config,
+        id: &str,
+        mark: &super::super::drafts::Mark,
+    ) -> Result<super::super::drafts::Landed, RpcError> {
+        let (remote, _) = self.bound_route(config.provider, id)?.ok_or(RpcError::Missing)?;
+        let remote = remote.as_str();
+        let rows = self.read_messages_for_remote(config, (remote, remote), id, 200).await?;
+        let busy = self.read_activity(config, remote, None).await? != BrowserActivity::Idle;
+        Ok(super::super::drafts::landed(mark, &rows, busy))
+    }
 }
 
 /// Only an ordinary ChatGPT editor preflight refusal proves that no text or attachment was entered.
@@ -286,12 +322,16 @@ fn retry_other_tab(error: Option<BrowserSubmitError>, ordinary: bool, warning: b
     ordinary && !warning && error == Some(BrowserSubmitError::Refused(super::super::Refusal::Editor))
 }
 
-async fn submit_on_page(writer: &mut Page, provider: Provider, remote: &str, place: &str, text: &str,
-    files: &[BrowserAttachment], recovery: Option<&RecoveryInput>, model: Option<&str>)
-    -> (Result<(String, String), BrowserSubmitError>, Option<Value>) {
+/// `mark`: called with the chat's prompts once the page listed them, before anything is typed.
+async fn submit_on_page<A: FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>(
+    writer: &mut Page, provider: Provider, remote: &str, place: &str, text: &str,
+    files: &[BrowserAttachment], recovery: Option<&RecoveryInput>, model: Option<&str>, mark: Option<&mut A>,
+) -> (Result<(String, String), BrowserSubmitError>, Option<Value>) {
     let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
     writer.set_model(model);
-    let submitted = writer.submit(Some(place), text, files, recovery).await;
+    let submitted = writer
+        .submit(Some(place), text, files, recovery, mark.map(|mark| mark as &mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>))
+        .await;
     // Keep the tab's lease for a running or possibly admitted turn (including unknown receipt).
     if matches!(submitted, Ok(_) | Err(BrowserSubmitError::Unknown)) && provider.reports_turn_end(remote) {
         writer.connection().hold_for_turn(remote, sent_ms);

@@ -58,10 +58,10 @@ fn the_letter_asks_first_and_says_how_to_answer_right_after() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "Fix hand_out.rs startable", "{text}");
     assert!(lines[3].starts_with(r#"How to answer: when you start, goal_set {"topic":"plan","me":"pro100-dot","id":"dot-hand-out","state":"active"}"#), "{text}");
-    for part in ["\"done\"", "\"blocked\"", "PR address", "write 'not run' for Rust tests, CI compiles", "ALL check runs of the head", "Work in /srv/p on server-100, through GPT Admin (shell:server-100), and follow", "Failed checks:\nbuild"] {
+    for part in ["\"done\"", "\"blocked\"", "PR address", "with the ordinary command from PATH (`cargo test`)", "ALL check runs of the head", "Work in /srv/p on server-100, through GPT Admin (shell:server-100), and follow", "Failed checks:\nbuild"] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    for part in [WORK_PART, LIST_PART, ANSWER_PART] {
+    for part in [WORK_PART, LIST_PART, ANSWER_PART, "Never compile", "no Rust compiler"] {
         assert!(!text.contains(part), "{part}: {text}");
     }
 }

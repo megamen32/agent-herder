@@ -132,9 +132,11 @@ export default async function main() {
   let previous: any, tasks: any[] | undefined, waiting: any[] = [];
   let costLines: string[] = [];
   await probe('baseline', 'state.get', async () => { previous = await state.get(yesterday); });
-  await probe('tools', 'tools/list over the MCP address of ~/.codex/config.toml', async (faults) => {
+  await probe('tools', 'tools/list over the MCP address of ~/.codex/config.toml', async (faults, told) => {
     const n = metrics.tools = Number(await python(tools));
-    if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
+    // #1887 deliberately consolidated the advertised catalogue from 89 to 63.
+    if (previous?.tools === 89 && n === 63) told.push('tools: expected catalogue consolidation (89 → 63, #1887)');
+    else if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
   for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
     await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults, told) => {

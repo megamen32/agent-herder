@@ -570,6 +570,38 @@ mod tests {
     }
 
     #[test]
+    fn of_equals_the_subscription_furthest_behind_the_time_goes_first() {
+        const NOW: i64 = 1_800_000_000;
+        let set = models(json!({"sizes":{"L":["first",["Astra","Opus","Other"],"last"]},
+            "places":{"Astra":{"instance":"i","model":"gpt"},"Opus":{"instance":"i","model":"claude"},
+                "Other":{"instance":"i","model":"other"}}}));
+        let with = |mut limit: Value, field: &str, value: Value| { limit[field] = value; limit };
+        for (case, limits, order) in [
+            // 29.12: Claude 90 % of the week gone, 51 % used; GPT, a pool of two, 4 % gone, 2 % used.
+            ("29.12", json!({"claude":week(0.9, 51., 1.),"gpt":week(0.04, 2., 2.)}), ["Opus","Astra","Other"]),
+            ("right after Claude's reset", json!({"claude":week(0., 0., 1.),"gpt":week(0.14, 8., 1.)}), ["Astra","Opus","Other"]),
+            ("Claude's 5 hours at 75 %", json!({"claude":with(week(0.9, 51., 1.), "sessionUsed", json!(75.)),
+                "gpt":week(0.04, 2., 1.)}), ["Astra","Other","Opus"]),
+            ("a 5-hour window already reset", json!({"claude":with(with(week(0.9, 51., 1.), "sessionUsed", json!(75.)), "sessionReset", json!(NOW)),
+                "gpt":week(0.04, 2., 1.)}), ["Opus","Astra","Other"]),
+            ("5 hours at 69 %", json!({"claude":with(week(0.9, 51., 1.), "sessionUsed", json!(69.)),
+                "gpt":week(0.04, 2., 1.)}), ["Opus","Astra","Other"]),
+            ("unknown", json!({"other":week(0.9, 0., 1.),"gpt":{"remainingPercent":90}}), ["Other","Astra","Opus"]),
+            ("stale", json!({"claude":with(week(0.5, 10., 1.), "weekReset", json!(NOW - 1)),"other":week(0.1, 50., 1.)}), ["Other","Astra","Opus"]),
+            ("used up", json!({"gpt":with(week(0.9, 0., 1.), "remainingPercent", json!(0.)),"claude":week(0.1, 50., 1.)}), ["Opus","Other","Astra"]),
+            ("all past the mark", json!({"claude":week(0.1, 20., 1.),"gpt":week(0.1, 60., 1.),"other":week(0.1, 11., 1.)}), ["Astra","Opus","Other"]),
+            // Both 10 points behind, with different speeds: the owner's order.
+            ("tie", json!({"claude":week(0.5, 40., 1.),"gpt":week(0.25, 15., 1.)}), ["Astra","Opus","Other"]),
+            // The tie, but a held reset ends Claude's week halfway through what is left: 2 of 3 days gone.
+            ("a held reset cuts the week", json!({"claude":with(week(0.5, 40., 1.), "weekSpendAt", json!(NOW + 151_200)),
+                "gpt":week(0.25, 15., 1.)}), ["Opus","Astra","Other"]),
+        ] {
+            let ordered = ranked(set.clone(), &limits, NOW, |_, _| None);
+            assert_eq!(for_item(&ordered, "p", Size::L), ["first",order[0],order[1],order[2],"last"], "{case}");
+        }
+    }
+
+    #[test]
     fn hand_out_defaults_and_disabled_names_round_trip() {
         let old = models(json!({"projects":{"p":{"folder":"/p"}}}));
         assert_eq!(old.parallel, 5);
