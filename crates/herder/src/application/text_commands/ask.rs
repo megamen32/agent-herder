@@ -8,7 +8,7 @@ pub const WORD: &str = "@run";
 pub const AUTOPILOT: &str = "/autopilot";
 
 /// Where the blocks of a chat run.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     pub host: String,
     pub folder: String,
@@ -64,7 +64,10 @@ your message with exactly one block:\n\n```run\n<bash, one or several commands>\
 as your message ends, and its output is the next message you get. Do not use your own tools or apps for this work: the \
 block is the only way that works here. Never guess an output; stop after the block. Print at most about 200 lines at a \
 time (sed -n, tail).\nA block is stopped after {minutes} minutes: narrow a command, put a long wait in shorter pieces.\nThe AGENTS.md \
-of the project is in {folder} or at the root of its git repository: do not search outside that repository.\nWhen the whole task is done, end with a line that \
+of the project is in {folder} or at the root of its git repository: do not search outside that repository.\n\
+To wait for GitHub checks, end with a plain line like WAIT: checks megamen32/agent-herder#1931 instead of a block. \
+Herder watches the PR head for up to 3 hours and sends the result as your next message, without using a round. Do not \
+run sleep or poll GitHub in a block while waiting for checks.\nWhen the whole task is done, end with a line that \
 begins with DONE: and the proof, without a block.",
         minutes = super::wrap::LIMIT_S / 60,
     )

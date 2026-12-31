@@ -111,7 +111,7 @@ fn passes_measure_steps_once_and_survive_a_failed_pass() {
     let other: i64 = store.query_row("SELECT sum(input) FROM spent WHERE account='opencode:opencodex:p4a08eb'", [], |r| r.get(0)).unwrap();
     assert_eq!(other, 99);
     let version: i64 = store.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
 }

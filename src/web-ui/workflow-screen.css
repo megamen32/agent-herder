@@ -65,3 +65,12 @@
 .wf-group > .rows { margin-top: 6px; padding-left: 16px; border-left: 2px solid var(--border); }
 .wf-group > .rows > * { padding: 8px 0; }
 .workflow-page .wf-group > .workflow-run-row { width: 100%; }
+
+.workflow-chat-result {
+  max-height: min(55vh, 28rem);
+  overflow: auto;
+  padding: 0.75rem;
+  border: 1px solid currentColor;
+  border-radius: 0.6rem;
+  overflow-wrap: anywhere;
+}

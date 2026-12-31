@@ -132,3 +132,15 @@ fn a_machine_that_never_answered_is_no_row_and_a_gap_only_until_it_is_tried() {
         assert_eq!(all["sources"], json!([{"node_ref":null,"peer":"k","ok":false,"error":code}]));
     }
 }
+
+
+#[test]
+fn only_an_unscoped_enable_or_disable_fans_out() {
+    let request = |args: Value| args.as_object().cloned().unwrap();
+    let switch = request(json!({"kind":"skill","change":"disable","names":["one"]}));
+    assert!(fleet_switch_args("extension_set", &switch).is_some());
+    let scoped = request(json!({"kind":"skill","change":"enable","name":"one","instance_ref":"one"}));
+    assert!(fleet_switch_args("extension_set", &scoped).is_none());
+    let add = request(json!({"kind":"skill","change":"add","name":"one"}));
+    assert!(fleet_switch_args("extension_set", &add).is_none());
+}

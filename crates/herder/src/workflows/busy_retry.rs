@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 /// Admission refusals of the MCP transport (`mcp/transport/admission.rs`, `dispatch.rs`).
-const BUSY: [&str; 3] = ["node_busy", "owner_busy", "owner_queue_full"];
+const BUSY: [&str; 4] = ["node_busy", "owner_busy", "owner_queue_full", "scope_busy"];
 /// How long a busy node is waited out, from the first try of the start.
 pub(super) const WINDOW_MS: u64 = 5 * 60_000;
 const FIRST_PAUSE_MS: u64 = 5_000;
@@ -49,6 +49,7 @@ mod tests {
         let unknown = r#"deliver failed: {"code":"node_busy","effect":"unknown"}"#;
         for (error, unsent, attempt, base, waited, expected) in [
             ("code: node_busy", true, 1, None, 0, Some(Busy::Wait(5_000))),
+            ("code: scope_busy", true, 1, None, 0, Some(Busy::Wait(5_000))),
             ("code: node_busy", true, 2, None, 5_000, Some(Busy::Wait(10_000))),
             ("code: node_busy", true, 4, None, 35_000, Some(Busy::Wait(40_000))),
             ("code: node_busy", true, 9, None, 120_000, Some(Busy::Wait(60_000))),

@@ -105,7 +105,7 @@ pub fn transcript(answer: &Value) -> Option<(Vec<NormalizedMessage>, bool)> {
     let mut messages: Vec<_> = rows
         .iter()
         .filter_map(|row| {
-            Some(NormalizedMessage {
+            Some(NormalizedMessage { question: None,
                 id: text(&row["id"])?,
                 role: if row["speaker"] == "dot" { Role::Assistant } else { Role::User },
                 text: text(&row["text"])?,
@@ -126,7 +126,7 @@ pub fn transcript(answer: &Value) -> Option<(Vec<NormalizedMessage>, bool)> {
 pub fn card(id: &str, title: Option<&str>, at_ms: Option<i64>, task: &Task) -> NormalizedMessage {
     let status = task.status.as_deref().map(|status| format!("[{status}]"));
     let text = [title, status.as_deref(), task.description.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n");
-    NormalizedMessage {
+    NormalizedMessage { question: None,
         id: format!("{id}-card-{}", at_ms.unwrap_or_default()),
         role: Role::Assistant,
         text,

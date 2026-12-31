@@ -65,10 +65,10 @@ pub(super) fn production(owners: Arc<Owners>, look: LimitRead) -> Trial {
         create: Arc::new(move |session, key, prompt| {
             let owners = owners.clone();
             Box::pin(async move {
-                let refused = json!({"outcome":"not_created"});
                 let args = json!({"parent":session,"request_key":key,
                     "prompt":prompt,"on_complete":"none"});
-                owners.create_child(args).await.unwrap_or(refused)
+                owners.create_child(args).await
+                    .unwrap_or_else(|why| json!({"outcome":"not_created","reason":why}))
             })
         }),
     }
@@ -192,6 +192,8 @@ impl Trial {
         let letters = wake.letters.iter().map(|p| p.seq).collect::<Vec<_>>();
         let mut fresh = None;
         let mut result = "old";
+        // Why no chat came of it, for the journal line.
+        let mut why = None;
         if arm == Arm::Fresh {
             let details = wake.letters.iter().map(|p| json!({"number":p.seq,"id":p.id,"nonce":p.nonce,"from":p.from,"text":p.text})).collect::<Vec<_>>();
             let prompt = format!(
@@ -209,6 +211,9 @@ impl Trial {
                 .or_else(|| reply["session_ref"].as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            if fresh.is_none() {
+                why = reply["reason"].as_str().or_else(|| reply["code"].as_str()).map(str::to_owned);
+            }
             if let Some(id) = &fresh {
                 result = "created";
                 let _ = fs::write(&receipt, id);
@@ -224,10 +229,13 @@ impl Trial {
                 alert(store, due, &key);
             }
         }
-        let line =
+        let mut line =
             json!({"type":"handover","from":wake.member,"letters":letters,"arm":format!("{arm:?}"),
-            "old":price.old,"new":price.new,"session":fresh,"outcome":result,"atMs":now})
-            .to_string();
+            "old":price.old,"new":price.new,"session":fresh,"outcome":result,"atMs":now});
+        if let Some(why) = why {
+            line["why"] = json!(why);
+        }
+        let line = line.to_string();
         herder::qlog!("mailbox topic={} {line}", due.topic);
         if store
             .transact(&path, |_| Outcome {

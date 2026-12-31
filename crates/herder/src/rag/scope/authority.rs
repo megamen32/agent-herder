@@ -1,5 +1,5 @@
 //! Canonical word-search candidates and exact current registration proof.
-use super::{Record,DiscoveredSource,REGISTRY_LIMIT,supports_semantic,excluded,paths,valid_id,discovered,corpus_witness,corpus};
+use super::{Record,DiscoveredSource,REGISTRY_LIMIT,supports_semantic,excluded,paths,valid_id,discovered,corpus};
 use crate::{
     application::{scoped_stop::registration,target::SessionRegistry},
     domain::address::{InstanceRef,NodeRef,SessionAddress,SessionRef},
@@ -50,12 +50,42 @@ pub fn registered_visible(db:&Connection,principal:&str,instance:&InstanceRef,ge
 pub(super) fn workspace_allowed(db:&Connection,session:&SessionRef,denied:&[PathBuf])->Result<bool,&'static str>{
     if denied.is_empty() { return Ok(true); }
     let state=registration::read_workspace(db,session).map_err(|_|"scope_unavailable")?;
-    Ok(state.workspace.as_ref().is_none_or(|workspace| {
-        registration::canonical_nested_workspace_path(&workspace.path).is_some_and(|path| {
-            let path=Path::new(&path);
-            !excluded(denied,path,path)
-        })
-    }))
+    Ok(allowed_workspace_project(state.workspace.as_ref(),denied).is_some())
+}
+
+fn allowed_workspace_project(workspace:Option<&registration::WorkspaceDeclaration>,denied:&[PathBuf])->Option<PathBuf>{
+    match workspace {
+        None=>Some(PathBuf::new()),
+        Some(workspace)=>registration::canonical_nested_workspace_path(&workspace.path)
+            .map(PathBuf::from).filter(|path| !excluded(denied,path,path)),
+    }
+}
+
+// A private observation carried only through one bounded SELECT-only
+// transaction, not a grant or a cache across resolver calls. With no
+// exclusions, keep the original later workspace read (and its errors).
+enum BoundedWorkspace<'a> {
+    Deferred,
+    Observed { db:&'a Connection, session:SessionRef, project:PathBuf },
+}
+
+fn bounded_workspace<'a>(db:&'a Connection,session:&SessionRef,denied:&[PathBuf])->Result<Option<BoundedWorkspace<'a>>,&'static str>{
+    if denied.is_empty() { return Ok(Some(BoundedWorkspace::Deferred)); }
+    if db.is_autocommit() { return Err("scope_unavailable"); }
+    let state=registration::read_workspace(db,session).map_err(|_|"scope_unavailable")?;
+    Ok(allowed_workspace_project(state.workspace.as_ref(),denied).map(|project|
+        BoundedWorkspace::Observed{db,session:session.clone(),project}))
+}
+
+impl BoundedWorkspace<'_> {
+    fn project(self,db:&Connection,session:&SessionRef)->Result<PathBuf,&'static str>{
+        match self {
+            Self::Deferred=>workspace_project(db,session),
+            Self::Observed{db:observed,session:registered,project}
+                if std::ptr::eq(db,observed) && !db.is_autocommit() && &registered==session=>Ok(project),
+            Self::Observed{..}=>Err("RAG scope changed"),
+        }
+    }
 }
 
 /// The project a session is filed under: its declared registration workspace,
@@ -81,6 +111,16 @@ fn instance(owner:&scoped_profile::OpenedOwner)->InstanceRef {
 pub(in super::super) struct Discovery {
     pub(in super::super) sources:Vec<DiscoveredSource>,
     pub(in super::super) refused:Vec<&'static str>,
+    /// More candidates exist beyond the bounded registry snapshot.
+    pub(in super::super) truncated:bool,
+}
+
+/// Preserve the candidate bound before membership filtering, even when none
+/// of the returned candidates are visible. This observation is not a grant.
+fn discovered_registrations(db:&Connection,principal:&str,instance:&InstanceRef,generation:&str,harness:&str,limit:usize)
+    ->Result<(Vec<(SessionRef,SessionAddress)>,Discovery),&'static str>{
+    let (visible,truncated)=registered_visible(db,principal,instance,generation,harness,limit)?;
+    Ok((visible,Discovery{truncated,..Discovery::default()}))
 }
 
 /// One current bounded registration snapshot per owner, read in one
@@ -95,9 +135,8 @@ pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Discovery
     let store=owner.authority.read_snapshot().map_err(|_|"scope_unavailable")?;
     let db=store.connection();
     db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
-    let (visible,_)=registered_visible(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
+    let (visible,mut found)=discovered_registrations(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
     corpus::schema_ready(db)?;
-    let mut found=Discovery::default();
     let mut seen=BTreeSet::new();
     let mut rejected=BTreeSet::new();
     let mut selected=Vec::new();
@@ -117,8 +156,7 @@ pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Discovery
         let project=workspace_project(db,&session)?;
         let record=Record{harness:harness.clone(),source:address.native_session_id.clone(),project,owner_profile:path.into(),
             principal:owner.owner.principal.clone(),address,session_ref:session};
-        let fingerprint=corpus_witness(&record,&owner.generation,&revision)?;
-        found.sources.push(discovered(record,&owner.generation,Some(fingerprint),partial)?);
+        found.sources.push(discovered(record,&owner.generation,&revision,partial)?);
     }
     Ok(found)
 }
@@ -127,8 +165,12 @@ pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Discovery
 pub(super) fn owner_matches(expected:&super::SemanticOwner<'_>,address:&SessionAddress,denied:&[PathBuf])->Result<(),&'static str>{
     let path=expected.profile.ok_or("RAG current project unavailable")?;
     let owner=opened(path,denied)?;
+    opened_matches(&owner,expected,address)
+}
+
+fn opened_matches(owner:&scoped_profile::OpenedOwner,expected:&super::SemanticOwner<'_>,address:&SessionAddress)->Result<(),&'static str>{
     if owner.owner.principal!=expected.principal || owner.owner.kind!=expected.harness
-        || owner.generation!=expected.generation || instance(&owner)!=address.instance
+        || owner.generation!=expected.generation || instance(owner)!=address.instance
         || owner.database!=expected.db || owner.gate!=expected.gate
     {
         return Err("RAG owner authority changed");
@@ -136,39 +178,202 @@ pub(super) fn owner_matches(expected:&super::SemanticOwner<'_>,address:&SessionA
     Ok(())
 }
 
+// Shared private validation only. The production resolver still selects the
+// bounded newest candidates and constructs its existing Record at the end.
+fn check_request(owner:&scoped_profile::OpenedOwner,harness:&str,source:&str)->Result<(),&'static str>{
+    if !supports_semantic(harness) || owner.owner.kind!=harness || !super::super::indexing::enabled(harness) || !valid_id(source) {
+        return Err("RAG scope denied");
+    }
+    Ok(())
+}
+
+fn read_owner_store(owner:&scoped_profile::OpenedOwner)->Result<crate::store::Writer,&'static str>{
+    owner.authority.read_snapshot().map_err(|_|"scope_unavailable")
+}
+
+fn check_resolved_binding(resolved:Option<&SessionAddress>,address:&SessionAddress)->Result<(),&'static str>{
+    if resolved!=Some(address) { return Err("RAG source identity mismatch"); }
+    Ok(())
+}
+
+fn verify_binding(store:&impl SessionRegistry,session:&SessionRef,address:&SessionAddress)->Result<(),&'static str>{
+    let resolved=store.resolve(session).map_err(|_|"scope_unavailable")?;
+    check_resolved_binding(resolved.as_ref(),address)
+}
+
+fn bounded_candidate<'a>(db:&'a Connection,store:&impl SessionRegistry,principal:&str,instance:&InstanceRef,
+    generation:&str,harness:&str,source:&str,denied:&[PathBuf])->Result<(SessionRef,SessionAddress,BoundedWorkspace<'a>),&'static str>{
+    let (candidates,_)=registered_candidates(db,principal,instance,generation,REGISTRY_LIMIT).map_err(|_|"scope_unavailable")?;
+    let proofs=registration::ListingProofs::load(db,principal,instance,generation,harness).map_err(|_|"scope_unavailable")?;
+    let mut matched=None;
+    for (session,native) in candidates {
+        if native!=source { continue; }
+        if !proofs.member(&session).map_err(|_|"scope_unavailable")? { continue; }
+        let Some(workspace)=bounded_workspace(db,&session,denied)? else { continue; };
+        let address=SessionAddress{instance:instance.clone(),native_session_id:native};
+        verify_binding(store,&session,&address)?;
+        if matched.is_some() { return Err("RAG source identity mismatch"); }
+        matched=Some((session,address,workspace));
+    }
+    let selected=matched.ok_or("RAG scope denied")?;
+    drop(proofs);
+    Ok(selected)
+}
+
+struct CurrentRevision {
+    key:String,
+    revision:String,
+    #[allow(dead_code)] // currently consumed only by the isolated exact test path
+    partial:bool,
+    project:PathBuf,
+}
+
+#[cfg(test)]
+fn current_revision(db:&Connection,session:&SessionRef,address:&SessionAddress)->Result<CurrentRevision,&'static str>{
+    current_revision_with_workspace(db,session,address,BoundedWorkspace::Deferred)
+}
+
+fn current_revision_with_workspace(db:&Connection,session:&SessionRef,address:&SessionAddress,workspace:BoundedWorkspace<'_>)->Result<CurrentRevision,&'static str>{
+    corpus::schema_ready(db)?;
+    let key=canonical_session_ref(address).map_err(|_|"scope_unavailable")?;
+    let (revision,partial)=corpus::revision(db,&key)?.ok_or(corpus::NO_TEXT)?;
+    let project=workspace.project(db,session)?;
+    Ok(CurrentRevision{key,revision,partial,project})
+}
+
+// The exact selection variant is absent from production builds. Denied
+// paths are carried by either strategy, never supplied by a selection.
+enum ResolverStrategy<'a> {
+    Bounded { denied:&'a [PathBuf] },
+    #[cfg(test)]
+    Exact {
+        denied:&'a [PathBuf],
+        expected:&'a super::SemanticOwner<'a>,
+        pending:&'a super::metadata_paging::exact::PendingRegistrationCandidate,
+    },
+}
+
+impl ResolverStrategy<'_> {
+    fn denied(&self)->&[PathBuf] {
+        match self {
+            Self::Bounded{denied}=>denied,
+            #[cfg(test)]
+            Self::Exact{denied,..}=>denied,
+        }
+    }
+}
+
+#[cfg(test)]
+fn read_selected<T>(db:&Connection,session_ref:SessionRef,address:SessionAddress,expected_project:Option<&Path>,
+    with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(SessionRef,SessionAddress,CurrentRevision,T),&'static str>{
+    read_selected_with_workspace(db,session_ref,address,expected_project,BoundedWorkspace::Deferred,with)
+}
+
+fn read_selected_with_workspace<T>(db:&Connection,session_ref:SessionRef,address:SessionAddress,expected_project:Option<&Path>,
+    workspace:BoundedWorkspace<'_>,with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(SessionRef,SessionAddress,CurrentRevision,T),&'static str>{
+    let current=current_revision_with_workspace(db,&session_ref,&address,workspace)?;
+    if expected_project.is_some_and(|project| project!=current.project.as_path()) {
+        return Err("RAG scope changed");
+    }
+    let value=with(db,&current.key)?;
+    Ok((session_ref,address,current,value))
+}
+
 /// One exact current registration, its word index revision and whatever
 /// `with` reads, all from the same read transaction.
 pub(super) fn resolve_with<T>(path:&Path,harness:&str,source:&str,denied:&[PathBuf],
     with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(Record,String,String,T),&'static str>{
-    let owner=opened(path,denied)?;
-    if !supports_semantic(harness) || owner.owner.kind!=harness || !super::super::indexing::enabled(harness) || !valid_id(source) {
-        return Err("RAG scope denied");
+    resolve_strategy(path,harness,source,ResolverStrategy::Bounded{denied},with)
+}
+
+fn resolve_strategy<T>(path:&Path,harness:&str,source:&str,strategy:ResolverStrategy<'_>,
+    with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(Record,String,String,T),&'static str>{
+    let owner=opened(path,strategy.denied())?;
+    check_request(&owner,harness,source)?;
+    #[cfg(test)]
+    if let ResolverStrategy::Exact{expected,pending,..}=&strategy {
+        let address=&pending.registration().address;
+        if expected.profile!=Some(path) || expected.harness!=harness || address.native_session_id!=source {
+            return Err("RAG scope denied");
+        }
+        opened_matches(&owner,expected,address)?;
     }
     let instance=instance(&owner);
-    let store=owner.authority.read_snapshot().map_err(|_|"scope_unavailable")?;
+    let store=read_owner_store(&owner)?;
     let db=store.connection();
-    db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
-    let (candidates,_)=registered_candidates(db,&owner.owner.principal,&instance,&owner.generation,REGISTRY_LIMIT).map_err(|_|"scope_unavailable")?;
-    let proofs=registration::ListingProofs::load(db,&owner.owner.principal,&instance,&owner.generation,harness).map_err(|_|"scope_unavailable")?;
-    let mut matched=None;
-    for (session,native) in candidates {
-        if native!=source { continue; }
-        if !proofs.member(&session).map_err(|_|"scope_unavailable")? || !workspace_allowed(db,&session,denied)? { continue; }
-        let address=SessionAddress{instance:instance.clone(),native_session_id:native};
-        if store.resolve(&session).map_err(|_|"scope_unavailable")?.as_ref()!=Some(&address) {
-            return Err("RAG source identity mismatch");
+    let (session_ref,address,current,value)=match strategy {
+        ResolverStrategy::Bounded{denied}=>{
+            // Keep the production snapshot and bounded selection as before.
+            db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
+            let (session_ref,address,workspace)=bounded_candidate(db,&store,&owner.owner.principal,&instance,&owner.generation,harness,source,denied)?;
+            read_selected_with_workspace(db,session_ref,address,None,workspace,with)?
         }
-        if matched.is_some() { return Err("RAG source identity mismatch"); }
-        matched=Some((session,address));
-    }
-    let (session_ref,address)=matched.ok_or("RAG scope denied")?;
-    drop(proofs);
-    corpus::schema_ready(db)?;
-    let key=canonical_session_ref(&address).map_err(|_|"scope_unavailable")?;
-    let (revision, _partial)=corpus::revision(db,&key)?.ok_or(corpus::NO_TEXT)?;
-    let project=workspace_project(db,&session_ref)?;
-    let value=with(db,&key)?;
+        #[cfg(test)]
+        ResolverStrategy::Exact{denied,pending,..}=>{
+            use super::metadata_paging::{MetadataPager,exact::CandidatePreparation};
+            // Borrow this same fresh Writer snapshot, not an external
+            // metadata store. The callback remains inside its transaction.
+            let tx=db.unchecked_transaction().map_err(|_|"scope_unavailable")?;
+            let pager=MetadataPager::new(&tx,&owner.owner.principal,&instance,&owner.generation,harness,denied)?;
+            let fresh=match pager.prepare_candidate(source) {
+                CandidatePreparation::PendingFreshResolution(candidate)=>candidate,
+                CandidatePreparation::Denied=>return Err("RAG scope denied"),
+                CandidatePreparation::Unavailable(reason)=>return Err(reason),
+            };
+            if &fresh!=pending { return Err("RAG scope changed"); }
+            let metadata=fresh.registration();
+            verify_binding(&store,&metadata.session,&metadata.address)?;
+            read_selected(&tx,metadata.session.clone(),metadata.address.clone(),Some(metadata.project.as_path()),with)?
+        }
+    };
+    let CurrentRevision{revision,project,..}=current;
     drop(store);
     Ok((Record{harness:harness.into(),source:source.into(),project,owner_profile:path.to_path_buf(),
         principal:owner.owner.principal,address,session_ref},owner.generation,revision,value))
+}
+
+// Isolated test entry point only; no new permit or record assembly path.
+#[cfg(test)]
+fn resolve_exact_for_test<'a,T>(expected:&'a super::SemanticOwner<'a>,
+    pending:&'a super::metadata_paging::exact::PendingRegistrationCandidate,denied:&'a [PathBuf],
+    with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(Record,String,String,T),&'static str>{
+    let path=expected.profile.ok_or("RAG current project unavailable")?;
+    resolve_strategy(path,expected.harness,&pending.registration().address.native_session_id,
+        ResolverStrategy::Exact{denied,expected,pending},with)
+}
+
+
+// Isolated exact-key alternative exercises shared validation, never production.
+#[cfg(test)]
+#[path = "fresh_metadata.rs"]
+mod fresh_metadata;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_limit_is_reported_even_when_membership_filters_every_candidate() {
+        let db=Connection::open_in_memory().unwrap();
+        // Candidate metadata only. Empty intents means no member proof; never
+        // open a profile or read any native or word-index transcript.
+        db.execute_batch("CREATE TABLE session_bindings(session_ref TEXT,native_session_id TEXT,node_ref TEXT,instance_id TEXT);
+            CREATE TABLE lineage(session_ref TEXT,creator_ref TEXT);
+            CREATE TABLE humanstop_sessions(session_ref TEXT,authority_generation TEXT);
+            CREATE TABLE intents(request_key TEXT,native_receipt TEXT,payload_hash TEXT,principal TEXT,target TEXT,state TEXT);
+            INSERT INTO session_bindings VALUES('a','na','node','instance'),('b','nb','node','instance'),('c','nc','node','instance');
+            INSERT INTO lineage VALUES('a','owner'),('b','owner'),('c','owner');
+            INSERT INTO humanstop_sessions VALUES('a','g'),('b','g'),('c','g');").unwrap();
+        let instance=InstanceRef{node:NodeRef("node".into()),instance_id:"instance".into()};
+        let (candidates,truncated)=registered_candidates(&db,"owner",&instance,"g",2).unwrap();
+        assert_eq!(candidates.len(),2);
+        assert!(truncated);
+        for (limit,expected) in [(2,true),(3,false)] {
+            let (visible,found)=discovered_registrations(&db,"owner",&instance,"g","codex",limit).unwrap();
+            assert!(visible.is_empty());
+            assert!(found.sources.is_empty());
+            assert!(found.refused.is_empty());
+            assert_eq!(found.truncated,expected);
+        }
+    }
 }
