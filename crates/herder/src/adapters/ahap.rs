@@ -419,7 +419,7 @@ impl AhapClient {
             .current_dir(&config.cwd)
             .env_clear()
             .envs(env::forwarded(&config.env, env::current))
-            .env("AHAP_VERSION", "0.1")
+            .env("AHAP_VERSION", crate::version::AHAP_PROTOCOL_VERSION)
             .env("AHAP_HARNESS", &config.harness)
             .env("AHAP_ROLE", "adapter")
             .stdin(Stdio::piped())

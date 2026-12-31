@@ -3,6 +3,7 @@
 /// What this binary calls itself to MCP clients: the release tag or `dev-<commit>` that CI put
 /// into the build, the crate version for a local build.
 pub const VERSION: &str = build_version(option_env!("HERDER_RELEASE_VERSION"), env!("CARGO_PKG_VERSION"));
+pub mod version;
 
 const fn build_version(release: Option<&'static str>, package: &'static str) -> &'static str {
     match release {

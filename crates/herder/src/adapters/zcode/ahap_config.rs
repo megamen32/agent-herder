@@ -4,6 +4,7 @@
 use super::ahap_projection::Observer;
 use super::connection::{ZcodeConnectionError, ZcodeInstance};
 use crate::domain::address::{InstanceRef, NodeRef};
+use crate::version::ahap_protocol_compatible;
 use std::path::{Path, PathBuf};
 
 /// Stable instance id for the single official ZCode profile on this host.
@@ -76,9 +77,11 @@ fn window(vars: &Pairs) -> i64 {
 /// the custom-stdio transport is refused: its Rust port does not exist, and
 /// an unset transport is refused instead of falling into that branch.
 pub fn parse(vars: &Pairs) -> Result<Config, ConfigError> {
-    if raw(vars, "AHAP_VERSION") != Some("0.1") || raw(vars, "AHAP_HARNESS") != Some("zcode") {
+    if !ahap_protocol_compatible(raw(vars, "AHAP_VERSION").unwrap_or(""))
+        || raw(vars, "AHAP_HARNESS") != Some("zcode")
+    {
         return Err(ConfigError(
-            "AHAP_VERSION=0.1 and AHAP_HARNESS=zcode are required",
+            "AHAP_VERSION must use compatible major 0 and AHAP_HARNESS=zcode is required",
         ));
     }
     match trimmed(vars, "AHAP_ZCODE_TRANSPORT") {
