@@ -66,14 +66,14 @@ fn letter(topic: &str, task: &Task, to: &str) -> String {
     )
 }
 
-/// Asks whoever filed the item to check that it is really done.
+/// Tells the author what closed, with the result and the way back.
 fn check_letter(topic: &str, task: &Task, by: &str) -> String {
     let said = |name: &str, text: &Option<String>| {
         let text = text.as_ref().map(|text| start_of(text));
         text.map_or(String::new(), |text| format!("\n{name}: {text}"))
     };
     format!(
-        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nThis is a claim: check it yourself. When it holds, nothing is needed. When it does not: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
+        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nIf the result does not hold: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
         id = task.id,
         text = start_of(&task.goal.text),
         proof = said("Proof given", &task.goal.note),

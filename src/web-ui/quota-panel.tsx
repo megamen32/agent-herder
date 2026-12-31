@@ -672,7 +672,7 @@ export function StatisticsView({ statistics, loading, error, days, onDays, onRef
   </>;
 }
 
-export { JobCosts, CostSection } from "./job-costs.js";
+export { ClaudeSigninPanel, JobCosts, CostSection } from "./job-costs.js";
 
 export type ResultCell = {
   model: string; size: "S" | "M" | "L"; given: number; first: number; repaired: number; givenOn: number; notDone: number; cut: number;

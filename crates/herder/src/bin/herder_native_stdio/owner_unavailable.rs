@@ -509,5 +509,4 @@ mod export_diagnostic_tests {
             ("unavailable", Some("handshake failed")),
         );
     }
-    }
 }
