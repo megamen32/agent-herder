@@ -129,10 +129,12 @@ test("a finished PR is merged at the judged head without a model, PRs above it m
   expect(sets).toEqual([]);
 });
 
-test("the owner scan joins owner qualifiers with OR", async () => {
+// Live 30.12: with `(user:a OR user:b)` the ISSUE search answers 0 pull requests and nothing was ever merged.
+// Several `user:` qualifiers side by side already mean either of them.
+test("the owner scan names both owners side by side, with no boolean operator", async () => {
   const { searchScripts } = world([pull]);
   await main();
-  expect(searchScripts.some(script => script.includes("(user:megamen32 OR user:bezrabot)"))).toBe(true);
+  expect(searchScripts.some(script => script.includes('search(query:"is:pr is:open user:megamen32 user:bezrabot archived:false"'))).toBe(true);
 });
 
 test("a green PR in the second owner repository is merged the same way", async () => {

@@ -133,7 +133,8 @@ impl Peer {
     pub async fn call(&self, name: &'static str, args: Value) -> Result<Value, &'static str> {
         (self.call)(name, args).await
     }
-    pub(super) async fn read(&self, name: &'static str, args: Value) -> Result<Value, &'static str> {
+    /// Call a read-only tool with the fleet's read deadline.
+    pub async fn read(&self, name: &'static str, args: Value) -> Result<Value, &'static str> {
         tokio::time::timeout(super::read_deadline::of(name), self.call(name, args))
             .await
             .map_err(|_| "fleet_read_deadline")?
