@@ -3,7 +3,7 @@
 //! `/api/mcp` knows the live status, `/api/config` knows which file declares a
 //! server. The config carries headers, environment and command arguments: none of
 //! them may leave this module, only the program name or the URL origin does.
-use super::connection::OpenCodeConnection;
+use super::connection::{OpenCodeConnection, OpenCodeResponse};
 use crate::{
     adapters::ahap_contract::Extension,
     domain::extensions::{ExtensionKind, ExtensionScope},
@@ -11,6 +11,9 @@ use crate::{
 use reqwest::{Method, StatusCode, Url};
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
+
+mod skill_permissions;
+use skill_permissions::SkillPermissions;
 
 const TEXT_LIMIT: usize = 300;
 /// A location that was just opened answers with incomplete lists first.
@@ -58,7 +61,10 @@ pub(super) fn scope(path: &str, place: &Place) -> ExtensionScope {
     let personal = place.home.is_some_and(|home| {
         within(home, base) || within(base, &format!("{}/.config", home.trim_end_matches('/')))
     });
-    if base.is_empty() || personal || !(within(place.directory, base) || within(base, place.directory)) {
+    if base.is_empty()
+        || personal
+        || !(within(place.directory, base) || within(base, place.directory))
+    {
         ExtensionScope::Global
     } else {
         ExtensionScope::Project
@@ -86,7 +92,10 @@ fn public_error(text: &str, server: Option<&Value>) -> String {
         return "details are only in OpenCode: this server is not in its config".to_owned();
     };
     // Arguments may be written as `{env:NAME}` in the config, so cut by position first.
-    let text = match server["command"][0].as_str().filter(|program| !program.is_empty()) {
+    let text = match server["command"][0]
+        .as_str()
+        .filter(|program| !program.is_empty())
+    {
         Some(program) => match text.find(program) {
             Some(at) => format!("{} […]", &text[..at + program.len()]),
             None => text.to_owned(),
@@ -214,7 +223,9 @@ fn mcp_rows(mcp: &Value, config: &Value, place: &Place) -> Vec<Extension> {
             Extension {
                 kind: ExtensionKind::Mcp,
                 name: name.to_owned(),
-                scope: row.as_ref().map_or(ExtensionScope::Runtime, |row| row.scope),
+                scope: row
+                    .as_ref()
+                    .map_or(ExtensionScope::Runtime, |row| row.scope),
                 status: status
                     .and_then(|status| status["status"].as_str())
                     .unwrap_or(if server.is_some_and(disabled) {
@@ -242,7 +253,7 @@ fn mcp_rows(mcp: &Value, config: &Value, place: &Place) -> Vec<Extension> {
         .collect()
 }
 
-fn skill_rows(skills: &Value, place: &Place) -> Vec<Extension> {
+fn skill_rows(skills: &Value, place: &Place, permissions: &SkillPermissions) -> Vec<Extension> {
     let rows = skills["data"].as_array().into_iter().flatten();
     rows.filter_map(|row| {
         let name = row["id"].as_str().or_else(|| row["name"].as_str())?;
@@ -255,7 +266,12 @@ fn skill_rows(skills: &Value, place: &Place) -> Vec<Extension> {
                 Some(_) => ExtensionScope::Builtin,
                 None => ExtensionScope::Runtime,
             },
-            status: "loaded".to_owned(),
+            status: if permissions.denies(name) {
+                "disabled"
+            } else {
+                "loaded"
+            }
+            .to_owned(),
             error: None,
             transport: None,
             target: None,
@@ -266,11 +282,51 @@ fn skill_rows(skills: &Value, place: &Place) -> Vec<Extension> {
     .collect()
 }
 
+pub(super) struct Config {
+    pub(super) value: Value,
+    permissions: SkillPermissions,
+}
+
+impl Config {
+    pub(super) fn skill_disabled(&self, name: &str) -> bool {
+        self.permissions.denies(name)
+    }
+}
+
+pub(super) async fn get_config(
+    peer: &OpenCodeConnection,
+    project: Option<&str>,
+) -> Result<Config, ExtensionReadError> {
+    let bytes = get_response(peer, "/api/config", project)
+        .await?
+        .bytes()
+        .await
+        .map_err(|_| ExtensionReadError::Unavailable)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| ExtensionReadError::Unavailable)?;
+    let value = serde_json::from_str(text).map_err(|_| ExtensionReadError::Unavailable)?;
+    Ok(Config {
+        value,
+        permissions: SkillPermissions::from_json(text)?,
+    })
+}
+
 pub(super) async fn get(
     peer: &OpenCodeConnection,
     path: &str,
     project: Option<&str>,
 ) -> Result<Value, ExtensionReadError> {
+    get_response(peer, path, project)
+        .await?
+        .json()
+        .await
+        .map_err(|_| ExtensionReadError::Unavailable)
+}
+
+async fn get_response(
+    peer: &OpenCodeConnection,
+    path: &str,
+    project: Option<&str>,
+) -> Result<OpenCodeResponse, ExtensionReadError> {
     let mut query = Url::parse("http://localhost").expect("constant URL");
     if let Some(project) = project {
         query
@@ -288,10 +344,7 @@ pub(super) async fn get(
         .await
         .map_err(|_| ExtensionReadError::Unavailable)?;
     match response.status() {
-        status if status.is_success() => response
-            .json()
-            .await
-            .map_err(|_| ExtensionReadError::Unavailable),
+        status if status.is_success() => Ok(response),
         StatusCode::NOT_FOUND if project.is_some() => {
             let body: Value = response.json().await.unwrap_or_default();
             Err(if body["_tag"] == "LocationNotFoundError" {
@@ -321,7 +374,12 @@ fn settled(previous: &Snapshot, now: &Snapshot, config: &Value, project: Option<
             .is_none_or(|mcp| !unsettled(mcp, config, &place(mcp, config, project)))
 }
 
-fn rows(now: &Snapshot, config: &Value, project: Option<&str>) -> Vec<Extension> {
+fn rows(
+    now: &Snapshot,
+    config: &Value,
+    permissions: &SkillPermissions,
+    project: Option<&str>,
+) -> Vec<Extension> {
     let servers = now
         .mcp
         .iter()
@@ -329,12 +387,25 @@ fn rows(now: &Snapshot, config: &Value, project: Option<&str>) -> Vec<Extension>
     let skills = now
         .skills
         .iter()
-        .flat_map(|skills| skill_rows(skills, &place(skills, config, project)));
+        .flat_map(|skills| skill_rows(skills, &place(skills, config, project), permissions));
     // Without a project the listing covers what every project gets.
     servers
         .chain(skills)
         .filter(|row| project.is_some() || row.scope != ExtensionScope::Project)
         .collect()
+}
+
+/// Read the installed names once for a switch, using its initial config snapshot.
+pub(super) async fn skill_inventory(
+    peer: &OpenCodeConnection,
+    config: &Config,
+    project: Option<&str>,
+) -> Result<Vec<Extension>, ExtensionReadError> {
+    let now = Snapshot {
+        mcp: None,
+        skills: Some(get(peer, "/api/skill", project).await?),
+    };
+    Ok(rows(&now, &config.value, &config.permissions, project))
 }
 
 /// Reads OpenCode's own view. Asking for a project opens it in OpenCode, exactly as
@@ -350,7 +421,7 @@ pub async fn list(
     let mut previous = Snapshot::default();
     let mut read = 1;
     loop {
-        let config = get(peer, "/api/config", project).await?;
+        let config = get_config(peer, project).await?;
         let mut now = Snapshot::default();
         if kinds.contains(&ExtensionKind::Mcp) {
             now.mcp = Some(get(peer, "/api/mcp", project).await?);
@@ -358,8 +429,8 @@ pub async fn list(
         if kinds.contains(&ExtensionKind::Skill) {
             now.skills = Some(get(peer, "/api/skill", project).await?);
         }
-        if read == SETTLE_READS || settled(&previous, &now, &config, project) {
-            return Ok(rows(&now, &config, project));
+        if read == SETTLE_READS || settled(&previous, &now, &config.value, project) {
+            return Ok(rows(&now, &config.value, &config.permissions, project));
         }
         previous = now;
         read += 1;
@@ -367,7 +438,11 @@ pub async fn list(
     }
 }
 
-pub(super) fn place<'a>(answer: &'a Value, config: &'a Value, project: Option<&'a str>) -> Place<'a> {
+pub(super) fn place<'a>(
+    answer: &'a Value,
+    config: &'a Value,
+    project: Option<&'a str>,
+) -> Place<'a> {
     Place {
         directory: project
             .or_else(|| answer["location"]["directory"].as_str())

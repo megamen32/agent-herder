@@ -242,3 +242,19 @@ test("the plan is shown as soon as the list is read, before the slow runs", asyn
   await going;
   assert.deepEqual(seen, ["list", "show", "runs", "show"]);
 });
+
+test("blocked handoff tells the owner who handles it, not machine names or raw notes", () => {
+  const blocked = (id, kind, more) => task(id, { state: "blocked", blockedHandler: { kind, name: "internal-session-id" },
+    title: "Проверить поиск", note: "session_not_found", ...more });
+  const seen = page.view([
+    blocked("f", "follower"), blocked("p", "planner", { level: "direction" }),
+    blocked("c", "coordinator", { needsOwner: true, question: { text: "Не хватает вариантов?" } }),
+    blocked("o", "owner", { needsOwner: true, question: { text: "Продолжать перенос?", options: ["Продолжить", "Отложить"] } }),
+  ], [], [], [], now, "t");
+  assert.deepEqual(seen.asks.map(r => [r.question, r.options]), [["Продолжать перенос?", ["Продолжить", "Отложить"]]]);
+  assert.deepEqual(seen.stuck.map(r => [r.why, r.note, r.plain]), [
+    ["Разбирает агент, который следит за делом. С вас ничего не нужно.", "", true],
+    ["Разбирает планировщик направления. С вас ничего не нужно.", "", true],
+    ["Разбирает координатор проекта. С вас ничего не нужно.", "", true],
+  ]);
+});
