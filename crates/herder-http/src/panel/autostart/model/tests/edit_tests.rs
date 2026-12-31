@@ -121,7 +121,7 @@ fn set_harness_fallback_inherits_existing_then_global() {
     );
 }
 #[test]
-fn set_harness_rejects_codex_fallback_and_unknown_harness() {
+fn set_harness_rejects_thread_binding_fallback_and_invalid_harness() {
     let change = Change {
         wait: Some(Some(true)),
         fallback: Some(true),
@@ -132,7 +132,7 @@ fn set_harness_rejects_codex_fallback_and_unknown_harness() {
         Err(invalid(CODEX_ORIGINAL_ONLY))
     );
     assert_eq!(
-        set_harness(file(), "nope", &Change::default(), NOW),
+        set_harness(file(), "invalid/path", &Change::default(), NOW),
         Err(invalid(UNSUPPORTED_HARNESS))
     );
 }

@@ -505,7 +505,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             let accepts_opencode_caller = allowed
                 && request.headers().contains_key("x-opencode-session")
                 && live.as_ref().map_or_else(
-                    || owner.kind == "opencode",
+                    || herder::adapters::profiles::profile(&owner.kind).http_binding,
                     |owners| owners.any_caller_owner(|kind, node, principal| {
                         has_local_opencode_caller(&owner, kind, node, principal)
                     }),
@@ -527,7 +527,7 @@ async fn serve_http<S: ServerHandler + 'static>(
                             herder::mcp::transport::OpenCodeCallerSession(
                                 herder::mcp::catalog::DeliveryPeer {
                                     host_id: caller_node.clone(),
-                                    harness: "opencode".into(),
+                                    harness: herder::adapters::profiles::HTTP_OWNER.into(),
                                     native_session_id: session,
                                 },
                             ),

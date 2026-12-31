@@ -3,6 +3,9 @@
 //! TCP listener, and a fake owner that gives sessions, questions and takes a
 //! delivered message. The question inbox and the session listing are the
 //! fake harness's rows, fed to the same `look` the loop calls.
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "codex";
+
 use super::*;
 use crate::panel::owner_notices::{routes::{routes, Notified}, Notices};
 use herder::application::owner_notices::model::UNKNOWN_MARK;
@@ -35,7 +38,7 @@ impl ApplicationPort for Owner {
             match request {
                 catalog::Request::Session(catalog::Session::Resolve { native_session_id, .. }) => {
                     Some(CallToolResult::structured(json!({"session_ref":"session:f","complete":true,"owner":{
-                        "instance_ref":"fixture-instance","node_ref":"h","harness":"codex","native_session_id":native_session_id}})))
+                        "instance_ref":"fixture-instance","node_ref":"h","harness":FIXTURE_HARNESS,"native_session_id":native_session_id}})))
                 }
                 catalog::Request::Deliver(request) => {
                     self.delivered.lock().unwrap().push(format!("{request:?}"));
@@ -63,12 +66,12 @@ fn device(endpoint: &str) -> Subscription {
 }
 
 fn session(id: &str, status: &str, by: &str, at: i64) -> Value {
-    json!({"id":id,"hostId":"h","harness":"codex","status":status,"title":"Release review","cwd":"/w/agent-herder",
+    json!({"id":id,"hostId":"h","harness":FIXTURE_HARNESS,"status":status,"title":"Release review","cwd":"/w/agent-herder",
         "lastActivity":at*1000,"lastMessage":format!("Done {id}."),"startedBy":{"by":by,"reason":"x"}})
 }
 fn question(id: &str, native: &str) -> Value {
-    json!({"id":id,"origin":SOURCE,"source":"codex","kind":"user","status":"pending","read_only":false,"title":"Release?",
-        "asked_at":chrono::DateTime::from_timestamp(t() + 10, 0).unwrap().to_rfc3339(),"session":{"hostId":"h","harness":"codex","nativeSessionId":native},
+    json!({"id":id,"origin":SOURCE,"source":FIXTURE_HARNESS,"kind":"user","status":"pending","read_only":false,"title":"Release?",
+        "asked_at":chrono::DateTime::from_timestamp(t() + 10, 0).unwrap().to_rfc3339(),"session":{"hostId":"h","harness":FIXTURE_HARNESS,"nativeSessionId":native},
         "fields":[{"id":"answer","question":"Ship it?","options":[{"label":"Yes"},{"label":"No"}],"multi":false,"allow_free_text":false}]})
 }
 
@@ -137,8 +140,8 @@ async fn notice_server(dir: &std::path::Path, owner: Arc<Owner>, notices: Arc<No
     let authority = Arc::new(ScopedAuthority::new(dir.join("db"), dir.join("gate"), "fixture".into()).unwrap());
     let server = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("fixture-owner".into()) }), None),
         vec![], authority, owner));
-    let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance", "h", "codex", server.clone())]),
-        server: server.into(), harness: "codex".into(), host: "h".into() };
+    let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance", "h", FIXTURE_HARNESS, server.clone())]),
+        server: server.into(), harness: FIXTURE_HARNESS.into(), host: "h".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = routes(Notified { panel, notices: Some(notices) });
@@ -194,7 +197,7 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     assert!(log.iter().all(|l| l.1 != "codex:q-unknown-2"), "silenced for good: {log:?}");
 
     // The other thread offers ways to continue; then the quiet minutes pass.
-    let extra = json!({"hostId":"h","harness":"codex","sessionId":"f","summary":"PR merged, release next.",
+    let extra = json!({"hostId":"h","harness":FIXTURE_HARNESS,"sessionId":"f","summary":"PR merged, release next.",
         "options":[{"label":"Выпустить","text":"Release it now."},{"label":"Подождать","text":"Wait for CI."}]});
     assert!(post("/api/owner-notices/extra", extra).await.unwrap().status().is_success());
     world.tick(&inbox, &sessions, t() + 20 + 180).await;
@@ -214,7 +217,7 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     assert!(shown["questions"].as_array().unwrap().iter().any(|q| q["id"] == "codex:q-agent"), "{shown}");
     let end = shown["finished"].as_array().unwrap().iter().find(|n| n["target"]["sessionId"] == "f").unwrap();
     assert_eq!(end["options"][0]["label"], "Выпустить");
-    assert_eq!(end["target"], json!({"hostId":"h","harness":"codex","sessionId":"f"}));
+    assert_eq!(end["target"], json!({"hostId":"h","harness":FIXTURE_HARNESS,"sessionId":"f"}));
     assert_eq!(end["project"], "agent-herder");
     let end_id = end["id"].as_str().unwrap().to_owned();
     // A chosen option reaches the session once, even pressed twice.

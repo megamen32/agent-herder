@@ -1,7 +1,7 @@
 use super::*;
 use crate::panel::Source;
 use futures_util::{StreamExt, stream};
-use herder::adapters::opencode::read::OpenCodeSessionReader;
+use herder::adapters::{opencode::read::OpenCodeSessionReader, profiles::HTTP_OWNER};
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -67,7 +67,7 @@ fn card(source: &Source, form: &Value, title: &str) -> Option<Value> {
     let key = digest(json!([session, form["id"]]));
     let scope = digest(json!([source.host, source.instance]));
     Some(
-        json!({"id":format!("opencode:{scope}:{key}"),"source":"opencode","status":"pending","kind":"user","read_only":false,
+        json!({"id":format!("opencode:{scope}:{key}"),"source":HTTP_OWNER,"_route":"native_form","status":"pending","kind":"user","read_only":false,
         "session":{"hostId":source.host,"harness":source.harness,"nativeSessionId":session},"title":title,"fields":fields,
         "_instance":source.instance,"_form":form["id"],"_key":key}),
     )

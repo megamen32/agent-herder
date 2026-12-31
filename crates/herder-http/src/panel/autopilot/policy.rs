@@ -13,6 +13,22 @@ const MAX_DELAY_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const MAX_TEXT: usize = 512;
 static NULL: Value = Value::Null;
 
+/// Compatibility settings for v1 files that did not carry an ingress mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ScopeBinding {
+    pub harness: String,
+    pub ingress: String,
+}
+
+impl ScopeBinding {
+    pub(super) fn from_settings(harness: Option<&str>, ingress: Option<&str>) -> Self {
+        Self {
+            harness: harness.filter(|id| is_harness(id)).unwrap_or(LEGACY_OWNER).into(),
+            ingress: ingress.filter(|id| is_harness(id)).unwrap_or(INGRESS_ID).into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Persisted {
     pub revision: String,
@@ -43,6 +59,7 @@ pub(super) struct Effective {
     pub coverage: &'static str,
     pub error: Option<String>,
     pub legacy: Option<Legacy>,
+    pub binding: ScopeBinding,
 }
 
 /// The decision for a `PUT /api/autopilot/policy` body.
@@ -67,7 +84,7 @@ pub(super) fn default_policy() -> Value {
 }
 
 /// Strictly validate policy JSON and canonicalize it (stable allowlist order, deduplicated harnesses).
-pub(super) fn normalize(value: &Value) -> Result<Value, String> {
+pub(super) fn normalize(value: &Value, binding: &ScopeBinding) -> Result<Value, String> {
     let object = object_of(value, "policy")?;
     exact_keys(
         object,
@@ -86,8 +103,8 @@ pub(super) fn normalize(value: &Value) -> Result<Value, String> {
     Ok(json!({
         "schemaVersion": 1,
         "enabled": enabled,
-        "harnesses": harnesses(object.get("harnesses"))?,
-        "scope": scope(field(object, "scope"))?,
+        "harnesses": harnesses(object.get("harnesses"), binding)?,
+        "scope": scope(field(object, "scope"), binding)?,
         "maxContinuationsPerSession": max,
         "timeout": timeout(field(object, "timeout"))?,
         "card": card(field(object, "card"))?,
@@ -96,7 +113,7 @@ pub(super) fn normalize(value: &Value) -> Result<Value, String> {
 }
 
 /// Parse the whole policy file: the envelope, its revision and timestamp, and the policy inside.
-pub(super) fn parse_document(document: &Value) -> Result<Persisted, String> {
+pub(super) fn parse_document(document: &Value, binding: &ScopeBinding) -> Result<Persisted, String> {
     let object = object_of(document, "policy file")?;
     exact_keys(object, &["schemaVersion", "revision", "updatedAt", "policy"], "policy file")?;
     if field(object, "schemaVersion").as_u64() != Some(1) {
@@ -112,7 +129,7 @@ pub(super) fn parse_document(document: &Value) -> Result<Persisted, String> {
         .ok_or("policy file updatedAt is invalid")?;
     Ok(Persisted {
         revision: revision.to_owned(),
-        policy: normalize(field(object, "policy"))?,
+        policy: normalize(field(object, "policy"), binding)?,
     })
 }
 
@@ -139,7 +156,7 @@ pub(super) fn legacy_from_env(all: Option<&str>, session_ids: Option<&str>) -> O
 
 /// Persisted policy first, then the legacy environment, then the default.
 /// A corrupt file fails closed: the policy is off and the error is shown.
-pub(super) fn resolve(loaded: Loaded, legacy: Option<Legacy>) -> Effective {
+pub(super) fn resolve(loaded: Loaded, legacy: Option<Legacy>, binding: ScopeBinding) -> Effective {
     match (loaded, legacy) {
         (Loaded::Invalid(error), _) => Effective {
             policy: default_policy(),
@@ -148,22 +165,25 @@ pub(super) fn resolve(loaded: Loaded, legacy: Option<Legacy>) -> Effective {
             coverage: "none",
             error: Some(error),
             legacy: None,
+            binding,
         },
         (Loaded::Valid(saved), _) => Effective {
-            coverage: coverage_for(&saved.policy),
+            coverage: coverage_for(&saved.policy, &binding),
             policy: saved.policy,
             source: "persisted",
             revision: saved.revision,
             error: None,
             legacy: None,
+            binding,
         },
         (Loaded::Absent, Some(legacy)) => Effective {
-            policy: legacy_policy(&legacy),
+            policy: legacy_policy(&legacy, &binding),
             source: "legacy",
             revision: "legacy".into(),
             coverage: if legacy.all_ingress { "codex-ingress" } else { "codex-selected-sessions" },
             error: None,
             legacy: Some(legacy),
+            binding,
         },
         (Loaded::Absent, None) => Effective {
             policy: default_policy(),
@@ -172,13 +192,14 @@ pub(super) fn resolve(loaded: Loaded, legacy: Option<Legacy>) -> Effective {
             coverage: "none",
             error: None,
             legacy: None,
+            binding,
         },
     }
 }
 
 /// The body of `PUT /api/autopilot/policy` against what the file holds now.
 /// Compare-and-swap: the expected revision must match the stored one, and an unreadable file never matches.
-pub(super) fn decide_put(body: &Value, loaded: &Loaded, updated_at: &str, revision: &str) -> Put {
+pub(super) fn decide_put(body: &Value, loaded: &Loaded, updated_at: &str, revision: &str, binding: &ScopeBinding) -> Put {
     let required = "policy and expectedRevision are required";
     let Some(object) = body.as_object() else {
         return Put::Invalid(required.into());
@@ -191,7 +212,7 @@ pub(super) fn decide_put(body: &Value, loaded: &Loaded, updated_at: &str, revisi
     let Some(raw) = object.get("policy") else {
         return Put::Invalid(required.into());
     };
-    let policy = match normalize(raw) {
+    let policy = match normalize(raw, binding) {
         Ok(policy) => policy,
         Err(message) => return Put::Invalid(message),
     };
@@ -236,7 +257,7 @@ pub(super) fn harness_names(policy: &Value) -> Vec<&str> {
 /// scoped to its original owner only; explicit stop-hook selectors also bind cwd.
 pub(super) fn allows(effective: &Effective, harness: &str, session_id: &str, cwd: &str) -> bool {
     if effective.source == "legacy" {
-        return harness == LEGACY_OWNER && effective.legacy.as_ref().is_some_and(|legacy| {
+        return harness == effective.binding.harness && effective.legacy.as_ref().is_some_and(|legacy| {
             legacy.all_ingress || legacy.session_ids.iter().any(|id| id == session_id)
         });
     }
@@ -258,14 +279,14 @@ pub(super) fn allows(effective: &Effective, harness: &str, session_id: &str, cwd
         }
     }
     // Other adapters retain their harness switch unless the owner explicitly scoped it.
-    !scoped && harness != LEGACY_OWNER
+    !scoped && harness != effective.binding.harness
 }
 
-pub(super) fn coverage_for(policy: &Value) -> &'static str {
+pub(super) fn coverage_for(policy: &Value, binding: &ScopeBinding) -> &'static str {
     let harnesses = harness_names(policy);
     if !enabled(policy) || harnesses.is_empty() {
         "none"
-    } else if harnesses.iter().any(|h| *h != LEGACY_OWNER) {
+    } else if harnesses.iter().any(|h| *h != binding.harness) {
         "enabled-harnesses"
     } else if policy["scope"]["mode"].as_str() == Some("all_ingress") {
         "codex-ingress"
@@ -274,27 +295,27 @@ pub(super) fn coverage_for(policy: &Value) -> &'static str {
     }
 }
 
-fn legacy_policy(legacy: &Legacy) -> Value {
+fn legacy_policy(legacy: &Legacy, binding: &ScopeBinding) -> Value {
     let mut policy = default_policy();
     policy["enabled"] = json!(true);
-    policy["harnesses"] = json!([LEGACY_OWNER]);
+    policy["harnesses"] = json!([binding.harness]);
     policy["scope"] = if legacy.all_ingress {
         json!({"mode": "all_ingress"})
     } else {
         let selectors: Vec<Value> = legacy
             .session_ids
             .iter()
-            .map(|id| json!({"harness": LEGACY_OWNER, "sessionId": id, "conversationId": id, "cwd": "/", "ingressId": INGRESS_ID}))
+            .map(|id| json!({"harness": binding.harness, "sessionId": id, "conversationId": id, "cwd": "/", "ingressId": binding.ingress}))
             .collect();
         json!({"mode": "allowlist", "selectors": selectors})
     };
     policy
 }
 
-fn harnesses(value: Option<&Value>) -> Result<Vec<&str>, String> {
+fn harnesses<'a>(value: Option<&'a Value>, binding: &'a ScopeBinding) -> Result<Vec<&'a str>, String> {
     let Some(value) = value else {
         // Policies written before the multi-harness UI were Codex-only.
-        return Ok(vec![LEGACY_OWNER]);
+        return Ok(vec![binding.harness.as_str()]);
     };
     let rows = value.as_array().ok_or("policy.harnesses must be an array")?;
     let mut chosen = Vec::new();
@@ -310,7 +331,7 @@ fn harnesses(value: Option<&Value>) -> Result<Vec<&str>, String> {
     Ok(chosen)
 }
 
-fn scope(value: &Value) -> Result<Value, String> {
+fn scope(value: &Value, binding: &ScopeBinding) -> Result<Value, String> {
     let object = object_of(value, "policy.scope")?;
     if field(object, "mode").as_str() == Some("all_ingress") {
         exact_keys(object, &["mode"], "policy.scope")?;
@@ -325,18 +346,18 @@ fn scope(value: &Value) -> Result<Value, String> {
         .ok_or("policy.scope must be all_ingress or allowlist")?;
     let mut unique = BTreeMap::new();
     for row in rows {
-        let selector = selector(row)?;
+        let selector = selector(row, binding)?;
         unique.insert(selector_key(&selector), selector);
     }
     Ok(json!({"mode": "allowlist", "selectors": unique.into_values().collect::<Vec<_>>()}))
 }
 
-fn selector(value: &Value) -> Result<Value, String> {
+fn selector(value: &Value, binding: &ScopeBinding) -> Result<Value, String> {
     let object = object_of(value, "selector")?;
     exact_keys(object, &["harness", "sessionId", "conversationId", "cwd", "ingressId"], "selector")?;
     let harness = field(object, "harness").as_str().filter(|id| is_harness(id)).ok_or("invalid selector harness")?;
     let ingress = text(field(object, "ingressId"), "selector.ingressId")?;
-    if harness == LEGACY_OWNER && ingress != INGRESS_ID {
+    if harness == binding.harness && ingress != binding.ingress {
         return Err("selector must use the installed stop ingress".into());
     }
     let session_id = text(field(object, "sessionId"), "selector.sessionId")?;

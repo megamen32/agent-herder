@@ -122,7 +122,7 @@ fn with_accounts(rows: &mut [Value], known: &[(String, i64)], names: &Names) {
     for row in rows {
         let Some(name) = row["instanceId"].as_str().and_then(|i| of_instance(i, known)) else { continue };
         // The names in the proxy's settings are those of GPT accounts.
-        let whose = identify(names, "codex", &Value::Null, Some(name));
+        let whose = identify(names, herder::adapters::profiles::THREAD_OWNER, &Value::Null, Some(name));
         row["account"] = json!(whose.name());
         row["accountId"] = json!(whose.id);
     }

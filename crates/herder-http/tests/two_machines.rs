@@ -225,6 +225,60 @@ async fn linked_pair_with(prepare: impl Fn(&Machine)) -> (Machine, Machine) {
     (a, b)
 }
 
+/// The fixture's adapter is not in the host's built-in adapter table. It
+/// negotiates its own methods over stdio; no fake HTTP peer supplies metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrecognised_ahap_adapter_starts_lists_and_replies_over_http() {
+    const KIND: &str = "fixture-fresh-adapter";
+    let mut machine = Machine::new("machine-external");
+    let script_path = machine.path("adapter.py");
+    let script = fs::read_to_string(&script_path).unwrap().replace("chatgpt", KIND);
+    fs::write(&script_path, script).unwrap();
+    let owner_path = machine.path("owner.json");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&owner_path).unwrap()).unwrap();
+    profile["owner"]["kind"] = json!(KIND);
+    profile["owner"]["ahap_env"] = json!({});
+    fs::write(owner_path, profile.to_string()).unwrap();
+    machine.start(&sso().await, &"a".repeat(64), &[]);
+
+    let (status, page) = machine.get("/api/fleet/hosts").await;
+    assert_eq!(status, 200, "{page}");
+    let host = page["hosts"].as_array().unwrap().iter()
+        .find(|row| row["hostId"] == machine.name).unwrap_or_else(|| panic!("{page}"));
+    assert!(host["createHarnesses"].as_array().unwrap().contains(&json!(KIND)), "{page}");
+    let (status, created) = machine.post("/api/fleet/create", json!({
+        "hostId": machine.name, "harness": KIND, "cwd": machine.root.path(),
+        "name": "external chat", "inputId": "fixture-create"
+    })).await;
+    assert_eq!(status, 201, "{created}");
+    let id = created["address"]["nativeSessionId"].as_str().unwrap();
+    assert_eq!(id, "machine-external-session");
+
+    let target = format!("/api/fleet/control?hostId={}&harness={KIND}&sessionId={id}", machine.name);
+    let (status, sent) = machine.post(&target, json!({
+        "operation": "message", "mode": "queue", "inputId": "fixture-message",
+        "message": "hello over HTTP"
+    })).await;
+    assert_eq!(status, 200, "{sent}");
+    let started = Instant::now();
+    loop {
+        let (_, detail) = machine.get(&format!("{target}&operation=details")).await;
+        if detail["messages"].as_array().is_some_and(|rows| rows.iter().any(|row|
+            row["role"] == "assistant" && row["text"] == "Fixture reply to hello over HTTP"))
+        {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{detail}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (_, inventory) = machine.get("/api/fleet/inventory?limit=100").await;
+    assert!(inventory["pages"].as_array().unwrap().iter().any(|page|
+        page["sessions"].as_array().is_some_and(|rows| rows.iter().any(|row|
+            row["address"]["harness"] == KIND && row["address"]["nativeSessionId"] == id
+        ))
+    ), "{inventory}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosts_are_ready_and_sessions_from_both_local_instances_are_openable() {
     let (a, b) = linked_pair().await;

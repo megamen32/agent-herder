@@ -29,6 +29,11 @@ struct Profile {
     ts: Value,
     rust: Value,
     adapter_backend: Option<Backend>,
+    // Writes require the native receipt contract verified for this backend.
+    #[serde(default)]
+    native_receipt_backends: Vec<Backend>,
+    // A runtime binding may use another terminal status for an idle fixture.
+    idle_status: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
@@ -52,30 +57,18 @@ fn invalid() -> Error {
     Error::other("inactive or inconsistent profile")
 }
 
-fn supported(harness: &str, production: bool) -> bool {
-    harness == "opencode"
-        || production
-            && matches!(
-                harness,
-                "codex" | "zcode" | "claude" | "acp" | "hermes" | "qoder" | "minimax-code"
-            )
-}
-fn methods(harness: &str, b: Backend) -> &'static [&'static str] {
-    // Only the OpenCode pair has a verified native input receipt contract.
-    if harness != "opencode" && (harness != "minimax-code" || b == Backend::Rust) {
-        &["getSession"]
-    } else {
+fn required_methods(native_receipt: bool) -> &'static [&'static str] {
+    if native_receipt {
         &["getSession", "getSessionMessages", "sendMessage"]
+    } else {
+        &["getSession"]
     }
 }
+
 #[test]
-fn explicit_mode_only_and_no_minimax_control() {
-    assert!(supported("opencode", false));
-    assert!(!supported("codex", false));
-    assert!(supported("codex", true));
-    assert!(!supported("chatgpt", true));
-    assert!(!methods("minimax-code", Backend::Rust).contains(&"sendMessage"));
-    assert!(methods("minimax-code", Backend::Ts).contains(&"sendMessage"));
+fn send_requires_an_explicit_native_receipt_contract() {
+    assert!(!required_methods(false).contains(&"sendMessage"));
+    assert!(required_methods(true).contains(&"sendMessage"));
 }
 fn rpc(c: &Connected, method: &str, params: Value) -> io::Result<Value> {
     c.call(method, params)
@@ -85,8 +78,7 @@ fn idle(v: &Value, p: &Profile) -> bool {
     v["id"] == p.session
         && v["hostId"] == p.host
         && v["harness"] == p.harness
-        && (v["status"] == "idle"
-            || (p.harness == "claude" && p.host == "claude-web" && v["status"] == "stopped"))
+        && (v["status"] == "idle" || p.idle_status.as_deref().is_some_and(|s| v["status"] == s))
         && v["needsPermission"] == false
 }
 fn accepted(v: &Value, id: &str, input: &str) -> bool {
@@ -160,7 +152,7 @@ impl Owner {
             .map_err(Error::other)?
             .candidate(&p.harness, &p.instance, b, &p.state)
             .map_err(|_| invalid())?;
-        let required = methods(&p.harness, b);
+        let required = required_methods(p.native_receipt_backends.contains(&b));
         if self.client.is_some() {
             if self.j.owner == b {
                 return self.read();
@@ -213,7 +205,7 @@ impl Owner {
     fn send(&mut self, input: String, message: String) -> io::Result<Value> {
         let c = self.current()?;
         if message.trim().is_empty()
-            || !methods(&self.p.harness, self.j.owner).contains(&"sendMessage")
+            || !self.p.native_receipt_backends.contains(&self.j.owner)
         {
             return Err(invalid());
         }
@@ -326,7 +318,7 @@ pub async fn serve(path: &Path, production: bool) -> io::Result<()> {
         return Err(invalid());
     }
     let p: Profile = serde_json::from_reader(profile)?;
-    if !supported(&p.harness, production) || !p.state.is_absolute() || p.session.trim().is_empty() {
+    if !herder::domain::adapter::valid_harness_id(&p.harness) || !p.state.is_absolute() || p.session.trim().is_empty() {
         return Err(invalid());
     }
     if production
@@ -342,6 +334,9 @@ pub async fn serve(path: &Path, production: bool) -> io::Result<()> {
                 .candidate(&p.harness, &p.instance, backend, &p.state)
                 .map_err(|_| invalid())?;
         }
+    }
+    if p.native_receipt_backends.is_empty() {
+        herder::qlog!("herder-http: isolated profile uses a read-only handoff; set native_receipt_backends to opt in to a verified write contract");
     }
     let store = Store::new(&p.state, &p.host, &p.instance)?;
     let mut j = store.load()?;
@@ -372,7 +367,7 @@ pub async fn serve(path: &Path, production: bool) -> io::Result<()> {
         stop: Some(tx),
     };
     let access = owner.p.state.join("profile-access.json");
-    if let Err(e) = owner.switch(owner.p.adapter_backend.unwrap_or_else(|| Backend::default_for(&owner.p.harness))) {
+    if let Err(e) = owner.switch(owner.p.adapter_backend.unwrap_or(Backend::Rust)) {
         if production {
             std::fs::remove_file(&access)?;
         }

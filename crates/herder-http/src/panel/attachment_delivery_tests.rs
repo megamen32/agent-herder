@@ -1,4 +1,7 @@
 //! Invalid attachment intent is refused before I/O; valid uploads are bound to the selected owner.
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "chatgpt";
+
 use super::*;
 use herder::{
     application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
@@ -384,7 +387,7 @@ impl ApplicationPort for SessionAttachmentOwner {
             };
             let result = match request {
                 catalog::Request::Session(catalog::Session::Resolve { harness, native_session_id, node_ref }) => {
-                    assert_eq!((harness.as_str(), node_ref.as_deref()), ("chatgpt", Some("fixture-host")));
+                    assert_eq!((harness.as_str(), node_ref.as_deref()), (FIXTURE_HARNESS, Some("fixture-host")));
                     assert!(chats.contains(&native_session_id.as_str()));
                     json!({"session_ref":native_session_id,"owner":{"node_ref":"fixture-host","instance_ref":"fixture-instance","harness":harness,"native_session_id":native_session_id}})
                 }
@@ -419,7 +422,7 @@ impl ApplicationPort for SessionAttachmentOwner {
                 catalog::Request::Discover(catalog::Discover::Instances { node_ref }) => {
                     assert_eq!(node_ref.as_deref(), Some("fixture-host"));
                     // Native ChatGPT does not declare global image/file input.
-                    json!({"instances":[{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":"chatgpt","availability":"available","capabilities":{"controlCapabilities":{"sessionAttachmentDeliveryV1":true},"browserFeatures":{"attachments":true}}}]})
+                    json!({"instances":[{"instance_ref":"fixture-instance","node_ref":"fixture-host","harness":FIXTURE_HARNESS,"availability":"available","capabilities":{"controlCapabilities":{"sessionAttachmentDeliveryV1":true},"browserFeatures":{"attachments":true}}}]})
                 }
                 catalog::Request::Deliver(catalog::Deliver::Session { session_ref, request_key, message, attachments, .. }) => {
                     assert_eq!(session_ref, ORDINARY_CHAT);

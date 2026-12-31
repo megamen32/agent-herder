@@ -61,7 +61,7 @@ async fn quota(
             ),
         );
     }
-    if view != "codex" {
+    if view != herder::adapters::profiles::THREAD_OWNER {
         return match tokio::task::spawn_blocking(move || quota_store::read(&home, &view, &query))
             .await
         {
@@ -114,7 +114,7 @@ pub(super) async fn codex_reading(home: &std::path::Path) -> Value {
         .filter(|v| !v.is_empty())
         .is_none()
         .then_some(auth.as_path());
-    model_quotas::read_provider("codex", profile).await
+    model_quotas::read_provider(herder::adapters::profiles::THREAD_OWNER, profile).await
 }
 async fn lease() -> Json<Value> {
     let at: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
@@ -226,18 +226,7 @@ fn lease_actor(v: &Value) -> Option<Value> {
         "agent" => {
             let h = a["harness"].as_str()?;
             let id = text(&a["session_id"], 160)?;
-            if !matches!(
-                h,
-                "codex"
-                    | "claude"
-                    | "opencode"
-                    | "hermes"
-                    | "zcode"
-                    | "fast-agent"
-                    | "qoder"
-                    | "chatgpt"
-                    | "zai"
-            ) || !id
+            if !herder::domain::adapter::valid_harness_id(h) || !id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
             {

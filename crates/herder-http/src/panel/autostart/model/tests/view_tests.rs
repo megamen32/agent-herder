@@ -165,7 +165,7 @@ fn session_view_quota_precedence_and_codex_fallback() {
     assert_eq!(view["fallbackForQuota"], true);
 
     let codex = Target {
-        harness: "codex",
+        harness: "codex".into(),
         session_id: "c1".into(),
         cwd: "/w".into(),
     };

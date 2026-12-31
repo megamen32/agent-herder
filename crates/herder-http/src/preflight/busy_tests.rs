@@ -1,5 +1,8 @@
 //! More local instances than shared node slots: the page still gets every one of them.
 
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "codex";
+
 use super::*;
 use herder::{
     application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
@@ -17,7 +20,7 @@ impl ApplicationPort for Instance {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 json!({"sessions":[],"complete":true,"next_cursor":null})
             } else {
-                json!({"instances":[{"node_ref":"node","instance_ref":self.0,"harness":"codex"}]})
+                json!({"instances":[{"node_ref":"node","instance_ref":self.0,"harness":FIXTURE_HARNESS}]})
             }))
         })
     }
@@ -42,7 +45,7 @@ async fn a_full_node_queues_the_listing_instead_of_dropping_instances() {
             );
             server.set_node_slots(node.clone());
             server.set_node_list_slots(lists.clone());
-            ("node".into(), id, "codex".into(), server)
+            ("node".into(), id, FIXTURE_HARNESS.into(), server)
         })
         .collect();
     let (host, id, harness, main) = readers[0].clone();

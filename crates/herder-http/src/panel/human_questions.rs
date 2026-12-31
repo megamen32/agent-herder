@@ -11,7 +11,10 @@ mod forms;
 mod common;
 pub(crate) mod shared;
 use common::{digest,project};
-use herder::application::scoped_stop::mcp_task_server::QuestionAdapter;
+use herder::{
+    adapters::{claude::HARNESS as CHOICE_SOURCE, profiles::{THREAD_OWNER as TEXT_SOURCE, WEB_HOST}},
+    application::scoped_stop::mcp_task_server::QuestionAdapter,
+};
 pub(crate) use common::answer;
 
 fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
@@ -42,6 +45,18 @@ async fn within<T>(work: impl std::future::Future<Output = T>, limit: std::time:
     tokio::time::timeout(limit, work).await.ok()
 }
 
+fn web_inbox_matches(web_inventory: bool, instance: &str, host: &str, configured: &str) -> bool {
+    web_inventory && (instance == configured || host == configured)
+}
+
+#[test]
+fn web_inbox_needs_both_a_declared_reader_and_the_configured_source() {
+    assert!(web_inbox_matches(true, "selected", "node", "selected"));
+    assert!(web_inbox_matches(true, "instance", "selected", "selected"));
+    assert!(!web_inbox_matches(false, "selected", "node", "selected"));
+    assert!(!web_inbox_matches(true, "other", "node", "selected"));
+}
+
 /// Called only from the owner-authorized HTTP route/notification service.
 /// Read each current owner instance once; no fanout across all its sessions.
 /// Every row carries `origin`: its source key, the same name as in
@@ -60,7 +75,11 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
     }));
     let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
     let goals=async {within(panel.call("goal_list",json!({"brief":false})),limit).await.and_then(Result::ok)};
-    let web_registered=sources.iter().any(|s|s.harness=="claude" && (s.instance=="claude-web" || s.host=="claude-web"));
+    let web_source=std::env::var("AGENT_HERDER_WEB_QUESTION_SOURCE").ok();
+    let web_registered=sources.iter().any(|s|web_inbox_matches(
+        herder::adapters::profiles::profile(&s.harness).web_inventory,
+        &s.instance,&s.host,web_source.as_deref().unwrap_or(WEB_HOST),
+    ));
     let web=async {
         if web_registered {within(herder::adapters::claude::web_questions(),limit).await.unwrap_or((vec![],true))} else {(vec![],false)}
     };
@@ -77,9 +96,13 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
             items.entry(id).or_insert(row);
         }
     };
-    if web_registered {asked.insert("claude-web".into());}
-    if web_failed {failed.insert("claude-web".into());}
-    for row in web_rows {insert(row,"claude-web");}
+    if web_registered {asked.insert(WEB_HOST.into());}
+    if web_failed {failed.insert(WEB_HOST.into());}
+    for mut row in web_rows {
+        // This source is read-only and cannot select a native answer adapter.
+        if let Some(fields)=row.as_object_mut() {fields.remove("_route");}
+        insert(row,WEB_HOST);
+    }
     match workflows {
         Some(value) => {
             if value["runs"].as_array().is_some_and(|rows| rows.len()>=500) { partial=true; }
@@ -120,7 +143,7 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         if said.is_some() {failed.insert(name);}
     }
     for (source,result) in codex {
-        let name=format!("codex:{}:{}",source.host,source.instance);
+        let name=format!("{TEXT_SOURCE}:{}:{}",source.host,source.instance);
         asked.insert(name.clone());
         let (rows,mut said)=why::rows(result.as_ref());
         for row in &rows {
@@ -135,7 +158,7 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
     let mut ambiguous=BTreeSet::new();
     for (source,result) in claude {
         let host=&source.host;
-        let name=format!("claude:{host}:{}",source.instance);
+        let name=format!("{CHOICE_SOURCE}:{host}:{}",source.instance);
         asked.insert(name.clone());
         let (rows,mut said)=why::rows(result.as_ref());
         for row in &rows {
@@ -148,7 +171,7 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         why::note(&name,said.as_deref());
         if said.is_some() {failed.insert(name);}
     }
-    for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item,"claude");}}
+    for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item,CHOICE_SOURCE);}}
     // Dot pickers come from reads herder already made: a local memory, never a
     // request, so nothing here can be slow or fail.
     asked.insert("chatgpt_dot".into());
@@ -222,11 +245,11 @@ fn codex_row(row:&Value,expected_host:&str,harness:&str)->Option<Value> {
     let id=row["id"].as_str().filter(|id|valid_codex_id(id))?;
     let kind=row["kind"].as_str()?;
     let secret=kind=="secret";
-    if !matches!(kind,"user"|"secret") || row["source"]!="codex" || row["status"]!="pending"
+    if !matches!(kind,"user"|"secret") || row["status"]!="pending"
         || row["read_only"].as_bool()!=Some(secret) || row["session"]["harness"]!=harness || row["session"]["hostId"]!=expected_host {return None;}
     let host=row["session"]["hostId"].as_str()?;
     let native=row["session"]["nativeSessionId"].as_str()?;
-    let mut item=json!({"id":id,"kind":kind,"source":"codex","status":"pending","read_only":secret,
+    let mut item=json!({"id":id,"kind":kind,"source":TEXT_SOURCE,"_route":"native_text","status":"pending","read_only":secret,
         "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
     if let Some(title)=row["session"]["title"].as_str() { item["session"]["title"]=json!(title); }
     if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
@@ -284,7 +307,7 @@ fn field_id(value:&str)->bool {
 }
 fn claude_row(row:&Value,expected_host:&str,harness:&str)->Option<Value> {
     let id=row["id"].as_str().filter(|id|valid_claude_id(id))?;
-    if row["source"]!="claude"||row["kind"]!="user"||row["status"]!="pending"||row["read_only"]!=false||
+    if row["kind"]!="user"||row["status"]!="pending"||row["read_only"]!=false||
         row["session"]["harness"]!=harness {return None;}
     let host=row["session"]["hostId"].as_str().filter(|h|*h==expected_host&&bounded(h,512))?;
     let native=row["session"]["nativeSessionId"].as_str().filter(|s|bounded(s,512))?;
@@ -302,7 +325,7 @@ fn claude_row(row:&Value,expected_host:&str,harness:&str)->Option<Value> {
             options.iter().copied().collect::<BTreeSet<_>>().len()!=options.len() {return None;}
         projected.push(json!({"id":fid,"question":question,"options":options,"descriptions":field["descriptions"],"allow_free_text":false,"multi_select":multi}));
     }
-    Some(json!({"id":id,"kind":"user","source":"claude","status":"pending","read_only":false,
+    Some(json!({"id":id,"kind":"user","source":CHOICE_SOURCE,"_route":"native_choice","status":"pending","read_only":false,
         "session":{"hostId":host,"harness":harness,"nativeSessionId":native},"fields":projected}))
 }
 

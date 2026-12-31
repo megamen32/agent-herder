@@ -116,7 +116,7 @@ pub(super) fn restricted_project(cwd: &str) -> bool {
 
 /// The verdict of every asked model id, keyed by id.
 pub(super) fn verdicts(ask: &Ask) -> Value {
-    let restricted = ask.harness == "opencode" && restricted_project(&ask.cwd);
+    let restricted = herder::adapters::profiles::profile(&ask.harness).http_binding && restricted_project(&ask.cwd);
     let entry = if restricted {
         json!({"verdict": "unknown", "reason": "unverified"})
     } else {

@@ -56,12 +56,20 @@ fn now() -> (String, i64) {
     (at, elapsed.as_millis() as i64)
 }
 
+fn scope_binding() -> policy::ScopeBinding {
+    policy::ScopeBinding::from_settings(
+        std::env::var("AGENT_HERDER_AUTOPILOT_POLICY_HARNESS").ok().as_deref(),
+        std::env::var("AGENT_HERDER_AUTOPILOT_POLICY_INGRESS").ok().as_deref(),
+    )
+}
+
 fn effective() -> policy::Effective {
     let legacy = policy::legacy_from_env(
         std::env::var("AGENT_HERDER_AUTOPILOT_ALL_SESSIONS").ok().as_deref(),
         std::env::var("AGENT_HERDER_AUTOPILOT_SESSION_ID").ok().as_deref(),
     );
-    policy::resolve(store::load_policy(&store::policy_path()), legacy)
+    let binding = scope_binding();
+    policy::resolve(store::load_policy(&store::policy_path(), &binding), legacy, binding)
 }
 
 fn sessions_file() -> Result<Value, Error> {
@@ -81,8 +89,9 @@ async fn put_policy(Json(body): Json<Value>) -> Reply {
     let revision = format!("r1-{}", uuid::Uuid::new_v4());
     let path = store::policy_path();
     exclusive(|| -> Reply {
-        let loaded = store::load_policy(&path);
-        match policy::decide_put(&body, &loaded, &at, &revision) {
+        let binding = scope_binding();
+        let loaded = store::load_policy(&path, &binding);
+        match policy::decide_put(&body, &loaded, &at, &revision, &binding) {
             policy::Put::Invalid(message) => Err(bad(&message)),
             policy::Put::Conflict => Err((
                 StatusCode::CONFLICT,

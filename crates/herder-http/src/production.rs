@@ -11,13 +11,8 @@ use serde_json::{Value, json};
 use std::{env, fs, io, path::PathBuf, time::Duration};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn rust_owner(enabled: bool, kind: &str, url: bool, native_codex: bool) -> bool {
-    enabled
-        && match kind {
-            "opencode" => url,
-            "codex" => native_codex,
-            _ => false,
-        }
+fn rust_owner(enabled: bool, http_binding: bool, url: bool, native_thread_binding: bool) -> bool {
+    enabled && (http_binding && url || native_thread_binding)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -29,6 +24,7 @@ struct Binding {
     node: String,
     instance: String,
     kind: String,
+    http_binding: bool,
     store: Store,
     journal: Journal,
 }
@@ -108,15 +104,16 @@ impl Ownership {
         let mut candidates = vec![];
         for opened in profiles.iter_mut() {
             let p = &mut opened.owner;
+            let http_binding = herder::adapters::profiles::profile(&p.kind).http_binding;
             if !rust_owner(
                 enabled,
-                &p.kind,
+                http_binding,
                 p.ahap_base_url.is_some(),
                 p.has_native_codex_binding(),
             ) {
                 continue;
             }
-            let recovery = if p.kind == "opencode" {
+            let recovery = if http_binding {
                 // Select the existing native HTTP binding instead of launching the TS script.
                 p.ahap_script = None;
                 &mut p.opencode_recovery
@@ -149,6 +146,7 @@ impl Ownership {
                 node: p.node.clone(),
                 instance: p.instance.clone(),
                 kind: p.kind.clone(),
+                http_binding,
                 store,
                 journal,
             });
@@ -188,7 +186,7 @@ impl Ownership {
             else {
                 continue;
             };
-            let recovery = if p.kind == "opencode" {
+            let recovery = if binding.http_binding {
                 &mut p.opencode_recovery
             } else {
                 &mut p.codex_recovery
@@ -206,7 +204,7 @@ impl Ownership {
                 *recovery = Some(profile);
                 self.activation = Some(activation.clone());
             }
-            if binding.kind == "opencode" {
+            if binding.http_binding {
                 // Only the already claimed profile carries the exact recovery scope.
                 binding.startup = Some(opened.clone());
             }
@@ -240,7 +238,7 @@ impl Ownership {
             let p = &opened.owner;
             if p.has_native_codex_binding()
                 && let Some(b) = self.bindings.iter().find(|b| {
-                    b.kind == "codex" && b.kind == p.kind && b.node == p.node && b.instance == p.instance
+                    b.kind == p.kind && b.node == p.node && b.instance == p.instance
                 })
             {
                 opened.codex_http_start = Some(b.journal.clone());
@@ -464,7 +462,7 @@ mod tests {
         ] {
             for enabled in [false, true] {
                 assert_eq!(
-                    rust_owner(enabled, kind, url, native_codex),
+                    rust_owner(enabled, herder::adapters::profiles::profile(kind).http_binding, url, native_codex),
                     enabled && expected,
                     "{kind} script={script}"
                 );

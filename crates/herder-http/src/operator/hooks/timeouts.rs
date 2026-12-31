@@ -103,58 +103,58 @@ fn limit(contract: &mut Value, path: &Path) {
         contract["diagnosticCondition"] = json!(condition)
     }
 }
-pub(super) fn contracts(home: &Path) -> Value {
-    let mut list = vec![];
-    for (id, name) in [
-        ("minimax-code", "MiniMax Code"),
-        ("codex", "Codex"),
-        ("claude", "Claude Code"),
-        ("zcode", "ZCode"),
-    ] {
-        let mut files = vec![];
-        match id {
-            "minimax-code" => {
-                files.push(home.join(".minimax/plugins/agent-herder/hooks/hooks.json"))
-            }
-            "codex" => newest(
-                &home.join(".codex/plugins/cache"),
-                "hooks/hooks.json",
-                0,
-                &mut files,
-            ),
-            "claude" => newest(
-                &home.join(".claude/plugins/cache"),
-                "hooks/hooks.json",
-                0,
-                &mut files,
-            ),
-            _ => {}
-        }
-        let file = files
-            .into_iter()
-            .max_by_key(|p| fs::metadata(p).ok().and_then(|m| m.modified().ok()));
-        let mut v = json!({"harness":id,"humanName":name,"found":file.is_some(),"source":id,"rows":[],"limitSeconds":null,"limitReason":"нет данных"});
-        if let Some(path) = file {
-            v["source"] = json!(path);
-            v["rows"] = rows(&path);
-            if id == "minimax-code" {
-                let suffix = "resources/app/node_modules/@mavis/plugin-hooks/src/parser.ts";
-                if let Some(path) = [
-                    Path::new("/opt/minimax-code").join(suffix),
-                    home.join(".minimax/resources/node_modules/@mavis/plugin-hooks/src/parser.ts"),
-                ]
-                .into_iter()
-                .find(|p| p.is_file())
-                {
-                    limit(&mut v, &path)
-                }
-            }
-        } else {
-            v["reason"] = json!(format!(
-                "манифест хуков не найден (искали: {id}) — нет данных"
-            ))
-        }
-        list.push(v)
+struct HookSource<'a> {
+    id: &'a str,
+    label: &'a str,
+    manifest: Option<&'a str>,
+    cache: Option<&'a str>,
+    parser_paths: Vec<PathBuf>,
+}
+
+fn read_contract(home: &Path, source: HookSource<'_>) -> Value {
+    let HookSource {id, label, manifest, cache, parser_paths} = source;
+    let mut files = vec![];
+    if let Some(path) = manifest {
+        files.push(home.join(path));
     }
-    json!(list)
+    if let Some(path) = cache {
+        newest(&home.join(path), "hooks/hooks.json", 0, &mut files);
+    }
+    let file = files
+        .into_iter()
+        .filter(|path| path.is_file())
+        .max_by_key(|p| fs::metadata(p).ok().and_then(|m| m.modified().ok()));
+    let mut v = json!({"harness":id,"humanName":label,"found":file.is_some(),"source":id,"rows":[],"limitSeconds":null,"limitReason":"нет данных"});
+    if let Some(path) = file {
+        v["source"] = json!(path);
+        v["rows"] = rows(&path);
+        if let Some(parser) = parser_paths.iter().find(|p| p.is_file()) {
+            limit(&mut v, parser);
+        }
+    } else {
+        v["reason"] = json!(format!("манифест хуков не найден (искали: {id}) — нет данных"));
+    }
+    v
+}
+
+pub(super) fn contracts(home: &Path) -> Value {
+    use herder::adapters::{claude, profiles::THREAD_OWNER, zcode};
+    let packaged = std::env::var("AGENT_HERDER_PLUGIN_PARSER_HARNESS").ok();
+    let mut sources = vec![
+        HookSource {id:THREAD_OWNER, label:"Codex", manifest:None, cache:Some(".codex/plugins/cache"), parser_paths:vec![]},
+        HookSource {id:claude::HARNESS, label:"Claude Code", manifest:None, cache:Some(".claude/plugins/cache"), parser_paths:vec![]},
+        HookSource {id:zcode::events::HARNESS, label:"ZCode", manifest:None, cache:None, parser_paths:vec![]},
+    ];
+    if let Some(id) = packaged.as_deref().filter(|id| herder::domain::adapter::valid_harness_id(id)) {
+        let suffix = "resources/app/node_modules/@mavis/plugin-hooks/src/parser.ts";
+        sources.insert(0, HookSource {
+            id, label:"MiniMax Code",
+            manifest:Some(".minimax/plugins/agent-herder/hooks/hooks.json"), cache:None,
+            parser_paths:vec![
+                Path::new("/opt/minimax-code").join(suffix),
+                home.join(".minimax/resources/node_modules/@mavis/plugin-hooks/src/parser.ts"),
+            ],
+        });
+    }
+    Value::Array(sources.into_iter().map(|source| read_contract(home, source)).collect())
 }

@@ -243,9 +243,11 @@ async fn detail(
     let param = |k: &str| params.get(k).map(String::as_str).unwrap_or("").trim();
     let host = param("hostId");
     let session = param("sessionId");
+    let harness = param("harness");
+    let queue_kind = format!("Возобновление очереди ({harness})");
     if !host.is_empty() {
         let input = param("inputId");
-        if param("harness") != "zcode" || session.is_empty() || input.is_empty() {
+        if !herder::adapters::profiles::profile(harness).jobs || session.is_empty() || input.is_empty() {
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(
@@ -267,7 +269,7 @@ async fn detail(
         }
         let key = format!(
             "session-queue-resume\0{}",
-            json!([host, "zcode", session, input])
+            json!([host, harness, session, input])
         );
         if id != format!("job_{}", digest(key.as_bytes())) {
             return Err(unavailable(
@@ -282,7 +284,7 @@ async fn detail(
         if let Some(job) = owner_record(response, &id)? {
             if !host.is_empty()
                 && (job["ownerSessionId"] != session
-                    || job["kind"] != "Возобновление очереди (zcode)")
+                    || job["kind"] != queue_kind.as_str())
             {
                 return Err(missing());
             }
@@ -299,7 +301,7 @@ async fn detail(
         .find(|j| j["id"] == id)
         .filter(|j| {
             host.is_empty()
-                || (j["ownerSessionId"] == session && j["kind"] == "Возобновление очереди (zcode)")
+                || (j["ownerSessionId"] == session && j["kind"] == queue_kind.as_str())
         })
         .ok_or_else(|| {
             (

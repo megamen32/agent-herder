@@ -32,7 +32,7 @@ fn models(v: &Value, allowed: Option<&[String]>) -> Option<Value> {
 fn fallback(v: &Value, allowed: Option<&[String]>) -> Option<Value> {
     let mut out = json!({});
     for (k, a) in v.as_object()? {
-        if !matches!(k.as_str(), "zcode" | "opencode") || allowed.is_some_and(|hs| !hs.contains(k))
+        if !valid_harness_id(k) || allowed.is_some_and(|hs| !hs.contains(k))
         {
             return None;
         }
@@ -106,12 +106,17 @@ pub(super) fn policy(v: Value) -> Option<Value> {
         out["fallbackModels"] = fallback(f, None)?;
     }
     if let Some(i) = v.get("incidentExecution") {
-        let profile = json!({"runtime":"opencode","provider":"minimax-coding-plan","model":"MiniMax-M3.1-Flash","reasoning":"default","topic":"health"});
-        for (k, want) in profile.as_object()? {
-            if string(&i[k], 256)? != want.as_str()? {
-                return None;
-            }
+        let runtime = string(&i["runtime"], 128)?;
+        if !valid_harness_id(runtime) || i["topic"] != "health" {
+            return None;
         }
+        let profile = json!({
+            "runtime": runtime,
+            "provider": string(&i["provider"], 256)?,
+            "model": string(&i["model"], 256)?,
+            "reasoning": string(&i["reasoning"], 256)?,
+            "topic": "health",
+        });
         out["incidentExecution"] = profile;
     }
     if let Some(routes) = v.get("projectRoutes") {
@@ -163,8 +168,8 @@ pub(super) fn policy(v: Value) -> Option<Value> {
             if let Some(w) = r.get("nativeWebSearch") {
                 if w != "live"
                     || hs.len() != 1
-                    || hs[0] != "codex"
-                    || route["models"].get("codex").unwrap_or(&global["codex"]) != "gpt-6-luna"
+                    || !herder::adapters::profiles::profile(&hs[0]).thread_binding
+                    || route["models"].get(hs[0].as_str()).unwrap_or(&global[hs[0].as_str()]) != "gpt-6-luna"
                     || !route["aliases"]
                         .as_array()?
                         .iter()

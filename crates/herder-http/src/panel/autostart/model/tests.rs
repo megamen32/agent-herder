@@ -1,4 +1,7 @@
 //! Table-driven tests of the pure settings rules. No I/O, no clock, no environment.
+#[cfg(test)]
+const FIXTURE_HARNESS: &str = "zcode";
+
 use super::*;
 
 const NOW: &str = "2026-12-19T10:00:00.000Z";
@@ -13,7 +16,7 @@ fn file() -> File {
 }
 
 fn session(cwd: &str) -> Target {
-    target("zcode", "s1", cwd).expect("valid target")
+    target(FIXTURE_HARNESS, "s1", cwd).expect("valid target")
 }
 #[test]
 fn normalize_cwd_table() {
@@ -40,11 +43,11 @@ fn query_cwd_defaults_to_root() {
     assert_eq!(query_cwd(Some("/w")), "/w");
 }
 #[test]
-fn known_harness_table() {
+fn harness_ids_are_configuration_data() {
     assert_eq!(known_harness("codex"), Ok("codex"));
     assert_eq!(known_harness("fast-agent"), Ok("fast-agent"));
     assert_eq!(
-        known_harness("browser-chat"),
+        known_harness("invalid/path"),
         Err(invalid(UNSUPPORTED_HARNESS))
     );
 }
