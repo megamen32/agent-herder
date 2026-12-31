@@ -30,7 +30,7 @@ impl OwnerApp {
         use herder::adapters::harness_files::{FileHarness, Harness, capabilities};
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
         let files = FileHarness::codex(self.code_home.clone(), home);
-        extensions::call(identity, request, &self.policy, &capabilities(Harness::Codex), extensions::Source::Files(&files)).await
+        extensions::call(identity, request, &self.policy, &capabilities(Harness::Codex), extensions::Source::Codex(&files, &self.messages)).await
     }
 }
 
@@ -49,7 +49,7 @@ impl ApplicationPort for OwnerApp {
                 });
             }
             if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::HumanRequest)
-                && let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::Get { .. } | catalog::HumanRequest::ListForPanel { .. })) = request
+                && let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::Get { .. } | catalog::HumanRequest::ListForPanel { .. } | catalog::HumanRequest::DeliverKeptForPanel { .. } | catalog::HumanRequest::AnswerForPanel { .. })) = request
             {
                 return Some(
                     super::super::owner_opencode::human_request::call(

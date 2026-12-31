@@ -15,6 +15,7 @@ type Save<'a> = dyn Fn(&str, &str, u64, Option<Vec<Trigger>>) -> io::Result<Work
 
 /// Release workflows compiled into this binary, including recipes embedded in Rust.
 const RELEASE_WORKFLOWS: &[(&str, &str)] = &[
+    ("account-move", include_str!("../../../workflows/account-move.ts")),
     ("bezbrowser-chat", include_str!("../../../workflows/bezbrowser-chat.ts")),
     ("ci-repair", include_str!("../../../workflows/ci-repair.ts")),
     ("daily-check", include_str!("../../../workflows/daily-check.ts")),
@@ -27,6 +28,7 @@ const RELEASE_WORKFLOWS: &[(&str, &str)] = &[
     (super::super::memory_tidy::NAME, super::super::memory_tidy::SOURCE),
     ("merge-green", include_str!("../../../workflows/merge-green.ts")),
     ("nightly-live-path", include_str!("../../../workflows/nightly-live-path.ts")),
+    ("np-repair", include_str!("../../../workflows/np-repair.ts")),
     ("worktree-sweep", include_str!("../../../workflows/worktree-sweep.ts")),
 ];
 

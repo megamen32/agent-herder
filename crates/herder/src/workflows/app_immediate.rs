@@ -167,6 +167,7 @@ impl WorkflowApplication {
                         return Err(refusal);
                     }
                 }
+                let selection = call.args.get("select").filter(|_| dispatched.access == catalog::Access::Read);
                 let fleet_limit = matches!(&dispatched.request, catalog::Request::Session(
                     catalog::Session::Status { include_limit: Some(true), .. }));
                 let reads = FLEET.get().filter(|_| fleet_limit).or_else(|| host.reads.get())
@@ -191,6 +192,9 @@ impl WorkflowApplication {
                 let result = crate::mcp::transport::trim_message_result(result,last);
                 let result = crate::mcp::transport::compact_coordination_receipt(result, tool);
                 let mut value = result.structured_content.unwrap_or(Value::Null);
+                if let Some(selection) = selection {
+                    value = super::read_selection::select_result(value, selection);
+                }
                 if let Some(deprecated) = deprecated
                     && let Some(object) = value.as_object_mut()
                 {

@@ -9,12 +9,13 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
+    time::{Duration, Instant},
 };
 pub(super) mod turn;
 pub(super) mod registry;
 mod private_stdio;
 mod recovery;
-use recovery::{follow, mark_unknown, reconcile, snapshot};
+use recovery::{follow, follow_dir, mark_unknown, reconcile, snapshot};
 use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
 pub(in crate::adapters) use turn::{Outcome, ended, prompt, record_process, supervise};
@@ -43,6 +44,11 @@ const CLAUDE: Driver = Driver {
 
 const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
 pub(in crate::adapters) const TASK: &str = "HERDER_CLAUDE_TURN";
+// A child forked by this process keeps a copy of the lock file's open file
+// description between its fork and exec, so a try_lock can fail while no
+// live turn holds the lock. That hold always clears within the exec window.
+const LOCK_RETRY: Duration = Duration::from_millis(600);
+const LOCK_RETRY_STEP: Duration = Duration::from_millis(10);
 pub(in crate::adapters) fn uuid() -> io::Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
@@ -62,7 +68,8 @@ fn valid_id(id: &str) -> bool {
         })
 }
 fn read(dir: &Path) -> io::Result<Value> {
-    Ok(serde_json::from_reader(File::open(dir.join("session"))?)?)
+    // Whole file at once: serde_json reads an unbuffered File byte by byte.
+    Ok(serde_json::from_slice(&fs::read(dir.join("session"))?)?)
 }
 fn atomic(path: &Path, value: &Value) -> io::Result<()> {
     let tmp = path.with_extension(uuid()?);
@@ -127,12 +134,12 @@ fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super
         .create(&root)?;
     let mut methods=vec![
         "init","createSession","listSessions","getSession","getCoordinationActiveTurnId",
-        "getSessionMessages","sendMessage","stopSession","getTranscript",
+        "getSessionMessages","sendMessage","stopSession","cancelTurn","getTranscript",
     ];
     if question_owner.is_some(){methods.push("subscribeEvents");}
     let mut profile=Profile::new(driver.harness,&methods).unwrap().with_delivery_modes(&["queue"]);
     if let Some(launch)=question_owner.as_ref(){
-        profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate",
+        profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate","cancelByInput",
             super::private_questions::CAPABILITY,super::private_questions::PRIVATE_CAPABILITY]);
         let (dir,owner,resume_error)=(root.clone(),launch.clone(),driver.resume_error);
         let watch=move|registry:std::sync::Arc<registry::Registry>,active:std::sync::Arc<std::sync::atomic::AtomicBool>|
@@ -143,7 +150,7 @@ fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super
                 code:-32000,message:"Worker state unavailable",data:None})
         });
     }
-    profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate"]);
+    profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate","cancelByInput"]);
     let resume_error=driver.resume_error;
     follow(&root,move|dir|snapshot(resume_error,dir,None,None));
     stdio::serve(&profile,io::stdin().lock(),output,|call|{
@@ -172,6 +179,7 @@ fn run_detached(driver:&Driver,dir:&Path,id:&str,mode:&str,question_owner:Option
         if !row["questionOwner"].is_null(){return Err(io::ErrorKind::PermissionDenied.into());}
         None
     };
+    crate::process::durable_turn::initialize()?;
     turn::run(driver.execute, dir, mode, owner)
 }
 
@@ -224,7 +232,7 @@ fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::
     if call.method() == "sendMessage" {
         return send_with(driver, &dir, id, opts, env::current_exe, question_owner, registry);
     }
-    let mut row = if call.method() == "stopSession" {
+    let mut row = if matches!(call.method(), "stopSession" | "cancelTurn") {
         read(&dir)?
     } else {
         snapshot(driver.resume_error,&dir,question_owner,registry)?
@@ -244,14 +252,37 @@ fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::
             Ok(Value::Array(list.split_off(list.len().saturating_sub(n))))
         }
         "stopSession" if row["info"]["status"] == "running" => {
-            fs::write(
-                dir.join(format!("stop-{}", row["turn"].as_str().unwrap())),
-                "",
-            )?;
+            request_stop(&dir, &row)?;
             Ok(json!({"ok":true}))
+        }
+        "cancelTurn" => {
+            let input = call.params.input_message_id.as_deref();
+            let cancelled = runs_input(&row, input);
+            if cancelled {
+                request_stop(&dir, &row)?;
+            }
+            Ok(json!({"sessionId":id,"inputMessageId":input,"cancelled":cancelled}))
         }
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
+}
+
+/// A stop names the input it means, so a late one never cuts the turn after it.
+fn runs_input(row: &Value, input: Option<&str>) -> bool {
+    input.is_some() && row["info"]["status"] == "running" && row["turn"].as_str() == input
+}
+
+#[test]
+fn a_stop_cuts_only_the_input_it_names() {
+    let row = |status: &str| json!({"turn":"now","info":{"status":status}});
+    assert!(runs_input(&row("running"), Some("now")));
+    assert!(!runs_input(&row("running"), Some("before")));
+    assert!(!runs_input(&row("running"), None));
+    assert!(!runs_input(&row("idle"), Some("now")));
+}
+
+fn request_stop(dir: &Path, row: &Value) -> io::Result<()> {
+    fs::write(dir.join(format!("stop-{}", row["turn"].as_str().unwrap())), "")
 }
 
 fn send_with(
@@ -264,12 +295,29 @@ fn send_with(
     registry: Option<&registry::Registry>,
 ) -> io::Result<Value> {
     let guard = lock(dir)?;
-    let acquired = guard.try_lock().is_ok();
+    let mut acquired = guard.try_lock().is_ok();
     let mut row = if acquired {
         reconcile(driver.resume_error,dir,&guard,question_owner,registry)?
     } else {
         read(dir)?
     };
+    if !acquired
+        && !matches!(row["info"]["status"].as_str(), Some("running"))
+    {
+        // A row that is not running has no live turn that could hold the
+        // lock: the holder is a forked child's transient description copy,
+        // not a busy worker. Wait out the exec window before "not idle";
+        // a busy worker's row says running and is answered immediately.
+        let deadline = Instant::now() + LOCK_RETRY;
+        while Instant::now() < deadline {
+            thread::sleep(LOCK_RETRY_STEP);
+            if guard.try_lock().is_ok() {
+                acquired = true;
+                row = reconcile(driver.resume_error,dir,&guard,question_owner,registry)?;
+                break;
+            }
+        }
+    }
     let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":driver.harness});
     if opts["inputId"].is_string()
         && let Some(previous) = row["messages"]
@@ -312,6 +360,9 @@ fn send_with(
     row["info"]["nativeLastTurn"] = json!({"turnId":mid,"status":"running"});
     row["turn"] = mid.clone();
     row["resumed"] = json!(false);
+    row["resumedAt"] = Value::Null;
+    row["resumedFrames"] = Value::Null;
+    row["resumedDeaths"] = json!(0);
     row["deadSince"] = Value::Null;
     row["process"] = Value::Null;
     // Only compare this inert binding with a fresh, protected launch after
@@ -324,7 +375,9 @@ fn send_with(
     let path = dir.join("session");
     atomic(&path, &row)?;
     match launch(exe,id,mid.as_str().expect("UUID turn"),&guard,question_owner,registry) {
-        Ok(())=>Ok(receipt(&mid)),
+        // The runner looks after its own turn: a kill under a living runner
+        // is resumed even if nobody asks about the session.
+        Ok(())=>{follow_dir(dir);Ok(receipt(&mid))},
         Err(SpawnFailure::BeforeSpawn(error))=>{
             atomic(&path,&original)?;
             Err(error)
@@ -396,6 +449,41 @@ fn failed_writes_and_launches_leave_no_admission() {
         );
         assert_eq!(read(&dir).unwrap(), original);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_child_lock_copy_does_not_report_worker_not_idle() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("worker");
+    let original = json!({"info":{"status":"idle"},"messages":[]});
+    create_dir_with(&dir, |path| atomic(path, &original)).unwrap();
+    // A child forked by this process between fork and exec keeps a copy of
+    // the locked lock-file description, so the next send's try_lock fails
+    // while the row is idle. Hand a locked copy to a real child to hold the
+    // window open: the send must wait it out, never answer "Worker not idle".
+    let guard = lock(&dir).unwrap();
+    guard.lock().unwrap();
+    let mut child = Command::new("sleep")
+        .arg("0.3")
+        .stdin(Stdio::from(guard.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    drop(guard);
+    assert!(
+        send_with(
+            &CLAUDE,
+            &dir,
+            "test",
+            &json!({"message":"test","inputId":"once"}),
+            || Ok(dir.join("missing")),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(read(&dir).unwrap(), original);
+    child.wait().unwrap();
 }
 
 #[test]
@@ -612,3 +700,6 @@ async fn verified_private_ahap_owns_actual_worker_and_native_answer(){
     assert!(client.owned_claude_question_answer(&owner,&address,&question,answers.clone()).unwrap());
     assert!(client.owned_claude_question_answer(&owner,&address,&question,answers).is_err());
 }
+#[cfg(all(test, target_os = "linux"))]
+#[path = "worker/read_tests.rs"]
+mod read_tests;

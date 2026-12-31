@@ -17,6 +17,7 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 - **Fail open.** In doubt, in an unknown state or after a failure don't refuse by yourself: ask through `human_request` and go on once confirmed, or go on with a clear warning. Before data is lost for good, ask for specific consent. Fail closed only to protect secrets and access rights, and even there offer a clear regular way to confirm that doesn't bypass the rights check. A refusal nobody can confirm away needs its own reason in the PR. Don't repeat a send that may have happened: check its receipt.
 - **New code is Rust.** Exceptions: browser UI (`src/web-ui/`: TSX, HTML, CSS) and build or docs-check scripts outside `src/`. Never create or grow a `.ts` anywhere in `src/`, UI included. [Details](docs/agents/code-rules.md#architecture)
 - **One failing harness never breaks another.** Lists and operations of the others go on; the answer names what is missing.
+- **Harnesses are optional and independent.** Herder’s shared list, mail, workflows and pages must work with no harness or with any one harness; a missing or broken adapter does not take down the others.
 - **New harnesses connect only as an external process through [AHAP](docs/external-adapter-protocol.md)**, never built in or around it. A method is missing: extend the protocol first. [Details](docs/agents/code-rules.md#architecture)
 <!-- owner-rule:functional-style:2026-12-10:begin -->
 - **Functional core, imperative shell.** Pure functions decide (no I/O, clock, environment or randomness inside; time and settings are arguments), thin adapters at the edges do effects. A unit test without I/O for every pure function; as few integration tests as possible, each with its own unique temp folder. Code that breaks this is not merged. [Details](docs/agents/code-rules.md#functional-style)
@@ -32,10 +33,10 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 
 ## Checking, merging, releasing
 
-- Never compile or test Rust on server-100: GitHub Checks or another machine does it. Flaky tests, binaries and live checks: [checking Rust](docs/agents/delivery.md#checking-rust).
+- Build and test with the ordinary command (`cargo test`, `go build`, `npm test`, `pytest`): on server-100 it takes its share of the machine itself, waits for room or sends you to GitHub Checks. Never go round it by a full path. Compile nothing on server-88 and 44. Flaky tests, binaries and live checks: [checking Rust](docs/agents/delivery.md#checking-rust).
 - `main` is the integration branch and channel `dev`; `stable` is the `vX.Y.Z` tags. Short CI on a PR, full on `main` and at release: [release-channels](docs/release-channels.md).
 - Every PR begins with whose request it is: the owner's words or the item (`topic/id`, who filed it), a link to the thread or session, and one line on what the user gets.
-- The workflow `merge-green` merges finished PRs; keep an unfinished one a draft. Never close a PR as useless yourself: propose it with proof as an item in the topic `pr-second-look`, where Sonnet decides.
+- The workflow `merge-green` merges finished PRs; keep an unfinished one a draft: a draft is only compiled with its unit tests, on one machine; marking it ready starts the checks. Checks wanted, merge not yet: ready with the label `hold`. Never close a PR as useless yourself: propose it with proof as an item in the topic `pr-second-look`, where Sonnet decides.
 - If you merge by hand, merge ready green PRs in a batch, after one joint `cargo check --lib --tests`; an urgent fix doesn't wait. [Details](docs/agents/delivery.md#merging-in-a-batch)
 - Done means accepted live on the user's real path; PR, CI, artifact and deploy alone are not. Nobody accepts their own work on their word alone: the proof is something another can check. Only the owner's explicit exception allows skipping merge or deploy. Multi-step delivery: [workflow](docs/agents/delivery.md#multi-step-delivery).
 - Add an MCP tool only if no existing one covers the need. Give deprecated things a removal date: a tool in `flat_rows_retired.rs`, other code by a comment `REMOVE_AFTER(YYYY-MM-DD): what to delete and what replaces it`. Overdue turns PRs red: delete it, don't extend without a reason.
@@ -45,4 +46,5 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 
 - Before a herder or bezbrowser restart, a run on a Chrome profile or work with a phone: `resource_acquire`; afterwards `resource_lease_release`. It warns and never blocks. [Details](docs/agents/together.md#shared-resources)
 - What can be undone (merge, rollout, restart) you do at once and silently; roll out yourself with `herder-rollout apply`. Write a letter only when something others use is broken (`important`) or your work stands still without the answer (`question`), with the whole context in it. Only the owner can forbid or order waiting. Ask them before deleting data, spending, changing keys or stopping a shared service.
+- Scenario outcomes for reversible actions, irreversible actions and an explicit owner prohibition: [coordination decision checks](docs/agents/together.md#coordination-decision-checks).
 - Waiting for somebody's work: `goal_set` with `follow: true` on its item, no polling. [Details](docs/agents/together.md#waiting-for-other-work)

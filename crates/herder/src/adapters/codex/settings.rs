@@ -144,9 +144,9 @@ impl CodexControl {
                 .filter_map(|row| row["reasoningEffort"].as_str())
                 .collect();
             if !allowed.contains(&effort.as_str()) {
-                return Err(
-                    json!({"code":"unsupported_effort","model":model,"allowed":allowed,"effect":"none"}),
-                );
+                return Err(json!(
+                    {"code":"unsupported_effort","field":"reasoningEffort","model":model,"allowed":allowed,"effect":"none"}
+                ));
             }
             params["effort"] = json!(effort);
         }
@@ -161,10 +161,16 @@ impl CodexControl {
                     .into_iter()
                     .flatten()
                     .any(|v| matches!(v.as_str(), Some("fast" | "priority")));
+            let mut allowed_tiers = vec!["normal"];
+            if advertised {
+                allowed_tiers.push("fast");
+            }
             params["serviceTier"] = match tier.as_str() {
                 "normal" => json!("default"),
                 "fast" if advertised => json!("fast"),
-                _ => return Err(refusal("unsupported_service_tier")),
+                _ => return Err(json!(
+                    {"code":"unsupported_service_tier","field":"serviceTier","model":model,"allowed":allowed_tiers,"effect":"none"}
+                )),
             };
         }
         let unknown = || json!({"code":"settings_update_unconfirmed","effect":"unknown"});

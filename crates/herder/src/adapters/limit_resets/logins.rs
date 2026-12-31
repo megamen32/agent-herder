@@ -207,11 +207,22 @@ fn zai_logins(own: Option<String>, routed: Vec<(String, String, Option<String>)>
 
 /// The Claude profile folders herder knows; also listed on the sign-in page.
 pub(crate) fn claude_dirs() -> Vec<PathBuf> {
-    let listed = std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = listed.split(':').filter(|dir| !dir.is_empty()).map(PathBuf::from).collect();
-    dirs.extend(std::env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR").map(PathBuf::from));
-    dirs.extend(std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")));
-    dirs
+    claude_folders(
+        std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
+        std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// Pure: the folders named in the settings are the whole list, so that a profile
+/// left out of it is off; `~/.claude` stands in only when none is named.
+fn claude_folders(listed: Option<&str>, single: Option<&str>, home: Option<&str>) -> Vec<PathBuf> {
+    let named: Vec<PathBuf> = listed.unwrap_or_default().split(':').chain(single)
+        .filter(|dir| !dir.is_empty()).map(PathBuf::from).collect();
+    if !named.is_empty() {
+        return named;
+    }
+    home.map(|home| PathBuf::from(home).join(".claude")).into_iter().collect()
 }
 
 fn minimax_login() -> Option<Login> {
@@ -277,6 +288,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_profile_left_out_of_the_named_folders_is_off() {
+        let dirs = |listed, single| claude_folders(listed, single, Some("/h"));
+        assert_eq!(dirs(Some("/h/.claude-rc2"), None), [PathBuf::from("/h/.claude-rc2")]);
+        assert_eq!(dirs(Some("/a::/b"), Some("/c")), ["/a", "/b", "/c"].map(PathBuf::from));
+        assert_eq!(dirs(None, None), [PathBuf::from("/h/.claude")]);
+        assert_eq!(dirs(Some(""), None), [PathBuf::from("/h/.claude")]);
+        assert!(claude_folders(None, None, None).is_empty());
+    }
+
+    #[test]
     fn each_account_is_found_once() {
         let claude = |org: &str, at: i64| json!({"organizationUuid": org, "claudeAiOauth": {"accessToken": "t", "expiresAt": at}});
         let found = vec![
@@ -291,8 +312,7 @@ mod tests {
         let entry = |token: &str, account: &str| Entry {
             id: "x".into(),
             token: Some(token.into()),
-            account: Some(account.into()),
-        };
+            account: Some(account.into()), ..Entry::default() };
         let codex = codex_logins(Some(entry("a", "one")), vec![entry("b", "one"), entry("c", "two")]);
         assert_eq!(codex.len(), 2);
         assert!(codex[0].label.contains("Codex CLI") && codex[1].label.contains("OpenCodex"));

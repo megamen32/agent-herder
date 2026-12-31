@@ -44,6 +44,7 @@ fn runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
         json!({"harness":"fast-agent","ahapVersion":"0.1"}),
     );
     assert_eq!(init["capabilities"]["modelAtCreate"], true);
+    assert_eq!(init["capabilities"]["cancelByInput"], true);
     rpc("init", json!({}));
     rpc
 }
@@ -137,12 +138,17 @@ print('ok')
         (&a, "hold", "stopped"),
     ] {
         let key = json!({"id":id});
+        let mut sent = Value::Null;
         if !msg.is_empty() {
-            let receipt = rpc("sendMessage", send(id, msg));
-            assert_eq!(receipt["ok"], true, "{receipt}");
+            sent = rpc("sendMessage", send(id, msg));
+            assert_eq!(sent["ok"], true, "{sent}");
         }
         if msg == "hold" {
-            rpc("stopSession", key.clone());
+            // The stop herder itself sends: only the named input is cut.
+            let mut cancel = |input: &Value| rpc("cancelTurn", json!({"id":id,"inputMessageId":input}));
+            assert_eq!(cancel(&receipt["nativeInputMessageId"])["cancelled"], false);
+            let input = &sent["nativeInputMessageId"];
+            assert_eq!(cancel(input), json!({"sessionId":id,"inputMessageId":input,"cancelled":true}));
         }
         if matches!(msg, "firstcut" | "latercut") {
             for _ in 0..500 {
@@ -201,6 +207,82 @@ print('ok')
     )
     .unwrap();
     assert!(usage.contains("\"cacheReadInputTokens\":3"));
+}
+
+
+#[cfg(target_os = "linux")]
+#[test]
+fn detached_commands_die_before_turn_settles() {
+    for (stop, expected) in [(true, "stopped"), (false, "idle")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cli = root.join("fast-agent");
+        fs::write(&cli, r#"#!/usr/bin/python3
+import json, os, pathlib, sys, time
+args = sys.argv
+home = pathlib.Path(args[args.index('--home') + 1])
+if os.fork() == 0:
+    os.setsid()
+    descendant = os.fork()
+    if descendant != 0:
+        (home / 'pids.tmp').write_text(f'{os.getpid()} {descendant}')
+        (home / 'pids.tmp').rename(home / 'pids')
+    # Exit even on a red run or test panic; do not leak the fake command.
+    deadline = time.monotonic() + 30
+    while home.is_dir() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    os._exit(0)
+deadline = time.monotonic() + 30
+while not (home / 'finish').exists() and home.is_dir() and time.monotonic() < deadline:
+    time.sleep(0.02)
+if not (home / 'finish').exists():
+    sys.exit(1)
+session = home / 'sessions' / 'native-one'
+session.mkdir(parents=True)
+(session / 'session.json').write_text(json.dumps({'session_id': 'native-one'}))
+pathlib.Path(args[args.index('--trajectory-output') + 1]).write_text(json.dumps({'session_id': 'native-one'}))
+print('ok')
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut rpc = runner(root);
+        let id = rpc("createSession", json!({"options":{"cwd":root,"name":"test"}}))["id"].clone();
+        let key = json!({"id":id});
+        assert_eq!(
+            rpc("sendMessage", json!({"id":id,"options":{"message":"run","inputId":"run"}}))["ok"],
+            true
+        );
+        let marker = root.join("pids");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let pids = loop {
+            match fs::read_to_string(&marker) {
+                Ok(pids) => break pids,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                    && std::time::Instant::now() < deadline => {}
+                Err(err) => panic!("detached command never started: {err}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if stop {
+            assert_eq!(rpc("stopSession", key.clone())["ok"], true);
+        } else {
+            fs::write(root.join("finish"), "").unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let row = rpc("getSession", key.clone());
+            if row["status"] != "running" || std::time::Instant::now() >= deadline {
+                assert_eq!(row["status"], expected, "{row}");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for pid in pids.split_whitespace() {
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "turn {expected} but detached command {pid} was not reaped"
+            );
+        }
+    }
 }
 
 #[test]
