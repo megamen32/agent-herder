@@ -20,7 +20,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 | Автовозобновление | Продолжает ход, оборванный ошибкой, лимитом или перезапуском | [recovery](system/recovery.md) |
 | Автопилот и цели | После каждого хода решает, продолжать ли работу, и ведёт её к цели | [autopilot](autopilot.md) |
 | Workflow | Сохранённые сценарии на TypeScript с шагами, повторами, расписанием и вопросами человеку | [workflow-native-exec](workflow-native-exec.md), [cadence](cadence-scheduler.md) |
-| Лимиты и модели | Остатки лимитов по аккаунтам, запасная модель, передача работы при лимите | [models-and-routing](system/models-and-routing.md), [limit-handoff](limit-handoff.md) |
+| Лимиты и модели | Остатки лимитов по аккаунтам, запасная модель, передача работы при лимите | [models-and-routing](system/models-and-routing.md), [limit-handoff](limit-handoff.md), [account-move](account-move.md) |
 | Общая почта, цели, память проекта | Агенты переписываются по темам, показывают цели, разбирают общий список дел темы, хранят факты о проекте | инструменты `mailbox_*`, `goal_*`, `project_memory_*` |
 | Общие ресурсы | `resource_acquire` (занять, продлить, встать в очередь), `resource_status` (посмотреть, что есть и кем занято), `resource_lease_release` (освободить, выйти из очереди) |
 | Вопросы человеку и разрешения | Вопрос агента доходит до владельца, ответ возвращается в ту же сессию | [human-requests](system/human-requests.md) |
