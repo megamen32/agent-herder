@@ -419,9 +419,18 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     // or commit: then the worker is asked once more for the PR, as unfinished
     // work is.
     const prAsk = async (said: any, again: (text: string) => Promise<any>): Promise<any> => {
-      if (said.outcome !== "done" || said.pr) return said;
+      if (start.planner || said.outcome !== "done" || said.pr) return said;
       const ask = await call("goal_list", { answer: { outcome: said.outcome, result: said.result } });
-      return ask.answer ? again(`${prompt}\n\n${ask.answer}`) : said;
+      if (!ask.answer) return said;
+      try {
+        const clarified = await again(`${prompt}\n\nPrevious answer (preserve its work and result):\n${said.result}\n\n${ask.answer}`);
+        if (clarified?.pr && clarified.outcome === "done") return clarified;
+        return { ...said, result: `${said.result}\nPR follow-up did not produce an open PR: ${clarified?.result ?? "no answer"}` };
+      } catch (error) {
+        const message = String(error);
+        if (/cyber_policy|the item was given to somebody else/i.test(message)) throw error;
+        return { ...said, result: `${said.result}\nPR follow-up could not run: ${message.slice(0, 300)}` };
+      }
     };
     // A GPT `cyber_policy` refusal: the item goes at once to the places that are not GPT (`start.away`),
     // and herder keeps the mark, so no later start, repair or GPT account is asked again.

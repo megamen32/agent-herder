@@ -13,23 +13,29 @@ pub const ASK_PR: &str = "Your answer says done but gives no pull request. Chang
 pub fn pr_ask(outcome: Ended, pr: Option<&str>, result: &str) -> Option<&'static str> {
     if outcome != Ended::Done || pr.is_some() { return None; }
     let said = result.to_lowercase();
-    let code = ["commit", "branch", "ветк"].iter().any(|word| said.contains(word))
-        || said.split_whitespace().any(is_hash);
-    (code && !FINDING.iter().any(|mark| said.contains(mark))).then_some(ASK_PR)
+    let code = ["commit", "branch", "ветк", "implemented", "added", "fixed", "changed",
+        "created", "updated", "ported", "refactored", "реализ", "добав", "исправ"]
+        .iter().any(|word| said.contains(word)) || said.split_whitespace().any(is_hash);
+    (code && !is_finding(&said)).then_some(ASK_PR)
 }
 
 /// Words that say the item ended without code: a finding, the work is already there.
 const FINDING: &[&str] = &[
     "already exists", "already there", "already contains", "already has",
     "already implements", "already handles", "already covers",
-    "no code change", "no changes", "nothing to change",
-    "not needed", "not required", "no pull request",
+    "no code change", "no code changes", "no changes were made",
+    "no changes needed", "nothing to change", "not needed", "not required",
+    "no pull request needed", "no pr needed",
     "уже есть", "уже содержит", "не требуется", "не нужен", "без изменений",
 ];
 
+fn is_finding(result: &str) -> bool {
+    FINDING.iter().any(|mark| result.contains(mark))
+}
+
 /// A git hash: 7 to 40 hex digits with a letter among them; a plain number is not one.
 fn is_hash(word: &str) -> bool {
-    let word = word.trim_matches(|c: char| !c.is_ascii_hexdigit());
+    let word = word.trim_matches(|c: char| matches!(c, '`' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ':' | ';'));
     (7..=40).contains(&word.len())
         && word.chars().all(|c| c.is_ascii_hexdigit())
         && word.chars().any(|c| c.is_ascii_hexdigit() && !c.is_ascii_digit())
@@ -65,6 +71,22 @@ mod tests {
         for result in [MAIL_WAKE, MAIL_SUBSCRIPTION] {
             assert_eq!(pr_ask(Ended::Done, None, result), None, "{result}");
         }
+    }
+
+    #[test]
+    fn ordinary_implementation_summaries_are_asked_for_a_pr() {
+        assert_eq!(pr_ask(Ended::Done, None, "Implemented the requested behavior and added tests."), Some(ASK_PR));
+    }
+
+    #[test]
+    fn mixed_code_and_api_summary_is_still_code_work() {
+        assert_eq!(pr_ask(Ended::Done, None, "Committed abc1234 on branch fix; no changes to public API."), Some(ASK_PR));
+    }
+
+    #[test]
+    fn punctuation_does_not_remove_hash_letters() {
+        assert_eq!(pr_ask(Ended::Done, None, "Read-only verification succeeded."), None);
+        assert_eq!(pr_ask(Ended::Done, None, "Committed 711d459."), Some(ASK_PR));
     }
 
     #[test]
