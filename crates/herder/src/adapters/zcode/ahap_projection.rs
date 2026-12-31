@@ -39,6 +39,21 @@ const BAD: Fault = Fault {
 };
 type Reply = Result<Value, Fault>;
 
+/// Terminal and explicit-error/input states never consult the last-message
+/// tail. Do not fetch a potentially large JSON row solely to discard it.
+fn tail_relevant(raw: &str) -> bool {
+    ![
+        "completed", "aborted", "cancelled", "canceled", "stopped",
+        "error", "waiting", "needs_input",
+    ]
+    .iter()
+    .any(|state| raw.eq_ignore_ascii_case(state))
+}
+
+fn tail_for_status(raw: &str, read: impl FnOnce() -> i64) -> i64 {
+    if tail_relevant(raw) { read() } else { 0 }
+}
+
 fn status(
     raw: &str,
     task: i64,
@@ -56,10 +71,8 @@ fn status(
         _ => {}
     }
     let recent = |at: i64| at > 0 && now.saturating_sub(at) < window;
-    if !matches!(
-        raw.as_str(),
-        "completed" | "aborted" | "cancelled" | "canceled" | "stopped"
-    ) && tail > mark.map_or(0, |m| m.1)
+    if tail_relevant(&raw)
+        && tail > mark.map_or(0, |m| m.1)
         && tail <= now
         && recent(tail)
     {
@@ -162,6 +175,12 @@ fn last_turn(db: &Connection, id: &str) -> Result<Option<Value>, Fault> {
     ) else {
         return Ok(None);
     };
+    let mut rows = query.query([id]).map_err(|_| BAD)?;
+    let Some(row) = rows.next().map_err(|_| BAD)? else {
+        return Ok(None);
+    };
+    // A session without a turn row cannot emit nativeLastTurn. Avoid reading
+    // session_input pages when there is no turn to compare their time against.
     let latest = db
         .query_row(
             "select max(time_created) from session_input where session_id=?",
@@ -169,10 +188,6 @@ fn last_turn(db: &Connection, id: &str) -> Result<Option<Value>, Fault> {
             |r| r.get::<_, Option<i64>>(0),
         )
         .unwrap_or_default();
-    let mut rows = query.query([id]).map_err(|_| BAD)?;
-    let Some(row) = rows.next().map_err(|_| BAD)? else {
-        return Ok(None);
-    };
     Ok(summary(
         latest,
         |key| row.get::<_, i64>(key).ok(),
@@ -527,15 +542,16 @@ impl Observer {
                     }
                     updated = time.unwrap_or_default();
                 }
-                tail = db
-                    .query_row(
+                tail = tail_for_status(&raw, || {
+                    db.query_row(
                         "select case when json_extract(data,'$.role')='assistant'
                     and json_extract(data,'$.finish')='tool-calls' then time_updated else 0 end
                     from message where session_id=? order by sequence desc limit 1",
                         [&id],
                         |r| r.get(0),
                     )
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                });
                 if let Some(turn) = last_turn(db, &id)? {
                     meta["nativeLastTurn"] = turn;
                 }

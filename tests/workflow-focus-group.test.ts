@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { complete, number, report, turnPrompt, type Args, type Complaint, type Person, type Problem, type Result } from "../crates/herder/workflows/focus-group.js";
+import main, { complete, defaultPeople, number, report, turnPrompt, type Args, type Complaint, type Person, type Problem, type Result } from "../crates/herder/workflows/focus-group.js";
 import { atHome, mayPass, readable, wholePage } from "../crates/herder/workflows/focus-group-browser.mjs";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -82,8 +82,8 @@ function installWorld(failAll = false) {
     if (endpoint === "act") return { exitCode: 0, stdout: "{}", stderr: "", timedOut: false };
     return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
   });
-  vi.stubGlobal("ask", async (prompt: string) => {
-    calls.push(prompt);
+  vi.stubGlobal("ask", async (prompt: string, options: any) => {
+    calls.push({ prompt, route: options.route });
     if (prompt.startsWith("Several people")) throw Error("merge model unavailable");
     return { task: "buy tea", actions: [], complaints: [complaint("buy button unclear")], opinion: "okay", state: "reached" };
   });
@@ -100,6 +100,21 @@ test("one failed tester and failed merge still produce report and an L item", as
   expect(world.artifacts).toHaveLength(1);
   expect(world.goals).toMatchObject([["goal_set", { topic: "focus-group", size: "L", state: "open" }]]);
   expect(result.complaints).toBe(1);
+});
+
+test("focus group uses the configured routes for screenshots and the final report", async () => {
+  const world = installWorld();
+  const route = [{ instance: "test-reviewer", model: "test-model" }];
+  const people = defaultPeople(route, route).filter(tester => tester.name === "phone");
+  await main({ ...args, people, textRoute: route, visualRoute: route });
+  expect(world.calls).toHaveLength(3);
+  expect(world.calls[1].prompt).toContain("Open these screenshots");
+  expect(world.calls[2].prompt).toContain("Several people tried");
+  for (const { route } of world.calls) {
+    expect(route.find((place: any) => place.model)).toMatchObject({
+      instance: "test-reviewer", model: "test-model",
+    });
+  }
 });
 
 test("all testers failing throws", async () => {

@@ -257,6 +257,12 @@ impl ExecutionStore {
         atomic_json(&dir.join("record.json"), &record)
     }
 
+    /// Reports whether all recorded identities of a lost local start are gone: a retry signal for a command
+    /// declared repeatable, weaker than `lost_tree_gone` because the root may never have been recorded.
+    pub(crate) fn lost_recorded_processes_gone(&self, snapshot: &ExecutionSnapshot) -> bool {
+        lost_recorded_processes_gone(&snapshot.record, snapshot.worker_lock_held, platform::observe_process)
+    }
+
     /// A stop of a run may end when nothing of a lost local start is left.
     pub fn lost_tree_gone(&self, snapshot: &ExecutionSnapshot, now_ms: u64) -> bool {
         snapshot.record.state == ExecutionState::Unknown
