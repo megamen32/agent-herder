@@ -1,9 +1,11 @@
 // Agent Herder workflow claude-daily-analysis.
 // Save with workflow_save (name claude-daily-analysis, keep_days 0).
+// The daily schedule supplies a stable focus; manual runs may override it.
+export const on = { cron: "0 6 * * *" };
 // Run daily with args { focus, evidence } and retain the returned report as the daily result.
 // This recipe delegates a bounded diagnostic task to GPT and has the Claude lead assess it.
 export default async function main(args: any) {
-  const focus = String(args.focus || "").trim();
+  const focus = String(args.focus || "Daily read-only analysis of Agent Herder health, recent CI/review failures, and actionable issues").trim();
   const evidence = String(args.evidence || "").trim();
   if (!focus) return { status: "needs_input", report: "No focus supplied; no task was delegated." };
 
