@@ -36,7 +36,7 @@ Every page of the web UI (`src/web-ui`) uses the same parts. Read this before yo
 - Reading is slow, seeing is fast. A figure that is compared (strength, share, what is left, with and without) is a bar on one scale for all rows, longer is better, with one short figure beside it: `.model-meters` in `settings/worker-models.tsx`, `LimitBar` for limits.
 - A missing value is a dashed line with a word («нет оценки»), never an empty place.
 - Ask of every element what it gives the user. No answer: remove it. Details go under «Подробности».
-- A model is always named with its version, by `humanModelName`.
+- Name a model with its version on the site (via `humanModelName`) and in agent replies. Never guess a missing version or group different versions together in statistics.
 
 ## Words
 
