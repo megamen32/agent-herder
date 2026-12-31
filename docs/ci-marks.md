@@ -90,7 +90,7 @@ Same model for all three; one scanner; no second system.
 
 A move over many PRs has no single file to freeze: 47 lines in herder-http decide by harness name, and they go a few at a time. For this a `no-new-use` mark with `count` works as a ratchet without stored numbers:
 
-- In a PR: count matches at the base commit and at the head. Head greater than base is red. Equal or lower is green. Nobody has to edit a number or an allowlist.
+- In a PR: every added line that matches is a new use and is red, unless the same PR removes a matching line with the same text (a moved or re-indented line is not a new use). So removing one old use and writing a different new one is still red. Nobody has to edit a number or an allowlist.
 - On main: the current count is the progress. When it reaches 0 the mark has **fired**: the item becomes "delete the mark and the old mechanism behind it".
 
 This replaces hand-kept shrinking allowlists. `scripts/arch-guard/allowlist.txt` is the first candidate to become counted marks (section 12, later stage; arch-guard's other limits stay).
@@ -154,10 +154,10 @@ The owner's objection to today's REMOVE_AFTER: an overdue date turns every PR re
 | Rule | Red when the PR |
 |---|---|
 | R1 | adds lines inside the scope of a `frozen` or `remove` mark |
-| R2 | adds a use of a `sym` of a `no-new-use`/`frozen`/`remove` mark outside its scope, or raises a `count` |
+| R2 | adds a use of a `sym` of a `no-new-use`/`frozen`/`remove` mark outside its scope, or adds a line that a `count` matches (section 3) |
 | R3 | deletes a mark while its code stays (block lines, the file, or manifest paths still exist); for `change`: deletes it without switching on its `done` test, when it has one |
 | R4 | moves `by` later without raising `moved` and giving the reason |
-| R5 | adds or edits a mark that is malformed: unknown kind or key, no size, id already used, `to` missing, named test missing |
+| R5 | adds or edits a mark that is malformed: unknown kind or key, no size, id already used, `to` missing on a kind other than `change`, named test missing |
 | R6 | touches the scope of a mark that is past its red line (section 6) |
 
 Every red message is one sentence with the replacement: `server/api.js is frozen (CI-MARK node-server): new work goes to rust-server/`.
