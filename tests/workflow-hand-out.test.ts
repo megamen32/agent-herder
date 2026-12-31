@@ -405,14 +405,15 @@ async function member(looks: any[], answers: any[] = []) {
     return { heldBy: null };
   });
   vi.stubGlobal("artifact", async () => {});
-  vi.stubGlobal("state", { list: async () => [], set: async () => {} });
+  const reviewRoutes: unknown[] = [];
+  vi.stubGlobal("state", { get: async () => [{ instance: "test-reviewer", retries: 2 }], list: async () => [], set: async () => {} });
   vi.stubGlobal("ask", async (prompt: string, options: any) => {
-    if (options.schema.properties.exports) return { exports: [] };
+    if (options.schema.properties.exports) { reviewRoutes.push(options.route); return { exports: [] }; }
     asked.push({ prompt, route: options.route });
     return answers.shift();
   });
   const result = await main({ lookMs: 1000 });
-  return { result, calls, asked };
+  return { result, calls, asked, reviewRoutes };
 }
 
 test("a quiet Dot gets one reminder and the next look remembers it", async () => {
@@ -425,7 +426,8 @@ test("a quiet Dot gets one reminder and the next look remembers it", async () =>
 });
 
 test("a Dot takes the item by one letter and closes it", async () => {
-  const { result, calls, asked } = await member([{ step: "wait" }, { step: "done", note: "checked" }]);
+  const { result, calls, asked, reviewRoutes } = await member([{ step: "wait" }, { step: "done", note: "checked" }]);
+  expect(reviewRoutes).toEqual([[{ instance: "test-reviewer", retries: 2 }]]);
   expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(result).toEqual([{
     id: "a", outcome: "done", dotActionExports: ["dot-actions-p-a-pro100-dot-1"],

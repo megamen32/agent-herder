@@ -68,6 +68,7 @@ fn writer_methods_join_the_profile_with_queue_and_steer_delivery() {
     let reads = profile(false, &[]).initialize_result();
     assert!(reads["capabilities"].get("deliveryModes").is_none());
     assert_eq!(reads["capabilities"]["controlCapabilities"]["autopilot"], false);
+    assert_eq!(reads["capabilities"]["modelAtCreate"], false);
     assert!(
         !reads["capabilities"]["methods"]
             .as_array()
@@ -76,6 +77,7 @@ fn writer_methods_join_the_profile_with_queue_and_steer_delivery() {
     );
     let writes = profile(false, write_serve::METHODS).initialize_result();
     assert_eq!(writes["capabilities"]["controlCapabilities"]["autopilot"], true);
+    assert_eq!(writes["capabilities"]["modelAtCreate"], true);
     assert_eq!(
         writes["capabilities"]["deliveryModes"],
         json!(["queue", "sync", "steer"])

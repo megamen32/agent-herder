@@ -16,7 +16,8 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     authority: Arc<ScopedAuthority>,
     instance_ref: String,
     named_cwd: Option<std::path::PathBuf>,
-    owner: Option<(String, bool, &'static str)>,
+    // (principal, cwd restricted, model bound at create rather than on the first send)
+    owner: Option<(String, bool, bool)>,
     grants: Vec<Grant>,
     creator: Arc<C>,
     issuer: Arc<I>,

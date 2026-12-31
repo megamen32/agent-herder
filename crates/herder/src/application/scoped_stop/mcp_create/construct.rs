@@ -9,11 +9,11 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
         self
     }
     pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::DEFAULT));
+        self.owner = Some((principal, restrict_cwd, false));
         self
     }
-    pub fn with_opencode_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd, crate::adapters::ahap_dispatch::manifest::CREATE_MODEL_OWNER));
+    pub fn with_model_at_create_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
+        self.owner = Some((principal, restrict_cwd, true));
         self
     }
     pub fn new(

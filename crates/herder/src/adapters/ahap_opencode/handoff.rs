@@ -43,7 +43,7 @@ impl BoundedFreshRootCreate for AhapOpenCode {
     }
     /// Asked only of an adapter whose create takes a model and whose runner lists its models.
     fn model_in_catalog(&self, model: &str) -> Result<bool, String> {
-        if !crate::adapters::profiles::profile(&self.policy.harness).model_at_create
+        if self.capabilities()["modelAtCreate"] != true
             || !self.client.supports("listModels")
         {
             return Ok(true);

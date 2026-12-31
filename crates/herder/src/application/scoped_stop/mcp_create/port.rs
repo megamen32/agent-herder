@@ -247,7 +247,7 @@ where
                 output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            let at_create = owner.is_some_and(|(_, _, id)| crate::adapters::ahap_dispatch::manifest::caps(id).model_at_create);
+            let at_create = owner.is_some_and(|(_, _, model_at_create)| *model_at_create);
             let delivery_settings = first_message_settings(settings.clone(), at_create);
             let admission = crate::mcp::transport::QUEUED_CREATE
                 .try_with(Clone::clone)

@@ -216,6 +216,7 @@ fn a_fixture_of_exports_lists_a_repeated_fault_with_its_sources() {
                 (_, Some("goal_list")) => Ok(json!({"start": [start("one"), start("two")], "held": []})),
                 ("state.set", _) => { stores.push(call.args.clone()); Ok(json!({"revision": 2})) }
                 ("artifact", _) if call.args["id"] == "dot-review-faults" => { listed = Some(call.args.clone()); Ok(Value::Null) }
+                ("state.get", _) if call.args["key"] == "reviewRoute" => Ok(Value::Null),
                 ("state.list", _) => Ok(json!([])),
                 ("now", _) => Ok(json!(1000)),
                 _ => Ok(json!({})),

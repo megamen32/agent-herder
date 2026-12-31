@@ -45,6 +45,7 @@ pub(super) fn profile(cold: bool, writes: &[&'static str]) -> Profile<'static> {
                 "continueByMessage": writes.contains(&"sendMessage"), "steer": writes.contains(&"sendMessage"),
                 "indexedSearch": true, "autopilot": writes.contains(&"sendMessage"),
             },
+            "modelAtCreate": writes.contains(&"createSession"),
             "createOptions": {"preferModelVariants":true},
         }));
     // A writer serves `queue: false` through the sync edge and waits on quota, as the TS runner did.
