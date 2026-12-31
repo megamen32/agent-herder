@@ -1,5 +1,7 @@
 import * as React from "react";
-import { commonFields, folded, oneTapField, outcome, questionText, type HumanQuestion, type Outcome } from "./human-question-inbox-model.mjs";
+import { claudeWebLink, commonFields, folded, nativeReply, outcome, questionText,
+  type CommonField, type HumanQuestion, type NativeDraft, type QuestionTurn } from "./human-question-inbox-model.mjs";
+import { useOrdinaryReply, useQuestionDraft } from "./question-turn-delivery.js";
 
 export type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 export type Answered = {title: string; text: string};
@@ -23,73 +25,158 @@ export function AnsweredRow({title, text}: Answered) {
   return <p role="status" className="question-result"><span>{title}</span> <strong>✓ {text}</strong></p>;
 }
 
-/** The options of one question. The pressed one is marked at once and the rest
- * step back; a refusal brings them back with the error right under them. */
-export function QuestionForm({q, request, disabled, here, onAnswered}: {
-  q: HumanQuestion; request: Request; disabled: boolean;
-  /** Shown inside the very chat that asks. */
-  here?: boolean;
-  onAnswered: (id: string, answered: Answered) => void;
+type Step = {id:string; question:string};
+type StepProps = {
+  fields:Step[]; missing:Step[]; required?:boolean; ready:boolean; disabled:boolean;
+  sending:boolean; storageFailed:boolean; submit:() => void; children:(id:string) => React.ReactNode;
+};
+
+/** Shared keyboard/focus and skip behavior for native forms and ordinary chat replies. */
+function QuestionSteps({fields, missing, required, ready, disabled, sending, storageFailed, submit, children}: StepProps) {
+  const [at, setAt] = React.useState(0);
+  const index = Math.min(at, fields.length - 1);
+  const step = fields[index];
+  const last = index === fields.length - 1;
+  const fieldset = React.useRef<HTMLFieldSetElement>(null);
+  const shouldFocus = React.useRef(false);
+  React.useLayoutEffect(() => {
+    if (!shouldFocus.current) return;
+    shouldFocus.current = false;
+    const frame = requestAnimationFrame(() => {
+      (fieldset.current?.querySelector<HTMLElement>("textarea:not(:disabled), input:not(:disabled)") ?? fieldset.current)?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [step?.id]);
+  if (!step) return null;
+  const go = (to:number) => { shouldFocus.current = true; setAt(to); };
+  return <form className="question-turn" aria-busy={sending} onSubmit={event => {
+    event.preventDefault();
+    if (last && ready && !disabled && !sending) submit();
+  }}>
+    {fields.length > 1 && <strong role="status">Вопрос {index + 1} из {fields.length}</strong>}
+    <fieldset ref={fieldset} tabIndex={-1} key={step.id} className="question-field" disabled={disabled || sending}>
+      <legend>{step.question}</legend>
+      {children(step.id)}
+    </fieldset>
+    {last && missing.length > 0 && <p className="question-hint" role="status">
+      {required ? "Заполните обязательные поля. " : ""}
+      Без ответа: {missing.map(f => `№ ${fields.indexOf(f) + 1} «${f.question}»`).join("; ")}.
+    </p>}
+    {storageFailed && <p role="status">Браузер не сохраняет черновик после перезагрузки.</p>}
+    <div className="question-nav">
+      {index > 0 && <button type="button" className="quiet-button" onClick={() => go(index - 1)}>Назад</button>}
+      {last
+        ? <button key="send" type="submit" className="btn main" disabled={disabled || sending || !ready}>{sending ? "Отправляем…" : "Отправить"}</button>
+        : <button key="next" type="button" className="btn main" onClick={event => {event.preventDefault(); go(index + 1);}}>Далее</button>}
+    </div>
+  </form>;
+}
+
+const emptyNative: NativeDraft & {pending?: boolean} = {choices:{}, text:{}};
+function NativeQuestion({q, request, disabled, onAnswered, refresh}: {
+  q:HumanQuestion; request:Request; disabled:boolean; onAnswered:QuestionProps["onAnswered"]; refresh:() => Promise<void>;
 }) {
-  const all = commonFields(q);
-  const tap = oneTapField(q);
-  const [choices, setChoices] = React.useState<Record<string, string[]>>({});
-  const [text, setText] = React.useState<Record<string, string>>({});
+  const {value:draft, save, read, storageFailed} = useQuestionDraft(q.id, emptyNative);
   const [sending, setSending] = React.useState(false);
   const [error, setError] = React.useState("");
   const busy = React.useRef(false);
-  if (!all.length) return <><p className="question-text">{questionText(q)}</p>
-    <p className="question-hint">{here ? "Ответьте обычным сообщением в этом чате." : "Ответить можно в самом чате."}</p></>;
-  const values = (id: string) => [...(choices[id] ?? []), ...(text[id]?.trim() ? [text[id]] : [])];
-  const fields = all.filter(f => !f.when || f.when.every(c => values(c.key).includes(c.value) === (c.op === "eq")));
-  const complete = fields.every(f => f.required === false || values(f.id).length > 0) && fields.some(f => values(f.id).length > 0);
-  const send = async (answers: Record<string, string[]>) => {
-    if (busy.current || disabled) return;
+  const {visible, answers, missing} = nativeReply(commonFields(q), draft);
+  const required = missing.some(f => f.required !== false);
+  const send = async () => {
+    if (busy.current || read().pending || disabled) return;
     busy.current = true;
     setSending(true);
     setError("");
-    const result: Outcome = await request<{status: string}>("/api/human-questions/reply", {method: "POST", body: JSON.stringify({id: q.id, answers})})
-      .then(reply => outcome(reply.status), () => outcome("unconfirmed"));
-    if (result.done) onAnswered(q.id, folded(q, answers, result));
-    else setError(result.text);
-    busy.current = false;
-    setSending(false);
+    save({...draft, pending:true});
+    try {
+      const reply = await request<{status:string}>("/api/human-questions/reply", {
+        method:"POST", body:JSON.stringify({id:q.id, answers}), signal:AbortSignal.timeout(35_000)
+      });
+      const result = outcome(reply.status);
+      if (result.done) {
+        save({...emptyNative, pending:true});
+        onAnswered(q.id, folded(q, answers, result));
+      } else void refresh();
+    } catch (e) {
+      // This route emits 400 only for invalid input, before the answer is used.
+      if (e instanceof Error && (e.message === "invalid_question_answer" || /^400\b/.test(e.message))) {
+        save(draft);
+        setError("Не удалось отправить ответ. Черновик сохранён.");
+      } else void refresh();
+    } finally { busy.current = false; setSending(false); }
   };
-  const submit = () => {
-    if (complete) void send(Object.fromEntries(fields.filter(f => values(f.id).length).map(f => [f.id, values(f.id)])));
+  const pick = (f:CommonField, label:string, on:boolean) => {
+    const other = f.multi ? (draft.choices[f.id] ?? []).filter(v => v !== label) : [];
+    save({choices:{...draft.choices, [f.id]:on ? [...other,label] : other},
+      text:f.multi ? draft.text : {...draft.text,[f.id]:""}});
   };
-  const pick = (id: string, multi: boolean, label: string, on: boolean) => {
-    if (!multi) setText(old => ({...old, [id]: ""}));
-    setChoices(old => {
-      const other = multi ? (old[id] ?? []).filter(v => v !== label) : [];
-      return {...old, [id]: on ? [...other, label] : other};
-    });
+  const write = (f:CommonField, text:string) => {
+    save({choices:f.multi ? draft.choices : {...draft.choices,[f.id]:[]}, text:{...draft.text,[f.id]:text}});
   };
-  const write = (id: string, multi: boolean, value: string) => {
-    if (!multi) setChoices(old => ({...old, [id]: []}));
-    setText(old => ({...old, [id]: value}));
-  };
-  const step = (on: boolean) => sending ? (on ? " question-picked" : " question-back") : "";
-  const own = text[tap?.id ?? ""]?.trim();
-  return <form aria-busy={sending} onSubmit={event => { event.preventDefault(); submit(); }}>
-    {fields.map(f => <fieldset key={f.id} className="question-field" disabled={disabled || sending}>
-      <legend>{f.question}</legend>
-      {f.description && <p>{f.description}</p>}
-      <div className="question-taps">{f.options.map(({label, description}) => {
-        const on = choices[f.id]?.includes(label) ?? false;
-        const words = <><span>{sending && on && "✓ "}{label}</span>{description && <small>{description}</small>}</>;
-        return tap
-          ? <button type="button" key={label} className={"question-tap" + step(on)}
-              onClick={() => { pick(f.id, false, label, true); void send({[f.id]: [label]}); }}>{words}</button>
-          : <label key={label} className={"question-tap question-choice" + step(on)}>
-              <input type={f.multi ? "checkbox" : "radio"} name={`${q.id}:${f.id}`} checked={on}
-                onChange={event => pick(f.id, f.multi, label, event.target.checked)}/>
-              <span className="question-words">{words}</span></label>;
-      })}</div>
-      {f.allow_free_text && <label className={"question-own" + step(!!text[f.id]?.trim())}>Свой ответ
-        <textarea maxLength={4096} rows={2} value={text[f.id] ?? ""} onChange={event => write(f.id, f.multi, event.target.value)}/></label>}
-    </fieldset>)}
-    {(!tap || own) && <button type="submit" className="btn main" disabled={disabled || sending || !complete}>Ответить</button>}
-    {error && <p role="alert" className="question-error">{error}</p>}
-  </form>;
+  return <>
+    <QuestionSteps fields={visible} missing={missing} required={required} ready={!required && !!Object.keys(answers).length}
+      disabled={disabled || !!draft.pending} storageFailed={storageFailed} sending={sending} submit={() => void send()}>
+      {id => {
+        const f = visible.find(f => f.id === id)!;
+        return <>
+          {f.description && <p>{f.description}</p>}
+          {f.options.length > 0 && <div className="question-taps">{f.options.map(({label,description}) => (
+            <label key={label} className="question-tap question-choice">
+              <input type={f.multi ? "checkbox" : "radio"} name={`${q.id}:${f.id}`}
+                checked={draft.choices[id]?.includes(label) ?? false}
+                onChange={event => pick(f,label,event.target.checked)}/>
+              <span className="question-words"><span>{label}</span>{description && <small>{description}</small>}</span>
+            </label>
+          ))}</div>}
+          <label className="question-own">Ваш ответ
+            <textarea maxLength={4096} rows={2} value={draft.text[id] ?? ""} disabled={!f.allow_free_text}
+              placeholder={!f.allow_free_text ? "Можно только выбрать вариант" : undefined}
+              onChange={event => write(f,event.target.value)}/>
+          </label>
+        </>;
+      }}
+    </QuestionSteps>
+    {error && <p className="question-error" role="alert">{error}</p>}
+    {draft.pending && !sending && <p className="question-error" role="alert">
+      Доставка ответа не подтверждена. Черновик сохранён.{" "}
+      <button type="button" className="quiet-button" onClick={() => void refresh()}>Обновить статус</button>
+    </p>}
+  </>;
+}
+
+function OrdinaryQuestion({turn, request, disabled}: {turn:QuestionTurn; request:Request; disabled:boolean}) {
+  const {value, write, send, check, sending, checking, storageFailed} = useOrdinaryReply(turn,request);
+  const fields = turn.rows.filter(q => !value.sent.includes(q.id)).map(q => ({id:q.id, question:questionText(q)}));
+  const missing = fields.filter(f => !value.text[f.id]?.trim());
+  return <>
+    {turn.rows.some(q => value.sent.includes(q.id)) && <p role="status" className="question-result"><strong>Ответ отправлен в чат.</strong></p>}
+    <QuestionSteps fields={fields} missing={missing} ready={fields.length > missing.length}
+      disabled={disabled || !!value.attempt} sending={sending} storageFailed={storageFailed} submit={() => void send()}>
+      {id => <label className="question-own">Ваш ответ
+        <textarea maxLength={4096} rows={2} value={value.text[id] ?? ""} onChange={event => write(id,event.target.value)}/>
+      </label>}
+    </QuestionSteps>
+    {value.failed && <p className="question-error" role="alert">Не удалось отправить ответ. Черновик сохранён.</p>}
+    {value.attempt && !sending && <p className="question-error" role="alert">
+      Доставка ответа не подтверждена. Черновик сохранён.{" "}
+      <button type="button" className="quiet-button" disabled={checking} onClick={() => void check()}>Проверить доставку</button>
+    </p>}
+  </>;
+}
+
+type QuestionProps = {
+  turn:QuestionTurn; request:Request; disabled:boolean; onAnswered:(id:string, answered:Answered) => void;
+  refresh:() => Promise<void>;
+};
+
+/** The same turn in both the chat and the Questions inbox. */
+export function QuestionCard({turn, ...props}: QuestionProps) {
+  if (turn.session) return <OrdinaryQuestion turn={turn} {...props}/>;
+  const [q] = turn.rows;
+  const web = claudeWebLink(q);
+  if (web) return <>{commonFields({...q, read_only:false}).map(f => <div key={f.id}>
+    <p>{f.question}</p><ul>{f.options.map(o => <li key={o.label}>{o.label}{o.description && ` — ${o.description}`}</li>)}</ul>
+  </div>)}<a className="quiet-button" href={web}>Ответить на claude.ai</a></>;
+  if (commonFields(q).length) return <NativeQuestion q={q} {...props}/>;
+  return <p className="question-text">{questionText(q)}</p>;
 }

@@ -105,7 +105,11 @@ printf '%s\\n' "$repos" | xargs -P 8 -L 1 bash -c 'look "$0" "$1"'`;
 
 async function shell(script: string, ...args: string[]) {
   // exec starts without HOME, and gh keeps its sign-in there.
-  const r = await exec({ argv: ["bash", "-c", `export HOME=~\n${script}`, "ci-repair", ...args] });
+  const r = await exec({
+    argv: ["bash", "-c", `export HOME=~\n${script}`, "ci-repair", ...args],
+    // The initial scan only reads GitHub; its local ETag cache is replaced atomically.
+    ...(script === scan ? { onCut: "repeat" as const } : {}),
+  });
   if (r.exitCode !== 0 || r.timedOut) throw Error(`exit ${r.exitCode}: ${r.stderr.trim().split("\n").pop()}`);
   return r.stdout;
 }
