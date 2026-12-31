@@ -1,0 +1,13 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Отчёт о надёжности выпусков
+ConditionPathExists=%E/agent-herder/helpers/release-reliability.env
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=%E/agent-herder/helpers/release-reliability.env
+ExecStart=/usr/bin/python3 "%E/agent-herder/helpers/release/scripts/release_reliability.py" publish $ARGS
+Nice=10
+IOWeight=20
+TimeoutStartSec=300s

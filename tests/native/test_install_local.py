@@ -63,7 +63,9 @@ server.serve_forever()
                  'AGENT_HERDER_MESHD_SERVICE_SOCKET':str(receipt),
                  'AGENT_HERDER_MESHD_ALLOWED_PEERS':'a'*64,
                  'AGENT_HERDER_MAIL_HOME':'b'*64,
-                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(fixture)}
+                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(fixture),
+                 'XDG_CONFIG_HOME':str(root/'config'),'XDG_RUNTIME_DIR':str(root/'runtime'),
+                 'DBUS_SESSION_BUS_ADDRESS':f'unix:path={root}/fixture-bus'}
             cmd=['sh',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local']
             snapshots=[]
             for iteration in range(2):

@@ -1,0 +1,16 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Наблюдение за ссылками на аккаунты
+ConditionPathExists=%E/agent-herder/helpers/own-links-watch.env
+
+[Service]
+Type=simple
+UMask=0077
+EnvironmentFile=%E/agent-herder/helpers/own-links-watch.env
+ExecStart=/usr/bin/python3 "%D/agent-herder/helpers/own-links-watch/watch.py"
+WorkingDirectory=%D/agent-herder/helpers/own-links-watch
+StandardOutput=append:%D/agent-herder/helpers/own-links-watch/watch.log
+StandardError=inherit
+
+[Install]
+WantedBy=default.target

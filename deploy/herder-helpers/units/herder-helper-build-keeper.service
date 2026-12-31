@@ -1,0 +1,17 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Ограничение нагрузки от сборок
+ConditionPathExists=%E/agent-herder/helpers/build-keeper.env
+
+[Service]
+Type=simple
+UMask=0077
+EnvironmentFile=%E/agent-herder/helpers/build-keeper.env
+ExecStart=/usr/bin/python3 "%E/agent-herder/helpers/release/deploy/build-keeper/build_keeper.py" $ARGS
+ExecStopPost=/usr/bin/python3 "%E/agent-herder/helpers/release/deploy/build-keeper/build_keeper.py" --release
+Restart=on-failure
+RestartSec=5s
+CPUQuota=30%
+
+[Install]
+WantedBy=default.target

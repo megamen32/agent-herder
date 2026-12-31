@@ -1,0 +1,13 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Резервное копирование чатов
+ConditionPathExists=%E/agent-herder/helpers/agent-session-copy.env
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=%E/agent-herder/helpers/agent-session-copy.env
+ExecStart=/usr/bin/python3 -I "%E/agent-herder/helpers/release/scripts/session_copy/session_copy.py" collect $ARGS
+Nice=15
+IOWeight=20
+TimeoutStartSec=12h

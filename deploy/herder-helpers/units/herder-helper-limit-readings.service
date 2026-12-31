@@ -1,0 +1,11 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Сбор показаний лимитов
+ConditionPathExists=%E/agent-herder/helpers/limit-readings.env
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=%E/agent-herder/helpers/limit-readings.env
+ExecStart=/bin/sh "%E/agent-herder/helpers/release/deploy/limit-readings/pull.sh" $ARGS
+TimeoutStartSec=60s

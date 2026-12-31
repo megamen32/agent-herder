@@ -1,0 +1,11 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Отчёт о надёжности выпусков
+ConditionPathExists=%E/agent-herder/helpers/release-reliability.env
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1h
+
+[Install]
+WantedBy=timers.target

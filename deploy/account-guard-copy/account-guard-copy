@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Copies herder's account limits to machines that have Codex but no herder.
+# Pass the destination SSH aliases as arguments. A failed host is retried on the next run.
+set -eu
+[ "$#" -gt 0 ] || { echo "Supply at least one destination SSH alias" >&2; exit 64; }
+src=${WORKER_MODELS_FILE:-$HOME/.local/state/agent-herder/channels/worker-models.json}
+new=$(jq -S '{accountPlaces, projects: (.projects | map_values({folder, onlyAccounts, exceptAccounts, parts} | with_entries(select(.value != null))))}' "$src")
+status=0
+for host do
+  printf '%s' "$new" | timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=5 -- "$host" 'set -eu
+    umask 077
+    d=.codex/hooks/account-guard
+    [ -d "$d" ]
+    tmp=$(mktemp "$d/.worker-models.XXXXXXXX")
+    trap "rm -f -- \"$tmp\"" EXIT
+    cat > "$tmp"
+    [ -s "$tmp" ]
+    mv -f "$tmp" "$d/worker-models.json"
+  ' || status=1
+done
+exit "$status"
