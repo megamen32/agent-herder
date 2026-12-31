@@ -1,28 +1,48 @@
 use super::AskOptions;
 use crate::deepseek_workflow::{
-    ExecutionStep, ProtocolError, ToolEffect, ToolLoop, ToolLoopState, ToolSpec,
+    ExecutionStep, ModelEnvelope, ProtocolError, ToolCall, ToolEffect, ToolLoop, ToolLoopState,
+    ToolSpec,
 };
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SavedStage {
-    Reconcile,
-    Executing,
-    Ready,
-    AwaitAnswer,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum StageDecision {
+    Fail(String),
+    ExecuteSavedPlan,
+    SendPrompt,
+    ReadAnswer,
 }
 
-pub(super) fn saved_stage(value: &Value) -> SavedStage {
+pub(super) fn stage_decision(value: &Value) -> StageDecision {
     match value.as_str().unwrap_or("ready") {
-        "reconcile" => SavedStage::Reconcile,
-        "executing" => SavedStage::Executing,
-        "ready" => SavedStage::Ready,
-        _ => SavedStage::AwaitAnswer,
+        "reconcile" => StageDecision::Fail(
+            "a DeepSeek mutation has UNKNOWN outcome and requires receipt reconciliation".into(),
+        ),
+        "executing" => StageDecision::ExecuteSavedPlan,
+        "ready" => StageDecision::SendPrompt,
+        _ => StageDecision::ReadAnswer,
     }
 }
 
 pub(super) fn saved_tool_loop_state(value: &Value) -> ToolLoopState {
     serde_json::from_value(value.clone()).unwrap_or_default()
+}
+
+pub(super) fn protocol_error(error: ProtocolError) -> String {
+    format!("DeepSeek tool protocol: {error:?}")
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum AcceptedEnvelope {
+    Complete(Value),
+    ExecuteTools(Vec<ToolCall>),
+}
+
+pub(super) fn accepted_envelope(envelope: ModelEnvelope) -> AcceptedEnvelope {
+    match envelope {
+        ModelEnvelope::Final { output } => AcceptedEnvelope::Complete(output),
+        ModelEnvelope::ToolCalls { calls } => AcceptedEnvelope::ExecuteTools(calls),
+    }
 }
 
 pub(super) fn parse_options(value: &Value) -> Result<AskOptions, String> {
@@ -74,28 +94,63 @@ pub(super) fn tool_validation_error(tools: &[ToolSpec]) -> Option<String> {
         })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum AnswerPoll {
-    Wait,
-    Timeout,
+#[derive(Debug)]
+pub(super) enum AnswerReadDecision {
+    Take(super::WorkflowCompletion),
+    CheckTimeout,
+    Fail(String),
 }
 
-pub(super) fn answer_poll(now_ms: u64, sent_at_ms: u64, timeout_ms: u64) -> AnswerPoll {
-    if now_ms.saturating_sub(sent_at_ms) <= timeout_ms {
-        AnswerPoll::Wait
-    } else {
-        AnswerPoll::Timeout
+pub(super) fn answer_read_decision(
+    result: Result<Option<super::WorkflowCompletion>, String>,
+) -> AnswerReadDecision {
+    match result {
+        Ok(Some(answer)) => AnswerReadDecision::Take(answer),
+        Ok(None) => AnswerReadDecision::CheckTimeout,
+        Err(error) => AnswerReadDecision::Fail(error),
     }
 }
 
-pub(super) fn is_schema_correction(error: &ProtocolError) -> bool {
-    matches!(
-        error,
-        ProtocolError::InvalidJson
-            | ProtocolError::InvalidEnvelope
-            | ProtocolError::InvalidFinal
-            | ProtocolError::InvalidArguments(_)
-    )
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum AnswerTimeoutDecision {
+    Wait,
+    Fail(String),
+}
+
+pub(super) fn answer_timeout_decision(
+    now_ms: u64,
+    sent_at_ms: u64,
+    timeout_ms: u64,
+) -> AnswerTimeoutDecision {
+    if now_ms.saturating_sub(sent_at_ms) <= timeout_ms {
+        AnswerTimeoutDecision::Wait
+    } else {
+        AnswerTimeoutDecision::Fail("DeepSeek answer timed out".into())
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum ProtocolDecision {
+    Retry {
+        error: ProtocolError,
+        correction: String,
+    },
+    Fail(String),
+}
+
+pub(super) fn protocol_decision(error: ProtocolError) -> ProtocolDecision {
+    match error {
+        error @ (ProtocolError::InvalidJson
+        | ProtocolError::InvalidEnvelope
+        | ProtocolError::InvalidFinal
+        | ProtocolError::InvalidArguments(_)) => ProtocolDecision::Retry {
+            correction: format!(
+                "Your previous response was rejected: {error:?}. Reply again with exactly one valid JSON protocol object and no prose."
+            ),
+            error,
+        },
+        error => ProtocolDecision::Fail(protocol_error(error)),
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +162,86 @@ mod tests {
             description: None,
             effect,
             input_schema: serde_json::json!({"type":"object"}),
+        }
+    }
+
+    #[test]
+    fn protocol_error_text_table() {
+        for (error, expected) in [
+            (
+                ProtocolError::InvalidJson,
+                "DeepSeek tool protocol: InvalidJson",
+            ),
+            (
+                ProtocolError::InvalidEnvelope,
+                "DeepSeek tool protocol: InvalidEnvelope",
+            ),
+            (
+                ProtocolError::OutputTooLarge,
+                "DeepSeek tool protocol: OutputTooLarge",
+            ),
+            (
+                ProtocolError::RoundLimit,
+                "DeepSeek tool protocol: RoundLimit",
+            ),
+            (
+                ProtocolError::ToolCountLimit,
+                "DeepSeek tool protocol: ToolCountLimit",
+            ),
+            (
+                ProtocolError::DuplicateCallId,
+                "DeepSeek tool protocol: DuplicateCallId",
+            ),
+            (
+                ProtocolError::ToolRefused("git".into()),
+                "DeepSeek tool protocol: ToolRefused(\"git\")",
+            ),
+            (
+                ProtocolError::InvalidArguments("git".into()),
+                "DeepSeek tool protocol: InvalidArguments(\"git\")",
+            ),
+            (
+                ProtocolError::InvalidFinal,
+                "DeepSeek tool protocol: InvalidFinal",
+            ),
+            (
+                ProtocolError::MutationNeedsReconciliation("key".into()),
+                "DeepSeek tool protocol: MutationNeedsReconciliation(\"key\")",
+            ),
+        ] {
+            assert_eq!(protocol_error(error), expected);
+        }
+    }
+
+    #[test]
+    fn accepted_envelope_table() {
+        for (envelope, expected) in [
+            (
+                ModelEnvelope::Final {
+                    output: serde_json::json!({"done":true}),
+                },
+                AcceptedEnvelope::Complete(serde_json::json!({"done":true})),
+            ),
+            (
+                ModelEnvelope::ToolCalls {
+                    calls: vec![ToolCall {
+                        id: "call-1".into(),
+                        tool: "git".into(),
+                        arguments: serde_json::json!({"op":"status"}),
+                    }],
+                },
+                AcceptedEnvelope::ExecuteTools(vec![ToolCall {
+                    id: "call-1".into(),
+                    tool: "git".into(),
+                    arguments: serde_json::json!({"op":"status"}),
+                }]),
+            ),
+            (
+                ModelEnvelope::ToolCalls { calls: vec![] },
+                AcceptedEnvelope::ExecuteTools(vec![]),
+            ),
+        ] {
+            assert_eq!(accepted_envelope(envelope), expected);
         }
     }
 
@@ -194,18 +329,34 @@ mod tests {
     }
 
     #[test]
-    fn saved_stage_table() {
+    fn stage_decision_table() {
         for (value, expected) in [
-            (serde_json::json!("reconcile"), SavedStage::Reconcile),
-            (serde_json::json!("executing"), SavedStage::Executing),
-            (serde_json::json!("ready"), SavedStage::Ready),
-            (serde_json::json!("awaiting"), SavedStage::AwaitAnswer),
-            (serde_json::json!("unknown"), SavedStage::AwaitAnswer),
-            (serde_json::Value::Null, SavedStage::Ready),
-            (serde_json::json!(42), SavedStage::Ready),
+            (
+                serde_json::json!("reconcile"),
+                StageDecision::Fail(
+                    "a DeepSeek mutation has UNKNOWN outcome and requires receipt reconciliation"
+                        .into(),
+                ),
+            ),
+            (
+                serde_json::json!("executing"),
+                StageDecision::ExecuteSavedPlan,
+            ),
+            (serde_json::json!("ready"), StageDecision::SendPrompt),
+            (serde_json::json!("awaiting"), StageDecision::ReadAnswer),
+            (serde_json::json!("unknown"), StageDecision::ReadAnswer),
+            (serde_json::Value::Null, StageDecision::SendPrompt),
+            (serde_json::json!(42), StageDecision::SendPrompt),
         ] {
-            assert_eq!(saved_stage(&value), expected, "{value}");
+            assert_eq!(stage_decision(&value), expected, "{value}");
         }
+        assert_eq!(
+            stage_decision(&serde_json::json!("reconcile")),
+            StageDecision::Fail(
+                "a DeepSeek mutation has UNKNOWN outcome and requires receipt reconciliation"
+                    .into()
+            )
+        );
     }
 
     #[test]
@@ -261,17 +412,51 @@ mod tests {
     }
 
     #[test]
-    fn answer_poll_table() {
+    fn answer_read_decision_table() {
+        let answer = super::super::WorkflowCompletion {
+            message_id: "answer-1".into(),
+            text: "done".into(),
+        };
+        for (result, expected) in [
+            (Ok(Some(answer.clone())), "take"),
+            (Ok(None), "timeout_check"),
+            (Err("reader unavailable".into()), "fail"),
+        ] {
+            match (answer_read_decision(result), expected) {
+                (AnswerReadDecision::Take(actual), "take") => assert_eq!(actual, answer),
+                (AnswerReadDecision::CheckTimeout, "timeout_check") => {}
+                (AnswerReadDecision::Fail(error), "fail") => {
+                    assert_eq!(error, "reader unavailable");
+                }
+                (actual, expected) => {
+                    panic!("unexpected answer read decision {expected}: {actual:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn answer_timeout_decision_table() {
         for (now, sent, timeout, expected) in [
-            (100, 100, 0, AnswerPoll::Wait),
-            (101, 100, 1, AnswerPoll::Wait),
-            (102, 100, 1, AnswerPoll::Timeout),
-            (99, 100, 0, AnswerPoll::Wait),
-            (u64::MAX, 0, u64::MAX, AnswerPoll::Wait),
-            (u64::MAX, 1, 0, AnswerPoll::Timeout),
+            (100, 100, 0, AnswerTimeoutDecision::Wait),
+            (101, 100, 1, AnswerTimeoutDecision::Wait),
+            (
+                102,
+                100,
+                1,
+                AnswerTimeoutDecision::Fail("DeepSeek answer timed out".into()),
+            ),
+            (99, 100, 0, AnswerTimeoutDecision::Wait),
+            (u64::MAX, 0, u64::MAX, AnswerTimeoutDecision::Wait),
+            (
+                u64::MAX,
+                1,
+                0,
+                AnswerTimeoutDecision::Fail("DeepSeek answer timed out".into()),
+            ),
         ] {
             assert_eq!(
-                answer_poll(now, sent, timeout),
+                answer_timeout_decision(now, sent, timeout),
                 expected,
                 "now={now} sent={sent} timeout={timeout}"
             );
@@ -279,23 +464,39 @@ mod tests {
     }
 
     #[test]
-    fn schema_correction_classification_table() {
+    fn protocol_decision_table() {
         for (error, expected) in [
-            (ProtocolError::InvalidJson, true),
-            (ProtocolError::InvalidEnvelope, true),
-            (ProtocolError::InvalidFinal, true),
-            (ProtocolError::InvalidArguments("bad".into()), true),
-            (ProtocolError::OutputTooLarge, false),
-            (ProtocolError::RoundLimit, false),
-            (ProtocolError::ToolCountLimit, false),
-            (ProtocolError::DuplicateCallId, false),
-            (ProtocolError::ToolRefused("tool".into()), false),
+            (ProtocolError::InvalidJson, "retry"),
+            (ProtocolError::InvalidEnvelope, "retry"),
+            (ProtocolError::InvalidFinal, "retry"),
+            (ProtocolError::InvalidArguments("bad".into()), "retry"),
+            (ProtocolError::OutputTooLarge, "fail"),
+            (ProtocolError::RoundLimit, "fail"),
+            (ProtocolError::ToolCountLimit, "fail"),
+            (ProtocolError::DuplicateCallId, "fail"),
+            (ProtocolError::ToolRefused("tool".into()), "fail"),
             (
                 ProtocolError::MutationNeedsReconciliation("key".into()),
-                false,
+                "fail",
             ),
         ] {
-            assert_eq!(is_schema_correction(&error), expected, "{error:?}");
+            let decision = protocol_decision(error);
+            match (decision, expected) {
+                (ProtocolDecision::Retry { .. }, "retry") => {}
+                (ProtocolDecision::Fail(message), "fail") => {
+                    assert!(message.starts_with("DeepSeek tool protocol:"));
+                }
+                (actual, expected) => panic!("unexpected protocol decision {expected}: {actual:?}"),
+            }
         }
+        assert!(matches!(
+            protocol_decision(ProtocolError::OutputTooLarge),
+            ProtocolDecision::Fail(message) if message == "DeepSeek tool protocol: OutputTooLarge"
+        ));
+        assert!(matches!(
+            protocol_decision(ProtocolError::InvalidJson),
+            ProtocolDecision::Retry { correction, .. }
+                if correction == "Your previous response was rejected: InvalidJson. Reply again with exactly one valid JSON protocol object and no prose."
+        ));
     }
 }

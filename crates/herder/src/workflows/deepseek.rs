@@ -54,13 +54,10 @@ impl AskOptions {
                     .unwrap_or(defaults.max_output_bytes),
             },
         )
-        .map_err(protocol_error)
+        .map_err(decide::protocol_error)
     }
 }
 
-fn protocol_error(error: ProtocolError) -> String {
-    format!("DeepSeek tool protocol: {error:?}")
-}
 fn turn_prompt(prompt: &str, round: u16) -> String {
     if let Ok(mut value) = serde_json::from_str::<Value>(prompt)
         && value["type"] == "tool_results"
@@ -183,88 +180,77 @@ impl WorkflowApplication {
                 }
             },
         };
-        let stage = decide::saved_stage(&saved["stage"]);
-        if stage == decide::SavedStage::Reconcile {
-            return self.fail_deepseek(
-                &id,
-                &source,
-                &journal,
-                &pending,
-                &call,
-                "a DeepSeek mutation has UNKNOWN outcome and requires receipt reconciliation"
-                    .into(),
-            );
-        }
-        if stage == decide::SavedStage::Executing {
-            let plan = match decide::saved_plan(&saved["plan"]) {
-                Ok(value) => value,
-                Err(error) => {
-                    return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
-                }
-            };
-            let results = match self
-                .execute_deepseek_plan(&id, &call, &mut state, plan, true)
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => {
-                    return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
-                }
-            };
-            let prompt = match tool_results_prompt(&results) {
-                Ok(value) => value,
-                Err(error) => {
-                    return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
-                }
-            };
-            self.persist_deepseek(
-                &id,
-                &call.key,
-                &session_ref,
-                &state,
-                "ready",
-                Some(&prompt),
-                json!({"event":"tool_results","count":results.len()}),
-            );
-            return;
-        }
-        if stage == decide::SavedStage::Ready {
-            let prompt = decide::ready_prompt(
-                &state,
-                &saved["next_prompt"],
-                &call.args["prompt"],
-                &loop_,
-                &options.tools,
-            );
-            if let Err(error) = self
-                .send_deepseek(&id, &call, &session_ref, &prompt, state.rounds + 1)
-                .await
-            {
+        match decide::stage_decision(&saved["stage"]) {
+            decide::StageDecision::Fail(error) => {
                 return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
             }
-            return;
+            decide::StageDecision::ExecuteSavedPlan => {
+                let plan = match decide::saved_plan(&saved["plan"]) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                    }
+                };
+                let results = match self
+                    .execute_deepseek_plan(&id, &call, &mut state, plan, true)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                    }
+                };
+                let prompt = match tool_results_prompt(&results) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                    }
+                };
+                self.persist_deepseek(
+                    &id,
+                    &call.key,
+                    &session_ref,
+                    &state,
+                    "ready",
+                    Some(&prompt),
+                    json!({"event":"tool_results","count":results.len()}),
+                );
+                return;
+            }
+            decide::StageDecision::SendPrompt => {
+                let prompt = decide::ready_prompt(
+                    &state,
+                    &saved["next_prompt"],
+                    &call.args["prompt"],
+                    &loop_,
+                    &options.tools,
+                );
+                if let Err(error) = self
+                    .send_deepseek(&id, &call, &session_ref, &prompt, state.rounds + 1)
+                    .await
+                {
+                    return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                }
+                return;
+            }
+            decide::StageDecision::ReadAnswer => {}
         }
         let sent_at = saved["sent_at"].as_u64().unwrap_or(0);
         let last_message_id = saved["last_message_id"].as_str();
-        let answer = match self
-            .read_deepseek_answer(&session_ref, last_message_id)
-            .await
-        {
-            Ok(Some(value)) => value,
-            Ok(None) => match decide::answer_poll(unix_ms(), sent_at, options.timeout_ms) {
-                decide::AnswerPoll::Wait => return,
-                decide::AnswerPoll::Timeout => {
-                    return self.fail_deepseek(
-                        &id,
-                        &source,
-                        &journal,
-                        &pending,
-                        &call,
-                        "DeepSeek answer timed out".into(),
-                    );
+        let answer = match decide::answer_read_decision(
+            self.read_deepseek_answer(&session_ref, last_message_id)
+                .await,
+        ) {
+            decide::AnswerReadDecision::Take(answer) => answer,
+            decide::AnswerReadDecision::CheckTimeout => {
+                match decide::answer_timeout_decision(unix_ms(), sent_at, options.timeout_ms) {
+                    decide::AnswerTimeoutDecision::Wait => return,
+                    decide::AnswerTimeoutDecision::Fail(error) => {
+                        return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                    }
                 }
-            },
-            Err(error) => {
+            }
+            decide::AnswerReadDecision::Fail(error) => {
                 return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
             }
         };
@@ -274,34 +260,26 @@ impl WorkflowApplication {
             &format!("workflow:{id}:{}", call.key),
         ) {
             Ok(value) => value,
-            Err(error) if decide::is_schema_correction(&error) => {
-                let correction = format!(
-                    "Your previous response was rejected: {error:?}. Reply again with exactly one valid JSON protocol object and no prose."
-                );
-                self.persist_deepseek_correction(
-                    &id,
-                    &call.key,
-                    &session_ref,
-                    &state,
-                    &correction,
-                    &answer.message_id,
-                    json!({"event":"schema_correction","error":format!("{error:?}")}),
-                );
-                return;
-            }
-            Err(error) => {
-                return self.fail_deepseek(
-                    &id,
-                    &source,
-                    &journal,
-                    &pending,
-                    &call,
-                    protocol_error(error),
-                );
-            }
+            Err(error) => match decide::protocol_decision(error) {
+                decide::ProtocolDecision::Retry { error, correction } => {
+                    self.persist_deepseek_correction(
+                        &id,
+                        &call.key,
+                        &session_ref,
+                        &state,
+                        &correction,
+                        &answer.message_id,
+                        json!({"event":"schema_correction","error":format!("{error:?}")}),
+                    );
+                    return;
+                }
+                decide::ProtocolDecision::Fail(error) => {
+                    return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                }
+            },
         };
-        match envelope {
-            ModelEnvelope::Final { output } => {
+        match decide::accepted_envelope(envelope) {
+            decide::AcceptedEnvelope::Complete(output) => {
                 self.release_deepseek_slot(&id, &call.key);
                 let mut completed = journal;
                 stamp_journal(
@@ -316,7 +294,7 @@ impl WorkflowApplication {
                 );
                 self.spawn_advance(id, source, completed);
             }
-            ModelEnvelope::ToolCalls { calls } => {
+            decide::AcceptedEnvelope::ExecuteTools(calls) => {
                 let plan = loop_.plan(&mut state, calls, &format!("workflow:{id}:{}", call.key));
                 if let Err(error) = self.persist_tool_plan(
                     &id,
