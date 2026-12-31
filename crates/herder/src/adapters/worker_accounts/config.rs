@@ -32,7 +32,10 @@ pub(super) fn put(object: &CstObject, key: &str, value: &Value) {
 pub(super) fn overlay(object: &CstObject, tree: &Value) -> io::Result<()> {
     for (key, value) in tree.as_object().ok_or_else(invalid)? {
         match value {
-            Value::Object(_) => overlay(&object.object_value_or_create(key).ok_or_else(invalid)?, value)?,
+            Value::Object(_) => overlay(
+                &object.object_value_or_create(key).ok_or_else(invalid)?,
+                value,
+            )?,
             _ => put(object, key, value),
         }
     }
@@ -41,9 +44,13 @@ pub(super) fn overlay(object: &CstObject, tree: &Value) -> io::Result<()> {
 /// Takes back what `overlay` wrote, unless somebody changed it since.
 pub(super) fn withdraw(object: &CstObject, tree: &Value) {
     for (key, expected) in tree.as_object().into_iter().flatten() {
-        let Some(prop) = object.get(key) else { continue };
+        let Some(prop) = object.get(key) else {
+            continue;
+        };
         if expected.is_object() {
-            let Some(inner) = object.object_value(key) else { continue };
+            let Some(inner) = object.object_value(key) else {
+                continue;
+            };
             withdraw(&inner, expected);
             if inner.properties().is_empty() {
                 prop.remove();
@@ -53,14 +60,21 @@ pub(super) fn withdraw(object: &CstObject, tree: &Value) {
         }
     }
 }
-pub(super) fn edited(text: &str, edit: impl FnOnce(&CstObject) -> io::Result<()>) -> io::Result<String> {
+pub(super) fn edited(
+    text: &str,
+    edit: impl FnOnce(&CstObject) -> io::Result<()>,
+) -> io::Result<String> {
     let root = parse(text)?;
     edit(&root.object_value().ok_or_else(invalid)?)?;
     Ok(root.to_string())
 }
 /// The tree a marker file remembers. Up to 29.12.2026 it held only providers.
 pub(super) fn remembered(state: &Value) -> Value {
-    if state["pins"].is_object() { json!({"providers": state["pins"]}) } else { state["tree"].clone() }
+    if state["pins"].is_object() {
+        json!({"providers": state["pins"]})
+    } else {
+        state["tree"].clone()
+    }
 }
 pub(super) fn replace(file: &Path, old: Option<&str>, new: &str) -> io::Result<()> {
     use std::io::Write;
@@ -90,7 +104,11 @@ pub(super) fn replace(file: &Path, old: Option<&str>, new: &str) -> io::Result<(
 // Keep only the public fields written here, never provider credentials.
 pub(super) fn local(file: &Path, tree: Option<&Value>) -> io::Result<Vec<&'static str>> {
     let marker = file.with_extension("jsonc.herder-pins");
-    let read = |file: &Path| file.try_exists()?.then(|| fs::read_to_string(file)).transpose();
+    let read = |file: &Path| {
+        file.try_exists()?
+            .then(|| fs::read_to_string(file))
+            .transpose()
+    };
     let previous = read(&marker)?;
     if previous.is_none() && tree.is_none() {
         return Ok(Vec::new());
@@ -130,6 +148,10 @@ pub(super) fn local(file: &Path, tree: Option<&Value>) -> io::Result<Vec<&'stati
     } else if !had_backup || previous.is_some() {
         written.push(".opencode/opencode.jsonc.herder.bak");
     }
-    replace(&marker, previous.as_deref(), &json!({"created":created,"tree":tree}).to_string())?;
+    replace(
+        &marker,
+        previous.as_deref(),
+        &json!({"created":created,"tree":tree}).to_string(),
+    )?;
     Ok(written)
 }

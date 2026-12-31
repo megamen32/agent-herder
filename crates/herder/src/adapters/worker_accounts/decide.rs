@@ -3,25 +3,44 @@ use super::*;
 use std::collections::BTreeSet;
 
 pub(super) fn titled(name: &str, alias: &str, known: &[&str]) -> String {
-    let bare = known.iter().find_map(|known| name.strip_suffix(&format!(" · {known}"))).unwrap_or(name);
+    let bare = known
+        .iter()
+        .find_map(|known| name.strip_suffix(&format!(" · {known}")))
+        .unwrap_or(name);
     format!("{bare} · {alias}")
 }
 
 /// The rows of one provider that follow from the accounts: a plain row runs on
 /// the usual account and says so, `<account>/<row>` on another one. `None`
 /// removes a row that herder made for an account it no longer knows.
-pub(super) fn rows(models: &WorkerModels, provider: &str, base: &Value) -> io::Result<Vec<(String, Option<Value>)>> {
+pub(super) fn rows(
+    models: &WorkerModels,
+    provider: &str,
+    base: &Value,
+) -> io::Result<Vec<(String, Option<Value>)>> {
     let current = base["models"].as_object().ok_or_else(invalid)?;
     if current.values().any(|row| !row.is_object()) {
         return Err(invalid());
     }
-    let accounts: Vec<_> = models.accounts.iter().filter_map(|(alias, map)| Some((alias.as_str(), map.get(provider)?.as_str()))).collect();
+    let accounts: Vec<_> = models
+        .accounts
+        .iter()
+        .filter_map(|(alias, map)| Some((alias.as_str(), map.get(provider)?.as_str())))
+        .collect();
     let aliases: Vec<_> = accounts.iter().map(|(alias, _)| *alias).collect();
-    let owners: Vec<_> = accounts.iter().map(|(_, prefix)| *prefix).chain(["main"]).collect();
+    let owners: Vec<_> = accounts
+        .iter()
+        .map(|(_, prefix)| *prefix)
+        .chain(["main"])
+        .collect();
     let usual = pick::plain(models, provider);
-    let made = |key: &str, row: &Value| key.split_once('/').is_some_and(|(alias, _)| {
-        row["name"].as_str().is_some_and(|name| name.ends_with(&format!(" · {alias}")))
-    });
+    let made = |key: &str, row: &Value| {
+        key.split_once('/').is_some_and(|(alias, _)| {
+            row["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with(&format!(" · {alias}")))
+        })
+    };
     let mut wanted: Vec<(String, Option<Value>)> = Vec::new();
     for (key, row) in current.iter().filter(|(key, row)| !made(key, row)) {
         let id = row["modelID"].as_str().unwrap_or(key);
@@ -35,13 +54,19 @@ pub(super) fn rows(models: &WorkerModels, provider: &str, base: &Value) -> io::R
             let mut row = row.clone();
             row["name"] = json!(titled(name, alias, &aliases));
             row["modelID"] = json!(format!("{prefix}/{id}"));
-            let key = if usual == Some(*alias) { key.clone() } else { format!("{alias}/{key}") };
+            let key = if usual == Some(*alias) {
+                key.clone()
+            } else {
+                format!("{alias}/{key}")
+            };
             wanted.push((key, Some(row)));
         }
     }
-    let gone: Vec<_> = current.iter()
+    let gone: Vec<_> = current
+        .iter()
         .filter(|(key, row)| made(key, row) && !wanted.iter().any(|(kept, _)| kept == *key))
-        .map(|(key, _)| (key.clone(), None)).collect();
+        .map(|(key, _)| (key.clone(), None))
+        .collect();
     wanted.extend(gone);
     Ok(wanted)
 }
@@ -50,17 +75,26 @@ pub(super) fn rows(models: &WorkerModels, provider: &str, base: &Value) -> io::R
 /// switched off, and if the usual model is one of them, the same model on an
 /// account it takes stands in.
 pub(super) fn hidden(models: &WorkerModels, topic: &str, config: &Value) -> Option<Value> {
-    let served: BTreeSet<_> = models.accounts.values().flat_map(|map| map.keys()).collect();
+    let served: BTreeSet<_> = models
+        .accounts
+        .values()
+        .flat_map(|map| map.keys())
+        .collect();
     let refused = |model: &str| allowed::refused_model(models, topic, model);
     let mut tree = json!({});
     for provider in served {
-        let keys = config["providers"][provider]["models"].as_object().into_iter().flat_map(|rows| rows.keys());
+        let keys = config["providers"][provider]["models"]
+            .as_object()
+            .into_iter()
+            .flat_map(|rows| rows.keys());
         for key in keys.filter(|key| refused(&format!("{provider}/{key}"))) {
             tree["providers"][provider]["models"][key] = json!({"disabled": true});
         }
     }
     if let Some(usual) = config["model"].as_str().filter(|model| refused(model))
-        && let Some(other) = pick::every(models, usual).into_iter().find(|id| !refused(id))
+        && let Some(other) = pick::every(models, usual)
+            .into_iter()
+            .find(|id| !refused(id))
     {
         tree["model"] = json!(other);
     }
@@ -72,7 +106,6 @@ pub(super) fn hidden(models: &WorkerModels, topic: &str, config: &Value) -> Opti
 pub(super) fn needs_sync(pin: Option<&Value>, marker_exists: bool) -> bool {
     pin.is_some() || marker_exists
 }
-
 
 pub(super) fn local_error_reason(kind: io::ErrorKind) -> &'static str {
     match kind {
@@ -121,8 +154,14 @@ mod tests {
     #[test]
     fn exclude_error_reason_table() {
         for (kind, expected) in [
-            (io::ErrorKind::PermissionDenied, "нет доступа к исключениям Git"),
-            (io::ErrorKind::NotFound, "не удалось обновить исключения Git"),
+            (
+                io::ErrorKind::PermissionDenied,
+                "нет доступа к исключениям Git",
+            ),
+            (
+                io::ErrorKind::NotFound,
+                "не удалось обновить исключения Git",
+            ),
             (io::ErrorKind::Other, "не удалось обновить исключения Git"),
         ] {
             assert_eq!(exclude_error_reason(kind), expected);

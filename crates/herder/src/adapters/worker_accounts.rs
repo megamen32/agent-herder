@@ -4,12 +4,12 @@ use crate::application::{
     coordination::{
         channel_store::ChannelStore,
         hand_out::known_projects,
-        worker_models::{Project, WorkerModels, file},
+        worker_models::{allowed, file, pick, Project, WorkerModels},
     },
     router_quota::path,
 };
 use jsonc_parser::cst::{CstInputValue as Input, CstObject, CstRootNode};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -18,7 +18,7 @@ use std::{
 };
 
 mod config;
-pub(super) mod decide;
+mod decide;
 mod sync;
 mod worktrees;
 
@@ -34,7 +34,11 @@ fn update(store: &ChannelStore, models: &WorkerModels) -> Option<String> {
     }
     let global =
         path("OPENCODE_CONFIG_DIR", ".config/opencode", "opencode.jsonc").unwrap_or_default();
-    sync::sync(&global, models, &known_projects(store, models).unwrap_or_default())
+    sync::sync(
+        &global,
+        models,
+        &known_projects(store, models).unwrap_or_default(),
+    )
 }
 
 pub fn initialize(store: &ChannelStore) -> io::Result<()> {

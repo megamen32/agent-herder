@@ -1,4 +1,7 @@
-//! Synchronize shared provider rows and project-local account exclusions.\nuse super::*;\n\npub(super) fn exclude_written(tree: &Path, paths: &[&str]) -> io::Result<()> {
+//! Synchronize shared provider rows and project-local account exclusions.
+use super::*;
+
+pub(super) fn exclude_written(tree: &Path, paths: &[&str]) -> io::Result<()> {
     if paths.is_empty() || !tree.join(".git").exists() {
         return Ok(());
     }
@@ -47,7 +50,8 @@
     }
     replace(&exclude, old.as_deref(), &new)
 }
-\npub(super) fn tracked(file: &Path) -> io::Result<bool> {
+
+pub(super) fn tracked(file: &Path) -> io::Result<bool> {
     let relative = Path::new(".opencode/opencode.jsonc");
     let output = Command::new("git")
         .current_dir(file.parent().and_then(Path::parent).ok_or_else(invalid)?)
@@ -66,8 +70,12 @@
         Err(invalid())
     }
 }
-/// Brings the rows of the accounts into the common settings and returns these.
-pub(super) fn providers(global: &Path, models: &WorkerModels, problems: &mut Vec<String>) -> io::Result<Value> {
+
+pub(super) fn providers(
+    global: &Path,
+    models: &WorkerModels,
+    problems: &mut Vec<String>,
+) -> io::Result<Value> {
     let text = fs::read_to_string(global)?;
     let root = parse(&text)?;
     let config = root.to_serde_value().ok_or_else(invalid)?;
@@ -75,19 +83,35 @@ pub(super) fn providers(global: &Path, models: &WorkerModels, problems: &mut Vec
         .object_value()
         .and_then(|o| o.object_value("providers"))
         .ok_or_else(invalid)?;
-    let plain = |s: &String| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let plain = |s: &String| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
     for (alias, map) in &models.accounts {
         for (provider, _) in map.iter().filter(|(provider, prefix)| {
-            ![alias, provider, prefix].into_iter().all(plain) || !config["providers"][provider.as_str()]["models"].is_object()
+            ![alias, provider, prefix].into_iter().all(plain)
+                || !config["providers"][provider.as_str()]["models"].is_object()
         }) {
             problems.push(format!("{alias}: провайдер {provider} не настроен"));
         }
     }
-    let served: BTreeSet<_> = models.accounts.iter()
-        .filter(|(alias, map)| plain(alias) && map.iter().all(|(provider, prefix)| plain(provider) && plain(prefix)))
-        .flat_map(|(_, map)| map.keys()).collect();
+    let served: BTreeSet<_> = models
+        .accounts
+        .iter()
+        .filter(|(alias, map)| {
+            plain(alias)
+                && map
+                    .iter()
+                    .all(|(provider, prefix)| plain(provider) && plain(prefix))
+        })
+        .flat_map(|(_, map)| map.keys())
+        .collect();
     for provider in served {
-        let Some(target) = providers.object_value(provider).and_then(|provider| provider.object_value("models")) else {
+        let Some(target) = providers
+            .object_value(provider)
+            .and_then(|provider| provider.object_value("models"))
+        else {
             continue;
         };
         for (key, row) in rows(models, provider, &config["providers"][provider])? {
