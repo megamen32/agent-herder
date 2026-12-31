@@ -25,9 +25,10 @@ impl WorkflowApplication {
             .cloned()
             .unwrap_or_default();
         // An intent without an answer is a call that a stop of herder cut.
-        if let Some(pending) = stored.as_ref().and_then(|job| job.result.as_ref())
-            .and_then(|result| serde_json::from_value::<Vec<PendingCall>>(result["pending"].clone()).ok())
+        if let Some((pending, saved)) = stored.as_ref().and_then(|job| job.result.as_ref())
+            .and_then(|result| Some((serde_json::from_value::<Vec<PendingCall>>(result["pending"].clone()).ok()?, result)))
         {
+            self.reconcile_cut_goal_sets(&id, &mut journal, &pending, saved).await;
             cut_call::reopen(&mut journal, &pending, stable_exec_order);
         }
         let args = stored
@@ -282,7 +283,8 @@ impl WorkflowApplication {
                                 if stable_exec_order {
                                     sequence_journal(&mut journal);
                                 }
-                                let (intent, metadata) = self.snapshot(
+                                let item_before = self.goal_item_before(&id, call).await;
+                                let (mut intent, metadata) = self.snapshot(
                                     &id,
                                     &source,
                                     &journal,
@@ -291,6 +293,9 @@ impl WorkflowApplication {
                                     Some((&pending, due_at)),
                                     completion_cursor,
                                 );
+                                if let Some(item) = item_before {
+                                    intent["goal_set_before"][&call.key] = item;
+                                }
                                 if !self.record(
                                     &id,
                                     JobState::Running,
