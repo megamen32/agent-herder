@@ -9,12 +9,17 @@ const SCRIPT: &str = include_str!("../../../../assets/chatgpt-network.js");
 /// The hash of the script file (12 hex characters): the page's `ready` event carries it.
 fn script_version() -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(SCRIPT.as_bytes()).iter().take(6).map(|byte| format!("{byte:02x}")).collect()
+    let mut hash = Sha256::new();
+    hash.update(SCRIPT.as_bytes());
+    hash.update(crate::adapters::chatgpt::reload::HISTORY_RETRY_JS.as_bytes());
+    hash.finalize().iter().take(6).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The code that is saved: the file with its own hash in it.
 fn script_code() -> String {
-    SCRIPT.replace("@@VERSION@@", &script_version())
+    SCRIPT.replace("@@VERSION@@", &script_version()).replace(
+        "/* @@HISTORY_RETRY@@ */", crate::adapters::chatgpt::reload::HISTORY_RETRY_JS,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,7 +516,7 @@ impl PageConnection {
     /// Schedule a reload only if the document itself confirms no draft or active answer stream.
     /// A definite refusal does nothing; an uncertain scheduling receipt is reconciled by the caller,
     /// as before (the reload can destroy the evaluation context), never by repeating the reload here.
-    pub(crate) async fn reload_guarded(&mut self, why: &'static str) -> bool {
+    pub(crate) async fn reload_guarded(&mut self, why: &str) -> bool {
         use crate::adapters::chatgpt::reload;
         let open = self.evaluate(reload::STREAMS_JS).await.ok().and_then(|value| value.as_u64());
         if !reload::allowed(open) {

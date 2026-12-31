@@ -25,7 +25,7 @@ pub(super) fn provider_read(op: &str) -> bool {
 }
 
 /// What the server asked for, in seconds (a number or an HTTP date); 0 when absent or unreadable.
-fn server_secs(header: Option<&str>, now: u64) -> u64 {
+pub(super) fn server_secs(header: Option<&str>, now: u64) -> u64 {
     let value = header.unwrap_or_default().trim();
     value.parse().unwrap_or_else(|_| {
         chrono::DateTime::parse_from_rfc2822(value)
