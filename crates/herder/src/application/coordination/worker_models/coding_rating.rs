@@ -44,29 +44,19 @@ pub(super) fn valid_score(score: f64) -> bool {
     (0.0..=100.0).contains(&score)
 }
 
-/// Map only known harness namespaces, never match by a model-name substring
-/// or by a shortened version. Claude Code uses dashes in its exact API IDs.
+/// Use the source's canonical key for a known model, without embedding adapter
+/// namespaces in the application layer. The source list is the authority for
+/// harmless punctuation differences in an API model ID.
 fn model_key(resolved: &str) -> String {
     let lower = resolved.to_ascii_lowercase();
-    let (provider, id) = lower.split_once('/').unwrap_or(("", lower.as_str()));
-    let vendor = match provider {
-        "opencodex" | "codex" | "ocx" | "openai" => "openai",
-        "zai-coding-plan" | "zhipuai-coding-plan" | "zhipuai" | "zhipu" | "zai" | "z-ai" | "glm" => "z-ai",
-        "minimax-coding-plan" | "minimax" => "minimax",
-        "claude-code" | "claude" | "anthropic" => "anthropic",
-        "" if id.starts_with("claude-") => "anthropic",
-        other => other,
-    };
-    if vendor == "anthropic" {
-        for (_, key) in source::MODELS {
-            if let Some(api_id) = key.strip_prefix("anthropic/")
-                && api_id.replace('.', "-") == id
-            {
-                return key.to_owned();
-            }
-        }
-    }
-    if vendor.is_empty() { lower } else { format!("{vendor}/{id}") }
+    let id = lower.rsplit_once('/').map_or(lower.as_str(), |(_, id)| id);
+    source::MODELS
+        .iter()
+        .find_map(|(_, key)| {
+            let canonical = key.rsplit_once('/').map_or(*key, |(_, id)| id);
+            (canonical == id || canonical.replace('.', "-") == id).then(|| (*key).to_owned())
+        })
+        .unwrap_or(lower)
 }
 
 /// The effective numbers used by the page and available to hand-out policy.
