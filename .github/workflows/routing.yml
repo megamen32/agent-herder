@@ -116,10 +116,6 @@ jobs:
           node --test crates/herder/assets/chatgpt-network.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
           node --test tests/human-question-inbox-model.test.mjs tests/human-question-service-worker.test.mjs tests/human-question-push-client.test.mjs
 
-      - uses: actions/setup-python@v5
-        if: inputs.macos_target != ''
-        with:
-          python-version: "3.11"
       - name: Build exact-source macOS archive
         if: inputs.macos_target != ''
         shell: bash

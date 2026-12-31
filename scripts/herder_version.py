@@ -4,7 +4,6 @@
 import argparse
 import re
 import subprocess
-import tomllib
 
 from release_channel import cap_notes, parse_version
 
@@ -25,9 +24,19 @@ def build_version(base, sha, generation, tag=""):
     return f"{base}-dev.{generation}+{sha}"
 
 
+def package_version(manifest):
+    # The release crate deliberately uses a literal version in its [package]
+    # table. Refuse inherited or ambiguous versions instead of stamping a guess.
+    table = re.search(r"(?ms)^\[package\]\s*\n(.*?)(?=^\[|\Z)", manifest)
+    versions = re.findall(r'(?m)^\s*version\s*=\s*"([^"]+)"\s*(?:#.*)?$', table[1]) if table else []
+    if len(versions) != 1:
+        raise ValueError("expected one literal version in the [package] table")
+    return versions[0]
+
+
 def version_for(sha, tag=""):
     sha = git("rev-parse", sha + "^{commit}")
-    base = tomllib.loads(git("show", f"{sha}:crates/herder/Cargo.toml"))["package"]["version"]
+    base = package_version(git("show", f"{sha}:crates/herder/Cargo.toml"))
     if git("rev-parse", "--is-shallow-repository") == "true":
         raise ValueError("use a complete checkout (fetch-depth: 0) to number dev builds")
     return build_version(base, sha, int(git("rev-list", "--count", "--first-parent", sha)), tag)

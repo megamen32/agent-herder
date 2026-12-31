@@ -61,9 +61,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -129,9 +126,6 @@ jobs:
       - run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
       - run: npm ci --ignore-scripts
       - run: npx vite build --config vite.config.ts
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - name: Stamp the web build
         env:
           RELEASE_TAG: ${{ inputs.version }}
@@ -182,9 +176,6 @@ jobs:
             crates/herder -> ../../target-rust-core
           shared-key: rust-release-22.04-${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - name: Release build of the deployed binaries
         shell: bash
         run: |
