@@ -299,8 +299,17 @@ impl JobRegistry {
     pub fn resume_interrupted(&self, id: &str) -> io::Result<Option<JobRecord>> {
         self.update_allow_interrupted(id, |job| {
             if job.state == JobState::Interrupted {
+                if job.kind == "workflow"
+                    && let Some(metadata) = job.metadata.as_mut().and_then(serde_json::Value::as_object_mut)
+                {
+                    let key = super::WORKFLOW_OWNER_RECOVERY;
+                    let epoch = metadata.get(key).and_then(serde_json::Value::as_u64)
+                        .map_or(job.updated_at_ms, |prior| job.updated_at_ms.max(prior.saturating_add(1)));
+                    metadata.insert(key.into(), epoch.into());
+                }
                 job.state = JobState::Waiting;
                 job.status_message = Some("job resumed after owner restart".into());
+                job.error = None;
             }
         })
     }

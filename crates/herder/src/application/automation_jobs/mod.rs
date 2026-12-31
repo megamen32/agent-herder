@@ -28,3 +28,6 @@ pub use listing::listed;
 pub use registry::JobRegistry;
 pub use types::{JobRecord, JobState};
 pub(crate) use types::publication_unconfirmed;
+
+/// Durable interruption epoch published with the regular workflow resume.
+pub(crate) const WORKFLOW_OWNER_RECOVERY: &str = "workflow_owner_recovery_epoch";

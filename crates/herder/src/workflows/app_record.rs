@@ -193,6 +193,7 @@ impl WorkflowApplication {
                 "stable_exec_order",
                 "owner_instance_id",
                 "owner_principal",
+                crate::application::automation_jobs::WORKFLOW_OWNER_RECOVERY,
                 "native_exec_policy",
                 "native_exec_protocol",
                 "workflow",
