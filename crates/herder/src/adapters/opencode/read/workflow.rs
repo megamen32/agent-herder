@@ -138,6 +138,7 @@ pub fn opencode_observation(
         None => Ok(None),
     };
     AskObservation {
+        opencode_answer_model: None,
         native_question: None,
         activity,
         last_assistant,
@@ -157,6 +158,7 @@ mod tests {
         let row = |id: &str, role: &str, parent: &str, running_tool| OpenCodeMessage {
             id: id.into(),
             parent_id: Some(parent.into()),
+            model: None,
             role: role.into(),
             text: String::new(),
             created: 0.0,
