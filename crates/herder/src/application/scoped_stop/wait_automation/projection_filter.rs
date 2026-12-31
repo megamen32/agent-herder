@@ -1,5 +1,5 @@
 //! Pure eligibility and edge-set policy for the durable wait graph.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn pending(phase: &str, wake_cancelled: bool, completed: bool) -> bool {
     phase == "armed" && !wake_cancelled && !completed
@@ -20,6 +20,29 @@ pub(super) fn insert_distinct(
         return false;
     }
     edges.insert(pair);
+    true
+}
+
+pub(super) type ExternalWaits = BTreeMap<(String, &'static str, String), Option<u64>>;
+
+/// A timer is its admitted rule and a workflow is its admitted run, never a
+/// synthetic session. Repeated waits for the same run create one edge.
+pub(super) fn insert_external(
+    waits: &mut ExternalWaits,
+    waiter: String,
+    kind: &'static str,
+    target: String,
+    due: Option<u64>,
+    max: usize,
+) -> bool {
+    let key = (waiter, kind, target);
+    if waits.contains_key(&key) {
+        return waits.get(&key) == Some(&due);
+    }
+    if waits.len() >= max {
+        return false;
+    }
+    waits.insert(key, due);
     true
 }
 
@@ -61,4 +84,15 @@ mod tests {
         assert!(!insert_distinct(&mut edges, &queued, third, 1));
         assert_eq!(edges, BTreeSet::from([second]));
     }
+    #[test]
+    fn external_records_keep_entity_kind_distinct_and_bound_duplicates() {
+        let mut waits = ExternalWaits::new();
+        assert!(insert_external(&mut waits, "owner".into(), "timer", "ref".into(), Some(9), 2));
+        assert!(insert_external(&mut waits, "owner".into(), "workflow_run", "ref".into(), None, 2));
+        assert!(insert_external(&mut waits, "owner".into(), "workflow_run", "ref".into(), None, 2));
+        assert!(!insert_external(&mut waits, "owner".into(), "timer", "ref".into(), Some(10), 2));
+        assert!(!insert_external(&mut waits, "other".into(), "timer", "ref".into(), Some(9), 2));
+        assert_eq!(waits.len(), 2);
+    }
+
 }

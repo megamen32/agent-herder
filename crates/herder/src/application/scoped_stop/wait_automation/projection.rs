@@ -1,10 +1,10 @@
-//! A bounded read-only graph of actual durable armed session-completion waits.
-//! No wake messages, native records, authority tokens, or rule identities leave
-//! the projection. Every visible canonical endpoint also needs current read grant.
+//! A bounded read-only graph of actual durable armed canonical waits.
+//! No wake messages, native records, authority tokens or private rule payloads
+//! leave the projection. Every visible waiter needs the current read grant.
 use super::*;
 #[path = "projection_filter.rs"]
 mod filter;
-use filter::{insert_distinct, pending};
+use filter::{ExternalWaits, insert_distinct, insert_external, pending};
 
 const MAX_RULES: usize = 256;
 const MAX_EDGES: usize = 256;
@@ -46,6 +46,10 @@ pub fn armed_session_wait_edges(
         .map_err(|_| "store_unavailable")?;
     let mut complete = true;
     let mut edges = BTreeSet::new();
+    // External wait targets are not sessions: keep their canonical rule/run
+    // references in a separate typed collection. Only the durable armed
+    // state is observed here; a run's live status is not inferred.
+    let mut external = ExternalWaits::new();
     let mut grants = BTreeMap::<String, bool>::new();
     let mut seen = 0;
     while let Some(row) = rows.next().map_err(|_| "store_unavailable")? {
@@ -70,12 +74,14 @@ pub fn armed_session_wait_edges(
         if &rule.target.owner.address().instance != instance {
             continue;
         }
-        let catalog::AutomationRule::SessionCompletion {
-            dependencies: refs, ..
-        } = &rule.rule
-        else {
+        if !matches!(
+            &rule.rule,
+            catalog::AutomationRule::SessionCompletion { .. }
+                | catalog::AutomationRule::Timer { .. }
+                | catalog::AutomationRule::WorkflowRunCompletion { .. }
+        ) {
             continue;
-        };
+        }
         let Ok(Some(state_raw)) = row.get::<_, Option<String>>(2) else {
             complete = false;
             continue;
@@ -87,28 +93,64 @@ pub fn armed_session_wait_edges(
         if !pending(&state.phase, state.wake_cancelled, false) {
             continue;
         }
+        if WaitAutomationApplication::validate_request(&rule.rule, &rule.request_key).is_err()
+            || !wait_sources::valid_id(&rule.session_ref)
+            || scope.validate(connection, &rule.target, true).is_err()
+        {
+            complete = false;
+            continue;
+        }
+        let catalog::AutomationRule::SessionCompletion {
+            dependencies: refs, ..
+        } = &rule.rule
+        else {
+            // Same checked waiter grant as the session edges. Workflow and
+            // timer references already belong to this admitted rule (and are
+            // readable through the existing authorized automation_get).
+            // Project no wake message, arguments, or workflow result.
+            if !rule.dependencies.is_empty() || !rule.next_dependencies.is_empty() {
+                complete = false;
+                continue;
+            }
+            if !grants.contains_key(&rule.session_ref) && grants.len() >= MAX_READ_GRANTS {
+                complete = false;
+                continue;
+            }
+            if !*grants.entry(rule.session_ref.clone()).or_insert_with(|| authorize(&rule.session_ref)) {
+                complete = false;
+                continue;
+            }
+            let target = match &rule.rule {
+                catalog::AutomationRule::Timer { .. } => rule.due_unix_ms
+                    .map(|due| ("timer", rule.rule_ref.clone(), Some(due))),
+                catalog::AutomationRule::WorkflowRunCompletion { run_id, .. } if wait_sources::valid_id(run_id) => {
+                    Some(("workflow_run", run_id.clone(), None))
+                }
+                _ => None,
+            };
+            let Some((kind, target, due)) = target else {
+                complete = false;
+                continue;
+            };
+            complete &= insert_external(
+                &mut external, rule.session_ref.clone(), kind, target, due, MAX_EDGES,
+            );
+            continue;
+        };
         let declared: BTreeSet<_> = refs.iter().map(String::as_str).collect();
         let captured: BTreeSet<_> = rule
             .dependencies
             .iter()
             .map(|p| p.session_ref.as_str())
             .collect();
-        if WaitAutomationApplication::validate_request(&rule.rule, &rule.request_key).is_err()
-            || declared != captured
+        if declared != captured
             || captured.len() != rule.dependencies.len()
             || rule.dependencies.iter().any(|p| p.native_turn.is_none())
             || rule
                 .next_dependencies
                 .iter()
                 .any(|r| !captured.contains(r.as_str()))
-            || !wait_sources::valid_id(&rule.session_ref)
         {
-            complete = false;
-            continue;
-        }
-        // Reuse the canonical proof check, including scope generation, stop
-        // epochs and current authority identity; no stale armed rule is shown.
-        if scope.validate(connection, &rule.target, true).is_err() {
             complete = false;
             continue;
         }
@@ -157,5 +199,12 @@ pub fn armed_session_wait_edges(
         .into_iter()
         .map(|(waiter, target)| json!({"waiter":waiter,"target":target,"armed":true}))
         .collect();
-    Ok(json!({"scope":"authorized_armed_session_waits","edges":edges,"complete":complete}))
+    let external_waits: Vec<_> = external.into_iter().map(|((waiter, kind, target_ref), due)| {
+        let mut row = json!({"waiter":waiter,"kind":kind,"target_ref":target_ref});
+        if let Some(due) = due {
+            row["due_unix_ms"] = json!(due);
+        }
+        row
+    }).collect();
+    Ok(json!({"scope":"authorized_armed_session_waits","edges":edges,"external_waits":external_waits,"complete":complete}))
 }
