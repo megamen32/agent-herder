@@ -27,6 +27,7 @@ use side::Side;
 #[path = "ahap_decide.rs"]
 mod decide;
 pub(crate) mod tab_limit;
+use super::ahap_contract;
 use crate::domain::adapter::BrowserSendDiagnostic;
 use decide::{admitted_turn_failed, browser_send_unconfirmed, codex_create_quota_not_submitted, not_created_reason, not_submitted_reason};
 use serde_json::{Value, json};
@@ -237,8 +238,9 @@ fn rpc(
     // owned-group cleanup: its reserved PID prevents signalling a reused group.
     let id = s.next_id;
     s.next_id = s.next_id.checked_add(1).ok_or(AhapError::BeforeSend)?;
+    let request = s.side.wire.request(id, method, &params).ok_or(AhapError::Unsupported)?;
     let mut data =
-        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+        serde_json::to_vec(&request)
             .map_err(|_| AhapError::BeforeSend)?;
     data.push(b'\n');
     if data.len() as u64 > MAX_FRAME {
@@ -288,6 +290,9 @@ fn rpc(
         if frame.get("id").and_then(Value::as_u64) != Some(id) {
             return Err(protocol_failure(s, method));
         }
+        let Some(frame) = s.side.wire.reply(frame) else {
+            return Err(protocol_failure(s, method));
+        };
         let Some(object) = frame.as_object() else {
             return Err(protocol_failure(s, method));
         };
@@ -414,6 +419,12 @@ impl AhapClient {
             + startup_timeout
                 .unwrap_or(config.timeout)
                 .min(config.timeout);
+        let wire = ahap_contract::mcp::Wire::from_setting(config.env.iter().rev()
+            .find(|(key, _)| key == ahap_contract::mcp::WIRE_ENV).map(|(_, value)| value.as_str()))
+            .ok_or(AhapError::InvalidConfig)?;
+        if wire == ahap_contract::mcp::Wire::Mcp && allow_owner_question_events {
+            return Err(AhapError::InvalidConfig);
+        }
         let mut cmd = Command::new(&config.executable);
         cmd.args(&config.args)
             .current_dir(&config.cwd)
@@ -445,7 +456,7 @@ impl AhapClient {
         // that merely came at the same moment, and made the connection unusable for a call. Every sender waits for its own
         // acknowledgement within its deadline, so there is at most one entry per waiting caller.
         let (writer, write_rx) = mpsc::channel();
-        let side = Side::new(writer.clone(), &config.instance_id);
+        let side = Side::new(writer.clone(), &config.instance_id, wire);
         let pump_side = side.clone();
         let eof = Arc::new(AtomicBool::new(false));
         let pump_eof = eof.clone();
@@ -511,6 +522,9 @@ impl AhapClient {
             }
         }
         if init["capabilities"]["accountSync"] == true {
+            if wire == ahap_contract::mcp::Wire::Mcp {
+                return Err(AhapError::Protocol);
+            }
             account::start(&side, &config.harness, &state.eof, deadline)?;
         }
         if methods.contains("init") && !lazy_init {

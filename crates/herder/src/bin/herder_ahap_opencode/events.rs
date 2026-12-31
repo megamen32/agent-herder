@@ -224,13 +224,19 @@ pub(super) async fn serve(profile: Profile<'static>, peer: OpenCodeConnection) -
     let mode = Delivery::from_setting(env::var("AHAP_EVENT_DELIVERY").ok().as_deref());
     tokio::task::spawn_blocking(move || {
         let inputs = std::iter::from_fn(|| rx.blocking_recv().flatten());
-        stdio::serve_stream(&profile, mode, inputs, io::stdout().lock(), |c| {
+        let invoke = |c: &Call| {
             Observation::Reply(if c.method() == "subscribeEvents" {
                 handle.block_on(subscribe(&peer, tx.clone()))
             } else {
                 handle.block_on(invoke(&peer, c))
             })
-        })
+        };
+        let output = io::stdout().lock();
+        match wire::mcp::Wire::from_setting(env::var(wire::mcp::WIRE_ENV).ok().as_deref()) {
+            Some(wire::mcp::Wire::Legacy) => stdio::serve_stream(&profile, mode, inputs, output, invoke),
+            Some(wire::mcp::Wire::Mcp) => herder::adapters::ahap_dispatch::mcp_stdio::serve(&profile, inputs, output, invoke),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown AHAP_WIRE")),
+        }
     })
     .await?
 }

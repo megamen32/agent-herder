@@ -6,7 +6,8 @@
 //! its answer is routed back by id; nothing else about the connection changes, and a read that
 //! times out never takes the connection down with it.
 use super::{AhapError, MAX_FRAME, ReadFailure};
-use serde_json::{Value, json};
+use crate::adapters::ahap_contract::mcp::Wire;
+use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{
@@ -28,6 +29,7 @@ pub(super) fn overtakes(method: &str) -> bool {
 use super::writer::{Failure, Order, Writer};
 
 pub(super) struct Side {
+    pub(super) wire: Wire,
     // Cleared by `close`: the runner then sees EOF once the connection's own writer is gone too.
     writer: Mutex<Option<Writer>>,
     // None once the runner has closed its output: no answer can come any more.
@@ -53,8 +55,9 @@ impl Drop for InFlight {
 }
 
 impl Side {
-    pub(super) fn new(writer: Writer, instance: &str) -> Arc<Self> {
+    pub(super) fn new(writer: Writer, instance: &str, wire: Wire) -> Arc<Self> {
         Arc::new(Self {
+            wire,
             writer: Mutex::new(Some(writer)),
             waiters: Mutex::new(Some(HashMap::new())),
             next: AtomicU64::new(BASE),
@@ -163,7 +166,8 @@ impl Side {
         if list_ttl.is_some() && timeout.is_zero() { return Err(AhapError::Read(ReadFailure::QueueTimeout)); }
         let deadline = Instant::now() + timeout;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let mut data = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+        let request = self.wire.request(id, method, &params).ok_or(AhapError::Unsupported)?;
+        let mut data = serde_json::to_vec(&request)
             .map_err(|_| AhapError::Read(ReadFailure::Unavailable))?;
         data.push(b'\n');
         if data.len() as u64 > MAX_FRAME {
@@ -205,6 +209,10 @@ impl Side {
                 mpsc::RecvTimeoutError::Timeout => ReadFailure::RpcTimeout,
                 mpsc::RecvTimeoutError::Disconnected => ReadFailure::Unavailable,
             }))?;
+        if frame["jsonrpc"] != "2.0" {
+            return Err(unavailable());
+        }
+        let frame = self.wire.reply(frame).ok_or_else(unavailable)?;
         match (frame.get("result"), frame.get("error")) {
             (Some(result), None) => Ok(result.clone()),
             (None, Some(error)) if error.get("code").and_then(Value::as_i64).is_some() => {

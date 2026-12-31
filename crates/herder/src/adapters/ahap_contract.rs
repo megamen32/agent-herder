@@ -2,6 +2,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub mod mcp;
 mod wire;
 pub use wire::*;
 pub mod readonly_permission;
