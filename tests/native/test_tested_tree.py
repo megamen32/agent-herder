@@ -43,10 +43,23 @@ def test_every_lane_leaves_its_mark_and_asks_for_it():
 
 
 def test_preflight_runs_fast_checks_but_not_full_lanes():
-    condition = re.search(r"^    if: (.+)$", job(FLOW, "rust-fast"), re.M)[1]
+    fast = job(FLOW, "rust-fast")
+    condition = re.search(r"^    if: (.+)$", fast, re.M)[1]
     assert "github.event_name == 'pull_request'" in condition
     assert "github.event_name == 'push' && github.ref == 'refs/heads/integration-preflight'" in condition
-    for name in ("rust-core-tests", "native-recovery", "browser-full"):
+    for name in ("rust-core-tests", "native-recovery", "browser-full", "rust-core"):
         condition = re.search(r"^    if: (.+)$", job(FLOW, name), re.M)[1]
         assert "github.ref != 'refs/heads/integration-preflight'" in condition
-        assert "needs.tested.outputs.integration != 'true'" in condition
+        # The main-only `tested` job is skipped on integration. A status function overrides
+        # Actions' implicit success() requirement on dependencies without ignoring cancellation.
+        assert "!cancelled()" in condition
+        if name != "rust-core":
+            assert "needs.tested.outputs.integration != 'true'" in condition
+
+
+def test_preflight_uses_main_when_a_push_has_no_pr_base():
+    planner = job(FLOW, "rust-fast").split("- name: Affected crates\n", 1)[1].split("\n      - ", 1)[0]
+    assert "BASE_REF: origin/${{ github.base_ref || 'main' }}" in planner
+    assert 'scripts/affected-crates.py "$BASE_REF"' in planner
+    # Explicit bash uses pipefail: a failed planner must not look like an empty plan.
+    assert "shell: bash" in planner

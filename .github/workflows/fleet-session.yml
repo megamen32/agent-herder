@@ -305,12 +305,15 @@ jobs:
           persist-credentials: false
       - name: Affected crates
         id: affected
+        shell: bash
+        env:
+          BASE_REF: origin/${{ github.base_ref || 'main' }}
         run: |
           # Both halves use the same planner tests; run them once (also on the single draft lane).
           if [ "${{ matrix.part }}" != others ]; then
             python3 -m unittest tests/native/test_affected_crates.py
           fi
-          crates=$(python3 scripts/affected-crates.py "origin/${{ github.base_ref }}" | tr '\n' ' ' | sed 's/ *$//')
+          crates=$(python3 scripts/affected-crates.py "$BASE_REF" | tr '\n' ' ' | sed 's/ *$//')
           echo "crates=$crates" >> "$GITHUB_OUTPUT"
           echo "affected: ${crates:-none}"
       - uses: actions/setup-node@v4
