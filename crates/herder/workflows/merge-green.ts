@@ -113,11 +113,24 @@ export const halves = <T>(all: T[]): T[][] => [all.slice(0, Math.ceil(all.length
 // Pure: a line of the description that begins with a ban counts, a mention in a sentence does not.
 export const banned = (body: string) => /^[\s>*_#-]*(do not|don'?t) merge\b/im.test(body);
 
+// Pure: parse the workflow's UTC timestamps without Date, which is absent in the sandbox.
+function epochOfIso(value: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z$/.exec(value);
+  if (!match) return Number.NaN;
+  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+  const adjustedYear = year - (month <= 2 ? 1 : 0), era = Math.floor(adjustedYear / 400);
+  const yoe = adjustedYear - era * 400, shiftedMonth = month + (month > 2 ? -3 : 9);
+  const doy = Math.floor((153 * shiftedMonth + 2) / 5) + day - 1;
+  const days = era * 146097 + yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy - 719468;
+  return days * 86400000 + Number(match[4]) * 3600000 + Number(match[5]) * 60000
+    + Number(match[6]) * 1000 + Number((match[7] ?? '').padEnd(3, '0').slice(0, 3) || 0);
+}
+
 // Pure: what to do about a PR that cannot be merged as it is.
 export function repairStep(p: Pull, items: Item[], tries: Counts, reruns: Counts, time: number): "leave" | "rerun" | "repair" | "stuck" {
   const id = itemOf(p), item = items.find(known => known.id === id);
   // A blocked repair lost its worker: after two hours nobody is at it any more and the next try is due.
-  const lost = item?.state === "blocked" && time - Date.parse(item.at ?? "") > 2 * 3600000;
+  const lost = item?.state === "blocked" && time - epochOfIso(item.at ?? "") > 2 * 3600000;
   if (item && !lost && !["done", "cancelled"].includes(item.state)) return "leave";
   if (p.mergeable !== "CONFLICTING" && failed(p).some(check => check.run) && !reruns[`${keyOf(p)}@${p.head}`]) return "rerun";
   if (p.mergeable !== "CONFLICTING" && cut(p)) return "leave";
