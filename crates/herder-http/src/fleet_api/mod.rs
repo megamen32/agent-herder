@@ -55,34 +55,6 @@ pub fn cabinet(fleet: Arc<Fleet>) -> Router {
         ))
 }
 
-/// Independent of peer discovery: the browser must not use a previous profile
-/// or a read-only panel login as proof of the current cache owner.
-pub(crate) fn cache_identity(fleet: Arc<Fleet>, sso: Arc<crate::oauth::OAuthService>) -> Router {
-    use axum::{http::HeaderMap, response::IntoResponse};
-
-    Router::new().route(
-        "/api/fleet/cache-identity",
-        get(move |headers: HeaderMap| {
-            let fleet = fleet.clone();
-            let sso = sso.clone();
-            async move {
-                let response = match sso.verified_owner(&headers).await {
-                    Ok(owner) => {
-                        let profile = browser_scope(&fleet.profile, &fleet.principal);
-                        Json(json!({
-                            "scope": browser_scope(&profile, &owner),
-                            "localHostId": fleet.local_host,
-                        }))
-                        .into_response()
-                    }
-                    Err(failure) => crate::oauth::oauth_error(failure),
-                };
-                ([(header::CACHE_CONTROL, "no-store")], response)
-            }
-        }),
-    )
-}
-
 mod control;
 mod create_session;
 mod fleet;

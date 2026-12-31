@@ -13,6 +13,8 @@ mod access;
 mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod browser_cache_identity;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod caller;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
@@ -449,7 +451,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     );
     let cache_identity = workflow_sso
         .clone()
-        .map(|sso| fleet_api::cache_identity(fleet.clone(), sso))
+        .map(|sso| browser_cache_identity::routes(fleet.clone(), sso))
         .unwrap_or_default();
     let mut routes = Router::new()
         .merge(cache_identity)
