@@ -95,6 +95,7 @@ bash() { echo "$2"; [ "$2" != "$failing_phase" ]; }
             self.assertIn(f"vars.{variable}", workflow)
         routing = (ROOT / ".github/workflows/routing.yml").read_text()
         self.assertNotIn("self-hosted", routing)
+        self.assertIn("startsWith(inputs.runner, '[')", routing)
         self.assertIn("scripts/macos-native-check.sh build", routing)
         self.assertIn("scripts/macos-native-check.sh test", routing)
 
