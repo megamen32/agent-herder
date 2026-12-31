@@ -90,6 +90,31 @@ pub fn asks_for_work(post: &Post) -> bool {
     post.from.starts_with("herder-hands-") && post.text.contains(HOW)
 }
 
+/// The item an offer letter asks the member to take. The hand-out writes
+/// `goal_set {"topic":…,"id":"<item>","state":"active"}` right after `HOW`.
+pub fn offered_item(post: &Post) -> Option<String> {
+    if !asks_for_work(post) {
+        return None;
+    }
+    let json = post.text.split_once(HOW)?.1.split_once("goal_set ")?.1;
+    let value = serde_json::Deserializer::from_str(json).into_iter::<Value>().next()?.ok()?;
+    let id = value.get("id")?.as_str()?.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// The item that the hand-out's "went on" note says went to another worker.
+pub fn went_on(post: &Post) -> Option<String> {
+    if !post.from.starts_with("herder-hands-") {
+        return None;
+    }
+    let id = post
+        .text
+        .trim()
+        .strip_prefix("The item ")?
+        .strip_suffix(" went on to another worker; you need not answer it.")?;
+    (!id.trim().is_empty()).then(|| id.trim().to_owned())
+}
+
 /// The one letter: the request first, how to answer right after it, then
 /// what every worker is told. What stands low in a letter gets lost.
 pub fn letter(task: &Task, topic: &str, member: &str, prompt: &str, folder: &str) -> String {

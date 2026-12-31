@@ -26,6 +26,20 @@ fn task(id: &str, state: &str) -> String {
     serde_json::json!({"type": "task", "from": "hands", "id": id, "text": id, "state": state, "assignee": "hands"}).to_string()
 }
 
+/// A hand-out offer to `b` for `item`, written `minutes` after the first.
+fn offer(item: &str, minutes: i64) -> String {
+    let text = format!(
+        "Do {item}.\n\nHow to answer: when you start, goal_set {{\"topic\":\"t\",\"me\":\"b\",\"id\":\"{item}\",\"state\":\"active\"}}. When you end, the same with \"state\":\"done\".\n\n{item}: you do this one item of the shared list \"t\"."
+    );
+    serde_json::json!({"from": "herder-hands-job-1", "text": text, "to": ["b"], "tag": "important", "at": at(T0 + minutes * MINUTE)}).to_string()
+}
+
+/// The hand-out's note that `item` went on to another worker.
+fn went_on(item: &str, minutes: i64) -> String {
+    let text = format!("The item {item} went on to another worker; you need not answer it.");
+    serde_json::json!({"from": "herder-hands-job-1", "text": text, "to": ["b"], "tag": "log", "at": at(T0 + minutes * MINUTE)}).to_string()
+}
+
 fn channel(lines: &[String]) -> Channel {
     let file = std::iter::once(JOIN.to_owned()).chain(lines.iter().cloned()).collect::<Vec<_>>().join("\n");
     let channel = fold(&file);
@@ -72,6 +86,28 @@ fn letters_about_items_are_gathered_into_one_wake() {
     ];
     for (lines, expected) in table {
         assert_eq!(wake(&lines), expected, "{lines:#?}");
+    }
+}
+
+/// The owner, 31.12: a bundle held an offer together with the letter that
+/// took the item back and gave it to another worker. An offer whose item
+/// already went on is left out, together with the note that says so; a note
+/// alone still tells the reader the item went on.
+#[test]
+fn an_offer_that_went_on_is_left_out_with_its_note() {
+    let cases: Vec<(Vec<String>, Option<Vec<u64>>)> = vec![
+        (vec![offer("x", 0), went_on("x", 1)], None),
+        (vec![offer("x", 0), went_on("x", 1), letter("important", 2)], Some(vec![3])),
+        (vec![offer("x", 0)], Some(vec![1])),
+        (vec![went_on("x", 0)], Some(vec![1])),
+        (vec![offer("x", 0), task("x", "active")], None),
+        (vec![offer("x", 0), went_on("y", 1)], Some(vec![1, 2])),
+        // A later offer after the note is not the one that went on.
+        (vec![went_on("x", 0), offer("x", 1)], Some(vec![1, 2])),
+    ];
+    for (lines, wanted) in cases {
+        let got = wake(&lines).map(|(seqs, _)| seqs);
+        assert_eq!(got, wanted, "{lines:#?}");
     }
 }
 
