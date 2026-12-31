@@ -5,8 +5,7 @@ use crate::workflows::autopilot::{
 
 #[test]
 fn recorded_receipt_deadline_recovers_the_summarizer_on_the_executor_path() {
-    // Use real job creation times for the lower bound of the role's transcript window.
-    let now = crate::workflows::util::unix_ms();
+    let now = T0;
     for case in ["reask", "already there", "give up"] {
         let directory = tempfile::tempdir().unwrap();
         let herder = Arc::new(Herder::default());
@@ -57,6 +56,10 @@ fn recorded_receipt_deadline_recovers_the_summarizer_on_the_executor_path() {
             "last_error":RECORDED_UNKNOWN, "sent_prompt":{"digest":crate::workflows::digest(wire.as_bytes())}}}});
         app.jobs
             .update(&first.id, |saved| {
+                // Recovery uses creation as the lower bound for transcript matches.
+                // Keep it on the fixture clock: a slow admission must not put the
+                // scripted question before the ask was created.
+                saved.created_at_ms = now + if role == LEADER { 4_000 } else { 3_000 };
                 saved.state = JobState::Failed;
                 saved.result = Some(dispatch.clone());
             })
