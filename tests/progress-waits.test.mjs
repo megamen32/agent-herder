@@ -250,3 +250,25 @@ test("admitted external waits have typed non-session targets and no payloads", (
   assert.ok(!JSON.stringify(graph).includes("private-canary"));
   assert.ok(!targets.some(i=>i.title.includes("opaque:")));
 });
+
+test("a confirmed ended or expired process wait is marked stale without inventing state", () => {
+  const base={waiter:"opaque:owner",kind:"process",waiter_label:{title:"Actual owner chat"}};
+  const rows=[
+    {...base,target_ref:"exec-ended",status:"ended",raw:"private"},
+    {...base,target_ref:"exec-overdue",status:"running",deadline_unix_ms:now-1,expired:true},
+    {...base,target_ref:"exec-unknown",status:"unknown"},
+    {...base,target_ref:"exec-pending",status:"pending",deadline_unix_ms:now+1000,expired:false},
+    {...base,target_ref:"exec-bad",status:"invented"},
+    {...base,target_ref:"exec-bad2",status:"running",expired:true}
+  ];
+  const byId=Object.fromEntries(page.waitItems([], [], new Set(), now, [], [], [], rows).map(i=>[i.id,i]));
+  assert.equal(byId["exec-ended"]?.kind,"stuck");
+  assert.equal(byId["exec-overdue"]?.kind,"stuck");
+  assert.equal(byId["exec-unknown"]?.kind,"open");
+  assert.equal(byId["exec-pending"]?.kind,"open");
+  assert.ok(byId["exec-ended"].said.includes("завершён"));
+  assert.ok(byId["exec-overdue"].said.includes("срок"));
+  assert.ok(!byId["exec-bad"] && !byId["exec-bad2"]);
+  assert.equal(byId["opaque:owner"].after.length,4);
+  assert.ok(!JSON.stringify(byId).includes("private"));
+});
