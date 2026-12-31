@@ -111,8 +111,7 @@ impl TickLog {
 }
 
 impl WaitAutomationApplication {
-    pub(in super::super) async fn tick_with_watchdog(&self, identity: &ConnectionIdentity) {
-        self.reconcile_registered(identity).await;
+    pub(in super::super) async fn tick_watchdog(&self, identity: &ConnectionIdentity) {
         let started = schedule::now();
         if !self.watchdog_schedule.begin(&self.authority.db, started) {
             return;

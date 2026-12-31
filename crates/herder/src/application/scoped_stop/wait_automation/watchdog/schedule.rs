@@ -1,6 +1,6 @@
 //! Schedule the watchdog, not the other automation sharing its owner slot.
-//! The coordinator still serializes ticks. It consumes coalesced hints and
-//! deadlines at its existing cadence, without opening SQLite while idle.
+//! The owner slot still serializes ticks, but a watchdog pass has its own
+//! wake source and never opens SQLite on a periodic automation tick.
 use super::*;
 use crate::store::change_signal::{Signal, Wake};
 use notify::RecommendedWatcher;
@@ -8,6 +8,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::Duration,
 };
 
 const RETRY_SECS: u64 = 2;
@@ -107,17 +108,47 @@ struct Driver {
     watch: Watch,
     deadlines: Deadlines,
     interval: u64,
+    last_pass: Option<tokio::time::Instant>,
 }
 
 #[derive(Default)]
 pub(in super::super) struct Schedule(Mutex<Option<Driver>>);
 
 impl Schedule {
+    pub(super) async fn wait(&self) {
+        let (signal, deadline, last_pass) = {
+            let slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(driver) = slot.as_ref() else { return };
+            let full = driver.deadlines.full;
+            (
+                driver.watch.signal.clone(),
+                driver.deadlines.due.map_or(full, |due| due.min(full)),
+                driver.last_pass,
+            )
+        };
+        let wall_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let remaining = deadline.saturating_mul(1_000).saturating_sub(wall_ms);
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(Duration::from_millis(remaining)) => {}
+            _ = async {
+                // In a busy store, including writes made by the watchdog
+                // itself, do not exceed the old rate for journal hints.
+                // A real session deadline is not subject to this cooldown.
+                if let Some(last) = last_pass {
+                    tokio::time::sleep_until(last + Duration::from_secs(RETRY_SECS)).await;
+                }
+                signal.wait_for_change().await;
+            } => {}
+        }
+    }
+
     pub(super) fn begin(&self, db: &Path, now: u64) -> bool {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let driver = slot.get_or_insert_with(|| Driver {
             watch: Watch::new(),
             deadlines: Deadlines::default(),
+            last_pass: None,
             interval: full_interval(
                 std::env::var("HERDER_STORE_FULL_PASS_SECONDS")
                     .ok()
@@ -130,7 +161,11 @@ impl Schedule {
             driver.watch.watcher = None;
             driver.watch.dirs.clear();
         }
-        match pass(&driver.deadlines, now, change) {
+        let action = pass(&driver.deadlines, now, change);
+        if action != Pass::Sleep {
+            driver.last_pass = Some(tokio::time::Instant::now());
+        }
+        match action {
             Pass::Full => {
                 driver.watch.attach(db);
                 let delay = if driver.watch.healthy {

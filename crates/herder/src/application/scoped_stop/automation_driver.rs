@@ -1,5 +1,9 @@
 //! One bounded coordinator for all authenticated owner automation modules.
 use crate::auth::identity::ConnectionIdentity;
+use futures_util::{
+    future::BoxFuture,
+    stream::{FuturesUnordered, StreamExt},
+};
 use std::{
     future::Future,
     io,
@@ -59,6 +63,15 @@ pub trait AutomationTick: Send + Sync + 'static {
         &'a self,
         identity: &'a ConnectionIdentity,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+    /// A cancel-safe wait: readiness must remain set until `tick_on_wake` handles it.
+    fn wait_for_wake(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    fn tick_on_wake<'a>(&'a self, _identity: &'a ConnectionIdentity) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 pub struct AutomationOwner {
@@ -176,6 +189,36 @@ fn admit_or_replace(slots: &mut Vec<Slot>, owner: AutomationOwner) {
     }
 }
 
+enum Event {
+    Finished(usize),
+    Ready(usize, Arc<dyn AutomationTick>),
+}
+
+/// Never start a second task for a running slot, even for an event wake.
+async fn next_event(slots: &mut [Slot]) -> Event {
+    let events = FuturesUnordered::<BoxFuture<'_, Event>>::new();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        if let Some(task) = &mut slot.running {
+            events.push(Box::pin(async move {
+                let _ = task.await;
+                Event::Finished(index)
+            }));
+        } else {
+            for module in slot.owner.modules.iter().filter_map(Weak::upgrade) {
+                events.push(Box::pin(async move {
+                    module.wait_for_wake().await;
+                    Event::Ready(index, module)
+                }));
+            }
+        }
+    }
+    let mut events = events;
+    match events.next().await {
+        Some(event) => event,
+        None => std::future::pending().await,
+    }
+}
+
 fn run(
     owners: Vec<AutomationOwner>,
     mut incoming: Option<tokio::sync::mpsc::UnboundedReceiver<AutomationOwner>>,
@@ -191,6 +234,25 @@ fn run(
                 biased;
                 _ = &mut shutdown => break,
                 _ = interval.tick() => RECONCILE.notify_one(),
+                event = next_event(&mut slots) => {
+                    match event {
+                        Event::Finished(index) => {
+                            let slot = &mut slots[index];
+                            slot.running = None;
+                            if let Some(next) = slot.pending.take() {
+                                slot.owner = next;
+                            }
+                        }
+                        Event::Ready(index, module) => {
+                            let slot = &mut slots[index];
+                            let identity = slot.owner.identity.clone();
+                            slot.running = Some(tokio::spawn(async move {
+                                module.tick_on_wake(&identity).await;
+                            }));
+                        }
+                    }
+                    continue;
+                }
             }
             if let Some(receiver) = incoming.as_mut() {
                 while let Ok(owner) = receiver.try_recv() {
@@ -319,6 +381,45 @@ mod tests {
 
     fn idle_owner(module: Arc<dyn AutomationTick>) -> AutomationOwner {
         AutomationOwner::new(ConnectionIdentity::new(Caller::Unknown, None), vec![module])
+    }
+
+    #[derive(Default)]
+    struct EventTick {
+        wake: Notify,
+        ran: Notify,
+    }
+
+    impl AutomationTick for EventTick {
+        fn tick<'a>(&'a self, _: &'a ConnectionIdentity) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn wait_for_wake(&self) -> BoxFuture<'_, ()> {
+            Box::pin(self.wake.notified())
+        }
+
+        fn tick_on_wake<'a>(&'a self, _: &'a ConnectionIdentity) -> BoxFuture<'a, ()> {
+            Box::pin(async { self.ran.notify_one() })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_wake_runs_only_its_module_before_the_next_periodic_tick() {
+        let periodic = Arc::new(CountingTick::default());
+        let reactive = Arc::new(EventTick::default());
+        let owner = AutomationOwner::new(
+            ConnectionIdentity::new(Caller::Unknown, None),
+            vec![periodic.clone(), reactive.clone()],
+        );
+        let driver = start_until_shutdown(vec![owner], std::future::pending()).unwrap();
+        periodic.ticked.notified().await;
+        reactive.wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), reactive.ran.notified())
+            .await
+            .expect("reactive module must run before the next two-second tick");
+        assert_eq!(periodic.ticks.load(Ordering::Relaxed), 1);
+        driver.abort();
+        assert!(driver.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

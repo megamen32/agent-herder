@@ -100,3 +100,18 @@ fn a_committed_outbox_write_notifies_an_independent_reader() {
     ).unwrap();
     assert_eq!(value, "{}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_watchdog_wait_does_not_consume_the_store_hint() {
+    let signal = Signal::journal_only();
+    signal.roster_changed();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), signal.wait_for_change())
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(1), signal.wait_for_change())
+        .await
+        .expect("the next wait must still see the hint");
+    assert_eq!(signal.take_changes(), Some(Wake::Roster));
+}

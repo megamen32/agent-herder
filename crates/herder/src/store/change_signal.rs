@@ -190,6 +190,24 @@ impl Signal {
         wanted.is_subset(directories)
     }
 
+    /// Wait without consuming readiness, so another owner or the periodic
+    /// coordinator tick can cancel this wait without losing a store hint.
+    pub(crate) async fn wait_for_change(&self) {
+        loop {
+            let notified = self.ready.notified();
+            let changed = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.uncertain || state.roster || !state.dirty.is_empty()
+            };
+            if changed {
+                // Inotify can report the WAL write before readers see the commit.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Consume the coalesced hints without touching SQLite. For a consumer
     /// already dispatched by a shared coordinator rather than its own waiter.
     pub(crate) fn take_changes(&self) -> Option<Wake> {

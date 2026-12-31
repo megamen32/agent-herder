@@ -82,7 +82,18 @@ impl AutomationTick for WaitAutomationApplication {
         &'a self,
         identity: &'a ConnectionIdentity,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(self.tick_with_watchdog(identity))
+        Box::pin(self.reconcile_registered(identity))
+    }
+
+    fn wait_for_wake(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(self.watchdog_schedule.wait())
+    }
+
+    fn tick_on_wake<'a>(
+        &'a self,
+        identity: &'a ConnectionIdentity,
+    ) -> futures_util::future::BoxFuture<'a, ()> {
+        Box::pin(self.tick_watchdog(identity))
     }
 }
 
