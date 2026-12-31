@@ -361,22 +361,30 @@ fn native_fact_with_connection(
     raw: &str,
     period: Duration,
     now: Instant,
-    db: Option<&Connection>,
+    db: &mut Option<Connection>,
+    attempted: &mut bool,
 ) -> Result<NativeFact, Fault> {
     if !path.is_file() {
         return Ok(NativeFact::default());
     }
-    let Some(db) = db else {
-        // Preserve the task-index fallback without retrying an unavailable open
-        // once per selected task in the same inventory pass.
-        return Ok(NativeFact::default());
-    };
     match native_memo().get(
         &native_key(path, id, tail_relevant(raw)),
         &sqlite_files(path),
         period,
         now,
-        || load_native_fact(db, id, raw),
+        || {
+            if !*attempted {
+                *attempted = true;
+                *db = Some(
+                    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(|_| NativeReadError::Open)?,
+                );
+            }
+            let Some(db) = db.as_ref() else {
+                return Err(NativeReadError::Open);
+            };
+            load_native_fact(db, id, raw)
+        },
     ) {
         Ok(fact) => Ok(fact),
         Err(NativeReadError::Open) => Ok(NativeFact::default()),
@@ -561,34 +569,31 @@ impl Observer {
             )
             .map_err(|_| BAD)?;
         let wall = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
-        // Reuse one read-only connection for every native-cache miss in this
+        // Lazily reuse one read-only connection for native-cache misses in this
         // inventory pass; each fact starts its own read transaction.
-        let native_db = if self.native.is_file() {
-            Connection::open_with_flags(&self.native, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
-        } else {
-            None
-        };
-        select_tasks(&tasks, call.params.id.as_deref())
-            .into_iter()
-            .map(|task| {
-                let fact = native_fact_with_connection(
-                    &self.native,
-                    &task.id,
-                    &task.status,
-                    period,
-                    now,
-                    native_db.as_ref(),
-                )?;
-                project_session(
-                    task,
-                    fact,
-                    &self.instance.reference.node.0,
-                    lifecycle(&task.id),
-                    wall,
-                    self.window_ms,
-                )
-            })
-            .collect()
+        let mut native_db = None;
+        let mut native_attempted = false;
+        let mut rows = Vec::new();
+        for task in select_tasks(&tasks, call.params.id.as_deref()) {
+            let fact = native_fact_with_connection(
+                &self.native,
+                &task.id,
+                &task.status,
+                period,
+                now,
+                &mut native_db,
+                &mut native_attempted,
+            )?;
+            rows.push(project_session(
+                task,
+                fact,
+                &self.instance.reference.node.0,
+                lifecycle(&task.id),
+                wall,
+                self.window_ms,
+            )?);
+        }
+        Ok(rows)
     }
 
     /// Exact native transcript: the unbounded native snapshot first, then the
