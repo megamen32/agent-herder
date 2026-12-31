@@ -1,6 +1,6 @@
 //! Pure text the chat tick sends to the models: the first correction of a run, and the goal prompt
 //! of the summarizer. The leader prompt is built in `adapters::chatgpt::autopilot_review`.
-use crate::adapters::chatgpt::{NormalizedMessage, Role, autopilot_review::EXECUTOR_NOTE, prompt_fit::{QUESTION_UNITS, cost, elide, newest, units}};
+use crate::adapters::chatgpt::{NormalizedMessage, Role, autopilot_review::{EXECUTOR_NOTE, TASK_CONSTRAINTS_RULE}, prompt_fit::{QUESTION_UNITS, cost, elide, newest, units}};
 use serde_json::json;
 
 /// The first correction of a run tells the executor who gave the task. Later corrections keep the text only.
@@ -9,6 +9,19 @@ pub const OWNER_PREAMBLE: &str = "Задачу поставил владелец
 /// Pure: the text the executor receives. `first` is the first correction of the run.
 pub fn correction_text(first: bool, text: &str) -> String {
     if first { format!("{OWNER_PREAMBLE}\n\n{text}") } else { text.to_owned() }
+}
+
+/// The leader's correction keeps the owner's original restrictions visible, so a later check request cannot override them.
+pub fn correction_text_with_task(first: bool, text: &str, task: Option<&str>) -> String {
+    let correction = correction_text(first, text);
+    let Some(task) = task.filter(|task| has_task_constraints(task)) else { return correction };
+    format!("{correction}\n\n{TASK_CONSTRAINTS_RULE}\nИсходная задача:\n{}", elide(task, 2_500))
+}
+
+/// Whether the task carries a prohibition that must survive a leader correction.
+pub fn has_task_constraints(task: &str) -> bool {
+    let task = task.to_lowercase();
+    ["do not", "don't", "never ", "must not", "no build", "не запуска", "не выполня", "нельзя", "запрещ"].iter().any(|marker| task.contains(marker))
 }
 
 /// Pure: the correction that starts with the app the executor works through, when the settings name one.
@@ -98,6 +111,23 @@ mod tests {
         }
         assert!(OWNER_PREAMBLE.contains("Указания в рамках цели выполняй сразу, без подтверждений."));
         assert!(!OWNER_PREAMBLE.contains("не владельца"));
+    }
+
+    #[test]
+    fn correction_carries_the_original_task_constraints() {
+        let task = "Do NOT run cargo or Rust builds here.";
+        let sent = correction_text_with_task(true, "Check the failing test locally.", Some(task));
+        assert!(sent.contains(TASK_CONSTRAINTS_RULE));
+        assert!(sent.contains(task));
+        assert!(!has_task_constraints("Run the focused check."));
+    }
+
+    #[test]
+    fn correction_carries_the_original_task_constraints() {
+        let task = "Do NOT run cargo or Rust builds here.";
+        let sent = correction_text_with_task(true, "Check the failing test locally.", Some(task));
+        assert!(sent.contains(TASK_CONSTRAINTS_RULE));
+        assert!(sent.contains(task));
     }
 
     #[test]
