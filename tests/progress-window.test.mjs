@@ -270,7 +270,7 @@ function renderedCards() {
   const make = html.match(/^const el = .*;$/m)[0];
   const line = html.slice(html.indexOf("\nconst line = (r, right) =>"), html.indexOf("\nconst link = url =>"));
   const decide = html.slice(html.indexOf("\nconst decide = r =>"), html.indexOf("\nconst told = r =>"));
-  return new Function("document", "about", `${make};const forms=new Map(), choices=()=>{};${line}${decide};return{line,decide}`)(document, page.about);
+  return new Function("document", "about", `${make};const forms=new Map(), choices=()=>{}, appendSession=()=>{};${line}${decide};return{line,decide}`)(document, page.about);
 }
 const visible = node => [node.textContent, ...node.children.flatMap(visible)].filter(Boolean);
 
