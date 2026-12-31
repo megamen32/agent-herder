@@ -85,18 +85,17 @@ Read on every look, no restart needed; broken text gives the defaults.
 | `channels` | all on | Какие каналы включены |
 | `extra_wait_seconds` | 0 | Сколько ждать подсказку, как продолжить |
 
-## Standing cost (`look.rs`, `human_questions/shared.rs`)
+## Standing cost (`human_questions/shared.rs`, `human_questions/forms.rs`)
 
 The notice loop looks every 20 s. One question snapshot is shared between the
 loop and open pages: a snapshot younger than 15 s is handed out as it is, and
 an answer forgets it so the page never shows a question just answered
 (`shared.rs`, test `an_idle_minute_reads_the_sources_far_less_often`: 7 looks
-of an idle minute, at most 4 reads). OpenCode lists running sessions and only
-rereads forms in folders whose active session IDs or update stamps changed. A
-full look at active folders runs every five minutes. Failed folder reads retry
-on the next look; answering forces a fresh read of that source. The fake
-OpenCode adapter test counts 12 requests before and 9 after in one idle minute,
-including the running-session status and listing pages.
+of an idle minute, at most 4 source reads). On each source read, OpenCode asks
+for forms only in folders with running sessions and stops paging as soon as
+those sessions are found (#2024, test `only_folders_of_running_sessions_are_asked`).
+Forms are read fresh in those folders: a running session can open a question
+without a change to its update stamp.
 
 ## In herder-http
 
