@@ -217,7 +217,7 @@ test("observed chat title wins over declared purpose without displaying raw sess
   const rows = [
     {session_ref:"opaque:child",label:{project:"herder",purpose:"Declared goal",title:"Actual release chat"},
       callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges:[edge("opaque:parent","opaque:child",{title:"opaque:parent",purpose:"Parent purpose"})]}},
-    {session_ref:"opaque:other",callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges:[edge("opaque:child","opaque:other",{purpose:"Declared goal"})]}}
+    {session_ref:"opaque:other",label:{purpose:"opaque:other",project:"opaque:other"},callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges:[edge("opaque:child","opaque:other",{purpose:"Declared goal"})]}}
   ];
   const byId = Object.fromEntries(page.waitItems([], [], new Set(), now, rows).map(i => [i.id,i]));
   assert.equal(byId["opaque:child"].title,"Actual release chat");

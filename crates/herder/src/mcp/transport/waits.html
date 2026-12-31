@@ -42,10 +42,11 @@ function callbackItems(rows) {
   const node = (ref, label) => {
     if (!nodes.has(ref)) nodes.set(ref, { key: "callback-session/" + encodeURIComponent(ref), id: ref, topic: "", title: "Сессия без названия", note: "", who: "", kind: "open", said: "callback", still: "", question: "", until: "", after: [], heard: [] });
     const item = nodes.get(ref), title = labelValue(label?.title,120), purpose = labelValue(label?.purpose, 120), project = labelValue(label?.project, 160);
-    if (title && title !== ref && !(!/\s/.test(title) && (/^(?:session:|[\da-f-]{16,}$)/i.test(title) || title.includes("::")))) {
+    const human = s => s && s !== ref && !(!/\s/.test(s) && (/^(?:session:|[\da-f-]{16,}$)/i.test(s) || s.includes("::")));
+    if (human(title)) {
       item.title = title; item.observedTitle = true;
-    } else if (purpose && !item.observedTitle) item.title = purpose;
-    if (project && !project.includes("/") && !project.includes(String.fromCharCode(92))) item.topic = project;
+    } else if (human(purpose) && !item.observedTitle) item.title = purpose;
+    if (project && project !== ref && !project.includes("/") && !project.includes(String.fromCharCode(92))) item.topic = project;
     return item;
   };
   for (const row of arr(rows)) {

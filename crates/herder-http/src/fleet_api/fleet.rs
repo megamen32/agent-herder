@@ -108,10 +108,10 @@ fn record_wait_label(labels: &mut BTreeMap<String, Option<Value>>, reference: &s
     let mut label = json!({});
     for key in ["project", "purpose", "title"] {
         if let Some(value) = raw[key].as_str().filter(|v| !v.is_empty() && v.len() <= 480
-            && !v.chars().any(char::is_control)
+            && !v.chars().any(char::is_control) && *v != reference
             && (key != "project" || (v.len() <= 160 && !v.contains(['/', '\\'])))
-            && (key != "title" || (*v != reference && herder::domain::session_title::session_title(Some(v),None,reference)
-                != herder::domain::session_title::session_title(None,None,reference)))) {
+            && (key == "project" || herder::domain::session_title::session_title(Some(v),None,reference)
+                != herder::domain::session_title::session_title(None,None,reference))) {
             label[key] = json!(value);
         }
     }
