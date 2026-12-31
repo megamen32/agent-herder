@@ -53,6 +53,7 @@ pub(super) enum Branch {
     /// Several instances serve an instance-scoped listing; name the candidates.
     AmbiguousListing(Vec<usize>),
     Fanout(FanoutPlan),
+    SwitchAll(Vec<usize>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -200,6 +201,15 @@ pub(super) fn branch(name: &str, args: &Map<String, Value>, views: &[BindingView
     let action = action.unwrap_or("");
     if route_name == "session" && action == "context" {
         return Branch::SelfBindingRequired;
+    }
+    if route_name == "discover"
+        && action == "set_extension"
+        && args.get("instance_ref").is_none_or(Value::is_null)
+        && matches!(args.get("change").and_then(Value::as_str), Some("enable" | "disable"))
+    {
+        return Branch::SwitchAll(
+            views.iter().enumerate().map(|(index, _)| index).collect(),
+        );
     }
     listing_branch(route_name, action, args, views)
 }

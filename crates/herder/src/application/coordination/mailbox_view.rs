@@ -11,6 +11,8 @@ pub struct Ask<'a> {
     pub me: Option<&'a str>,
     /// Letters after this one instead of the unread ones.
     pub cursor: Option<u64>,
+    /// Return the newest page even when the supplied cursor lags behind.
+    pub newest: bool,
     pub limit: usize,
     /// Only letters with these tags, read or not.
     pub tags: &'a [Tag],
@@ -111,10 +113,15 @@ fn letter_json(post: &Post) -> Value {
 /// before it was shown.
 pub fn read_view(channel: &Channel, ask: Ask<'_>, now_ms: i64) -> Value {
     let by_tag = !ask.tags.is_empty();
-    let mut posts: Vec<&Post> = match (ask.cursor, ask.me) {
-        (Some(cursor), _) => events_after(channel, cursor, now_ms),
-        (None, Some(me)) if !by_tag => unread_for(channel, me, now_ms),
-        _ => events_after(channel, 0, now_ms),
+    let newest = ask.newest || (ask.cursor.is_none() && (ask.me.is_none() || by_tag));
+    let mut posts: Vec<&Post> = if ask.newest {
+        events_after(channel, 0, now_ms)
+    } else {
+        match (ask.cursor, ask.me) {
+            (Some(cursor), _) => events_after(channel, cursor, now_ms),
+            (None, Some(me)) if !by_tag => unread_for(channel, me, now_ms),
+            _ => events_after(channel, 0, now_ms),
+        }
     };
     if by_tag {
         posts.retain(|post| post.tag.is_some_and(|tag| ask.tags.contains(&tag)));
@@ -129,8 +136,7 @@ pub fn read_view(channel: &Channel, ask: Ask<'_>, now_ms: i64) -> Value {
             && quiet(post)
             && !ask.me.is_some_and(|me| calls_for(channel, post, me))
     };
-    let newest = ask.cursor.is_none() && (ask.me.is_none() || by_tag);
-    let page = paginate(&posts, folds, ask.limit, newest);
+    let page = paginate(&posts, &folds, ask.limit, newest);
     let known = ask.me.map_or(0, |me| read_mark(channel, me));
     let mut view = json!({
         "posts": page.shown.into_iter().map(letter_json).collect::<Vec<_>>(),
@@ -172,10 +178,16 @@ fn read_mark(channel: &Channel, me: &str) -> u64 {
 pub fn read_line(channel: &Channel, ask: Ask<'_>, view: &Value, now_ms: i64, at: &str) -> Option<String> {
     let me = ask.me?;
     let concerns = |post: &Post| post.to.is_empty() || calls_for(channel, post, me);
+    let page_start = view["posts"].as_array()
+        .and_then(|posts| posts.first())
+        .and_then(|post| post["seq"].as_u64());
+    let skipped_unread = ask.newest && page_start.is_some_and(|first| {
+        unread_for(channel, me, now_ms).into_iter().any(|post| post.seq < first && concerns(post))
+    });
     let jumped = ask.cursor.is_some_and(|cursor| {
         unread_for(channel, me, now_ms).into_iter().any(|post| post.seq <= cursor && concerns(post))
     });
-    if jumped || !ask.tags.is_empty() {
+    if jumped || skipped_unread || !ask.tags.is_empty() {
         return None;
     }
     decide_read(channel, me, view["cursor"].as_u64(), at)
