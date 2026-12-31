@@ -50,7 +50,7 @@ const view: HooksView = {
       lastRefusal: {
         at: "2026-10-22T23:52:50.015Z",
         reason: "вызов инструмента получил конфликт по путям",
-        sessionId: "mvs_81d8120ae9ef4ccf8df7367ebe2e37f6",
+        link: {label: "fast_agent/mvs_81d8120ae9ef4ccf8df7367ebe2e37f6", url: "/#/session/fast_agent%3Amvs_81d8120ae9ef4ccf8df7367ebe2e37f6"},
       },
     },
     {

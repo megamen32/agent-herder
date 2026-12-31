@@ -167,11 +167,21 @@ async fn unknown_delivery_effect_is_not_retried() {
     let run = application
         .start_run("unknown-delivery".into(), ASK.into(), Value::Null)
         .unwrap();
+    wait_for_dispatch(&application, &run.id, "awaiting_receipt").await;
+    application.jobs.update(&run.id, |job| {
+        let result = job.result.as_mut().unwrap();
+        let key = result["pending"][0]["key"].as_str().unwrap().to_owned();
+        let row = &mut result["dispatch"][key];
+        row["started_at"] = json!(1);
+        row["expiry_seen_at"] = json!(1);
+    }).unwrap();
     let done = terminal_with_ticks(&application, &run.id).await;
 
     let events = child.0.lock().unwrap();
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(events[0]["op"], "create");
     assert_eq!(events[1]["op"], "deliver");
-    assert_ne!(done.result.as_ref().unwrap()["outcome"], "unsent", "{done:?}");
+    let result = done.result.as_ref().expect("caught delivery error");
+    assert_eq!(result["outcome"], "lost", "{done:?}");
+    assert!(result["result"].as_str().unwrap().contains("outcome unknown"), "{done:?}");
 }

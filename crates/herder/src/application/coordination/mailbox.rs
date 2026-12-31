@@ -19,7 +19,7 @@ use super::mailbox_view::{Ask, compact_members, needs_introduction, read_line, r
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
 #[cfg(unix)]
-use super::offers::{ON_JOIN, ON_POST, free_work};
+use super::offers::{ON_JOIN, free_work, post_offers};
 #[cfg(unix)]
 use super::refusal::{self, Refusal};
 use crate::domain::unfinished::Listing;
@@ -264,12 +264,12 @@ pub fn post_outcome(
             let may_wait = wakes.iter().any(|id| can_wait(channel, id, &post));
             let mut sent = json!({
                 "wakes": &wakes,
-                "wakesMeaning": "wakes lists members herder will try to wake; delivery is not confirmed.",
                 "post": post_json(&post),
                 "duplicate": false,
             });
             if !wakes.is_empty() {
                 sent["wakeStatus"] = json!("requested");
+                sent["wakesMeaning"] = json!("Wake requested, not confirmed.");
             }
             let sleepers = asleep(channel, &post);
             if !sleepers.is_empty() {
@@ -507,7 +507,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             let _ = bind_caller(store, &path, me, ctx, true);
             if let Ok(channel) = store.read(&path) {
                 sent["wake"] = wake_json(&channel, &args.topic, me);
-                if let Some(work) = free_work(&channel, &args.topic, me, ctx.now_ms, ON_POST) {
+                if let Some(work) = post_offers(&channel, me, ctx.now_ms) {
                     sent["freeWork"] = work;
                 }
             }

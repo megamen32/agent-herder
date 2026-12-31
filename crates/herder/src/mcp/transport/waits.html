@@ -117,6 +117,7 @@ function waitGraph(items) {
 }
 function waitMap(items, project) {
   const mine = i => !project || i.topic === project, clusters = waitGraph(items).filter(c => c.boxes.some(b => b.items.some(mine)));
+  const wide = c => c.holds > 2 || c.boxes.some(b => b.col > 1);
   const chains = clusters.map(c => ({ ...c, holder: c.boxes.reduce((a, b) => b.holds > a.holds ? b : a) }));
   const drawn = new Set(clusters.flatMap(c => c.boxes.flatMap(b => b.items.map(i => i.key))));
   return { asks: items.filter(i => i.kind === "ask" && mine(i)), chains,

@@ -19,6 +19,7 @@ export type BoardStep =
   | { kind: "call"; id: number; url: string; init: RequestInit }
   | { kind: "open"; id: number; url: string }
   | { kind: "height"; height: number }
+  | { kind: "filters"; hidden: string[] }
   | { kind: "plan"; topic: string; view: string; waits: boolean }
   | { kind: "none" };
 
@@ -53,7 +54,6 @@ export function boardStep(message: BoardMessage, context: ReturnType<typeof boar
     return Number.isFinite(height) && height > 0 ? { kind: "height", height: Math.ceil(height) } : { kind: "none" };
   }
   if (method === "herder/plan") return { kind: "plan", topic: String(params.topic ?? ""), view: String(params.view ?? ""), waits: params.waits === true };
-  if (id === undefined || typeof method !== "string") return { kind: "none" };
   if (method === "herder/progress-filters" && Array.isArray(params.hidden)) {
     return { kind: "filters", hidden: params.hidden.filter((value): value is string => typeof value === "string") };
   }

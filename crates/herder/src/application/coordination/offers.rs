@@ -43,6 +43,15 @@ pub fn free_work(channel: &Channel, topic: &str, me: &str, now_ms: i64, limit: u
     }))
 }
 
+/// A write receipt links the available work by ID, never by its full text.
+pub(super) fn post_offers(channel: &Channel, me: &str, now_ms: i64) -> Option<Value> {
+    let free = offers(channel, me, now_ms);
+    (!free.is_empty() && !busy(channel, me, now_ms)).then(|| json!({
+        "ids": free.iter().take(ON_POST).map(|task| &task.id).collect::<Vec<_>>(),
+        "total": free.len(),
+    }))
+}
+
 /// What the author of an item put off should add, while the chat still exists.
 pub fn missing_context(task: &Task) -> Option<&'static str> {
     let short = task.goal.text.chars().count() < SHORT_CHARS;
@@ -64,6 +73,11 @@ mod tests {
         assert_eq!((work["items"].as_array().unwrap().len(), &work["total"]), (3, &json!(5)));
         assert!(work["items"][0]["text"].as_str().unwrap().chars().count() < 440);
         assert!(work["how"].as_str().unwrap().contains("\"me\":\"new\""));
+
+        let compact = post_offers(&fold(&file), "new", 0).unwrap();
+        assert_eq!(compact["total"], 5);
+        assert_eq!(compact["ids"].as_array().unwrap().len(), ON_POST.min(5));
+        assert!(compact["items"].is_null());
 
         let held = format!("{file}{}", r#"{"type":"task","id":"t0","from":"new","state":"active"}"#);
         assert_eq!(free_work(&fold(&held), "t", "new", 0, 3), None);
