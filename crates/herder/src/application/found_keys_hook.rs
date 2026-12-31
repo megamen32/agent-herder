@@ -167,6 +167,30 @@ fn answer(input: &Value, path: &PathBuf) -> std::io::Result<Value> {
     Ok(answer)
 }
 
+/// Use the same key store as PreToolUse for an already-authorized read.
+///
+/// The store is opened only if masking is needed, and locked for the whole
+/// transformation. If it cannot be saved, mask without issuing usable marks.
+pub fn with_redactor<T>(mut render: impl FnMut(&mut dyn FnMut(&str) -> String) -> T) -> T {
+    const HIDDEN: &str = "[ключ скрыт]";
+    let mut store = None;
+    let result = render(&mut |text| {
+        hide(text, &mut |kind, value| {
+            let store = store.get_or_insert_with(|| file().and_then(|path| open(&path).ok()));
+            let mark = store
+                .as_mut()
+                .and_then(|(_, kept)| keep(kept, kind, value, &random_id()));
+            Some(mark.unwrap_or_else(|| HIDDEN.to_owned()))
+        })
+    });
+    if let Some(Some((file, kept))) = store
+        && save(file, &kept).is_err()
+    {
+        return render(&mut |text| hide(text, &mut |_, _| Some(HIDDEN.to_owned())));
+    }
+    result
+}
+
 /// Both events; on any fault the call goes on as if there were no hook.
 pub fn run(input: &Value) -> Value {
     file()

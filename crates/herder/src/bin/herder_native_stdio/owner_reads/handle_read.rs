@@ -188,7 +188,9 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     "page":{"messages":messages,"ended_message_ids":ended,"next_cursor":null,
                     "complete":false,"limitations":limitations}});
             if let Some(wait) = waiting { result["wait"] = wait; }
-            Ok(result)
+            Ok(herder::application::found_keys_hook::with_redactor(|redact| {
+                herder::application::found_keys::map_strings(&result, redact)
+            }))
         }
         Request::Session(Session::Context { session_ref }) => {
             let (session, address, native_reference) = match session_ref {

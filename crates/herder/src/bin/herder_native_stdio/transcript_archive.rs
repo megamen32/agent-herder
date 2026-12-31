@@ -1,7 +1,13 @@
 //! All descendant filesystem operations use directory descriptors and single components.
 use super::transcript_digest::{digest, parse_document};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use herder::mcp::catalog::ExportOptions;
+use herder::{
+    application::{
+        found_keys::{map_strings, map_text_bytes},
+        found_keys_hook::with_redactor,
+    },
+    mcp::catalog::ExportOptions,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -266,6 +272,20 @@ impl Archive<'_> {
         if !root.is_absolute() {
             return Err("workspace_unavailable");
         }
+        let (masked, mut metadata) = with_redactor(|redact| {
+            let metadata = json!({
+                "source":raw["source"],
+                "currentTask":raw["currentTask"],
+                "limitations":raw.get("limitations").cloned().unwrap_or(json!([])),
+            });
+            (map_text_bytes(bytes, redact), map_strings(&metadata, redact))
+        });
+        if masked.as_slice() != bytes
+            && let Some(notes) = metadata["limitations"].as_array_mut()
+        {
+            notes.push(json!("Recognized secrets were masked in the exported snapshot."));
+        }
+        let bytes = masked.as_slice();
         let harness = stem(self.harness);
         let file = stem(self.id);
         let directory = root.join(".agent-herder/transcripts").join(&harness);
@@ -273,7 +293,7 @@ impl Archive<'_> {
         let manifest = format!("{file}.manifest.json");
         let path = directory.join(&name);
         let sha = hash(bytes);
-        let entry = json!({"harness":self.harness,"sessionId":self.id,"path":path,"sha256":sha,"source":raw["source"],"complete":raw["complete"],"timestampCoverage":raw["timestampCoverage"],"limitations":raw.get("limitations").cloned().unwrap_or(json!([]))});
+        let entry = json!({"harness":self.harness,"sessionId":self.id,"path":path,"sha256":sha,"source":metadata["source"],"complete":raw["complete"],"timestampCoverage":raw["timestampCoverage"],"limitations":metadata["limitations"]});
         let persisted = (|| -> io::Result<()> {
             let mut dir = File::open("/")?;
             for component in root.components() {
@@ -314,7 +334,7 @@ impl Archive<'_> {
                 json!({"code":"inline_limit_exceeded","limitBytes":INLINE_CAP,"handle":handle}),
             );
         }
-        let mut result = json!({"format":"native","session_ref":self.session_ref,"handle":handle,"digest":digest(&parse_document(bytes,raw["source"]["format"].as_str().unwrap_or("")),status,raw["currentTask"].as_str(),options.query.as_deref().unwrap_or(""),budget),"complete":entry["complete"],"source":entry["source"],"timestampCoverage":entry["timestampCoverage"],"limitations":entry["limitations"]});
+        let mut result = json!({"format":"native","session_ref":self.session_ref,"handle":handle,"digest":digest(&parse_document(bytes,raw["source"]["format"].as_str().unwrap_or("")),status,metadata["currentTask"].as_str(),options.query.as_deref().unwrap_or(""),budget),"complete":entry["complete"],"source":entry["source"],"timestampCoverage":entry["timestampCoverage"],"limitations":entry["limitations"]});
         if options.inline {
             result["bytes_base64"] = json!(STANDARD.encode(bytes));
             result["encoding"] = json!("base64")

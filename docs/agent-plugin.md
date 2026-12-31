@@ -18,6 +18,11 @@ The shapes are a copy of BezHands' `found_key_shapes.json`; change them there. T
 `$XDG_RUNTIME_DIR/agent-herder-found-keys.json`: in memory, for this user only, gone after a restart of the machine.
 Then a tool call with an old mark is refused and says to read the place again. In doubt the text stays visible.
 
+Herder's `session_messages` read and `session_export` native snapshot also use this store. The
+archived file, inline bytes, digest and archive checksum describe the masked snapshot, not the
+original transcript. If the mark store is unavailable, these reads still hide recognized keys,
+but without a mark that works in commands; retry after restoring `$XDG_RUNTIME_DIR`.
+
 OpenCode 2 has a plugin of its own, one file without anything around it: copy
 `integrations/opencode/agent-herder-keys.js` to `~/.config/opencode/plugins/`. It asks the running herder the same
 questions and hides keys in failed calls and in scripts of code mode too. The path of the
