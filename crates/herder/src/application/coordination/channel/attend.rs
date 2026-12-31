@@ -87,19 +87,22 @@ fn moved(goal: &Goal) -> i64 {
 impl Work {
     pub fn of(topic: &str, channel: &Channel) -> Self {
         let mut work = Self::default();
-        let mut sign = |id: &str, signs: Signs| {
-            let known = work.signs.entry(key(channel, id)).or_default();
+        let mut sign_at = |address: String, signs: Signs| {
+            let known = work.signs.entry(address).or_default();
             *known = std::mem::take(known).join(&signs);
         };
-        let own = channel.goals.values().map(|goal| (goal.from.as_str(), goal));
-        let shared = channel.tasks.values().filter_map(|task| Some((task.assignee.as_deref()?, &task.goal)));
-        for (id, goal) in own.chain(shared) {
+        let own = channel.goals.values().map(|goal| {
+            (goal.session.as_deref().map_or_else(|| key(channel, &goal.from), canonical), goal)
+        });
+        let shared = channel.tasks.values().filter_map(|task| Some((key(channel, task.assignee.as_deref()?), &task.goal)));
+        for (address, goal) in own.chain(shared) {
             let at = moved(goal);
-            sign(goal.session.as_deref().filter(|_| goal.thread.is_some()).unwrap_or(id), match goal.state.open() {
+            sign_at(address, match goal.state.open() {
                 true => Signs { holds: Some(at), ..Signs::default() },
                 false => Signs { closed: Some((at, topic.to_owned())), ..Signs::default() },
             });
         }
+        let mut sign = |id: &str, signs| sign_at(key(channel, id), signs);
         for task in channel.tasks.values() {
             let (author, at) = (&task.goal.from, moved(&task.goal));
             // Closing names the closer; an item left without anybody may be anyone's.

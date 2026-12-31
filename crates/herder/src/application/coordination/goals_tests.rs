@@ -25,15 +25,15 @@ fn open_goals_come_first_and_closed_ones_on_request() {
 
 #[test]
 fn page_quotes_what_agents_wrote() {
-    let text = goals_text("t", "L", &topic(), false, &Listing::default());
+    let text = goals_text("t", "L", &topic(), false, &Listing::default(), 0);
     for part in [
-        "new [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
+        "new (legacy:new) [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
         "To do, 1 left:\n> [in_progress] x\n> [cancelled] y\n",
         "Closed: 1. With them: L/goals?all=1",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default()).contains("(no open goals)"));
+    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default(), 0).contains("(no open goals)"));
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn items_that_need_somebody_come_first() {
     assert_eq!(areas_json("t", &channel), [json!({"topic": "t", "member": "dot", "areas": ["*"]})]);
     let item = task_json(&channel, "t", &channel.tasks["pay"], 0);
     assert_eq!((&item["needsOwner"], &item["state"]), (&json!(true), &json!("open")));
-    let page = goals_text("t", "L", &channel, false, &Listing::default());
+    let page = goals_text("t", "L", &channel, false, &Listing::default(), 0);
     for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {
         assert!(page.contains(part), "{part}: {page}");
     }
@@ -189,46 +189,99 @@ fn follow_is_read_as_a_value_or_as_its_word() {
     assert_eq!(refusal::arguments::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
 }
 
+#[cfg(unix)]
 #[test]
-fn same_dot_threads_can_finish_independently_and_recent_goals_are_separate_from_items() {
+fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
     let dir = tempfile::tempdir().unwrap();
-    let store = ChannelStore::new(dir.path());
-    let now_ms = 1_798_722_000_000;
-    let ctx = Context {
-        now_ms,
-        at: crate::application::coordination::timestamp(now_ms),
-        new_id: "fixture".into(),
-        new_key: "fixture-key".into(),
-        via: "test".into(),
-        session: None,
-        mark: None,
-        public_base: "https://example.test".into(),
-        harnesses: Listing::default,
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let invoke = |mark: Option<&str>, n, tool, mut args: Value| {
+        let ctx = Context {
+            now_ms: 0, at: format!("t{n}"), new_id: format!("m-{n}"), new_key: "test".into(),
+            via: "test".into(), session: None, mark: mark.map(str::to_owned),
+            public_base: "https://herder.example".into(), harnesses: Default::default,
+        };
+        args["topic"] = json!("p");
+        args["me"] = json!("dot");
+        super::super::mailbox::call(&store, tool, args, &ctx).unwrap()
     };
-    let send = |mark: &str, data: Value| {
-        let ctx = Context { mark: Some(mark.into()), ..ctx.clone() };
-        let mut args = json!({"topic":"t","me":"pro100-dot"});
-        args.as_object_mut().unwrap().extend(data.as_object().unwrap().clone());
-        super::super::mailbox::call(&store, "goal_set", args, &ctx).unwrap()
+    let set = |mark, n, args| invoke(mark, n, "goal_set", args);
+    let list = |n| invoke(None, n, "goal_list", json!({}));
+    let first = set(Some("one"), 1, json!({"text":"first"}));
+    let second = set(Some("two"), 2, json!({"text":"second"}));
+    let one = &first["goal"]["id"];
+    let two = &second["goal"]["id"];
+    assert!(one.is_string() && two.is_string() && one != two, "{first} {second}");
+    assert_eq!(second["otherActive"][0]["id"], *one);
+    assert_eq!(second["otherActive"][0]["since"], "t1");
+    assert_eq!(second["otherActive"][0]["close"]["goalId"], *one);
+    assert_eq!(list(3)["goals"].as_array().unwrap().len(), 2);
+
+    let ambiguous = set(None, 4, json!({"state":"done"}));
+    assert_eq!(ambiguous["code"], "ambiguous_goal");
+    let candidates = ambiguous["candidates"].as_array().unwrap();
+    assert!(candidates.iter().any(|goal| goal["id"] == *one));
+    assert!(candidates.iter().any(|goal| goal["id"] == *two));
+    assert_eq!(list(5)["goals"].as_array().unwrap().len(), 2);
+
+    let repeat = set(Some("one"), 6, json!({"text":"first","note":"more proof"}));
+    assert_eq!(repeat["goal"]["id"], *one);
+    assert_eq!(repeat["goal"]["note"], "more proof");
+    assert_eq!(list(7)["goals"].as_array().unwrap().len(), 2);
+    let other = set(Some("three"), 8, json!({"text":"first"}));
+    let three = &other["goal"]["id"];
+    assert!(three.is_string() && three != one, "same text, different chat: {other}");
+    assert_eq!(set(Some("two"), 9, json!({"state":"done"}))["goal"]["id"], *two);
+    assert_eq!(set(Some("one"), 10, json!({"state":"done"}))["goal"]["id"], *one);
+    assert_eq!(set(None, 11, json!({"state":"done"}))["goal"]["id"], *three);
+    assert_eq!(list(12)["goals"], json!([]));
+    let retry = set(Some("one"), 13, json!({"text":"first"}));
+    assert_eq!(retry["goal"]["id"], *one);
+    assert_eq!(retry["goal"]["state"], "done");
+
+    let new = set(Some("one"), 14, json!({"text":"next"}));
+    assert_eq!(set(None, 15, json!({"goalId":new["goal"]["id"],"state":"cancelled"}))["goal"]["state"], "cancelled");
+    assert_eq!(list(16)["goals"], json!([]));
+}
+
+
+#[cfg(unix)]
+#[test]
+fn recent_board_keeps_personal_goal_ids_and_thread_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let now = 1_798_745_000_000_i64;
+    let invoke = |mark: Option<&str>, n, age: i64, tool, mut args: Value| {
+        let at = now - age;
+        let ctx = Context {
+            now_ms: at,
+            at: chrono::DateTime::from_timestamp_millis(at).unwrap().to_rfc3339(),
+            new_id: format!("m-{n}"), new_key: "test".into(),
+            via: "test".into(), session: None, mark: mark.map(str::to_owned),
+            public_base: "https://herder.example".into(), harnesses: Default::default,
+        };
+        args["topic"] = json!("p");
+        args["me"] = json!("dot");
+        super::super::mailbox::call(&store, tool, args, &ctx).unwrap()
     };
-    send("first", json!({"text":"first goal","session":"chatgpt:first"}));
-    send("second", json!({"text":"second goal","session":"chatgpt:first"}));
-    let active = call(&store, "goal_list", json!({"brief":false}), &ctx, None).unwrap();
-    assert_eq!(active["goals"].as_array().unwrap().len(), 2);
-    send("first", json!({"state":"done","note":"verified"}));
-    send("first", json!({"text":"next goal"}));
-    send("first", json!({"id":"item","text":"shared","state":"done","note":"verified"}));
-    let list = |ctx: &Context| call(&store, "goal_list", json!({"brief":false,"recentGoals":true}), ctx, None).unwrap();
-    let board = list(&ctx);
-    assert_eq!(board["tasks"], json!([]));
-    let goals = board["goals"].as_array().unwrap();
-    assert_eq!(goals.len(), 3, "{board}");
-    let find = |text| goals.iter().find(|g| g["text"] == text).unwrap();
-    assert_eq!(find("first goal")["state"], "done");
-    assert_eq!(find("first goal")["note"], "verified");
-    assert_eq!(find("next goal")["session"], "chatgpt:first");
-    assert_ne!(find("next goal")["thread"], find("second goal")["thread"]);
-    assert_eq!(find("second goal")["state"], "active");
-    let later = Context { now_ms: ctx.now_ms + 86_400_001, ..ctx };
-    assert_eq!(list(&later)["goals"].as_array().unwrap().len(), 2);
+    let old = invoke(Some("private-old"), 1, 25 * 3600000, "goal_set",
+        json!({"text":"old","state":"done"}));
+    let recent = invoke(Some("private-recent"), 2, 3600000, "goal_set",
+        json!({"text":"recent","state":"done","note":"PR proof"}));
+    let a = invoke(Some("private-one"), 3, 0, "goal_set", json!({"text":"first"}));
+    let b = invoke(Some("private-two"), 4, 0, "goal_set", json!({"text":"second"}));
+    let list = invoke(None, 5, 0, "goal_list", json!({"recentGoals":true}));
+    let rows = list["goals"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let lookup = |answer: &Value| rows.iter().find(|row| row["id"] == answer["goal"]["id"]);
+    let one = lookup(&a).unwrap();
+    let two = lookup(&b).unwrap();
+    assert_ne!(one["thread"], two["thread"]);
+    assert_eq!(one["thread"].as_str().unwrap().len(), 64);
+    assert!(!list.to_string().contains("private-one"));
+    assert_eq!(lookup(&recent).unwrap()["note"], "PR proof");
+    assert!(lookup(&old).is_none());
+    let plain = invoke(None, 6, 0, "goal_list", json!({}));
+    assert_eq!(plain["goals"].as_array().unwrap().len(), 2);
+    let all = invoke(None, 7, 0, "goal_list", json!({"all":true,"recentGoals":true}));
+    assert_eq!(all["goals"].as_array().unwrap().len(), 4);
 }

@@ -4,7 +4,7 @@
 //! herder writers never interleave. Agents writing by hand may append without
 //! the lock; a whole line written with O_APPEND stays a whole line.
 
-use super::channel::{Channel, Outcome, fold, fold_goals_since, validate_topic};
+use super::channel::{Channel, Outcome, fold, validate_topic};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
@@ -101,12 +101,8 @@ impl ChannelStore {
 
     /// Reads a channel without locking; a missing file is an empty channel.
     pub fn read(&self, path: &Path) -> io::Result<Channel> {
-        self.read_goals_since(path, None)
-    }
-
-    pub fn read_goals_since(&self, path: &Path, since_ms: Option<i64>) -> io::Result<Channel> {
         match fs::read(path) {
-            Ok(bytes) => Ok(fold_goals_since(&String::from_utf8_lossy(&bytes), since_ms)),
+            Ok(bytes) => Ok(fold(&String::from_utf8_lossy(&bytes))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Channel::default()),
             Err(error) => Err(error),
         }

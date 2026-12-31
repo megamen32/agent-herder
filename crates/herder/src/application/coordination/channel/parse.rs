@@ -1,5 +1,6 @@
 use super::address::{fold_address, fold_post, fold_read, fold_wake, valid_line};
-use super::goal::{GoalState, check_goal_line, goal_key, next_personal_goal};
+use super::goal::{Goal, check_goal_line};
+use super::personal;
 use super::task::{check_areas, check_task_line, next_task, task_key};
 use super::session::split;
 use super::model::{Channel, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Refusal};
@@ -66,6 +67,7 @@ pub fn parse_line(line: &str) -> Parsed {
             !answer.from.trim().is_empty() && answer.text.len() <= MAX_TEXT_BYTES
         }
         Entry::Goal(goal) => check_goal_line(goal).is_ok(),
+        Entry::PersonalGoal(line) => personal::valid(line),
         Entry::Task(task) => check_task_line(task).is_ok(),
         Entry::Address(line) => valid_line(line),
         Entry::Share { .. } => true,
@@ -90,17 +92,12 @@ pub fn line_id(line: &str) -> String {
 /// that cannot apply (bad JSON, an edit by someone else, an unverified claim)
 /// is listed in `skipped` and left in the file.
 pub fn fold(content: &str) -> Channel {
-    fold_goals_since(content, None)
-}
-
-/// The board alone needs superseded completions within its time window.
-pub fn fold_goals_since(content: &str, since_ms: Option<i64>) -> Channel {
     let mut channel = Channel::default();
     for (index, line) in content.split('\n').enumerate() {
         let applied = match parse_line(line) {
             Parsed::Blank => true,
             Parsed::Invalid => false,
-            Parsed::Entry(entry) => apply(&mut channel, entry, since_ms),
+            Parsed::Entry(entry) => apply(&mut channel, entry),
         };
         if !applied {
             channel.skipped.push(index + 1);
@@ -116,7 +113,14 @@ fn post_by<'a>(channel: &'a mut Channel, id: &str, author: Option<&str>) -> Opti
         .find(|post| post.id == id && author.is_none_or(|a| a == post.from))
 }
 
-fn apply(channel: &mut Channel, entry: Entry, since_ms: Option<i64>) -> bool {
+fn record_goal(channel: &mut Channel, key: String, goal: Goal) {
+    channel.members.entry(goal.from.clone()).or_insert_with(|| Member {
+        from: goal.from.clone(), at: goal.at.clone(), ..Member::default()
+    });
+    channel.goals.insert(key, goal);
+}
+
+fn apply(channel: &mut Channel, entry: Entry) -> bool {
     match entry {
         Entry::Handover { .. } => {}
         Entry::Post(mut post) => {
@@ -198,29 +202,21 @@ fn apply(channel: &mut Channel, entry: Entry, since_ms: Option<i64>) -> bool {
         }
         Entry::Goal(line) => {
             let from = line.from.clone();
-            let at = line.at.clone();
-            let key = goal_key(&from, line.thread.as_deref());
-            let previous = channel.goals.get(&key);
-            let Some(goal) = next_personal_goal(previous, line) else {
+            let Some(goal) = personal::legacy(channel.goals.get(&from), line) else {
                 return false;
             };
-            channel
-                .members
-                .entry(from.clone())
-                .or_insert_with(|| Member {
-                    from: from.clone(),
-                    at,
-                    ..Member::default()
-                });
-            if let Some(closed) = previous.filter(|old| {
-                old.state == GoalState::Done && (goal.state.open() || old.text != goal.text)
-                    && since_ms.is_some_and(|since| {
-                        old.at.as_deref().and_then(super::deferred::parse_due).is_some_and(|at| at > since)
-                    })
-            }) {
-                channel.finished_goals.push(closed.clone());
+            record_goal(channel, from, goal);
+        }
+        Entry::PersonalGoal(line) => {
+            let key = personal::key(&line.id);
+            let current = channel.goals.get(&key);
+            if current.is_some_and(|goal| goal.from != line.goal.from) {
+                return false;
             }
-            channel.goals.insert(key, goal);
+            let Some(goal) = personal::next(current, line) else {
+                return false;
+            };
+            record_goal(channel, key, goal);
         }
         Entry::Task(line) => {
             let key = task_key(&line.id);
