@@ -227,7 +227,7 @@ mod resumed_capacity_tests {
     fn resumed_claims_are_bounded() {
         let registry = Registry::new(Arc::new(|| {}));
         for index in 0..(MAX_REGISTRY_ENTRIES + 1) {
-            assert!(registry.claim_resume("native", &format!("turn-{index}" )format!("turn-{index}")).unwrap());
+            assert!(registry.claim_resume("native", &format!("turn-{index}"), false).unwrap());
         }
         assert_eq!(registry.resumed.lock().unwrap().len(), MAX_REGISTRY_ENTRIES);
     }
