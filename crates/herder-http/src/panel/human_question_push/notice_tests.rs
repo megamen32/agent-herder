@@ -29,6 +29,7 @@ const SOURCE: &str = "codex:h:i";
 struct Owner {
     delivered: Mutex<Vec<String>>,
     reject_next: std::sync::atomic::AtomicBool,
+    confirm_delivery: std::sync::atomic::AtomicBool,
     wait_released: std::sync::atomic::AtomicBool,
 }
 impl ApplicationPort for Owner {
@@ -49,8 +50,15 @@ impl ApplicationPort for Owner {
                     })))
                 }
                 catalog::Request::Deliver(catalog::Deliver::Receipt { session_ref, request_key, .. }) => {
+                    let found = self.delivered.lock().unwrap().iter().any(|d| d.contains(&request_key));
+                    let state = if self.confirm_delivery.load(std::sync::atomic::Ordering::Relaxed) {
+                        "confirmed"
+                    } else {
+                        "admitted"
+                    };
                     Some(CallToolResult::structured(json!({
-                        "complete": true, "found": false, "session_ref": session_ref, "request_key": request_key,
+                        "complete": true, "found": found, "session_ref": session_ref,
+                        "request_key": request_key, "state": state,
                     })))
                 }
                 catalog::Request::Deliver(request) => {
@@ -58,7 +66,7 @@ impl ApplicationPort for Owner {
                         return Some(CallToolResult::structured_error(json!({"code":"delivery_unavailable"})));
                     }
                     self.delivered.lock().unwrap().push(format!("{request:?}"));
-                    Some(CallToolResult::structured(json!({"outcome":"confirmed"})))
+                    Some(CallToolResult::structured(json!({"outcome":"admitted"})))
                 }
                 _ => Some(CallToolResult::structured(json!({}))),
             }
@@ -249,7 +257,19 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     world.tick(&inbox, &sessions, t() + 305).await;
     assert!(world.take().is_empty(), "a refused delivery must not close the pushes");
 
-    // A retry under the same key reaches the session once, even pressed twice.
+    // Retry an unused key once. Neither the unconfirmed response nor its
+    // admitted receipt closes the notice or submits the option a second time.
+    for _ in 0..2 {
+        let pending: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":0})).await.unwrap().json().await.unwrap();
+        assert_eq!(pending["status"], "pending", "{pending}");
+    }
+    let shown: Value = client.get(format!("{page}/api/owner-notices")).send().await.unwrap().json().await.unwrap();
+    let pending = shown["finished"].as_array().unwrap().iter().find(|n| n["id"] == end_id).unwrap();
+    assert_eq!(pending["state"], "open");
+    world.tick(&inbox, &sessions, t() + 307).await;
+    assert!(world.take().is_empty(), "admission alone must not close the pushes");
+
+    owner.confirm_delivery.store(true, std::sync::atomic::Ordering::Relaxed);
     for _ in 0..2 {
         let chosen: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":0})).await.unwrap().json().await.unwrap();
         assert_eq!(chosen["status"], "answered", "{chosen}");

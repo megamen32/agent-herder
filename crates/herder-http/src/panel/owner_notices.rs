@@ -234,7 +234,8 @@ impl Notices {
         now: i64,
     ) {
         let candidates = self.look_snapshots(inbox, sessions, first_seen, now);
-        let waiting = waits::blocked(panel, candidates.iter().map(|(n, _)| n)).await;
+        let targets = candidates.iter().map(|(n, _)| (n.id.clone(), n.session.clone())).collect();
+        let waiting = waits::blocked(panel.clone(), targets).await;
         self.publish_finished(candidates, &waiting);
     }
 

@@ -66,7 +66,7 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
     {link(n.target) && <a className="quiet-button" href={link(n.target)}>Открыть сессию</a>}
     {buttons && n.options.length > 0 && <div className="question-taps">{n.options.map((o, i) =>
       <button type="button" key={i} className="question-tap" disabled={sending[n.id] || n.state !== "open" || (n.chosen != null && n.chosen !== i)} onClick={() => void choose(n, i)}>
-        <span>{n.state === "open" && n.chosen === i ? \`Проверить доставку: \${o.label}\` : o.label}</span><small>{o.text}</small></button>)}</div>}
+        <span>{n.state === "open" && n.chosen === i ? `Проверить доставку: ${o.label}` : o.label}</span><small>{o.text}</small></button>)}</div>}
     {n.chosen != null && <p role="status">Выбрано: {n.options[n.chosen]?.label}</p>}
     {said[n.id] && <p role="status">{said[n.id]}</p>}
   </article>;

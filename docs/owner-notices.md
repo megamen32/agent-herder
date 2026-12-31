@@ -52,9 +52,10 @@ the notice; an unavailable authority is logged and does not stop notices.
 - Optional extra `{summary, options:[{label, text}]}` from the thread
   «Подсказывать, как продолжить сессию»: the summary replaces the line, the
   options stand on the page. Without it the notice goes out plain; it never
-  waits longer than `extra_wait_seconds` (default 0). The first tap reserves the option on disk. The notice stays open until the
-  session accepts the owner's message. Another tap on that same option checks
-  the delivery receipt and sends only if the stable request key is still unused.
+  waits longer than `extra_wait_seconds` (default 0). The first tap reserves
+  the option on disk. Admission alone does not close the notice: delivery
+  must be confirmed. «Проверить доставку» checks the receipt and submits the
+  same option only if its stable request key is still unused.
 
 ## Channels (`fanout.rs`)
 
@@ -146,8 +147,8 @@ deliveries. It checks: the owner's question rings once at once on every
 device; an unknown one once with the mark and never after «Не моя»; an
 agent's only after `agent_minutes`; one end notice for the owner's session
 and none for a waiting, agent's, unknown, stopped or old one; an answer closes
-the others; a refused option stays open and can then be delivered once; a restart repeats nothing; a
-failing device holds up only itself.
+the others; a refused or admitted option stays open until confirmed and is
+delivered only once; a restart repeats nothing; a failing device holds up only itself.
 
 ## Left
 

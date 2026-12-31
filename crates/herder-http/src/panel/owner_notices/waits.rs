@@ -3,7 +3,6 @@
 //! inventory. The read is bounded and does not contact the harness itself.
 use super::{super::Panel, views};
 use futures_util::{StreamExt, stream};
-use herder::application::owner_notices::Notice;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -39,17 +38,22 @@ async fn read(panel: &Panel, session: &str) -> Option<Value> {
     })).await.ok()
 }
 
-pub(super) async fn blocked<'a>(panel: &Panel, candidates: impl Iterator<Item = &'a Notice>) -> BTreeSet<String> {
+pub(super) async fn blocked(panel: Panel, candidates: Vec<(String, String)>) -> BTreeSet<String> {
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut replies = stream::iter(candidates).map(|notice| async move {
-        let reply = timeout_at(deadline, read(panel, &notice.session)).await.ok().flatten();
-        (notice, reply.as_ref().map_or(WaitEvidence::Unknown, evidence))
-    }).buffer_unordered(8);
+    let mut replies = stream::iter(candidates)
+        .map(move |(id, session)| {
+            let panel = panel.clone();
+            async move {
+                let reply = timeout_at(deadline, read(&panel, &session)).await.ok().flatten();
+                (id, reply.as_ref().map_or(WaitEvidence::Unknown, evidence))
+            }
+        })
+        .buffer_unordered(8);
     let mut blocked = BTreeSet::new();
     let mut missing = 0;
-    while let Some((notice, verdict)) = replies.next().await {
+    while let Some((id, verdict)) = replies.next().await {
         match verdict {
-            WaitEvidence::Blocked => { blocked.insert(notice.id.clone()); }
+            WaitEvidence::Blocked => { blocked.insert(id); }
             WaitEvidence::Unknown => missing += 1,
             WaitEvidence::Clear => {}
         }
