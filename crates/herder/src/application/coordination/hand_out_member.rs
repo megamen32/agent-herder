@@ -4,7 +4,7 @@
 //! the item says about its work. The workflow `hand-out` posts and waits.
 
 use super::channel::{Channel, GoalState, HOLD_MS, Post, Standing, Task, quiet_for, standing};
-use super::hand_out::{ANSWER_PART, LIST_PART, WORK_PART};
+use super::hand_out::{ANSWER_PART, BUILD_PART, LIST_PART, WORK_PART};
 use super::take;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -100,6 +100,7 @@ pub fn letter(task: &Task, topic: &str, member: &str, prompt: &str, folder: &str
     );
     let rest = prompt
         .replace(WORK_PART, &format!("Work in {folder} on server-100, through GPT Admin (shell:server-100), and follow its AGENTS.md. The own workspace of a coding thread is read-only: tell every thread you start to use GPT Admin as well."))
+        .replace(BUILD_PART, "")
         .replace(LIST_PART, "")
         .replace(ANSWER_PART, "");
     format!("{}\n\n{how}\n\n{}", task.goal.text.trim(), rest.trim())

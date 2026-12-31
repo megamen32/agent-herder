@@ -53,15 +53,15 @@ fn table_the_first_free_member_of_the_place() {
 #[test]
 fn the_letter_asks_first_and_says_how_to_answer_right_after() {
     let channel = fold("{\"type\":\"task\",\"id\":\"dot-hand-out\",\"from\":\"lead\",\"text\":\"Fix hand_out.rs startable\\nmore words\"}\n");
-    let prompt = format!("dot-hand-out: you do this one item.\n\nFix\n\n{WORK_PART}{LIST_PART}\n\n{ANSWER_PART}\n\nFailed checks:\nbuild");
+    let prompt = format!("dot-hand-out: you do this one item.\n\nFix\n\n{WORK_PART}{LIST_PART}\n\n{BUILD_PART} {SIGNIN_PART}\n\n{ANSWER_PART}\n\nFailed checks:\nbuild");
     let text = letter(&channel.tasks["dot-hand-out"], "plan", "pro100-dot", &prompt, "/srv/p");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "Fix hand_out.rs startable", "{text}");
     assert!(lines[3].starts_with(r#"How to answer: when you start, goal_set {"topic":"plan","me":"pro100-dot","id":"dot-hand-out","state":"active"}"#), "{text}");
-    for part in ["\"done\"", "\"blocked\"", "PR address", "with the ordinary command from PATH (`cargo test`)", "ALL check runs of the head", "Work in /srv/p on server-100, through GPT Admin (shell:server-100), and follow", "Failed checks:\nbuild"] {
+    for part in ["\"done\"", "\"blocked\"", "PR address", "with the ordinary command from PATH (`cargo test`)", "ALL check runs of the head", "Work in /srv/p on server-100, through GPT Admin (shell:server-100), and follow", "Failed checks:\nbuild", SIGNIN_PART] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    for part in [WORK_PART, LIST_PART, ANSWER_PART, "Never compile", "no Rust compiler"] {
+    for part in [WORK_PART, LIST_PART, ANSWER_PART, BUILD_PART, "Never compile", "no Rust compiler"] {
         assert!(!text.contains(part), "{part}: {text}");
     }
 }

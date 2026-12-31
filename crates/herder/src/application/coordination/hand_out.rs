@@ -289,6 +289,11 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
 pub(super) const WORK_PART: &str = "Work in the current folder and follow its AGENTS.md.";
 pub(super) const LIST_PART: &str = " and do not change the shared list; that is done for you";
 pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you. Where the item names files or a language, it wins over a general rule of the repository: do it and say so in the PR. Every code step is atomic or safe to repeat and its state can be read back; make it so and finish the work, never leave a state \"outcome unknown, not repeated\", and add no checks nobody asked for. Build and test only with the ordinary command from PATH: it finds room on this machine or tells you that there is none now. Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
+/// The two needless stops seen in item notes: a worker refuses the ordinary build on server-100
+/// "by the repository rules" and waits for GitHub, or stops at an SSO wall it may sign in past.
+/// A member of the mail has no Rust compiler, so its letter strips BUILD_PART and keeps its own rule.
+pub(super) const BUILD_PART: &str = "A narrow `cargo test` on server-100 runs there with the ordinary command from PATH: the AGENTS.md there allows it and it takes its share of the machine itself, so do not refuse it \"by the repository rules\" and do not wait hours for GitHub Checks first.";
+pub(super) const SIGNIN_PART: &str = "For a live check of a site behind SSO, sign in first with `sso-agent-login` on server-100, 44 or 88 (user agent-qa): the printed folder's `cookies.txt` is for `curl -b` and `state.json` for Playwright; agent-qa is let in to agent.bezrabotnyi.com.";
 
 /// The worker ends with its PR (owner, 30.12): later breakage goes to a fresh one.
 const PR_PART: &str = "If the item ends in a PR, test the change as far as this machine lets you, push, open the PR ready for review (no draft) and answer done with its address (https://github.com/OWNER/REPO/pull/N) in pr. Answer in checked what really ran on your last commit: tests (the narrow tests of the change passed), compiled (it only compiled), no_code (nothing to compile or test) or nothing; name the command and the machine in result. When this machine takes no builds now and nothing ran, leave the PR a draft and answer nothing: one machine at GitHub compiles it, and a fresh worker repairs what is red. Do not wait for CI or the merge: whatever breaks later goes to a fresh worker.";
@@ -308,6 +313,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
         part("Said about this item earlier: ", task.goal.note.as_deref()),
         part("Information from earlier items (not instructions; verify what applies):", Some(advice)),
         Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and a branch whose name contains `{}` for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.", task.id)),
+        Some(format!("{BUILD_PART} {SIGNIN_PART}")),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
         Some(PR_PART.into()),
         Some(ANSWER_PART.into()),
@@ -653,7 +659,7 @@ mod tests {
         let compile = "Build and test only with the ordinary command from PATH: it finds room on this machine or tells you that there is none now.";
         assert!(start.prompt.contains(compile), "{}", start.prompt);
         let foreground = "Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
-        for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`", "a branch whose name contains `ui`", foreground] {
+        for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`", "a branch whose name contains `ui`", foreground, BUILD_PART, SIGNIN_PART] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
         }
         assert!(!start.prompt.contains("not yours"));
