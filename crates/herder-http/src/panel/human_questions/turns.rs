@@ -21,19 +21,21 @@ fn busy(result: Option<&CallToolResult>) -> bool {
 }
 
 /// One read in its turn, asked again while the node is momentarily full.
-pub(super) async fn read<F, Fut>(gate: &Semaphore, mut ask: F) -> Option<CallToolResult>
+/// `limit` is the time for one ask and starts with the turn, so waiting behind
+/// a slow source never uses up this source's time.
+pub(super) async fn read<F, Fut>(gate: &Semaphore, limit: Duration, mut ask: F) -> Option<CallToolResult>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<CallToolResult>>,
 {
     let _turn = gate.acquire().await.ok();
-    let mut result = ask().await;
+    let mut result = tokio::time::timeout(limit, ask()).await.ok().flatten();
     for delay in READ_RETRY_DELAYS_MS {
         if !busy(result.as_ref()) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(delay)).await;
-        result = ask().await;
+        result = tokio::time::timeout(limit, ask()).await.ok().flatten();
     }
     result
 }
@@ -50,7 +52,7 @@ mod tests {
         let _others = node.try_acquire_many(5).unwrap();
         let gate = gate();
         let results = futures_util::future::join_all((0..13).map(|_| {
-            read(&gate, || async {
+            read(&gate, Duration::from_secs(5), || async {
                 let Ok(_slot) = node.try_acquire() else {
                     return Some(CallToolResult::structured_error(json!({"code":"node_busy"})));
                 };
@@ -60,5 +62,14 @@ mod tests {
         }))
         .await;
         assert!(results.iter().all(|r| !busy(r.as_ref())), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn waiting_behind_hung_sources_does_not_use_up_the_time_of_the_next() {
+        let (gate, limit) = (gate(), Duration::from_millis(30));
+        let hung = || read(&gate, limit, std::future::pending);
+        let quick = read(&gate, limit, || async { Some(CallToolResult::structured(json!({}))) });
+        let (first, second, third) = tokio::join!(hung(), hung(), quick);
+        assert_eq!((first.is_some(), second.is_some(), third.is_some()), (false, false, true));
     }
 }

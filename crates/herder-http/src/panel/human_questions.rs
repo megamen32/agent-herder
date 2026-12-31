@@ -50,13 +50,13 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
     let sources = panel.sources();
     let gate = &turns::gate();
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
-        within(turns::read(gate,||source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone())),limit).await.flatten()
+        turns::read(gate,limit,||source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone())).await
     }));
     let codex = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Codex)).map(|source| async move {
-        (source,within(turns::read(gate,||source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone())),limit).await.flatten())
+        (source,turns::read(gate,limit,||source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone())).await)
     }));
     let claude = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Claude)).map(|source| async move {
-        (source,within(turns::read(gate,||source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone())),limit).await.flatten())
+        (source,turns::read(gate,limit,||source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone())).await)
     }));
     let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
     let goals=async {within(panel.call("goal_list",json!({"brief":false})),limit).await.and_then(Result::ok)};
