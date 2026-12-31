@@ -8,7 +8,9 @@ fn blocked_repair_item_runs_in_the_date_free_workflow_sandbox() {
     ) + r#"
 export default async function main() {
   globalThis.Date = undefined;
-  const pull = { repo: "owner/repo", number: 42, mergeable: "CONFLICTING", checks: [], head: "head" };
+  const pull = { repo: "owner/repo", number: 42, title: "t", labels: [], author: "owner", fork: false, draft: false,
+    head: "head", branch: "b", base: "main", mergeable: "CONFLICTING", merge: "DIRTY", rollup: null,
+    committedMs: 0, updatedMs: 0, checkedMs: 0, checks: [] };
   const item = { id: "pr-repo-42", state: "blocked", at: "2026-12-30T12:00:00.000Z" };
   return repairStep(pull, [item], {}, {}, 1798633800000);
 }
