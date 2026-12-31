@@ -387,7 +387,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 at: Some(ctx.at.clone()),
             };
             if shared && args.goal_id.is_some() {
-                return Err("invalid_arguments");
+                return Err("invalid_arguments".into());
             }
             if shared {
                 // The author gets the letter when the item becomes due.
@@ -507,7 +507,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     }
                     Ok(answer)
                 }
-                Err(personal::Refusal::Code(code)) => Err(code),
+                Err(personal::Refusal::Code(code)) => Err(code.into()),
                 Err(personal::Refusal::Ambiguous(candidates)) => Ok(json!({
                     "code": "ambiguous_goal", "effect": "none", "changed": false,
                     "candidates": candidates.iter().map(|goal| personal_summary(&topic, goal)).collect::<Vec<_>>(),
