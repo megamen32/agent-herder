@@ -1,19 +1,6 @@
 use super::*;
+use herder::domain::adapter::valid_harness_id;
 use std::collections::HashSet;
-fn harness(k: &str) -> bool {
-    matches!(
-        k,
-        "opencode"
-            | "claude"
-            | "codex"
-            | "qoder"
-            | "hermes"
-            | "zcode"
-            | "fast-agent"
-            | "chatgpt"
-            | "zai"
-    )
-}
 fn string(v: &Value, max: usize) -> Option<&str> {
     let s = v.as_str()?;
     (!s.trim().is_empty()
@@ -25,7 +12,7 @@ fn harnesses(v: &Value) -> Option<Vec<String>> {
     let mut out = vec![];
     for x in v.as_array()? {
         let k = x.as_str()?.to_owned();
-        if !harness(&k) || out.contains(&k) {
+        if !valid_harness_id(&k) || out.contains(&k) {
             return None;
         }
         out.push(k)
@@ -35,7 +22,7 @@ fn harnesses(v: &Value) -> Option<Vec<String>> {
 fn models(v: &Value, allowed: Option<&[String]>) -> Option<Value> {
     let mut out = json!({});
     for (k, m) in v.as_object()? {
-        if !harness(k) || allowed.is_some_and(|a| !a.contains(k)) {
+        if !valid_harness_id(k) || allowed.is_some_and(|a| !a.contains(k)) {
             return None;
         }
         out[k] = json!(string(m, 256)?)
@@ -106,7 +93,7 @@ pub(super) fn policy(v: Value) -> Option<Value> {
     }
     let allowed = harnesses(&v["allowedHarnesses"])?;
     let pref = v["preferredHarness"].as_str()?;
-    if !harness(pref) || (!allowed.is_empty() && !allowed.iter().any(|s| s == pref)) {
+    if !valid_harness_id(pref) || (!allowed.is_empty() && !allowed.iter().any(|s| s == pref)) {
         return None;
     }
     let global = models(&v["models"], None)?;
@@ -211,4 +198,14 @@ pub(super) fn policy(v: Value) -> Option<Value> {
         out["projectRoutes"] = result;
     }
     Some(out)
+}
+
+#[test]
+fn configured_routes_accept_new_adapters_but_not_address_syntax() {
+    for (id, valid) in [("fixture-adapter.v2", true), ("", false), ("-flag", false), ("foreign/runner", false)] {
+        assert_eq!(valid_harness_id(id), valid);
+        let settings = json!({"version":1,"allowedHarnesses":[id],"preferredHarness":id,
+            "models":{(id):"fixture/model"}});
+        assert_eq!(policy(settings).is_some(), valid);
+    }
 }

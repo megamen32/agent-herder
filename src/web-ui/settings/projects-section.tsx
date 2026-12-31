@@ -58,7 +58,7 @@ export function changesOf(profiles: ProfileDraft[], projects: ProjectDraft[]): S
       humanName: profile.humanName.trim() || profile.id,
       action: "Профиль ИИ: среда, модель и запасные модели.",
       scope: { kind: "mesh" },
-      harness: profile.harness.trim() || "codex",
+      harness: profile.harness.trim(),
       ...(profile.model.trim() ? { model: profile.model.trim() } : {}),
       ...(profile.fallbackModels.trim()
         ? { fallbackModels: profile.fallbackModels.split(",").map((item) => item.trim()).filter(Boolean) }
@@ -101,7 +101,7 @@ export function ProjectsSection({
   }, [view.profiles, view.projects]);
 
   const addProfile = (): void => {
-    setProfiles((previous) => [...previous, { id: `profile-${previous.length + 1}`, humanName: "", harness: "codex", model: "", fallbackModels: "" }]);
+    setProfiles((previous) => [...previous, { id: `profile-${previous.length + 1}`, humanName: "", harness: "", model: "", fallbackModels: "" }]);
   };
   const addProject = (): void => {
     setProjects((previous) => [...previous, { id: `project-${previous.length + 1}`, name: "", path: "", profileId: "", escalationObjectId: "" }]);
@@ -224,7 +224,7 @@ export function ProjectsSection({
       )}
 
       <div className="herder-settings-actions">
-        <button type="button" className="herder-settings-button" onClick={() => { void save(); }}>Сохранить проекты и профили</button>
+        <button type="button" className="herder-settings-button" disabled={profiles.some((profile) => !profile.harness.trim())} onClick={() => { void save(); }}>Сохранить проекты и профили</button>
       </div>
       <p className="herder-settings-hint">
         После сохранения подтверждённое состояние каждой записи видно в таблице «Записи настроек» ниже.

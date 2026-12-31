@@ -170,14 +170,21 @@ impl ApplicationPort for App {
                     .await,
                 );
             }
-            let runner = self.adapter.runner_executable();
-            if let Some(result) = self.policy.discover_instance(
-                identity,
-                &request,
-                Some(&self.adapter.capabilities()),
-                Some(runner.as_path()),
-            ) {
-                return Some(result);
+            if matches!(&request, catalog::Request::Discover(
+                catalog::Discover::Nodes {} | catalog::Discover::Instances { .. }
+            )) {
+                let runner = self.adapter.runner_executable();
+                let capabilities = self.adapter.capabilities();
+                let legacy = self.native_queue.is_some().then(||
+                    discoverable_capabilities(capabilities.as_ref().clone(), true));
+                if let Some(result) = self.policy.discover_instance(
+                    identity,
+                    &request,
+                    Some(legacy.as_ref().unwrap_or(capabilities.as_ref())),
+                    Some(runner.as_path()),
+                ) {
+                    return Some(result);
+                }
             }
             if let catalog::Request::Automation(catalog::Automation::WaitStatus {
                 harness,
@@ -508,4 +515,27 @@ impl ApplicationPort for App {
             }
         })
     }
+}
+
+/// The legacy queue bridge lives at the owner edge, not in the AHAP runner.
+fn discoverable_capabilities(mut caps: serde_json::Value, native_queue: bool) -> serde_json::Value {
+    if native_queue {
+        let control = caps.as_object_mut().map(|caps| caps.entry("controlCapabilities")
+            .or_insert_with(|| serde_json::json!({})));
+        if let Some(control) = control.and_then(serde_json::Value::as_object_mut) {
+            control.insert("queueProcessing".into(), serde_json::Value::Bool(true));
+        }
+    }
+    caps
+}
+
+#[test]
+fn discovery_only_adds_legacy_queue_when_the_bridge_is_wired() {
+    use serde_json::json;
+    let declared = json!({"controlCapabilities":{"steer":true}});
+    assert_eq!(discoverable_capabilities(declared.clone(), false), declared);
+    assert_eq!(discoverable_capabilities(declared, true),
+        json!({"controlCapabilities":{"steer":true,"queueProcessing":true}}));
+    assert_eq!(discoverable_capabilities(json!({}), true),
+        json!({"controlCapabilities":{"queueProcessing":true}}));
 }

@@ -71,21 +71,8 @@ impl Registry {
         }
         let mut seen = std::collections::HashSet::new();
         for e in &mut entries {
-            if !matches!(
-                e.harness.as_str(),
-                "codex"
-                    | "acp"
-                    | "claude"
-                    | "opencode"
-                    | "hermes"
-                    | "zcode"
-                    | "qoder"
-                    | "fast-agent"
-                    | "chatgpt"
-                    | "zai"
-                    | "minimax-code"
-            ) {
-                return Err("unsupported harness");
+            if !crate::domain::adapter::valid_harness_id(&e.harness) {
+                return Err("invalid harness identifier");
             }
             if !seen.insert(&e.harness) {
                 return Err("duplicate harness");

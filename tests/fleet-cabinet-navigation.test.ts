@@ -36,7 +36,7 @@ describe('Fleet cabinet navigation (fast unit; expected 1s/max 10s; no native se
   expect(dotDisplayActivity(native,at-1)).toBe('unknown');
   expect(dotDisplayLabel(native,at+30*60_000)).toBe('Статус не подтверждён');
   expect(dotDisplayActivity({...native,meta:{dotDisplayActivity:'private'}},now)).toBeUndefined();
-  expect(dotDisplayActivity({...native,harness:'codex'},now)).toBeUndefined();
+  expect(dotDisplayActivity({...native,harness:'fixture-adapter'},now)).toBe('running');
  });
  it('names the agents that did not hand over their chats',()=>{
   const host=(hostId:string,unavailableInstances?:string[])=>({hostId,label:hostId,state:'ready',unavailableInstances}) as any;

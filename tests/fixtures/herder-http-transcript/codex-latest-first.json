@@ -48,7 +48,7 @@
       "hostId": "h1",
       "nativeSessionId": "thr_1"
     },
-    "source": "codex-rollout",
+    "source": "native-complete-export",
     "totalEvents": 3,
     "unknownRoleCount": 0
   }

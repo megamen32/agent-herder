@@ -11,33 +11,14 @@ crates/herder-http/src/adapter_profile.rs	if harness != "opencode" && (harness !
 crates/herder-http/src/adapter_profile.rs	if harness != "opencode" && (harness != "minimax-code" || b == Backend::Rust) {
 crates/herder-http/src/adapter_profile.rs	|| (p.harness == "claude" && p.host == "claude-web" && v["status"] == "stopped"))
 crates/herder-http/src/caller.rs	kind == "opencode" && node == owner.node && principal == owner.principal
-crates/herder-http/src/history.rs	if harness == "codex" {
 crates/herder-http/src/main.rs	harness: "opencode".into(),
 crates/herder-http/src/main.rs	|| owner.kind == "opencode",
-crates/herder-http/src/operator/automation/validation.rs	"opencode"
 crates/herder-http/src/operator/automation/validation.rs	if !matches!(k.as_str(), "zcode" | "opencode") || allowed.is_some_and(|hs| !hs.contains(k))
 crates/herder-http/src/operator/automation/validation.rs	if !matches!(k.as_str(), "zcode" | "opencode") || allowed.is_some_and(|hs| !hs.contains(k))
 crates/herder-http/src/operator/automation/validation.rs	let profile = json!({"runtime":"opencode","provider":"minimax-coding-plan","model":"MiniMax-M3.1-Flash","reasoning":"default","topic":"health"});
-crates/herder-http/src/operator/automation/validation.rs	| "chatgpt"
-crates/herder-http/src/operator/automation/validation.rs	| "claude"
-crates/herder-http/src/operator/automation/validation.rs	| "codex"
-crates/herder-http/src/operator/automation/validation.rs	| "fast-agent"
-crates/herder-http/src/operator/automation/validation.rs	| "hermes"
-crates/herder-http/src/operator/automation/validation.rs	| "qoder"
-crates/herder-http/src/operator/automation/validation.rs	| "zai"
-crates/herder-http/src/operator/automation/validation.rs	| "zcode"
 crates/herder-http/src/operator/automation/validation.rs	|| hs[0] != "codex"
 crates/herder-http/src/operator/automation/validation.rs	|| route["models"].get("codex").unwrap_or(&global["codex"]) != "gpt-6-luna"
 crates/herder-http/src/operator/automation/validation.rs	|| route["models"].get("codex").unwrap_or(&global["codex"]) != "gpt-6-luna"
-crates/herder-http/src/operator/common/local.rs	"chatgpt",
-crates/herder-http/src/operator/common/local.rs	"claude",
-crates/herder-http/src/operator/common/local.rs	"codex",
-crates/herder-http/src/operator/common/local.rs	"fast-agent",
-crates/herder-http/src/operator/common/local.rs	"hermes",
-crates/herder-http/src/operator/common/local.rs	"opencode",
-crates/herder-http/src/operator/common/local.rs	"qoder",
-crates/herder-http/src/operator/common/local.rs	"zai",
-crates/herder-http/src/operator/common/local.rs	"zcode",
 crates/herder-http/src/operator/diagnostics.rs	"codex"
 crates/herder-http/src/operator/diagnostics.rs	if view != "codex" {
 crates/herder-http/src/operator/diagnostics.rs	model_quotas::read_provider("codex", profile).await
@@ -63,7 +44,6 @@ crates/herder-http/src/operator/diagnostics/health.rs	Some("opencode" | "codex" 
 crates/herder-http/src/operator/diagnostics/health.rs	let harness = v["harness"].as_str().unwrap_or("zcode");
 crates/herder-http/src/operator/diagnostics/health.rs	|| (!host_ok && (harness == "opencode" || r.get("hostId").is_some()))
 crates/herder-http/src/operator/diagnostics/quota_store.rs	"fastagent" => sessions(&configured_path(
-crates/herder-http/src/operator/document/change.rs	let mut next = json!({"id":id,"humanName":p["humanName"].as_str().unwrap_or(id),"action":p["action"].as_str().unwrap_or("Профиль ИИ."),"scope":{"kind":"mesh"},"harness":p["harness"].as_str().unwrap_or("codex")});
 crates/herder-http/src/operator/document/view.rs	{"id":"profile/codex","humanName":"Профиль Codex","action":"Среда codex с моделью по умолчанию.","scope":{"kind":"mesh"},"harness":"codex","model":"gpt-5.6-sol"},
 crates/herder-http/src/operator/document/view.rs	{"id":"profile/opencode","humanName":"Профиль OpenCode","action":"Среда opencode через комбо-модель.","scope":{"kind":"mesh"},"harness":"opencode","model":"omniroute/minimax-combo-m3.1"}])
 crates/herder-http/src/operator/hooks/timeouts.rs	"claude" => newest(
@@ -76,10 +56,6 @@ crates/herder-http/src/operator/hooks/timeouts.rs	("zcode", "ZCode"),
 crates/herder-http/src/operator/hooks/timeouts.rs	if id == "minimax-code" {
 crates/herder-http/src/operator/jobs.rs	if param("harness") != "zcode" || session.is_empty() || input.is_empty() {
 crates/herder-http/src/operator/jobs.rs	json!([host, "zcode", session, input])
-crates/herder-http/src/panel/actions.rs	.target("zcode", Some(&request.host_id), &id)
-crates/herder-http/src/panel/actions.rs	let (panel, _target) = panel.target("zcode", Some(&host), &id).await?;
-crates/herder-http/src/panel/actions/shape.rs	"harness": "zcode",
-crates/herder-http/src/panel/actions/shape.rs	json!({"hostId": host_id, "harness": "zcode", "sessionId": session_id})
 crates/herder-http/src/panel/active/unfinished.rs	const CHATGPT: &str = "chatgpt";
 crates/herder-http/src/panel/autostart/model.rs	"chatgpt",
 crates/herder-http/src/panel/autostart/model.rs	"claude",
@@ -125,17 +101,9 @@ src/web-ui/autocontinue-harnesses.ts	export const AUTOCONTINUE_HARNESS_IDS = ['c
 src/web-ui/autocontinue-harnesses.ts	export const AUTOCONTINUE_HARNESS_IDS = ['codex','zcode','claude','opencode','hermes','qoder','fast-agent','chatgpt','zai'] as const;
 src/web-ui/autocontinue-harnesses.ts	export const AUTOCONTINUE_HARNESS_IDS = ['codex','zcode','claude','opencode','hermes','qoder','fast-agent','chatgpt','zai'] as const;
 src/web-ui/autocontinue-harnesses.ts	export const AUTOCONTINUE_HARNESS_IDS = ['codex','zcode','claude','opencode','hermes','qoder','fast-agent','chatgpt','zai'] as const;
-src/web-ui/composer-queue.tsx	{!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
 src/web-ui/fallback-models-controls.tsx	export const FALLBACK_MODEL_HARNESSES = ["opencode", "zcode"] as const;
 src/web-ui/fallback-models-controls.tsx	export const FALLBACK_MODEL_HARNESSES = ["opencode", "zcode"] as const;
-src/web-ui/fleet/RemoteSessionView.tsx	<div className="composer-stack"><SessionQuestions target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}}/>{captured.harness==='zcode'&&<QueueProcessingControl target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}{projection.pending.map(entry=><article className={`composer-outbox-entry status-${entry.status}`} key={entry.inputId}><div className="composer-outbox-meta"><span>{outboxStatusLabel(entry.status)}</span>{entry.status==='unknown'&&<button type="button" onClick={()=>void check(entry)}>Проверить доставку</button>}</div><div className="composer-outbox-text">{entry.text}</div>{entry.error&&<small>{entry.error}</small>}</article>)}
 src/web-ui/fleet/RemoteSessionView.tsx	const LOCAL_TRANSCRIPT_HARNESSES = new Set([...latestHistoryHarnesses, "qoder"]);
-src/web-ui/fleet/RemoteSessionView.tsx	const eventPage=nativeExport || (address.harness==='codex' && page.source==='codex-rollout');
-src/web-ui/fleet/RemoteSessionView.tsx	const nativeExport=address.harness!=='codex' && page.source==='native-complete-export';
-src/web-ui/fleet/RemoteSessionView.tsx	if(page.order!=='latest'||(!eventPage&&(address.harness!=='codex'||page.source!=='codex-app-server'))||!Array.isArray(rows)||rows.length>limit
-src/web-ui/fleet/RemoteSessionView.tsx	if(target.harness!=='zcode')return{available:false,reason:'Native queue processing is available only for ZCode sessions.'};
-src/web-ui/fleet/RemoteSessionView.tsx	if(target.harness!=='zcode')throw new Error('Эта среда не поддерживает управление native-очередью.');
-src/web-ui/fleet/RemoteSessionView.tsx	return session?.harness==='chatgpt' ? session.meta as {dotDisplayActivity?:unknown;dotDisplayObservedAtMs?:unknown}|undefined : undefined;
 src/web-ui/harness-automation-settings.tsx	["codex", "Codex"], ["zcode", "ZCode"], ["claude", "Claude Code"],
 src/web-ui/harness-automation-settings.tsx	["codex", "Codex"], ["zcode", "ZCode"], ["claude", "Claude Code"],
 src/web-ui/harness-automation-settings.tsx	["codex", "Codex"], ["zcode", "ZCode"], ["claude", "Claude Code"],
@@ -218,7 +186,5 @@ src/web-ui/settings/harness-runtime-section.tsx	if (id === "chatgpt" || id === "
 src/web-ui/settings/harness-runtime-section.tsx	if (id === "chatgpt" || id === "zai") return "браузерный чат: пассивно через intercept hook, пуллинг — по желанию";
 src/web-ui/settings/harness-runtime-section.tsx	{harness.id === "chatgpt" ? (
 src/web-ui/settings/harness-runtime-section.tsx	{harnessId === "chatgpt" ? (
-src/web-ui/settings/projects-section.tsx	harness: profile.harness.trim() || "codex",
-src/web-ui/settings/projects-section.tsx	setProfiles((previous) => [...previous, { id: `profile-${previous.length + 1}`, humanName: "", harness: "codex", model: "", fallbackModels: "" }]);
 src/web-ui/settings/runtime-section.tsx	const [harness, setHarness] = React.useState("opencode");
 src/web-ui/settings/runtime-section.tsx	placeholder="opencode"

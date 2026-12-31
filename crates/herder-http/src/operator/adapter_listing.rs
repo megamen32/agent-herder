@@ -12,6 +12,7 @@ const CONTROL_KEYS: &[&str] = &[
     "fileInput",
     "steer",
     "serviceTier",
+    "queueProcessing",
     "continueByMessage",
     "composerGoal",
     "autopilot",

@@ -107,16 +107,6 @@ fn event_for(message: &Value, index: usize) -> Value {
     event
 }
 
-/// The `source` the UI accepts for an event page of this harness: Codex
-/// pages are read as rollouts, every other harness as a native export.
-fn history_source(harness: &Value) -> &'static str {
-    if harness == "codex" {
-        "codex-rollout"
-    } else {
-        "native-complete-export"
-    }
-}
-
 /// The route's body: the session, plus one page of history for its exact scope.
 pub fn transcript_body(
     session: &Value,
@@ -146,7 +136,7 @@ pub fn transcript_body(
         // The UI requires `complete` to mirror "no older cursor".
         "complete": next.is_none(),
         "nativeComplete": native_complete,
-        "source": history_source(&session["harness"]),
+        "source": "native-complete-export",
     });
     if latest {
         transcript["order"] = json!("latest");
@@ -273,14 +263,6 @@ mod tests {
         let partial = transcript_body(&session, &messages(1), false, 2, 0, true);
         assert_eq!(partial["transcript"]["complete"], true);
         assert_eq!(partial["transcript"]["nativeComplete"], false);
-    }
-
-    #[test]
-    fn source_names_the_page_kind_the_ui_reads_per_harness() {
-        assert_eq!(history_source(&json!("codex")), "codex-rollout");
-        for harness in ["opencode", "claude", "zcode", "chatgpt"] {
-            assert_eq!(history_source(&json!(harness)), "native-complete-export");
-        }
     }
 
     /// The pages the UI's history validator receives, kept as committed

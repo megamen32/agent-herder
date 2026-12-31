@@ -7,6 +7,21 @@ use super::attachment::{InlineAttachment, validate_attachments};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+/// Syntax of an adapter identifier in trusted runtime settings. Being a valid
+/// identifier does not configure, install or authorize that adapter.
+pub fn valid_harness_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[test]
+fn configured_harness_ids_are_names_not_paths_or_flags() {
+    for (id, valid) in [("fixture-adapter.v2", true), ("", false), ("-flag", false), ("foreign/runner", false)] {
+        assert_eq!(valid_harness_id(id), valid, "{id}");
+    }
+}
+
 /// Transient native send input. Only the content binding crosses into the ledger.
 #[derive(Clone, Copy)]
 pub struct SendPayload<'a> {

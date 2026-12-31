@@ -55,7 +55,7 @@ function tierLabel(selected: ServiceTier | undefined): string {
 export function ServiceTierPanel({ model, embedded = false, state, busy, error, refresh, change }: ServiceTierControlState & { model?: string; embedded?: boolean }) {
   const selected = state?.serviceTier;
   const label = tierLabel(selected);
-  return <div className={`service-tier-popover${embedded ? " embedded" : ""}`} role="dialog" aria-label="Режим ответа Codex">
+  return <div className={`service-tier-popover${embedded ? " embedded" : ""}`} role="dialog" aria-label="Режим ответа">
     <div className="service-tier-heading">
       <span className="service-tier-spark" aria-hidden="true">ϟ</span>
       <div><strong>{label}</strong>{model && <small>{model} ›</small>}</div>

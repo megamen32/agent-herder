@@ -180,7 +180,7 @@ fn parse_queue_resume_requires_safe_revision() {
 #[test]
 fn queue_resume_answer_maps_owner_status() {
     let request = QueueResume { host_id: "h".into(), input_id: "i1".into(), expected_revision: 7 };
-    let target = queue_get_args("h", "s");
+    let target = queue_get_args("h", "fixture-queue", "s");
     let native = json!({"autoDrain":true,"baseRevision":8,"pendingCount":0,"loaded":true,"capability":"setAutoDrain","nativeState":"completedSuccess","oldestQueueItemId":null});
     let cases = [
         (json!({"state":"unknown"}), "unknown"),
@@ -202,24 +202,24 @@ fn queue_resume_answer_maps_owner_status() {
     ];
     for (mut core, state) in cases {
         core["target"] = target.clone(); core["inputId"] = json!("i1");
-        let (status, answer) = queue_resume_answer(&core, &request, "s");
+        let (status, answer) = queue_resume_answer(&core, &request, "fixture-queue", "s");
         assert_eq!(status, StatusCode::OK);
         assert_eq!(answer["state"], state, "{core}");
         assert_eq!(answer["inputId"], "i1");
         assert_eq!(answer["target"], target);
         assert!(answer.get("job").is_none());
     }
-    let (_, no_identity) = queue_resume_answer(&json!({"state":"queued","outcome":"accepted","nativeState":native}), &request, "s");
+    let (_, no_identity) = queue_resume_answer(&json!({"state":"queued","outcome":"accepted","nativeState":native}), &request, "fixture-queue", "s");
     assert_eq!(no_identity["state"],"unknown");
     assert!(no_identity.get("nativeState").is_none());
 }
 
 #[test]
-fn queue_args_are_exact_zcode_targets() {
+fn queue_args_preserve_exact_owner_address() {
     let request = QueueResume { host_id: "h".into(), input_id: "i".into(), expected_revision: 4 };
-    assert_eq!(queue_get_args("h", "s"), json!({"hostId": "h", "harness": "zcode", "sessionId": "s"}));
+    assert_eq!(queue_get_args("h", "fixture-queue", "s"), json!({"hostId": "h", "harness": "fixture-queue", "sessionId": "s"}));
     assert_eq!(
-        queue_resume_args(&request, "s"),
-        json!({"hostId": "h", "harness": "zcode", "sessionId": "s", "inputId": "i", "expectedRevision": 4})
+        queue_resume_args(&request, "fixture-queue", "s"),
+        json!({"hostId": "h", "harness": "fixture-queue", "sessionId": "s", "inputId": "i", "expectedRevision": 4})
     );
 }

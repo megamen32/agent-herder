@@ -89,6 +89,7 @@ pub(super) async fn directory(
         reason: Option<&'static str>,
         create: Vec<String>,
         create_options: BTreeMap<String, Value>,
+        queue_harnesses: BTreeSet<String>,
         unavailable: Vec<String>,
         sessions: BTreeMap<(String, String), Value>,
         partial: bool,
@@ -108,6 +109,9 @@ pub(super) async fn directory(
             }
         };
         host.live = true;
+        if meta.pointer("/capabilities/controlCapabilities/queueProcessing") == Some(&Value::Bool(true)) {
+            host.queue_harnesses.insert(peer.harness.clone());
+        }
         if let Some(options) = creation_options(&meta) {
             if !host.create.contains(&peer.harness) {
                 host.create.push(peer.harness.clone());
@@ -161,7 +165,7 @@ pub(super) async fn directory(
     for (id, host) in groups {
         complete &= host.live;
         let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else{"ready"},
-            "createHarnesses":host.create,"createOptions":host.create_options,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
+            "createHarnesses":host.create,"createOptions":host.create_options,"queueHarnesses":host.queue_harnesses,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
         if let Some(reason) = host.reason {
             row["reason"] = json!(reason);
         }
