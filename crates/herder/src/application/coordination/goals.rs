@@ -483,7 +483,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let hint = follow_hint(&decided.task).filter(|_| follows);
                 let warning = (decided.task.due_by == Some(super::channel::DueBy::AgentAdvisory))
                     .then(|| "Saved as an agent's suggested date (отложил агент), not an owner's deferral. It does not delay hand-out.".to_owned());
-                let hints: Vec<_> = [warning, plan, hint].into_iter().flatten().collect();
+                let date_hint = decided.task.due.as_deref().filter(|_| decided.defaulted_due)
+                    .map(|due| format!("Herder set the review date to {due} (one week ahead). Pass `due` to choose another date (YYYY-MM-DD or RFC 3339)."));
+                let hints: Vec<_> = [warning, date_hint, plan, hint].into_iter().flatten().collect();
                 let hint = (!hints.is_empty()).then(|| hints.join("\n"));
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({

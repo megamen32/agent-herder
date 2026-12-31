@@ -49,8 +49,6 @@ Put-off work always has a date, so that nothing is put off for ever: `until` or 
 
 **Whose date it is.** Give `ownerDue` with the owner's words setting this date or a link to their message setting it. The original wish alone is not evidence that the owner put it off. For `gain: owner` (also inherited), a date more than 24 hours away without this evidence is saved but advisory: `goal_set` warns, the board says «отложил агент», and the date and its associated reminder or condition do not hold hand-out. Other blockers still apply. The hand-out's own operational pause, for example while CI runs, is not a postponement of a wish. Existing dates are not reclassified on replay.
 
-
-If `goal_set` sets the date for you, its `hint` tells you the date and how to override it with `due`. The date is visible in the shared list.
 If `goal_set` sets the date for you, its `hint` tells you the date and how to override it with `due`. The date is visible in the shared list.
 
 **What the owner put off** (`remind: true`) comes back to the owner. On its day herder writes the question «Вы откладывали: … Что делаем?» on the item, once; from then on it is an ordinary question of the board, and nobody starts the item meanwhile. «Делаем сейчас» frees it for the hand-out, «Напомнить через неделю» moves the date, «Больше не нужно» cancels it. Words of the owner's own go to whoever filed it, and until those are acted on the owner is asked again the next day. Whoever starts the item ends the reminder.
