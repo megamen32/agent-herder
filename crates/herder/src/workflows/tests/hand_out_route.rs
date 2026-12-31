@@ -54,6 +54,24 @@ fn a_model_out_of_quota_is_followed_by_the_models_after_a_dot() {
     }
 }
 
+/// The engine tells the workflow what each place answered.
+#[test]
+fn a_failed_item_names_every_place_that_was_tried() {
+    let source = compile_workflow("async function main() { try { await ask('x', { route: [{instance:'i',model:'a'},{instance:'i',model:'b'}] }); } catch (e) { return (e as any).tried; } }").unwrap();
+    let mut journal = Journal::new();
+    for _ in 0..4 {
+        match run_step(&source, &journal, &json!({})) {
+            StepResult::Completed(value) => return assert_eq!(json!(value), json!(["i/a: refused a", "i/b: refused b"])),
+            StepResult::Suspended(calls) => for call in calls {
+                let error = format!("workflow_ask:{}", json!({"action": "fallback", "error": format!("refused {}", call.args["model"].as_str().unwrap()), "unsent": true}));
+                journal.insert(call.key, JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 });
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("the ask does not end");
+}
+
 /// What the free judge writes goes through the engine's own reader of structured answers,
 /// so an answer the engine cannot take shows here as a worker on the usual route.
 #[test]
@@ -256,6 +274,44 @@ fn a_run_without_new_exports_reads_nothing_again() {
     let completed = completed.expect("the ordinary run still finishes");
     assert_eq!(completed[0]["outcome"], "done", "{completed}");
     assert_eq!((reviews, stores, listed), (0, 0, 0), "nothing is read again without fresh exports");
+}
+
+/// The sandbox has no `Date`: 30.12 every run that put an item off died with "not a function".
+#[test]
+fn an_item_put_off_gets_its_time_in_the_real_sandbox() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let start = json!({"id": "one", "topic": "plan", "me": "herder-hands-job", "folder": "/", "prompt": "do it",
+        "route": [{"instance": "i", "model": "luna"}]});
+    for (answer, due) in [
+        (json!({"outcome": "waits", "result": "checks", "checked": "nothing"}), "2027-01-01T05:59:59Z"),
+        (json!({"outcome": "done", "result": "draft", "checked": "nothing", "pr": "https://github.com/o/r/pull/1"}), "2027-01-01T20:59:59Z"),
+    ] {
+        let (mut journal, mut put_off) = (Journal::new(), None);
+        for _ in 0..12 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let args = &call.args["args"];
+                let value = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) => answer.clone(),
+                    // 2026-12-31T23:59:59Z
+                    ("now", _) => json!(1_798_761_599_000u64),
+                    (_, Some("goal_list")) => json!({"start": [start], "held": []}),
+                    (_, Some("goal_set")) => {
+                        if args["due"].is_string() { put_off = args["due"].as_str().map(str::to_owned); }
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                journal.insert(call.key, JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 });
+            }
+            if put_off.is_some() { break; }
+        }
+        assert_eq!(put_off.as_deref(), Some(due), "{answer}");
+    }
 }
 
 #[tokio::test]

@@ -110,8 +110,14 @@ fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<
     out
 }
 
-/// The table of results per model, with what could not be read.
-pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
+/// How often each model solved an item of each size at the first try, and how often not.
+pub fn tried(store: &ChannelStore, jobs: &JobRegistry) -> BTreeMap<(String, Size), (u32, u32)> {
+    let (asks, sizes, _) = inputs(store, jobs);
+    super::model_results::tried(&attempts(&asks, &sizes))
+}
+
+/// Load attempts without pricing them, so hand-out never has to read usage history.
+fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized>, Vec<&'static str>) {
     let mut issues = Vec::new();
     let file = store.root().join("model-results.json");
     let lock = fs::OpenOptions::new().create(true).append(true).open(store.root().join("model-results.lock"));
@@ -141,6 +147,12 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         items.entry(ask.topic.clone()).or_default().insert(ask.item.clone());
     }
     let sizes: Vec<Sized> = items.iter().flat_map(|(topic, ids)| sizes_of(store, topic, ids)).collect();
+    (asks, sizes, issues)
+}
+
+/// The table of results per model, with what could not be read.
+pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
+    let (mut asks, sizes, mut issues) = inputs(store, jobs);
     let sessions: Vec<String> = asks.iter().filter(|ask| ask.said != Said::Waiting)
         .filter_map(|ask| ask.session.clone()).collect::<BTreeSet<_>>().into_iter().collect();
     let report = if sessions.is_empty() { json!({}) } else { crate::adapters::worker_usage::jobs::for_sessions(store, &sessions) };

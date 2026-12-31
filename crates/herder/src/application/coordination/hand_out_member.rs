@@ -26,10 +26,24 @@ pub struct Seen {
     /// Why it is not free; none means free.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<&'static str>,
+    pub held: usize,
 }
 
+/// Pure: the free member with the fewest items, the first of the place on a tie.
+pub fn pick(seen: &[Seen]) -> Option<&Seen> {
+    seen.iter().filter(|seen| seen.why.is_none()).min_by_key(|seen| seen.held)
+}
+
+/// Pure: how many further items the free members take.
+pub fn room(seen: &[Seen]) -> usize {
+    seen.iter().filter(|seen| seen.why.is_none()).map(|seen| EACH.saturating_sub(seen.held)).sum()
+}
+
+/// Items a member holds at once: the Dots work several threads beside each other.
+pub const EACH: usize = 6;
+
 const ASLEEP: &str = "no session that letters can wake";
-const BUSY: &str = "holds an item already";
+const BUSY: &str = "holds as many items as it takes";
 const TAKEN: &str = "the owner took its room";
 /// How `newcomers` marks a session it copied from another topic.
 const COPIED: &str = "known-elsewhere";
@@ -46,7 +60,7 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
             Some((topic.clone(), session.to_owned()))
         });
         let bound = bound_in(false).or_else(|| bound_in(true));
-        let holds = channels.iter().any(|(_, channel)| channel.tasks.values().any(|task| {
+        let held = channels.iter().map(|(_, channel)| channel.tasks.values().filter(|task| {
             // Its queue counts too: an unanswered ask is free for others after an
             // hour, but the member still has it to finish, for a day. Without a
             // readable time (0) it would never end, so that one does not count.
@@ -55,16 +69,16 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
                 Standing::Free => (1..HOLD_MS).contains(&quiet_for(task, now_ms)),
                 _ => false,
             }
-        }));
+        }).count()).sum::<usize>();
         let taken = rooms.get(id).is_some_and(|page| take::taken(page, now_ms.max(0) as u64));
-        let why = match (&bound, holds, taken) {
+        let why = match (&bound, held >= EACH, taken) {
             (None, _, _) => Some(ASLEEP),
             (_, true, _) => Some(BUSY),
             (_, _, true) => Some(TAKEN),
             _ => None,
         };
         let (topic, session) = bound.unzip();
-        Seen { id: id.clone(), topic, session, why }
+        Seen { id: id.clone(), topic, session, why, held }
     }).collect()
 }
 
