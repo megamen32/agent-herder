@@ -23,7 +23,7 @@ describe("/autopilot plugin surfaces", () => {
     ]));
     expect(codexStop).toContain('decision: "block"');
     expect(codexStop).toContain('payload = await readContext(true)');
-    expect(webUi).toContain('activeSession.harness in AUTOPILOT_HARNESS_LABELS');
+    expect(webUi).toContain('nativeCapabilities?.autopilot === true');
     expect(webUi).not.toContain('!["codex", "opencode", "claude", "hermes", "zcode"].includes(activeSession.harness)');
     expect(opencode).toContain('command !== "autopilot"');
     expect(opencode).toContain("config.command.autopilot");
@@ -41,12 +41,12 @@ describe("/autopilot plugin surfaces", () => {
     expect(readFileSync(resolve(root, "integrations/fast-agent/coordination_hooks.py"), "utf8")).toContain('"consume": "1"');
     const zcodeCoordination = readFileSync(resolve(root, "integrations/zcode/agent-herder-autopilot/hooks/coordination.mjs"), "utf8");
     expect(zcodeCoordination).toContain('AGENT_HERDER_HARNESS = "zcode"');
-    expect(zcodeCoordination).toContain('scripts/coordination-hook.mjs');
+    expect(zcodeCoordination).toContain("scripts/coordination-hook.mjs");
     expect(readFileSync(resolve(root, "scripts/coordination-hook.mjs"), "utf8")).toContain('consume: "1"');
     expect(zcodeHooks).toContain('"Stop"');
-    expect(zcodeStop).toContain('AGENT_HERDER_AUTOPILOT_ALL_SESSIONS');
-    expect(zcodeStop).toContain('continue: true');
-    expect(zcodeStop).toContain('userContext?.turnId');
+    expect(zcodeStop).toContain("AGENT_HERDER_AUTOPILOT_ALL_SESSIONS");
+    expect(zcodeStop).toContain("continue: true");
+    expect(zcodeStop).toContain("userContext?.turnId");
     expect(zcodeStop).not.toContain('spawn("zcode"');
     expect(zcodeInstaller).toContain("UserPromptSubmit");
     expect(zcodeInstaller).toContain("604800000");
