@@ -25,15 +25,15 @@ fn open_goals_come_first_and_closed_ones_on_request() {
 
 #[test]
 fn page_quotes_what_agents_wrote() {
-    let text = goals_text("t", "L", &topic(), false, &Listing::default());
+    let text = goals_text("t", "L", &topic(), false, &Listing::default(), 0);
     for part in [
-        "new [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
+        "new (legacy:new) [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
         "To do, 1 left:\n> [in_progress] x\n> [cancelled] y\n",
         "Closed: 1. With them: L/goals?all=1",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default()).contains("(no open goals)"));
+    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default(), 0).contains("(no open goals)"));
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     })).unwrap();
     let file = r#"{"type":"task","id":"a","from":"lead","text":"do a","size":"S","state":"active","assignee":"herder-hands-r0","at":"1970-01-01T00:00:00Z"}"#.to_owned() + "\n";
     let folder = |_: &WorkerModels, _: &str, _: &Task| Some("/srv/p".to_owned());
-    let starts = |file: &str| hand_out::startable(folder, &fold(file), "p", &models, 5, 0, "r1", false, &[], &mut hand_out::Slots::default());
+    let starts = |file: &str| hand_out::startable(folder, &fold(file), "p", &models, 5, 0, "r1", &[], &mut hand_out::Slots::default());
     let free = file.replace(r#","state":"active","assignee":"herder-hands-r0""#, "");
     let before = &starts(&free)[0];
     assert_eq!(json!(before.away), json!([{"instance": "oc", "model": "zai/glm"}]), "the places to move to at once");
@@ -106,7 +106,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     assert_eq!(json!(after[0].route), json!([{"instance": "oc", "model": "zai/glm"}]), "no GPT account and no Dot");
     let none: WorkerModels = serde_json::from_value(json!({"sizes": {"S": ["Luna pro100", "Luna maha"]}, "projects": models.projects,
         "accountPlaces": models.account_places, "places": models.places})).unwrap();
-    let waits = hand_out::startable(folder, &fold(&reread), "p", &none, 5, 0, "r1", false, &[], &mut hand_out::Slots::default());
+    let waits = hand_out::startable(folder, &fold(&reread), "p", &none, 5, 0, "r1", &[], &mut hand_out::Slots::default());
     assert!(waits.is_empty(), "with no other model the item waits: {waits:?}");
 }
 
@@ -123,7 +123,7 @@ fn another_account_of_gpt_is_still_a_gpt_place_for_the_away_route() {
     let file = r#"{"type":"task","id":"a","from":"lead","text":"do a","size":"S"}
 "#;
     let folder = |_: &WorkerModels, _: &str, _: &Task| Some("/srv/p".to_owned());
-    let starts = hand_out::startable(folder, &fold(file), "p", &models, 5, 0, "r1", false, &[], &mut hand_out::Slots::default());
+    let starts = hand_out::startable(folder, &fold(file), "p", &models, 5, 0, "r1", &[], &mut hand_out::Slots::default());
     assert_eq!(starts[0].route.len(), 2, "the project does not take the account of Haiku: {:?}", starts[0].route);
     assert_eq!(starts[0].route[0].model.as_deref(), Some("openai/project/luna"));
     assert_eq!(json!(starts[0].away), json!([{"instance": "oc", "model": "zai/glm"}]));
@@ -153,7 +153,7 @@ fn items_that_need_somebody_come_first() {
     assert_eq!(areas_json("t", &channel), [json!({"topic": "t", "member": "dot", "areas": ["*"]})]);
     let item = task_json(&channel, "t", &channel.tasks["pay"], 0);
     assert_eq!((&item["needsOwner"], &item["state"]), (&json!(true), &json!("open")));
-    let page = goals_text("t", "L", &channel, false, &Listing::default());
+    let page = goals_text("t", "L", &channel, false, &Listing::default(), 0);
     for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {
         assert!(page.contains(part), "{part}: {page}");
     }
@@ -181,8 +181,64 @@ fn follow_is_read_as_a_value_or_as_its_word() {
         (json!(""), Err("invalid_arguments")),
         (json!(1), Err("invalid_arguments")),
     ] {
-        let read = decode::<SetArgs>(json!({"me": "a", "follow": follow}));
-        assert_eq!(read.map(|args| args.follow), expected, "{follow}");
+        let read = refusal::arguments::<SetArgs>(json!({"me": "a", "follow": follow}))
+            .map(|args| args.follow)
+            .map_err(|refusal| refusal.code);
+        assert_eq!(read, expected, "{follow}");
     }
-    assert_eq!(decode::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
+    assert_eq!(refusal::arguments::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let invoke = |mark: Option<&str>, n, tool, mut args: Value| {
+        let ctx = Context {
+            now_ms: 0, at: format!("t{n}"), new_id: format!("m-{n}"), new_key: "test".into(),
+            via: "test".into(), session: None, mark: mark.map(str::to_owned),
+            public_base: "https://herder.example".into(), harnesses: Default::default,
+        };
+        args["topic"] = json!("p");
+        args["me"] = json!("dot");
+        super::super::mailbox::call(&store, tool, args, &ctx).unwrap()
+    };
+    let set = |mark, n, args| invoke(mark, n, "goal_set", args);
+    let list = |n| invoke(None, n, "goal_list", json!({}));
+    let first = set(Some("one"), 1, json!({"text":"first"}));
+    let second = set(Some("two"), 2, json!({"text":"second"}));
+    let one = &first["goal"]["id"];
+    let two = &second["goal"]["id"];
+    assert!(one.is_string() && two.is_string() && one != two, "{first} {second}");
+    assert_eq!(second["otherActive"][0]["id"], *one);
+    assert_eq!(second["otherActive"][0]["since"], "t1");
+    assert_eq!(second["otherActive"][0]["close"]["goalId"], *one);
+    assert_eq!(list(3)["goals"].as_array().unwrap().len(), 2);
+
+    let ambiguous = set(None, 4, json!({"state":"done"}));
+    assert_eq!(ambiguous["code"], "ambiguous_goal");
+    let candidates = ambiguous["candidates"].as_array().unwrap();
+    assert!(candidates.iter().any(|goal| goal["id"] == *one));
+    assert!(candidates.iter().any(|goal| goal["id"] == *two));
+    assert_eq!(list(5)["goals"].as_array().unwrap().len(), 2);
+
+    let repeat = set(Some("one"), 6, json!({"text":"first","note":"more proof"}));
+    assert_eq!(repeat["goal"]["id"], *one);
+    assert_eq!(repeat["goal"]["note"], "more proof");
+    assert_eq!(list(7)["goals"].as_array().unwrap().len(), 2);
+    let other = set(Some("three"), 8, json!({"text":"first"}));
+    let three = &other["goal"]["id"];
+    assert!(three.is_string() && three != one, "same text, different chat: {other}");
+    assert_eq!(set(Some("two"), 9, json!({"state":"done"}))["goal"]["id"], *two);
+    assert_eq!(set(Some("one"), 10, json!({"state":"done"}))["goal"]["id"], *one);
+    assert_eq!(set(None, 11, json!({"state":"done"}))["goal"]["id"], *three);
+    assert_eq!(list(12)["goals"], json!([]));
+    let retry = set(Some("one"), 13, json!({"text":"first"}));
+    assert_eq!(retry["goal"]["id"], *one);
+    assert_eq!(retry["goal"]["state"], "done");
+
+    let new = set(Some("one"), 14, json!({"text":"next"}));
+    assert_eq!(set(None, 15, json!({"goalId":new["goal"]["id"],"state":"cancelled"}))["goal"]["state"], "cancelled");
+    assert_eq!(list(16)["goals"], json!([]));
 }

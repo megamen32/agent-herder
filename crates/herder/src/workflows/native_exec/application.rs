@@ -1,3 +1,4 @@
+use super::cut::{attempt_key, failed_finalization, wants_replacement};
 use super::*;
 
 impl super::super::WorkflowApplication {
@@ -166,6 +167,8 @@ impl super::super::WorkflowApplication {
                     .as_array()
                     .and_then(|pending| pending.iter().find(|entry| entry["key"] == call.key))
                     .and_then(|entry| entry["args"]["optionsHash"].as_str());
+                let requested_key = attempt_key(&call.key, &result["dispatch"][&call.key]);
+                let repeating = requested_key.as_ref() != call.key.as_str();
                 let prepared = if expected != Some(hash.as_str()) {
                     Err(ExecError::new(
                         "exec_idempotency_conflict",
@@ -176,15 +179,17 @@ impl super::super::WorkflowApplication {
                         self.native_exec
                             .as_ref()
                             .expect("authorized executor")
-                            .prepare(&owner, id, &call.key, &call.args)
+                            .prepare(&owner, id, &requested_key, &call.args)
                     })
                 };
                 match prepared {
                     Ok(prepared) => {
-                        result["dispatch"][&call.key] =
-                            json!({"nativeExec":prepared,"kind":"exec","state":"prepared"});
+                        let dispatch = &mut result["dispatch"][&call.key];
+                        dispatch["nativeExec"] = json!(prepared);
+                        dispatch["kind"] = json!("exec");
+                        dispatch["state"] = json!("prepared");
                     }
-                    Err(error) if error.code == "exec_resource_exhausted" => {
+                    Err(error) if error.code == "exec_resource_exhausted" && !repeating => {
                         result["dispatch"][&call.key] =
                             json!({"kind":"exec","state":"queued","optionsHash":hash});
                     }
@@ -269,6 +274,10 @@ impl super::super::WorkflowApplication {
                 {
                     return;
                 }
+                let repeat = observed.as_ref().err().is_some_and(|error| {
+                    wants_replacement(&call.args, &result["dispatch"][&call.key], error, &descriptor)
+                        && self.native_exec.as_ref().is_some_and(|executor| executor.original_was_cut(&descriptor))
+                });
                 let job = std::sync::Arc::make_mut(job);
                 let result = job.result.as_mut().expect("checked above");
                 match observed {
@@ -278,6 +287,14 @@ impl super::super::WorkflowApplication {
                     Ok(ExecProgress::Completed(_)) => {
                         record_exec_answer(result, &call.key, ExecJournal::completed(descriptor));
                         answered = true;
+                    }
+                    Err(_) if repeat => {
+                        // The old attempt and the retry budget are persisted in
+                        // one write, before replay can prepare the replacement.
+                        result["dispatch"][&call.key] = json!({
+                            "kind":"exec","state":"queued","cutExec":descriptor
+                        });
+                        queued = true;
                     }
                     Err(error) => {
                         let mut saved = ExecJournal::completed(descriptor);
@@ -382,10 +399,7 @@ impl super::super::WorkflowApplication {
     /// let the existing tick reconcile; never report success from a signal send.
     pub(in crate::workflows) fn cancel_exec_calls(&self, job: &super::super::JobRecord) -> bool {
         let owner = self.exec_stop_owner_for(job);
-        let mut descriptors: BTreeMap<String, PreparedExec> = exec_descriptors(job)
-            .into_iter()
-            .map(|descriptor| (descriptor.step_key.clone(), descriptor))
-            .collect();
+        let mut descriptors = exec_dispatch(job);
         let pending = job
             .result
             .as_ref()
@@ -404,6 +418,8 @@ impl super::super::WorkflowApplication {
             let Some(hash) = call["args"]["optionsHash"].as_str() else {
                 return false;
             };
+            let dispatch = job.result.as_ref().map_or(&Value::Null, |result| &result["dispatch"][key]);
+            let requested_key = attempt_key(key, dispatch);
             let recovered = owner.as_ref().map_err(Clone::clone).and_then(|owner| {
                 self.native_exec
                     .as_ref()
@@ -411,7 +427,7 @@ impl super::super::WorkflowApplication {
                     .recover_descriptor(
                         owner,
                         &job.id,
-                        key,
+                        &requested_key,
                         hash,
                         job.metadata
                             .as_ref()
@@ -436,31 +452,41 @@ impl super::super::WorkflowApplication {
             }
         }
         let mut complete = true;
-        for descriptor in descriptors.into_values() {
+        for (step_key, descriptor) in descriptors {
             let outcome = owner.as_ref().map_err(Clone::clone).and_then(|owner| {
                 self.native_exec
                     .as_ref()
                     .expect("authorized executor")
                     .cancel_accepted(owner, &job.id, &descriptor)
             });
-            if !matches!(outcome, Ok(ExecCancellation::Stopped(_))) {
-                complete = false;
-            }
+            let mut settled = false;
             let saved = self.jobs.update(&job.id, |job| {
                 if job.state != super::super::JobState::Cancelling { return; }
                 let Some(result) = job.result.as_mut() else { return; };
-                result["dispatch"][&descriptor.step_key]["nativeExec"] = json!(descriptor);
+                result["dispatch"][&step_key]["nativeExec"] = json!(descriptor);
                 match &outcome {
                     Ok(ExecCancellation::Stopped(status)) => {
-                        record_exec_answer(result, &descriptor.step_key, cancellation_receipt(descriptor.clone(), status));
-                        result["dispatch"][&descriptor.step_key]["status"] = status.clone();
+                        record_exec_answer(result, &step_key, cancellation_receipt(descriptor.clone(), status));
+                        result["dispatch"][&step_key]["status"] = status.clone();
+                        settled = true;
                     }
                     Ok(ExecCancellation::Pending(status)) => {
-                        result["dispatch"][&descriptor.step_key]["status"] = status.clone();
+                        result["dispatch"][&step_key]["status"] = status.clone();
                     }
                     Err(error) => {
-                        result["dispatch"][&descriptor.step_key]["status"] = json!({"kind":"exec","executionId":descriptor.execution_id,"state":"reconcile_required","error":error});
+                        result["dispatch"][&step_key]["status"] = json!({"kind":"exec","executionId":descriptor.execution_id,"state":"reconcile_required","error":error});
                         job.status_message = Some("native process cancellation requires reconciliation".into());
+                        if let Some(metadata) = &mut job.metadata
+                            && let Some(intent) = failed_finalization(&metadata["native_finalization"], error)
+                        {
+                            metadata["native_finalization"] = json!(intent);
+                            let mut receipt = ExecJournal::completed(descriptor.clone());
+                            receipt.error = Some(error.clone());
+                            record_exec_answer(result, &step_key, receipt);
+                            // Termination is not confirmed. The run can fail
+                            // honestly but the process store retains its slot.
+                            settled = true;
+                        }
                     }
                 }
                 if let Some(metadata) = &mut job.metadata {
@@ -470,7 +496,7 @@ impl super::super::WorkflowApplication {
                     }
                 }
             });
-            if saved.is_err() {
+            if !matches!(saved, Ok(Some(_))) || !settled {
                 complete = false;
             }
         }
