@@ -270,6 +270,10 @@ jobs:
             --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration
           cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
             --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types wait_next_turn::idle_codex_wait_survives_restart_and_wakes_once_for_next_turn
+      - name: AHAP workflow rollback (two binaries)
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+        run: scripts/check-ahap-workflow-rollback.sh
       - name: Remember which files passed
         if: github.event_name == 'pull_request'
         run: echo "TESTED_TREE=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_ENV" "$RUNNER_TEMP/tested-tree"
@@ -330,6 +334,11 @@ jobs:
       - name: TypeScript for the workflow compiler tests
         if: steps.affected.outputs.crates != ''
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+      - name: AHAP workflow rollback (two binaries)
+        if: matrix.part != 'others' && contains(format(' {0} ', steps.affected.outputs.crates), ' herder ') && !contains(github.event.pull_request.labels.*.name, 'full-ci')
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+        run: scripts/check-ahap-workflow-rollback.sh
       - name: cargo check and unit tests (debug)
         if: steps.affected.outputs.crates != ''
         env:
