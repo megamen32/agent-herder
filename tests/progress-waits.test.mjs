@@ -151,3 +151,17 @@ test("the callback listing adds only pending scoped edges to the global map", ()
   assert.deepEqual(shape(map.few), [[["child",0,1],["parent",1,0]]]);
   assert.equal(map.few[0].boxes.find(b => names(b) === "child").to.length, 1);
 });
+
+test("scoped registered callbacks and armed waits appear once, with distinct source labels", () => {
+  const row = (session_ref, edges, scope = "authorized_child_instance") => ({session_ref, callback_wait_graph:{scope,complete:true,edges}});
+  const edge = (waiter, target, more = {}) => ({waiter,target,queued:0,in_flight:0,...more});
+  const rows = [row("child", [edge("parent","child",{registered:1}),edge("parent","child",{armed:1}),edge("parent","child",{queued:1}),edge("bad","child",{armed:-1}),edge("bad2","child",{registered:"1"}),edge("bad3","child",{registered:null,queued:1}),edge("done","child",{registered:0,armed:0}),edge("wrong","other",{armed:1})]), row("other", [edge("explicit","other",{armed:1})]), row("foreign",[edge("evil","foreign",{registered:1})],"foreign")];
+  const actual = page.waitItems([], [], new Set(), now, rows);
+  const byId = Object.fromEntries(actual.map(i => [i.id,i]));
+  assert.deepEqual(Object.keys(byId).sort(), ["child","explicit","other","parent"]);
+  assert.deepEqual(byId.parent.after, [byId.child.key]);
+  assert.match(byId.parent.said, /callback/);
+  assert.match(byId.parent.said, /завершен/);
+  assert.equal(byId.explicit.said, "ожидает завершения сессии");
+  assert.equal(page.waitMap(actual, "").waiting, 2);
+});

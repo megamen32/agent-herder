@@ -46,9 +46,13 @@ function callbackItems(rows) {
     const target = row?.session_ref, graph = row?.callback_wait_graph;
     if (!valid(target) || graph?.scope !== "authorized_child_instance") continue;
     for (const e of arr(graph.edges)) {
-      if (e?.target !== target || !valid(e.waiter) || e.waiter === target || !count(e.queued) || !count(e.in_flight) || !(e.queued || e.in_flight)) continue;
+      const optionalCount = n => n === undefined ? 0 : n;
+      const registered = optionalCount(e?.registered), armed = optionalCount(e?.armed);
+      if (e?.target !== target || !valid(e.waiter) || e.waiter === target || !count(e.queued) || !count(e.in_flight) || !count(registered) || !count(armed) || !(e.queued || e.in_flight || registered || armed)) continue;
       const child = node(target), waiter = node(e.waiter);
-      waiter.said = "ожидает callback";
+      const callback = e.queued || e.in_flight || registered || waiter.said.includes("ожидает callback");
+      const explicit = armed || waiter.said.includes("ожидает завершения сессии");
+      waiter.said = [callback && "ожидает callback", explicit && "ожидает завершения сессии"].filter(Boolean).join("; ");
       if (!waiter.after.includes(child.key)) waiter.after.push(child.key);
     }
   }
