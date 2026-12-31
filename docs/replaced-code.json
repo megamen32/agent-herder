@@ -1,0 +1,19 @@
+{
+  "paths": [
+    {
+      "old": "packages/agent-resume/src/legacy-retirement.ts",
+      "replacement": "crates/herder/src/workflows/resume.rs",
+      "remove_in": "v0.4.0"
+    },
+    {
+      "old": "packages/agent-resume/src/resume/receipts.ts",
+      "replacement": "crates/workflows-core/src/resume.rs",
+      "remove_in": "v0.4.0"
+    },
+    {
+      "old": "packages/agent-resume/src/harness/opencode/client.ts",
+      "replacement": "crates/herder/src/adapters/opencode/connection.rs",
+      "remove_in": "v0.4.0"
+    }
+  ]
+}
