@@ -1,3 +1,5 @@
+mod run_stream;
+
 use super::{Error, Panel};
 use axum::{
     Json, Router,
@@ -345,6 +347,7 @@ pub fn routes() -> Router<Panel> {
         .route("/api/workflow-runs/{run_id}", get(run_status))
         .route("/api/workflow-runs/{run_id}/cancel", post(cancel_run))
         .route("/api/workflow-runs/{run_id}/graph", get(run_graph))
+        .route("/api/workflow-runs/{run_id}/graph/stream", get(run_stream::subscribe))
 }
 
 #[cfg(test)]
@@ -359,16 +362,18 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn workflow_rest_keeps_owner_check_and_returns_compiler_diagnostics() {
+    async fn workflow_rest_guards_reads_and_streams_and_returns_compiler_diagnostics() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("owner.db");
         let authority = ScopedAuthority::new(database.clone(), directory.path().join("gate"), "test".into()).unwrap();
+        let jobs = Arc::new(WorkflowApplication::open_jobs(&database).unwrap());
+        let run = jobs.start("workflow", "chat-inspection", None).unwrap();
         let panel = Panel {
             sources: crate::panel::fixed_sources(Vec::new()),
             server: Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {
                 id: PrincipalId("test-owner".into()),
             }), None),
-                vec![], Arc::new(authority), Arc::new(WorkflowApplication::open(&database).unwrap()))).into(),
+                vec![], Arc::new(authority), Arc::new(WorkflowApplication::open_with_jobs(&database, Arc::clone(&jobs)).unwrap()))).into(),
             harness: "codex".into(), host: "test".into(),
         };
         let oauth = Arc::new(crate::oauth::OAuthService::new(directory.path().join("oauth.json"),
@@ -383,6 +388,44 @@ mod tests {
         let guarded = client.get(format!("{base}/guarded/api/workflows")).send().await.unwrap();
         assert_eq!(guarded.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(guarded.json::<Value>().await.unwrap()["error"], "owner_sso_required");
+        let stream_path = format!("/api/workflow-runs/{}/graph/stream", run.id);
+        let guarded = client.get(format!("{base}/guarded{stream_path}")).send().await.unwrap();
+        assert_eq!(guarded.status(), StatusCode::UNAUTHORIZED);
+
+        let mut stream = client.get(format!("{base}{stream_path}"))
+            .timeout(std::time::Duration::from_secs(10)).send().await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        let mut events = String::new();
+        async fn next_graph(stream: &mut reqwest::Response, pending: &mut String) -> Value {
+            loop {
+                while let Some(end) = pending.find("\\n\\n") {
+                    let frame: String = pending.drain(..end + 2).collect();
+                    if let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) {
+                        return serde_json::from_str::<Value>(data).unwrap()["graph"].clone();
+                    }
+                }
+                let chunk = stream.chunk().await.unwrap().expect("graph stream remained open");
+                // The fixture only emits ASCII; buffer until a complete SSE frame arrives.
+                pending.push_str(std::str::from_utf8(&chunk).unwrap());
+            }
+        }
+        let first = next_graph(&mut stream, &mut events).await;
+        assert_eq!(first["run_id"], run.id);
+        assert_eq!(first["status"], "queued");
+        jobs.update(&run.id, |job| {
+            job.state = herder::application::automation_jobs::JobState::Waiting;
+            job.metadata = Some(json!({
+                "workflow":"demo",
+                "pending":[{"kind":"agent.ask","key":"step"}],
+                "dispatch":{"step":{"session_ref":"session:child","created_child":true}}
+            }));
+        }).unwrap().unwrap();
+        let current = next_graph(&mut stream, &mut events).await;
+        assert_eq!(current["status"], "waiting");
+        assert_eq!(current["nodes"][0]["kind"], "agent.ask");
+        assert_eq!(current["nodes"][0]["status"], "pending");
+        assert_eq!(current["child_sessions"], json!([{"session_ref":"session:child"}]));
+        drop(stream);
         for name in [".", ".."] {
             let rejected = client.post(format!("{base}/api/workflows"))
                 .json(&json!({"name": name, "source": "async function main() { return 1; }"}))

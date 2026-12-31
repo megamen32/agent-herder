@@ -11,6 +11,8 @@ mod mcp;
 mod ops;
 mod registry;
 mod runs;
+mod workflow_changes;
+pub use workflow_changes::subscribe_workflow_changes;
 mod store_cache;
 mod types;
 
