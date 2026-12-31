@@ -352,7 +352,7 @@ pub(super) const FLAT_ROWS_RETIRED: &[Flat] = &[
 pub struct Retired {
     pub names: &'static [&'static str],
     pub replaced_by: &'static str,
-    /// Last day the names still answer. `scripts/check_remove_after.py` turns pull
+    /// Last day the names still answer. `scripts/ci_marks.py` turns pull
     /// requests red from the next day: delete the group, its rows and its code then.
     pub remove_after: &'static str,
 }

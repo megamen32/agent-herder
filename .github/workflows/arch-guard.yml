@@ -22,11 +22,9 @@ jobs:
           persist-credentials: false
       - name: Check architecture limits
         run: scripts/arch-guard.sh
-      # Only on pull requests: an expired date must not stop a release or a push to main.
-      - name: Check removal dates of deprecated code
-        env:
-          REMOVE_AFTER_OK: ${{ contains(github.event.pull_request.labels.*.name, 'expired-ok') && '1' || '0' }}
-        run: |
-          python3 -m pip install --quiet pytest
-          python3 -m pytest -q tests/native/test_check_remove_after.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_full_build_once.py tests/native/test_tested_tree.py tests/native/test_traz.py
-          python3 scripts/check_remove_after.py
+      - name: Check CI marks
+        uses: ./.github/actions/ci-marks
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+      - name: Run native scanner tests
+        run: PYTHONPATH=scripts python3 -m pytest -q tests/native/test_ci_marks.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_full_build_once.py tests/native/test_tested_tree.py tests/native/test_traz.py
