@@ -144,3 +144,17 @@ fn only_an_unscoped_enable_or_disable_fans_out() {
     let add = request(json!({"kind":"skill","change":"add","name":"one"}));
     assert!(fleet_switch_args("extension_set", &add).is_none());
 }
+
+
+#[test]
+fn the_callback_fleet_view_requires_an_unbound_owner_and_the_exact_read() {
+    let args = json!({"scope":"callback_waits"});
+    assert!(callback_waits_request("session_list",args.as_object().unwrap(),true));
+    assert!(!callback_waits_request("session_list",args.as_object().unwrap(),false));
+    for args in [
+        json!({"scope":"callback_waits","instance_ref":"other"}),
+        json!({"scope":"all"}), json!({"scope":"callback_waits","parent":"other"}),
+    ] {
+        assert!(!callback_waits_request("session_list",args.as_object().unwrap(),true));
+    }
+}

@@ -79,3 +79,46 @@ async fn the_newest_chats_come_first_wherever_their_ids_sort() {
     assert_eq!((ids.len(), &ids[..2]), (12, &[("z-new", "s000"), ("a-many-old", "s149")][..]));
     assert_eq!((&page["limited"], &page["complete"]), (&json!(true), &json!(true)));
 }
+
+
+#[tokio::test]
+async fn callback_waits_reads_two_authorized_instances_and_never_uses_an_unscoped_or_refused_page() {
+    fn peer(host: &'static str, instance: &'static str, reply: Result<Value, &'static str>) -> Arc<Peer> {
+        Arc::new(Peer {
+            host: host.into(), instance: instance.into(), harness: "codex".into(),
+            call: Box::new(move |tool, args| {
+                assert_eq!(tool, "session_list");
+                assert_eq!(args, json!({"scope":"callback_waits","instance_ref":instance,"node_ref":host}));
+                let reply = reply.clone();
+                Box::pin(async move { reply })
+            }),
+        })
+    }
+    let row = |child: &str, parent: &str| json!({"session_ref":child,
+        "callback_wait_graph":{"scope":"authorized_child_instance","complete":true,
+        "edges":[{"target":child,"waiter":parent,"queued":1,"in_flight":0}]}});
+
+    let a = row("child-a", "parent-a");
+    let mut b = row("child-b", "parent-b");
+    b["receipt_payload"] = json!("private receipt");
+    b["callback_wait_graph"]["edges"][0]["private"] = json!("private receipt");
+    let direct = json!({"scope":"authorized_callback_waits","sessions":[a],"complete":true,"next_cursor":null});
+    // The existing meshd bounded fanout wraps the exact owner's scope in source.result.
+    let mesh = json!({"scope":"configured_owner_instances","sessions":[b],"complete":true,"next_cursor":null,
+        "sources":[{"instance_ref":"two","ok":true,"complete":true,
+            "result":{"scope":"authorized_callback_waits","complete":true}}]});
+    let wrong = json!({"scope":"configured_owner_instances","sessions":[row("foreign-target","foreign-parent")],
+        "complete":true,"next_cursor":null,"sources":[{"instance_ref":"wrong-owner","ok":true,
+        "complete":true,"result":{"scope":"authorized_callback_waits"}}]});
+    let old = json!({"scope":"configured_owner_instances","sessions":[row("unscoped-target","unscoped-parent")],
+        "complete":true,"next_cursor":null});
+    let page = super::fleet::callback_waits_from(vec![
+        peer("a","one",Ok(direct)),peer("b","two",Ok(mesh)),peer("c","three",Err("unauthorized")),
+        peer("d","four",Ok(wrong)),peer("e","five",Ok(old)),
+    ]).await;
+    assert_eq!(page["complete"], false);
+    assert_eq!(page["sessions"], json!([row("child-a","parent-a"),row("child-b","parent-b")]));
+    for secret in ["foreign-target","foreign-parent","wrong-owner","private receipt","unscoped-target","unscoped-parent"] {
+        assert!(!page.to_string().contains(secret));
+    }
+}

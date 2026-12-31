@@ -57,4 +57,6 @@ fn the_snapshot_answers_listings_of_one_instance_and_nothing_else() {
     seen.error = Some("meshd_send_failed");
     assert_eq!(known("discover_instances", &seen, "a"), Some(Err("meshd_send_failed")));
     assert!(known("session_messages", &seen, "a").is_none(), "a read still tries the machine itself");
+    let scope = json!({"scope":"callback_waits","instance_ref":"a"});
+    assert!(!snapshot_answers("session_list", &scope), "callback wait reads must go to the actual scoped owner, never the ordinary inventory cache");
 }
