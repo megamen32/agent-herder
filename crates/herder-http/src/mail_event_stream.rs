@@ -186,7 +186,7 @@ fn occurrences(
     after: u64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> VecDeque<Value> {
-    channel.posts[channel.posts.partition_point(|post| post.seq <= after)].iter()
+    channel.posts[channel.posts.partition_point(|post| post.seq <= after)..].iter()
         .filter(|post| audience.receives(post, now.timestamp_millis()))
         .map(|post| notification(id, "notifications/events/event", json!({
             "eventId": format!("{}:{}", audience.topic, post.seq),
