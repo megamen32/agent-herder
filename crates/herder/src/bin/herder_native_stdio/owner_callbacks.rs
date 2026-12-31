@@ -210,6 +210,7 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
     tokio::spawn(async move {
         // Timer-only owners have no watcher clone, so retain the sender here.
         let _wake_guard = wake_tx;
+        let mut session_copies = super::session_copies::Worker::default();
         let mut legacy = tokio::time::interval(Duration::from_secs(2));
         legacy.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut polling = tokio::time::interval(Duration::from_secs(45));
@@ -239,6 +240,9 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
                 },
             };
             let Some(owners) = snapshot(&scan_bindings) else { break };
+            if !event && matches!(&request, Request::Full | Request::InputPolling) {
+                session_copies.kick(owners.clone()).await;
+            }
             let planner = state.clone();
             tick += 1;
             // Only the ledger/index selection is awaited. A slow AHAP history

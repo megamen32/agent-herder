@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{LazyLock, Mutex},
+    os::unix::fs::PermissionsExt,
     time::{Duration, Instant},
 };
 
@@ -21,6 +22,7 @@ const RING_PAGES: usize = 20;
 /// restarted counts its events anew.
 const PAUSE: Duration = Duration::from_secs(10);
 const AFRESH: Duration = Duration::from_secs(600);
+const SEEN_FILE_MODE: u32 = 0o600;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Seen {
@@ -89,11 +91,20 @@ pub(super) fn known(config: &Config) -> Chats {
 fn save(config: &Config, chats: &Chats) -> std::io::Result<()> {
     let path = file(config);
     if let Some(root) = path.parent() {
-        std::fs::create_dir_all(root)?;
+        private_root(root)?;
     }
     let part = path.with_extension(format!("{}.part", std::process::id()));
     std::fs::write(&part, serde_json::to_vec(chats)?)?;
+    // Account-scoped listing; protect titles and routes from permissive umasks.
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(SEEN_FILE_MODE))?;
     std::fs::rename(part, path)
+}
+
+/// The draft root ours alone, whatever the umask: the draft store refuses a root that others may write to, and every
+/// draft of the account with it. The listing of the chats used to make it with `create_dir_all` (0775 under umask 002);
+/// one made that way is closed here.
+fn private_root(root: &std::path::Path) -> std::io::Result<()> {
+    drafts::directory_file(root, true)?.set_permissions(std::fs::Permissions::from_mode(0o700))
 }
 
 /// Take `rows` in. One at a time: two looks of one account must not undo each other. Whether they are kept.
@@ -234,6 +245,31 @@ mod tests {
 
     fn seen(title: Option<&str>, at_ms: Option<i64>) -> Seen {
         Seen { title: title.map(str::to_owned), at_ms, task: None }
+    }
+
+    /// A host with umask 002 hands out 0775 directories: a root an older listing made that way kept every draft of the
+    /// account refused.
+    #[test]
+    fn a_draft_root_writable_by_others_is_closed_and_the_store_takes_it() {
+        use crate::adapters::{browser::Provider, cdp::CdpTargetIdentity};
+        let home = tempfile::tempdir().unwrap();
+        let config = Config {
+            provider: Provider::ChatGpt,
+            identity: CdpTargetIdentity { node_id: "n".into(), instance_id: "i".into(), browser_context_id: "c".into(), target_id: "t".into() },
+            endpoint: String::new(), scope: "a".repeat(64), origin_port: None, extension: None, browser_id: None,
+            bezbrowser_namespace: None, bezbrowser_legacy_namespace: None, bezbrowser: None,
+            home: home.path().into(), cwd: home.path().into(),
+        };
+        let root = drafts::root_in(home.path());
+        let store = || drafts::DraftStore::new(home.path(), "chatgpt", &"a".repeat(64), "e", "n", "i", "c");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(store().list().unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+
+        save(&config, &Chats::new()).unwrap();
+        assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o077, 0);
+        assert!(store().list().is_ok(), "the draft store takes the root again");
+        assert_eq!(std::fs::metadata(file(&config)).unwrap().permissions().mode() & 0o077, 0, "the listing of the chats is ours alone");
     }
 
     #[test]
