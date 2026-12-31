@@ -158,13 +158,13 @@ A normal test in the repository's own test framework that states how it must bec
 fn herder_speaks_plain_mcp_over_meshd() { ... }
 ```
 
-(pytest: `skip(reason="CI-MARK <id>")`; Go: `t.Skip("CI-MARK <id>")`; vitest: `test.skip` with the id in the name.)
+(pytest: `skip(reason="CI-MARK <id>")`; Go: `if os.Getenv("CI_MARKS_FUTURE") == "" { t.Skip("CI-MARK <id>") }`, because a plain `t.Skip` also skips a test chosen by name; vitest: `test.skip` with the id in the name.)
 
 `ci-marks.toml` says how to run one by name:
 
 ```toml
 [future]
-run = "cargo test -p herder --lib -- --ignored --exact {name}"
+run = "cargo test -p herder --lib -- --ignored --exact {name}"   # {name} is the full path, e.g. adapters::meshd::tests::speaks_plain_mcp
 ```
 
 The full check on main (once per batch, where the build is already warm) runs every future test in a job that cannot fail the batch, and writes pass or fail into the report. Two roles:
@@ -172,7 +172,7 @@ The full check on main (once per batch, where the build is already warm) runs ev
 - `when=test:X`: somebody else's work makes X pass. That day the mark fires: "the way is free, finish and remove the old". The author of the PR that made it pass is not stopped and owes nothing.
 - `done=test:X`: X is the acceptance of the mark's own work. It becomes the `check` of the item. The PR that does the work switches the test on for good and removes the mark.
 
-Lint: a named test must exist and must be switched off with that id. A future test whose mark is gone must be switched on or deleted in the same PR.
+Lint: a named test must exist and must be switched off with that id. The runner reports `pass` only when exactly the named test ran and passed; a run that executed no test is `not_run`, never `pass`, so a wrong name cannot open dependent work. A future test whose mark is gone must be switched on in the same PR; deleting it instead needs the exemption line.
 
 ## 5. Where it is red, and for whom
 
@@ -183,11 +183,12 @@ The owner's objection to today's REMOVE_AFTER: an overdue date turns every PR re
 | Rule | Red when the PR |
 |---|---|
 | R1 | adds lines inside the scope of a `frozen` or `remove` mark |
-| R2 | adds a use of a `sym` of a `no-new-use`/`frozen`/`remove` mark outside its scope, or adds a line that a `count` matches (section 3) |
-| R3 | deletes a mark while its code stays (block lines, the file, or manifest paths still exist); for `change`: deletes it without switching on its `done` test, when it has one |
+| R2 | adds a use of a `sym` of a `no-new-use`/`frozen`/`remove` mark outside its scope, or adds a line that a `count` or a `never` pattern matches (section 3), or lowers a `grow` count |
+| R3 | deletes a mark while its work is not done: for a scope mark the code stays (block lines, the file, or manifest paths still exist); for a counted mark the count is not 0 (the paths themselves stay); for any kind with a `done` test, the test is not switched on in the same PR |
 | R4 | moves `by` later without raising `moved` and giving the reason |
 | R5 | adds or edits a mark that is malformed: unknown kind or key, no size, id already used, `to` missing on a kind other than `change`, named test missing |
-| R6 | touches the scope of a mark that is past its red line (section 6) |
+| R6 | adds or changes lines in the scope of a mark that is past its red line (section 6); deleting the code and the mark always passes |
+| R7 | changes or deletes lines in the scope of a `keep` mark, or deletes the mark, without the exemption line |
 
 Every red message is one sentence with the replacement: `server/api.js is frozen (CI-MARK node-server): new work goes to rust-server/`.
 
@@ -224,7 +225,7 @@ plan(report, items, state, now) -> [action]
 | No `when` | the item is open at once. `by` is the latest moment, not the start |
 | `by` nearer than the lead for its size | mark the item urgent |
 | Past the red line | R6 applies; item urgent; one line in the daily check to the owner |
-| Mark gone from main | close the item, proof = the commit that removed it |
+| Mark gone from main | an item the workflow filed itself (`mark-…`): close it, proof = the commit that removed it. An adopted item (`item=`): never closed by the workflow, several marks may share it; note which mark went and how many are left, its own check decides |
 | `moved` reaches 2 | ask the owner once: do it now, put off again, or drop |
 | Mark's `parent` set | write the direction's measure: marks left, lines left, uses left |
 
@@ -314,9 +315,9 @@ What the owner then sees on the direction `one-harness-interface`, written by th
 
 ## 12. Order of building (child items of `code-marks-instead-of-plans`)
 
-1. `ci-marks-scanner` (M): scanner with `scan`, `pr`, `list`; kinds, scopes, `by` dates, `count`, rules R1 to R5, exemption line; migrate herder's REMOVE_AFTER and delete the old check. After `ci-stops-work-on-replaced-code`, whose script it absorbs.
+1. `ci-marks-scanner` (M): scanner with `scan`, `pr`, `list`; kinds including `keep` and `never`, scopes, `by` dates, `count`, rules R1 to R7 (R6 for dates is here, so that no moment exists when neither the old date check nor the new rule watches a passed date), exemption line, shared marks; migrate herder's REMOVE_AFTER and delete the old check. After `ci-stops-work-on-replaced-code`, whose script it absorbs.
 2. `ci-marks-workflow` (M): the herder workflow and `plan`; items filed, closed, measures written. After 1.
-3. `ci-marks-future` (M): `when` conditions, future tests in the full check, `release` gate, R6. After 1.
+3. `ci-marks-future` (M): `when` conditions, future tests in the full check, `release` gate, the red line after a condition fires, section 3a. After 1.
 4. `ci-marks-first-marks` (M): connect bezhands and bezbrowser by the shared action; set the marks of section 11; replace `IMPLEMENTATION.json`. After 1; the `when=test:` marks after 3.
 5. `ci-marks-skill` (S): skill text; test that a cheap model told only «используй CI-метки в коде» sets a correct mark. After 1 and 4.
 6. `ci-marks-edit-warning` (S): `touch` in the edit hook and marks in the hand-out letter. After 1.
