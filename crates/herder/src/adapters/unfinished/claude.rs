@@ -1,61 +1,16 @@
 //! Claude Code keeps a to-do list only in the transcript of its session: `TodoWrite`
 //! replaces the list, `TaskCreate` and `TaskUpdate` change one item of it.
-use super::{Read, sqlite};
 use crate::domain::unfinished::{Evidence, Todo};
 use serde_json::Value;
-use std::{
-    collections::HashSet,
-    io::ErrorKind,
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::collections::HashSet;
 
-/// Only the latest transcripts are read, so the time of a read does not grow with the history.
-const NEWEST: usize = 300;
 const TITLES: [&str; 2] = ["customTitle", "aiTitle"];
 
-/// Every `~/.claude*` folder is one Claude Code profile.
-pub(super) fn read(home: &Path) -> Read {
-    let mut transcripts = Vec::new();
-    for profile in entries(home)? {
-        let name = profile.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if name == ".claude" || name.starts_with(".claude-") {
-            for project in entries(&profile.join("projects"))? {
-                transcripts.extend(entries(&project)?.into_iter().filter_map(dated));
-            }
-        }
-    }
-    let mut found = Vec::new();
-    for path in newest(transcripts) {
-        match std::fs::read(&path) {
-            Ok(bytes) => found.extend(session(&String::from_utf8_lossy(&bytes))),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(sqlite::unreadable(e)),
-        }
-    }
-    Ok(found)
-}
-
-/// The entries of a folder; a missing folder or a plain file has none.
-fn entries(folder: &Path) -> Result<Vec<PathBuf>, &'static str> {
-    match std::fs::read_dir(folder) {
-        Ok(entries) => Ok(entries.filter_map(|e| Some(e.ok()?.path())).collect()),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(vec![]),
-        Err(e) => Err(sqlite::unreadable(e)),
-    }
-}
-
-/// A transcript with its real path, so a profile that links to another is not read twice.
-fn dated(path: PathBuf) -> Option<(SystemTime, PathBuf)> {
-    path.extension().filter(|e| *e == "jsonl")?;
-    Some((path.metadata().ok()?.modified().ok()?, path.canonicalize().ok()?))
-}
-
-fn newest(mut transcripts: Vec<(SystemTime, PathBuf)>) -> Vec<PathBuf> {
-    transcripts.sort_by(|a, b| b.cmp(a));
-    transcripts.dedup();
-    transcripts.into_iter().take(NEWEST).map(|(_, path)| path).collect()
-}
+mod cache;
+mod events;
+pub(super) use cache::read;
+pub use cache::diagnostics;
+pub use events::record_hook;
 
 #[derive(Default)]
 struct Item {
@@ -263,11 +218,4 @@ mod tests {
         assert_eq!(session(&lines[0]), None);
     }
 
-    #[test]
-    fn a_transcript_seen_through_two_profiles_is_read_once() {
-        let at = |s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
-        let list = vec![(at(1), "/a".into()), (at(2), "/b".into()), (at(1), "/a".into())];
-        assert_eq!(newest(list), [PathBuf::from("/b"), PathBuf::from("/a")]);
-        assert_eq!(newest((0..400).map(|n| (at(n), format!("/{n}").into())).collect()).len(), NEWEST);
-    }
 }

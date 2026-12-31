@@ -67,6 +67,8 @@ impl OwnerPolicy {
         }
         let mut result = json!({"scope":"configured_owner_instance","complete":true});
         if let Discover::Instances { node_ref } = discovery {
+            // Short rows only: the full capabilities blob stays behind; the
+            // small control flags the panel needs remain (2026-12-27 owner wish).
             let rows = node_ref
                 .as_ref()
                 .is_none_or(|node| node == &self.instance.node.0)
@@ -74,7 +76,35 @@ impl OwnerPolicy {
                     let mut row = json!({"instance_ref":self.instance.instance_id,
                         "node_ref":self.instance.node.0,"harness":self.harness});
                     if let Some(capabilities) = capabilities {
-                        row["capabilities"] = capabilities.clone();
+                        if let Some(methods) =
+                            capabilities.get("methods").and_then(serde_json::Value::as_array)
+                        {
+                            row["methods_count"] = json!(methods.len());
+                        }
+                        // The panel reads attachment flags from
+                        // capabilities.controlCapabilities; the rest of the
+                        // blob (methods, delivery modes) stays behind. The short
+                        // nativeProtocol name stays too.
+                        let browser_features = capabilities
+                            .get("browserFeatures")
+                            .filter(|flags| flags.is_object());
+                        let control = capabilities
+                            .get("controlCapabilities")
+                            .filter(|flags| flags.is_object());
+                        let protocol = capabilities.get("nativeProtocol");
+                        if browser_features.is_some() || control.is_some() || protocol.is_some() {
+                            let mut projected = serde_json::Map::new();
+                            if let Some(protocol) = protocol {
+                                projected.insert("nativeProtocol".into(), protocol.clone());
+                            }
+                            if let Some(flags) = browser_features {
+                                projected.insert("browserFeatures".into(), flags.clone());
+                            }
+                            if let Some(flags) = control {
+                                projected.insert("controlCapabilities".into(), flags.clone());
+                            }
+                            row["capabilities"] = serde_json::Value::Object(projected);
+                        }
                     }
                     if let Some(runner) = runner {
                         row["runner"] = json!({"executable": runner.display().to_string()});

@@ -92,6 +92,7 @@ struct SetArgs {
     #[serde(default, deserialize_with = "yes_or_no")]
     follow: Option<bool>,
     answer: Option<hand_out::Answer>,
+    answer_revision: Option<String>,
 }
 
 #[cfg(unix)]
@@ -235,14 +236,33 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
 /// The answer of a started worker, as a change of its item. Only while the
 /// worker holds it: a repeated answer must not raise the size twice.
 #[cfg(unix)]
-fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>, now_ms: i64) -> TaskLine {
+fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>, expected: Option<&str>, now_ms: i64) -> TaskLine {
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
     let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
-    // An item put off `until` a condition is planned like a branch: the
-    // planner's answer is a decision about it, not its proof.
-    if super::channel::tree::branch(channel, task) || task.until.is_some() {
+    let worker_lost = answer.outcome == hand_out::Ended::Lost;
+    // The edit can also land after the worker replied (for example during PR checks).
+    // Compare under the topic lock; never save the old answer or count it as a failed try.
+    if expected.is_some_and(|version| {
+        version != hand_out::brief_revision(&task.goal.text, task.goal.check.as_deref())
+    }) {
+        if task.goal.state != GoalState::Active {
+            return line;
+        }
+        // A lost worker may still be running on the old brief. Ask the author to
+        // check before handing it out again rather than dropping the hold silently.
+        let (state, note, assignee) = if worker_lost {
+            (GoalState::Blocked, Some("The worker did not answer and may still be at it; check before starting it again.".into()), task.goal.from.clone())
+        } else {
+            (GoalState::Open, task.goal.note.clone(), String::new())
+        };
+        let goal = GoalLine { state: Some(state), note, ..line.goal };
+        return TaskLine { goal, assignee: Some(assignee), without_gpt, ..line };
+    }
+    // A planner's answer on a branch or an item put off `until` is a decision,
+    // not proof of work. A lost planner (no brief revision) keeps its normal retry.
+    if (!worker_lost || expected.is_none()) && (super::channel::tree::branch(channel, task) || task.until.is_some()) {
         let mut goal = line.goal;
         if task.goal.state == super::channel::GoalState::Active {
             goal.state = Some(super::channel::GoalState::Open);
@@ -461,7 +481,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
                         let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
-                        let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
+                        let line = answered(channel, line, args.answer.as_ref(), args.answer_revision.as_deref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => {
                                 let now = super::goal_tree::after(channel, &decision.task);
@@ -512,7 +532,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required".into());
             }
             let session = ctx.session.as_deref().map(canonical).or(own_session);
