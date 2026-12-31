@@ -157,10 +157,13 @@ impl WorkflowApplication {
         let mut prompt = original.to_owned();
         if let Some(session_ref) = prior_session {
             if reuse {
-                prompt = format!(
-                    "The previous turn ended with: {}. Continue the same task from where you stopped; do not restart; check git status first.",
-                    previous["last_error"].as_str().unwrap_or("route retry"),
-                );
+                // A proven-unsent busy retry is still the original turn, not a continuation.
+                if previous["retrying"] != "busy" || previous["dispatched"] == true {
+                    prompt = format!(
+                        "The previous turn ended with: {}. Continue the same task from where you stopped; do not restart; check git status first.",
+                        previous["last_error"].as_str().unwrap_or("route retry"),
+                    );
+                }
             } else {
                 let old_port = if previous["remote"] == true {
                     FLEET.get()

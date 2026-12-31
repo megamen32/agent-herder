@@ -45,6 +45,7 @@ mod activity_writes;
 mod retry_keys_lost_ack;
 mod retry_catalog_fallback;
 mod busy_start_retry;
+mod busy_delivery_retry;
 mod timeouts_failures;
 mod expired_ask_ends;
 mod native_exec_access;
