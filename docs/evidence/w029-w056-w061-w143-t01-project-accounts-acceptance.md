@@ -1,0 +1,93 @@
+# Приёмка: аккаунты проекта и выбор по доле тарифа
+
+31 декабря 2026 года, `roomhacker-server-100`. Приёмка **не пройдена**:
+проект с запретом может запустить сессию, если Herder не смог определить
+аккаунт. Боевые настройки, сессии и общий список не менялись.
+
+Источники: [W029](https://github.com/megamen32/agent-herder/blob/4f92d0118c5e421b405ef426af73e6fecb9ed72a/WISHES.md#L29),
+[W143](https://github.com/megamen32/agent-herder/blob/4f92d0118c5e421b405ef426af73e6fecb9ed72a/WISHES.md#L143),
+[W056](https://github.com/megamen32/agent-herder/blob/4f92d0118c5e421b405ef426af73e6fecb9ed72a/WISHES.md#L56),
+[W061](https://github.com/megamen32/agent-herder/blob/4f92d0118c5e421b405ef426af73e6fecb9ed72a/WISHES.md#L61),
+T01 (Ж1:959, `agent-herder/hand-out-by-plan-share`).
+
+## W029 и W143: изоляция подтвердила отказ и обход
+
+`~/.local/bin/herder-rollout status` показал
+`6b9317653b93f257e6d4cbdbf84117a082ecb132` и как запущенную сборку, и как
+последнюю зелёную сборку `main`. Сохранённые пробы этой же сборки — отдельный
+контур, внешний AHAP-процесс с подставным OpenCode, без настоящего провайдера.
+Проект `example-project` разрешал только `gpt/allowed`.
+
+| Действие | Прочитанная квитанция |
+| --- | --- |
+| `session_create`, основная копия, известный `gpt/disallowed` | `create_not_sent`, причина `account_not_allowed`; `create.effect=none`, `prompt.effect=none` |
+| `session_create`, связанная рабочая копия, тот же аккаунт | Тот же отказ, без эффектов |
+| `session_resume`, известный запрещённый аккаунт | `adapter_refused`, причина `account_not_allowed`, `effect=none` |
+| Маршруты двух дел по `goal_list` | В обеих рабочих копиях одинаковый единственный маршрут `fixture/allowed`; исполнители не стартовали |
+| `session_create` из связанной рабочей копии без сопоставления аккаунта | Журнал по `unmapped-worktree-v3`: **`admitted`**, нативный `sesABC`. Начальный ответ `working` не является итогом |
+
+Это не просто неполный прогон. В
+[проверке сессий на установленной сборке](https://github.com/megamen32/agent-herder/blob/6b9317653b93f257e6d4cbdbf84117a082ecb132/crates/herder/src/application/scoped_stop/account_limit.rs)
+неизвестный экземпляр пропускает проверку `concerns`. Даже при известном
+экземпляре [правило аккаунтов](https://github.com/megamen32/agent-herder/blob/6b9317653b93f257e6d4cbdbf84117a082ecb132/crates/herder/src/application/coordination/worker_models/allowed.rs)
+пропускает неразрешившееся сопоставление: `refusal` возвращает `None`, а
+`takes` допускает его в маршрут исполнителя. Последнее — чтение кода, не
+квитанция фактической раздачи. В боевом `accountPlaces` есть только
+сопоставления GPT и GLM, в том числе для Codex, ChatGPT, OpenCode, Fast Agent и
+Дотов. Claude Web и Claude Code не сопоставлены. Пробы всех программ, в
+том числе настоящего запуска исполнителя, не было.
+
+## W056 и W061: снимок есть, сохранение из формы не принято
+
+У двух существующих рабочих копий auto-gram — основной `auto-gram` и
+`auto-gram-wt-cabinet-why-waiting-final` — `git rev-parse --git-common-dir`
+указывает на один `auto-gram/.git`. Имя репозитория `origin` в обеих —
+`AutoFindClient`, а `autofindclient` записан как часть проекта `auto-gram`.
+Это подтверждает данные для определения проекта, но не выбор фактического
+аккаунта в двух рабочих копиях. Совпадение маршрута проверено только на
+подставном проекте выше.
+
+Снимок `~/.local/state/agent-herder/channels/worker-models.json`, проверенный
+через `jq`: у `auto-gram`, `telegramauto`, `video_watching` и `account-broker`
+записано `exceptAccounts: ["gpt/maha"]`; у `agent-herder` оба списка аккаунтов
+пусты. Это живой снимок разных проектов, а не доказательство применения
+запрета или записи из формы. Без авторизации `GET /api/settings/worker-models`
+вернул HTTP 302 снаружи и 403 на loopback. У текущего прогона не было
+предоставленной QA-авторизации; изменение и повторное чтение правила через
+форму «Кому раздавать дела» не выполнялись.
+
+## T01: живой список не задаёт требуемый сценарий
+
+У `agent-herder` нет своего списка сложных дел; общий порядок в снимке:
+
+1. ChatGPT Dot.
+2. GPT Sol, GPT Astra и MiniMax M4 — один уровень.
+3. GLM 5.4.
+
+Claude Opus есть среди настроенных исполнителей, но не в этом списке.
+В снимке `worker-limits.json` за `17:56:48 UTC` значение `itemPercent` для
+Astra — `0.06990763448932882` (около **0,070% тарифа на дело**); для Claude
+Opus и MiniMax M4 — `null`, не ноль. Сравнение по абсолютным токенам не
+проводилось. Квитанции выбора Astra или Opus перед MiniMax нет. Открытый
+[#2049](https://github.com/megamen32/agent-herder/pull/2049) про выбор среди
+равных не заменяет боевую настройку уровней и квитанцию раздачи.
+
+## Как повторить приёмку после исправления
+
+Из разрешённой сессии включить запрет в форме для выделенного проекта,
+перезагрузить страницу и прочитать правило, затем убедиться, что второй
+проект не изменился. Для каждого подключённого харнесса снять квитанции
+`create`, `resume` и запуска исполнителя: разрешённый аккаунт работает,
+запрещённый отказывает до запуска, неразрешившееся сопоставление не
+отправляет запрос. Повторить из двух рабочих копий, сверяя именно аккаунт
+в квитанции, а не только запланированный маршрут. Затем поставить Astra
+и Opus на один уровень выше MiniMax, проверить доли их тарифов и прочитать
+квитанцию раздачи при доступном верхнем уровне.
+
+Первичные артефакты на server-100:
+`~/.cache/owner-audit-project-accounts-accept-1lb8li80/`.
+Для отказов — `mapped-primary-v3-receipt.json`,
+`mapped-worktree-v3-receipt.json`, `mapped-resume-v1-receipt.json`; для
+обхода — `durable-intents.json`; для маршрутов —
+`isolated-route-readback-receipt.json`. Настройки и дампы сессий в репозиторий
+не переносились.
