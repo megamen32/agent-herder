@@ -15,9 +15,6 @@ mod pace;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
-mod pr;
-pub(super) use pr::{ASK_PR, pr_ask};
-
 /// Every start has its own id, so a second run cannot take over an item.
 const HANDS: &str = "herder-hands-";
 /// The one writer of the letters about refused sign-ins, so that a letter repeated by the next run is written once.
