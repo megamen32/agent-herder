@@ -13,8 +13,8 @@ use super::*;
                 &search("NeedleTitle"),
                 &f.policy,
                 &f.root,
-                |_| Ok((b"unrelated".to_vec(), "text")),
-                |address| {
+                |_, _| Ok((b"unrelated".to_vec(), "text")),
+                |address, _| {
                     if address.native_session_id == "native-missing" {
                         return Err(ReadError("session unavailable".into()));
                     }
