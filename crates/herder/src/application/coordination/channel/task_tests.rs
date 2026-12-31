@@ -312,3 +312,14 @@ fn a_new_name_is_no_news_of_the_work() {
     let next = next_task(Some(&before), named).unwrap();
     assert_eq!(next, Task { title: Some("Починить доску".into()), ..before });
 }
+
+#[test]
+fn an_author_release_does_not_reassign_the_item_to_that_author() {
+    let (file, created) = after("", filed("coordinator", "old work", None));
+    let (file, _) = after(&file, TaskLine { assignee: Some("coordinator".into()), ..line("coordinator", &created.task.id, Some(GoalState::Active)) });
+    let mut release = line("coordinator", &created.task.id, Some(GoalState::Open));
+    release.goal.note = Some("give it to a worker, not to me".into());
+    let released = after(&file, release).1;
+    assert_eq!(released.task.assignee, None);
+    assert_eq!(released.asked, None);
+}

@@ -280,13 +280,23 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         }
     };
     let holder = current.and_then(|task| task.assignee.clone());
-    let assignee = match (&line.assignee, asked) {
-        (Some(_), _) => given(&line.assignee).map(Into::into),
-        (None, Some(GoalState::Active)) => Some(from),
-        // Who puts work off knows it best and is asked first when it is due.
-        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from),
-        (None, Some(_)) => holder.or(Some(from)),
-        (None, None) => holder,
+    // An author explicitly releasing work must not remain its next assignee.
+    // Otherwise an expired due/old hold can turn the release into another letter
+    // to the same author instead of leaving the item for the route.
+    let released_by_holder = current.is_some_and(|task| task.assignee.as_deref() == Some(from.as_str()))
+        && asked == Some(GoalState::Open)
+        && given(&line.assignee).is_none();
+    let assignee = if released_by_holder {
+        None
+    } else {
+        match (&line.assignee, asked) {
+            (Some(_), _) => given(&line.assignee).map(Into::into),
+            (None, Some(GoalState::Active)) => Some(from),
+            // Who puts work off knows it best and is asked first when it is due.
+            (None, Some(GoalState::Open)) => given(&line.due).map(|_| from),
+            (None, Some(_)) => holder.or(Some(from)),
+            (None, None) => holder,
+        }
     };
     let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
     let kept = |new: &Option<String>, old: Option<String>| match new {
