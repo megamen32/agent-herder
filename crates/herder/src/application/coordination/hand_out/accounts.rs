@@ -9,6 +9,8 @@ pub(in crate::application::coordination) struct Slots {
     limits: Value,
     left: BTreeMap<String, usize>,
     refused: Vec<Refused>,
+    outages: crate::workflows::owner_outage::Outages,
+    now_ms: u64,
     /// None: the number of items per project decides, not the mark.
     pace: Option<Pace>,
     /// Topic and key of the items whose worker has answered: only the checks of the PR are awaited.
@@ -178,7 +180,7 @@ impl Slots {
             .map(|(id, n)| (id.clone(), n.get()))
             .collect();
         let pace = models.by_mark.then(|| Pace::new(models, &limits, now));
-        Self { limits, left, refused: Vec::new(), pace, answered: BTreeSet::new(), now, member_room: 0 }
+        Self { limits, left, pace, now, ..Self::default() }
     }
 
     /// Reads which places refused the sign-in lately; `fitting` passes them over.
@@ -237,6 +239,11 @@ impl Slots {
             Err(_) if slots.left.is_empty() => return Ok(slots),
             Err(error) => return Err(error),
         };
+        slots.now_ms = u64::try_from(now).unwrap_or_default();
+        slots.outages = jobs.owner_outages().unwrap_or_else(|error| {
+            crate::qlog!("cannot read hand-out owner outage state: {error}");
+            Default::default()
+        });
         let runs = live
             .iter()
             .filter(|job| job.kind == "workflow" && !job.state.terminal())
@@ -268,6 +275,14 @@ impl Slots {
             }
         }
         Ok(slots)
+    }
+
+    pub(in crate::application::coordination) fn resting<'a>(&'a self, route: &'a [Place]) -> Vec<super::outage::Resting<'a>> {
+        route.iter().filter_map(|place| self.outages.resting(place, self.now_ms)).collect()
+    }
+
+    pub(in crate::application::coordination) fn outage_letters(&self) -> impl Iterator<Item = super::Letter> + '_ {
+        self.outages.letters()
     }
 
     /// The places an item may begin at: those behind the mark of the time. With none the item
@@ -302,6 +317,7 @@ impl Slots {
                 self.limits[model.unwrap_or_default()]["accountUnavailable"].is_null()
                     && keys(&self.limits, model).all(room)
                     && !self.refused.iter().any(|refusal| refusal.holds(place, &self.limits))
+                    && self.outages.resting(place, self.now_ms).is_none()
             })
             .collect();
         (!left.is_empty() && (modelled(&left) || !had || self.by_member(&left))).then_some(left)

@@ -81,8 +81,9 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   // `busy`: and the last place was given up because its node stayed busy.
   let everyUnsent = true;
   let lastBusy = false;
+  let workerGone = false;
   const failed = () => Object.assign(new Error(lastError), guarded || everyUnsent ? {unsent:true} : {},
-    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried});
+    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried, workerGone});
   // What each place answered last, for whoever reports the failure.
   const tried = [];
   const legacyErrors = [];
@@ -117,6 +118,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           resetsAt = failure.resetsAt;
           everyUnsent = everyUnsent && failure.unsent === true;
           lastBusy = failure.busy === true;
+          workerGone = failure.workerGone === true;
           if (failure.action !== "retry") tried.push(`${[step.instance, step.model].filter(Boolean).join("/") || "default"}: ${lastError}`);
           if (mutating) throw new Error(lastError);
           if (guarded && failure.unsent !== true) throw new Error(lastError);

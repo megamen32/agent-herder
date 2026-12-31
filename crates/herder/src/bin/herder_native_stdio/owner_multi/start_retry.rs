@@ -1,9 +1,15 @@
-//! A native OpenCode owner whose server could not be reached at start is tried again in the
-//! background, with growing pauses, until the server answers. The seat stays as it is (the
-//! unavailable owner answers meanwhile) and is replaced only by an available owner. The pauses
-//! and the decision to stop come from `herder::adapters::opencode::start_retry`.
+//! Recheck an unavailable owner without losing the seat or serving fewer owners.
+//! Only a verified start replaces the unavailable binding.
 use super::*;
 use herder::adapters::opencode::start_retry::{StartFailure, next_pause};
+
+fn startup_pause(ahap: bool, failures: u32) -> Option<Duration> {
+    if ahap {
+        Some(Duration::from_secs(120))
+    } else {
+        next_pause(StartFailure::Unreachable, failures)
+    }
+}
 
 impl LiveOwners {
     /// Starts the background retry of one owner, unless one already runs for it.
@@ -26,25 +32,26 @@ impl LiveOwners {
     async fn retry_until_up(&self, profile: OpenedOwner) {
         let id = profile.owner.instance.clone();
         let mut failures = 1u32;
-        while let Some(pause) = next_pause(StartFailure::Unreachable, failures) {
+        let ahap = crate::local_owner::owner_refresh::run::runs_ahap(&profile.owner);
+        while let Some(pause) = startup_pause(ahap, failures) {
             tokio::time::sleep(pause).await;
             if !self.still_down(&profile) {
-                herder::qlog!("owner native start retry ends instance={id} cause=seat changed");
+                herder::qlog!("owner start retry ends instance={id} cause=seat changed");
                 return;
             }
             match self.rebuild(profile.clone()).await {
                 Ok(()) => {
-                    herder::qlog!("owner native start retry succeeded instance={id} tries={failures}");
+                    herder::qlog!("owner start retry succeeded instance={id} tries={failures}");
                     return;
                 }
                 Err((reason, true)) => {
                     failures = failures.saturating_add(1);
                     if failures.is_power_of_two() {
-                        herder::qlog!("owner native start retry instance={id} tries={failures} cause={reason}");
+                        herder::qlog!("owner start retry instance={id} tries={failures} cause={reason}");
                     }
                 }
                 Err((reason, false)) => {
-                    herder::qlog!("owner native start retry stops instance={id} cause={reason}");
+                    herder::qlog!("owner start retry stops instance={id} cause={reason}");
                     return;
                 }
             }
@@ -61,5 +68,18 @@ impl LiveOwners {
                     && !b.adapter_available
                     && b.seat.fingerprint == profile.fingerprint
             })
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_owner_rechecks_do_not_spin() {
+        assert_eq!(startup_pause(true, 1), Some(Duration::from_secs(120)));
+        assert_eq!(startup_pause(true, 20), Some(Duration::from_secs(120)));
+        assert_eq!(startup_pause(false, 1), Some(Duration::from_millis(250)));
     }
 }
