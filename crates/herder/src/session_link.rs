@@ -115,19 +115,17 @@ pub fn context_link(
 
 /// Only identifiers that actually name a session, not a goal member or workflow run.
 pub fn named_session_link(base: &str, name: &str) -> Option<SessionLink> {
-    let (harness, id) = if name.starts_with("ses_") {
-        ("opencode", name)
-    } else {
-        let (harness, id) = name.split_once(['/', ':'])?;
-        if harness.is_empty()
-            || !harness
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return None;
-        }
-        (harness, id)
-    };
+    // A native identifier is not enough to identify its harness. Callers must
+    // provide the qualified `harness:id` form rather than inferring one from
+    // an ID prefix that belongs to an adapter implementation.
+    let (harness, id) = name.split_once(['/', ':'])?;
+    if harness.is_empty()
+        || !harness
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
     if id.chars().any(char::is_whitespace) {
         return None;
     }
@@ -167,7 +165,7 @@ mod tests {
         ] {
             assert!(named_session_link("", name).is_none());
         }
-        for name in ["ses_x", "opencode:ses_x", "opencode/ses_x", "custom/opaque"] {
+        for name in ["opencode:ses_x", "opencode/ses_x", "custom/opaque"] {
             assert_eq!(
                 named_session_link("", name).unwrap().label,
                 if name == "custom/opaque" { "custom/opaque" } else { "opencode/ses_x" }
