@@ -239,10 +239,11 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let names = names(models, topic, task, if planner { Size::L } else { task.size? });
         let pinned = !planner && task.worker_model.is_some();
         let steps = if planner || pinned { vec![] } else { steps(models, topic, task) };
-        let folder = resolve(models, topic, task)?;
-        let mut route = selected::route(models, topic, task, Some(&folder), pinned, &every_name(&steps, names));
+        let mut route = selected::route(models, topic, task, None, pinned, &every_name(&steps, names));
         if planner { route.retain(|place| place.members.is_empty()); }
-        let route = slots.fitting(route, task.urgent)?;
+        if route.is_empty() { return None; }
+        let folder = resolve(models, topic, task)?;
+        let route = slots.fitting(in_folder(models, route, &folder), task.urgent)?;
         let by_member = slots.by_member(&route);
         if full && !by_member { return None; }
         slots.take(&route);

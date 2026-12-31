@@ -164,10 +164,11 @@ pub fn decide_task(
     }
     // An edit may free an item whose assignee was not told of it yet.
     let held = known.is_some_and(|task| standing(channel, task, clock.now_ms) == Standing::After);
+    let blocked = next.goal.state == GoalState::Blocked;
     let asked = next
         .assignee
         .clone()
-        .filter(|to| ordinary && *to != from && next.goal.state.open())
+        .filter(|to| ordinary && !blocked && *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
         .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));
@@ -232,7 +233,8 @@ pub fn decide_task(
     let open = next.goal.state == GoalState::Open;
     let news = news.and_then(|(to, text)| write_about(to, Tag::Important, &text, &format!("{}-news", clock.new_id), about(&next, open)));
     // The worker is at it already; this can wait until its chat is awake.
-    let first = follow::first_follower(topic, current, &next).filter(|(to, _)| post.is_none() && *to != from);
+    let first = follow::first_follower(topic, current, &next)
+        .filter(|(to, _)| !blocked && post.is_none() && *to != from);
     let first = first.and_then(|(to, text)| write_about(vec![to], Tag::Report, &text, &format!("{}-first", clock.new_id), about(&next, false)));
     let asked = asked.filter(|_| post.is_some());
     let written = render_entry(&Entry::Task(line.clone()));

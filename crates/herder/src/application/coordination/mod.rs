@@ -72,6 +72,7 @@ mod model_results_tests;
 pub mod notes;
 #[cfg(unix)]
 pub mod project_memory;
+pub mod refusal;
 pub mod take;
 pub mod turn_end;
 pub mod worker_models;

@@ -159,6 +159,9 @@ pub struct Task {
     /// Who gets the news of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub followers: Vec<String>,
+    /// First change into the current blocked state, not subsequent notes.
+    #[serde(skip)]
+    pub blocked_since: Option<String>,
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
@@ -334,6 +337,12 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         urgent: line.urgent.unwrap_or_else(|| current.is_some_and(|task| task.urgent)),
         worker_model: current.and_then(|task| task.worker_model.clone()),
         followers,
+        blocked_since: (goal.state == GoalState::Blocked).then(|| {
+            match current.filter(|task| task.goal.state == GoalState::Blocked) {
+                Some(task) => task.blocked_since.clone(),
+                None => goal.at.clone(),
+            }
+        }).flatten(),
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
         kind: new_kind,

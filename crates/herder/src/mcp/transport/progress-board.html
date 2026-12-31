@@ -62,11 +62,11 @@ const settingsFace = (item, title) => home && item.topic && item.id
   : el("b", "", title);
 const line = (r, right) => {
   const li = el("li"), top = el("div", "top");
-  const face = settingsFace(r, r.title || r.id || r.name);
-  top.append(face, el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
+  const face = settingsFace(r, r.title || (r.plain ? r.what || "Дело без названия" : r.id || r.name));
+  top.append(face, el("span", "dim", r.title && !r.plain ? [right, r.id].filter(Boolean).join(" · ") : right));
   li.append(top);
-  if (r.what) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
-  if (r.serves) li.append(el("p", "dim", "Для: " + r.serves));
+  if (r.what && !r.plain) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
+  if (r.serves && !r.plain) li.append(el("p", "dim", "Для: " + r.serves));
   return li;
 };
 const link = url => { const a = el("a", "", "PR " + url.split("/").pop()); a.href = url; a.target = "_blank"; a.rel = "noopener"; a.addEventListener("click", e => { e.preventDefault(); ask("ui/open-link", { url }).catch(() => {}); }); return a; };
@@ -287,7 +287,7 @@ function draw() {
     }
     return li;
   }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
-  section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
+  section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
   const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
   folded(box, "В очереди", v.queue, waiting);
   folded(box, "Агенты ведут сами", v.rest, waiting);

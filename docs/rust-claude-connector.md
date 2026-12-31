@@ -108,8 +108,9 @@ Any combination of model, reasoningEffort and serviceTier is accepted. Example:
     {"session_ref":"<ref>","settings":{"reasoningEffort":"low"}}
 
 The owner reads the exact thread, pages through its app-server model/list,
-then uses thread/settings/update. Unsupported effort returns unsupported_effort
-and the model's allowed values. A successful response says “applies from the
+then uses thread/settings/update. An unsupported effort or tier returns
+unsupported_effort / unsupported_service_tier with the rejected field and the
+allowed values for the chosen instance and model. A successful response says “applies from the
 next turn” and returns observed settings from thread/settings/updated. This operation sends no input and does not interrupt active work.
 
 Pass the same settings object on session_create, deliver_message or an addressed
