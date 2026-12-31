@@ -219,7 +219,7 @@ fn recovery_candidates_are_only_active_hand_out_holders() {
         + &item("person", r#","size":"S","state":"active","assignee":"lead""#)
         + &item("open", r#","size":"S","assignee":"herder-hands-run-2""#);
     assert_eq!(held(&fold(&file), "p"), [Held {
-        topic: "p".into(), id: "dead".into(), me: "herder-hands-run-1".into(), run_id: "run-1".into(),
+        native_only: false, topic: "p".into(), id: "dead".into(), me: "herder-hands-run-1".into(), run_id: "run-1".into(),
     }]);
 }
 

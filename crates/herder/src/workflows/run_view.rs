@@ -9,6 +9,39 @@ pub(super) fn only_child<'a>(result: Option<&'a Value>, metadata: Option<&'a Val
     children.all(|child| child == first).then_some(first)
 }
 
+/// The native ask of each named item in a batch, never someone else's child.
+pub(super) fn named_ask_sessions(result: Option<&Value>, metadata: Option<&Value>) -> Value {
+    // Retries have keys like `step:native-item#1@-/0:agent.ask:1:2`. Ignore
+    // sessions that only got created, and prefer the most recent sent turn.
+    let mut latest = std::collections::BTreeMap::new();
+    for (key, call) in metadata.into_iter().chain(result)
+        .filter_map(|value| value["dispatch"].as_object()).flatten()
+    {
+        let Some((name, effect)) = key.strip_prefix("step:").and_then(|key| key.split_once('#')) else { continue };
+        if !name.starts_with("native-") { continue; }
+        let Some((_, suffix)) = effect.split_once(":agent.ask") else { continue };
+        let Some((session, sent)) = call["session_ref"].as_str().zip(call["dispatched_at"].as_u64()) else { continue };
+        let mut attempt = suffix.split(':').skip(1).map(|part| part.parse::<u64>().unwrap_or_default());
+        let rank = (sent, attempt.next().unwrap_or_default(), attempt.next().unwrap_or(1));
+        let current = latest.entry(name).or_insert((rank, session));
+        if rank >= current.0 { *current = (rank, session); }
+    }
+    Value::Object(latest.into_iter().map(|(name, (_, session))| (name.into(), json!(session))).collect())
+}
+
+#[test]
+fn named_asks_do_not_mix_incidents_in_one_batch() {
+    let row = json!({"dispatch":{
+        "step:native-one#1@-/0:agent.ask":{"session_ref":"a","dispatched_at":1},
+        "step:native-two#1@-/0:agent.ask":{"session_ref":"b","dispatched_at":1},
+        "step:native-two#1@-/0:agent.ask:1:1":{"session_ref":"c","dispatched_at":1},
+        "step:native-two#1@-/0:agent.ask:1:2":{"session_ref":"not-sent"},
+        "step:classifier#1@-/0:agent.ask":{"session_ref":"x","dispatched_at":1},
+        "4:agent.ask":{"session_ref":"y","dispatched_at":1}
+    }});
+    assert_eq!(named_ask_sessions(Some(&row), None), json!({"native-one":"a", "native-two":"c"}));
+}
+
 #[test]
 fn only_one_distinct_child_can_be_resumed() {
     let row = |id| json!({"dispatch":{"ask":{"session_ref":id}}});

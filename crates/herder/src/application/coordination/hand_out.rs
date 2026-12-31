@@ -81,6 +81,8 @@ pub(crate) fn sign_in_paused(run: &serde_json::Value, instance: &str, model: Opt
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Start {
     pub planner: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub native_only: bool,
     pub topic: String,
     pub id: String,
     pub me: String,
@@ -112,6 +114,8 @@ pub struct RouterStart {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Held {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub native_only: bool,
     pub topic: String,
     pub id: String,
     pub me: String,
@@ -125,6 +129,7 @@ pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
         let me = task.assignee.as_deref()?;
         let run_id = me.strip_prefix(HANDS)?;
         (task.goal.state == GoalState::Active && !run_id.is_empty()).then(|| Held {
+            native_only: task.native_only,
             topic: topic.into(), id: task.id.clone(), me: me.into(), run_id: run_id.into(),
         })
     }).collect()
@@ -210,6 +215,13 @@ pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size)
     names
 }
 
+/// The same project policy serves the automatic and the reserve routes.
+pub(super) fn route(models: &WorkerModels, topic: &str, task: &Task, names: &[String]) -> Vec<Place> {
+    let mut route = worker_models::project_route(models, topic, names);
+    if task.native_only { route.retain(|place| place.members.is_empty()); }
+    route
+}
+
 /// The models and efforts an item goes through one after the other, from the ladder; an urgent
 /// item and a planner go straight to the usual lists.
 pub(super) fn steps(models: &WorkerModels, topic: &str, task: &Task) -> Vec<String> {
@@ -275,14 +287,14 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let names = names(models, topic, task, size);
         let steps = if planner { vec![] } else { steps(models, topic, task) };
         let names = every_name(&steps, names);
-        let mut candidates = worker_models::project_route(models, topic, &names);
+        let mut candidates = route(models, topic, task, &names);
         if planner { candidates.retain(|place| place.members.is_empty()); }
         if candidates.is_empty() { return None; }
         let folder = resolve(models, topic, task).or_else(|| {
             early?.put_off.iter().find_map(|item| resolve(models, topic, item))
         })?;
         let plan = slots.plan(models, topic, size, &names, RouteContext {
-            planner, urgent: task.urgent, folder: Some(&folder),
+            planner: planner || task.native_only, urgent: task.urgent, folder: Some(&folder),
         });
         let route = slots.select(plan.route, || in_folder(models, candidates, &folder))?;
         let by_member = slots.by_member(&route);
@@ -298,13 +310,15 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             let prompt = router_prompt(models, task);
             let configured = models.router.as_ref();
             configured.zip(prompt).and_then(|(router, prompt)| {
-                let models = worker_models::router_route(models, topic);
+                let mut models = worker_models::router_route(models, topic);
+                if task.native_only { models.retain(|place| place.members.is_empty()); }
                 let by = router.models.iter().map(worker_models::router_name).collect::<Vec<_>>().join(" / ");
                 (!models.is_empty()).then_some(RouterStart { models, prompt, by })
             })
         } else { None };
         Some((by_member, Start {
             planner,
+            native_only: task.native_only,
             topic: topic.to_owned(),
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
@@ -461,6 +475,13 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
     let passed = time(now_ms.saturating_add(accounts::REFUSED_MS as i64));
     match (answer.outcome, stronger) {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None, tries: None },
+        // External producers report the first answer, or an ambiguous delivery,
+        // rather than handing the same incident to another worker.
+        (Ended::NotDone | Ended::Lost, _) if task.native_only => Change {
+            state: GoalState::Blocked, size: None, assignee: Some(task.goal.from.clone()),
+            note: result.clone(), due: None, tries: None,
+        },
+        (Ended::Unsent, _) if task.native_only => free(format!("Not started, the place stayed busy; the next run tries again: {result}")),
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None, tries: None },
         (Ended::NotDone, None) => again("Not finished by the strongest models", None),
         (Ended::Lost, _) if workflows_core::provider_error::sign_in_refused(result) =>

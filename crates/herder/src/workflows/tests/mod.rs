@@ -24,6 +24,7 @@ mod hand_out_route;
 mod sign_in_refused;
 #[cfg(unix)]
 mod hand_out_revision;
+mod np_repair;
 mod release_sync;
 mod remote_poll_writes;
 mod nightly_live_path;
