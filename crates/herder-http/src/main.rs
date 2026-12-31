@@ -132,11 +132,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         println!("{}", herder::application::lease_announce::named_lease(request));
         return Ok(());
     }
-    if let [_, flag] = raw_args.as_slice()
-        && flag == "--hook"
-    {
-        let input = std::io::read_to_string(std::io::stdin().lock())?;
-        println!("{}", herder::application::harness_hook::run(&input));
+    if herder::adapters::hook_profiles::cli::handle(&raw_args).await? {
         return Ok(());
     }
     if let [_, flag, days] = raw_args.as_slice()

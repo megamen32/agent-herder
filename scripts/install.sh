@@ -11,11 +11,15 @@
 #
 #   install.sh --enable-helper ID  also enable and start one already configured Linux helper
 #   install.sh --helpers-from DIR  register helpers from an already verified, durable release
-#
+# --start-local works without any harness; install only the provider CLI or AHAP adapter you use.
+# It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
+# and the links `current` and `previous`; optional --start-local uses a separate persistent owner
+# directory. It never starts, stops or restarts any existing service.
 # Releases go under AGENT_HERDER_HOME (default ~/.local/share/agent-herder). On Linux,
 # register the bundled user helper units. Do not restart running units, touch legacy
 # schedules, or enable a helper unless explicitly requested.
 set -eu
+umask 077
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 

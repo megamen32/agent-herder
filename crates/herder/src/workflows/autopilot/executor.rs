@@ -12,6 +12,8 @@ use super::{
 pub enum Step {
     /// Join the per-session ask queue; the head of that session owns the chat turn.
     Enqueue(Ask),
+    /// Reconcile an ask whose delivery receipt is unknown by reading its role chat.
+    Reconcile(Ask),
     /// Send into the existing working tab with the intent's delivery key.
     Deliver { key: String, text: String, model: Option<String> },
     /// Post the pause notice into the working chat under the intent's key.
