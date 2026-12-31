@@ -480,8 +480,17 @@ pub fn routes(
     workflow_sso: Option<Arc<crate::oauth::OAuthService>>,
     guard_sessions: bool,
     service_grants: bool,
+    local_workflow_rest: bool,
 ) -> Router {
-    routes_with_store(panel,workflow_sso,guard_sessions,service_grants,attachments::directory())
+    let mut workflows = workflows::routes();
+    // The local-only exception is for workflow REST, not private questions,
+    // readiness or the fleet session sign-in.
+    if !local_workflow_rest && let Some(oauth) = workflow_sso.clone() {
+        workflows = workflows.route_layer(middleware::from_fn_with_state(oauth, workflow_owner));
+    }
+    let workflows = workflows.with_state(panel.clone());
+    routes_with_store(panel, workflow_sso, guard_sessions, service_grants, attachments::directory())
+        .merge(workflows)
 }
 fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthService>>,guard_sessions:bool,service_grants:bool,dir:attachments::Directory) -> Router {
     let sessions = Router::new()
@@ -541,17 +550,10 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
     let questions = if let Some(oauth)=workflow_sso.clone() {
         questions.route_layer(middleware::from_fn_with_state(oauth,human_question_owner))
     } else { questions };
-    let workflows = workflows::routes();
-    let workflows = if let Some(oauth) = workflow_sso {
-        workflows.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
-    } else {
-        workflows
-    };
     Router::new()
         .merge(readiness)
         .merge(sessions)
         .route("/api/models", get(models))
-        .merge(workflows)
         .merge(questions)
         .layer(axum::Extension(events::Journal::new()))
         .layer(axum::Extension(dir))
