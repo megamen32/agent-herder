@@ -49,6 +49,14 @@ pub(super) struct GoalSet {
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.
     due: Option<String>,
+    /// For this due date only: the owner's exact words setting the date, or
+    /// a link to their message setting it. An owner's wish is not a request
+    /// to defer it; an agent's date over a day away is saved but does not hold it.
+    owner_due: Option<String>,
+    /// Whole source plan/spec inventory on its parent, not a patch. Name every
+    /// point, its descendant item or why it won't be done. Keep uncovered points:
+    /// closing the parent names them. Use [] to clear a replaced inventory.
+    plan_points: Option<Vec<crate::application::coordination::channel::PlanPoint>>,
     /// Shared item: ids to close first. Until then nobody is asked to do it;
     /// then its assignee gets a letter with their results. Name only items
     /// whose result it needs or that touch the same files.

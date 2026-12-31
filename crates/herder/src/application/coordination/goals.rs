@@ -70,6 +70,8 @@ struct SetArgs {
     choice: Option<Choice>,
     say: Option<String>,
     due: Option<String>,
+    owner_due: Option<String>,
+    plan_points: Option<Vec<super::channel::PlanPoint>>,
     after: Option<Vec<String>>,
     until: Option<String>,
     remind: Option<bool>,
@@ -219,11 +221,11 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
     // An item put off `until` a condition is planned like a branch: the
     // planner's answer is a decision about it, not its proof.
-    if super::channel::tree::branch(channel, task) || task.until.is_some() {
+    if super::channel::tree::branch(channel, task) || super::channel::deferred::look_at(task).is_some() {
         let mut goal = line.goal;
         if task.goal.state == super::channel::GoalState::Active {
             goal.state = Some(super::channel::GoalState::Open);
-            if task.needs_owner || task.due.as_deref().and_then(super::channel::parse_due).is_some_and(|due| due > now_ms) {
+            if task.needs_owner || super::channel::deferred::waits_for_time(task, now_ms) {
                 goal.note = task.goal.note.clone();
             } else {
                 goal.note = Some(answer.result.clone());
@@ -234,8 +236,11 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let change = hand_out::change(task, answer, now_ms);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
+    let internal = change.due.is_some();
+    let due_by = if internal { Some(super::channel::DueBy::HandOut) } else { line.due_by };
+    let date_from_goal_set = !internal && line.date_from_goal_set;
     let due = change.due.or(line.due);
-    TaskLine { size: change.size, assignee: change.assignee, due, trial, tries: change.tries, without_gpt, goal, ..line }
+    TaskLine { due_by, date_from_goal_set, size: change.size, assignee: change.assignee, due, trial, tries: change.tries, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -405,7 +410,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     question: args.question,
                     choice: args.choice.filter(|choice| !choice.answer.trim().is_empty()),
                     owner_said: args.say,
+                    date_from_goal_set: args.due.is_some() || args.remind == Some(true) || args.until.is_some(),
                     due: args.due,
+                    due_by: None,
+                    owner_due: args.owner_due,
+                    plan_points: args.plan_points,
                     after: args.after,
                     until: args.until,
                     remind: args.remind,
@@ -456,12 +465,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task, &Default::default())
                 } else { task };
                 let hint = follow_hint(&decided.task).filter(|_| follows);
+                let warning = (decided.task.due_by == Some(super::channel::DueBy::AgentAdvisory))
+                    .then(|| "Saved as an agent's suggested date (отложил агент), not an owner's deferral. It does not delay hand-out.".to_owned());
+                let hints: Vec<_> = [warning, plan, hint].into_iter().flatten().collect();
+                let hint = (!hints.is_empty()).then(|| hints.join("\n"));
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({
                     "task": task,
                     "told": decided.told,
                     "wake": wake,
-                    "hint": hint.or(plan).or_else(|| owner_hint(&decided.task)).or_else(|| missing_context(&decided.task).map(Into::into)),
+                    "hint": hint.or_else(|| owner_hint(&decided.task)).or_else(|| missing_context(&decided.task).map(Into::into)),
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
@@ -470,7 +483,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.owner_due.is_some() || args.plan_points.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required".into());
             }
             let (goal, changed) = store

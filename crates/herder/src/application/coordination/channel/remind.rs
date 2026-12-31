@@ -35,11 +35,17 @@ pub(super) fn dated(current: Option<&Task>, line: TaskLine, now_ms: i64) -> Task
     let says = line.until.is_some() || line.due.is_some() || line.remind.is_some() || line.goal.state.is_some() || line.goal.note.is_some();
     let asks = line.needs_owner.or(current.map(|task| task.needs_owner)).unwrap_or_default();
     let due = line.due.as_deref().or(current.and_then(|task| task.due.as_deref()));
-    if state != GoalState::Open || !off || !says || asks || due.and_then(parse_due).is_some_and(|due| due > now_ms) {
+    let explicit_owner_date = line.owner_due.as_deref().is_some_and(|words| !words.trim().is_empty()) &&
+        line.due.as_deref().and_then(parse_due).is_some();
+    if explicit_owner_date || state != GoalState::Open || !off || !says || asks || due.and_then(parse_due).is_some_and(|due| due > now_ms) {
         return line;
     }
     let assignee = line.assignee.or_else(|| line.goal.state.map(|_| String::new()));
-    TaskLine { due: Some(day_after(now_ms, PUT_OFF_DAYS)), assignee, ..line }
+    let due_by = current.and_then(|task| task.due_by);
+    if due_by == Some(super::DueBy::AgentAdvisory) && !line.date_from_goal_set {
+        return line;
+    }
+    TaskLine { due: Some(day_after(now_ms, PUT_OFF_DAYS)), due_by, assignee, ..line }
 }
 
 /// The question that brings it back to the owner.
@@ -61,12 +67,16 @@ pub(super) fn is_ask(ask: &OwnerAsk) -> bool {
 /// What the owner's answer does with put-off work. Words of their own go to
 /// whoever filed it; until those are acted on it comes back the next day.
 pub(super) fn chosen(answer: &str, line: TaskLine, now_ms: i64) -> TaskLine {
-    let put_off = |days| TaskLine { due: Some(day_after(now_ms, days)), remind: Some(true), ..line.clone() };
+    let put_off = |days| TaskLine {
+        due: Some(day_after(now_ms, days)), due_by: Some(super::DueBy::Owner),
+        date_from_goal_set: false, remind: Some(true), ..line.clone()
+    };
     match answer.trim() {
         NOW => TaskLine {
             due: Some(String::new()),
             until: Some(String::new()),
             remind: Some(false),
+            date_from_goal_set: false,
             assignee: Some(String::new()),
             goal: GoalLine { state: Some(GoalState::Open), ..line.goal },
             ..line

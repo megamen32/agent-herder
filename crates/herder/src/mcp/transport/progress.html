@@ -152,7 +152,7 @@ function view(tasks, waiting, running, failed, now, project) {
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
   const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id)), byKey = keyed(all);
   const serves = t => { const up = arr(t.path).at(-1); return up ? titleOf(byKey.get(keyOf(t.topic, up))) || up : ""; };
-  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
+  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t), deferral: dateLabel(t) });
   const out = { asks: [], answered: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
     const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
@@ -198,6 +198,12 @@ const keyed = tasks => new Map(arr(tasks).map(t => [keyOf(t.topic, t.id), t]));
 const titleOf = t => t ? String(t.title || "").trim() || firstLine(t.text) : "";
 const dateOf = due => { const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(due || "")); return m ? m[3] + "." + m[2] + "." + m[1] : ""; };
 const NEED = { owner: "ждёт вас", decide: "решается следующий шаг", moving: "движется", closed: "цель достигнута" };
+const dateLabel = t => {
+  const who = t.dueBy === "agent_advisory" ? "отложил агент" : t.standing === "later" || t.need === "later"
+    ? { owner: "отложил владелец", agent: "отложил агент", hand_out: "пауза раздачи" }[t.dueBy] || (t.remind ? "отложил владелец" : "") : "";
+  const date = dateOf(t.due);
+  return who ? who + (date ? " до " + date : "") + (t.dueBy === "agent_advisory" ? " (не задерживает раздачу)" : "") : "";
+};
 const later = t => dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено";
 function statusOf(t) {
   if (t.blockedHandler) return t.blockedHandler.kind === "owner" ? "ждёт вас" : "застряло";
@@ -279,7 +285,7 @@ function plan(tasks, project) {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
     return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: rankOf(status), branch: !!(t.level || t.need || kids.length),
-      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
+      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), deferral: dateLabel(t), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
@@ -503,7 +509,7 @@ const knot = (n, cls, onOpen = () => {}) => {
     if (did > 24) dots.append(el("span", "dim did", "+" + (did - 24)));
     rest.forEach(kind => dots.append(mark(kind, " rest"))); box.append(dots);
   }
-  [n.status[0].toUpperCase() + n.status.slice(1) + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => more.append(el("p", "what", text)));
+  [n.status[0].toUpperCase() + n.status.slice(1) + (n.counts ? ": " + n.counts : ""), n.deferral, n.measure, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => more.append(el("p", "what", text)));
   more.append(sayTo(n)); box.append(more);
   toggles(face, n.key, open => { more.hidden = !open; box.classList.toggle("open", open); onOpen(open); });
   return box;
@@ -513,7 +519,7 @@ const twigs = (key, kids) => {
   const ul = el("ul", "twigs"), rest = [];
   kids.forEach((k, i) => {
     const li = el("li"), face = el("button", "leaf"), note = el("p", "what", k.status + (k.note ? ". " + k.note : ""));
-    face.append(mark(k.kind), el("span", "", k.title), el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
+    face.append(mark(k.kind), el("span", "", k.deferral ? k.title + " · " + k.deferral : k.title), el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
     toggles(face, k.key, open => { note.hidden = !open; });
     li.append(face, note); if (k.kids.length) li.append(twigs(k.key, k.kids));
     if (i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
@@ -589,7 +595,7 @@ function draw() {
     return li;
   }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
   section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
-  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
+  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); if (r.deferral) li.append(el("p", "dim", r.deferral)); return li; };
   folded(box, "В очереди", v.queue, waiting);
   folded(box, "Агенты ведут сами", v.rest, waiting);
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));

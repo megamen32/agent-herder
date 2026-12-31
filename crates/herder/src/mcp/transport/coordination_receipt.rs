@@ -24,7 +24,7 @@ fn compact(value: &mut Value, tool: &str) {
         "goal_set" => {
             for key in ["goal", "task"] {
                 if let Some(goal) = value.get_mut(key).and_then(Value::as_object_mut) {
-                    for field in ["text", "check", "todos"] {
+                    for field in ["text", "check", "todos", "planPoints"] {
                         goal.remove(field);
                     }
                 }
