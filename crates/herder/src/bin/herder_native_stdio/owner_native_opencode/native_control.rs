@@ -152,6 +152,15 @@ impl BoundedSessionProbe for NativeControl {
 }
 
 impl BoundedFreshRootCreate for NativeControl {
+    fn default_create_folder(&self) -> Option<String> {
+        self.create.profile_directory()?.to_str().map(str::to_owned)
+    }
+
+    fn account_create_models(&self) -> Vec<String> {
+        thread_block_on(herder::application::models::opencode::read(self.create.connection()))
+            .unwrap_or_default().into_iter().map(|model| model.id).collect()
+    }
+
     fn create_root_with_options(
         &self,
         key: &str,
