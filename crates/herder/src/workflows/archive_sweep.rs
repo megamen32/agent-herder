@@ -399,6 +399,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_chat_last_moved_at_its_ask_or_its_later_listed_activity() {
+        for (listed, asked, moved) in [
+            (json!(null), json!(5_000), 5_000),
+            (json!("not a time"), json!(5_000), 5_000),
+            (json!("1970-01-01T00:00:09Z"), json!(5_000), 9_000),
+            (json!("1970-01-01T00:00:01Z"), json!(5_000), 5_000),
+            (json!("1970-01-01T00:00:09Z"), json!(null), 9_000),
+            (json!(null), json!(null), 0),
+        ] {
+            let (row, dispatch) = (json!({"lastActivity": listed}), json!({"dispatched_at": asked}));
+            assert_eq!(record_activity(&row, &dispatch), moved, "{row} {dispatch}");
+        }
+    }
+
+    #[test]
     fn due_requires_native_status_and_old_activity() {
         let mut row = json!({"status":"idle","lastActivity":"1970-01-01T00:00:01Z"});
         assert_eq!(due_activity(&row, 61_000, 1), Some(1000));
