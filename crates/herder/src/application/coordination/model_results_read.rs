@@ -5,7 +5,9 @@
 
 use super::channel::Size;
 use super::channel_store::ChannelStore;
-use super::model_results::{Dispatch, Row, Sized, attempts, dispatches, finished_medium_costs, session_costs, table};
+use super::model_results::{Dispatch, Said, Sized, attempts, dispatches, finished_medium_costs, table_with_costs};
+#[path = "model_result_costs.rs"]
+mod costs;
 use crate::application::automation_jobs::{JobRecord, JobRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,8 +23,8 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Bumped when the meaning of the saved asks changes: a cursor of another
 /// reading is dropped and the finished runs are read again from the start.
-/// 2: the end of the item in its run (the run's returned value) is kept with each ask.
-const READING: u32 = 2;
+/// 3: retain the answering model separately from the requested model.
+const READING: u32 = 3;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -110,11 +112,12 @@ fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<
 
 /// How often each model solved an item of each size at the first try, and how often not.
 pub fn tried(store: &ChannelStore, jobs: &JobRegistry) -> BTreeMap<(String, Size), (u32, u32)> {
-    super::model_results::tried(&rows(store, jobs).0)
+    let (asks, sizes, _) = inputs(store, jobs);
+    super::model_results::tried(&attempts(&asks, &sizes))
 }
 
-/// Every try there is, with what could not be read.
-fn rows(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Row>, Vec<&'static str>) {
+/// Load attempts without pricing them, so hand-out never has to read usage history.
+fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized>, Vec<&'static str>) {
     let mut issues = Vec::new();
     let file = store.root().join("model-results.json");
     let lock = fs::OpenOptions::new().create(true).append(true).open(store.root().join("model-results.lock"));
@@ -144,21 +147,28 @@ fn rows(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Row>, Vec<&'static str
         items.entry(ask.topic.clone()).or_default().insert(ask.item.clone());
     }
     let sizes: Vec<Sized> = items.iter().flat_map(|(topic, ids)| sizes_of(store, topic, ids)).collect();
-    (attempts(&asks, &sizes), issues)
+    (asks, sizes, issues)
 }
 
 /// The table of results per model, with what could not be read.
 pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
-    let (rows, mut issues) = rows(store, jobs);
-    let sessions: Vec<String> = rows.iter().flat_map(|r| r.sessions.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
+    let (mut asks, sizes, mut issues) = inputs(store, jobs);
+    let sessions: Vec<String> = asks.iter().filter(|ask| ask.said != Said::Waiting)
+        .filter_map(|ask| ask.session.clone()).collect::<BTreeSet<_>>().into_iter().collect();
     let report = if sessions.is_empty() { json!({}) } else { crate::adapters::worker_usage::jobs::for_sessions(store, &sessions) };
     if report["error"].is_string() {
         issues.push("Цены сейчас не прочитались, попробуйте «Обновить».");
     }
-    let costs = session_costs(&report);
+    let costs = costs::Costs::from(&report);
+    for ask in &mut asks {
+        costs.attribute_legacy_ask(ask);
+    }
+    let rows = attempts(&asks, &sizes);
+    let routes = crate::adapters::worker_usage::Routes::read();
+    let price = |session: &str, model: &str| costs.price(session, model, &routes.resolve(model).1);
     json!({
-        "cells": table(&rows, &costs).cells,
-        "finishedMediumUsd": finished_medium_costs(&rows, &costs),
+        "cells": table_with_costs(&rows, &price).cells,
+        "finishedMediumUsd": finished_medium_costs(&rows, &price),
         "issues": issues,
     })
 }

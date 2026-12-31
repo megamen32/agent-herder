@@ -21,13 +21,28 @@ Linux x86_64 (glibc 2.35+), no Docker or local build required. Install the lates
 curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev
 ```
 
-With Python 3 and the Codex CLI installed, install and start your own private local cabinet in one command:
+With Python 3, install and start your own private local cabinet in one command. No harness is
+required: install whichever provider CLI or AHAP adapter you intend to use, and add the
+others later without changing Herder's core:
 
 ```sh
 curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev --start-local
 ```
 
-This creates a fresh protected owner authority and isolated Codex home, waits for the real /health endpoint and displays the loopback address. Keep the terminal open; Ctrl-C stops only this cabinet. Follow the printed Codex login command once if authentication is needed. Local processes on this machine can act as the owner; do not expose this port or use this mode on a shared host. Re-run to update; existing profile/state are preserved, and a running cabinet is not restarted. For the stable release channel, see [release channels](docs/release-channels.md).
+This creates a fresh protected owner authority and isolated provider state, waits for the
+real /health endpoint and displays the loopback address. With no provider installed it
+still starts the Herder core: the shared list, mail, workflows and web pages remain
+available, and the provider is shown as `not_installed`. Install one harness you use
+(Codex, OpenCode, Claude, or an AHAP adapter) rather than installing all of them.
+Choose a provider on first start with `AGENT_HERDER_HARNESS` and, if its executable is not on
+`PATH`, `AGENT_HERDER_HARNESS_EXECUTABLE`. Providers that need a server address,
+browser account or AHAP settings still need their own [protected profile](docs/dev-instance.md).
+Compiling workflows requires Node.js and TypeScript, not a harness; set
+`AGENT_HERDER_TYPESCRIPT_MODULE` to the absolute path to `typescript/lib/typescript.js`.
+Keep the terminal open; Ctrl-C stops only this cabinet. Local processes on this machine
+can act as the owner; do not expose this port or use this mode on a shared host. Re-run
+to update; existing profile/state are preserved, and a running cabinet is not restarted.
+For the stable release channel, see [release channels](docs/release-channels.md).
 
 ### Build from source
 

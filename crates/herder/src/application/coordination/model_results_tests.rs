@@ -10,6 +10,7 @@ fn ask(run: &str, item: &str, model: &str, at: u64, said: Said) -> Dispatch {
         topic: "p".into(),
         item: item.into(),
         model: model.into(),
+        actual_model: None,
         at_ms: at * MIN,
         answered_ms: (said != Said::Waiting).then_some((at + 10) * MIN),
         session: Some(format!("{run}-{item}-{at}")),
@@ -304,16 +305,24 @@ fn only_five_priced_finished_medium_items_make_a_usual_cost() {
         row("gpt-6.3-astra", Size::M, Outcome::First, "outlier"),
     ];
     let mut costs = std::collections::BTreeMap::from([
-        ("one".into(), 1.), ("two".into(), 2.), ("three".into(), 3.),
-        ("four".into(), 7.), ("outlier".into(), 100.),
+        (("one", "opencodex/gpt-6.2-sol"), 1.),
+        (("two", "gpt-6.2-sol"), 2.),
+        (("three", "gpt-6.2-sol"), 3.),
+        (("four", "gpt-6.2-sol"), 7.),
+        (("unpriced", "gpt-6.3-astra"), 100.),
+        (("outlier", "gpt-6.2-sol"), 100.),
+        (("outlier", "gpt-6.3-astra"), 100.),
     ]);
-    assert!(finished_medium_costs(&rows, &costs).is_empty());
+    let typical = |rows: &[Row], costs: &std::collections::BTreeMap<(&str, &str), f64>| {
+        finished_medium_costs(rows, |session, model| costs.get(&(session, model)).copied())
+    };
+    assert!(typical(&rows, &costs).is_empty());
     let mut repaired = row("opencodex/gpt-6.2-sol#high", Size::M, Outcome::Repaired, "five");
     repaired.sessions.push("missing".into());
     rows.push(repaired);
-    costs.insert("five".into(), 6.);
-    assert!(finished_medium_costs(&rows, &costs).is_empty());
-    costs.insert("missing".into(), 1.);
-    assert_eq!(finished_medium_costs(&rows, &costs),
+    costs.insert(("five", "opencodex/gpt-6.2-sol#high"), 6.);
+    assert!(typical(&rows, &costs).is_empty());
+    costs.insert(("missing", "opencodex/gpt-6.2-sol#high"), 1.);
+    assert_eq!(typical(&rows, &costs),
         std::collections::BTreeMap::from([("gpt-6.2-sol".into(), 3.)]));
 }
