@@ -285,7 +285,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     // to the same author instead of leaving the item for the route.
     let released_by_holder = current.is_some_and(|task| task.assignee.as_deref() == Some(from.as_str()))
         && asked == Some(GoalState::Open)
-        && given(&line.assignee).is_none();
+        && given(&line.assignee).is_none()
+        && given(&line.due).is_none();
     let assignee = if released_by_holder {
         None
     } else {
