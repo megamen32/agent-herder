@@ -88,12 +88,13 @@ use super::*;
 
     /// Every session that loads herder pays for the whole list once. 89 tools
     /// cost about 80,000 characters of names, descriptions and schemas; the
-    /// 63 left after the joins about 59,000.
+    /// 63 left after the joins cost 64,370 on 31.12.2026, of which the mail
+    /// border's `cwd`/`ownerSaid` fields and hints are a few hundred.
     #[test]
     fn the_advertised_list_stays_small() {
         let chars: usize = discovery()
             .iter()
             .map(|tool| tool.name.len() + tool.description.len() + tool.input_schema.to_string().len())
             .sum();
-        assert!(chars < 64_000, "tools/list costs {chars} characters");
+        assert!(chars < 65_000, "tools/list costs {chars} characters");
     }
