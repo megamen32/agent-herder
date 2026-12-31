@@ -31,6 +31,7 @@ pub mod pr_patch;
 pub(crate) mod test_ports;
 pub mod adapters {
     pub mod activity_statistics;
+    pub mod hook_profiles;
     pub mod limit_files;
     pub mod openchamber_project;
     mod legacy_autopilot;
@@ -87,6 +88,7 @@ pub mod adapters {
         pub mod extension_files;
         pub mod extension_set;
         pub mod extensions;
+        pub(crate) mod memory_brief;
         pub mod read;
         mod recovery_quota;
         pub mod start_retry;

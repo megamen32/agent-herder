@@ -192,7 +192,19 @@ fn claude_stdio_connector_contract() {
     assert_eq!(updated["observed"], settings("low")["settings"]);
     let rejected = client.call("session_set_settings", settings("extreme"), true);
     assert_eq!(rejected["code"], "unsupported_effort");
+    assert_eq!(rejected["field"], "reasoningEffort");
+    assert_eq!(rejected["model"], "fixture");
     assert_eq!(rejected["allowed"], json!(["low", "medium"]));
+    let rejected_tier = client.call(
+        "session_set_settings",
+        json!({"session_ref":own,
+        "settings":{"model":"fixture","serviceTier":"fast"}}),
+        true,
+    );
+    assert_eq!(rejected_tier["code"], "unsupported_service_tier");
+    assert_eq!(rejected_tier["field"], "serviceTier");
+    assert_eq!(rejected_tier["model"], "fixture");
+    assert_eq!(rejected_tier["allowed"], json!(["normal"]));
     let trace = fs::read_to_string(a.root.join("native-trace")).unwrap();
     assert_eq!(trace.lines().filter(|m| *m == "turn/start").count(), 4);
     assert_eq!(

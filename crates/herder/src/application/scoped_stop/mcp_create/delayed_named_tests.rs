@@ -140,6 +140,34 @@ async fn child_create_recovers_the_first_post_without_a_second_send() {
     assert_eq!(native.creates.load(Ordering::SeqCst),2);
 }
 
+/// Server-100, 30.12 06:22: a project that refuses the account looked like an unknown outcome, was
+/// asked for five times and ended as "attempt limit reached", and no other place was tried.
+#[tokio::test]
+async fn a_named_create_says_that_the_project_refuses_the_account() {
+    use crate::application::coordination::channel_store::ChannelStore;
+    let (_root, path, gate) = v4_fixture();
+    drop(gate);
+    owner_store(&path);
+    let settings = tempfile::tempdir().unwrap();
+    std::fs::write(settings.path().join("worker-models.json"), json!({
+        "accountPlaces": {"gpt/one": ["fixture-instance"]}, "projects": {"tmp": {"exceptAccounts": ["gpt/one"]}},
+    }).to_string()).unwrap();
+    let authority = ScopedAuthority::new(path.clone(), path.with_file_name("gate"), "v5-fixture".into()).unwrap()
+        .with_account_limits(Some(ChannelStore::new(settings.path())));
+    let instance = InstanceRef {node:NodeRef("fixture-node".into()), instance_id:"fixture-instance".into()};
+    let principal = PrincipalId("fixture-owner".into());
+    let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:principal.clone()}), None);
+    let grants = vec![Grant {principal, action:Action::Write,
+        resource:PrivateResource::Resource(format!("instance:{}",serde_json::to_string(&instance).unwrap()))}];
+    let native = Arc::new(FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false});
+    let app = ScopedCreateApplication::new(Arc::new(authority),"fixture-instance".into(),grants,native.clone(),native.clone(),
+        native.clone(),native.clone(),native.clone(),Arc::new(NoAdditionalGrant),"later".into()).ok().unwrap();
+    let body = app.call(&identity, named(false)).await.unwrap().structured_content.unwrap();
+    assert_eq!((&body["code"], &body["effect"]), (&json!("create_not_sent"), &json!("none")), "{body}");
+    assert!(body["message"].as_str().unwrap().starts_with("account_not_allowed: project tmp"), "{body}");
+    assert_eq!(native.creates.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn delayed_named_create_missing_is_not_a_terminal_refusal() {
     for refuse in [false, true] {
@@ -216,7 +244,7 @@ async fn delayed_named_create_missing_is_not_a_terminal_refusal() {
         if refuse {
             assert_eq!(
                 observed.structured_content.as_ref().unwrap(),
-                &json!({"code":"create_not_sent","effect":"none"})
+                &json!({"code":"create_not_sent","effect":"none","message":"fixture refusal"})
             );
         } else {
             assert_eq!(
