@@ -1,6 +1,7 @@
 import * as React from "react";
 import { DecisionPicker, type Marks } from "./review.js";
-import { DiskCopies, copyPaths, type CopyReport } from "./copies.js";
+import { DiskCopies } from "./copies.js";
+import { copyLabels, fileInLevel, type CopyReport } from "./copies-model.js";
 import { type createApi } from "../codex-navigation.js";
 import {
   type DiskItem, type Group, type Machine, type Level, type Measured,
@@ -19,7 +20,7 @@ export function SnapshotFigures({ measured, folderGib }: { measured: Measured; f
 }
 
 function DiskMap({ items, groups, other, selected, copies, select }: {
-  items: DiskItem[]; groups: Group[]; other: number; selected?: string; copies: ReadonlySet<string>; select: (path: string) => void;
+  items: DiskItem[]; groups: Group[]; other: number; selected?: string; copies: ReadonlyMap<string, string>; select: (path: string) => void;
 }) {
   const boxes = rectangles(mapItems(items, other, groups).sort((a, b) => b.gib - a.gib));
   const legend = [...new Set(boxes.map(box => box.kind))];
@@ -30,17 +31,17 @@ function DiskMap({ items, groups, other, selected, copies, select }: {
       <div className="disk-map">
         {boxes.map(({ x, y, width, height, item, kind, gib }) => {
           const style = { left: `${x}%`, top: `${100 * y / 72}%`, width: `${width}%`, height: `${100 * height / 72}%` };
-          const copy = item && copies.has(item.path);
-          const label = `${item ? nameOf(item.path) : KINDS[kind][0]} · ${size(gib)}${copy ? " · Копия" : ""}`;
+          const copy = item && copies.get(item.path);
+          const label = `${item ? nameOf(item.path) : KINDS[kind][0]} · ${size(gib)}${copy ? ` · ${copy}` : ""}`;
           const interactive = item && width >= 18 && height >= 12;
           return interactive ? <button type="button" className={`disk-block disk-${kind}`} style={style} key={item.path}
             aria-label={label} aria-pressed={selected === item.path} title={label} onClick={() => select(item.path)}>
             {width > 13 && height > 9 && <span>{nameOf(item.path)}</span>}
-            {width > 16 && height > 14 && <small>{size(gib)}{copy && " · Копия"}</small>}
+            {width > 16 && height > 14 && <small>{size(gib)}{copy && ` · ${copy}`}</small>}
           </button> : <div className={`disk-block disk-${kind}`} title={label} style={style} key={item?.path ?? "other"}
             data-selected={item ? item.path === selected : selectedInRemainder}
             aria-label={label} role="img">
-            {width > 16 && height > 9 && <span>{item ? nameOf(item.path) : "Остальное"}{copy && " · Копия"}</span>}
+            {width > 16 && height > 9 && <span>{item ? nameOf(item.path) : "Остальное"}{copy && ` · ${copy}`}</span>}
           </div>;
         })}
       </div>
@@ -51,7 +52,7 @@ function DiskMap({ items, groups, other, selected, copies, select }: {
   </section>;
 }
 
-type ReadTarget = { path: string; select?: string; focusList?: boolean };
+type ReadTarget = { path: string; select?: string; focusList?: boolean; copy?: string };
 type ReadIssue = { target: ReadTarget; message: string };
 
 export function DiskBrowser({ host, measured, groups, request, marks }: {
@@ -60,9 +61,9 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
   const root = measured.root;
   const [level, setLevel] = React.useState<Level>();
   const [copyReport, setCopyReport] = React.useState<CopyReport>();
-  const copies = React.useMemo(() => copyPaths(copyReport, host), [copyReport, host]);
   const [selected, setSelected] = React.useState<string>();
   const [issue, setIssue] = React.useState<ReadIssue>();
+  const [missingCopy, setMissingCopy] = React.useState(false);
   const [pending, setPending] = React.useState(false);
   const active = React.useRef<AbortController | null>(null);
   const focusNext = React.useRef(false);
@@ -74,13 +75,15 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
     const controller = new AbortController();
     active.current = controller;
     setIssue(undefined);
+    setMissingCopy(false);
     setPending(true);
     void request<Level>(diskUrl(host, target.path), { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
       focusNext.current = target.focusList === true;
-      setCopyReport(undefined);
+      const file = target.copy === undefined ? undefined : fileInLevel(data.folder.children, target.copy);
+      setMissingCopy(target.copy !== undefined && !file);
       setLevel(data);
-      setSelected(target.select);
+      setSelected(file?.path ?? target.select);
     }).catch(error => {
       if (!controller.signal.aborted) setIssue({ target, message: diskProblem(error) });
     }).finally(() => {
@@ -95,19 +98,33 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
 
   const folder = level?.folder;
   const items = React.useMemo(() => folder ? sortedItems(folder) : [], [folder]);
+  const copies = React.useMemo(() => copyLabels(copyReport, host, items), [copyReport, host, items]);
   React.useLayoutEffect(() => {
     if (!focusNext.current) return;
     focusNext.current = false;
-    const path = selected ?? items[0]?.path;
+    const path = missingCopy ? undefined : (selected ?? items[0]?.path);
     const target = path !== undefined ? buttons.current.get(path) : undefined;
     (target ?? list.current)?.focus();
-  }, [items, selected]);
+  }, [items, missingCopy, selected]);
 
   const path = folder?.path ?? root;
   const up = parentOf(path, root), choice = items.find(item => item.path === selected);
   const goUp = (focusList = false) => { if (!pending && up) read({ path: up, select: path, focusList }); };
   const open = (item: DiskItem | undefined, focusList = false) => {
     if (!pending && item && item.dir !== false) read({ path: item.path, focusList });
+  };
+
+  const showFile = (parent: string, file: string) => {
+    if (pending) return;
+    if (parent !== path) {
+      read({ path: parent, copy: file, focusList: true });
+    } else {
+      const match = fileInLevel(items, file);
+      setIssue(undefined);
+      setMissingCopy(!match);
+      setSelected(match?.path);
+      (match ? buttons.current.get(match.path) : list.current)?.focus();
+    }
   };
 
   return <>
@@ -144,15 +161,17 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
         <h2 className="section-title">Содержимое папки</h2>
         <p className="hint disk-keyboard">↑ ↓ выбор · → открыть · ← вернуться</p>
         <p className="hint">Доля от размера папки. Время — с последнего изменения, не с открытия.</p>
+        {missingCopy && <p className="notice wait" role="status">В этой папке файла нет в снимке.</p>}
         {items.length > 0 ? <ul className="rows disk-list">
           {items.map(item => {
             const kind = kindOf(item.path, groups), percent = share(item.gib, folder.gib);
+            const copy = copies.get(item.path);
             return <li key={item.path}><button type="button"
               ref={element => { if (element) buttons.current.set(item.path, element); else buttons.current.delete(item.path); }}
               className={`disk-row disk-${kind}`} aria-pressed={selected === item.path}
               title={item.path} onFocus={() => setSelected(item.path)} onClick={() => setSelected(item.path)}
               onDoubleClick={() => open(item)}>
-              <span className="row-top"><span className="disk-row-name">{nameOf(item.path)}{copies.has(item.path) && " · Копия"}</span><strong>{size(item.gib)}</strong></span>
+              <span className="row-top"><span className="disk-row-name">{nameOf(item.path)}{copy && ` · ${copy}`}</span><strong>{size(item.gib)}</strong></span>
               <span className="row-sub">
                 <span className="disk-share" aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
                 <span>{percent > 0 && percent < 1 ? "< 1" : Math.round(percent)} %</span>
@@ -167,6 +186,7 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
         if (matchMedia("(min-width: 801px)").matches) buttons.current.get(next)?.scrollIntoView({ block: "nearest" });
       }} />
     </div>}
-    {folder && <DiskCopies key={folder.path} host={host} path={folder.path} request={request} marks={marks} onReport={setCopyReport} />}
+    {folder && <DiskCopies host={host} path={folder.path} root={root} items={items} request={request} marks={marks}
+      report={copyReport} onReport={setCopyReport} opening={pending} showFile={showFile} />}
   </>;
 }

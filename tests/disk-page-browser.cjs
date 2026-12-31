@@ -18,6 +18,9 @@ const folders = {
   '/workspace': { path: '/workspace', gib: 80 / 1024, children: [
     item('/workspace/film.mov', 32 / 1024, 1, false), item('/workspace/photos', 40 / 1024, 1, true),
   ], other_gib: 8 / 1024 },
+  '/workspace/photos': { path: '/workspace/photos', gib: 40 / 1024, children: [
+    item('/workspace/photos/film.mov', 32 / 1024, 6, false),
+  ], other_gib: 8 / 1024 },
 };
 
 test('disks: navigation, safe copy marks, and receipt recovery', async () => {
@@ -152,6 +155,20 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         await copies.getByLabel('Папка для сравнения').fill('');
         await copies.getByRole('button', { name: 'Найти копии' }).click();
         await copies.getByText('/workspace/photos/camera.mov', { exact: true }).waitFor();
+        await list.getByRole('button', { name: /photos.*Есть копии/ }).waitFor();
+        await map.getByRole('button', { name: /photos.*Есть копии/ }).waitFor();
+        const showCopy = file => copies.getByRole('button', { name: `Показать в списке: ${file}`, exact: true });
+        await showCopy('/workspace/photos/film.mov').click();
+        const nestedCopy = list.getByRole('button', { name: /film.mov.*Копия/ });
+        await nestedCopy.waitFor();
+        assert.equal(await nestedCopy.getAttribute('aria-pressed'), 'true');
+        assert.equal(await nestedCopy.evaluate(element => element === document.activeElement), true);
+        assert.equal(await map.getByRole('button', { name: /film.mov.*Копия/ }).getAttribute('aria-pressed'), 'true');
+        await showCopy('/workspace/photos/camera.mov').click();
+        await page.getByText('В этой папке файла нет в снимке.', { exact: true }).waitFor();
+        await showCopy('/workspace/film.mov').click();
+        await list.getByRole('button', { name: /photos.*Есть копии/ }).waitFor();
+        assert.equal(comparisons.length, 2, 'following a result never starts a new comparison');
         const markCopies = copies.getByRole('button', { name: 'Отметить копии к удалению' });
         assert.equal(await markCopies.count(), 1, 'a possible backup does not get the bulk action');
         assert.equal(await markCopies.isDisabled(), true, 'the owner must choose which copy to keep');

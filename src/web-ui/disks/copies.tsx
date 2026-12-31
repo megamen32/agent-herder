@@ -1,35 +1,14 @@
 import * as React from "react";
 import type { RequestDisk } from "./browse.js";
 import type { Marks } from "./review.js";
-import { MACHINES, type Machine } from "./model.js";
-
-type Scope = { host: Machine; path: string };
-type ScopeStatus = "complete" | "partial" | "unavailable";
-type CopyGroup = {
-  bytes_per_file: number;
-  can_plan?: boolean;
-  members: { host: Machine; paths: string[] }[];
-};
-export type CopyReport = {
-  scopes: (Scope & { status: ScopeStatus })[];
-  groups: CopyGroup[];
-};
+import { MACHINES, type DiskItem, type Machine } from "./model.js";
+import { comparablePath, copyFolder, newestCopy, type CopyGroup, type CopyReport, type Scope, type ScopeStatus } from "./copies-model.js";
 
 const statusLabel: Record<ScopeStatus, string> = {
   complete: "Выборка проверена", partial: "Проверено не всё", unavailable: "Недоступно",
 };
 
 const machineName = (host: Machine) => MACHINES.find(machine => machine.id === host)?.label ?? host;
-
-function sensibleFolder(path: string) {
-  return path.startsWith("/") && !path.includes("\0")
-    && path.slice(1).split("/").every(part => part && part !== "." && part !== "..");
-}
-
-export function copyPaths(report: CopyReport | undefined, host: Machine) {
-  return new Set(report?.groups.flatMap(group => group.members
-    .filter(member => member.host === host).flatMap(member => member.paths)));
-}
 
 function MarkCopies({ members, marks }: { members: CopyGroup["members"]; marks: Marks }) {
   const paths = members.flatMap(member => member.paths);
@@ -53,13 +32,13 @@ function MarkCopies({ members, marks }: { members: CopyGroup["members"]; marks: 
   </div>;
 }
 
-export function DiskCopies({ host, path, request, marks, onReport }: {
-  host: Machine; path: string; request: RequestDisk; marks: Marks;
-  onReport: (report: CopyReport | undefined) => void;
+export function DiskCopies({ host, path, root, items, request, marks, report, onReport, opening, showFile }: {
+  host: Machine; path: string; root: string; items: DiskItem[]; request: RequestDisk; marks: Marks;
+  report?: CopyReport; onReport: (report: CopyReport | undefined) => void;
+  opening: boolean; showFile: (folder: string, file: string) => void;
 }) {
   const [comparisonHost, setComparisonHost] = React.useState(host);
   const [comparisonPath, setComparisonPath] = React.useState("");
-  const [report, setReport] = React.useState<CopyReport>();
   const [issue, setIssue] = React.useState<string>();
   const [pending, setPending] = React.useState(false);
   const active = React.useRef<AbortController | null>(null);
@@ -67,15 +46,14 @@ export function DiskCopies({ host, path, request, marks, onReport }: {
 
   async function search(event: React.FormEvent) {
     event.preventDefault();
-    if (active.current || !sensibleFolder(path)) return;
-    if (comparisonPath && (!sensibleFolder(comparisonPath) || (comparisonHost === host && comparisonPath === path))) {
+    if (active.current || !comparablePath(path)) return;
+    if (comparisonPath && (!comparablePath(comparisonPath) || (comparisonHost === host && comparisonPath === path))) {
       setIssue("Укажите другой абсолютный путь к папке, не корень диска.");
       return;
     }
     const controller = new AbortController();
     active.current = controller;
     setIssue(undefined);
-    setReport(undefined);
     onReport(undefined);
     setPending(true);
     const scopes: Scope[] = [{ host, path }];
@@ -86,7 +64,6 @@ export function DiskCopies({ host, path, request, marks, onReport }: {
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
       });
       if (controller.signal.aborted) return;
-      setReport(result);
       onReport(result);
     } catch {
       if (!controller.signal.aborted) setIssue("Не удалось сравнить файлы. Можно попробовать ещё раз.");
@@ -100,8 +77,7 @@ export function DiskCopies({ host, path, request, marks, onReport }: {
 
   return <section className="card disk-copies" aria-label="Копии файлов">
     <h2 className="section-title">Копии файлов</h2>
-    <p className="hint">GrepMesh сравнит содержимое до 100 файлов в каждой указанной папке.
-      Результат не доказывает, что целые папки одинаковы.</p>
+    <p className="hint">Сравниваем содержимое до 100 файлов в каждой папке. Это не проверка целых папок.</p>
     {path === "/" ? <p className="hint">Откройте папку внутри диска, чтобы искать копии.</p> :
       <form className="disk-copy-form" onSubmit={event => void search(event)}>
         <label className="field disk-picker">Машина для сравнения
@@ -130,21 +106,33 @@ export function DiskCopies({ host, path, request, marks, onReport }: {
       {report.groups.length > 0 ? <>
         <p className="hint">Освобождаемое место не подтверждено.</p>
         <p className="hint">На другом диске или машине может быть резервная копия.
-          Сначала проверьте, где рабочая версия: выборка не показывает, какой файл сейчас используется или новее.</p>
-        <ul className="rows" aria-label="Группы равных файлов">{report.groups.map(({ bytes_per_file, can_plan, members }) =>
-          <li key={JSON.stringify(members)} className="disk-candidate-path">
+          Перед очисткой проверьте, где рабочий файл. Текущее использование не проверялось.</p>
+        <ul className="rows" aria-label="Группы равных файлов">{report.groups.map(group => {
+          const { bytes_per_file, can_plan, members } = group;
+          const newest = newestCopy(group, host, items);
+          return <li key={JSON.stringify(members)} className="disk-candidate-path">
             <strong>Файлов: {members.length} · {bytes_per_file.toLocaleString("ru-RU")} байт каждый</strong>
-            <ul className="disk-copy-members">{members.map(({ host, paths }) =>
-              <li key={JSON.stringify([host, paths])}>
-                <span>{machineName(host)}</span>
-                {paths.map(path => <div className="row-sub" key={path}>{path}</div>)}
+            <ul className="disk-copy-members">{members.map(({ host: memberHost, paths }) =>
+              <li key={JSON.stringify([memberHost, paths])}>
+                <span>{machineName(memberHost)}</span>
+                {paths.map(file => {
+                  const parent = copyFolder({ host: memberHost, path: file }, host, root);
+                  return <div className="row-sub disk-copy-location" key={file}>
+                    <span>{file}{newest === file && " · Изменён позже остальных по снимку"}</span>
+                    {parent && <button className="btn" type="button" disabled={opening}
+                      aria-label={`Показать в списке: ${file}`} onClick={() => showFile(parent, file)}>Показать в списке</button>}
+                  </div>;
+                })}
                 {paths.length > 1 && <span className="hint">Жёсткие ссылки на один файл</span>}
               </li>)}</ul>
             {can_plan && members.every(member => member.host === host && member.paths.length === 1)
-              ? <MarkCopies members={members} marks={marks} />
-              : <p className="hint">Группа только для сравнения: один диск и отсутствие жёстких ссылок не подтверждены.</p>}
-          </li>)}
-        </ul>
+              ? <>
+                {newest && <p className="hint">Если это рабочий файл, оставьте его. Решение за вами.</p>}
+                <MarkCopies members={members} marks={marks} />
+              </>
+              : <p className="hint">Группа только для сравнения: возможно, это резервные копии или файлы с общими ссылками.</p>}
+          </li>;
+        })}</ul>
       </> : <p className="hint">{report.scopes.every(scope => scope.status === "unavailable")
         ? "Ни одну папку не удалось проверить." : "В проверенной выборке копий не найдено."}</p>}
     </>}
