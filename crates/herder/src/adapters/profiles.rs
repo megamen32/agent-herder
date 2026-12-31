@@ -77,8 +77,6 @@ pub struct AdapterProfile {
     pub lease_writer: Option<LeaseWriter>,
     pub thread_binding: bool,
     pub http_binding: bool,
-    /// `createSession` takes the model the caller asks for, one of `listModels`.
-    pub model_at_create: bool,
     pub reference: bool,
     pub reader: Reader,
     pub label: Option<&'static str>,
@@ -116,7 +114,6 @@ pub fn profile(name: &str) -> AdapterProfile {
             registration: true,
             jobs: true,
             native_queue: true,
-            model_at_create: true,
             lease_writer: Some(LeaseWriter {
                 journal_instance: crate::adapters::zcode::ahap_config::INSTANCE_ID,
                 host_env: "AHAP_HOST_ID",
@@ -138,7 +135,6 @@ pub fn profile(name: &str) -> AdapterProfile {
             indexed_search: true,
             self_registering: true,
             native_runner: true,
-            model_at_create: true,
             reference: true,
             ..P::default()
         },
@@ -187,7 +183,6 @@ pub fn profile(name: &str) -> AdapterProfile {
             self_registering: true,
             native_runner: true,
             runner_paths: &["FAST_AGENT_HOME", "FAST_AGENT_BIN"],
-            model_at_create: true,
             reference: true,
             ..P::default()
         },

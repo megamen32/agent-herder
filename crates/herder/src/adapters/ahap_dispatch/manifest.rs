@@ -1,4 +1,4 @@
-//! Local ports and AHAP initialize share one adapter manifest.
+//! Compatibility declarations for local ports that have no AHAP handshake.
 #[cfg(test)]
 use crate::domain::extensions::ExtensionCaps;
 use crate::domain::harness_caps::HarnessCaps;

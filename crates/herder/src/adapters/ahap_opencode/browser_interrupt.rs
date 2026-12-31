@@ -43,13 +43,13 @@ impl AhapOpenCode {
 
 impl BrowserInputInterrupt for AhapOpenCode {
     fn watchdog_supported(&self) -> bool {
-        let caps = crate::adapters::ahap_dispatch::manifest::caps(&self.policy.harness);
-        if caps.idle_continuation {
+        let caps = self.capabilities();
+        if caps["idleContinuation"] == true {
             return self.automatic_continuation_supported()
                 && self.client.supports("getSession")
                 && self.client.supports("getSessionMessages");
         }
-        caps.single_turn
+        caps["singleTurn"] == true
             && self.supports_browser_interrupt()
             && self.client.supports("watchdogObserve")
     }
@@ -57,7 +57,7 @@ impl BrowserInputInterrupt for AhapOpenCode {
         if !self.matches(address) || !self.watchdog_supported() {
             return None;
         }
-        if crate::adapters::ahap_dispatch::manifest::caps(&self.policy.harness).idle_continuation {
+        if self.capabilities()["idleContinuation"] == true {
             let rows = self.messages(address, 200).ok()?;
             let session = self
                 .raw_call("getSession", json!({"id":address.native_session_id}))

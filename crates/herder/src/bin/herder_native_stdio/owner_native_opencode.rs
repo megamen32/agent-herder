@@ -271,7 +271,7 @@ pub(super) async fn prepare(
         )
         .map_err(|_| "invalid OpenCode create policy")?
         .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()))
-        .with_opencode_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
+        .with_model_at_create_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
     );
     let reconciler = Arc::new(ScopedReceiptReconciler::new(
         authority.clone(),

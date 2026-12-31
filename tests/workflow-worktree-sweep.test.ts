@@ -152,7 +152,8 @@ test("what is only in the folder goes into git, then the folder goes, and unfini
       { instance: "test-primary", model: "test-model", retries: 2 },
       { instance: "test-fallback", retries: 2 },
     ];
-    const said = await main({ reviewRoute }) as any;
+    w.saved.set("reviewRoute", reviewRoute);
+    const said = await main() as any;
     expect(said.stays).toEqual({ [linked]: "in use", [locked]: "locked", [nested]: "another repository inside", [edited]: "still in work" });
     expect(said.removed.sort()).toEqual([clean, dirty, gone, local].sort());
     expect([dirty, clean, local].map(existsSync)).toEqual([false, false, false]);

@@ -338,14 +338,11 @@ pub fn build_with_registry(
         p if p.thread_binding => {
             create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
         }
-        p if p.http_binding => {
-            create.with_opencode_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
+        p if adapter.capabilities()["modelAtCreate"] == true => {
+            // Other owners keep their own working directory: the caller cannot name a project.
+            let restrict_cwd = opened.owner.restrict_cwd || !(p.http_binding || p.native_runner);
+            create.with_model_at_create_owner(policy.principal.0.clone(), restrict_cwd)
         }
-        p if p.native_runner && p.model_at_create && adapter.capabilities()["modelAtCreate"] == true =>
-            create.with_opencode_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
-        p if p.native_runner => create,
-        // The working directory stays the owner's own: a project cannot be named here.
-        p if p.model_at_create => create.with_opencode_owner(policy.principal.0.clone(), true),
         _ => create,
     });
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;

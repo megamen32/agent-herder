@@ -7,9 +7,17 @@
 остатки в `scripts/arch-guard/harness-debt.txt` можно только убирать вместе
 с соответствующим кодом.
 
-При обновлении рецептов `hand-out`, `worktree-sweep` и `ci-repair` прежний
-маршрут проверки можно передать в `args.reviewRoute`; без него используется
-инстанс, на котором запущен рецепт. Для `focus-group` маршруты передаются в
+Перед обновлением `hand-out` и `worktree-sweep` сохраните прежние маршруты
+проверки через `workflow_state_set` с ключом `reviewRoute` на том же инстансе,
+где сохранён рецепт. Ручной запуск может переопределить маршрут через
+`args.reviewRoute`. Если нет ни аргумента, ни сохранённого маршрута, проверка
+идёт через инстанс самого рецепта. На server-100 прежние значения:
+
+- `hand-out`: `[{"instance":"free","model":"judge","retries":2},{"instance":"opencode-noticeplace-local","model":"opencodex/gpt-6-luna","retries":2}]`
+- `worktree-sweep`: `[{"instance":"opencode-noticeplace-local","model":"opencodex/gpt-6-luna","retries":2},{"instance":"claude-code-local","model":"haiku","retries":2}]`
+
+У `ci-repair` маршрут проверки по-прежнему передаётся в `args.reviewRoute`.
+Для `focus-group` маршруты передаются в
 `args.textRoute` и `args.visualRoute`. Перед обновлением или включением расписания
 сохраните разрешённые аккаунты через `workflow_state_set` в состоянии каждой
 сохранённой копии: `accounts` (массив строк) для `bezbrowser-chat`, `account`

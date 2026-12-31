@@ -479,7 +479,8 @@ export default async function main(args: { preview?: boolean; repos?: string[]; 
       await state.set("reading", await now() + answerIn + 10 * 60000);
       let answers: Judged[] = [];
       try {
-        answers = (await ask<{ works: Judged[] }>(question(works), { route: (args.reviewRoute ?? [{ retries: 2 }]).map(place => ({ ...place, cwd: works[0].folder })), schema, maxMs: answerIn, questions: false })).works;
+        const route: AskStep[] = args.reviewRoute ?? await state.get("reviewRoute") ?? [{ retries: 2 }];
+        answers = (await ask<{ works: Judged[] }>(question(works), { route: route.map(place => ({ ...place, cwd: works[0].folder })), schema, maxMs: answerIn, questions: false })).works;
       } catch (error) { failed = message(error); }
       const sorted = sort(works, answers), read = works.map(work => work.ref);
       useless.push(...sorted.useless);
