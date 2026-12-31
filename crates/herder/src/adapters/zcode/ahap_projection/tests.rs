@@ -441,3 +441,63 @@ fn list_cwd_filter_normalizes_after_observing_persisted_rows() {
     assert_eq!(replies[2]["result"][0]["id"], "task");
     assert_eq!(replies[2]["result"][0]["model"], "m1");
 }
+
+#[test]
+fn list_sessions_does_not_open_an_unchanged_task_store_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("zcode-cached-list-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("db.sqlite");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "create table tasks(task_id,workspace_path,title,task_status,model,created_at,updated_at,deleted,archived);
+             insert into tasks values('task','/repo','T','completed',null,1,2,0,0);
+             create table session(id,directory,time_updated);
+             insert into session values('task','/repo',3);
+             create table turn_usage(session_id,turn_id,started_at,completed_at,status);
+             create table session_input(session_id,time_created);
+             create table message(session_id,data,sequence,time_updated);",
+        )
+        .unwrap();
+    let observer = Observer {
+        instance: ZcodeInstance::new(reference, dir.path().into()).unwrap(),
+        tasks: path.clone(),
+        native: path.clone(),
+        window_ms: 300000,
+        cold_queue: None,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let list = |observer: &Observer| {
+        let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"zcode","ahapVersion":"0.1"}}
+{"jsonrpc":"2.0","id":2,"method":"init","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"listSessions","params":{"options":{"cwd":"/repo"}}}
+"#;
+        let mut out = vec![];
+        stdio::serve(
+            &Profile::new("zcode", METHODS).unwrap(),
+            &input[..],
+            &mut out,
+            |call| rt.block_on(observer.invoke(call, &|_| None)),
+        )
+        .unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        replies[2].clone()
+    };
+    let first = list(&observer);
+    assert_eq!(first["result"][0]["id"], "task", "{first}");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    let second = list(&observer);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(second["result"][0]["id"], "task", "{second}");
+    assert!(second.get("error").is_none(), "{second}");
+}

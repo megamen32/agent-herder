@@ -16,9 +16,14 @@ use herder::{
     domain::address::InstanceRef,
 };
 use rmcp::model::CallToolResult;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags};
+use herder::application::read_cache::{self, Memo, sqlite_files};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Instant,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoreSession {
@@ -63,6 +68,44 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreSession> {
     })
 }
 
+fn memo() -> &'static Memo<Vec<StoreSession>> {
+    static MEMO: OnceLock<Memo<Vec<StoreSession>>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("zcode owner tasks"))
+}
+
+fn store_path(home: &Path) -> PathBuf {
+    home.join(".zcode/v2/tasks-index.sqlite")
+}
+
+fn load_store(home: &Path) -> Result<Vec<StoreSession>, &'static str> {
+    let db = open_store(home)?;
+    let mut statement = db
+        .prepare(
+            "SELECT task_id,workspace_path,workspace_identity,COALESCE(NULLIF(cli_title,''),title),task_status,cli_last_outcome,updated_at,cli_updated_at,archived FROM tasks WHERE deleted=0 AND cli_deleted=0 ORDER BY task_id DESC",
+        )
+        .map_err(|_| "inventory_schema_unavailable")?;
+    let mut rows = statement
+        .query([])
+        .map_err(|_| "inventory_read_failed")?;
+    let mut sessions = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| "inventory_read_failed")? {
+        sessions.push(map_row(row).map_err(|_| "inventory_invalid_session")?);
+    }
+    Ok(sessions)
+}
+
+fn all_sessions(home: &Path) -> Result<Vec<StoreSession>, &'static str> {
+    let path = store_path(home);
+    memo()
+        .get(
+            &format!("tasks:{}", path.display()),
+            &sqlite_files(&path),
+            read_cache::settings_period("zcodeTasks", "reconcileSeconds", 1800, 60, 86400),
+            Instant::now(),
+            || load_store(home),
+        )
+}
+
 fn read_store(
     home: &Path,
     cwd: Option<&str>,
@@ -74,46 +117,24 @@ fn read_store(
     if !(1..=200).contains(&limit) || cursor.is_some_and(|id| id.is_empty() || id.len() > 512) {
         return Err("invalid_inventory_filter");
     }
-    let db = open_store(home)?;
-    let mut sql = String::from(
-        "SELECT task_id,workspace_path,workspace_identity,COALESCE(NULLIF(cli_title,''),title),task_status,cli_last_outcome,updated_at,cli_updated_at,archived FROM tasks WHERE deleted=0 AND cli_deleted=0",
-    );
-    let mut values: Vec<String> = Vec::new();
-    if let Some(cwd) = cwd {
-        sql.push_str(" AND workspace_path=?");
-        values.push(cwd.to_owned());
+    if updated_since_ms.is_some_and(|ms| ms < 0) {
+        return Err("invalid_inventory_filter");
     }
-    if let Some(archived) = archived {
-        sql.push_str(" AND archived=?");
-        values.push(if archived { "1" } else { "0" }.into());
-    }
-    if let Some(updated_since_ms) = updated_since_ms {
-        if updated_since_ms < 0 {
-            return Err("invalid_inventory_filter");
-        }
-        sql.push_str(" AND COALESCE(updated_at,cli_updated_at)>=?");
-        values.push(updated_since_ms.to_string());
-    }
-    if let Some(cursor) = cursor {
-        sql.push_str(" AND task_id<?");
-        values.push(cursor.into());
-    }
-    sql.push_str(" ORDER BY task_id DESC LIMIT ?");
-    values.push((limit + 1).to_string());
-    let mut statement = db
-        .prepare(&sql)
-        .map_err(|_| "inventory_schema_unavailable")?;
-    let mut rows = statement
-        .query(rusqlite::params_from_iter(values))
-        .map_err(|_| "inventory_read_failed")?;
+    let all = all_sessions(home)?;
+    let filtered = all.into_iter().filter(|session| {
+        cwd.is_none_or(|cwd| session.cwd == cwd)
+            && archived.is_none_or(|archived| session.archived == archived)
+            && updated_since_ms.is_none_or(|ms| session.updated_at_ms >= ms)
+            && cursor.is_none_or(|cursor| session.native_session_id.as_str() < cursor)
+    });
     let mut sessions = Vec::with_capacity(limit);
     let mut more = false;
-    while let Some(row) = rows.next().map_err(|_| "inventory_read_failed")? {
+    for session in filtered {
         if sessions.len() == limit {
             more = true;
             break;
         }
-        sessions.push(map_row(row).map_err(|_| "inventory_invalid_session")?);
+        sessions.push(session);
     }
     Ok((sessions, more))
 }
@@ -168,15 +189,11 @@ impl Store {
     }
 
     fn find(&self, native_session_id: &str) -> Result<StoreSession, ()> {
-        let db = open_store(&self.home).map_err(|_| ())?;
-        db.query_row(
-            "SELECT task_id,workspace_path,workspace_identity,COALESCE(NULLIF(cli_title,''),title),task_status,cli_last_outcome,updated_at,cli_updated_at,archived FROM tasks WHERE task_id=? AND deleted=0 AND cli_deleted=0",
-            params![native_session_id],
-            map_row,
-        )
-        .optional()
-        .map_err(|_| ())?
-        .ok_or(())
+        all_sessions(&self.home)
+            .map_err(|_| ())?
+            .into_iter()
+            .find(|session| session.native_session_id == native_session_id)
+            .ok_or(())
     }
 
     pub(super) fn probe(

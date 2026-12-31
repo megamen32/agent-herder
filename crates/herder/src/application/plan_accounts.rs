@@ -3,24 +3,29 @@
 //! herder holds; OmniRoute polls every connected account, so its snapshots are
 //! the fact for the pool. Keys never leave this module, e-mails only into
 //! `account_names`: accounts are published by an opaque `backend_id`.
+use super::read_cache::{self, Memo, sqlite_files};
 use super::router_quota::{backend_id, path};
 use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 /// OmniRoute refreshes snapshots about every five minutes; three missed
 /// refreshes make a window stale rather than a fact.
 const FRESH_MS: i64 = 900_000;
 const MAX_ACCOUNTS: usize = 64;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Account {
     pub id: String,
     pub status: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub connection_id: String,
     pub window_key: String,
@@ -330,6 +335,40 @@ fn mails(db: &Connection, provider: &str) -> rusqlite::Result<super::account_nam
 
 /// Effectful edge: read the router store read-only and summarize. An absent or
 /// unreadable store yields `None`; it is not a fact about the provider.
+type Stored = (
+    Vec<Account>,
+    Vec<Snapshot>,
+    super::account_names::Found,
+);
+
+fn memo() -> &'static Memo<Stored> {
+    static MEMO: OnceLock<Memo<Stored>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("omniroute quota store"))
+}
+
+fn period() -> Duration {
+    read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400)
+}
+
+/// Cheap check of the rows this reader uses: the newest snapshot id and the
+/// provider's connections. Unrelated writes (call logs) change the file but
+/// not this value.
+fn probe(path: &std::path::Path, provider: &'static str) -> Option<String> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    db.busy_timeout(Duration::from_millis(150)).ok()?;
+    let (newest, connections): (i64, Option<String>) = db
+        .query_row(
+            "SELECT coalesce((SELECT max(id) FROM quota_snapshots),0),
+                    (SELECT group_concat(id||':'||coalesce(test_status,''),'|')
+                     FROM (SELECT id,test_status FROM provider_connections
+                           WHERE provider=?1 AND is_active=1 ORDER BY id))",
+            [provider],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    Some(format!("{newest}|{}", connections.unwrap_or_default()))
+}
+
 pub async fn read(provider: &'static str) -> Option<Value> {
     tokio::task::spawn_blocking(move || {
         let now = std::time::SystemTime::now()
@@ -340,10 +379,26 @@ pub async fn read(provider: &'static str) -> Option<Value> {
         if !file.is_file() {
             return None;
         }
-        let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        db.busy_timeout(Duration::from_millis(150)).ok()?;
-        let (accounts, snapshots) = load(&db, provider).ok()?;
-        super::account_names::remember(&format!("{provider}/router"), mails(&db, provider).unwrap_or_default());
+        let probe_path = file.clone();
+        let probe = move || probe(&probe_path, provider);
+        let (accounts, snapshots, mails) = memo()
+            .get_with_probe(
+                &format!("plan_accounts:{provider}"),
+                &sqlite_files(&file),
+                period(),
+                Instant::now(),
+                Some(&probe),
+                || {
+                    let db = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(|_| ())?;
+                    db.busy_timeout(Duration::from_millis(150)).map_err(|_| ())?;
+                    let (accounts, snapshots) = load(&db, provider).map_err(|_| ())?;
+                    let found = mails(&db, provider).unwrap_or_default();
+                    Ok::<Stored, ()>((accounts, snapshots, found))
+                },
+            )
+            .ok()?;
+        super::account_names::remember(&format!("{provider}/router"), mails);
         summarize(provider, &accounts, &snapshots, now)
     })
     .await

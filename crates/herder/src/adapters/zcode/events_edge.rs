@@ -118,10 +118,11 @@ async fn run(
                     let Some(session) = listeners.get(&listener) else {
                         continue;
                     };
-                    if let Some(event) = events::normalize(session, &payload, &now())
-                        && !emit(tx, event)
-                    {
-                        return;
+                    if let Some(event) = events::normalize(session, &payload, &now()) {
+                        super::ahap_projection::note_event(tasks, native, &event);
+                        if !emit(tx, event) {
+                            return;
+                        }
                     }
                 }
                 Err(_) => {

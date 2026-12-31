@@ -1,4 +1,5 @@
 use super::configured_path;
+use herder::application::read_cache::{self, Memo, sqlite_files};
 use herder::application::scoped_stop::migration_quarantine::digest;
 use rusqlite::{
     Connection, OpenFlags, functions::FunctionFlags, params_from_iter, types::ValueRef,
@@ -8,7 +9,9 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Instant,
 };
 
 #[derive(Default, Deserialize)]
@@ -43,7 +46,33 @@ pub(super) fn read(home: &Path, view: &str, f: &Filter) -> Result<Value> {
         _ => Err("unknown_view"),
     }
 }
-fn sql(path: &Path, view: &str, f: &Filter) -> rusqlite::Result<Value> {
+fn sql_memo() -> &'static Memo<Value> {
+    static MEMO: OnceLock<Memo<Value>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("omniroute quota lens"))
+}
+
+fn sql(path: &Path, view: &str, f: &Filter) -> std::result::Result<Value, ()> {
+    let days = f.days.filter(|d| *d > 0. && *d <= 90.).unwrap_or(7.);
+    let key = format!(
+        "{view}:{days}:{}:{}:{}",
+        f.limit.filter(|v| *v > 0).unwrap_or(400),
+        f.model.as_deref().unwrap_or(""),
+        f.key.as_deref().unwrap_or("")
+    );
+    let files = sqlite_files(path);
+    let path: PathBuf = path.to_owned();
+    sql_memo()
+        .get(
+            &key,
+            &files,
+            read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400),
+            Instant::now(),
+            || sql_uncached(&path, view, f).map_err(|_| ()),
+        )
+        .map_err(|_| ())
+}
+
+fn sql_uncached(path: &Path, view: &str, f: &Filter) -> rusqlite::Result<Value> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     db.create_scalar_function("key_alias", 1, FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {

@@ -14,17 +14,20 @@ use super::official_running_edge;
 use super::permission_rpc;
 use super::raw_transcript;
 use super::read::ZcodeSessionReader;
-use crate::adapters::ahap_contract::{AgentSession, AgentStatus, Project};
+use crate::adapters::ahap_contract::{AgentSession, AgentStatus, EventKind, HarnessEvent, Project};
 #[cfg(test)]
 use crate::adapters::ahap_dispatch::stdio;
 use crate::adapters::ahap_dispatch::{Call, Fault, Profile};
+use crate::application::read_cache::{self, Memo, sqlite_files};
 use crate::domain::address::SessionAddress;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
 
 mod serve;
 #[cfg(test)]
@@ -229,6 +232,129 @@ fn summary(
     Some(turn)
 }
 
+#[derive(Clone, PartialEq)]
+struct TaskFact {
+    id: String,
+    workspace_path: String,
+    title: String,
+    status: String,
+    updated_at: i64,
+    model: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct NativeFact {
+    directory: Option<String>,
+    updated: i64,
+    tail: i64,
+    last_turn: Option<Value>,
+}
+
+fn tasks_memo() -> &'static Memo<Vec<TaskFact>> {
+    static MEMO: OnceLock<Memo<Vec<TaskFact>>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("zcode tasks"))
+}
+
+fn native_memo() -> &'static Memo<NativeFact> {
+    static MEMO: OnceLock<Memo<NativeFact>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("zcode native"))
+}
+
+fn tasks_key(path: &Path) -> String {
+    format!("tasks:{}", path.display())
+}
+
+fn native_key(path: &Path, id: &str) -> String {
+    format!("native:{}:{id}", path.display())
+}
+
+fn reconcile_period() -> Duration {
+    read_cache::settings_period("zcodeTasks", "reconcileSeconds", 1800, 60, 86400)
+}
+
+fn load_tasks(path: &Path) -> Result<Vec<TaskFact>, ()> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| ())?;
+    let mut stmt = db
+        .prepare(
+            "select task_id,workspace_path,coalesce(title,''),coalesce(task_status,''),coalesce(nullif(updated_at,0),created_at,0),model
+             from tasks where coalesce(deleted,0)=0 and coalesce(archived,0)=0
+             order by updated_at desc,task_id,rowid desc",
+        )
+        .map_err(|_| ())?;
+    let mut cursor = stmt.query([]).map_err(|_| ())?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next().map_err(|_| ())? {
+        let id: String = row.get(0).map_err(|_| ())?;
+        if id.trim().is_empty() {
+            return Err(());
+        }
+        rows.push(TaskFact {
+            id,
+            workspace_path: row.get(1).map_err(|_| ())?,
+            title: row.get(2).map_err(|_| ())?,
+            status: row.get(3).map_err(|_| ())?,
+            updated_at: row.get(4).map_err(|_| ())?,
+            model: row.get(5).map_err(|_| ())?,
+        });
+    }
+    Ok(rows)
+}
+
+fn load_native_fact(path: &Path, id: &str) -> Result<NativeFact, ()> {
+    let Ok(db) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return Ok(NativeFact::default());
+    };
+    let mut fact = NativeFact::default();
+    if let Some((directory, time)) = db
+        .query_row(
+            "select directory,time_updated from session where id=?",
+            [id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()
+        .map_err(|_| ())?
+    {
+        fact.directory = directory;
+        fact.updated = time.unwrap_or_default();
+    }
+    fact.tail = db
+        .query_row(
+            "select case when json_extract(data,'$.role')='assistant'
+             and json_extract(data,'$.finish')='tool-calls' then time_updated else 0 end
+             from message where session_id=? order by sequence desc limit 1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    fact.last_turn = last_turn(&db, id).map_err(|_| ())?;
+    Ok(fact)
+}
+
+fn native_fact(path: &Path, id: &str, period: Duration, now: Instant) -> Result<NativeFact, ()> {
+    if !path.is_file() {
+        return Ok(NativeFact::default());
+    }
+    native_memo().get(
+        &native_key(path, id),
+        &[path.to_owned()],
+        period,
+        now,
+        || load_native_fact(path, id),
+    )
+}
+
+/// A ZCode event invalidates exactly what it says changed: a message only the
+/// native facts of that session, any other event the task list too.
+pub(super) fn note_event(tasks: &Path, native: &Path, event: &HarnessEvent) {
+    let Some(id) = event.session_id.as_deref() else {
+        return;
+    };
+    native_memo().forget(&native_key(native, id));
+    if event.kind != EventKind::MessageUpdated {
+        tasks_memo().forget(&tasks_key(tasks));
+    }
+}
+
 impl Observer {
     async fn invoke(
         &self,
@@ -369,22 +495,26 @@ impl Observer {
         official_overlay::merge(rows, running.as_ref(), &self.instance.reference.node.0, now)
     }
 
-    /// Observed rows from the read-only task and native stores. Both handles are
-    /// released before any later await.
+    /// Observed rows from the read-only task and native stores. The stores are
+    /// read again only after a file change, an event or the rare reconcile.
     fn session_rows(
         &self,
         call: &Call,
         lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
     ) -> Result<Vec<AgentSession>, Fault> {
-        let open =
-            |path: &Path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY);
-        let tasks = open(&self.tasks).map_err(|_| BAD)?;
-        let native = open(&self.native).ok();
-        if let Some(db) = &native {
-            db.execute_batch("BEGIN").map_err(|_| BAD)?;
-        }
-        let now = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
-        self.sessions(&tasks, native.as_ref(), call, now, lifecycle)
+        let period = reconcile_period();
+        let now = Instant::now();
+        let tasks = tasks_memo()
+            .get(
+                &tasks_key(&self.tasks),
+                &sqlite_files(&self.tasks),
+                period,
+                now,
+                || load_tasks(&self.tasks),
+            )
+            .map_err(|_| BAD)?;
+        let wall = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
+        self.sessions(&tasks, Some(&self.native), call, wall, now, period, lifecycle)
     }
 
     /// Exact native transcript: the unbounded native snapshot first, then the
@@ -481,62 +611,45 @@ impl Observer {
         Ok(message_views(&messages, &row.id))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sessions(
         &self,
-        tasks: &Connection,
-        native: Option<&Connection>,
+        tasks: &[TaskFact],
+        native: Option<&Path>,
         call: &Call,
         now: i64,
+        instant: Instant,
+        period: Duration,
         lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
     ) -> Result<Vec<AgentSession>, Fault> {
-        let mut stmt=tasks.prepare("select task_id,workspace_path,coalesce(title,''),coalesce(task_status,''),coalesce(nullif(updated_at,0),created_at,0),model
-            from tasks where coalesce(deleted,0)=0 and coalesce(archived,0)=0 and (?1 is null or task_id=?1)
-            order by updated_at desc,task_id,rowid desc").map_err(|_|BAD)?;
-        let mut cursor = stmt.query([call.params.id.as_deref()]).map_err(|_| BAD)?;
+        let native = native.filter(|path| path.is_file());
         let mut seen = std::collections::HashSet::new();
         let mut rows = vec![];
-        while let Some(row) = cursor.next().map_err(|_| BAD)? {
-            let id: String = row.get(0).map_err(|_| BAD)?;
-            if id.trim().is_empty() {
-                return Err(BAD);
+        for task in tasks {
+            if call
+                .params
+                .id
+                .as_deref()
+                .is_some_and(|wanted| wanted != task.id)
+            {
+                continue;
             }
-            if !seen.insert(id.clone()) {
+            if !seen.insert(task.id.clone()) {
                 continue;
             }
             // The index repeats the registered root; a live session is found by the bare directory.
-            let mut cwd = bare(&row.get::<_, String>(1).map_err(|_| BAD)?).to_owned();
-            let title: String = row.get(2).map_err(|_| BAD)?;
-            let raw: String = row.get(3).map_err(|_| BAD)?;
-            let task: i64 = row.get(4).map_err(|_| BAD)?;
-            let model: Option<String> = row.get(5).map_err(|_| BAD)?;
+            let mut cwd = bare(&task.workspace_path).to_owned();
             let mut updated = 0;
             let mut tail = 0;
             let mut meta = json!({});
-            if let Some(db) = native {
-                if let Some((path, time)) = db
-                    .query_row(
-                        "select directory,time_updated from session where id=?",
-                        [&id],
-                        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
-                    )
-                    .optional()
-                    .map_err(|_| BAD)?
-                {
-                    if let Some(path) = path.filter(|s| !s.is_empty()) {
-                        cwd = bare(&path).to_owned();
-                    }
-                    updated = time.unwrap_or_default();
+            if let Some(native) = native {
+                let fact = native_fact(native, &task.id, period, instant).map_err(|_| BAD)?;
+                if let Some(path) = fact.directory.filter(|s| !s.is_empty()) {
+                    cwd = bare(&path).to_owned();
                 }
-                tail = db
-                    .query_row(
-                        "select case when json_extract(data,'$.role')='assistant'
-                    and json_extract(data,'$.finish')='tool-calls' then time_updated else 0 end
-                    from message where session_id=? order by sequence desc limit 1",
-                        [&id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_default();
-                if let Some(turn) = last_turn(db, &id)? {
+                updated = fact.updated;
+                tail = fact.tail;
+                if let Some(turn) = fact.last_turn {
                     meta["nativeLastTurn"] = turn;
                 }
             }
@@ -544,16 +657,16 @@ impl Observer {
                 return Err(BAD);
             }
             let status = status(
-                &raw,
-                task,
+                &task.status,
+                task.updated_at,
                 updated,
-                lifecycle(&id),
+                lifecycle(&task.id),
                 tail,
                 now,
                 self.window_ms,
             );
-            let at = DateTime::from_timestamp_millis(task.max(updated)).ok_or(BAD)?;
-            let session = json!({"id":id,"hostId":self.instance.reference.node.0,"harness":"zcode","cwd":cwd,"title":title,"model":model,"status":status,"needsPermission":status==AgentStatus::NeedsInput,"lastActivity":at.to_rfc3339(),"meta":meta});
+            let at = DateTime::from_timestamp_millis(task.updated_at.max(updated)).ok_or(BAD)?;
+            let session = json!({"id":&task.id,"hostId":self.instance.reference.node.0,"harness":"zcode","cwd":cwd,"title":&task.title,"model":&task.model,"status":status,"needsPermission":status==AgentStatus::NeedsInput,"lastActivity":at.to_rfc3339(),"meta":meta});
             rows.push(serde_json::from_value(session).map_err(|_| BAD)?);
         }
         Ok(rows)
