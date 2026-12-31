@@ -212,6 +212,11 @@ impl WorkflowApplication {
                 prompt.push_str(&super::handoff::note(work.as_ref(), last, super::handoff::clean));
             }
         }
+        if let Some(revised) = current["revised_brief"].as_str() {
+            // A new generation of this ask stays in the same child. Its new
+            // brief supersedes the original instructions and any retry text.
+            prompt = revised.to_owned();
+        }
         let inherited = if reuse { previous } else { &Value::Null };
         let existing = if current["session_ref"].is_string() {
             current
@@ -400,7 +405,7 @@ impl WorkflowApplication {
         let now = unix_ms();
         let fields = json!({"dispatched":true,"dispatched_at":now,"last_activity_at":now,
             "delivery_key":request_key,"awaiting_receipt":true,"turn_id":null,
-            "last_message_id":inherited["last_message_id"],"effort":effort,"is_codex":is_codex,
+            "last_message_id":current.get("revised_brief").map_or(&inherited["last_message_id"], |_| &current["last_message_id"]),"effort":effort,"is_codex":is_codex,
             "schema_attempts":0,"schema_retries":schema_retries,"schema":schema,"questions":questions,
             "sent_prompt":super::sent_prompt::mark(&prompt, now)});
         let prompt_digest = digest(prompt.as_bytes());
@@ -520,7 +525,7 @@ impl WorkflowApplication {
                 dispatch["delivery_key"] = json!(request_key);
                 dispatch["awaiting_receipt"] = json!(needs_receipt);
                 dispatch["turn_id"] = json!(turn_id);
-                dispatch["last_message_id"] = inherited["last_message_id"].clone();
+                dispatch["last_message_id"] = fields["last_message_id"].clone();
                 dispatch["effort"] = json!(effort);
                 dispatch["is_codex"] = json!(is_codex);
                 dispatch["schema_attempts"] = json!(0);

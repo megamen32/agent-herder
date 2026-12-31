@@ -145,6 +145,9 @@ impl WorkflowApplication {
                 if tool == "goal_list" && input["start"].is_number() {
                     input["runId"] = Value::String(run_id.to_owned());
                 }
+                if tool == "goal_set" && input["answer"].is_object() {
+                    self.guard_hand_out_answer(run_id, &mut input);
+                }
                 let deprecated = catalog::legacy_deprecation(tool, &input);
                 let dispatched = match catalog::dispatch(tool, input) {
                     Ok(dispatched) => dispatched,

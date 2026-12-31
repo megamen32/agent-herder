@@ -76,6 +76,9 @@ pub struct Start {
     pub id: String,
     pub me: String,
     pub prompt: String,
+    /// Version of the instructions in `prompt`, not of notes or other item state.
+    #[serde(rename = "briefRevision")]
+    pub brief_revision: String,
     pub route: Vec<Place>,
     /// The first places of the route in groups, one model and effort each: tried one by one from
     /// the same beginning until one solves the item.
@@ -288,6 +291,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
             prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, &lessons::advice(topic, task, fitting)) },
+            brief_revision: brief_revision(&task.goal.text, task.goal.check.as_deref()),
             route,
             steps,
             away,
@@ -305,6 +309,20 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if !by_member { room = room.saturating_sub(1); }
         Some(started)
     }).collect()
+}
+
+/// The text and check are the only parts whose edits invalidate a worker answer.
+pub(crate) fn brief_revision(text: &str, check: Option<&str>) -> String {
+    let brief = serde_json::json!([text, check.unwrap_or_default()]);
+    workflows_core::digest::digest(brief.to_string().as_bytes())
+}
+
+#[test]
+fn the_brief_version_covers_both_instructions() {
+    let original = brief_revision("work", Some("check"));
+    assert_ne!(original, brief_revision("changed work", Some("check")));
+    assert_ne!(original, brief_revision("work", Some("changed check")));
+    assert_eq!(brief_revision("work", None), brief_revision("work", Some("")));
 }
 
 /// Parts of every worker's prompt that a member of the mail is told otherwise.
