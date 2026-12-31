@@ -12,6 +12,7 @@
 
 pub mod address;
 mod attend;
+pub mod blocked;
 mod decide;
 mod deferred;
 mod follow;
