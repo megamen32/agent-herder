@@ -32,12 +32,12 @@ pub async fn run(text: &str) -> Value {
         return json!({});
     };
     let Ok(input) = serde_json::from_str::<Value>(text) else {
-    crate::adapters::unfinished::record_claude_hook(&home, &input);
         return json!({});
     };
     if input["agent_herder_hook_probe"] == 1 {
         return json!({"agent_herder_hook_protocol":1});
     }
+    crate::adapters::unfinished::record_claude_hook(&home, &input);
     let profile = hook_profiles::detect(
         &input,
         std::env::var_os("CLAUDE_CODE_ENTRYPOINT").is_some(),
