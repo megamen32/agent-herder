@@ -309,13 +309,8 @@ impl NativeServer {
             let call =
                 ACTIVE_REQUEST.scope(active.clone(), application.call(&identity, request.request));
             let result = if let Some(budget) = search_budget.as_ref() {
-                let mut caller = budget.clone();
                 runtime.block_on(SEARCH_BUDGET.scope(budget.clone(), async {
-                    tokio::select! {
-                        biased;
-                        _ = caller.caller_left() => None,
-                        result = call => result,
-                    }
+                    budget.run_while_live(call).await.flatten()
                 }))
             } else if fresh_create {
                 let deadline = started + Duration::from_secs(35);

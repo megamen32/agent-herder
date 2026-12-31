@@ -25,9 +25,21 @@ impl SearchBudget {
         )
     }
 
-    pub(crate) async fn caller_left(&mut self) {
+    async fn caller_left(&mut self) {
         // Nothing is sent: the sender is solely a lifetime guard.
         let _ = self.caller.changed().await;
+    }
+
+    /// Drop an in-flight async read if the caller leaves or this stage expires.
+    pub async fn run_while_live<T>(&self, read: impl std::future::Future<Output = T>) -> Option<T> {
+        self.remaining()?;
+        let mut caller = self.clone();
+        tokio::select! {
+            biased;
+            _ = caller.caller_left() => None,
+            _ = tokio::time::sleep_until(self.deadline.into()) => None,
+            result = read => Some(result),
+        }
     }
 
     pub(crate) fn stop_reason(&self) -> Option<&'static str> {
