@@ -494,7 +494,7 @@ struct TranscriptState {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum EvidenceCase { Unique, Duplicate, MissingAnchor, ReadError, WrongSchema, PendingAnswer }
+enum EvidenceCase { Unique, LateRead, Duplicate, MissingAnchor, ReadError, WrongSchema, PendingAnswer }
 
 struct MissingReceiptChat {
     state: Mutex<TranscriptState>,
@@ -548,7 +548,8 @@ impl ApplicationPort for MissingReceiptChat {
                         state.baseline_reads += 1;
                     } else {
                         state.later_reads += 1;
-                        if matches!(self.case, EvidenceCase::ReadError) {
+                        if matches!(self.case, EvidenceCase::ReadError)
+                            || matches!(self.case, EvidenceCase::LateRead) && state.later_reads == 1 {
                             return Some(CallToolResult::structured_error(json!({"code":"provider_unreachable"})));
                         }
                     }
@@ -619,6 +620,44 @@ async fn ask_recovers_unique_post_baseline_wire_prompt_without_resending() {
     let dispatch = &done.metadata.as_ref().unwrap()["dispatch"]["0:agent.ask"];
     assert!(dispatch["turn_id"].is_null(), "never manufacture a native receipt");
     assert_eq!(dispatch["observed_delivery"]["prompt_id"], "new-prompt");
+}
+
+/// Actual first delivery is accepted but receipt is missing. The first
+/// post-send transcript lookup is temporarily unreadable, as on a loaded
+/// provider. Receipt timeout must not wake the filer or lose the worker.
+#[tokio::test]
+async fn ask_keeps_worker_after_answered_missing_receipt_and_temporary_read_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(MissingReceiptChat {
+        case: EvidenceCase::LateRead,
+        state: Mutex::new(TranscriptState {
+            rows: vec![
+                json!({"role":"user","id":"old-prompt","text":wire_prompt(),"timestamp":"2020-01-01T00:00:00Z"}),
+                json!({"role":"assistant","id":"old-answer","text":"old result","timestamp":"2020-01-01T00:00:01Z",
+                    "endTurn":true,"completionStatus":"finished_successfully"}),
+            ],
+            ..Default::default()
+        }),
+    });
+    let mut application = hosted(directory.path(), child.clone());
+    Arc::get_mut(Arc::get_mut(&mut application).unwrap().host.as_mut().unwrap())
+        .unwrap().reader = child.clone();
+    application.attach_reads(child.clone());
+    let run = application.start_run(
+        "late-receipt-worker-kept".into(),
+        format!("export default async function main() {{ return await ask('continue', {{session:'{SESSION}', route:[{{harness:'chatgpt'}}], schema:{}, timeoutMs:500, maxMs:15000, retries:2}}); }}", schema()),
+        Value::Null,
+    ).unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    let state = child.state.lock().unwrap();
+    assert_eq!(state.sent.len(), 1, "the admitted task is never sent twice");
+    assert_eq!(state.stops, 0, "no stop for an unproven native receipt");
+    assert_eq!(state.baseline_reads, 1);
+    assert!(state.later_reads >= 2, "read the actual worker again, beyond receipt timeout");
+    assert_eq!(done.result, Some(json!({"ok":true})), "{done:?}");
+    let dispatch = &done.metadata.as_ref().unwrap()["dispatch"]["0:agent.ask"];
+    assert_eq!(dispatch["observed_delivery"]["prompt_id"], "new-prompt");
+    assert!(dispatch["turn_id"].is_null(), "never manufacture a native receipt");
 }
 
 #[path = "ask_uncertain_negative.rs"]
