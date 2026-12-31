@@ -98,7 +98,7 @@ print('fixture answer')
     stop_opencode_fixture_owner(owner);
     let path = f.db.with_extension("workflows.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let schedule = state["automations"]
+    let schedule = state["herder_workflows_v2"]["automations"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
@@ -112,7 +112,7 @@ print('fixture answer')
     let deadline = Instant::now() + Duration::from_secs(15);
     let scheduled = loop {
         let state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let schedule = state["automations"]
+        let schedule = state["herder_workflows_v2"]["automations"]
             .as_array()
             .unwrap()
             .iter()
