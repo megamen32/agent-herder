@@ -152,10 +152,10 @@ impl Runner {
             return Err(RpcError::Protocol);
         }
         if method == "getMessageAdmission" {
-            return super::admission::lookup(config, params);
+            return super::admission::lookup(config, params).await;
         }
         // A send of an input the journal holds is answered before any tab: it is never clicked twice.
-        if method == "sendMessage" && let Some(answer) = super::admission::journaled(config, params) {
+        if method == "sendMessage" && let Some(answer) = super::admission::journaled(config, params).await {
             return Ok(answer);
         }
         if method == "getSession" && params.pointer("/options/attachmentDeliveryOnly") == Some(&Value::Bool(true)) {
@@ -381,7 +381,7 @@ impl Runner {
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
                 let journal = super::admission::Journal::start(config, id, key, text, &files);
                 let admission = match sessions
-                    .send(
+                    .send_armed(
                         config,
                         id,
                         key,
@@ -389,6 +389,7 @@ impl Runner {
                         &files,
                         recovery.as_ref(),
                         model::send_model(&params["options"])?,
+                        Some(&journal),
                     )
                     .await
                 {
