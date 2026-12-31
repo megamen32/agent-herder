@@ -264,3 +264,36 @@ fn an_address_round_trip_through_real_files() {
     assert!(c_wake.wake.letters.iter().any(|p| p.text == "news"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The mail contract Claude asked to keep as it is (WISHES 27.12): a letter for
+/// `coordinator@project` answers with the coordinator's place, `wakes` and the
+/// `wake.ask` ready call, and a replay with the same nonce delivers once.
+#[test]
+fn a_letter_for_the_coordinator_answers_wakes_and_ask_and_a_nonce_replay_delivers_once() {
+    let root = std::env::temp_dir().join(format!(
+        "herder-contract-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let store = ChannelStore::new(&root);
+    let run = |name: &str, args: serde_json::Value, id: &str, now: i64| {
+        let mut args = args;
+        let _ = settle_topic(&store, name, &mut args);
+        call(&store, name, args, &ctx(id, now)).unwrap()
+    };
+    let taken = run("mailbox_join", json!({"topic":"bezhands","me":"a","session":"codex:a","role":"coordinator"}), "j1", NOW);
+    assert_eq!(taken["role"]["status"], "taken");
+    let letter = json!({"me":"x","text":"fix it","to":["coordinator@bezhands"],"nonce":"c1"});
+    let sent = run("mailbox_post", letter.clone(), "p1", NOW + 1);
+    assert_eq!(sent["topic"], "bezhands", "the address picks the project's topic");
+    assert_eq!(sent["post"]["to"], json!(["coordinator"]));
+    assert_eq!(sent["addresses"][0]["topic"], "bezhands");
+    assert_eq!(sent["addresses"][0]["holder"], "a", "the reply names the coordinator's holder");
+    assert_eq!(sent["wakes"], json!(["a"]));
+    assert!(sent["wake"]["ask"].as_str().unwrap().contains("mailbox_join"), "the ready call: {}", sent["wake"]["ask"]);
+    let again = run("mailbox_post", letter, "p2", NOW + 2);
+    assert_eq!(again["duplicate"], true);
+    let file = store.read(&store.topic_path("bezhands").unwrap()).unwrap();
+    assert_eq!(file.posts.len(), 1, "the replay delivered nothing new");
+    let _ = std::fs::remove_dir_all(&root);
+}

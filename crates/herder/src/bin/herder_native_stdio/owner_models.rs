@@ -133,7 +133,7 @@ impl Reader {
                 json!({"code":"unauthorized","effect":"none"}),
             ));
         }
-        if instance_ref != &policy.instance.instance_id {
+        if instance_ref.as_deref() != Some(policy.instance.instance_id.as_str()) {
             return Some(CallToolResult::structured_error(
                 json!({"code":"owner_profile_mismatch","effect":"none"}),
             ));

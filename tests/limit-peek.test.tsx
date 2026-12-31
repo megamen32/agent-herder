@@ -45,3 +45,15 @@ it("the owner sees the mail and can name the account, others see nothing", () =>
   expect(html).toContain("me@mail.example"); expect(html).toContain("Назвать");
   expect(renderToStaticMarkup(<AccountOwner onSaved={() => {}} />)).toBe("");
 });
+
+it("shows weekly token estimates on one scale, not a five-hour quota", () => {
+  const board: LimitBoard = { headline: "Остаток", subscriptions: [
+    { ...sub("ChatGPT", "Первый", 98, 75), left: [{ model: "gpt-6.2-sol", tokens: 80_000_000 }, { model: "gpt-6.3-astra", tokens: 40_000_000 }] },
+    { ...sub("Claude", null, 2, 4), left: [{ model: "claude-opus-5-6", tokens: 20_000_000 }, { model: "claude-sonnet-5-6", tokens: 0 }] },
+    sub("GLM", null, 5),
+  ] };
+  const html = renderToStaticMarkup(<LimitPeekBody board={board} />).replace(/<!-- -->/g, "");
+  for (const text of ["GPT-6.2 Sol", "GPT-6.3 Astra", "Claude Opus 5.6", "80 млн", "40 млн", "20 млн", "0 токенов", "Нет оценки", "не учитывает окно 5 ч"]) expect(html).toContain(text);
+  expect(html.match(/class="limit-left-fill" style="width:[^"]+"/g)).toEqual([100, 50, 25, 0].map(width => `class="limit-left-fill" style="width:${width}%"`));
+  expect(html).toContain('aria-label="GPT-6.2 Sol: примерно 80');
+});
