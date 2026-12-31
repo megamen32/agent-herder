@@ -1,7 +1,7 @@
 //! File adapter for memory shared with other harnesses.
 use super::{
     channel::Code,
-    memory_format::{self as format, valid_name, BriefRow, Document},
+    memory_format::{self as format, BriefRow, Document, valid_name},
     memory_fs::Dir,
     memory_record::Memory,
 };
@@ -28,45 +28,52 @@ pub fn root() -> io::Result<PathBuf> {
         })
 }
 
+fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let result = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .ok()?;
+    result.status.success().then(|| {
+        String::from_utf8_lossy(&result.stdout)
+            .trim_end_matches('\n')
+            .to_owned()
+    })
+}
+
+pub(super) fn primary_checkout(cwd: &Path) -> Option<PathBuf> {
+    let worktrees = git(cwd, &["worktree", "list", "--porcelain", "-z"])?;
+    worktrees
+        .split('\0')
+        .next()?
+        .strip_prefix("worktree ")
+        .map(PathBuf::from)
+}
+
+pub(super) fn checkout_root(cwd: &Path) -> Option<PathBuf> {
+    git(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
+}
+
 pub(super) fn project(cwd: &Path) -> Option<String> {
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let git = |args: &[&str]| {
-        let result = Command::new("git")
-            .arg("-C")
-            .arg(&cwd)
-            .args(args)
-            .output()
-            .ok()?;
-        result.status.success().then(|| {
-            String::from_utf8_lossy(&result.stdout)
-                .trim_end()
-                .to_owned()
-        })
-    };
     let origin =
-        git(&["config", "--get", "remote.origin.url"]).filter(|url| !url.trim().is_empty());
-    let common = origin
-        .is_none()
-        .then(|| git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]))
-        .flatten();
-    let primary = common
-        .as_deref()
-        .map(Path::new)
-        .and_then(|path| {
-            (path.file_name()? == ".git")
-                .then(|| path.parent())
-                .flatten()
-        })
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            common.as_ref()?;
-            let worktrees = git(&["worktree", "list", "--porcelain", "-z"])?;
-            worktrees
-                .split('\0')
-                .next()?
-                .strip_prefix("worktree ")
-                .map(PathBuf::from)
-        });
+        git(&cwd, &["config", "--get", "remote.origin.url"]).filter(|url| !url.trim().is_empty());
+    let primary = if origin.is_none() {
+        let common = git(
+            &cwd,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        common
+            .as_deref()
+            .map(Path::new)
+            .filter(|path| path.file_name().is_some_and(|name| name == ".git"))
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| primary_checkout(&cwd))
+    } else {
+        None
+    };
     format::project_name(origin.as_deref(), primary.as_deref().unwrap_or(&cwd))
 }
 

@@ -7,7 +7,9 @@ pub(super) fn expiry(chat: &mut ChatRecord, at: u64) -> Option<Vec<Effect>> {
             return None;
         }
         Event::PauseExpired { at }
-    } else if at.saturating_sub(state.last_progress_at) < PROGRESS_TIMEOUT_S {
+    } else if super::text_runs::waiting_on_checks(chat, at)
+        || at.saturating_sub(state.last_progress_at) < PROGRESS_TIMEOUT_S
+    {
         return None;
     } else if chat
         .runtime

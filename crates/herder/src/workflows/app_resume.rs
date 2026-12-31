@@ -204,7 +204,6 @@ impl WorkflowApplication {
                     metadata["named_generations"] = named;
                 }
                 if let Some(resolution) = resolution {
-                    metadata["journal"] = json!(kept);
                     metadata["external_reconciled"] = json!(true);
                     metadata["external_reconciliation"] = json!([]);
                     if !metadata["events"].is_array() { metadata["events"] = json!([]); }
@@ -220,6 +219,9 @@ impl WorkflowApplication {
                     next["events"] = metadata["events"].clone();
                 }
                 metadata["immediate_confirmed_receipts"] = next["immediate_confirmed_receipts"].clone();
+                if let Some(object) = metadata.as_object_mut() {
+                    object.remove("journal");
+                }
                 job.result = Some(next);
                 job.state = JobState::Waiting;
                 job.error = None;

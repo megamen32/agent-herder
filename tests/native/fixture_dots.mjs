@@ -226,7 +226,7 @@ export function createDots(enabled, getAccount, locale = "en") {
   let task = [message(1, "owner", "Please fix it"), message(2, "dot", "On it")];
   let draft = "", editor = null, attachmentCount = 0, omitNext = null, delayedHistoryReads = 0, taskListReads = 0;
   const doc = { id: DOT_TBO, is_primary: true, status: "active", messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER };
-  const rows = () => messages.map(m => ({ id: m.id, owner: DOT_OWNER, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
+  const rows = () => messages.map(m => ({ id: m.id, owner: DOT_OWNER, own: m.account_user_id === DOT_OWNER, text: m.content.text ?? "" }));
   const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
     <meta charset="utf-8"><title>Dot</title><main></main>
     <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")}, ${DOT_MOUNT_MS}, ${DOT_ACK_MS}, "${DOT_TBO}", "${DOT_ROOM}", ${JSON.stringify(DOT_TWIN)}, ${JSON.stringify(locale)});</script>`;
@@ -303,6 +303,17 @@ export function createDots(enabled, getAccount, locale = "en") {
     }
     return false;
   }
+  // The Dot's own question picker (stand-in shape, see crates/herder/src/adapters/chatgpt/dots/picker.rs): the Dot asks,
+  // the person presses an option. Each returns the room id of the message it added.
+  const add = (account, content) => {
+    const id = DOT_ROOM + "~m" + String(messages.length + 1).padStart(4, "0");
+    messages = [...messages, { id, role: "user", account_user_id: account, content: { attachments: [], ...content }, created_at: new Date().toISOString(), deleted_at: null }];
+    return id;
+  };
+  const ask = (question, options) => add(DOT_SELF, { text: question, ask_question: { question, options } });
+  // A picker of a shape herder does not know yet: the content as given.
+  const askRaw = content => add(DOT_SELF, content);
+  const press = (message_id, selected_index) => add(DOT_OWNER, { ask_question_response: { message_id, selected_index } });
   // `draft`: what the composer holds when the Dot page next loads.
-  return { route, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], sentFiles: [...sentFiles], savedAttachmentCounts: messages.filter(m => m.account_user_id === DOT_OWNER).map(m => m.content.attachments.length), taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], delayedHistoryReads, editor, attachmentCount }) };
+  return { route, ask, askRaw, press, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], sentFiles: [...sentFiles], savedAttachmentCounts: messages.filter(m => m.account_user_id === DOT_OWNER).map(m => m.content.attachments.length), taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], delayedHistoryReads, editor, attachmentCount }) };
 }

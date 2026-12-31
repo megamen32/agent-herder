@@ -168,3 +168,11 @@ fn a_plan_comes_with_the_link_the_owner_opens() {
     let flat = fold(&line("alone", json!({})));
     assert!(with_link(topic("t", &flat, 0), "https://h", Some("t")).get("plan").is_none());
 }
+
+#[test]
+fn open_branch_with_a_completed_parent_is_shown_as_a_root() {
+    let file = line("done", json!({"level":"goal","state":"done"}))
+        + &line("open", json!({"level":"direction","parent":"done"}));
+    let brief = all(&[("p".into(), Some(fold(&file)))], NOW, BUDGET);
+    assert_eq!(shown(&brief), vec![("p".into(), "open".into())]);
+}

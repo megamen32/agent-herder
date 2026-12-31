@@ -381,6 +381,14 @@
 .worker-models li[data-joined]:not([data-next]) { border-bottom: 2px solid var(--accent); }
 .worker-models li label { font-size: var(--text-xs); flex-wrap: nowrap; cursor: pointer; }
 .worker-models li span { overflow-wrap: anywhere; }
+.worker-models li .model-meters { grid-column: 2 / -1; }
+.model-meters { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(380px, 100%), 1fr)); gap: 4px 24px; padding-bottom: 4px; }
+.worker-card > .model-meters { grid-template-columns: minmax(0, 480px); margin-block: 6px; }
+.model-meter { display: grid; grid-template-columns: 68px minmax(40px, 1fr) 116px; align-items: center; gap: var(--space-2, 8px); color: var(--muted); font-size: var(--text-xs); }
+.model-meter > :last-child { color: var(--text-2); }
+.model-meter-track { display: block; height: 8px; border-radius: 4px; background: var(--surface-3); }
+.model-meter .limit-bar-fill { display: block; border-radius: 4px; }
+.model-meter-none { height: 0; border-radius: 0; background: none; border-top: 2px dashed var(--border-2); }
 
 .herder-settings-page > .tabs { margin-bottom: 16px; }
 .herder-settings-panel { gap: 16px; overflow-wrap: anywhere; }
