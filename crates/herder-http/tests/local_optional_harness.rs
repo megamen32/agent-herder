@@ -288,7 +288,7 @@ async fn exercise(harness: Harness, scheduled: bool) {
         .unwrap()
         .contains(TOPIC));
 
-    let list = cabinet.get_json("/api/workflows").await;
+    let list = cabinet.tool("workflow_list", json!({})).await;
     assert!(list["workflows"].is_array(), "{list}");
     let source = if scheduled {
         "export const on = {cron: '* * * * *'}; async function main() { return 42; }"
@@ -307,7 +307,7 @@ async fn exercise(harness: Harness, scheduled: bool) {
     let deadline = Instant::now() + Duration::from_secs(if scheduled { 75 } else { 15 });
     loop {
         let runs = cabinet
-            .get_json(&format!("/api/workflow-runs?name={WORKFLOW}"))
+            .tool("workflow_runs", json!({"name":WORKFLOW}))
             .await;
         if let Some(run) = runs["runs"].as_array().and_then(|runs| runs.first()) {
             assert_ne!(run["state"], "failed", "{run}");
