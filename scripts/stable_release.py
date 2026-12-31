@@ -99,6 +99,9 @@ def candidate_decision(facts):
         return "already", "this commit is already a stable release"
     if not facts.get("full_ci"):
         return "wait", "full CI of the running commit has not passed"
+    scan = facts.get("scan_errors", [])
+    if scan:
+        return "blocked", f"public package check: {scan[0]}"
     if facts.get("elapsed_ms", 0) < TWO_HOURS_MS:
         left = (TWO_HOURS_MS - facts.get("elapsed_ms", 0) + 59999) // 60000
         return "wait", f"only {facts.get('elapsed_ms', 0) // 60000} min of the two hours passed ({left} min left)"
@@ -119,9 +122,6 @@ def candidate_decision(facts):
         return "reject", "hand-out fault"
     if not handout.get("worked", 0):
         return "wait", "no hand-out work in the two hours"
-    scan = facts.get("scan_errors", [])
-    if scan:
-        return "blocked", f"public package check: {scan[0]}"
     return "release", "two hours of real work passed"
 
 
@@ -579,40 +579,36 @@ def tick(args, journal_path=None):
                 "delivery": delivery_activity(args.db, args.topics, running["start_ms"], now),
                 "hand_out": candidate.setdefault("hand_out", {"runs": 0, "worked": 0, "failed": 0}),
             }
+            if not stable_tags and facts["full_ci"] and not already and not facts["rejected"]:
+                facts["scan_errors"] = scan_first_stable(args, journal, sha, ci.get("run_id"), now)
             verdict, reason = candidate_decision(facts)
             decision.update({"sha": sha, "reason": reason})
             if verdict == "release":
-                if not stable_tags:
-                    scan = scan_first_stable(args, journal, sha, ci.get("run_id"), now)
-                    if scan:
-                        journal.setdefault("rejected", {})[sha] = f"package check: {scan[0]}"
-                        verdict, reason = "blocked", f"public package check: {scan[0]}"
-                        decision.update({"action": "blocked", "reason": reason})
-                if verdict == "release":
+                tag = next_version(released_tags)
+                existing = tag_sha(args, tag)
+                while existing and existing != sha:
+                    released_tags = released_tags + [tag]
                     tag = next_version(released_tags)
                     existing = tag_sha(args, tag)
-                    while existing and existing != sha:
-                        released_tags = released_tags + [tag]
-                        tag = next_version(released_tags)
-                        existing = tag_sha(args, tag)
-                    if existing and existing != sha:
-                        verdict, reason = "blocked", f"{tag} already points to {existing[:8]}"
-                        decision.update({"action": "blocked", "reason": reason})
-                    elif not existing and not create_tag(args, tag, sha):
-                        verdict, reason = "wait", f"could not create {tag}"
-                        decision.update({"action": "wait", "reason": reason})
-                    else:
-                        pushed[tag] = {"sha": sha, "at_ms": now}
-                        if soak and soak.get("sha") == sha:
-                            soak["completed"] = True
-                        decision.update({"action": "release", "tag": tag,
-                                         "reason": f"tagged {tag} at {sha[:8]}"})
+                if existing and existing != sha:
+                    verdict, reason = "blocked", f"{tag} already points to {existing[:8]}"
+                    decision.update({"action": "blocked", "reason": reason})
+                elif not existing and not create_tag(args, tag, sha):
+                    verdict, reason = "wait", f"could not create {tag}"
+                    decision.update({"action": "wait", "reason": reason})
+                else:
+                    pushed[tag] = {"sha": sha, "at_ms": now}
+                    if soak and soak.get("sha") == sha:
+                        soak["completed"] = True
+                    decision.update({"action": "release", "tag": tag,
+                                     "reason": f"tagged {tag} at {sha[:8]}"})
             elif verdict == "already":
                 decision.update({"action": "already", "reason": reason})
             elif verdict == "reject":
                 journal.setdefault("rejected", {}).setdefault(sha, reason)
                 decision.update({"action": "rejected", "reason": reason})
             elif verdict == "blocked":
+                journal.setdefault("rejected", {})[sha] = f"package check: {facts['scan_errors'][0]}"
                 decision.update({"action": "blocked", "reason": reason})
 
             today = utc_day(now)
@@ -623,7 +619,7 @@ def tick(args, journal_path=None):
                 else:
                     soak["completed"] = True
                     soak["sha"] = sha
-            elif verdict == "wait":
+            elif verdict == "wait" and facts["full_ci"]:
                 if soak is None or (not soak.get("completed") and soak.get("sha") != sha):
                     soak = {"date": today, "sha": sha, "completed": False}
                     journal["soak"] = soak

@@ -20,13 +20,15 @@ commits that landed meanwhile go into the next version.
 A candidate with a fault (restart, rollback, failed health check, chat/delivery/hand-out fault) is rejected for good;
 it is never published even if the same commit is started again.
 
-The candidate that is waiting for its two hours is the day's soak: the workflow pauses the `linux-dev-rollout`
-automation (`workflow_automation_update`) until the candidate is ready or rejected, so newer builds cannot replace it
-before the two hours are over. Once a day is enough; after the release the rollout runs again.
+Once a day, a candidate with green full CI can hold the `linux-dev-rollout` automation while it proves
+two hours of real work. The workflow resumes automatic rollouts when the candidate is ready or rejected, or the
+hold expires. A repair for a live fault can still go out immediately using the regular manual
+[`herder-rollout apply <SHA>`](rollout.md) path; the hold applies only to the scheduled automation.
 
-Before the first stable release the public bundle (`SOURCE_SHA` must be the candidate) and the notes are scanned for
-secrets, private addresses (RFC1918, CGNAT, link-local) and personal data (home paths, free-mail addresses, phone
-numbers). Any finding blocks that commit and is reported in the journal.
+For the first stable release, the public bundle (`SOURCE_SHA` must be the candidate) and the notes must pass the
+scan before a candidate can hold rollouts. The scan checks for secrets, private addresses (RFC1918, CGNAT,
+link-local) and personal data (home paths, free-mail addresses, phone numbers). Any finding blocks that commit
+and is reported in the journal; it never pauses rollouts.
 
 After a fault found in a stable release the next version is `X.Y.Z+1` built from the released commit with repairs
 only: `stable_release.py repair-check <base-tag> <base-sha> <head-sha>` verifies the range.

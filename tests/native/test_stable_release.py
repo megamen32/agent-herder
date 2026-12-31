@@ -185,17 +185,25 @@ class Tick(unittest.TestCase):
         self.assertEqual(self.created, [])
         self.assertEqual(out["rollout"], "enable")
 
-    def test_a_package_with_a_secret_is_not_published(self):
+    def test_a_package_with_a_secret_never_holds_rollout(self):
+        self.running["start_ms"] = self.args_.now - 30 * 60 * 1000
         self.scan = ["agent-herder/web-static/index.html: secret x1"]
-        out = m.tick(self.args_, self.args_.journal)
-        self.assertEqual(out["action"], "blocked")
+        self.args_.apply_rollout = True
+        with mock.patch.object(m, "set_rollout", return_value=True) as switch:
+            out = m.tick(self.args_, self.args_.journal)
+        self.assertEqual((out["action"], out["rollout"]), ("blocked", "enable"))
+        switch.assert_called_once_with(self.args_, True)
         self.assertEqual(self.created, [])
         journal = m.load_journal(self.args_.journal)
+        self.assertIsNone(journal["soak"])
         self.assertIn("package check", journal["rejected"][self.sha])
 
-    def test_daily_soak_holds_rollout_until_candidate_is_ready(self):
+    def test_daily_soak_waits_for_full_ci_and_holds_a_clean_candidate(self):
         self.running["start_ms"] = self.args_.now - 30 * 60 * 1000
-        self.releases = [{"tag_name": "v0.3.0", "draft": False, "target_commitish": "old"}]
+        with mock.patch.object(m, "full_check", return_value={"ok": False}):
+            out = m.tick(self.args_, self.args_.journal)
+        self.assertEqual((out["action"], out["rollout"]), ("wait", "enable"))
+        self.assertIsNone(m.load_journal(self.args_.journal)["soak"])
         out = m.tick(self.args_, self.args_.journal)
         self.assertEqual(out["action"], "wait")
         self.assertEqual(out["rollout"], "disable")
