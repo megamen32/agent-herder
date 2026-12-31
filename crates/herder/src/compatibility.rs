@@ -14,8 +14,11 @@ pub const UPDATE_ADAPTER: &str = "Incompatible AHAP version: update the adapter 
 
 fn major(version: &str) -> Option<u64> {
     fn number(part: &str) -> Option<u64> {
-        (part.bytes().all(|b| b.is_ascii_digit()) && (!part.starts_with('0') || part == "0"))
-            .then(|| part.parse().ok()).flatten()
+        if part.bytes().all(|b| b.is_ascii_digit()) && (!part.starts_with('0') || part == "0") {
+            part.parse().ok()
+        } else {
+            None
+        }
     }
     let (a, b) = version.split_once('.')?;
     number(b)?;

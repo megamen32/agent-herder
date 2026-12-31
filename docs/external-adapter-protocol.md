@@ -142,16 +142,16 @@ of `discover_instances` for AHAP owners carry `"runner":{"executable":...}`.
 
 ## Version and capabilities
 
-`initialize` is the first and only handshake per connection. Require
-`ahapVersion:"0.1"` and the configured harness; reject mismatches with -32602,
-and out-of-order or duplicate handshakes with -32600. Acceptance selects that
-exact version independently of the MCP protocol date. Verify the returned
-harness. Never silently downgrade. New methods and optional metadata are
-additive; ignore unknown capabilities. Changing required fields, meanings,
-effects or closed enum values requires a new negotiated version.
+`initialize` is the first and only handshake per connection. Require the
+configured harness and the same AHAP major; reject a major mismatch with
+-32602 and an update message. The two sides can offer different minors:
+use only declared capabilities, independently of the MCP protocol date.
+Verify the returned harness. New methods and optional metadata are additive;
+ignore unknown capabilities. Changing required fields, meanings, effects or
+closed enum values requires a new major.
 
 ```json
-{"harness":"example","name":"Example","capabilities":{"methods":["init","getSession"],"controlCapabilities":{"resume":false}}}
+{"harness":"example","name":"Example","ahapVersion":"0.1","productVersion":"0.3.0","capabilities":{"methods":["init","getSession"],"controlCapabilities":{"resume":false}}}
 ```
 
 `capabilities.methods` is required: an array of unique nonempty case-sensitive
@@ -224,7 +224,7 @@ keyed by instance, reason and since. Each destination keeps its own receipt and
 retries while the wait persists after 30 seconds, 1 minute, 5 minutes and then
 every 15 minutes. An account pause alone does not change activity.
 
-`initialize({ahapVersion:"0.1",harness}) → {harness,name?,capabilities:{methods:string[],…}}`
+`initialize({ahapVersion,harness,capabilities?,supportedAhapVersion?,productVersion?}) → {harness,name?,ahapVersion?,productVersion?,capabilities:{methods:string[],…}}`
 and `shutdown({}) → null` are mandatory connection messages, once per process,
 owned by the supervisor, not callable adapter tools. `init` runs once before use.
 Only advertise usable operations in `methods`. Required (R) means required by
