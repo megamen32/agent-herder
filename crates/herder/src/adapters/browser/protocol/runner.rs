@@ -170,6 +170,14 @@ impl Runner {
         if method == "watchdogObserve" {
             return watchdog::observe(config, params, self.sessions.as_mut()).await;
         }
+        if method == "getArchiveObservation" {
+            let id = session_id(params)?;
+            let remote = Sessions::cached_route(config, id)?;
+            // Reuse captured, confirmed stream events, never open, navigate, or claim a tab.
+            let rows = super::super::stream_rows::of(config, &remote, id, 2).await
+                .unwrap_or_else(|| json!([]));
+            return message_response(rows, true);
+        }
         if method == "getSession" && config.has_session_waits() {
             let id = session_id(params)?;
             if let Some(row) = Sessions::listed_row(config, id).or_else(|| Sessions::local_row(config, id).ok())
