@@ -115,6 +115,12 @@ fn remind_due(
     if due_lines(channel, topic, &clock).is_empty() {
         return Ok(false);
     }
+    let reader = super::channel::blocked::QUESTION_READER;
+    if !channel.members.contains_key(reader) && channel.tasks.values().any(|task|
+        matches!(super::channel::blocked::handler(channel, topic, task, now_ms), Some(super::channel::blocked::Handler::Owner))
+    ) {
+        let _ = super::newcomers::introduce(store, path, &[reader.into()], &at);
+    }
     store.transact(path, |channel| {
         let lines = due_lines(channel, topic, &clock);
         Outcome {
