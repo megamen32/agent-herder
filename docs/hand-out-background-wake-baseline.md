@@ -19,8 +19,8 @@ OpenCode stored cost `0` for all 1,028 model records in those windows;
 this does **not** establish zero subscription cost. The database does not
 attribute provider quota debits or GitHub API requests to these turns.
 
-The report examined 903 local chats titled \`hand-out · …\`. A qualifying
-window begins after an idle marker following a final \`done\` or \`waits\`
+The report examined 903 local chats titled `hand-out · …`. A qualifying
+window begins after an idle marker following a final `done` or `waits`
 answer, starts with a native shell-job result, contains an assistant
 message, and ends at the next idle without an intervening user message.
 Several notifications in one window count as one turn. Model usage includes
@@ -30,10 +30,10 @@ count notifications delivered mid-turn as new turns, or cover other hosts.
 
 Reproduce the read-only report (no messages or commands are printed):
 
-\`\`\`sh
+```sh
 python3 scripts/report-hand-out-background-wakes.py \
   --db ~/.local/share/opencode/opencode.db --end 2026-12-31T15:00:00+03:00
-\`\`\`
+```
 
 ## Red probe at the OpenCode HTTP boundary
 
@@ -71,8 +71,8 @@ remain available to letters.
 ## Remaining runtime work
 
 - The native OpenCode workflow reader in
-  \`owner_native_opencode/observation.rs\` withholds the terminal answer while
-  \`has_job\` is true. In an opted-in hand-out, distinguish the completed
+  `owner_native_opencode/observation.rs` withholds the terminal answer while
+  `has_job` is true. In an opted-in hand-out, distinguish the completed
   assistant response to the exact prompt from the outstanding shell jobs;
   validate the outcome before performing cleanup. Do not change what
   ordinary interactive chats report as busy.
@@ -89,11 +89,14 @@ remain available to letters.
   `done` or `waits` result. It does not claim that cleanup happened or change
   interactive busy detection. Neither `quiet` cancellation nor `interrupt`
   is advertised as settlement.
-- The missing operation should bind the exact worker input and final reply.
-  Its native fence must serialize with background shell-result admission, so
-  an already queued result cannot start a model request after success, while
-  an already admitted real letter can run. It must leave persistent work and
-  real inbox items alone and acknowledge only after the covered jobs stop.
+- The native dependency is tracked in [OpenCode #77727][settle]. Opt in
+  before dispatch so the server can hold background-result wakeups at the
+  reply boundary. Sending a cleanup request after observing the answer is
+  too late if a job result has already started another model request. Bind
+  acceptance to the exact worker input and final reply. Acceptance must
+  leave persistent work and real inbox items alone and acknowledge only
+  after the covered jobs stop and their notifications can no longer wake
+  the session.
   OpenCode already records `persistent: true` for explicitly persistent shell
   jobs when that tool option is enabled; use the native marker rather than
   guessing from command text.
@@ -105,7 +108,7 @@ remain available to letters.
   intentionally surviving local service from an incidental watcher. Do not
   use process-tree reaping as the substitute for this hand-out capability.
 - Outer acceptance: on an isolated OpenCode instance, create a hand-out whose
-  assistant answers \`waits\` while a controlled shell job is still running.
+  assistant answers `waits` while a controlled shell job is still running.
   Assert that Herder accepts the answer, the native job is gone, releasing
   the command's completion barrier starts no additional assistant turn,
   and a separately registered persistent job survives. Also exercise a
@@ -116,9 +119,10 @@ remain available to letters.
 [cancel]: https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/job.ts#L680-L706
 [api]: https://github.com/anomalyco/opencode/blob/v2.7.0/packages/protocol/src/groups/job.ts
 [archive]: https://github.com/anomalyco/opencode/pull/75498
+[settle]: https://github.com/anomalyco/opencode/issues/77727
 
 ## After rollout
 
 Pending. For the first complete 24 hours after deployment, run the same report
-against the worker database with \`--hours 24 --end <rollout time + 24 hours>\`.
+against the worker database with `--hours 24 --end <rollout time + 24 hours>`.
 Record the rollout revision and timestamp alongside the count and usage.
