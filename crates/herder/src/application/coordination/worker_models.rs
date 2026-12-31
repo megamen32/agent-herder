@@ -350,12 +350,21 @@ pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Ve
 const OWNERS_RESERVE: f64 = 70.;
 
 /// How far use is behind the mark of the time, in points: of the week, else of the tightest window.
+/// A held reset (`weekSpendAt`, `spendAt`) ends the period the mark runs along.
 pub(super) fn lag(limit: &serde_json::Value, now: i64) -> Option<f64> {
-    use crate::domain::limit_period::behind;
+    use crate::domain::limit_period::{behind, period};
     let used = |left: f64, size: &serde_json::Value| 100. - left / size.as_f64().unwrap_or(1.).max(f64::MIN_POSITIVE);
     match limit["weekLeft"].as_f64() {
-        Some(week) => behind(used(week, &limit["weekSize"]), limit["weekReset"].as_i64(), super::limit_board::week_period(limit), now),
-        None => behind(used(limit["remainingPercent"].as_f64()?, &limit["windowSize"]), limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), now),
+        Some(week) => behind(
+            used(week, &limit["weekSize"]),
+            period(limit["weekReset"].as_i64(), super::limit_board::week_period(limit), limit["weekSpendAt"].as_i64(), now),
+            now,
+        ),
+        None => behind(
+            used(limit["remainingPercent"].as_f64()?, &limit["windowSize"]),
+            period(limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), limit["spendAt"].as_i64(), now),
+            now,
+        ),
     }
 }
 
@@ -533,6 +542,21 @@ mod tests {
 
     fn models(value: Value) -> WorkerModels {
         tidy(serde_json::from_value(value).unwrap())
+    }
+
+    #[test]
+    fn a_held_reset_changes_which_equally_capped_model_is_behind_its_mark() {
+        const NOW: i64 = 1_800_000_000;
+        let set = models(json!({"places":{"Astra":{"instance":"i","model":"gpt"},
+            "Opus":{"instance":"i","model":"claude"}}}));
+        let week = |left, reset| json!({"remainingPercent":left,"weekLeft":left,"weekSize":1,
+            "weekReset":reset,"weekPeriodSeconds":604_800});
+        let mut limits = json!({"claude":week(60, NOW + 302_400), "gpt":week(85, NOW + 453_600)});
+        let ranked_before = ranked(set.clone(), &limits, NOW, |_, _| None);
+        assert_eq!(pick::standing(&ranked_before, "claude"), pick::standing(&ranked_before, "gpt"));
+        limits["claude"]["weekSpendAt"] = json!(NOW + 151_200);
+        let ranked_after = ranked(set, &limits, NOW, |_, _| None);
+        assert!(pick::standing(&ranked_after, "claude") < pick::standing(&ranked_after, "gpt"));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! until the mark has moved on (owner, 30.12.2026). What runs counts with its measured share, because the percentages lag behind.
 
 use crate::application::coordination::worker_models::{WorkerModels, lag, pick};
+use crate::domain::limit_period;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -35,9 +36,11 @@ pub(super) struct Pace {
 
 fn share(limit: &Value, units: Option<f64>, now: i64) -> Share {
     let size = limit["weekSize"].as_f64().filter(|size| *size > 0.).unwrap_or(1.);
-    let period = super::super::limit_board::week_period(limit).map_or(f64::INFINITY, |seconds| seconds as f64);
+    // The stretch the mark runs along: shorter while a held reset cuts the week.
+    let stretch = limit_period::period(limit["weekReset"].as_i64(), super::super::limit_board::week_period(limit), limit["weekSpendAt"].as_i64(), now)
+        .map_or(f64::INFINITY, |p| (p.end - p.start) as f64);
     let week = limit["weekLeft"].is_number().then(|| lag(limit, now)).flatten();
-    Share { room: week.map(|behind| behind + 100. * AHEAD_S / period), item: units.unwrap_or(UNMEASURED) / size }
+    Share { room: week.map(|behind| behind + 100. * AHEAD_S / stretch), item: units.unwrap_or(UNMEASURED) / size }
 }
 
 impl Pace {
@@ -115,6 +118,26 @@ mod tests {
         ] {
             assert_eq!(begun(used, model), wanted, "{used} {model}");
         }
+    }
+
+    #[test]
+    fn a_held_reset_cuts_the_week_so_more_items_begin() {
+        // The week began 12 h ago, 23 % used; the provider resets in 6.5 days, a held reset in a day.
+        let mut limit = json!({"weekLeft": 77. * 5., "weekSize": 5., "weekReset": 561_600, "itemPercent": 1., "accounts": {"x": {}}});
+        let begun = |limit: &Value| {
+            let limits = json!({"p/a": limit});
+            let mut pace = Pace::new(&WorkerModels::default(), &limits, 0);
+            let keys = ["x".to_owned()];
+            (0..50).take_while(|_| {
+                let begins = pace.begins("p/a", keys.iter());
+                if begins { pace.charge("p/a", keys.iter()); }
+                begins
+            }).count()
+        };
+        assert_eq!(begun(&limit), 0);
+        limit["weekSpendAt"] = json!(86_400);
+        // A third of the 1.5 days left is gone, and an hour is a bigger share of them: 14, not 11.
+        assert_eq!(begun(&limit), 14);
     }
 
     #[test]
