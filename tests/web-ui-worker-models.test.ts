@@ -105,6 +105,25 @@ test("archive-after choice offers only the four supported delays and saves the s
   expect(change).toHaveBeenCalledWith({ ...models, archiveAfterMinutes: 360 });
 });
 
+test("the pace by the mark is on until it is switched off", () => {
+  const change = vi.fn();
+  const pace = (byMark?: boolean) => find(Editor({ models: { ...models, byMark }, change, limits: {} }), "Раздавать дела по отметке лимита");
+  expect([pace().checked, pace(false).checked]).toEqual([true, false]);
+  pace().onChange({ target: { checked: false } });
+  expect(change).toHaveBeenLastCalledWith({ ...models, byMark: false });
+  pace(false).onChange({ target: { checked: true } });
+  expect(change).toHaveBeenLastCalledWith({ ...models, byMark: undefined });
+});
+
+test("the measuring of models can be switched where a ladder is set", () => {
+  const change = vi.fn();
+  const set = { ...models, ladder: { models: [["A low", "A max"]] } };
+  const choice = find(Editor({ models: set, change, limits: {} }), "Измерять модели на делах");
+  expect(choice.checked).toBe(false);
+  choice.onChange({ target: { checked: true } });
+  expect(change).toHaveBeenCalledWith({ ...set, ladder: { models: [["A low", "A max"]], measure: true } });
+});
+
 test("failed save keeps the complete draft for retry", async () => {
   vi.useFakeTimers();
   try {
