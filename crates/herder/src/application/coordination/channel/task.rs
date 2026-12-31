@@ -157,6 +157,9 @@ pub struct Task {
     /// Who gets the news of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub followers: Vec<String>,
+    /// First change into the current blocked state, not subsequent notes.
+    #[serde(skip)]
+    pub blocked_since: Option<String>,
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
@@ -323,6 +326,12 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         gain: line.gain.or(current.and_then(|task| task.gain)),
         urgent: line.urgent.unwrap_or_else(|| current.is_some_and(|task| task.urgent)),
         followers,
+        blocked_since: (goal.state == GoalState::Blocked).then(|| {
+            match current.filter(|task| task.goal.state == GoalState::Blocked) {
+                Some(task) => task.blocked_since.clone(),
+                None => goal.at.clone(),
+            }
+        }).flatten(),
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
         kind: new_kind,
@@ -520,10 +529,11 @@ pub fn decide_task(
     }
     // An edit may free an item whose assignee was not told of it yet.
     let held = known.is_some_and(|task| standing(channel, task, clock.now_ms) == Standing::After);
+    let blocked = next.goal.state == GoalState::Blocked;
     let asked = next
         .assignee
         .clone()
-        .filter(|to| ordinary && *to != from && next.goal.state.open())
+        .filter(|to| ordinary && !blocked && *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
         .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));
@@ -593,7 +603,8 @@ pub fn decide_task(
     let open = next.goal.state == GoalState::Open;
     let news = news.and_then(|(to, text)| write_about(to, Tag::Important, &text, &format!("{}-news", clock.new_id), about(&next, open)));
     // The worker is at it already; this can wait until its chat is awake.
-    let first = follow::first_follower(topic, current, &next).filter(|(to, _)| post.is_none() && *to != from);
+    let first = follow::first_follower(topic, current, &next)
+        .filter(|(to, _)| !blocked && post.is_none() && *to != from);
     let first = first.and_then(|(to, text)| write_about(vec![to], Tag::Report, &text, &format!("{}-first", clock.new_id), about(&next, false)));
     let asked = asked.filter(|_| post.is_some());
     let written = render_entry(&Entry::Task(line.clone()));

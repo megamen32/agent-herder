@@ -261,7 +261,7 @@ fn named(
     let mut reached = Vec::new();
     if name == "goal_set" {
         // Herder's letters about the item are written by the call itself: the decision is made once more here, on the topic as it is now.
-        let Ok(item) = goals::decode::<goals::SetArgs>(args.clone()) else { return Ok(Vec::new()) };
+        let Ok(item) = super::refusal::arguments::<goals::SetArgs>(args.clone()) else { return Ok(Vec::new()) };
         if !item.shared() {
             return Ok(Vec::new());
         }

@@ -253,6 +253,8 @@ pub(super) struct MailboxRead {
     me: Option<String>,
     /// Show letters after this seq instead of the unread ones.
     cursor: Option<u64>,
+    /// Return the newest page even when the supplied cursor lags behind.
+    newest: Option<bool>,
     limit: Option<u64>,
     /// Filter read and unread letters by tag: important, question, report, log. Includes matches counted in `folded`.
     tags: Option<Vec<String>>,
