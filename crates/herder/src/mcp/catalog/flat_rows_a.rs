@@ -19,7 +19,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "discover_model_quotas",
         tool: "discover",
         action: Some("model_quotas"),
-        description: "Read account plan windows and model quota observations. With `account`: what ran on that subscription account since its weekly reset (or `since`): projects, sessions, models, how it was started, share of the week, refusals of the provider. Without it `accountUse` holds the same in brief for every named account.",
+        description: "Read account plan windows and model quota observations. With `account`: what ran on that subscription account since its weekly reset (or `since`): projects, sessions, models, how it was started, share of the week, refusals of the provider. Without it `accountUse` holds the same in brief, including configured Claude Web profiles with their five costliest observed sessions and coverage gaps.",
         read_only: true,
     },
     Flat {
@@ -33,7 +33,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "extension_set",
         tool: "discover",
         action: Some("set_extension"),
-        description: "Attach, detach, enable or disable one or many MCP servers or skills of a harness instance, globally or for one project. Pass `names` (1..256) beside `name` for one atomic batch; omit `instance_ref` for a switch across every reachable instance that declares the action. Runs at once, without asking the person. Calling it again with the same arguments is safe.",
+        description: "Attach, detach, enable or disable MCP servers or skills. `project_only` makes a skill available only in the absolute `project` folder; `enable` without a project restores the previous settings. Pass `names` beside `name` for per-name receipts (up to 256 total). Omit `instance_ref` to switch across supporting instances. Safe to repeat.",
         read_only: false,
     },
     Flat {

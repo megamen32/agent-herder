@@ -78,6 +78,7 @@ pub mod adapters {
         pub mod read;
     }
     pub mod harness_files;
+    pub(crate) mod skill_scope;
     pub mod opencode {
         pub mod connection;
         pub mod control;
@@ -85,6 +86,7 @@ pub mod adapters {
         pub mod interrupt;
         pub mod create;
         pub mod extension_edit;
+        mod skill_scope;
         pub mod extension_files;
         pub mod extension_set;
         pub mod extensions;
@@ -184,6 +186,7 @@ pub mod application {
     pub mod launcher_quota;
     pub mod account_names;
     pub mod account_use;
+    pub mod claude_usage_advice;
     pub mod limit_history;
     pub mod limit_resets;
     pub mod launcher_read;

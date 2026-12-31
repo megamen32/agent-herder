@@ -24,7 +24,7 @@ pub enum ReadFailure {
 }
 
 pub(super) fn safe_read(method: &str) -> bool {
-    matches!(method, "getSessionMessages" | "listSessions")
+    matches!(method, "getSessionMessages" | "listSessions" | "observeTurn")
 }
 
 impl State {

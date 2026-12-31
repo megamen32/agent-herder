@@ -1,6 +1,8 @@
 name: Shared rollout drill
 on:
   push:
+    branches: [main]
+    tags: ['**']
     paths:
       - 'deploy/shared-rollout/**'
       - '.github/workflows/shared-rollout.yml'

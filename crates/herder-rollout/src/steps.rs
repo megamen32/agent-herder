@@ -231,7 +231,12 @@ fn script(place: &Place, name: &str, args: &[String]) -> Res<Value> {
     let (_, out, err) = edge::output(edge::command("python3", &args).current_dir(place.sources()))?;
     match plan::answer(&out) {
         Value::Null => Err(format!("{name} gave no answer: {}", err.trim())),
-        said => Ok(said),
+        said => {
+            if let Some(warning) = said["build_lease_warning"].as_str() {
+                say(&format!("warning: {warning}"));
+            }
+            Ok(said)
+        }
     }
 }
 

@@ -240,9 +240,10 @@ fn hand_written_items_fold() {
     assert!(channel.goals.is_empty(), "not a's own goal");
 }
 
-/// Done is a claim: whoever filed the item knows how to check it.
+/// The closing letter is a notice: id, the result with the PR, and the one way
+/// back. It assigns no checking task.
 #[test]
-fn an_item_closed_by_another_agent_goes_back_to_its_author_for_a_check() {
+fn an_item_closed_by_another_agent_tells_its_author_with_no_task() {
     let mut item = filed("chat", "admin is broken", None);
     item.goal.check = Some("the page opens".into());
     let (file, _) = after(TEAM, item);
@@ -252,7 +253,7 @@ fn an_item_closed_by_another_agent_goes_back_to_its_author_for_a_check() {
     let channel = fold(&file);
     let letter = channel.posts.last().unwrap();
     assert_eq!((letter.from.as_str(), letter.to.as_slice()), ("dot", ["chat".to_owned()].as_slice()));
-    for part in ["PR 1", "the page opens", "\"state\":\"open\"", "\"assignee\":\"dot\""] {
+    for part in ["PR 1", "the page opens", "check it yourself", "\"state\":\"open\"", "\"assignee\":\"dot\""] {
         assert!(letter.text.contains(part), "lacks {part}: {}", letter.text);
     }
     let (_, again) = after(&file, done("dot", &id));
