@@ -243,9 +243,7 @@ fn clears_only_legacy_denies_at_the_observed_paths() {
         "[[skills.config]]\npath = '/trial/path-a/SKILL.md'\nenabled = false\n\n",
         "[[skills.config]]\npath = '/trial/path-b/SKILL.md'\nenabled = false\n",
     );
-    let next = edit_skill_config(text, &["one".into()], &["/trial/path-a/SKILL.md"], true)
-        .unwrap()
-        .unwrap();
+    let next = edit_skill_config(text, &["one".into()], &["/trial/path-a/SKILL.md"], true).unwrap().unwrap();
     assert!(!next.contains("path-a"));
     assert!(next.contains("path-b"));
 }

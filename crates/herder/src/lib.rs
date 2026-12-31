@@ -90,6 +90,7 @@ pub mod adapters {
         pub mod extension_files;
         pub mod extension_set;
         pub mod extensions;
+        pub(crate) mod memory_brief;
         pub mod read;
         mod recovery_quota;
         pub mod start_retry;
