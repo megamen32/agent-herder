@@ -106,8 +106,9 @@ pub fn standing(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
     if !task.goal.state.open() || super::tree::cancelled(channel, task) {
         return Standing::Closed;
     }
-    if super::pull_wait::current(task).is_some() {
+    if super::pull_wait::current(task).is_some() || super::delivery_review::pending(task) {
         return Standing::Pull;
+    }
     if task.goal.state == GoalState::Blocked {
         return Standing::Waits;
     }
@@ -207,7 +208,9 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
     let mut asked = Vec::new();
     for (key, task) in &channel.tasks {
         if task.goal.state == GoalState::Blocked {
-            letters.extend(super::blocked::letter(channel, topic, task, clock.now_ms));
+            if super::pull_wait::current(task).is_none() {
+                letters.extend(super::blocked::letter(channel, topic, task, clock.now_ms));
+            }
             continue;
         }
         if super::remind::come(task, clock.now_ms) && !super::tree::cancelled(channel, task) {

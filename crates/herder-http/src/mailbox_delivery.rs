@@ -175,6 +175,9 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         })
     });
     let edges = crate::mailbox_first::edges(owners.clone());
+    let review_edges = edges.clone();
+    let review_words: herder::application::coordination::pull_reconcile::ReviewWords =
+        Arc::new(move |prompt| Box::pin(crate::mailbox_first::review_delivery(prompt, review_edges.clone())));
     let trial = experiment::production(owners.clone(), read.clone());
     let deliver = move |args: Value| {
         let owners = owners.clone();
@@ -202,7 +205,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
             if round.is_multiple_of(8) && pulls.is_empty() {
                 let items = waker.scan.pull_items();
                 if !items.is_empty() {
-                    pulls.spawn(herder::application::coordination::pull_reconcile::round(store.clone(), items));
+                    pulls.spawn(herder::application::coordination::pull_reconcile::round(store.clone(), items, review_words.clone()));
                 }
             }
             let tick = tokio::time::sleep(WAKE_TICK);

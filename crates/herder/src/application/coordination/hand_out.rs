@@ -219,7 +219,9 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let mut planning = false;
     let mut busy = 0;
     let mut free = Vec::new();
+    let mut delivery = super::delivery_queue::Queue::default();
     for (key, task) in &channel.tasks {
+        if task.pull_wait.is_some() && !super::channel::tree::cancelled(channel, task) { delivery.count(task); }
         match standing(channel, task, now_ms) {
             Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
             Standing::Held | Standing::Asked if is_busy(&task) && !slots.only_waits(topic, task) => busy += 1,
@@ -229,7 +231,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         }
     }
     let (chains, gains) = (chains(channel), gains(channel));
-    free.sort_by_cached_key(|(key, task, _)| (!task.urgent, gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
+    free.retain(|(_, task, planner)| !delivery.holds(task, *planner));
+    free.sort_by_cached_key(|(key, task, _)| (!task.urgent, !super::delivery_queue::clears(task), gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let members_free = slots.members_free();
     let mut start = |(_, task, planner): (&String, &Task, bool), full: bool| {
         if planner && planning { return None; }
@@ -307,6 +310,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
         Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and a branch whose name contains `{}` for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.", task.id)),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
         Some(PR_PART.into()),
+        super::channel::delivery_review::worker_instruction(task),
         Some(ANSWER_PART.into()),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n")

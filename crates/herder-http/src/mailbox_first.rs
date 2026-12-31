@@ -42,6 +42,14 @@ pub struct Edges {
     pub recall: Arc<dyn Fn(String, String) -> BoxFuture<'static, Option<Value>> + Send + Sync>,
 }
 
+/// Exactly one turn on a configured free mailbox judge, with no paid fallback.
+pub async fn review_delivery(text: String, edges: Edges) -> Option<String> {
+    let first = tokio::task::spawn_blocking(first_answer::load).await.ok()??;
+    let judge = letter_judge::judges(&first.models).into_iter().next()?;
+    ask_any(&[judge], Duration::from_secs(first.timeout_seconds.min(30)), &text, &edges)
+        .await.1.ok()
+}
+
 /// Whether nobody needs to be woken any more: every question has an answer by
 /// the settings, or the session has finished and another one has the letters.
 pub async fn answered(store: ChannelStore, due: TopicWake, edges: Edges) -> bool {

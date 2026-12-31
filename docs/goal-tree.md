@@ -89,3 +89,41 @@ The end goal of herder, in the owner's words: one main coordinator that looks af
 
 - «Веди план через пастуха»: open the project's tree, or create it from the owner's words, and lead it.
 - «Работай через пастуха»: file items for one small goal, under the direction they serve if there is a tree. Said to the lead of a tree without a small goal, it means the plan.
+
+## Written, merged, live, proved
+
+The worker still returns its PR once pushed. The existing mailbox PR reader is
+the only watcher: an open PR is **written**, a GitHub merge is **merged**, and a
+merge contained in the running build is **live**. None of these substitutes for
+an owner item's **proved** check. For Herder the running executable supplies
+the release identity; for Universal UserIO the server reads the OCI revision of
+the running UserIO MCP container. Other Docker services can be configured by
+the operator with \`AGENT_HERDER_DELIVERY_CONTAINERS\` (JSON object mapping
+\`owner/repo\` to an exact local container name). The reader requires a running
+container and a full revision, not an installed image, release tag alone for
+containers, or a commit at the tip of a branch. Unsupported or unavailable
+readings never promote a deployment to live.
+
+An owner item reports \`Live check passed on <revision>: <observed result>\`
+on the owner's actual path. Herder reads the running revision again before
+closing. For work with no deployment, report \`No rollout: <reason>\` and
+\`Check passed on delivered path: <observed result>\`. A service outside the
+two defaults can use \`Rollout required: <path>\` in its PR report. If the project
+has no rollout reader, merge is displayed as merge, not live. An item without a
+successful owner acceptance stays open; a worker does not hold a slot simply
+while waiting for checks, merge, or rollout.
+
+Only an item carrying the owner's words gets a scope comparison, using one
+turn of the configured free mailbox judge. The review compares the report to
+the words, not just the check. It records covered and missing parts. Missing
+work becomes a follow-up leaf in the same direction, and the original waits
+for it. If the judge is unavailable the board says that scope was not verified;
+it does not retry an uncertain send or waive the live acceptance check.
+
+At eight distinct written PRs awaiting checks, merge, repair or rollout in a
+topic, the hand-out prefers PR repair and live acceptance over starting more
+ordinary work. The queue names the project-local reason; urgent items and
+the project planner can still start. There is no separate polling loop or
+cross-project stop. Existing waits with explicit \`until\` still start work only
+after their dependency, and the brief backfill reads recent old hand-out
+reports without reinterpreting years of archived closure notes.

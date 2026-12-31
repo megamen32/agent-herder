@@ -62,6 +62,8 @@ pub struct TaskLine {
     pub due: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pull_wait: Option<super::pull_wait::PullWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delivery_review: Option<super::delivery_review::Review>,
     /// The items to close first; an empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<String>>,
@@ -144,6 +146,8 @@ pub struct Task {
     pub(crate) pull_wait: Option<super::pull_wait::PullWait>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deferred_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) delivery_review: Option<super::delivery_review::Review>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
     /// A condition in words; its branch's planner looks at it again.
@@ -268,7 +272,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let deferred_by = super::deferred::author(current, &line, due.as_deref(), until.as_deref());
     let pull_wait = line.pull_wait.clone().or_else(|| {
         let t = current?;
-        (line.goal.state.is_none_or(|s| s == t.goal.state) && line.until.is_none())
+        (line.goal.state.is_none_or(|s| s == t.goal.state) && line.until.is_none()
+            || t.pull_wait.as_ref().is_some_and(super::pull_wait::kept_during_work) && asked != Some(GoalState::Cancelled))
             .then(|| t.pull_wait.clone()).flatten()
     });
     let goal = match current {
@@ -332,6 +337,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         tries,
         deferred_by,
         pull_wait,
+        delivery_review: line.delivery_review.or_else(|| current.and_then(|t| t.delivery_review.clone())),
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
@@ -523,6 +529,7 @@ pub fn decide_task(
     if current.is_some() && lacks_proof(current, &line) {
         return Err("proof_required_in_note");
     }
+    super::delivery_review::gate(channel, current, &mut line)?;
     let from = line.goal.from.clone();
     let mut next = next_task(current, line.clone()).ok_or("task_not_found")?;
     // A closed item that is filed again is as new.
@@ -554,10 +561,10 @@ pub fn decide_task(
         .clone()
         .filter(|to| ordinary && !blocked && *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
-        .filter(|_| next.goal.state != GoalState::Blocked && (
+        .filter(|_| {
             line.goal.via.as_deref() == Some("pull-repair")
                 || !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After | Standing::Pull)
-        ))
+        })
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));
     let closed = known.is_some() && next.goal.state == GoalState::Done && next.goal.from != from;
     // Whoever builds on it will see whether it holds; the author hears of the

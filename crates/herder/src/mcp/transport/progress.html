@@ -162,7 +162,7 @@ function view(tasks, waiting, running, failed, now, project) {
     if (project && t.topic !== project) continue;
     if (t.standing === "closed") continue;
     if (t.answered?.text && now - Date.parse(t.at) < 864e5) out.answered.push({ ...row(t), question: t.answered.text, options: arr(t.answered.options), answer: t.answered.answer, known: true });
-    if (t.pullWait && !t.needsOwner) { out.queue.push({ ...row(t), why: statusOf(t), pr: t.pullWait.url }); continue; }
+    if ((t.pullWait || reviewingDelivery(t)) && !t.needsOwner) { out.queue.push({ ...row(t), why: statusOf(t), pr: t.pullWait?.url }); continue; }
     if (t.state === "blocked" && t.blockedHandler) {
       const item = { ...row(t), note: "", plain: true };
       if (t.blockedHandler.kind === "owner" && t.question?.text) out.asks.push({ ...item, question: t.question.text, options: arr(t.question.options) });
@@ -179,14 +179,14 @@ function view(tasks, waiting, running, failed, now, project) {
       const fresh = now - Date.parse(t.at) < 5 * 60000;
       const [step, said, warn] = ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
         : following ? [2, "", false] : fresh ? [0, "", false] : [2, "запуск не найден, похоже, оборвался", true];
-      out.work.push({ ...row(t), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
+      out.work.push({ ...row(t), step, said, warn, model: ask?.model || "", pr: ask?.pr || t.delivery?.url || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
     } else if (t.needsOwner && t.question?.text) out.asks.push({ ...row(t), question: t.question.text, options: arr(t.question.options) });
     else if (t.needsOwner) out.stuck.push({ ...row(t), why: "разбирает координатор проекта" });
     else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
     else if (t.state === "open") {
       const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
       const why = t.standing === "later" ? later(t) : before.length ? "после: " + before.join(", ")
-        : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assignee || "исполнителя"));
+        : deliveryOf(t) || reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assignee || "исполнителя"));
       out.queue.push({ ...row(t), why });
     }
   }
@@ -203,9 +203,30 @@ const NEED = { owner: "ждёт вас", decide: "решается следую�
 const deferred = t => !t.deferredBy ? "" : " · отложил " + ({ owner: "владелец", herder: "пастух" }[t.deferredBy] || "агент " + t.deferredBy);
 const later = t => (dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено") + deferred(t);
 const PULL_STATUS = { unknown: "ждёт сведений о PR", checks: "ждёт проверок PR", review: "ждёт готовности PR к слиянию", merge: "ждёт слияния PR", rollout: "ждёт выкладки PR" };
+const DELIVERY_STATUS = {
+  unknown: "написано", checks: "написано", review: "написано", merge: "написано",
+  repair: "написано · PR нужно исправить", rollout: "слито",
+  live: "выложено · нужна проверка на рабочем пути",
+  verify: "выложено · сверяем рабочую версию",
+  acceptance: "слито · нужна проверка результата",
+  merged: "слито · выкладка не требуется или не настроена",
+  proved: "проверено на рабочем пути",
+};
+const reviewingDelivery = t => t.standing === "pull" && ["queued", "asked", "recorded"].includes(t.deliveryReview?.status);
+const deliveryOf = t => {
+  const d = t.delivery;
+  if (!d) return "";
+  if (d.noRollout && ["merged", "proved"].includes(d.stage)) return (d.stage === "proved" ? "проверено" : "слито") + " · без выкладки";
+  if (d.stage === "live" && t.state === "done") return "выложено";
+  return DELIVERY_STATUS[d.stage] || "";
+};
 const isPull = status => Object.values(PULL_STATUS).includes(status);
 function statusOf(t) {
-  if (t.pullWait && !t.needsOwner) return (PULL_STATUS[t.pullWait.stage] || PULL_STATUS.unknown) + deferred(t);
+  if (reviewingDelivery(t)) return [deliveryOf(t), "сверяем с просьбой владельца"].filter(Boolean).join(" · ");
+  if (t.pullWait && !t.needsOwner) {
+    const stage = t.pullWait.stage;
+    return [deliveryOf(t), PULL_STATUS[stage] || (!deliveryOf(t) ? PULL_STATUS.unknown : "")].filter(Boolean).join(" · ") + deferred(t);
+  }
   if (t.blockedHandler) return t.blockedHandler.kind === "owner" ? "ждёт вас" : "застряло";
   if (t.need === "later") return later(t);
   if (t.need) return t.state === "cancelled" ? "остановлено" : NEED[t.need] || NEED.moving;
@@ -213,11 +234,12 @@ function statusOf(t) {
   if (t.state === "blocked") return "застряло";
   if (t.state === "done") return "готово";
   if (t.standing === "later") return later(t);
+  if (t.deliveryJam) return "ждёт разгрузки очереди PR";
   return t.state === "active" ? "в работе" : "в очереди";
 }
 /* Сначала ждёт владельца, потом застрявшее, потом то, что движется, потом отложенное. */
 const RANK = { "ждёт вас": 0, "решается следующий шаг": 1, "застряло": 1, "движется": 2, "в работе": 2, "в очереди": 2 };
-const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") || isPull(status.split(" · ")[0]) ? 3 : 4;
+const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") || status.split(" · ").some(isPull) ? 3 : 4;
 function measureText(m) {
   if (!m || !["what", "start", "now", "target"].some(k => m[k])) return "";
   const part = k => String(m[k] || "").trim() || "?";
@@ -244,7 +266,7 @@ function gauge(m) {
   return { what: String(m.what || "").trim(), start: brief(m.start), now: brief(m.now), target: brief(m.target), at };
 }
 const KIND = { "ждёт вас": "ask", "застряло": "stuck", "решается следующий шаг": "think", "движется": "active", "в работе": "active", "готово": "done", "цель достигнута": "done" };
-const kindOf = status => KIND[status] || (isPull(status.split(" · ")[0]) ? "pull" : status.startsWith("отложено") || status === "остановлено" ? "later" : "open");
+const kindOf = status => KIND[status] || ((status.split(" · ").some(isPull) || status === "ждёт разгрузки очереди PR") ? "pull" : status.startsWith("отложено") || status === "остановлено" ? "later" : "open");
 const WORDS = { ask: "ждёт вас", stuck: "застряло", active: "в работе", open: "в очереди", later: "отложено", pull: "ждёт PR", done: "готово" };
 /* Дела под веткой на любой глубине; сами направления не дела. */
 const itemsOf = n => n.kids.flatMap(k => [...(k.limb ? [] : [k]), ...itemsOf(k)]);
@@ -285,7 +307,7 @@ function plan(tasks, project) {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
     return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: rankOf(status), branch: !!(t.level || t.need || kids.length),
-      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler && !t.pullWait ? blockedText(t) : firstLine(t.note), pr: t.pullWait?.url, kids };
+      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler && !t.pullWait ? blockedText(t) : [t.deliveryJam, !t.pullWait && deliveryOf(t), firstLine(t.note)].filter(Boolean).join(" · "), pr: t.pullWait?.url || t.delivery?.url, kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;

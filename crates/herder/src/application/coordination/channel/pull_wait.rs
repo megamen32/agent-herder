@@ -5,6 +5,7 @@ use super::{GoalLine, GoalState, Task, TaskLine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) const USERIO_REPO: &str = "https://github.com/megamen32/universal-userio/pull/";
 pub(crate) const HERDER_REPO: &str = "https://github.com/megamen32/agent-herder/pull/";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +17,12 @@ pub(crate) enum Stage {
     Review,
     Merge,
     Rollout,
+    Live,
+    Acceptance,
+    Verify,
+    Proved,
+    Merged,
+    Repair,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,17 +30,31 @@ pub(crate) struct PullWait {
     pub url: String,
     pub stage: Stage,
     /// Start a different item when the dependency is ready, not close it.
-    start: bool,
+    pub(super) start: bool,
     pub rollout: bool,
+    #[serde(default, rename = "noRollout")]
+    pub no_rollout: bool,
+    #[serde(
+        default,
+        rename = "liveRevision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub live_revision: Option<String>,
 }
 
 impl PullWait {
+    pub(crate) fn is_delivery(&self) -> bool {
+        !self.start
+    }
+
     fn new(url: String, start: bool, rollout: bool) -> Self {
         Self {
             url,
             start,
             rollout,
+            no_rollout: false,
             stage: Stage::Unknown,
+            live_revision: None,
         }
     }
 }
@@ -45,8 +66,83 @@ pub(crate) fn delivery(result: &str) -> Option<PullWait> {
         let url = crate::workflows::autopilot::pull_url(line)?;
         (url == line).then_some(url)
     })?;
-    let rollout = url.starts_with(HERDER_REPO);
-    Some(PullWait::new(url, false, rollout))
+    let rollout = requires_rollout(&url, result);
+    Some(PullWait {
+        no_rollout: super::delivery_review::no_rollout(result),
+        ..PullWait::new(url, false, rollout)
+    })
+}
+
+fn requires_rollout(url: &str, note: &str) -> bool {
+    !super::delivery_review::no_rollout(note)
+        && (url.starts_with(HERDER_REPO)
+            || url.starts_with(USERIO_REPO)
+            || note
+                .lines()
+                .any(|l| l.trim().starts_with("Rollout required:")))
+}
+
+pub(crate) fn kept_during_work(wait: &PullWait) -> bool {
+    matches!(
+        wait.stage,
+        Stage::Live | Stage::Acceptance | Stage::Repair | Stage::Proved
+    )
+}
+
+/// Local shorthand is recognized only for the two known backfills, and only
+/// if all named PRs are the same. Never infer a PR from a task description.
+pub(crate) fn reported(topic: &str, note: &str) -> Option<PullWait> {
+    if let Some(wait) = delivery(note) {
+        return Some(wait);
+    }
+    let repo = match topic {
+        "agent-herder" => Some(HERDER_REPO),
+        "universal-userio" => Some(USERIO_REPO),
+        _ => None,
+    };
+    let lower = note.to_ascii_lowercase();
+    let mut urls = note
+        .match_indices("https://github.com/")
+        .filter_map(|(i, _)| crate::workflows::autopilot::pull_url(&note[i..]))
+        .chain(lower.match_indices("pr ").filter_map(|(i, _)| {
+            let tail = lower.get(i + 3..)?.trim_start_matches('#');
+            let end = tail.bytes().take_while(u8::is_ascii_digit).count();
+            let n = tail.get(..end)?.parse::<u64>().ok()?;
+            (n > 0)
+                .then(|| format!("{}{n}", repo.unwrap_or_default()))
+                .filter(|_| repo.is_some())
+        }));
+    let url = urls.next()?;
+    urls.all(|other| other == url).then(|| {
+        let rollout = requires_rollout(&url, note);
+        PullWait::new(url, false, rollout)
+    })
+}
+
+/// The old hand-out used Done for a pushed PR. Pick up only recent handovers;
+/// never rescan the entire lifetime of the topic for old PRs.
+pub(crate) fn historical(topic: &str, task: &Task, now_ms: i64) -> Option<PullWait> {
+    if task.pull_wait.is_some()
+        || task.needs_owner
+        || !matches!(
+            task.goal.state,
+            GoalState::Done | GoalState::Open | GoalState::Blocked
+        )
+    {
+        return None;
+    }
+    let note = task.goal.note.as_deref()?;
+    if task.goal.state != GoalState::Done
+        && !note.starts_with("Waits, nothing to do until then:")
+        && !note.starts_with("Not finished by the strongest models")
+    {
+        return None;
+    }
+    let at = super::parse_due(task.goal.at.as_deref()?)?;
+    (0..=48 * 60 * 60 * 1000)
+        .contains(&(now_ms - at))
+        .then(|| reported(topic, note))
+        .flatten()
 }
 
 fn one_pull(text: &str) -> Option<String> {
@@ -89,10 +185,6 @@ fn dependency(until: &str) -> Option<PullWait> {
             .collect();
         (digits.parse::<u64>().ok()? > 0).then(|| format!("{HERDER_REPO}{digits}"))
     })?;
-    // Only this repository has an installed build we can verify here.
-    if rollout && !url.starts_with(HERDER_REPO) {
-        return None;
-    }
     Some(PullWait::new(url, true, rollout))
 }
 
@@ -121,13 +213,21 @@ pub(crate) fn draft_check(task: &Task, now_ms: i64) -> Option<PullWait> {
     })
 }
 
+pub(crate) fn repair_wait(task: &Task) -> Option<&PullWait> {
+    task.pull_wait.as_ref().filter(|w| w.stage == Stage::Repair)
+}
+
 pub(crate) fn current(task: &Task) -> Option<PullWait> {
     if !matches!(task.goal.state, GoalState::Open | GoalState::Blocked) || task.needs_owner {
         return None;
     }
     if let Some(wait) = &task.pull_wait {
         if crate::workflows::autopilot::pull_url(&wait.url).as_ref() == Some(&wait.url) {
-            return Some(wait.clone());
+            return (!matches!(
+                wait.stage,
+                Stage::Live | Stage::Acceptance | Stage::Proved | Stage::Merged | Stage::Repair
+            ))
+            .then(|| wait.clone());
         }
     }
     if let Some(until) = &task.until {
@@ -159,7 +259,7 @@ pub(crate) fn current(task: &Task) -> Option<PullWait> {
         return None;
     }
     let url = one_pull(note)?;
-    let rollout = url.starts_with(HERDER_REPO);
+    let rollout = requires_rollout(&url, note);
     Some(PullWait::new(url, start, rollout))
 }
 
@@ -202,7 +302,7 @@ pub(crate) fn reading(pull: &Value, rolled_out: bool, wait: &PullWait) -> Option
 /// task decision, with the original proof and the PR address intact.
 pub(crate) fn update(
     task: &Task,
-    wait: PullWait,
+    mut wait: PullWait,
     reading: Reading,
     recovery: Option<String>,
 ) -> Option<TaskLine> {
@@ -223,7 +323,7 @@ pub(crate) fn update(
             return None
         }
         Reading::Waiting(stage) => {
-            if task.goal.state == GoalState::Blocked {
+            if task.goal.state != GoalState::Open {
                 line.goal.state = Some(GoalState::Open);
                 line.goal.note = task.goal.note.clone();
                 line.tries = Some(task.tries);
@@ -233,25 +333,53 @@ pub(crate) fn update(
             return Some(line);
         }
         Reading::Merged => {
-            let proof = if wait.rollout {
-                "merged and installed"
-            } else {
-                "merged"
+            let proof = match wait.live_revision.as_deref() {
+                Some(sha) => format!("PR live on running revision {sha}"),
+                None if wait.rollout => "PR merged and installed".into(),
+                None if super::delivery_review::no_rollout(result) => {
+                    "PR merged (no rollout required)".into()
+                }
+                None => "PR merged (rollout not configured)".into(),
             };
-            line.goal.note = Some(format!("PR {proof}: {}\n{result}", wait.url));
-            line.goal.state = Some(if wait.start {
+            let owner = task.gain == Some(super::plan::Gain::Owner);
+            let accepted = super::delivery_review::proved(task, Some(&wait), result);
+            // Merge-only is not an implicit waiver for a runtime change.
+            let accept_now = accepted
+                && (!owner
+                    || wait.live_revision.is_some()
+                    || super::delivery_review::no_rollout(result));
+            line.goal.note = Some(format!("{proof}: {}\n{result}", wait.url));
+            line.goal.state = Some(if wait.start || !accept_now {
                 GoalState::Open
             } else {
                 GoalState::Done
             });
-            line.assignee = Some(if wait.start && task.size.is_none() {
+            line.assignee = Some(if (wait.start || !accept_now) && task.size.is_none() {
                 recovery.unwrap_or_default()
             } else {
                 String::new()
             });
+            if !wait.start {
+                wait.stage = if owner && accept_now {
+                    Stage::Proved
+                } else if wait.live_revision.is_some() {
+                    Stage::Live
+                } else if owner {
+                    Stage::Acceptance
+                } else {
+                    Stage::Merged
+                };
+                line.pull_wait = Some(wait);
+            }
         }
         Reading::Repair(reason) => {
             line.goal.via = Some("pull-repair".into());
+            if !wait.start {
+                line.pull_wait = Some(PullWait {
+                    stage: Stage::Repair,
+                    ..wait.clone()
+                });
+            }
             let action = if wait.start {
                 "Check and arrange repair of the dependency first; its rollout is still required before the original work."
             } else {

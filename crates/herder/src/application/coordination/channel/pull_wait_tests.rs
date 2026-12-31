@@ -23,7 +23,10 @@ fn detect_delivery_and_dependency_without_taking_over_other_conditions() {
             "the release with PR #42 is live on server-100".into(),
             Some((PR, true)),
         ),
-        ("https://github.com/a/b/pull/42 is deployed".into(), None),
+        (
+            "https://github.com/a/b/pull/42 is deployed".into(),
+            Some(("https://github.com/a/b/pull/42", true)),
+        ),
         (
             format!("{PR} merged and https://github.com/a/b/pull/2 merged"),
             None,
@@ -213,4 +216,56 @@ fn the_draft_compile_wait_is_display_only_while_the_workflow_owns_it() {
     assert_eq!(draft_check(t, NOW).unwrap().stage, Stage::Checks);
     assert!(draft_check(t, NOW + 14 * 86_400_000).is_none());
     assert!(current(t).is_none());
+}
+
+#[test]
+fn december_replay_keeps_pushed_items_written_and_the_harness_change_unproved() {
+    // PR observations saved from GitHub on 31.12, joined to shared-list item IDs
+    // and their old states. Recreate only the evidence needed by the reducer.
+    let rows: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/delivery-20261230-31.json"
+    ))
+    .unwrap();
+    let mut counts = [0, 0];
+    for row in rows {
+        let topic = row["topic"].as_str().unwrap();
+        let id = row["id"].as_str().unwrap();
+        let url = row["url"].as_str().unwrap();
+        let c = fold(
+            &json!({"type":"task","id":id,"from":"coordinator","text":"historical handover",
+            "state":row["old_state"],"note": if row["old_state"] == "open" {
+                format!("Waits, nothing to do until then: PR #{}", row["number"])
+            } else {
+                format!("Worker report.\n{url}")
+            },"at":AT})
+            .to_string(),
+        );
+        let task = &c.tasks[id];
+        let wait = historical(topic, task, super::super::parse_due(AT).unwrap()).unwrap();
+        assert_eq!(wait.url, url);
+        let facts = json!({"state":row["state"],"draft":row["isDraft"],"mergeState":row["mergeStateStatus"],
+            "conflict":row["mergeStateStatus"] == "DIRTY","checks":{"failed":[],"pending":[],"passed":1}});
+        let reading = reading(&facts, false, &wait).unwrap();
+        let edit = update(task, wait, reading, None).unwrap();
+        let t = super::super::task::next_task(Some(task), edit).unwrap();
+        assert_eq!(t.goal.state, GoalState::Open, "{id}");
+        assert!(
+            t.pull_wait.as_ref().unwrap().live_revision.is_none(),
+            "{id}"
+        );
+        counts[usize::from(topic == "universal-userio")] += 1;
+    }
+    assert_eq!(counts, [40, 2]);
+
+    // #2100 still had 189 guard exceptions. Even the stronger counterfactual
+    // (merged and running) cannot close this owner item with just that report.
+    let c = fold(
+        r#"{"type":"task","id":"harness","from":"coord","gain":"owner","text":"Owner 31.12: «У нас что, до сих пор они все не идут через один интерфейс?»","note":"Guard exceptions reduced from 223 to 189."}"#,
+    );
+    let task = &c.tasks["harness"];
+    let mut wait = delivery("https://github.com/megamen32/agent-herder/pull/2100").unwrap();
+    wait.live_revision = Some("a".repeat(40));
+    let live = update(task, wait, Reading::Merged, None).unwrap();
+    assert_eq!(live.goal.state, Some(GoalState::Open));
+    assert_eq!(live.pull_wait.unwrap().stage, Stage::Live);
 }

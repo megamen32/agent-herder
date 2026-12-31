@@ -66,7 +66,7 @@ impl Scan {
             if remind_due(store, &path, &topic, &channel, now_ms)? {
                 channel = store.read(&path)?;
             }
-            self.pulls.insert(topic.clone(), super::pull_reconcile::candidates(&topic, &path, &channel));
+            self.pulls.insert(topic.clone(), super::pull_reconcile::candidates(&topic, &path, &channel, now_ms));
             self.work.insert(topic.clone(), Work::of(&topic, &channel));
             self.taught.insert(topic.clone(), taught(&channel));
             self.seen.insert(topic.clone(), stamp);

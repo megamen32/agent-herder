@@ -1,20 +1,19 @@
-//! One pass of the mailbox owner's PR reconciliation. Read GitHub outside
-//! the topic locks, then compare the item and apply the decision atomically.
+//! The existing mailbox pass reconciles delivery. All network/model reads
+//! run outside the topic lock; a compare-and-set applies each observation.
 
 use super::channel::{
     decide_task,
-    pull_wait::{self, PullWait, Reading, HERDER_REPO},
-    recovery_recipient, standing, task_key, Channel, Clock, Outcome, Standing, Task,
+    delivery_review::{self, Review},
+    pull_wait::{self, PullWait, Reading},
+    recovery_recipient, task_key, Channel, Clock, GoalLine, Outcome, Task, TaskLine,
 };
-use super::channel_store::ChannelStore;
-use futures_util::{stream, StreamExt};
+use super::{channel_store::ChannelStore, delivery_revision as revision, mailbox::Context};
+use futures_util::{future::BoxFuture, stream, StreamExt};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
 };
 
 #[derive(Clone)]
@@ -22,132 +21,153 @@ pub struct Item {
     topic: String,
     path: PathBuf,
     task: Task,
-    wait: PullWait,
+    wait: Option<PullWait>,
 }
 
-pub(super) fn candidates(topic: &str, path: &Path, channel: &Channel) -> Vec<Item> {
+pub type ReviewWords =
+    std::sync::Arc<dyn Fn(String) -> BoxFuture<'static, Option<String>> + Send + Sync>;
+
+pub(super) fn candidates(topic: &str, path: &Path, channel: &Channel, now_ms: i64) -> Vec<Item> {
     channel
         .tasks
         .values()
         .filter(|task| !super::channel::tree::cancelled(channel, task))
         .filter_map(|task| {
+            let wait = if delivery_review::pending(task) && task.goal.state.open() {
+                None
+            } else {
+                Some(
+                    pull_wait::current(task)
+                        .or_else(|| {
+                            (task.goal.state == super::channel::GoalState::Open
+                                && !task.needs_owner)
+                                .then(|| pull_wait::repair_wait(task).cloned())
+                                .flatten()
+                        })
+                        .or_else(|| pull_wait::historical(topic, task, now_ms))?,
+                )
+            };
             Some(Item {
                 topic: topic.into(),
                 path: path.into(),
                 task: task.clone(),
-                wait: pull_wait::current(task)?,
+                wait,
             })
         })
         .collect()
 }
 
-fn sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|c| c.is_ascii_hexdigit())
-}
-
-fn compare_path(version: &str, merged: &str) -> Option<String> {
-    let installed = match version.strip_prefix("dev-") {
-        Some(head) if sha(head) => head,
-        _ if version.strip_prefix('v').is_some_and(|tag| {
-            let parts: Vec<_> = tag.split('.').collect();
-            parts.len() == 3
-                && parts
-                    .iter()
-                    .all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-        }) =>
-        {
-            version
-        }
-        _ => return None,
-    };
-    sha(merged).then(|| format!("repos/megamen32/agent-herder/compare/{merged}...{installed}"))
-}
-
-async fn installed(pull: &Value, version: &str) -> bool {
-    let Some(path) = pull["mergeCommit"]
-        .as_str()
-        .and_then(|oid| compare_path(version, oid))
-    else {
-        return false;
-    };
-    let output = tokio::process::Command::new("gh")
-        .args(["api", "--hostname", "github.com", &path, "--jq", ".status"])
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(Duration::from_secs(10), output).await {
-        Ok(Ok(reply)) if reply.status.success() => matches!(
-            String::from_utf8_lossy(&reply.stdout).trim(),
-            "ahead" | "identical"
-        ),
-        _ => false,
-    }
-}
-
 fn requests(items: &[Item]) -> BTreeMap<String, bool> {
     let mut requests = BTreeMap::new();
-    for item in items {
+    for wait in items.iter().filter_map(|item| item.wait.as_ref()) {
         requests
-            .entry(item.wait.url.clone())
-            .and_modify(|rollout| *rollout |= item.wait.rollout)
-            .or_insert(item.wait.rollout);
+            .entry(wait.url.clone())
+            .and_modify(|rollout| *rollout |= wait.rollout)
+            .or_insert(wait.rollout);
     }
     requests
 }
 
-async fn observe(url: String, rollout: bool, version: &str) -> (String, Option<(Value, bool)>) {
+async fn observe(
+    url: String,
+    rollout: bool,
+    running: &BTreeMap<String, String>,
+) -> (String, Option<(Value, Option<String>)>) {
     let fact = crate::workflows::autopilot::pull(&url, Path::new("gh"))
         .await
         .ok();
-    let live = match &fact {
-        Some(pull) if rollout && url.starts_with(HERDER_REPO) && pull["state"] == "MERGED" => {
-            installed(pull, version).await
-        }
-        _ => false,
-    };
-    (url, fact.map(|p| (p, live)))
+    let mut revision = None;
+    if let Some(pull) = &fact
+        && rollout
+        && pull["state"] == "MERGED"
+        && let Some(repo) = revision::repo(&url)
+        && let Some(live) = running.get(repo)
+        && let Some(merged) = pull["mergeCommit"].as_str()
+        && revision::installed(repo, merged, live).await
+    {
+        revision = Some(live.strip_prefix("dev-").unwrap_or(live).to_owned());
+    }
+    (url, fact.map(|p| (p, revision)))
 }
 
-fn apply(store: &ChannelStore, item: &Item, reading: Reading, clock: &Clock<'_>) -> io::Result<()> {
+fn edit(
+    store: &ChannelStore,
+    item: &Item,
+    decide: impl Fn(&Channel, &Task, &Clock<'_>) -> Option<TaskLine>,
+) -> io::Result<Option<Task>> {
+    let ctx = Context::now("delivery".into())?;
+    let clock = Clock {
+        now_ms: ctx.now_ms,
+        at: &ctx.at,
+        new_id: &ctx.new_id,
+    };
     store.transact(&item.path, |channel| {
-        let current = channel.tasks.get(&task_key(&item.task.id));
-        let line = current
-            .filter(|task| {
-                **task == item.task && standing(channel, task, clock.now_ms) == Standing::Pull
+        let changed = channel
+            .tasks
+            .get(&task_key(&item.task.id))
+            .filter(|task| **task == item.task && !super::channel::tree::cancelled(channel, task))
+            .and_then(|task| decide(channel, task, &clock))
+            .and_then(|mut line| {
+                line.goal.at = Some(ctx.at.clone());
+                decide_task(channel, &item.topic, line, &clock).ok()
             })
-            .and_then(|task| {
-                let recovery = (task.size.is_none() || item.task.until.is_some())
-                    .then(|| recovery_recipient(channel, &item.topic, task, clock.now_ms));
-                let edit = pull_wait::update(task, item.wait.clone(), reading, recovery)?;
-                decide_task(channel, &item.topic, edit, clock).ok()?.line
-            });
-        Outcome { result: (), line }
+            .filter(|edit| edit.line.is_some());
+        Outcome {
+            result: changed.as_ref().map(|edit| edit.task.clone()),
+            line: changed.and_then(|edit| edit.line),
+        }
     })
 }
 
-/// Invoke on the regular mailbox tick and at owner start; don't delay mail
-/// delivery while GitHub is slow. Reads are deduplicated across items.
-pub async fn round(store: ChannelStore, items: Vec<Item>) -> io::Result<()> {
-    if items.is_empty() {
+async fn pull_round(store: ChannelStore, items: Vec<Item>) -> io::Result<()> {
+    let requests = requests(&items);
+    if requests.is_empty() {
         return Ok(());
     }
-    let readings: BTreeMap<_, _> = stream::iter(requests(&items))
-        .map(|(url, rollout)| observe(url, rollout, crate::VERSION))
+    let containers: BTreeMap<String, String> = std::env::var("AGENT_HERDER_DELIVERY_CONTAINERS")
+        .ok()
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let repos: BTreeSet<_> = requests
+        .iter()
+        .filter(|(_, rollout)| **rollout)
+        .filter_map(|(url, _)| revision::repo(url).map(str::to_owned))
+        .collect();
+    let running: BTreeMap<_, _> = stream::iter(repos)
+        .map(|repo| {
+            let containers = &containers;
+            async move {
+                revision::revision(&repo, containers, crate::VERSION)
+                    .await
+                    .map(|live| (repo, live))
+            }
+        })
+        .buffer_unordered(8)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+
+    let readings: BTreeMap<_, _> = stream::iter(requests)
+        .map(|(url, rollout)| observe(url, rollout, &running))
         .buffer_unordered(8)
         .collect()
         .await;
     tokio::task::spawn_blocking(move || {
-        let ctx = super::mailbox::Context::now("pull-wait".into())?;
-        for (i, item) in items.iter().enumerate() {
-            let Some(Some((pull, live))) = readings.get(&item.wait.url) else { continue };
-            let Some(reading) = pull_wait::reading(pull, *live, &item.wait) else { continue };
-            if matches!(reading, Reading::Waiting(stage) if item.task.pull_wait.as_ref() == Some(&item.wait) && stage == item.wait.stage) {
+        for item in &items {
+            let Some(wait) = &item.wait else { continue };
+            let Some(Some((pull, live))) = readings.get(&wait.url) else { continue };
+            let Some(reading) = pull_wait::reading(pull, live.is_some(), wait) else { continue };
+            if matches!(reading, Reading::Waiting(stage) if item.task.pull_wait.as_ref() == Some(wait) && stage == wait.stage)
+                || matches!(reading, Reading::Repair(_)) && wait.stage == pull_wait::Stage::Repair {
                 continue;
             }
-            let id = format!("{}-{i}", ctx.new_id);
-            let clock = Clock { now_ms: ctx.now_ms, at: &ctx.at, new_id: &id };
-            if let Err(error) = apply(&store, item, reading, &clock) {
+            if let Err(error) = edit(&store, item, |channel, task, clock| {
+                let recovery = (task.size.is_none() || item.task.until.is_some())
+                    .then(|| recovery_recipient(channel, &item.topic, task, clock.now_ms));
+                let mut wait = wait.clone();
+                wait.live_revision = live.clone();
+                pull_wait::update(task, wait, reading, recovery)
+            }) {
                 crate::qlog!("PR wait: could not settle {}/{}: {error}", item.topic, item.task.id);
             }
         }
@@ -159,31 +179,134 @@ pub async fn round(store: ChannelStore, items: Vec<Item>) -> io::Result<()> {
     }).await.map_err(io::Error::other)?
 }
 
+async fn review_state(store: ChannelStore, item: Item, state: Review) -> io::Result<Option<Task>> {
+    tokio::task::spawn_blocking(move || {
+        edit(&store, &item, |_, task, _| {
+            Some(TaskLine {
+                id: task.id.clone(),
+                delivery_review: Some(state.clone()),
+                goal: GoalLine {
+                    from: "herder".into(),
+                    ..GoalLine::default()
+                },
+                ..TaskLine::default()
+            })
+        })
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+async fn review_one(store: ChannelStore, mut item: Item, ask: ReviewWords) -> io::Result<()> {
+    let review = match item.task.delivery_review.clone() {
+        Some(Review::Recorded { verdict }) => return finish_review(store, item, *verdict).await,
+        Some(Review::Queued) => {
+            let Some(task) = review_state(store.clone(), item.clone(), Review::Asked).await? else {
+                return Ok(());
+            };
+            item.task = task;
+            match delivery_review::prompt(&item.task) {
+                Some(prompt) => ask(prompt)
+                    .await
+                    .map_or(Review::Unavailable, |text| delivery_review::read(&text)),
+                None => Review::Unavailable,
+            }
+        }
+        // A previous owner may have delivered the question before stopping.
+        // Never send it again for this report when there is no receipt.
+        _ => Review::Unavailable,
+    };
+    let recorded = Review::Recorded {
+        verdict: Box::new(review.clone()),
+    };
+    let Some(task) = review_state(store.clone(), item.clone(), recorded).await? else {
+        return Ok(());
+    };
+    item.task = task;
+    // The verdict is durable before filing a gap. A damaged/truncated second
+    // append does not lose the missing requirement or repeat the model turn.
+    finish_review(store, item, review).await
+}
+
+async fn finish_review(store: ChannelStore, item: Item, review: Review) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let ctx = Context::now("delivery-review".into())?;
+        let clock = Clock {
+            now_ms: ctx.now_ms,
+            at: &ctx.at,
+            new_id: &ctx.new_id,
+        };
+        store.transact(&item.path, |channel| {
+            let change = (|| {
+                let task = channel.tasks.get(&task_key(&item.task.id))?;
+                if !delivery_review::pending(task)
+                    || !task.goal.state.open()
+                    || super::channel::tree::cancelled(channel, task)
+                    || *task != item.task
+                {
+                    return None;
+                }
+                let (mut line, child) = delivery_review::resolved(task, review.clone());
+                line.goal.at = Some(ctx.at.clone());
+                let parent = decide_task(channel, &item.topic, line, &clock).ok()?.line?;
+                let child = match child.filter(|c| !channel.tasks.contains_key(&task_key(&c.id))) {
+                    Some(mut child) => {
+                        child.goal.at = Some(ctx.at.clone());
+                        let id = format!("{}-gap", clock.new_id);
+                        decide_task(
+                            channel,
+                            &item.topic,
+                            child,
+                            &Clock {
+                                new_id: &id,
+                                ..clock
+                            },
+                        )
+                        .ok()?
+                        .line
+                    }
+                    None => None,
+                };
+                Some(
+                    child
+                        .into_iter()
+                        .chain([parent])
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            })();
+            Outcome {
+                result: (),
+                line: change,
+            }
+        })
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+pub async fn round(store: ChannelStore, items: Vec<Item>, ask: ReviewWords) -> io::Result<()> {
+    let (pulls, reviews): (Vec<_>, Vec<_>) =
+        items.into_iter().partition(|item| item.wait.is_some());
+    let review = async {
+        stream::iter(reviews.into_iter().take(2))
+            .map(|item| review_one(store.clone(), item, ask.clone()))
+            .buffer_unordered(2)
+            .for_each(|result| async {
+                if let Err(error) = result {
+                    crate::qlog!("Delivery review: {error}");
+                }
+            })
+            .await;
+    };
+    let (pull, ()) = tokio::join!(pull_round(store.clone(), pulls), review);
+    pull
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::channel::fold;
     use super::*;
-    use crate::application::coordination::channel::fold;
-
-    #[test]
-    fn rollout_compares_the_merge_to_the_running_release_not_to_main() {
-        let merged = "a".repeat(40);
-        let installed = "b".repeat(40);
-        for (version, valid) in [
-            (format!("dev-{installed}"), true),
-            ("v1.2.3".into(), true),
-            ("0.1.0".into(), false),
-            ("dev-abc".into(), false),
-            ("v1.2.3/other".into(), false),
-        ] {
-            let expected = version.strip_prefix("dev-").unwrap_or(&version);
-            assert_eq!(
-                compare_path(&version, &merged),
-                valid
-                    .then(|| format!("repos/megamen32/agent-herder/compare/{merged}...{expected}"))
-            );
-        }
-        assert!(!sha("invalid"));
-    }
 
     #[test]
     fn one_github_read_for_every_named_pr_even_across_topics() {
@@ -198,12 +321,12 @@ mod tests {
                 topic: t.id.clone(),
                 path: PathBuf::new(),
                 task: t.clone(),
-                wait: pull_wait::current(t).unwrap(),
+                wait: pull_wait::current(t),
             })
             .collect();
         assert_eq!(
             requests(&items),
-            BTreeMap::from([(format!("{HERDER_REPO}42"), true)])
+            BTreeMap::from([(format!("{}42", pull_wait::HERDER_REPO), true)])
         );
     }
 }

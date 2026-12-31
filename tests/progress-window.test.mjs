@@ -271,3 +271,23 @@ test("a finished PR awaiting merge is not stuck; deferral names its author, not 
     assert.equal(tree.statusOf(off), `отложено до 06.01.2027 · отложил ${label}`);
   }
 });
+
+test("delivery labels separate the written backlog, merged PRs and live acceptance", () => {
+  const snapshot = JSON.parse(readFileSync(new URL("../crates/herder/tests/fixtures/delivery-20261230-31.json", import.meta.url), "utf8"));
+  const old = snapshot.map(row => {
+    const delivery = { url: row.url, stage: row.mergeStateStatus === "DIRTY" ? "repair" : "merge" };
+    return task(row.id, { topic: row.topic, size: "S", delivery, ...(delivery.stage === "merge" ? { pullWait: delivery } : {}) });
+  });
+  const pr = "https://github.com/o/r/pull/42";
+  const jam = "В проекте 40 написанных PR ещё не слиты или не выложены.";
+  const view = page.view([...old,
+    task("merging-complete", { delivery: { url: pr, stage: "rollout" }, pullWait: { url: pr, stage: "rollout" } }),
+    task("live", { size: "S", delivery: { url: pr, stage: "live" } }),
+    task("feature", { size: "S", notStarted: jam, deliveryJam: jam }),
+  ], [], [], [], now, "");
+  assert.equal(view.queue.filter(row => row.why.startsWith("написано")).length, 42);
+  assert.match(view.queue.find(row => row.id === "merging-complete").why, /^слито · ждёт выкладки/);
+  assert.match(view.queue.find(row => row.id === "live").why, /^выложено · нужна проверка/);
+  assert.equal(view.queue.find(row => row.id === "feature").why, jam);
+  assert.deepEqual(view.stuck, []);
+});

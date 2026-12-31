@@ -187,6 +187,9 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
     if let Some(wait) = pull_wait {
         value["pullWait"] = json!(wait);
     }
+    if let Some(wait) = task.pull_wait.as_ref() {
+        value["delivery"] = json!(wait);
+    }
     super::goal_tree::annotate(channel, task, now_ms, &mut value);
     value
 }
@@ -240,15 +243,31 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
         }
         return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
     }
-    let pull_wait = (answer.outcome == hand_out::Ended::Done)
-        .then(|| super::channel::pull_wait::delivery(&answer.result)).flatten();
+    use super::channel::{delivery_review, pull_wait::{self, Stage}};
+    let mut pull_wait = None;
     let mut change = hand_out::change(task, answer, now_ms);
-    if pull_wait.is_some() {
-        // PR delivery is a worker result, not live acceptance. Do not retain
-        // a slot or the temporary draft CI timer from an older hand-out.
-        change.state = GoalState::Open;
-        change.assignee = Some(String::new());
-        change.due = Some(String::new());
+    if answer.outcome == hand_out::Ended::Done {
+        let accepting = task.pull_wait.as_ref().filter(|w| matches!(w.stage, Stage::Live | Stage::Acceptance | Stage::Proved));
+        pull_wait = accepting.is_none().then(|| pull_wait::delivery(&answer.result)).flatten();
+        if pull_wait.is_some() {
+            // The common path ends its turn at the pushed PR; CI and rollout
+            // are read in the existing mailbox pass, not in this worker.
+            change.state = GoalState::Open;
+            change.assignee = Some(String::new());
+            change.due = Some(String::new());
+        } else if !delivery_review::proved(task, accepting, &answer.result) {
+            // An unproved report isn't a new feature, a refusal, or done.
+            change.state = GoalState::Open;
+            change.assignee = Some(String::new());
+            change.due = chrono::DateTime::from_timestamp_millis(now_ms.saturating_add(60 * 60 * 1000)).map(|at| at.to_rfc3339());
+            change.note = format!("Live acceptance not yet proved.\n{}\n{}", change.note, task.goal.note.as_deref().unwrap_or(""));
+            change.note.truncate(change.note.floor_char_boundary(super::channel::MAX_TEXT_BYTES));
+        } else if let Some(wait) = accepting {
+            // Keep the worker's original delivery report for the scope review.
+            change.note = format!("{}\n{}", answer.result, task.goal.note.as_deref().unwrap_or(""));
+            change.note.truncate(change.note.floor_char_boundary(super::channel::MAX_TEXT_BYTES));
+            pull_wait = Some(wait.clone());
+        }
     }
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
@@ -438,6 +457,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     trial: None, tries: None,
                     without_gpt: None,
                     pull_wait: None,
+                    delivery_review: None,
                     goal: line,
                 };
                 let clock = Clock {
@@ -605,8 +625,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
+                let delivery = super::delivery_queue::Queue::from_channel(&channel);
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
+                    let mut value = with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots);
+                    if value["standing"] == "free" && task.size.is_some()
+                        && let Some(reason) = delivery.reason(task)
+                    {
+                        value["notStarted"] = json!(&reason);
+                        value["deliveryJam"] = json!(reason);
+                    }
+                    value
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
