@@ -92,6 +92,7 @@ struct SetArgs {
     #[serde(default, deserialize_with = "yes_or_no")]
     follow: Option<bool>,
     answer: Option<hand_out::Answer>,
+    recover_revision: Option<String>,
 }
 
 #[cfg(unix)]
@@ -372,6 +373,14 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?
                 .ok_or("topic_or_cwd_required")?;
             let path = store.topic_path(&topic).ok_or("invalid_topic")?;
+            // This optional precondition only narrows the existing goal_set
+            // operation. A missing/unknown/foreign run can never release a claim.
+            if args.recover_revision.is_some()
+                && (args.id.is_none() || args.state != Some(GoalState::Open) || args.assignee.is_some()
+                    || hand_out::run_id(args.me.trim()).is_none())
+            {
+                return Err("invalid_arguments".into());
+            }
             // An id, or a state nobody's own goal has, means a shared item.
             let shared = args.id.is_some() || args.follow.is_some() || args.state == Some(GoalState::Open);
             let own_session = args.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(canonical);
@@ -393,7 +402,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 // The author gets the letter when the item becomes due.
                 let named = [Some(args.me.clone()), args.assignee.clone()];
                 let named: Vec<String> = named.into_iter().flatten().collect();
-                let _ = super::newcomers::introduce(store, &path, &named, &ctx.at);
+                if args.recover_revision.is_none() {
+                    let _ = super::newcomers::introduce(store, &path, &named, &ctx.at);
+                }
                 let me = args.me.trim().to_owned();
                 let follows = args.follow == Some(true);
                 // The answer of the owner has to find whoever asks.
@@ -445,8 +456,22 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let fitting = if hand_out::is_hands(&me) {
                     lessons::fitting(&topic, lessons::read(&topic), &lessons::read(lessons::COMMON))
                 } else { vec![] };
+                let recover_job = if args.recover_revision.is_some() {
+                    let run_id = hand_out::run_id(&me).ok_or("hand_out_holder_changed")?;
+                    Some(jobs.ok_or("coordination_unavailable")?.observe_terminal_for_recovery(run_id)
+                        .map_err(io)?.ok_or("hand_out_holder_changed")?)
+                } else { None };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
+                        if let Some(revision) = args.recover_revision.as_deref() {
+                            let eligible = recover_job.as_ref().is_some_and(|(job, _lease)|
+                                channel.tasks.get(&line.id.trim().to_lowercase()).is_some_and(|task|
+                                    !super::channel::tree::cancelled(channel, task)
+                                        && hand_out::matching_recovery(job, &topic, task, &me, revision)));
+                            if !eligible {
+                                return Outcome { line: None, result: Err("hand_out_holder_changed") };
+                            }
+                        }
                         let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
                         let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
@@ -462,6 +487,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                         }
                     })
                     .map_err(io)??;
+                // Resume of this same run is fenced through the channel write,
+                // but not through subsequent hint/readback work.
+                drop(recover_job);
                 let unbound = |channel: Channel| channel.members.get(&me).is_none_or(|member| member.session.is_none());
                 if waits && store.read(&path).is_ok_and(unbound) {
                     // News is worth nothing to a session that herder cannot

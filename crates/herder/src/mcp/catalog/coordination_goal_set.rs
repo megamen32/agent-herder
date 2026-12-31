@@ -89,4 +89,7 @@ pub(super) struct GoalSet {
     /// Shared item started from `goal_list {start}`: what the worker answered.
     /// herder closes it, gives it to stronger models or returns it to its author.
     answer: Option<GoalAnswer>,
+    /// Internal hand-out recovery: exact observed active claim revision.
+    /// A mismatch refuses the ordinary state-open mutation.
+    recover_revision: Option<String>,
 }

@@ -12,6 +12,8 @@ use std::cmp::Reverse;
 mod accounts;
 mod ladder;
 mod pace;
+mod recovery;
+pub(super) use recovery::{claim_revision, matching_recovery, run_id};
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
@@ -82,16 +84,19 @@ pub struct Held {
     pub id: String,
     pub me: String,
     pub run_id: String,
+    pub revision: String,
 }
 
 /// The workflow checks these holders before choosing new work. Human and other
 /// agent claims are intentionally absent from this recovery list.
 pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
     channel.tasks.values().filter_map(|task| {
+        if super::channel::tree::cancelled(channel, task) { return None; }
         let me = task.assignee.as_deref()?;
-        let run_id = me.strip_prefix(HANDS)?;
-        (task.goal.state == GoalState::Active && !run_id.is_empty()).then(|| Held {
-            topic: topic.into(), id: task.id.clone(), me: me.into(), run_id: run_id.into(),
+        let run_id = run_id(me)?;
+        let revision = claim_revision(task, me)?;
+        Some(Held {
+            topic: topic.into(), id: task.id.clone(), me: me.into(), run_id: run_id.into(), revision,
         })
     }).collect()
 }
@@ -639,6 +644,7 @@ mod tests {
             + &item("open", r#","size":"S","assignee":"herder-hands-run-2""#);
         assert_eq!(held(&fold(&file), "p"), [Held {
             topic: "p".into(), id: "dead".into(), me: "herder-hands-run-1".into(), run_id: "run-1".into(),
+            revision: claim_revision(&fold(&file).tasks["dead"], "herder-hands-run-1").unwrap(),
         }]);
     }
 
