@@ -3,42 +3,54 @@ use serde_json::json;
 
 const NEW: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-fn run(id: u64, sha: &str, event: &str, status: &str, conclusion: Value) -> Value {
-    json!({"id": id, "head_sha": sha, "event": event, "status": status, "conclusion": conclusion})
-}
+const OLD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 #[test]
-fn the_newest_green_run_is_taken_and_never_a_pull_request() {
+fn candidates_keep_main_push_order_and_allow_explicit_branch_builds() {
+    let run = |id, sha, branch, event, conclusion: Value| json!({
+        "id": id, "head_sha": sha, "head_branch": branch, "event": event,
+        "status": "in_progress", "conclusion": conclusion
+    });
     let runs = json!({"workflow_runs": [
-        run(5, "e", "pull_request", "completed", json!("success")),
-        run(4, "d", "push", "in_progress", Value::Null),
-        run(3, NEW, "push", "completed", json!("success")),
-        run(2, "b", "push", "completed", json!("success")),
+        run(6, NEW, "main", "workflow_dispatch", json!("skipped")),
+        run(5, NEW, "main", "pull_request", json!("success")),
+        run(4, OLD, "build-old", "push", json!("success")),
+        run(3, NEW, "main", "push", Value::Null),
+        run(2, OLD, "main", "push", json!("success")),
     ]});
-    assert_eq!(green_build(&runs, None), Ok(Build { run: 3, sha: NEW.into() }));
-    assert_eq!(green_build(&runs, Some("b")).unwrap().run, 2);
-    assert!(green_build(&runs, Some("d")).unwrap_err().contains("in_progress"));
-    assert!(green_build(&runs, Some("e")).unwrap_err().contains("no run"));
-    assert!(green_build(&json!({}), None).is_err());
+    let main = candidates(&runs, None);
+    assert_eq!(main.iter().map(|c| c.build.run).collect::<Vec<_>>(), [3, 2]);
+    assert!(main.iter().all(|c| c.main_push));
+    assert_eq!(main[0].state, "in_progress");
+    let explicit = candidates(&runs, Some(OLD));
+    assert_eq!(explicit[0].build.run, 4);
+    assert!(!explicit[0].main_push);
+    assert_eq!(explicit[0].state, "success");
+    assert!(candidates(&json!({}), None).is_empty());
 }
 
 #[test]
-fn a_manual_run_on_main_that_skipped_everything_is_no_build() {
-    let skipped = run(9, "c", "workflow_dispatch", "completed", json!("skipped"));
-    let alone = json!({"workflow_runs": [skipped]});
-    let hint = green_build(&alone, Some("c")).unwrap_err();
-    assert!(hint.contains("no run") && hint.contains("build-c"), "{hint}");
-    let beside = json!({"workflow_runs": [skipped, run(8, "c", "push", "in_progress", Value::Null)]});
-    assert!(green_build(&beside, Some("c")).unwrap_err().contains("run 8 of c is in_progress"));
-}
-
-#[test]
-fn a_second_green_run_of_the_same_commit_outweighs_a_red_one() {
-    let runs = json!({"workflow_runs": [
-        run(2, NEW, "workflow_dispatch", "completed", json!("failure")),
-        run(1, NEW, "push", "completed", json!("success")),
-    ]});
-    assert_eq!(green_build(&runs, Some(NEW)).unwrap().run, 1);
+fn green_build_exempts_macos_but_no_waiting_or_failed_linux_job() {
+    let job = |label, status, conclusion: Value| json!({
+        "labels": [label], "status": status, "conclusion": conclusion
+    });
+    let linux = job("ubuntu-22.04", "completed", json!("success"));
+    let skipped = job("ubuntu-24.04", "completed", json!("skipped"));
+    for (status, conclusion) in [("queued", Value::Null), ("completed", json!("failure")),
+        ("completed", json!("cancelled")), ("in_progress", Value::Null)] {
+        let mac = job("macos-15", status, conclusion.clone());
+        let other_linux = job("ubuntu-24.04", status, conclusion);
+        assert!(green_build(&json!([{"total_count": 3, "jobs": [&linux, &skipped, &mac]}])));
+        assert!(!green_build(&json!([{"total_count": 3, "jobs": [&linux, &mac, &other_linux]}])));
+    }
+    let pending_mac = json!({"name": "macos (macos-15, arm64) / build", "labels": [], "status": "queued"});
+    assert!(green_build(&json!([
+        {"total_count": 3, "jobs": [&linux, &skipped]},
+        {"total_count": 3, "jobs": [&pending_mac]}
+    ])));
+    assert!(!green_build(&json!([{"total_count": 2, "jobs": [&linux]}])));
+    assert!(!green_build(&json!([{"total_count": 2, "jobs": [&skipped, &pending_mac]}])));
+    assert!(!green_build(&json!([{"total_count": 0, "jobs": []}])));
 }
 
 #[test]
