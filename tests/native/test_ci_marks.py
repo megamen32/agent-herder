@@ -173,6 +173,14 @@ class PureTests(unittest.TestCase):
         self.assertFalse(ci.moved_later(ci.parse_line(old.replace("2027-03-01", "version:1.10.0")),
                                         ci.parse_line(old.replace("2027-03-01", "version:1.2.0"))))
 
+    def test_r6_overdue_deadline_blocks_only_changes_in_scope(self):
+        mark = "# CI-MARK change old size=S to=new.py by=2000-01-01 -- finish old work\n"
+        base = {"old.py": mark + "code\n", "other.py": "same\n"}
+        self.assertRule("R6", base, {"old.py": mark + "code\nadded\n", "other.py": "same\n"})
+        self.assertEqual(ci.pr_findings(base, {"old.py": mark + "code\n", "other.py": "same\nunrelated\n"}), ([], []))
+        self.assertEqual(ci.pr_findings(base, {"old.py": mark + "code\nadded\n", "other.py": "same\n"},
+                                        "CI-Mark-Exempt: old urgent fix"), ([], ["old"]))
+
     def test_r5_only_changed_marks_and_exceptions(self):
         old = {"old.py": FROZEN + "code\n"}
         head = {"old.py": FROZEN + "code\nnew\n"}
