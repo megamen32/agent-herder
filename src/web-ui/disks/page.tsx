@@ -78,10 +78,5 @@ export function DisksPage({ request }: { request: RequestDisk }) {
     </div>
     <MachineDisks key={`disks:${host}`} host={host} request={request} />
     <DiskReview key={`review:${host}`} host={host} request={request} />
-    <details className="card disk-candidates">
-      <summary className="section-title">Копии и очистка</summary>
-      <p className="hint">Снимок пока не подтверждает, какие файлы или папки одинаковы. Копии могут быть резервными.
-        Удалить или перенести что-либо с этой страницы нельзя.</p>
-    </details>
   </div>;
 }

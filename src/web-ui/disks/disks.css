@@ -74,3 +74,12 @@ button.disk-block { cursor: pointer; }
   .disk-folder-bar .disk-current-path { order: -1; flex-basis: 100%; padding: 0; }
   .disk-keyboard { display: none; }
 }
+.disk-copies { min-width: 0; }
+.disk-copy-form { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-2); }
+.disk-copy-form .field { margin: 0; }
+.disk-copy-form input {
+  box-sizing: border-box; max-width: 100%; min-height: 44px; padding: 0 var(--space-3);
+  border: 1px solid var(--border-2); border-radius: var(--radius-s); background: var(--surface-1);
+  color: var(--text); font: inherit;
+}
+.disk-copy-members { margin-block: var(--space-2) 0; padding-inline-start: var(--space-4); }

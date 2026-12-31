@@ -1,23 +1,24 @@
 //! Owner-only filesystem overview. GrepMesh owns inventory; this route has no write commands.
-use super::{error, human_question_owner, Error};
+use super::{Error, error, human_question_owner};
 use axum::{
+    Json, Router,
     extract::{Query, State},
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
-    routing::get,
-    Json, Router,
+    routing::{get, post},
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
+mod copies;
 mod review;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use snapshot::{decode, local_path, project, Problem};
+use snapshot::{Problem, decode, local_path, project};
 
 const SOURCE_URL: &str = "http://127.0.0.1:9419/mcp";
 const PATH: &str = "/api/disks";
@@ -40,18 +41,25 @@ impl Source {
         Ok(Self { http, endpoint })
     }
 
-    async fn read(&self, query: &DiskQuery) -> Result<Value, Error> {
+    async fn call(&self, name: &str, arguments: Value) -> Result<Value, Problem> {
         let response = self
             .http
             .post(&self.endpoint)
-            .json(&query.call())
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }))
             .send()
             .await
             .map_err(|_| Problem::Unavailable)?
             .error_for_status()
             .map_err(|_| Problem::Unavailable)?;
         let reply: Value = response.json().await.map_err(|_| Problem::Malformed)?;
-        let data = decode(&reply)?;
+        decode(&reply)
+    }
+
+    async fn read(&self, query: &DiskQuery) -> Result<Value, Error> {
+        let data = self.call("disk_usage", query.arguments()).await?;
         let free_bytes = if query.host == SERVER {
             // One stat on the local root for current capacity, not a file walk.
             rustix::fs::statvfs("/")
@@ -80,16 +88,13 @@ impl DiskQuery {
         matches!(self.host.as_str(), SERVER | MAC) && self.path.as_deref().is_none_or(local_path)
     }
 
-    fn call(&self) -> Value {
+    fn arguments(&self) -> Value {
         let mut arguments = json!({"host": self.host, "limit": 4});
         if let Some(path) = &self.path {
             arguments["path"] = json!(path);
             arguments["limit"] = json!(80);
         }
-        json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "disk_usage", "arguments": arguments}
-        })
+        arguments
     }
 }
 
@@ -98,6 +103,10 @@ pub(super) fn routes(panel: Panel, oauth: Option<Arc<crate::oauth::OAuthService>
         return Router::new()
             .route(PATH, get(|| async { Problem::SignIn.into_response() }))
             .route(
+                copies::PATH,
+                post(|| async { Problem::SignIn.into_response() }),
+            )
+            .route(
                 review::PATH,
                 get(|| async { Problem::SignIn.into_response() })
                     .put(|| async { Problem::SignIn.into_response() }),
@@ -105,7 +114,12 @@ pub(super) fn routes(panel: Panel, oauth: Option<Arc<crate::oauth::OAuthService>
     };
     let routes = match Source::new(SOURCE_URL.into()) {
         Ok(source) => read_routes(source),
-        Err(_) => Router::new().route(PATH, get(|| async { Problem::Unavailable.into_response() })),
+        Err(_) => Router::new()
+            .route(PATH, get(|| async { Problem::Unavailable.into_response() }))
+            .route(
+                copies::PATH,
+                post(|| async { Problem::Unavailable.into_response() }),
+            ),
     };
     routes
         .merge(review::routes(panel))
@@ -113,7 +127,10 @@ pub(super) fn routes(panel: Panel, oauth: Option<Arc<crate::oauth::OAuthService>
 }
 
 fn read_routes(source: Source) -> Router {
-    Router::new().route(PATH, get(read)).with_state(source)
+    Router::new()
+        .route(PATH, get(read))
+        .route(copies::PATH, post(copies::read))
+        .with_state(source)
 }
 
 async fn read(

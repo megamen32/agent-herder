@@ -1,4 +1,5 @@
 import * as React from "react";
+import { DiskCopies, copyPaths, type CopyReport } from "./copies.js";
 import { type createApi } from "../codex-navigation.js";
 import {
   type DiskItem, type Group, type Machine, type Level, type Measured,
@@ -16,8 +17,8 @@ export function SnapshotFigures({ measured, folderGib }: { measured: Measured; f
   </div>;
 }
 
-function DiskMap({ items, groups, other, selected, select }: {
-  items: DiskItem[]; groups: Group[]; other: number; selected?: string; select: (path: string) => void;
+function DiskMap({ items, groups, other, selected, copies, select }: {
+  items: DiskItem[]; groups: Group[]; other: number; selected?: string; copies: ReadonlySet<string>; select: (path: string) => void;
 }) {
   const boxes = rectangles(mapItems(items, other, groups).sort((a, b) => b.gib - a.gib));
   const legend = [...new Set(boxes.map(box => box.kind))];
@@ -28,16 +29,17 @@ function DiskMap({ items, groups, other, selected, select }: {
       <div className="disk-map">
         {boxes.map(({ x, y, width, height, item, kind, gib }) => {
           const style = { left: `${x}%`, top: `${100 * y / 72}%`, width: `${width}%`, height: `${100 * height / 72}%` };
-          const label = `${item ? nameOf(item.path) : KINDS[kind][0]} · ${size(gib)}`;
+          const copy = item && copies.has(item.path);
+          const label = `${item ? nameOf(item.path) : KINDS[kind][0]} · ${size(gib)}${copy ? " · Копия" : ""}`;
           const interactive = item && width >= 18 && height >= 12;
           return interactive ? <button type="button" className={`disk-block disk-${kind}`} style={style} key={item.path}
             aria-label={label} aria-pressed={selected === item.path} title={label} onClick={() => select(item.path)}>
             {width > 13 && height > 9 && <span>{nameOf(item.path)}</span>}
-            {width > 16 && height > 14 && <small>{size(gib)}</small>}
+            {width > 16 && height > 14 && <small>{size(gib)}{copy && " · Копия"}</small>}
           </button> : <div className={`disk-block disk-${kind}`} title={label} style={style} key={item?.path ?? "other"}
             data-selected={item ? item.path === selected : selectedInRemainder}
             aria-label={label} role="img">
-            {width > 16 && height > 9 && <span>{item ? nameOf(item.path) : "Остальное"}</span>}
+            {width > 16 && height > 9 && <span>{item ? nameOf(item.path) : "Остальное"}{copy && " · Копия"}</span>}
           </div>;
         })}
       </div>
@@ -56,6 +58,8 @@ export function DiskBrowser({ host, measured, groups, request }: {
 }) {
   const root = measured.root;
   const [level, setLevel] = React.useState<Level>();
+  const [copyReport, setCopyReport] = React.useState<CopyReport>();
+  const copies = React.useMemo(() => copyPaths(copyReport, host), [copyReport, host]);
   const [selected, setSelected] = React.useState<string>();
   const [issue, setIssue] = React.useState<ReadIssue>();
   const [pending, setPending] = React.useState(false);
@@ -73,6 +77,7 @@ export function DiskBrowser({ host, measured, groups, request }: {
     void request<Level>(diskUrl(host, target.path), { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
       focusNext.current = target.focusList === true;
+      setCopyReport(undefined);
       setLevel(data);
       setSelected(target.select);
     }).catch(error => {
@@ -145,7 +150,7 @@ export function DiskBrowser({ host, measured, groups, request }: {
               className={`disk-row disk-${kind}`} aria-pressed={selected === item.path}
               title={item.path} onFocus={() => setSelected(item.path)} onClick={() => setSelected(item.path)}
               onDoubleClick={() => open(item)}>
-              <span className="row-top"><span className="disk-row-name">{nameOf(item.path)}</span><strong>{size(item.gib)}</strong></span>
+              <span className="row-top"><span className="disk-row-name">{nameOf(item.path)}{copies.has(item.path) && " · Копия"}</span><strong>{size(item.gib)}</strong></span>
               <span className="row-sub">
                 <span className="disk-share" aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
                 <span>{percent > 0 && percent < 1 ? "< 1" : Math.round(percent)} %</span>
@@ -155,10 +160,11 @@ export function DiskBrowser({ host, measured, groups, request }: {
           })}
         </ul> : <p className="empty">В снимке нет отдельных записей внутри этой папки.</p>}
       </section>
-      <DiskMap items={items} groups={groups} other={folder.other_gib} selected={selected} select={next => {
+      <DiskMap items={items} groups={groups} other={folder.other_gib} selected={selected} copies={copies} select={next => {
         setSelected(next);
         if (matchMedia("(min-width: 801px)").matches) buttons.current.get(next)?.scrollIntoView({ block: "nearest" });
       }} />
     </div>}
+    {folder && <DiskCopies key={folder.path} host={host} path={folder.path} request={request} onReport={setCopyReport} />}
   </>;
 }

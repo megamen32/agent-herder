@@ -104,7 +104,7 @@ struct Group {
     items: Vec<Item>,
 }
 
-fn within_root(path: &str, root: &str) -> bool {
+pub(super) fn within_root(path: &str, root: &str) -> bool {
     root == "/"
         || path == root
         || path

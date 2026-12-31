@@ -100,6 +100,13 @@ async fn disk_snapshot_names_are_private_even_without_an_oauth_service() {
                 StatusCode::UNAUTHORIZED
             );
         }
+        let comparison = client
+            .post(format!("{base}/api/disks/copies"))
+            .json(&json!({"scopes":[{"host":"server-100","path":"/fixture"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(comparison.status(), StatusCode::UNAUTHORIZED);
         let response = client
             .put(format!("{base}/api/disks/review"))
             .json(&json!({"host":"server-100","path":"/fixture"}))
