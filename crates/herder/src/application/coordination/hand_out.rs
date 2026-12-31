@@ -303,13 +303,14 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         } else {
             slots.select(plan.route, || in_folder(models, candidates, &folder))?
         };
-        let by_member = slots.by_member(&route);
-        if full && !by_member { return None; }
-        slots.take(&route);
-        let steps = steps.iter().map(|name| {
+        let steps: Vec<_> = steps.iter().map(|name| {
             let places = worker_models::project_route(models, topic, std::slice::from_ref(name));
-            places.into_iter().filter(|place| route.contains(place)).collect::<Vec<_>>()
+            route.iter().filter(|place| place.members.is_empty() && places.contains(place)).cloned().collect::<Vec<_>>()
         }).filter(|places| !places.is_empty()).collect();
+        let first = steps.first().map_or(route.as_slice(), Vec::as_slice);
+        let by_member = slots.by_member(first);
+        if full && !by_member { return None; }
+        slots.take(first);
         *planning |= planner;
         let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
         let router = if !planner && !pinned && task.kind.is_none() {

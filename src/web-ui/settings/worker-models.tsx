@@ -337,7 +337,7 @@ export function Editor(props: Props) {
       onChange={event => {
         const input = event.target;
         if (input.validity.valid) change({ ...models, equalPercent: input.value ? input.valueAsNumber : undefined });
-      }} /></label>
+      }} onBlur={event => { event.target.value = String(models.equalPercent ?? ""); }} /></label>
     <label>Убирать законченные чаты в архив: <select aria-label="Убирать законченные чаты в архив"
       value={models.archiveAfterMinutes ?? 0}
       onChange={event => change({ ...models, archiveAfterMinutes: Number(event.target.value) })}>
@@ -385,7 +385,7 @@ export function Editor(props: Props) {
               onChange={event => {
                 const input = event.target;
                 if (input.validity.valid) update({ equalPercent: input.value ? input.valueAsNumber : undefined });
-              }} /></label>
+              }} onBlur={event => { event.target.value = String(project.equalPercent ?? ""); }} /></label>
             <label>Не использовать<input placeholder="Названия через запятую" defaultValue={project.without?.join(", ") ?? ""}
               onChange={event => update({ without: event.target.value.split(",").map(item => item.trim()).filter(Boolean) })} /></label>
           </div>

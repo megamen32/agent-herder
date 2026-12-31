@@ -5,6 +5,8 @@ use super::{load, Routes};
 use serde_json::{Number, Value};
 use std::{collections::BTreeMap, path::Path};
 
+pub(crate) type Ratings = BTreeMap<String, (u32, Option<String>)>;
+
 fn model_key(resolved: &str) -> String {
     let lower = resolved.to_ascii_lowercase();
     let (provider, id) = lower.split_once('/').unwrap_or(("", &lower));
@@ -62,25 +64,23 @@ fn score(
             .filter(|value| (0.0..=100.0).contains(value))
             .map(|value| (value * 100.).round() as u32)
     };
-    effort
-        .and_then(|effort| {
-            value_for(
-                overrides,
-                &key,
-                &format!("#{}", effort.to_ascii_lowercase()),
-            )
-            .and_then(valid)
+    let from_source = || {
+        let measured = value_for(published, &key, "")?;
+        if let (Some(ours), Some(theirs)) = (effort, measured.effort.as_deref())
+            && !ours.eq_ignore_ascii_case(theirs)
+        {
+            return None;
+        }
+        valid(&measured.score)
+    };
+    from_source()
+        .or_else(|| {
+            effort.and_then(|effort| {
+                value_for(overrides, &key, &format!("#{}", effort.to_ascii_lowercase()))
+                    .and_then(valid)
+            })
         })
         .or_else(|| value_for(overrides, &key, "").and_then(valid))
-        .or_else(|| {
-            let measured = value_for(published, &key, "")?;
-            if let (Some(ours), Some(theirs)) = (effort, measured.effort.as_deref())
-                && !ours.eq_ignore_ascii_case(theirs)
-            {
-                return None;
-            }
-            valid(&measured.score)
-        })
 }
 
 fn project(
@@ -88,15 +88,13 @@ fn project(
     overrides: &BTreeMap<String, Number>,
     places: impl Iterator<Item = (String, String)>,
     resolve: impl Fn(&str) -> (String, Option<String>),
-) -> BTreeMap<String, u32> {
+) -> Ratings {
     let published = serde_json::from_value(root["good"]["scores"].clone()).unwrap_or_default();
     places
         .filter_map(|(place, model)| {
             let (resolved, effort) = resolve(&model);
-            Some((
-                place,
-                score(overrides, &published, &resolved, effort.as_deref())?,
-            ))
+            let points = score(overrides, &published, &resolved, effort.as_deref())?;
+            Some((place, (points, effort.map(|effort| effort.to_ascii_lowercase()))))
         })
         .collect()
 }
@@ -105,7 +103,7 @@ pub(crate) fn read(
     root: &Path,
     overrides: &BTreeMap<String, Number>,
     places: impl Iterator<Item = (String, String)>,
-) -> BTreeMap<String, u32> {
+) -> Ratings {
     let ratings = load(&root.join("worker-coding-rating.json"));
     let routes = Routes::read();
     project(&ratings, overrides, places, |model| {
@@ -130,7 +128,8 @@ mod tests {
             "anthropic/claude-sonnet-5.6":{"score":90.5}
         }}});
         let settings = serde_json::from_value(json!({
-            "deepseek/flash-1017":59.5, "deepseek/flash-1214#max":73, "unknown":1793
+            "deepseek/flash-1017":59.5, "deepseek/flash-1214#max":73,
+            "deepseek/flash-1214#high":72, "unknown":1793
         }))
         .unwrap();
         let models = [
@@ -153,15 +152,19 @@ mod tests {
         assert_eq!(
             project(&cache, &settings, names(), resolve),
             BTreeMap::from([
-                (models[0].into(), 7060),
-                (models[1].into(), 7300),
-                (models[3].into(), 5950),
-                (models[4].into(), 9050),
+                (models[0].into(), (7060, Some("high".into()))),
+                (models[1].into(), (7300, Some("max".into()))),
+                (models[3].into(), (5950, None)),
+                (models[4].into(), (9050, None)),
             ])
         );
         assert_eq!(
             project(&Value::Null, &settings, names(), resolve),
-            BTreeMap::from([(models[1].into(), 7300), (models[3].into(), 5950),])
+            BTreeMap::from([
+                (models[0].into(), (7200, Some("high".into()))),
+                (models[1].into(), (7300, Some("max".into()))),
+                (models[3].into(), (5950, None)),
+            ])
         );
     }
 }

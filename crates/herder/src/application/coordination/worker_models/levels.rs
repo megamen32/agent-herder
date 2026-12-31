@@ -17,6 +17,8 @@ pub struct Quality {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct BenchRow {
     pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub size: Size,
     pub quality: Quality,
 }
@@ -24,16 +26,18 @@ pub struct BenchRow {
 #[derive(Default)]
 pub struct Scores {
     pub base: BTreeMap<String, u32>,
-    pub bench: BTreeMap<(String, Size), Quality>,
+    pub efforts: BTreeMap<String, String>,
+    pub bench: BTreeMap<(String, Size, Option<String>), Quality>,
 }
 
 impl Scores {
     pub fn from_snapshot(base: BTreeMap<String, u32>, bench: Vec<BenchRow>) -> Self {
         Self {
             base,
+            efforts: BTreeMap::new(),
             bench: bench
                 .into_iter()
-                .map(|row| ((row.model, row.size), row.quality))
+                .map(|row| ((row.model, row.size, row.effort), row.quality))
                 .collect(),
         }
     }
@@ -41,10 +45,12 @@ impl Scores {
     fn rating(&self, models: &WorkerModels, name: &str, size: Size) -> Option<Rating> {
         let base = *self.base.get(name)?;
         let model = models.places.get(name)?.model.as_deref()?;
-        // Accounts of one model share its bench; different effort IDs do not.
+        // Accounts share results only for the same concrete effort, including
+        // the unknown bucket. In particular old unknown rows do not rate High.
+        let effort = self.efforts.get(name).cloned();
         let quality = pick::every(models, model)
             .into_iter()
-            .filter_map(|id| self.bench.get(&(id, size)))
+            .filter_map(|id| self.bench.get(&(id, size, effort.clone())))
             .fold(Quality::default(), |sum, row| Quality {
                 samples: sum.samples.saturating_add(row.samples),
                 finished: sum.finished.saturating_add(row.finished),
@@ -370,6 +376,24 @@ mod tests {
     }
 
     #[test]
+    fn known_effort_uses_only_matching_results() {
+        let models = serde_json::from_value(json!({"places":{"A":{"instance":"oc","model":"a"}}})).unwrap();
+        let sample = |effort: Option<&str>, samples, finished| BenchRow {
+            model: "a".into(), effort: effort.map(str::to_owned), size: Size::L,
+            quality: Quality { samples, finished },
+        };
+        let mut scores = Scores::from_snapshot([("A".into(), 9000)].into(), vec![
+            sample(None, 100, 0), sample(Some("medium"), 100, 0), sample(Some("high"), 20, 20),
+        ]);
+        scores.efforts.insert("A".into(), "high".into());
+        let high = scores.rating(&models, "A", Size::L).unwrap();
+        assert_eq!((high.score, high.samples), (9500, 20));
+        scores.efforts.insert("A".into(), "max".into());
+        let untried = scores.rating(&models, "A", Size::L).unwrap();
+        assert_eq!((untried.score, untried.samples), (9000, 0));
+    }
+
+    #[test]
     fn project_rules_and_unrated_or_unmetered_anchors_are_preserved() {
         let models = super::super::tidy(serde_json::from_value(json!({
             "equalPercent": 10, "sizes":{"L":["Dot","A","Unknown","B","Off","Denied"]},
@@ -380,6 +404,7 @@ mod tests {
         })).unwrap());
         let bench = vec![BenchRow {
             model: "a".into(),
+            effort: None,
             size: Size::L,
             quality: Quality {
                 samples: 20,

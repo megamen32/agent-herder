@@ -384,3 +384,25 @@ fn one_letter_per_refused_place_to_the_coordinator() {
         }
     }
 }
+
+    #[test]
+    fn opening_ladder_step_reserves_its_own_account_not_the_rating_winner() {
+        let models = serde_json::from_value(json!({
+            "sizes":{"S":["Big"]}, "byMark":false, "projects":{"p":{"folder":"/srv/p"}},
+            "accountParallel":{"low":1},
+            "places":{"Low":{"instance":"i","model":"low"},"Big":{"instance":"i","model":"big"}},
+            "ladder":{"measure":true,"models":[["Low"]]}
+        })).unwrap();
+        let mut slots = Slots::new(&models, json!({
+            "low":{"remainingPercent":80,"accounts":{"low":{}}}, "big":{"remainingPercent":80}
+        }), 0);
+        slots.scores = worker_models::levels::Scores::from_snapshot(
+            [("Low".into(), 9_000), ("Big".into(), 10_000)].into(), vec![],
+        );
+        let file = item("a", r#","size":"S""#) + &item("b", r#","size":"S""#);
+        let started = startable(configured, &fold(&file), "p", &models, 2, 0, "r1", &[], &mut slots);
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[0].route[0].model.as_deref(), Some("big"));
+        assert_eq!(started[0].steps[0][0].model.as_deref(), Some("low"));
+        assert!(started[1].steps.is_empty());
+    }

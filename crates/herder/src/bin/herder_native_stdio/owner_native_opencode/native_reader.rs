@@ -323,6 +323,10 @@ impl WorkflowCompletionReader for NativeReader {
         "opencode"
     }
 
+    fn configured_effort(&self, model: &str) -> Option<String> {
+        herder::adapters::worker_usage::configured_effort(model)
+    }
+
     fn answer_form(&self, native_session_id: &str, form_id: &str, field: &str, text: &str) -> herder::workflows::FormReply {
         let target = SessionAddress {
             instance: self.reader.instance().clone(),

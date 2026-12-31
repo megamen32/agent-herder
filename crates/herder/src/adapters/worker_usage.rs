@@ -15,6 +15,11 @@ use std::{
     time::Duration,
 };
 
+/// Read the effort of a configured OpenCode model at the adapter boundary.
+pub fn configured_effort(model: &str) -> Option<String> {
+    Routes::read().effort(model)
+}
+
 pub(crate) type Tokens = [f64; 4];
 pub(crate) struct Usage {
     pub model: String,
