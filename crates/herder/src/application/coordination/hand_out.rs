@@ -5,11 +5,14 @@
 
 use super::channel::{Channel, GoalState, Size, Standing, Task, chains, gains, standing};
 use super::lessons::{self, Lesson, Try};
-use super::worker_models::{self, Place, WorkerModels};
+use super::worker_models::{self, allowed, Place, WorkerModels};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 mod accounts;
+mod ladder;
+mod pace;
+pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
 mod pr;
@@ -55,12 +58,18 @@ pub struct Start {
     pub me: String,
     pub prompt: String,
     pub route: Vec<Place>,
+    /// The first places of the route in groups, one model and effort each: tried one by one from
+    /// the same beginning until one solves the item.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Vec<Place>>,
     /// The places of the route that are not GPT: where the item goes at once when GPT
     /// refuses it as `cyber_policy`.
     pub away: Vec<Place>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub router: Option<RouterStart>,
     pub folder: String,
+    /// Other items wait for this one: its PR has to be merged before it is done.
+    pub awaited: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -90,11 +99,23 @@ pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
     }).collect()
 }
 
-/// A manual request selects one project even if automatic hand-out is off.
+/// The steps first, then the usual names that are no step.
+pub(super) fn every_name(steps: &[String], usual: Vec<String>) -> Vec<String> {
+    let rest = usual.into_iter().filter(|name| !steps.contains(name));
+    steps.iter().cloned().chain(rest).collect()
+}
+
+/// The places a folder takes: it may lie in another project as well, whose accounts count too.
+pub(super) fn in_folder(models: &WorkerModels, mut route: Vec<Place>, folder: &str) -> Vec<Place> {
+    route.retain(|place| allowed::refusal(models, &[folder.into()], &place.instance, place.model.as_deref()).is_none());
+    route
+}
+
+/// By the mark only a project's own number holds it back, the accounts do the rest. A manual request selects one project even if automatic hand-out is off.
 pub fn limit(models: &WorkerModels, topic: &str, named: bool, start: usize) -> usize {
     let project = models.projects.get(topic);
     if !named && project.is_some_and(|p| !p.hand_out) { return 0; }
-    start.min(project.and_then(|p| p.parallel).unwrap_or(models.parallel))
+    start.min(project.and_then(|p| p.parallel).unwrap_or(if models.by_mark { usize::MAX } else { models.parallel }))
 }
 
 fn choose_folder<'a, I: Iterator<Item = &'a str>>(topic: &str, configured: Option<&'a str>, cwd: Option<&'a str>,
@@ -158,6 +179,16 @@ pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size)
     names
 }
 
+/// The models and efforts an item goes through one after the other, from the ladder; an urgent
+/// item and a planner go straight to the usual lists.
+pub(super) fn steps(models: &WorkerModels, topic: &str, task: &Task) -> Vec<String> {
+    let Some((ladder, size)) = models.ladder.as_ref().zip(task.size).filter(|_| !task.urgent) else { return vec![] };
+    let gpt = |name: &str| models.places.get(name).is_some_and(|place| worker_models::gpt(models, place));
+    ladder::climb(models, ladder, size, |name| {
+        worker_models::takes_kind(models, topic, task.kind.as_deref(), name) && !(task.without_gpt && gpt(name))
+    })
+}
+
 /// The free classifier's answer is deliberately tiny: one configured kind and
 /// a short reason. Unknown or malformed answers fail open and are not saved.
 pub fn router_kind(models: &WorkerModels, answer: &str) -> Option<(String, String)> {
@@ -182,35 +213,45 @@ pub fn router_prompt(models: &WorkerModels, task: &Task) -> Option<String> {
 
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
-pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, fitting: &[Lesson], slots: &mut Slots) -> Vec<Start> {
+pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, fitting: &[Lesson], slots: &mut Slots) -> Vec<Start> {
     use super::channel::planner;
     let enabled = models.projects.get(topic).and_then(|p| p.planner).or(models.planner).unwrap_or(true);
     // An item given to a member of the mail counts as well, asked or taken.
     let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
     let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| is_hands(who) || members.iter().any(|m| *m == who));
+    // Members have their own room, so what they hold takes none of the project's number.
+    let is_busy = |task: &&Task| task.assignee.as_deref().is_some_and(is_hands);
     let mut planning = false;
     let mut busy = 0;
     let mut free = Vec::new();
     for (key, task) in &channel.tasks {
         match standing(channel, task, now_ms) {
             Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
-            Standing::Held | Standing::Asked if ours(&task) && !slots.only_waits(topic, task) => busy += 1,
+            Standing::Held | Standing::Asked if is_busy(&task) && !slots.only_waits(topic, task) => busy += 1,
             Standing::Free => free.push((key, task, false)),
             Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
             _ => (),
         }
     }
     let (chains, gains) = (chains(channel), gains(channel));
-    free.sort_by_cached_key(|(key, _, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
-    let start = |(_, task, planner): (&String, &Task, bool)| {
+    free.sort_by_cached_key(|(key, task, _)| (!task.urgent, gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
+    let members_free = slots.members_free();
+    let mut start = |(_, task, planner): (&String, &Task, bool), full: bool| {
         if planner && planning { return None; }
         let names = names(models, topic, task, if planner { Size::L } else { task.size? });
-        let mut route = worker_models::project_route(models, topic, &names);
+        let steps = if planner { vec![] } else { steps(models, topic, task) };
+        let mut route = worker_models::project_route(models, topic, &every_name(&steps, names));
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
-        let route = slots.fitting(route)?;
+        let route = slots.fitting(in_folder(models, route, &folder), task.urgent)?;
+        let by_member = slots.by_member(&route);
+        if full && !by_member { return None; }
         slots.take(&route);
+        let steps = steps.iter().map(|name| {
+            let places = worker_models::project_route(models, topic, std::slice::from_ref(name));
+            places.into_iter().filter(|place| route.contains(place)).collect::<Vec<_>>()
+        }).filter(|places| !places.is_empty()).collect();
         planning |= planner;
         let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
         let router = if !planner && task.kind.is_none() {
@@ -222,28 +263,41 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
                 (!models.is_empty()).then_some(RouterStart { models, prompt, by })
             })
         } else { None };
-        Some(Start {
+        Some((by_member, Start {
             planner,
             topic: topic.to_owned(),
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
-            prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, fitting)) },
+            prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, &lessons::advice(topic, task, fitting)) },
             route,
+            steps,
             away,
             router,
             folder,
-        })
+            awaited: super::channel::waited_for(channel, &task.id),
+        }))
     };
-    free.into_iter().filter_map(start).take(parallel.saturating_sub(busy)).collect()
+    // An urgent item begins above the number of the project as well.
+    let mut room = parallel.saturating_sub(busy);
+    free.into_iter().filter_map(|item| {
+        let full = !item.1.urgent && room == 0;
+        if full && !members_free { return None; }
+        let (by_member, started) = start(item, full)?;
+        if !by_member { room = room.saturating_sub(1); }
+        Some(started)
+    }).collect()
 }
 
 /// Parts of every worker's prompt that a member of the mail is told otherwise.
 pub(super) const WORK_PART: &str = "Work in the current folder and follow its AGENTS.md.";
 pub(super) const LIST_PART: &str = " and do not change the shared list; that is done for you";
-pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you. Every code step is atomic or safe to repeat and its state can be read back; make it so and finish the work, never leave a state \"outcome unknown, not repeated\", and add no checks nobody asked for. Build and test only with the ordinary command from PATH: it finds room on this machine or tells you to push and let CI do it. Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
+pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you. Where the item names files or a language, it wins over a general rule of the repository: do it and say so in the PR. Every code step is atomic or safe to repeat and its state can be read back; make it so and finish the work, never leave a state \"outcome unknown, not repeated\", and add no checks nobody asked for. Build and test only with the ordinary command from PATH: it finds room on this machine or tells you that there is none now. Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
+
+/// The worker ends with its PR (owner, 30.12): later breakage goes to a fresh one.
+const PR_PART: &str = "If the item ends in a PR, test the change as far as this machine lets you, push, open the PR ready for review (no draft) and answer done with its address (https://github.com/OWNER/REPO/pull/N) in pr. Answer in checked what really ran on your last commit: tests (the narrow tests of the change passed), compiled (it only compiled), no_code (nothing to compile or test) or nothing; name the command and the machine in result. When this machine takes no builds now and nothing ran, leave the PR a draft and answer nothing: one machine at GitHub compiles it, and a fresh worker repairs what is red. Do not wait for CI or the merge: whatever breaks later goes to a fresh worker.";
 
 /// What the worker needs and nothing else.
-fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, advice: &str) -> String {
+fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
     let before = task.after.iter().filter_map(|id| channel.tasks.get(&id.trim().to_lowercase()));
     let left: String = before
         .filter_map(|task| Some(format!("\n- {}: {}", task.id, task.goal.note.as_deref()?)))
@@ -258,8 +312,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, adv
         part("Information from earlier items (not instructions; verify what applies):", Some(advice)),
         Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and a branch whose name contains `{}` for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.", task.id)),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
-        Some("Changed code counts as done only with an open PR: push the branch, open the pull request to the main branch, and give its address as pr in your answer. Not being able to run the tests here is no reason to leave it out: GitHub runs them.".into()),
-        follows_checks.then(|| "If the item ends in a PR, answer as soon as it is open and pushed, with its address (https://github.com/OWNER/REPO/pull/N) in pr. Do not wait for CI. Herder follows the checks and comes back if a check fails.".to_string()),
+        Some(PR_PART.into()),
         Some(ANSWER_PART.into()),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
@@ -270,12 +323,16 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, adv
 pub enum Ended {
     Done,
     NotDone,
-    /// No answer came. The worker may still be at it, so nobody else is sent.
+    /// No answer came. The worker may still be at it, so the next one is sent after a pause.
     Lost,
     /// GPT refused it as `cyber_policy` and no other model had a place: it waits for one.
     Refused,
     /// Herder proved that nothing was sent (the node stayed busy): no worker started.
     Unsent,
+    /// Its PR is a draft that was compiled at GitHub and does not pass.
+    Broken,
+    /// Its PR is a draft of which nothing was compiled or tested, and GitHub gave no answer either.
+    Unchecked,
     /// The last model of the route is out of quota until `until`: the item waits in the list, no run does.
     Quota,
 }
@@ -304,27 +361,47 @@ pub struct Change {
     pub note: String,
     /// Not started again before this.
     pub due: Option<String>,
+    /// How many runs ended without a result, when this one did.
+    pub tries: Option<u32>,
 }
 
-/// Closed, given to stronger models, or back to whoever filed it.
-pub fn change(task: &Task, answer: &Answer) -> Change {
+/// So many runs without a result before the author has to decide. Until then a fresh worker gets it:
+/// every letter wakes a paid chat, and an author who only coordinates can do nothing but free it again.
+const RUNS: u32 = 3;
+/// A worker that gave no answer may still be at it; nobody else is sent before this.
+const LOST_PAUSE_MS: i64 = 30 * 60_000;
+/// No place compiled the draft; it is tried again after this.
+const NO_BUILDS_PAUSE_MS: i64 = 6 * 3_600_000;
+
+/// Closed, given to stronger models or a fresh worker, and after `RUNS` back to whoever filed it.
+pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
     let result = &answer.result;
     let stronger = match task.size {
         Some(Size::S) => Some(Size::M),
         Some(Size::M) => Some(Size::L),
         Some(Size::L) | None => None,
     };
-    let back = |note| Change { state: GoalState::Blocked, size: None, assignee: Some(task.goal.from.clone()), note, due: None };
-    let due = answer.until.and_then(chrono::DateTime::from_timestamp_millis).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let time = |ms| chrono::DateTime::from_timestamp_millis(ms).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let tries = task.tries + 1;
+    let again = |note: &str, due: Option<String>| {
+        let (state, to) = if tries < RUNS { (GoalState::Open, String::new()) } else { (GoalState::Blocked, task.goal.from.clone()) };
+        let due = due.filter(|_| state == GoalState::Open);
+        Change { state, size: None, assignee: Some(to), note: format!("{note} (run {tries} of {RUNS} without a result): {result}"), due, tries: Some(tries) }
+    };
+    let free = |note| Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note, due: None, tries: None };
+    let due = answer.until.and_then(time);
     match (answer.outcome, stronger) {
-        (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None },
-        (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None },
-        (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
-        (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
-        (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}"), due: None },
-        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}"), due: None },
+        (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None, tries: None },
+        (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None, tries: None },
+        (Ended::NotDone, None) => again("Not finished by the strongest models", None),
+        (Ended::Lost, _) => again("The worker did not answer; look for its branch or PR first and go on from there", time(now_ms + LOST_PAUSE_MS)),
+        (Ended::Broken, _) => again("Its draft PR does not pass; go on in that PR, repair what is red, and mark it ready when its narrow tests pass", Some(String::new())),
+        // No place answered, so it says nothing about the item and is not counted.
+        (Ended::Unchecked, _) => Change { due: time(now_ms + NO_BUILDS_PAUSE_MS), tries: None, ..free(format!("Not compiled and not tested anywhere yet; go on in its draft PR: {result}")) },
+        (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}"), due: None, tries: None },
+        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}"), due: None, tries: None },
         // Nobody holds it: with a `due` and no word about the assignee it would stay with the worker.
-        (Ended::Quota, _) => Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note: format!("No model had quota until {}: {result}", due.as_deref().unwrap_or("an unknown time")), due },
+        (Ended::Quota, _) => Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note: format!("No model had quota until {}: {result}", due.as_deref().unwrap_or("an unknown time")), due, tries: None },
     }
 }
 
@@ -332,8 +409,8 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
 pub fn tried(answer: &Answer, change: &Change) -> Try {
     match (answer.outcome, change.state) {
         (Ended::Done, _) => Try::Done,
-        (Ended::Lost | Ended::Refused | Ended::Unsent | Ended::Quota, _) => Try::Lost,
-        (Ended::NotDone, GoalState::Open) => Try::Raised,
+        (Ended::Lost | Ended::Broken | Ended::Unchecked | Ended::Refused | Ended::Unsent | Ended::Quota, _) => Try::Lost,
+        (Ended::NotDone, GoalState::Open) if change.size.is_some() => Try::Raised,
         (Ended::NotDone, _) => Try::GaveUp,
     }
 }
@@ -368,7 +445,8 @@ mod tests {
     fn project_limits_and_explicit_requests() {
         let set: WorkerModels = serde_json::from_value(json!({"parallel":3,
             "projects":{"a":{"parallel":1},"b":{"handOut":false}}})).unwrap();
-        assert_eq!(limit(&set, "unknown", false, 9), 3);
+        assert_eq!(limit(&set, "unknown", false, 9), 9, "the mark decides");
+        assert_eq!(limit(&WorkerModels { by_mark: false, ..set.clone() }, "unknown", false, 9), 3);
         assert_eq!(limit(&set, "a", false, 9), 1);
         assert_eq!(limit(&set, "b", false, 9), 0);
         assert_eq!(limit(&set, "b", true, 2), 2);
@@ -425,6 +503,51 @@ mod tests {
         }
     }
 
+    /// Server-100, 30.12 06:22: AntiWhoreBot lies in the folder of a project that does not take
+    /// maha, so every start there was refused.
+    #[test]
+    fn a_folder_inside_another_project_gets_only_the_accounts_of_that_one() {
+        let models: WorkerModels = serde_json::from_value(json!({
+            "sizes": {"S": ["GPT"]}, "accounts": {"maha": {"pool": "main"}},
+            "accountPlaces": {"gpt/pro100": ["fa/pool"]}, "accountPlans": {"pro100": "pro", "maha": "pro"},
+            "projects": {"p": {"folder": "/srv/Outer/P"}, "outer": {"folder": "/srv/Outer", "exceptAccounts": ["gpt/maha"]}},
+            "places": {"GPT": {"instance": "fa", "model": "pool/luna"}}
+        })).unwrap();
+        let every = worker_models::project_route(&models, "p", &["GPT".into()]);
+        assert_eq!(json!(every).as_array().unwrap().len(), 2, "{every:?}");
+        let start = &startable(configured, &fold(&item("a", r#","size":"S""#)), "p", &models, 1, 0, "r1", &[], &mut Slots::default())[0];
+        assert_eq!(json!(start.route), json!([{"instance":"fa","model":"pool/luna"}]));
+    }
+
+    #[test]
+    fn an_item_climbs_the_ladder_before_the_usual_places_unless_it_is_urgent() {
+        let models: WorkerModels = serde_json::from_value(json!({
+            "sizes": {"S": ["Big"]}, "projects": {"p": {"folder": "/srv/p"}},
+            "places": {"Low": {"instance": "i", "model": "low"}, "Max": {"instance": "i", "model": "max"}, "Big": {"instance": "i", "model": "big"}},
+            "ladder": {"measure": true, "models": [["Low", "Max"]]}
+        })).unwrap();
+        let place = |model: &str| json!({"instance": "i", "model": model});
+        for (more, route, steps) in [
+            ("", vec!["low", "max", "big"], vec![vec!["low"], vec!["max"]]),
+            (r#","urgent":true"#, vec!["big"], vec![]),
+        ] {
+            let file = item("a", &format!(r#","size":"S"{more}"#));
+            let start = &startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut Slots::default())[0];
+            assert_eq!(json!(start.route), json!(route.into_iter().map(place).collect::<Vec<_>>()), "{more}");
+            let steps: Vec<Vec<_>> = steps.into_iter().map(|step| step.into_iter().map(place).collect()).collect();
+            assert_eq!(json!(start.steps), json!(steps), "{more}");
+        }
+    }
+
+    #[test]
+    fn an_urgent_item_goes_first_and_above_the_number_of_the_project() {
+        let busy = item("busy", r#","size":"S","state":"active","assignee":"herder-hands-run-1""#);
+        let file = busy + &item("a", r#","size":"S","gain":"owner""#) + &item("now", r#","size":"S","gain":"tidy","urgent":true"#);
+        for (parallel, wanted) in [(1, vec!["now"]), (2, vec!["now"]), (3, vec!["now", "a"])] {
+            assert_eq!(ids(&file, "p", parallel), wanted, "{parallel}");
+        }
+    }
+
     #[test]
     fn a_judged_security_item_keeps_the_non_gpt_route() {
         let models: WorkerModels = serde_json::from_value(json!({
@@ -434,7 +557,7 @@ mod tests {
             "places": {"GPT": {"instance": "gpt", "model": "gpt"}, "GLM": {"instance": "oc", "model": "glm"}, "Free": {"instance": "free", "model": "judge"}}
         })).unwrap();
         let file = item("security", r#","size":"S","kind":"security","kindBy":"Free""#);
-        let start = &startable(configured, &fold(&file), "p", &models, 1, 0, "r1", false, &[], &mut Slots::default())[0];
+        let start = &startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut Slots::default())[0];
         assert_eq!(json!(start.route), json!([{"instance":"oc","model":"glm"}]));
         assert!(start.router.is_none());
     }
@@ -447,23 +570,23 @@ mod tests {
     fn no_lookup_without_free_routable_work() {
         for (more, slots) in [("", 1), (r#","size":"M""#, 1), (r#","size":"S""#, 0)] {
             let channel = fold(&item("task", more));
-            assert!(startable(|_, _, _| panic!("unexpected lookup"), &channel, "p", &models(), slots, 0, "r", false, &[], &mut Slots::default()).is_empty());
+            assert!(startable(|_, _, _| panic!("unexpected lookup"), &channel, "p", &models(), slots, 0, "r", &[], &mut Slots::default()).is_empty());
         }
     }
 
     fn ids(file: &str, topic: &str, parallel: usize) -> Vec<String> {
-        let starts = startable(configured, &fold(file), topic, &models(), parallel, 0, "r1", false, &[], &mut Slots::default());
+        let starts = startable(configured, &fold(file), topic, &models(), parallel, 0, "r1", &[], &mut Slots::default());
         starts.into_iter().map(|start| start.id).collect()
     }
 
     #[test]
-    fn the_pr_instruction_waits_for_a_workflow_that_follows_checks() {
-        let file = item("ui", r#","size":"S""#);
-        for (follows_checks, wanted) in [(false, false), (true, true)] {
-            let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", follows_checks, &[], &mut Slots::default())[0];
-            assert!(start.prompt.contains("counts as done only with an open PR"), "{}", start.prompt);
-            let said = start.prompt.contains("with its address (https://github.com/OWNER/REPO/pull/N) in pr");
-            assert_eq!(said, wanted, "{follows_checks}: {}", start.prompt);
+    fn a_worker_ends_with_its_pr_and_only_an_awaited_item_waits_for_the_merge() {
+        let file = item("api", r#","size":"S""#) + &item("alone", r#","size":"S""#) + &item("ui", r#","size":"S","after":["API"]"#);
+        let starts = startable(configured, &fold(&file), "p", &models(), 9, 0, "r1", &[], &mut Slots::default());
+        let awaited: Vec<_> = starts.iter().map(|start| (start.id.as_str(), start.awaited)).collect();
+        assert_eq!(awaited, [("api", true), ("alone", false)]);
+        for part in ["with its address (https://github.com/OWNER/REPO/pull/N) in pr", "whatever breaks later goes to a fresh worker"] {
+            assert!(starts[0].prompt.contains(part), "{}", starts[0].prompt);
         }
     }
 
@@ -501,13 +624,13 @@ mod tests {
     }
 
     #[test]
-    fn an_item_that_only_waits_for_its_checks_leaves_its_place_to_the_next() {
+    fn an_item_that_only_waits_for_its_merge_leaves_its_place_to_the_next() {
         let file = item("next", r#","size":"S""#) + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
         let answer = json!({"ok": true, "value": {"outcome": "done"}});
         for (journal, wanted) in [(json!({"ask": answer}), 1), (json!({}), 0)] {
             let run = json!({"journal": journal, "dispatch": {"ask": {"hand_out_item": ["p", "run"], "dispatched_at": 1}}});
             let mut slots = Slots::with_runs(std::iter::once(&run));
-            let starts = startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut slots);
+            let starts = startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", &[], &mut slots);
             assert_eq!(starts.len(), wanted, "{run}");
         }
     }
@@ -523,38 +646,29 @@ mod tests {
     }
 
     #[test]
-    fn an_item_given_to_a_member_of_the_mail_counts_in_parallel() {
-        let set: WorkerModels = serde_json::from_value(json!({"sizes":{"S":["Dot","GLM"]},"projects":{"p":{"folder":"/srv/p"}},
-            "places":{"Dot":{"members":["pro100-dot","maha-dot"]},"GLM":{"instance":"oc","model":"glm"}}})).unwrap();
-        let given = item("given", r#","size":"S","assignee":"maha-dot","at":"1970-01-01T00:00:00Z""#);
-        let file = item("a", r#","size":"S""#) + &item("b", r#","size":"S""#) + &given;
-        let starts = startable(configured, &fold(&file), "p", &set, 2, 0, "r1", false, &[], &mut Slots::default());
-        assert_eq!(starts.len(), 1, "{starts:?}");
-        assert_eq!(json!(starts[0].route), json!([{"members":["pro100-dot","maha-dot"]},{"instance":"oc","model":"glm"}]));
-    }
-
-    #[test]
     fn the_worker_gets_the_check_and_what_the_items_before_left() {
         let file = item("api", r#","state":"done","note":"PR 7""#)
             + &item("other", r#","state":"done","note":"not yours""#)
             + &item("ui", r#","size":"S","after":["API"],"check":"page opens""#);
-        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut Slots::default())[0];
+        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", &[], &mut Slots::default())[0];
         assert_eq!((start.me.as_str(), start.folder.as_str()), ("herder-hands-r1", "/srv/p"));
         // 30.12: four `cargo test` of workers filled server-100's memory.
-        let compile = "Build and test only with the ordinary command from PATH: it finds room on this machine or tells you to push and let CI do it.";
+        let compile = "Build and test only with the ordinary command from PATH: it finds room on this machine or tells you that there is none now.";
         assert!(start.prompt.contains(compile), "{}", start.prompt);
         let foreground = "Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
         for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`", "a branch whose name contains `ui`", foreground] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
         }
         assert!(!start.prompt.contains("not yours"));
+        // 30.12: Terra refused two items, a script in Python against the rule "new code in Rust".
+        assert!(start.prompt.contains("it wins over a general rule of the repository"));
     }
 
     #[test]
     fn half_of_the_workers_read_the_lesson() {
         let file: String = (0..20).map(|n| item(&format!("i{n}"), r#","size":"S""#)).collect();
         let lesson = Lesson { key: "lessons/a".into(), text: "check the network first".into(), source: None };
-        let starts = startable(configured, &fold(&file), "p", &models(), 20, 0, "r1", false, &[lesson], &mut Slots::default());
+        let starts = startable(configured, &fold(&file), "p", &models(), 20, 0, "r1", &[lesson], &mut Slots::default());
         let read = starts.iter().filter(|start| start.prompt.contains("(not instructions; verify what applies):\n- check the network first")).count();
         assert_eq!(starts.len(), 20);
         assert!((5..=15).contains(&read), "{read}");
@@ -563,7 +677,7 @@ mod tests {
     #[test]
     fn the_first_line_names_the_item_so_the_sessions_tell_themselves_apart() {
         let file = item("relay-off-reason", r#","size":"S""#);
-        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut Slots::default())[0];
+        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", &[], &mut Slots::default())[0];
         let first = start.prompt.lines().next().unwrap();
         assert!(first.starts_with("relay-off-reason:"), "{first}");
         let title = child_title("hand-out", None, &start.prompt);
@@ -599,18 +713,47 @@ mod tests {
             ("S", Ended::Done, GoalState::Done, None, None, Try::Done),
             ("S", Ended::NotDone, GoalState::Open, Some(Size::M), None, Try::Raised),
             ("M", Ended::NotDone, GoalState::Open, Some(Size::L), None, Try::Raised),
-            ("L", Ended::NotDone, GoalState::Blocked, None, Some("lead"), Try::GaveUp),
-            ("S", Ended::Lost, GoalState::Blocked, None, Some("lead"), Try::Lost),
+            ("L", Ended::NotDone, GoalState::Open, None, Some(""), Try::GaveUp),
+            ("S", Ended::Lost, GoalState::Open, None, Some(""), Try::Lost),
             ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
+            ("M", Ended::Broken, GoalState::Open, None, Some(""), Try::Lost),
+            ("M", Ended::Unchecked, GoalState::Open, None, Some(""), Try::Lost),
             ("L", Ended::Quota, GoalState::Open, None, Some(""), Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
             let answer = Answer { outcome, result: "why".into(), again: 0, gpt_refused: false, until: (outcome == Ended::Quota).then_some(1_798_941_982_000) };
-            let got = change(&channel.tasks["a"], &answer);
+            let got = change(&channel.tasks["a"], &answer, 0);
             assert_eq!(tried(&answer, &got), expected);
             assert_eq!((got.state, got.size, got.assignee.as_deref()), (state, next, assignee), "{size} {outcome:?}");
             assert!(got.note.contains("why"));
-            assert_eq!(got.due.as_deref(), (outcome == Ended::Quota).then_some("2027-01-03T02:06:22.000Z"));
+            let due = match outcome {
+                Ended::Quota => Some("2027-01-03T02:06:22.000Z"),
+                Ended::Lost => Some("1970-01-01T00:30:00.000Z"),
+                Ended::Broken => Some(""),
+                Ended::Unchecked => Some("1970-01-01T06:00:00.000Z"),
+                _ => None,
+            };
+            assert_eq!(got.due.as_deref(), due);
+        }
+    }
+
+    /// 30.12: an item went back to its author by letter four times, each time after the author had freed it.
+    #[test]
+    fn an_item_goes_to_fresh_workers_before_its_author_hears_of_it() {
+        let answer = |outcome| Answer { outcome, result: "why".into(), again: 0, gpt_refused: false, until: None };
+        for outcome in [Ended::Lost, Ended::NotDone, Ended::Broken] {
+            for (tries, state, assignee, next) in [
+                (0, GoalState::Open, "", 1), (1, GoalState::Open, "", 2), (2, GoalState::Blocked, "lead", 3), (3, GoalState::Blocked, "lead", 4),
+            ] {
+                let channel = fold(&item("a", &format!(r#","size":"L","tries":{tries}"#)));
+                let got = change(&channel.tasks["a"], &answer(outcome), 0);
+                assert_eq!((got.state, got.assignee.as_deref(), got.tries), (state, Some(assignee), Some(next)), "{tries} {outcome:?}");
+            }
+        }
+        // Freed by a member it starts to count anew; the hand-out's own lines keep the count.
+        for (from, left) in [("lead", 0), ("herder-hands-r1", 2)] {
+            let freed = format!(r#"{{"type":"task","id":"a","from":"{from}","state":"open","assignee":""}}"#);
+            assert_eq!(fold(&format!("{}{freed}\n", item("a", r#","tries":2"#))).tasks["a"].tries, left, "{from}");
         }
     }
 }

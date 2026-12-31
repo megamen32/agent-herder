@@ -10,6 +10,7 @@ fn ask(run: &str, item: &str, model: &str, at: u64, said: Said) -> Dispatch {
         topic: "p".into(),
         item: item.into(),
         model: model.into(),
+        actual_model: None,
         at_ms: at * MIN,
         answered_ms: (said != Said::Waiting).then_some((at + 10) * MIN),
         session: Some(format!("{run}-{item}-{at}")),
@@ -275,4 +276,13 @@ fn rows_become_a_table_of_models_and_sizes() {
     let cell = &super::model_results::table(&rows, &Default::default()).cells[0];
     assert_eq!(cell.percent, None, "no percentages below 20 tries");
     assert!(!cell.sparse);
+}
+
+#[test]
+fn a_red_pr_is_not_solved_and_only_the_first_try_counts_as_solved() {
+    let finals = json!([{"id": "a", "outcome": "done", "red": true}, {"id": "b", "outcome": "done"}]);
+    assert_eq!((end_of(Some(&finals), true, "a"), end_of(Some(&finals), true, "b")), (End::NotDone, End::Done));
+    let row = |outcome| super::model_results::Row { model: "m".into(), size: Size::S, outcome, minutes: None, sessions: vec![] };
+    let rows = [Outcome::First, Outcome::Repaired, Outcome::NotDone, Outcome::GivenOn, Outcome::Cut].map(row);
+    assert_eq!(super::model_results::tried(&rows), [(("m".to_owned(), Size::S), (1, 3))].into());
 }

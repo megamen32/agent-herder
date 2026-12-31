@@ -13,7 +13,7 @@ fn with_neighbours(configured: &[Arc<Peer>], neighbours: Vec<Arc<Peer>>) -> Vec<
 
 impl Fleet {
     /// Every owner this machine can address now, its meshd neighbours included.
-    pub(super) async fn everyone(&self) -> Vec<Arc<Peer>> {
+    pub async fn everyone(&self) -> Vec<Arc<Peer>> {
         let mut configured = self.peers.clone();
         if let Some(readers) = &self.local_peers {
             configured.extend((readers)().into_iter().map(Arc::new));

@@ -112,3 +112,14 @@ fn the_worktree_sweep_workflow_compiles_and_looks_every_hour() {
 fn the_nightly_live_path_workflow_compiles() {
     compile_workflow(include_str!("../../workflows/nightly-live-path.ts")).unwrap();
 }
+
+#[test]
+fn the_orphan_files_sweep_recipe_compiles_with_one_monthly_trigger() {
+    let recipe: serde_json::Value =
+        serde_json::from_str(include_str!("../../workflows/orphan-files-sweep.json")).unwrap();
+    let source = recipe["source"].as_str().unwrap();
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(triggers[0].cron.as_deref(), Some("35 4 1 * *"));
+}
