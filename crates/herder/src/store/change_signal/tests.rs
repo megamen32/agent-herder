@@ -98,3 +98,32 @@ fn a_committed_outbox_write_notifies_an_independent_reader() {
     ).unwrap();
     assert_eq!(value, "{}");
 }
+
+#[test]
+fn settling_a_change_invalidates_only_that_database_and_rescan_invalidates_all() {
+    let signal = Signal::new(Topic::Callbacks);
+    let a = PathBuf::from("/a/state.db");
+    let b = PathBuf::from("/b/state.db");
+    assert_eq!(signal.revision(&a), None);
+    {
+        let mut state = signal.state.lock().unwrap();
+        let revision = state.next_revision();
+        state
+            .revisions
+            .extend([(a.clone(), revision), (b.clone(), revision)]);
+        state.dirty.insert(a.clone());
+    }
+    assert_eq!(signal.revision(&a), None);
+    assert_eq!(signal.revision(&b), Some(1));
+    assert_eq!(
+        signal.state.lock().unwrap().settle(),
+        Some(Wake::Changed(HashSet::from([a.clone()])))
+    );
+    assert_eq!(signal.revision(&a), Some(2));
+    assert_eq!(signal.revision(&b), Some(1));
+    signal.roster_changed();
+    assert_eq!(signal.revision(&b), None);
+    assert_eq!(signal.state.lock().unwrap().settle(), Some(Wake::Roster));
+    assert_eq!(signal.revision(&a), Some(3));
+    assert_eq!(signal.revision(&b), Some(3));
+}

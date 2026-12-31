@@ -46,6 +46,7 @@ for line in sys.stdin:
             )
         };
         let policy = Arc::new(OwnerPolicy {
+            callback_cache: Default::default(),
             semantic_profile: None,
             existing_sessions: Vec::new(),
             principal: f.policy.principal.clone(),

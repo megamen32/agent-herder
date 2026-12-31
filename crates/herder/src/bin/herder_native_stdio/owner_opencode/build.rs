@@ -306,6 +306,7 @@ pub fn build_with_registry(
         action: Action::Write,
     }];
     let policy = Arc::new(OwnerPolicy {
+        callback_cache: Default::default(),
         semantic_profile: opened.profile_path.clone(),
         existing_sessions: opened.owner.existing_sessions,
         principal,

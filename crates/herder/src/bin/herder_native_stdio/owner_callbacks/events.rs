@@ -45,6 +45,7 @@ pub(super) fn sse_events(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<Value> {
 pub(super) enum ScanKind<'a> {
     Full,
     InputPolling,
+    Store,
     Reactive(&'a HashSet<DirtySession>),
     Legacy,
 }
@@ -59,6 +60,9 @@ pub(super) fn scan_includes(
 ) -> bool {
     match kind {
         ScanKind::Full => true,
+        // Existing native event and polling schedules own history discovery.
+        // Store changes refresh registrations and can unblock queued work.
+        ScanKind::Store => false,
         ScanKind::InputPolling => callback_inputs,
         ScanKind::Legacy => !event_feed && !callback_inputs,
         ScanKind::Reactive(dirty) => dirty.iter()

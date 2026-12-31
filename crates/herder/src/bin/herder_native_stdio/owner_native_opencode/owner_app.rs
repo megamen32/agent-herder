@@ -34,10 +34,7 @@ impl OwnerApp {
                 return CallToolResult::structured_error(json!({"code":code,"effect":"none"}));
             }
         };
-        let callbacks = match super::super::owner_reads::read_store(&self.policy).and_then(|db| {
-            herder::application::completion::session_callbacks(&db, &canonical.0)
-                .map_err(|_| "scope_unavailable")
-        }) {
+        let callbacks = match super::super::owner_reads::callback_receipts(&self.policy, &canonical.0) {
             Ok(callbacks) => callbacks,
             Err(code) => {
                 return CallToolResult::structured_error(json!({"code":code,"effect":"none"}));

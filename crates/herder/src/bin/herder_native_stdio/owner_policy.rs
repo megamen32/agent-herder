@@ -27,6 +27,7 @@ pub fn is_member(
 /// This policy is constructed only by the explicit trusted-owner launcher.
 /// It never acquires the authority gate: callers may already hold that gate.
 pub struct OwnerPolicy {
+    pub(super) callback_cache: super::owner_callbacks::store_cache::CallbackCache,
     pub principal: herder::auth::identity::PrincipalId,
     pub instance: InstanceRef,
     /// Provider selected by the protected owner profile. A registration proof
@@ -297,6 +298,7 @@ mod tests {
     fn member_grants_keep_exact_principal_session_and_action() {
         use herder::auth::identity::{Action, Grant, PrincipalId, PrivateResource};
         let policy = OwnerPolicy {
+            callback_cache: Default::default(),
             principal: PrincipalId("owner".into()),
             instance: InstanceRef {
                 node: NodeRef("node".into()),
@@ -365,6 +367,7 @@ mod tests {
 
     fn policy(instance: &InstanceRef, harness: &str) -> OwnerPolicy {
         OwnerPolicy {
+            callback_cache: Default::default(),
             principal: herder::auth::identity::PrincipalId("owner".into()),
             instance: instance.clone(),
             harness: harness.into(),
@@ -489,6 +492,7 @@ mod tests {
         .unwrap();
         for (harness, expected) in [("chatgpt", true), ("zai", false), ("codex", false)] {
             let policy = OwnerPolicy {
+                callback_cache: Default::default(),
                 principal: herder::auth::identity::PrincipalId("owner".into()),
                 instance: instance.clone(),
                 harness: harness.into(),
@@ -538,6 +542,7 @@ mod tests {
         )
         .unwrap();
         let mut policy = OwnerPolicy {
+            callback_cache: Default::default(),
             principal: herder::auth::identity::PrincipalId("owner".into()),
             instance: i.clone(),
             harness: "chatgpt".into(),

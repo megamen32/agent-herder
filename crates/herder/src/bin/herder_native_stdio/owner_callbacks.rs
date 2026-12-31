@@ -32,6 +32,8 @@ pub(super) mod stopping;
 mod delivery;
 #[path = "owner_callbacks/store_loops.rs"]
 mod store_loops;
+#[path = "owner_callbacks/store_cache.rs"]
+pub(super) mod store_cache;
 #[path = "owner_callbacks/spool.rs"]
 mod spool;
 #[path = "owner_callbacks/route_pick.rs"]
@@ -142,12 +144,18 @@ fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bo
 pub(super) struct CallbackWaker {
     wake: tokio::sync::mpsc::UnboundedSender<CallbackWake>,
     store_signals: [std::sync::Arc<herder::store::change_signal::Signal>; 2],
+    full_interval: Duration,
 }
 
 impl CallbackWaker {
     pub(super) fn admit(&self, owner: &BoundOwner) {
+        self.watch_store(owner);
         startup::enable_wal(std::iter::once(owner));
         watch_owner(owner, &self.wake);
+    }
+
+    fn watch_store(&self, owner: &BoundOwner) {
+        owner.policy.callback_cache.attach(&self.store_signals[0], self.full_interval);
     }
 
     pub(super) fn roster_changed(&self) {
@@ -191,37 +199,44 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
         }
     });
     let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
-    if let Some(owners) = snapshot(&bindings) {
-        for owner in owners.iter() {
-            watch_owner(owner, &wake_tx);
-        }
-    }
     use herder::store::change_signal::{Signal, Topic};
     let topics = [Topic::Callbacks, Topic::CodexCloud];
     let store_signals = topics.map(|topic| std::sync::Arc::new(Signal::new(topic)));
+    let full_interval = Duration::from_millis(store_loops::configured_interval());
+    let store_wake = std::sync::Arc::new(tokio::sync::Notify::new());
     let waker = CallbackWaker {
         wake: wake_tx.clone(),
         store_signals: store_signals.clone(),
+        full_interval,
     };
+    if let Some(owners) = snapshot(&bindings) {
+        for owner in owners.iter() {
+            waker.watch_store(owner);
+            watch_owner(owner, &wake_tx);
+        }
+    }
+    let scan_wake = store_wake.clone();
     let scan_bindings = bindings.clone();
     let state = std::sync::Arc::new(std::sync::Mutex::new(ScanState::default()));
     let mut tick = 0u32;
-    enum Request { Legacy, InputPolling, Full, Reactive(HashSet<DirtySession>) }
+    enum Request { Legacy, InputPolling, Full, Store, Reactive(HashSet<DirtySession>) }
     tokio::spawn(async move {
         // Timer-only owners have no watcher clone, so retain the sender here.
         let _wake_guard = wake_tx;
         let mut legacy = tokio::time::interval(Duration::from_secs(2));
         legacy.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        legacy.reset();
         let mut polling = tokio::time::interval(Duration::from_secs(45));
         polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         polling.reset();
-        let mut fallback = tokio::time::interval(Duration::from_secs(5 * 60));
+        let mut fallback = tokio::time::interval(full_interval);
         fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let (request,event) = tokio::select! {
                 _ = legacy.tick() => (Request::Legacy,false),
                 _ = polling.tick() => (Request::InputPolling,false),
                 _ = fallback.tick() => (Request::Full,false),
+                _ = scan_wake.notified() => (Request::Store,false),
                 wake = wake_rx.recv() => match wake {
                     Some(CallbackWake::Full) => (Request::Full,true),
                     Some(CallbackWake::Dirty(first)) => {
@@ -249,6 +264,7 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
                     Request::Legacy => ScanKind::Legacy,
                     Request::InputPolling => ScanKind::InputPolling,
                     Request::Full => ScanKind::Full,
+                    Request::Store => ScanKind::Store,
                     Request::Reactive(dirty) => ScanKind::Reactive(dirty),
                 };
                 let plan = plan_scan_shared(&owners,&planner,kind);
@@ -266,7 +282,8 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
         }
     });
     for (topic, signal) in topics.into_iter().zip(store_signals) {
-        store_loops::start(bindings.clone(), topic, signal);
+        let discovery = (topic == Topic::Callbacks).then(|| store_wake.clone());
+        store_loops::start(bindings.clone(), topic, signal, discovery, full_interval);
     }
     waker
 }

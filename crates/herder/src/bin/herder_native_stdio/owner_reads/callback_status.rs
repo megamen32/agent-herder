@@ -29,11 +29,17 @@ where
 }
 
 pub(in super::super) fn observe(policy: &super::OwnerPolicy, child: &str, observation: Value) -> Value {
-    let receipts = super::read_store(policy).and_then(|db| {
-        herder::application::completion::session_callbacks(&db, child)
-            .map_err(|_| "scope_unavailable")
-    });
-    project(observation, child, receipts)
+    project(observation, child, receipts(policy, child))
+}
+
+/// Only used after the request has passed its fresh session grant check.
+pub(in super::super) fn receipts(policy: &super::OwnerPolicy, child: &str) -> super::ReadResult<Vec<Value>> {
+    policy.callback_cache.receipts(&policy.db, child, || {
+        super::read_store(policy).and_then(|db| {
+            herder::application::completion::session_callbacks(&db, child)
+                .map_err(|_| "scope_unavailable")
+        })
+    })
 }
 
 fn project(mut observation: Value, child: &str, receipts: super::ReadResult<Vec<Value>>) -> Value {

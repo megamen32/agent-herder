@@ -92,6 +92,7 @@ use super::*;
                 _temporary: temporary,
                 root,
                 policy: OwnerPolicy {
+                    callback_cache: Default::default(),
                     semantic_profile: None,
                     existing_sessions: Vec::new(),
                     principal: PrincipalId("alice".into()),

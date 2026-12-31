@@ -118,9 +118,9 @@ struct ObservedOwner {
 fn observe_scan(bindings: &[std::sync::Arc<BoundOwner>], kind: ScanKind<'_>, queued: &HashSet<RegistrationKey>) -> Vec<ObservedOwner> {
     bindings.iter().enumerate().filter(|(_,b)| b.adapter_available)
         .filter_map(|(index,b)| {
-            let children=tracked_children(b).ok()?;
-            let evidence=evidence::Evidence::load(b,&children).unwrap_or_default();
-            let keyed:Vec<_>=children.into_iter().map(|child| {
+            let snapshot=b.policy.callback_cache.scan(b,matches!(kind,ScanKind::Full)).ok()?;
+            let evidence=&snapshot.evidence;
+            let keyed:Vec<_>=snapshot.children.iter().cloned().map(|child| {
                 let key=registration_key(&b.policy.db,&b.policy.generation,&b.policy.principal.0,&child);
                 (key,child)
             }).collect();

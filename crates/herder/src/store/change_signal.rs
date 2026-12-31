@@ -2,7 +2,7 @@
 //! receipts: only the consumer's validated SQLite read can authorize work.
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -83,6 +83,36 @@ struct State {
     dirty: HashSet<PathBuf>,
     roster: bool,
     uncertain: bool,
+    // Only paths with a live directory subscription can serve cached reads.
+    revisions: HashMap<PathBuf, u64>,
+    revision: u64,
+}
+
+impl State {
+    fn next_revision(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    fn settle(&mut self) -> Option<Wake> {
+        if std::mem::take(&mut self.uncertain) | std::mem::take(&mut self.roster) {
+            self.dirty.clear();
+            let revision = self.next_revision();
+            self.revisions.values_mut().for_each(|old| *old = revision);
+            return Some(Wake::Roster);
+        }
+        if self.dirty.is_empty() {
+            return None;
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        let revision = self.next_revision();
+        for path in &dirty {
+            if let Some(old) = self.revisions.get_mut(path) {
+                *old = revision;
+            }
+        }
+        Some(Wake::Changed(dirty))
+    }
 }
 
 pub(crate) struct Signal {
@@ -133,6 +163,16 @@ impl Signal {
         })
     }
 
+    /// None means consumers must read through: there is no live watch or
+    /// a possible commit has not passed the WAL notification debounce yet.
+    pub(crate) fn revision(&self, db: &Path) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.uncertain || state.roster || state.dirty.contains(db) {
+            return None;
+        }
+        state.revisions.get(db).copied()
+    }
+
     /// Watch the directory, not the WAL inode: SQLite may replace the WAL.
     pub(crate) fn watch_paths(
         &self,
@@ -161,6 +201,11 @@ impl Signal {
             .map(Path::to_owned)
             .collect();
         let Some(watcher) = watcher.as_mut() else {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revisions
+                .clear();
             return wanted.is_empty();
         };
         directories.retain(|dir| {
@@ -173,6 +218,22 @@ impl Signal {
         for dir in wanted.difference(directories).cloned().collect::<Vec<_>>() {
             if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
                 directories.insert(dir);
+            }
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.revisions.retain(|path, _| {
+            paths.contains(path)
+                && path
+                    .parent()
+                    .is_some_and(|parent| directories.contains(parent))
+        });
+        let revision = state.next_revision();
+        for path in paths {
+            if path
+                .parent()
+                .is_some_and(|parent| directories.contains(parent))
+            {
+                state.revisions.entry(path).or_insert(revision);
             }
         }
         wanted.is_subset(directories)
@@ -205,12 +266,8 @@ impl Signal {
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                     }
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if std::mem::take(&mut state.uncertain) | std::mem::take(&mut state.roster) {
-                        state.dirty.clear();
-                        return Wake::Roster;
-                    }
-                    if !state.dirty.is_empty() {
-                        return Wake::Changed(std::mem::take(&mut state.dirty));
+                    if let Some(wake) = state.settle() {
+                        return wake;
                     }
                 }
             }

@@ -2,6 +2,7 @@ use super::*;
 
 // This query is a read-only hint. Recheck the child and parent grants before
 // using either address. Unattributed roots require no adapter or gate call.
+#[derive(Clone)]
 pub(super) struct TrackedChild {
     pub(super) reference: String,
     pub(super) target: herder::mcp::catalog::DeliveryPeer,
