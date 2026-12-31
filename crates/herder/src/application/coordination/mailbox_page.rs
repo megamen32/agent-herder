@@ -349,6 +349,7 @@ fn topic(
             let ask = Ask {
                 me,
                 cursor: since,
+                newest: false,
                 limit: PAGE_LETTERS,
                 tags: &tags,
                 all: param(params, "all") == Some("1"),
