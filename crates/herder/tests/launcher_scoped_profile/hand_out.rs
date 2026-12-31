@@ -36,7 +36,8 @@ fn of_equals_the_hand_out_takes_the_week_furthest_behind_and_saves_nothing() {
     let f = Fixture::new_in(&std::env::temp_dir());
     let dir = f.root.join("channels");
     fs::create_dir(&dir).unwrap();
-    let settings = json!({"sizes":{"M":[["Opus","Astra"]]},
+    let settings = json!({"codingRatingOverrides":{"c/opus":100,"p/astra":94},
+        "sizes":{"M":[["Opus","Astra"]]},
         "places":{"Opus":{"instance":"fake","model":"c/opus"},"Astra":{"instance":"fake","model":"p/astra"}}}).to_string();
     fs::write(dir.join("worker-models.json"), &settings).unwrap();
     fs::write(dir.join("worker-prices.json"), json!({"models":{
