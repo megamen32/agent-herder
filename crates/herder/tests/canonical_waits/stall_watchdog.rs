@@ -4,15 +4,17 @@ use sha2::{Digest, Sha256};
 mod read_census_fixture;
 use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
     Auto,
     Superseded,
     PriorManual,
     Wait,
     LostAck,
+    LostAckDisplaced,
     Normal,
     Stop,
+    UnconfirmedStop,
     NotSent,
     Reject,
     Stale,
@@ -43,10 +45,10 @@ impl BrowserInputInterrupt for Browser {
     }
     fn interrupt_input(&self, _: &SessionAddress, _: &str) -> InterruptAttempt {
         self.0.fetch_add(1, Ordering::SeqCst);
-        if self.2 == Case::NotSent {
-            InterruptAttempt::DefinitelyNotSent
-        } else {
-            InterruptAttempt::Interrupted
+        match self.2 {
+            Case::NotSent => InterruptAttempt::DefinitelyNotSent,
+            Case::UnconfirmedStop => InterruptAttempt::OutcomeUnknown,
+            _ => InterruptAttempt::Interrupted,
         }
     }
 }
@@ -131,9 +133,10 @@ async fn run_ticks(case: Case) {
     o.native
         .reject_submit
         .store(case == Case::Reject, Ordering::SeqCst);
-    o.native
-        .lost_ack
-        .store(case == Case::LostAck, Ordering::SeqCst);
+    o.native.lost_ack.store(
+        matches!(case, Case::LostAck | Case::LostAckDisplaced),
+        Ordering::SeqCst,
+    );
     let browser = Arc::new(Browser(AtomicUsize::new(0), o.native.clone(), case));
     let tick = || {
         let deliver: Arc<dyn ApplicationPort> = if stop_after_ack {
@@ -210,9 +213,17 @@ async fn run_ticks(case: Case) {
             }
             continue;
         }
-        if case == Case::LostAck && n == 2 {
+        if n >= 2
+            && matches!(case, Case::LostAck | Case::LostAckDisplaced | Case::UnconfirmedStop)
+        {
             assert_eq!(browser.0.load(Ordering::SeqCst), 1);
-            break;
+            let submits = match case {
+                Case::LostAckDisplaced => 3,
+                Case::LostAck => 2,
+                _ => 1,
+            };
+            assert_eq!(o.native.submits.load(Ordering::SeqCst), submits, "{case:?}");
+            continue; // more ticks must not retry the ambiguous effect or create a second question
         }
         assert_eq!(browser.0.load(Ordering::SeqCst), n);
         if stop_after_ack {
@@ -260,8 +271,41 @@ async fn run_ticks(case: Case) {
         }
         assert_eq!(
             o.native.submits.load(Ordering::SeqCst),
-            if case == Case::NotSent { 1 } else { n + 1 }
+            if matches!(case, Case::NotSent | Case::UnconfirmedStop) { 1 } else { n + 1 }
         );
+        if case == Case::LostAckDisplaced {
+            // The delivery fence admits a new input only after the unknown dispatch
+            // ages out. Advance the fixture's ledger timestamps, not its outcome.
+            o.store.change(
+                "BEGIN;
+                 UPDATE intents SET created_at='2000-01-01T00:00:00Z', updated_at='2000-01-01T00:00:00Z'
+                   WHERE state='unknown' AND request_key LIKE 'stall-continue:%';
+                 UPDATE humanstop_dispatches SET updated_at='2000-01-01T00:00:00Z'
+                   WHERE intent_id IN (SELECT intent_id FROM intents
+                     WHERE state='unknown' AND request_key LIKE 'stall-continue:%');
+                 COMMIT;",
+            );
+            o.native.lost_ack.store(false, Ordering::SeqCst);
+            let new = initial
+                .call(
+                    &identity(),
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        settings: None,
+                        attachments: None,
+                        session_ref: o.session.clone(),
+                        message: "new input after lost continuation ACK".into(),
+                        mode: catalog::DeliveryMode::Start,
+                        request_key: "new-input".into(),
+                        sender: None,
+                        expected_turn: None,
+                    }),
+                )
+                .await;
+            assert!(
+                new.as_ref().is_some_and(|r| r.is_error != Some(true)),
+                "{new:?}"
+            );
+        }
     }
     let c = Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
     if case == Case::Reject {
@@ -288,11 +332,21 @@ async fn run_ticks(case: Case) {
         }
         assert_eq!(browser.0.load(Ordering::SeqCst), 2);
     }
+    let asked = matches!(
+        case,
+        Case::Auto
+            | Case::Normal
+            | Case::NotSent
+            | Case::LostAck
+            | Case::LostAckDisplaced
+            | Case::UnconfirmedStop
+    );
     assert_eq!(
-        c.query_row("SELECT count(*) FROM requests", [], |r| r
+        c.query_row("SELECT count(*) FROM requests WHERE receipt IS NULL", [], |r| r
             .get::<_, usize>(0))
             .unwrap(),
-        0
+        usize::from(asked),
+        "{case:?}"
     );
 }
 
@@ -317,6 +371,8 @@ async fn watchdog_proven_unsent_retries_and_rejected_delivery_escalates() {
         Case::NotSent,
         Case::Reject,
         Case::LostAck,
+        Case::LostAckDisplaced,
+        Case::UnconfirmedStop,
     ] {
         run_ticks(case).await;
     }
