@@ -274,7 +274,17 @@ async fn run_ticks(case: Case) {
             if matches!(case, Case::NotSent | Case::UnconfirmedStop) { 1 } else { n + 1 }
         );
         if case == Case::LostAckDisplaced {
-            // A newer input does not establish whether the earlier continuation was sent.
+            // The delivery fence admits a new input only after the unknown dispatch
+            // ages out. Advance the fixture's ledger timestamps, not its outcome.
+            o.store.change(
+                "BEGIN;
+                 UPDATE intents SET created_at='2000-01-01T00:00:00Z', updated_at='2000-01-01T00:00:00Z'
+                   WHERE state='unknown' AND request_key LIKE 'stall-continue:%';
+                 UPDATE humanstop_dispatches SET updated_at='2000-01-01T00:00:00Z'
+                   WHERE intent_id IN (SELECT intent_id FROM intents
+                     WHERE state='unknown' AND request_key LIKE 'stall-continue:%');
+                 COMMIT;",
+            );
             o.native.lost_ack.store(false, Ordering::SeqCst);
             let new = initial
                 .call(
@@ -291,7 +301,10 @@ async fn run_ticks(case: Case) {
                     }),
                 )
                 .await;
-            assert!(new.is_some_and(|r| r.is_error != Some(true)));
+            assert!(
+                new.as_ref().is_some_and(|r| r.is_error != Some(true)),
+                "{new:?}"
+            );
         }
     }
     let c = Connection::open(o.store.db.with_extension("human-requests.sqlite")).unwrap();
