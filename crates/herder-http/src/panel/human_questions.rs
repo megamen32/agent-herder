@@ -207,6 +207,9 @@ fn ordinary_row(row:&Value)->Option<Value> {
     if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
     if user {item["question"]=json!(row["question"].as_str()?);}
     if row["delivery"]=="unconfirmed" {item["delivery"]=json!("unconfirmed");}
+    if user && read_only && row["reply_in_chat"]==true && row["delivery"]!="unconfirmed" {
+        item["reply_in_chat"]=json!(true);
+    }
     if !read_only {
         let options=row["options"].as_array().map_or(&[][..],Vec::as_slice);
         if options.len()>herder::application::human_request::choices::MAX_OPTIONS
@@ -409,6 +412,13 @@ mod tests {
         let hidden=ordinary_row(&secret).unwrap();
         assert_eq!(hidden["read_only"],true);
         assert!(!hidden.to_string().contains("PRIVATE"));
+        assert!(hidden.get("reply_in_chat").is_none());
+        let mut plain=user.clone();
+        plain["read_only"]=json!(true);
+        plain["reply_in_chat"]=json!(true);
+        assert_eq!(ordinary_row(&plain).unwrap()["reply_in_chat"],true);
+        plain["delivery"]=json!("unconfirmed");
+        assert!(ordinary_row(&plain).unwrap().get("reply_in_chat").is_none());
         let too_many=json!(["1","2","3","4","5","6","7"].map(|l|json!({"label":l})));
         let mut filed=user.clone();
         filed["read_only"]=json!(true);
