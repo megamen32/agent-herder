@@ -335,12 +335,20 @@ export function keptPlaces(route: any[], judged: any[]): any[] {
 
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.
 export default async function main(args: { takeMs?: number; quietMs?: number; lookMs?: number } = {}) {
-  const call = (tool: string, args: unknown): Promise<any> => retry(5, async (attempt) => {
-    if (attempt > 1) await sleep(30000);
-    return herder(tool, args as Record<string, unknown>);
-  });
+  const CANCELLED = "hand-out goal cancelled";
+  const cancelled = (error: unknown) => error instanceof Error && error.message === CANCELLED;
+  const call = async (tool: string, args: unknown): Promise<any> => {
+    const input = args as Record<string, unknown>;
+    // Includes assignment written in the chosen member's name and late hand-back.
+    const reply = await retry(5, async (attempt) => {
+      if (attempt > 1) await sleep(30000);
+      return herder(tool, tool === "goal_set" ? { ...input, unlessCancelled: true } : input);
+    });
+    if (tool === "goal_set" && reply.task?.state === "cancelled") throw new Error(CANCELLED);
+    return reply;
+  };
   const freshExports: Array<{ id: string; markdown: string }> = [];
-  const work = async (topic: string, start: any) => {
+  const workItem = async (topic: string, start: any) => {
     const item = { topic, me: start.me, id: start.id };
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
@@ -373,6 +381,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           }
         }
       } catch (error) {
+        if (cancelled(error)) throw error;
         await log(`router: ${start.id}: ${String(error).slice(0, 180)}; using usual route`);
       }
     }
@@ -385,7 +394,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (asked > 1 || start.router) {
           // Active is an open state: the holder gets the current route even when nothing changes.
           try { current = currentPlaces(current, await call("goal_set", { ...item, state: "active" })); }
-          catch (_) { /* Keep the last known route when refresh fails. */ }
+          catch (error) { if (cancelled(error)) throw error; /* Keep the last known route when refresh fails. */ }
         }
         const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
         return ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
@@ -515,6 +524,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
+      if (cancelled(error)) throw error;
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
       answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
@@ -534,6 +544,13 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       ...(dotActionExports.length ? { dotActionExports } : {}),
       ...(answer.dotActionExport ? { dotActionExport: answer.dotActionExport, dotSession: answer.dotSession } : {}),
     };
+  };
+  const work = async (topic: string, start: any) => {
+    try { return await workItem(topic, start); }
+    catch (error) {
+      if (cancelled(error)) return { id: start.id, outcome: "gone" };
+      throw error;
+    }
   };
   const list = await call("goal_list", { start: 100 });
   // A place whose sign-in was refused is passed over for an hour; its coordinator gets one letter (same nonce, one letter).

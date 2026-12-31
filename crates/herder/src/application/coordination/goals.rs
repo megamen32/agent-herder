@@ -10,7 +10,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_task, follow_hint, owner_hint, topic_for_workspace,
+    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_task_guarded, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -91,6 +91,8 @@ struct SetArgs {
     kind_answer: Option<String>,
     #[serde(default, deserialize_with = "yes_or_no")]
     follow: Option<bool>,
+    #[serde(default)]
+    unless_cancelled: bool,
     answer: Option<hand_out::Answer>,
 }
 
@@ -449,7 +451,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     .transact(&path, |channel| {
                         let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
                         let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
-                        match decide_task(channel, &topic, line, &clock) {
+                        match decide_task_guarded(channel, &topic, line, &clock, args.unless_cancelled) {
                             Ok(decision) => {
                                 let now = super::goal_tree::after(channel, &decision.task);
                                 let hint = super::goal_tree::with_hint(&now, &decision.task, plan_hint(channel, &decision.task));

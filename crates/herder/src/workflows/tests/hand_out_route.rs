@@ -118,6 +118,54 @@ fn the_free_judge_answer_is_read_by_the_engine_and_moves_the_item() {
     }
 }
 
+
+/// Once a router's result reads back as cancelled, the workflow may not send
+/// a worker request, assignment letter, retry note or another goal update.
+#[test]
+fn cancellation_during_router_stops_hand_out() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let start = json!({"id":"one","topic":"plan","me":"herder-hands-job","folder":"/",
+        "prompt":"do it","route":[{"instance":"i","model":"worker"}],
+        "router":{"models":[{"instance":"i","model":"judge"}],"prompt":"which kind?","by":"Free"}});
+    let (mut journal, mut returned_cancelled) = (Journal::new(), false);
+    for _ in 0..40 {
+        let calls = match run_step(&source, &journal, &json!({})) {
+            StepResult::Completed(value) => {
+                assert!(returned_cancelled);
+                assert_eq!(json!(value), json!([{"id":"one","outcome":"gone"}]));
+                return;
+            }
+            StepResult::Suspended(calls) => calls,
+            other => panic!("{other:?}"),
+        };
+        for call in calls {
+            assert!(!returned_cancelled || (!matches!(call.kind.as_str(), "agent.ask")
+                && !matches!(call.args["tool"].as_str(), Some("goal_set" | "mailbox_post"))),
+                "late effect after cancellation: {:?}", call.args);
+            let args = &call.args["args"];
+            let answer = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                ("agent.ask", _) => {
+                    assert_eq!(call.args["model"], "judge");
+                    json!({"kind":"security","reason":"test"})
+                }
+                (_, Some("goal_list")) => json!({"start":[start],"held":[]}),
+                (_, Some("goal_set")) if args["kindAnswer"].is_string() => {
+                    assert_eq!(args["unlessCancelled"], true);
+                    returned_cancelled = true;
+                    json!({"task":{"state":"cancelled"},"changed":false})
+                }
+                (_, Some("goal_set")) => {
+                    assert_eq!(args["unlessCancelled"], true);
+                    json!({"task":{"state":"active"}})
+                }
+                _ => json!({}),
+            };
+            journal.insert(call.key, JournalValue::Ok { ok:true, value:answer, issued_rev:0, rev:0 });
+        }
+    }
+    panic!("cancelled hand-out did not end");
+}
+
 #[test]
 fn the_last_quota_model_holds_a_long_reset_but_waits_for_a_short_one() {
     for (action, expected_due) in [("fallback", true), ("retry", false)] {
