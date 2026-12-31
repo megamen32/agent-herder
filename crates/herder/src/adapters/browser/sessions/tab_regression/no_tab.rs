@@ -379,7 +379,8 @@ async fn crash_between_click_and_receipt_recovers_without_a_second_click() {
     let id = config.provider.public_draft(&draft);
     sessions.close().await;
 
-    let mut restarted = Sessions::for_request(&config, &id, true).await.unwrap();
+    // The recovery of a crashed send reads; a send-capable open is refused for an unbound uncertain draft.
+    let mut restarted = Sessions::for_request(&config, &id, false).await.unwrap();
     assert!(matches!(restarted.drafts.get(&draft.id).unwrap().state, DraftState::Uncertain));
     let rows = restarted.chatgpt_receipt_messages(&config, &id, "input").await.unwrap();
     assert!(!rows.as_array().unwrap().is_empty(), "persisted boundary settles present");
