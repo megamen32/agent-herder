@@ -5,7 +5,7 @@ import test from "node:test";
 
 const pureOf = name => readFileSync(new URL(`../crates/herder/src/mcp/transport/${name}`, import.meta.url), "utf8")
   .split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const page = new Function(`${pureOf("progress-view.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,goingOf}`)();
+const page = new Function(`${pureOf("progress-view.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,waitWay,goingOf}`)();
 
 const now = Date.parse("2026-12-30T02:00:00Z"), at = "2026-12-30T01:30:00Z";
 const task = (id, more) => ({ id, topic: "t", text: id, title: id, at, state: "open", ...more });
@@ -24,8 +24,15 @@ test("free items are not on the map, closed blockers do not hold", () => {
 });
 
 test("the greatest blocker comes first and another project is reached by its full name", () => {
-  const seen = page.waitGraph(items([task("small"), task("s1", { after: ["small"] }), task("big", { topic: "u" }), task("b1", { after: ["u/big"] }), task("b2", { after: ["b1"] })]));
-  assert.deepEqual(seen.map(c => c.holds), [2, 1]);
+  const { chains } = page.waitMap(items([
+    task("small", { title: "Малая правка" }), task("s1", { after: ["small"] }),
+    task("deep", { title: "Длинная цепочка" }), task("d1", { after: ["deep"] }), task("d2", { after: ["d1"] }),
+    task("big", { topic: "u", title: "Проверка прав" }),
+    ...["b1", "b2", "b3"].map(id => task(id, { after: ["u/big"] }))
+  ]), "");
+  assert.deepEqual(chains.map(c => [c.holder.items[0].title, c.holds]), [
+    ["Проверка прав", 3], ["Длинная цепочка", 2], ["Малая правка", 1]
+  ]);
 });
 
 test("a wait in words belongs to the item its holder follows", () => {
@@ -45,7 +52,7 @@ test("items whose PR is in GitHub's checks wait for the queue", () => {
   const held = { state: "active" };
   const [c] = page.waitGraph(items([task("mine", { ...held, note: "PR 7 is ready" }), task("full", { ...held, note: "https://github.com/o/u/pull/8" }), task("not", { ...held, note: "#8 of another project" }), task("next", { after: ["mine"] })], going));
   assert.equal(c.holds, 3);
-  assert.equal(c.boxes.find(b => !b.from.length).items[0].said, "2 PR проверяются");
+  assert.equal(c.boxes.find(b => !b.from.length).items[0].said, "На проверке: 2 изменения");
 });
 
 test("stuck, lost, silent and dead waits are marked", () => {
@@ -58,19 +65,44 @@ test("stuck, lost, silent and dead waits are marked", () => {
 test("a project shows its clusters, questions and stuck items", () => {
   const all = items([task("a"), task("b", { after: ["a"] }), task("c", { topic: "u" }), task("d", { topic: "u", after: ["c"] }), task("q", { needsOwner: true }), task("s", { topic: "u", state: "blocked" })]);
   const only = page.waitMap(all, "u");
-  assert.deepEqual([only.few.length, only.big.length, only.asks.length, only.stuck.length, only.waiting], [1, 0, 0, 1, 1]);
+  assert.deepEqual([only.chains.length, only.asks.length, only.stuck.length, only.waiting], [1, 0, 1, 1]);
   assert.equal(page.waitMap(all, "").waiting, 2);
 });
 
-test("cards of a column never overlap", () => {
-  const [c] = page.waitGraph(items([task("r"), ...["a", "b", "c", "d"].flatMap(x => [task(x, { after: ["r"] }), task(x + "1", { after: [x] })])]));
-  const { at, height, cols } = page.placeWaits(c.boxes, () => 40, 12);
-  assert.equal(cols, 3);
-  for (const col of [0, 1, 2]) {
-    const ys = c.boxes.filter(b => b.col === col).map(b => at.get(b)).sort((a, b) => a - b);
-    ys.forEach((y, i) => assert.ok(!i || y - ys[i - 1] >= 52 - 1e-6));
+test("long cards and open details do not overlap any other placed card", () => {
+  const long = id => ({ title: id.repeat(100), note: id.repeat(400) });
+  const [c] = page.waitGraph(items([task("r", long("корень")), ...["a", "b", "c", "d"].flatMap(x => [
+    task(x, { ...long(x), after: ["r"] }), task(x + "1", { ...long(x + "1"), after: [x] })
+  ])]));
+  const size = b => 25 + b.items[0].title.length / 5;
+  for (const width of [150, 210]) for (const open of ["", "b", "b1"]) {
+    const high = b => size(b) + (names(b) === open ? b.items[0].note.length / 3 : 0);
+    const { bounds, height } = page.placeWaits(c.boxes, high, width, 28);
+    assert.equal(bounds.size, c.boxes.length);
+    for (const [b, a] of bounds) {
+      assert.equal(a.height, high(b));
+      assert.ok(a.y >= 0 && a.y + a.height <= height);
+      for (const [other, z] of bounds) {
+        if (b === other) continue;
+        assert.ok(a.x + a.width <= z.x || z.x + z.width <= a.x ||
+          a.y + a.height <= z.y || z.y + z.height <= a.y,
+        `${names(b)} overlaps ${names(other)} when ${open || "nothing"} is open`);
+      }
+    }
   }
-  assert.ok(height >= 4 * 40 + 3 * 12 - 1e-6);
+});
+
+test("the way includes the card, its ancestors and its descendants, not side branches", () => {
+  const [c] = page.waitGraph(items([
+    task("start"), task("prepare", { after: ["start"] }), task("check", { after: ["prepare"] }),
+    task("ship", { after: ["check", "other"] }), task("announce", { after: ["ship"] }),
+    task("side", { after: ["prepare"] }), task("other"), task("more", { after: ["start"] }),
+  ]));
+  const b = c.boxes.find(b => names(b) === "check");
+  const way = page.waitWay(c.boxes, b.id);
+  assert.deepEqual(c.boxes.filter(b => way.has(b.id)).map(names).sort(),
+    ["announce", "check", "prepare", "ship", "start"]);
+  assert.deepEqual(page.waitWay(c.boxes, null), new Set());
 });
 
 test("all members of a cross-project cycle are marked, not its downstream dependents", () => {

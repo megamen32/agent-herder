@@ -157,7 +157,8 @@ fn a_start_goes_to_the_account_behind_the_mark_and_past_it_the_item_waits() {
     let model = |account: &str, used: f64| json!({"weekLeft": 100. - used, "weekSize": 1., "weekReset": WEEK_SECONDS / 2,
         "itemPercent": 4., "accounts": {account: {}}});
     let begun = |a: f64, b: f64, urgent: bool| {
-        let mut slots = Slots::new(&WorkerModels::default(), json!({"p/a": model("x", a), "q/b": model("y", b)}), 0);
+        let models = WorkerModels::default();
+        let mut slots = Slots::new(&models, json!({"p/a": model("x", a), "q/b": model("y", b)}), 0);
         let mut first = Vec::new();
         while let Some(route) = slots.fitting(places(&["p/a", "q/b"]), &models, urgent).filter(|_| first.len() < 5) {
             slots.take(&route);
