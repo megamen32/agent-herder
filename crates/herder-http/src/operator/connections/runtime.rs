@@ -171,6 +171,27 @@ fn update(
             after[key] = json!(v.as_bool().ok_or_else(invalid)?);
         }
     }
+    if let Some(mail) = fields.get("mail") {
+        let patch = mail.as_object().ok_or_else(invalid)?;
+        let mut current = after.get("mail").and_then(Value::as_object).cloned().unwrap_or_default();
+        if let Some(judge) = patch.get("judge") {
+            if judge.is_null() {
+                current.remove("judge");
+            } else {
+                if !judge.is_object() { return Err(invalid()); }
+                current.insert("judge".into(), judge.clone());
+            }
+        }
+        let merged = Value::Object(current);
+        if herder::application::coordination::first_answer::parse_judge(
+            &merged,
+            &[],
+            90,
+        ).is_err() {
+            return Err(invalid());
+        }
+        after["mail"] = merged;
+    }
     if let Some(h) = fields.get("harnesses") {
         for (id, entry) in h.as_object().ok_or_else(invalid)? {
             if id.len() > 64
