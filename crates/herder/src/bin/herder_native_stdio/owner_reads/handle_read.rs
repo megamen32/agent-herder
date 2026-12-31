@@ -307,6 +307,8 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             })
         }),
         Request::Search(search) => {
+            use herder::application::session_search_budget::checkpoint;
+            checkpoint()?;
             let (query, project_ref, cursor, rag) = match search {
                 Search::Search {
                     query,
@@ -332,12 +334,14 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             if !matches!(version, 4 | 5) {
                 return Err("search_index_unavailable");
             }
+            checkpoint()?;
             let SearchMetadata { rows: observed, complete: metadata_complete } =
                 if project_ref.is_some() || rag.is_none() {
                     search_metadata(&corpus)?
                 } else {
                     SearchMetadata { rows: BTreeMap::new(), complete: true }
                 };
+            checkpoint()?;
             let db = read_store(policy)?;
             let allowed_rows: Vec<_> = corpus
                 .sessions
@@ -362,6 +366,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             let readable = search_refresh_count(harness.search_refresh, allowed_rows.len());
             let turn = RefreshTurn::new(&policy.db, &instance.instance_id, readable);
             for (session, address) in turn.map(|n| allowed_rows[n]) {
+                checkpoint()?;
                 // Recheck before each exact read, even though enumeration already
                 // authorized this immutable binding. No discovery ID is granted.
                 let outcome = (|| {
@@ -372,6 +377,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                     let revision = observation_revision(identity, policy, session)?;
                     let raw = native("getRawTranscript", json!({"id":address.native_session_id}))
                         .map_err(|_| "source_unavailable")?;
+                    checkpoint()?;
                     ingest(identity, policy, instance, session, &raw, Some(&revision))
                 })();
                 match outcome {
@@ -382,6 +388,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                     Err(code) => failures.push(json!({"session_ref":session.0,"code":code})),
                 }
             }
+            checkpoint()?;
             let stage_start = std::time::Instant::now();
             let stages = rag
                 .map(|input| {
@@ -399,6 +406,12 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 .transpose()?;
             let semantic_ms = stage_start.elapsed().as_millis();
             let db = read_store(policy)?;
+            if let Some(budget) = herder::application::session_search_budget::current() {
+                // read_store opens a fresh connection, not a pooled lease:
+                // the progress handler lives only for this search snapshot.
+                db.progress_handler(1_000, Some(move || budget.remaining().is_none()))
+                    .map_err(|_| "scope_unavailable")?;
+            }
             let version: i64 = db
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .map_err(|_| "scope_unavailable")?;
@@ -412,6 +425,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             let mut allowed = Vec::new();
             let grants = policy.list_grants(&db, identity, instance)?;
             for (session, address) in &allowed_rows {
+                checkpoint()?;
                 let has_grant = grants(session)?.is_some();
                 let exact = if has_grant {
                     db.prepare_cached(
@@ -452,7 +466,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 .unwrap(),
             )
             .or_else(|error| {
-                if !search_failure_policy(rag.is_some(), &error).retry_literal {
+                if checkpoint().is_err() || !search_failure_policy(rag.is_some(), &error).retry_literal {
                     return Err(error);
                 }
                 let literal = search_index_query(query, true);
@@ -490,6 +504,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 }
                 let mut revisions = Vec::new();
                 for address in &allowed {
+                    checkpoint()?;
                     let key = serde_json::to_string(address).map_err(|_| "scope_unavailable")?;
                     let revision: Option<(String, bool)> = db.query_row(
                         "SELECT snapshot_id, content_truncated FROM session_search_state WHERE session_ref=?1",

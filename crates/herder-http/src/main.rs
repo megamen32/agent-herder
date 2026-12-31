@@ -674,3 +674,6 @@ async fn serve_http<S: ServerHandler + 'static>(
     Ok(())
 }
 
+
+#[cfg(test)]
+mod search_lifetime_test;
