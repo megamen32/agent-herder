@@ -186,8 +186,6 @@ test("beside a question stands no English text written for the workers", () => {
   assert.equal(page.about({ topic: "t", id: "voice", title: "Голос", what: "", age: "1 ч" }), "t · ждёт 1 ч");
 });
 
-const drawn = new Function(`${pure};return{plan,numberOf,gauge,kindOf,dotsOf,legendOf,brief,rankOf}`)();
-
 test("a measure becomes a place on the way to its target, or no bar at all", () => {
   const at = (start, now, target) => drawn.gauge({ start, now, target })?.at;
   assert.equal(at("620 (29.12)", "385", "до 150"), 0.5);
