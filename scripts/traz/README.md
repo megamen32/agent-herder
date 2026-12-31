@@ -37,3 +37,51 @@ claude -p --plugin-dir "$PWD/plugins/traz" --model sonnet \
 - The wording that won the rounds of `evolve.py` on Luna, 20 to 2 on the held cases, lost on Terra with 381 cases, 27 to 51. An edited prompt belongs to the model it was tuned on.
 
 So a change of the wording counts only when it wins on many cases and on the model that will use it.
+
+## Where the archive comes from
+
+The scheduled `agent-session-copy` collector retains native sessions on its
+configured hosts, including sessions no one explicitly exports. In the same
+corpus, the Herder owner periodically reads a bounded batch of registered
+sessions through its usual read grants, prioritizing recent deliveries without
+starving older sessions. Non-browser adapters use their normal message reader.
+ChatGPT uses a separate observation of already captured, confirmed stream
+events; the read never opens or claims a tab. Fresh observations and previously
+indexed conversations are archived without `session_export`.
+
+`meta.completion` is `confirmed` when the last user/assistant record is a
+confirmed final reply, otherwise `unconfirmed`. Sources that do not provide
+that evidence still get a copy; an unconfirmed revision will not replace the
+last confirmed one.
+
+| Source without a copy | Why this collector cannot backfill it |
+| --- | --- |
+| DeepSeek or Z.ai without a saved observation | Their adapters do not advertise a passive archive observation. Reading the chat would require an active browser read; the background collector does not open or claim tabs. An ordinary authorized read can supply a copy if it leaves indexed messages. |
+| Unregistered sessions outside the native collector | There is neither a registered exact-session binding and read grant nor a configured native source. The collector does not scan other accounts or folders for conversations. Register the session or configure an authorized native source if one exists. |
+| ChatGPT stream lost before reading | The passive read consumes only retained events with a confirmed end. If those events are gone and no indexed or retained native transcript contains the turn, there are no bytes to copy. Recovering a future turn in this case would need durable capture at the stream producer, not faster polling. |
+
+These are coverage limits, not deletion policies. Neither collector deletes
+the source session. The Herder reader does not use a paid model or force browser
+history reads to fill the gaps.
+
+Both producers use `index.sqlite`. `herder` in its `harness` column denotes
+the normalized archive format; `meta.source` retains the actual harness,
+host, instance, native ID, Herder session reference and observation revision.
+`meta.coverage` distinguishes complete and partial indexed message histories;
+neither implies a complete native trace. `session_copy.py read CORPUS KEY`
+decompresses either format. Look up a copy by `session` (Herder reference) or
+`json_extract(meta, '$.source.address.native_session_id')` in `index.sqlite`.
+To find archived text by phrase even when the source index no longer has it,
+run `rg -zlF -- 'phrase' "$CORPUS/herder"` on the archive host; the first
+record in each matched file names its source and coverage. TRAZ reads the
+normalized message records too; its existing masking and case-selection rules
+still apply. The private
+corpus is not a new MCP resource and never includes raw text in the logs.
+
+On the owner that runs the corpus, set
+`HERDER_SESSION_COPY_CORPUS=/srv/storage/archives/agent-sessions` in the
+Herder service environment. The corpus must already exist and be private and
+owned by the service user. An unset variable leaves isolated instances and
+other owners untouched. No manual `session_export` is required. Explicit
+exports still produce a separate bounded `.summary.json` beside the native
+export.

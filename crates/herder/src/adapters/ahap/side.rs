@@ -22,7 +22,7 @@ pub(super) const BASE: u64 = 1 << 48;
 
 /// Methods that may be answered while another call is in flight (what the runner answers early).
 pub(super) fn overtakes(method: &str) -> bool {
-    matches!(method, "listSessions" | "getSession" | "getSessionMessages" | "watchdogObserve")
+    matches!(method, "listSessions" | "getSession" | "getSessionMessages" | "getArchiveObservation" | "watchdogObserve")
 }
 
 use super::writer::{Failure, Order, Writer};

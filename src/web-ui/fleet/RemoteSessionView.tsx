@@ -1,5 +1,6 @@
 import { ChatRead, turnRows } from "../message-activity.js";
 import {SessionQuestions} from '../session-questions.js';
+import {requestWithBusyRetry} from '../codex-navigation.js';
 import { latestHistoryHarnesses, prependHistory, shouldLoadOlder, validHistoryCursor } from "../../core/history/older-history.js";
 import {useHistoryUpdates,useHistoryScroll} from "../use-history-scroll.js";
 import { verifiedDetailAttributes } from '../session-detail-identity.js';
@@ -276,6 +277,7 @@ export function firstEventIndexForTurn(events:readonly {turnId?:string}[],turnId
 
 export async function fetchIntegratorTranscriptPage(input:{
  address:MeshAddress;expectedHostId:string;cursor?:string;latest?:boolean;remote?:boolean;fetcher?:typeof fetch;
+ wait?:(ms:number)=>Promise<void>;
 }):Promise<TranscriptRouteResponse>{
  const {address,cursor,latest,remote}=input;
  const limit=latest?100:50;
@@ -285,9 +287,15 @@ export async function fetchIntegratorTranscriptPage(input:{
  const path=remote
   ? '/api/fleet/control?'+remoteReadQuery(address,{operation:'transcript',limit,cursor})
   : `/api/sessions/${encodeURIComponent(address.harness)}/${encodeURIComponent(address.nativeSessionId)}/transcript?${query}`;
- const response=await (input.fetcher??fetch)(path,{credentials:'same-origin',cache:'no-store'});
- const value=await response.json().catch(()=>undefined);
- if(!response.ok)throw new Error(typeof value?.error==='string'?value.error:'Свежая история сессии недоступна. Обновите страницу истории.');
+ const value=await requestWithBusyRetry(async()=>{
+  const response=await (input.fetcher??fetch)(path,{credentials:'same-origin',cache:'no-store'});
+  const body=await response.json().catch(()=>undefined);
+  if(!response.ok)throw new Error(typeof body?.error==='string'?body.error:'Свежая история сессии недоступна. Обновите страницу истории.');
+  return body;
+ },undefined,input.wait).catch((error:unknown)=>{
+  if(error instanceof Error&&error.message==='node_busy')throw new Error('Сервер занят. Попробуйте обновить историю.');
+  throw error;
+ });
  const page=value?.transcript;
  if(value?.session?.id!==address.nativeSessionId||value.session.harness!==address.harness
   ||page?.scope?.hostId!==input.expectedHostId||page.scope.harness!==address.harness
