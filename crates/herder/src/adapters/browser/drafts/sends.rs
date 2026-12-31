@@ -32,7 +32,7 @@ pub(in super::super) struct SendRecord {
 /// leaves it behind, and one read of the chat settles the send. The text is a hash, never the text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in super::super) struct Mark {
-    /// The ids of the prompts the chat showed before the click.
+    /// The ids of the prompts the chat showed before the click; none when the chat had no prompt yet.
     pub(in super::super) before: Vec<String>,
     /// The hashes of the text sent, as the page may show it back: as it is, and as the site's editor rewrote its markup.
     pub(in super::super) text: String,
@@ -76,14 +76,17 @@ pub(in super::super) enum Landed {
 }
 
 /// Pure: whether a marked send is in the rows of one read of its chat, oldest first. `busy`: the chat is writing now.
+/// In a chat that had no prompt when the send was marked, every prompt of the rows came after the click.
 pub(in super::super) fn landed(mark: &Mark, rows: &serde_json::Value, busy: bool) -> Landed {
     let known = |id: &str| mark.before.iter().any(|before| before == id);
     let Some(rows) = rows.as_array() else { return Landed::Unknown };
     // The last of the marked prompts: what follows it came after the click.
-    let Some(at) = rows.iter().rposition(|row| row["id"].as_str().is_some_and(known)) else {
-        return Landed::Unknown;
+    let after = match rows.iter().rposition(|row| row["id"].as_str().is_some_and(known)) {
+        Some(at) => at + 1,
+        None if mark.before.is_empty() => 0,
+        None => return Landed::Unknown,
     };
-    let fresh: Vec<(&str, &str)> = rows[at + 1..]
+    let fresh: Vec<(&str, &str)> = rows[after..]
         .iter()
         .filter(|row| row["role"] == "user")
         .filter_map(|row| Some((row["id"].as_str().filter(|id| !known(id))?, row["text"].as_str()?)))

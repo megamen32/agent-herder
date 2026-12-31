@@ -93,9 +93,10 @@ impl Journal {
     }
 
     /// Written once the page listed the chat's prompts and before anything is typed: one read of the chat settles the
-    /// send when no receipt comes. The text is kept as a hash.
+    /// send when no receipt comes. The text is kept as a hash. A chat without prompts is marked too: its send is as
+    /// lost as any other when the runner dies at the click.
     pub(in crate::adapters::browser) fn mark(&self, config: &Config, before: &[String], text: &str) {
-        if let Some(record) = &self.0 && !before.is_empty() {
+        if let Some(record) = &self.0 {
             Self::put(config, &SendRecord { mark: Some(Mark::new(before, text)), ..record.clone() });
         }
     }
