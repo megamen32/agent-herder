@@ -550,10 +550,14 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let corpus = registered_corpus(identity, policy, instance)?;
             // A native source that cannot be read still answers with its cause
             // and the call that helps, never with a bare refusal (2026-12-27 wish).
-            let Ok(observed) = observe(&corpus, native) else {
-                return Ok(herder::application::fleet::meshd::fanout::projects_unavailable(
-                    "No project is shown because the instance's native session list is unreachable right now.",
-                ));
+            let observed = match observe(&corpus, native) {
+                Ok(observed) => observed,
+                Err("source_unavailable") => {
+                    return Ok(herder::application::fleet::meshd::fanout::projects_unavailable(
+                        "No project is shown because the instance's native session list is unreachable right now.",
+                    ));
+                }
+                Err(code) => return Err(code),
             };
             let paths = project_paths(observed.values().filter_map(project));
             let inventory = if paths.is_empty() { None } else { native("listProjects", json!({})).ok() };
