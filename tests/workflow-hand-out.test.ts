@@ -198,6 +198,26 @@ test("next pass reopens only a failed hand-out run and records its error and PR"
   }]);
 });
 
+test("completed hand-out without an answer requests only exact conditional recovery", async () => {
+  const held = ["ended", "foreign", "unknown", "alive"].map(id => ({
+    topic: "p", id, me: `herder-hands-${id}`, run_id: id, revision: `revision-${id}`,
+  }));
+  const status = (id: string, state: string) => ({
+    id, kind: "workflow", state, metadata: { workflow: "hand-out", workflow_name: "hand-out" }, result: [],
+  });
+  const { sets } = await run([], [], undefined, held, {
+    ended: status("ended", "completed"),
+    foreign: status("another-run", "completed"),
+    unknown: { ...status("unknown", "completed"), metadata: null },
+    alive: status("alive", "running"),
+  });
+  expect(sets).toEqual([{
+    topic: "p", id: "ended", me: "herder-hands-ended", state: "open",
+    recoverRevision: "revision-ended",
+    note: "Hand-out run ended ended completed: no answer recorded",
+  }]);
+});
+
 test("an unknown holder status does not stop the pass or release that item", async () => {
   const order: string[] = [];
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));

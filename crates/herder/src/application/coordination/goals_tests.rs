@@ -242,3 +242,57 @@ fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
     assert_eq!(set(None, 15, json!({"goalId":new["goal"]["id"],"state":"cancelled"}))["goal"]["state"], "cancelled");
     assert_eq!(list(16)["goals"], json!([]));
 }
+
+#[cfg(unix)]
+#[test]
+fn guarded_dead_handout_recovery_requires_current_claim_and_exact_completed_receipt() {
+    use crate::application::automation_jobs::{JobRegistry, JobState};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let jobs = JobRegistry::open(dir.path().join("jobs.json")).unwrap();
+    let job = jobs.start("workflow", "synthetic-hand-out", None).unwrap();
+    let me = format!("herder-hands-{}", job.id);
+    let invoke = |n, mut args: Value| {
+        let ctx = Context {
+            now_ms: n, at: format!("2026-01-01T00:00:{n:02}Z"), new_id: format!("m-{n}"), new_key: "test".into(),
+            via: "test".into(), session: None, mark: None, public_base: "https://herder.example".into(), harnesses: Default::default,
+        };
+        args["topic"] = json!("p");
+        super::super::mailbox::call_with_jobs(&store, "goal_set", args, &ctx, Some(&jobs))
+    };
+    let path = store.topic_path("p").unwrap();
+    for (n,id) in [(1,"good"),(3,"closed"),(5,"changed"),(7,"unknown"),(9,"owner-wait")] {
+        invoke(n, json!({"id":id,"me":"lead","text":"synthetic work"})).unwrap();
+        invoke(n+1, json!({"id":id,"me":me,"state":"active"})).unwrap();
+    }
+    let snapshot = store.read(&path).unwrap();
+    let held = serde_json::to_value(hand_out::held(&snapshot, "p")).unwrap();
+    let revisions: std::collections::BTreeMap<_,_> = held.as_array().unwrap().iter().map(|h| (h["id"].as_str().unwrap(), h["revision"].as_str().expect("observed exact task revision"))).collect();
+    let claim = |id: &str| json!({"ok":true,"value":{"changed":true,"heldBy":null,"task":{
+        "topic":"p","id":id,"assignee":me,"state":"active","at":snapshot.tasks[id].goal.at
+    }}});
+    jobs.update(&job.id, |job| {
+        job.state = JobState::Completed;
+        job.result = Some(json!([]));
+        job.metadata = Some(json!({"workflow":"hand-out","workflow_name":"hand-out","journal":{
+            "0:herder":claim("good"),"1:herder":claim("closed"),"2:herder":claim("changed"),
+            "3:herder":claim("owner-wait")
+        }}));
+    }).unwrap();
+    invoke(11, json!({"id":"closed","me":me,"state":"done","note":"completed by worker"})).unwrap();
+    invoke(12, json!({"id":"changed","me":me,"note":"newer progress"})).unwrap();
+    invoke(13, json!({"id":"owner-wait","me":me,"needsOwner":true})).unwrap();
+    let recover = |id:&str| invoke(14, json!({"id":id,"me":me,"state":"open","note":"worker ended",
+        "recoverRevision":revisions[id]}));
+    for id in ["closed","changed","unknown","owner-wait"] {
+        assert!(recover(id).is_err(), "{id}: not an eligible exact completed claim");
+    }
+    let answer = recover("good").unwrap();
+    assert_eq!(answer["task"]["state"],"open");
+    assert!(answer["task"]["assignee"].is_null());
+    let latest = store.read(&path).unwrap();
+    assert_eq!(latest.tasks["closed"].goal.state, GoalState::Done);
+    assert_eq!(latest.tasks["changed"].goal.note.as_deref(),Some("newer progress"));
+    assert_eq!(latest.tasks["unknown"].goal.state,GoalState::Active);
+    assert!(latest.tasks["owner-wait"].needs_owner);
+}
