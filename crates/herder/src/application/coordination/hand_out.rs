@@ -245,12 +245,14 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let names = names(models, topic, task, size);
         let steps = if planner { vec![] } else { steps(models, topic, task) };
         let names = every_name(&steps, names);
+        let mut candidates = worker_models::project_route(models, topic, &names);
+        if planner { candidates.retain(|place| place.members.is_empty()); }
+        if candidates.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
         let plan = slots.plan(models, topic, size, &names, RouteContext {
             planner, urgent: task.urgent, folder: Some(&folder),
         });
-        let eligible = || in_folder(models, worker_models::project_route(models, topic, &names), &folder);
-        let route = slots.select(plan.route, eligible)?;
+        let route = slots.select(plan.route, || in_folder(models, candidates, &folder))?;
         let by_member = slots.by_member(&route);
         if full && !by_member { return None; }
         slots.take(&route);
