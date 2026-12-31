@@ -167,11 +167,12 @@ fn unknown(projects: &[(&str, &Project)], verdict: &Verdict) -> Option<(Vec<&'st
 }
 
 /// Whether the topic shows `me` working in its project: a goal of its own in
-/// hand, an open item it filed or does, or a role it holds. A member that only
-/// joined, wrote once or finished there works somewhere else.
+/// hand (kept under the member's name, or by its id since personal goals got
+/// their own streams), an open item it filed or does, or a role it holds. A
+/// member that only joined, wrote once or finished there works somewhere else.
 pub fn works_in(channel: &Channel, me: &str) -> bool {
     !me.is_empty()
-        && (channel.goals.get(me).is_some_and(|goal| goal.state.open())
+        && (channel.goals.values().any(|goal| goal.from == me && goal.state.open())
             || channel.addresses.values().any(|address| address.holder.as_deref() == Some(me))
             || channel.tasks.values().any(|task| {
                 task.goal.state.open() && (task.goal.from == me || task.assignee.as_deref() == Some(me))
