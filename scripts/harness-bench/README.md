@@ -17,3 +17,44 @@ Means per run. `prompt` includes cached tokens.
 | OpenCode, bare | 11/12 | 66 | 182,364 | 30,243 | 1,542 | 6.7 |
 
 Limits of this measurement: the tasks are small, and nearly every run passed, so it compares cost and not ability. FastAgent ran without our MCP tools. The bare arm ran after the other two, not beside them.
+
+## 2026-12-31, GLM 5.4, two tasks, server-100
+
+Both harnesses used `glm-max`, the same Z.AI coding endpoint and the same
+task prompts and tests, once per harness. FastAgent 0.11.9 used a model
+overlay with the `zai-org/glm-5.4` code-mode profile; OpenCode 2.6.7 ran
+with a clean configuration. Both ran in isolated workspaces, with a
+110-second cap per run and provider usage collected at the relay. The
+relay identified each harness by its own name. Task `55328409b` was not run.
+
+| Task | Harness | Solved | Seconds | Observed provider prompt tokens | HTTP 429 (`1302`) |
+|---|---|---|---:|---:|---:|
+| `ed3cd9012` | FastAgent | No | 15.4 | — (no accepted calls) | 2 |
+| `ed3cd9012` | OpenCode | No (timeout) | 110.5 | 111,427 (usage on 6 of 7 accepted calls) | 2 |
+| `e80d17fe0` | FastAgent | No | 12.7 | — (no accepted calls) | 2 |
+| `e80d17fe0` | OpenCode | No (timeout) | 110.5 | 176,125 (usage on all 8 accepted calls) | 7 |
+
+Prompt totals include cached tokens. FastAgent's shorter times are times
+to failure, not speed wins. OpenCode made progress after some retries
+but neither arm passed either task. This run does not establish that
+FastAgent is no worse, nor that GLM uses as few tokens as GPT in FastAgent.
+The provider reported rate limiting, not a harness-policy refusal.
+Raw receipts are on server-100 in
+`~/herder-artifacts/harness-bench/fast-agent-runs-glm/`.
+
+Four server-100 overlays are staged under
+`~/herder-artifacts/fast-agent/home/model-overlays/`: GLM 5.4 and 5.3 Flash
+on `glm-pro` and `glm-max`, all with code-mode profiles. The separate
+`bin/fast-agent-glm-candidate` under the same FastAgent installation reads
+only the selected account's existing key file at launch. No production
+launcher, account mapping or worker route was changed.
+
+After a comparable successful run, use the candidate key wiring in the
+FastAgent worker, retain both OpenCode account routes, and add the matching
+FastAgent prefixes to `accountPlaces` so project account restrictions also
+apply there. Back up `worker-models.json`, then change only `instance` on
+the two GLM places to `fast-agent-local`, keeping model IDs and Herder's
+account choice. Roll back by restoring `instance: opencode-noticeplace-local`
+on both places. Live hand-out and closure on both accounts, quota
+attribution, and item return with the provider's refusal reason remain
+unverified.
