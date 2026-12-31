@@ -24,7 +24,7 @@ class Traz(unittest.TestCase):
         self.assertIn('100%s \\1', job['prompt']); self.assertEqual(job['id'], 'k.opus')
 
     def test_model_families(self):
-        self.assertEqual([stretch.family(m) for m in ('claude-opus-5-5', 'sonnet', 'gpt-6.3-astra', 'zai/glm-5.4', '')], ['claude', 'claude', 'gpt', 'glm', 'other'])
+        self.assertEqual([stretch.family(m) for m in ('claude-opus-5-5', 'sonnet', 'gpt-6.3-astra', 'zai/glm-5.4', '', 'unlisted')], ['claude', 'claude', 'gpt', 'glm', 'unknown', 'other'])
 
     def test_model_is_taken_from_where_each_harness_writes_it(self):
         self.assertEqual(stretch.facts([{'message': {'model': 'claude-opus-5'}, 'cwd': '/a'}]), {'model': 'claude-opus-5', 'cwd': '/a'})

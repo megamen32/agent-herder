@@ -1,21 +1,30 @@
 # The plugin for Codex and Claude Code
 
-`plugins/agent-herder` hands three events of a session to the herder that runs on the same machine
-(`agent-herder.service` of the user): it starts that herder's program as `herder-http --hook` and passes the
-harness's JSON on. Without herder it says nothing and never stands in the way. A call takes about 13 ms besides
-what herder does with it (server-100, 28.12.2026). `application/harness_hook.rs` decides what to answer:
+## Что увидит владелец
 
-- `Stop`: a session that still has an item in work is asked once whether it is finished or what it waits for
-  ([coordination](system/coordination.md));
-- `PostToolUse`: a key in what a tool prints (`sk-…`, `ghp_…`, a private key, `Bearer …`) becomes the mark
-  `<secret:found-KIND-ID>`;
-- `PreToolUse`: in a command, and in arguments beside a file path, the mark becomes the key again. A mark nobody
-  knows never reaches a file. Anywhere else, such as in a letter, a mark stays a mark.
+В `/hooks` у плагина одна команда: `hook.sh` с подписью **Пастух · Agent Herder**.
+Плагин принимает начало и конец сессии, сообщение пользователя, вызов инструмента до и после
+выполнения, начало и конец работы подагента и конец хода. Добавлять свои записи в настройки
+Codex или Claude Code для отдельных частей не нужно.
+
+- **Скрытые ключи** подменяют ключи в выводе на метки и раскрывают их там, где они нужны.
+- **Вопрос в конце хода** один раз уточняет судьбу открытого пункта.
+- **Правило аккаунта** сверяет проект с общим списком `worker-models.json`, как при раздаче.
+- **Контроль длинного цикла** повторяет подсказку ТРАЗ на каждом 25-м вызове без сообщения
+  пользователя. Новое сообщение обнуляет счётчик.
+- Внешние части (например, Graphify и сводка памяти в начале чата) добавляются в настройки
+  пастуха, а не в плагин. Настройки и изменения частей не требуют снова подтверждать плагин.
+
+Без локальной службы команда печатает `{}`. На Linux она находит её через пользовательский
+systemd, на Mac — через запущенную службу launchd `com.bezrabotnyi.herder`. Каждый обработчик
+работает до своего предела времени. Явный отказ называет часть, подсказки складываются, а
+неисправная часть не мешает остальным. Время, длительность и сбой последнего запуска видны в API.
 
 ## Keys in what a tool prints
 
 The shapes are a copy of BezHands' `found_key_shapes.json`; change them there. The keys behind the marks lie in
-`$XDG_RUNTIME_DIR/agent-herder-found-keys.json`: in memory, for this user only, gone after a restart of the machine.
+`$XDG_RUNTIME_DIR/agent-herder-found-keys.json` on Linux (in tmpfs), or the private per-user
+`$TMPDIR/agent-herder-found-keys.json` on macOS. Neither location is used for logs or the panel.
 Then a tool call with an old mark is refused and says to read the place again. In doubt the text stays visible.
 
 Herder's `session_messages` read and `session_export` native snapshot also use this store. The
@@ -56,6 +65,71 @@ claude plugin install agent-herder@agent-herder
 So the plugin holds only what never needs to change. The answers live in herder and come with its rollout,
 without a new confirmation. Do not put anything into the plugin that changes often, skills included. An administrator
 of a machine can spare its users the confirmation with managed hooks in Codex's `requirements.toml`.
+
+## Настройка частей и перенос
+
+Пастух читает `~/.local/state/agent-herder/plugin-hooks/settings.json` при каждом вызове.
+Пример для Graphify: замените `/home/example` на домашнюю папку этой машины и оставьте только
+команды, установленные для ваших профилей.
+
+```json
+{
+  "external": [
+    {
+      "id": "graphify",
+      "title": "Граф проекта",
+      "description": "Применяет настройки Graphify перед запуском команды.",
+      "profile": "codex",
+      "events": ["PreToolUse"],
+      "matcher": "Bash",
+      "timeoutMs": 1500,
+      "command": ["/home/example/.local/bin/graphify", "hook-check"]
+    }
+  ]
+}
+```
+
+Для установок Claude Code настройте таким же образом `hook-guard search` с `matcher: "Bash"` и
+`hook-guard read` с `matcher: "Read|Glob"`, с отдельными `id` и `profile: "claude"`.
+Команда — массив аргументов с абсолютным путём к программе. Пастух передаёт ей JSON события
+на stdin и читает один ответ в формате хука или пустой stdout. Отказ — явное решение в JSON
+при успешном завершении процесса; ненулевой выход и повреждённый ответ считаются сбоями.
+Время — 1–3000 мс на часть и не больше 6 секунд на подбор ответов на событие (2 секунды для
+`SessionEnd`). При необходимости `accountPlaces` задаёт для профиля имя места из
+`worker-models.json`: ключ — абсолютный путь к каталогу профиля или имя `codex`/`claude`.
+Для `codex` по умолчанию это `codex-local`.
+
+Для `claude-shared-memory` используйте отдельную часть с `events: ["SessionStart"]`, при
+необходимости `matcher: "startup"`. Она возвращает сводку как
+`hookSpecificOutput.additionalContext`; новый хук в профиле или обновление плагина не нужны.
+
+1. Обновите службу пастуха и плагин. В Codex подтвердите **все** записи плагина в `/hooks`.
+   В Claude Code включите плагин в пользовательском профиле. До переноса пастух уступает
+   обнаруженным старым командам того же профиля, так что один вызов не выполняет обе копии.
+2. Закройте старые сессии этого профиля: уже запущенные клиенты могут держать старый набор
+   хуков в памяти. Запустите команду от пользователя профиля, с теми же `CODEX_HOME`
+   или `CLAUDE_CONFIG_DIR` и теми же `codex`/`claude` в `PATH`, что у клиента.
+3. Выполните `herder-http --hook-move codex` или `herder-http --hook-move claude`. Перед записью
+   команда проверяет, что `hooks/list` вернул доверенный плагин для каждого события Codex,
+   или что `claude plugin list` видит включённую пользовательскую установку. Затем проверяет
+   работу нового хука через локальную службу. Она никогда не записывает `trusted_hash`.
+   Для Claude Code повторите команду для второго файла, если в `settings.local.json` остались
+   записи. Настройки проекта и управляемые профили команда не переписывает.
+4. Для возврата выполните ту же команду с `--undo`. Прежние байты хранятся в
+   `*.agent-herder-move.json`. Откат не перетирает изменения, сделанные после переноса.
+
+Чужие записи не меняются. Перенос снимает вызовы старого `shared_session_register.sh`, не
+трогая журнал, его каталог и скрипты. Не удаляйте установленные старые файлы, пока нужен откат.
+Пастух больше не запускает старую программу ТРАЗ после снятия её записей; он не редактирует
+репозиторий ТРАЗ и ничего не удаляет со станций при переносе настроек.
+
+### API панели
+
+`GET /api/hooks` включает `plugin: {parts, warnings}`. Эти же данные доступны на
+`GET /api/hooks/parts`. Для `POST /api/hooks/parts/{id}` тело:
+`{"source":"owner","enabled":false}`. `lastRun` содержит `at`, `event`, `durationMs` и
+`fault` (`null` в отсутствие сбоя). Выключенная часть не запускается и не обновляет `lastRun`.
+Старые переключатели `/api/hooks/prohibitions` не меняют состояние этих частей.
 
 ## Why it is built this way (checked 28.12.2026)
 
