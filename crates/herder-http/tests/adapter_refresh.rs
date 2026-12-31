@@ -265,6 +265,8 @@ fn trace_lines(root: &Path) -> Vec<String> {
 async fn refused_executable_does_not_stop_other_owners() {
     let dir = tempfile::Builder::new()
         .prefix("refused-executable-")
+        // The pinned gate requires a private parent even with CI's default umask.
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(std::env::var_os("HOME").unwrap())
         .unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
