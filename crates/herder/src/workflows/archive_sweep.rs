@@ -279,6 +279,13 @@ impl Cache {
                         continue;
                     }
                     let last = if by_record {
+                        // The status says nothing, but words the owner added still keep the chat.
+                        let read = autopilot::read_archive_session(port.as_ref(), &host.identity, session).await;
+                        let messages = read.as_ref().and_then(|(_, history)| history["messages"].as_array());
+                        if messages.is_some_and(|rows| owner_added(app, session, &child.dispatch, rows)) {
+                            *skipped.entry("owner_input").or_default() += 1;
+                            continue;
+                        }
                         moved
                     } else {
                         match quiet_history(app, port.as_ref(), &host.identity, session, child, moved).await {
@@ -353,12 +360,7 @@ async fn quiet_history(
             return Err("unanswered");
         }
     }
-    let d = &child.dispatch;
-    let mut delivered = receipts(app, session);
-    if let Some(turn) = d["turn_id"].as_str() {
-        delivered.push(turn.to_owned());
-    }
-    if owner_wrote(messages, d["last_message_id"].as_str(), &delivered) {
+    if owner_added(app, session, &child.dispatch, messages) {
         return Err("owner_input");
     }
     Ok(messages
@@ -367,6 +369,15 @@ async fn quiet_history(
         .flatten()
         .map(|ms| ms as u64)
         .fold(moved, u64::max))
+}
+
+/// Whether the owner wrote into the chat after its answer: a message that herder did not deliver.
+fn owner_added(app: &WorkflowApplication, session: &str, dispatch: &Value, messages: &[Value]) -> bool {
+    let mut delivered = receipts(app, session);
+    if let Some(turn) = dispatch["turn_id"].as_str() {
+        delivered.push(turn.to_owned());
+    }
+    owner_wrote(messages, dispatch["last_message_id"].as_str(), &delivered)
 }
 
 /// When a chat last moved by what is known without its status: when it was asked, or a later listed activity.

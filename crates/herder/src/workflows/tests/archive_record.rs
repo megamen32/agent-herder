@@ -20,6 +20,10 @@ impl ApplicationPort for Listing {
                 self.archived.lock().unwrap().push(session_ref);
                 json!({"ok": true})
             }
+            // One chat still shows its messages: the owner typed into it after the answer.
+            catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) if session_ref == "session:owner-went-on" => {
+                json!({"messages": [{"role": "user", "id": "ask"}, {"role": "assistant", "id": "answer"}, {"role": "user", "id": "mine"}]})
+            }
             // A chat without a tab has no readable history.
             _ => json!({"code": "no_mounted_tab"}),
         };
@@ -41,12 +45,14 @@ async fn an_answered_one_off_chat_is_archived_whatever_its_listed_status_says() 
         ("session:idle-unreadable", "idle", Some(&moved), true),
         ("session:at-work", "running", Some(&moved), false),
         ("session:just-continued", "running", Some(&recent), true),
+        ("session:owner-went-on", "running", Some(&moved), true),
     ];
     let (mut dispatch, mut journal, mut rows) = (json!({}), json!({}), vec![]);
     for (index, (session, status, last, answered)) in chats.iter().enumerate() {
         let key = format!("{index}:agent.ask");
         dispatch[&key] = json!({"session_ref": session, "created_child": true, "hand_out_item": null,
-            "child_instance": "pro", "harness": "chatgpt", "dispatched_at": asked});
+            "child_instance": "pro", "harness": "chatgpt", "dispatched_at": asked,
+            "turn_id": "ask"});
         if *answered {
             journal[&key] = json!({"ok": true, "value": "kind"});
         }
