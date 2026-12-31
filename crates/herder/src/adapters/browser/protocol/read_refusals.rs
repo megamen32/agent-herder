@@ -74,6 +74,7 @@ mod tests {
     fn only_a_plain_read_is_shortcut() {
         assert_eq!(chat_of(&json!({"id": "chatgpt::abc"})), Some("chatgpt::abc"));
         assert_eq!(chat_of(&json!({"id": "x", "recoverInputId": "k"})), None);
+        assert_eq!(chat_of(&json!({"id": "x", "confirmMessageId": "m"})), None);
         assert_eq!(chat_of(&json!({})), None);
     }
 }
