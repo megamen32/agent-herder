@@ -52,18 +52,27 @@ pub fn prepare(place: &Place, build: &plan::Build, previous: &str, drop: &[Strin
     let bin = work.join("bin");
     let mut launch = plan::launch(&edge::read(&place.dropin())?)?;
     let dropped = leave_out(&mut launch, drop)?;
-    sources(place, &build.sha)?;
+    for path in &launch.profiles {
+        let path = Path::new(path);
+        crate::owner_storage::warn(path, &edge::json(path)?);
+    }
     let listed = match &launch.owner_list {
         Some(path) => {
             let list = edge::json(Path::new(path))?;
             let profiles = list["profiles"].as_array().into_iter().flatten()
                 .filter_map(Value::as_str)
-                .map(|path| edge::json(Path::new(path)))
+                .map(|path| {
+                    let path = Path::new(path);
+                    let profile = edge::json(path)?;
+                    crate::owner_storage::warn(path, &profile);
+                    Ok(profile)
+                })
                 .collect::<Res<Vec<_>>>()?;
             plan::profile_instances(&profiles)
         }
         None => vec![],
     };
+    sources(place, &build.sha)?;
     let (selected, moves) = move_owners(place, &launch, &build.sha, previous, &bin)?;
     let config = work.join("process-input.json");
     let mut input = edge::json(Path::new(&launch.process_config))?;
