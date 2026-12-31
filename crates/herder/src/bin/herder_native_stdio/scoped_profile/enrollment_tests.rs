@@ -236,3 +236,32 @@ use std::collections::BTreeMap;
         profile.kind = "zcode".into();
         assert!(profile.has_ahap_runner());
     }
+
+
+#[test]
+fn core_profile_has_no_native_binding() {
+    let shape = serde_json::json!({
+        "kind": "herder-core", "principal": "owner", "node": "host",
+        "instance": "local", "cwd": "/workspace"
+    });
+    let owner: OwnerProfile = serde_json::from_value(shape.clone()).unwrap();
+    assert!(owner.is_core_only());
+    assert!(super::launch_decide::core_profile_valid(&owner, false));
+    assert!(!super::launch_decide::core_profile_valid(&owner, true));
+    let mut codex = shape.clone();
+    codex["kind"] = "codex".into();
+    assert!(!serde_json::from_value::<OwnerProfile>(codex).unwrap().is_core_only());
+    for (field, value) in [
+        ("executable", serde_json::json!("/bin/runner")),
+        ("code_home", serde_json::json!("/home/owner")),
+        ("ahap_script", serde_json::json!("/bin/adapter")),
+        ("ahap_base_url", serde_json::json!("http://127.0.0.1:4096")),
+        ("ahap_env", serde_json::json!({"AHAP_CODEX_BIN": "/bin/codex"})),
+        ("codex_metadata_inventory", serde_json::json!(true)),
+    ] {
+        let mut bound = shape.clone();
+        bound[field] = value;
+        let owner = serde_json::from_value(bound).unwrap();
+        assert!(!super::launch_decide::core_profile_valid(&owner, false), "{field}");
+    }
+}

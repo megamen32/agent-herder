@@ -7,7 +7,7 @@ use super::{
     browser_backend, launch_decide,
     trust::{invalid, trusted_executable},
     types::OwnerProfile,
-    AdapterStartup, OpenedOwner, Reader, THREAD_OWNER,
+    OpenedOwner, Reader, THREAD_OWNER,
 };
 use herder::{
     application::{
@@ -32,8 +32,6 @@ struct Profile {
     generation: String,
     #[serde(default)]
     owner: Option<OwnerProfile>,
-    #[serde(default)]
-    local_cabinet: bool,
 }
 
 /// The profile is a local protected file, not MCP arguments or request metadata.
@@ -61,6 +59,10 @@ fn open_bound_owner(
 ) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     let (authority, profile, raw) = open_profile(path)?;
     let mut owner = profile.owner.ok_or_else(invalid)?;
+    let core_only = owner.is_core_only();
+    if core_only && !launch_decide::core_profile_valid(&owner, stdio) {
+        return Err(invalid().into());
+    }
     let raw_limit = std::env::var("HERDER_OWNER_REQUEST_LIMIT").ok();
     owner.request_limit = launch_decide::request_limit(
         raw_limit.as_deref(),
@@ -98,151 +100,32 @@ fn open_bound_owner(
         &owner.principal,
         &owner.node,
         &owner.instance,
-        owner.executable.is_absolute(),
-        owner.code_home.is_absolute(),
+        core_only || owner.executable.is_absolute(),
+        core_only || owner.code_home.is_absolute(),
         owner.cwd.is_absolute(),
     ) {
         return Err(invalid().into());
     }
     let caps = adapter(&owner.kind);
-    let mode = launch_decide::launch_mode(
-        caps.reader,
-        caps.thread_binding,
-        caps.browser,
-        caps.http_binding,
-        caps.lease_writer.is_some(),
-        caps.native_runner,
-        caps.native_queue,
-        caps.web_inventory,
-        owner.ahap_script.is_some(),
-        owner.ahap_base_url.is_some(),
-        owner.ahap_env.is_empty(),
-    );
-    // A personal cabinet can retain its protected authority without a binding.
-    // Configured bindings still pass the same validation, and an untrusted
-    // executable is never launched.
-    let mut adapter_startup = if profile.local_cabinet
-        && owner.ahap_env.is_empty()
-        && owner.ahap_script.is_none()
-        && owner.ahap_base_url.is_none()
-        && owner.adapter_backend.is_none()
-    {
-        let executable = owner.executable.metadata().ok();
-        Some(launch_decide::local_adapter(
-            mode,
-            owner.executable == Path::new("/bin/false"),
-            executable.is_some_and(|file| file.is_file() && file.mode() & 0o111 != 0),
-            trusted_executable(&owner.executable).is_ok(),
-            caps.runner_paths.is_empty(),
-        ))
+    let mode = if core_only {
+        launch_decide::LaunchMode::CoreOnly
     } else {
-        None
+        launch_decide::launch_mode(
+            caps.reader,
+            caps.thread_binding,
+            caps.browser,
+            caps.http_binding,
+            caps.lease_writer.is_some(),
+            caps.native_runner,
+            caps.native_queue,
+            caps.web_inventory,
+            owner.ahap_script.is_some(),
+            owner.ahap_base_url.is_some(),
+            owner.ahap_env.is_empty(),
+        )
     };
-    if matches!(adapter_startup, None | Some(AdapterStartup::Ready)) {
-        if let Err(error) = validate_launch_binding(&owner, mode) {
-            if error.downcast_ref::<io::Error>().is_some_and(|io| io.kind() == io::ErrorKind::NotFound) {
-                adapter_startup = Some(AdapterStartup::NotInstalled);
-            } else {
-                return Err(error);
-            }
-        }
-        if let Err(error) = validate_codex_native_binding(&owner) {
-            if error.kind() == io::ErrorKind::NotFound {
-                adapter_startup = Some(AdapterStartup::NotInstalled);
-            } else {
-                return Err(error.into());
-            }
-        }
-    }
-    validate_existing_sessions(&owner)?;
-    let autopilot_present = owner.codex_autopilot.is_some();
-    let autopilot_valid = owner
-        .codex_autopilot
-        .as_ref()
-        .is_none_or(|pilot| pilot.valid());
-    if !launch_decide::codex_autopilot_valid(
-        autopilot_present,
-        caps.thread_binding,
-        autopilot_valid,
-        owner.ahap_env.contains_key("AHAP_CODEX_SOCKET"),
-    ) {
-        return Err(invalid().into());
-    }
-    let codex_recovery_present = owner.codex_recovery.is_some();
-    let codex_recovery_valid = owner
-        .codex_recovery
-        .as_ref()
-        .is_none_or(|recovery| recovery.valid());
-    let service_runner = owner
-        .codex_recovery
-        .as_ref()
-        .is_some_and(|recovery| recovery.runner == RecoveryRunner::Service);
-    if !launch_decide::codex_recovery_valid(
-        codex_recovery_present,
-        caps.thread_binding,
-        codex_recovery_valid,
-        owner.ahap_script.is_some(),
-        owner.ahap_env.contains_key("AHAP_CODEX_BIN"),
-        service_runner,
-        owner.has_native_codex_binding(),
-        owner
-            .ahap_env
-            .get("AHAP_CODEX_SOCKET")
-            .is_some_and(|socket| Path::new(socket).is_absolute()),
-    ) {
-        return Err(invalid().into());
-    }
-    let opencode_recovery_present = owner.opencode_recovery.is_some();
-    let opencode_recovery_valid = owner
-        .opencode_recovery
-        .as_ref()
-        .is_none_or(|recovery| recovery.valid_for(&owner.kind));
-    if !launch_decide::opencode_recovery_valid(
-        opencode_recovery_present,
-        caps.http_binding,
-        owner.ahap_script.is_some(),
-        owner.ahap_base_url.is_some(),
-        opencode_recovery_valid,
-    ) {
-        return Err(invalid().into());
-    }
-    let browser_recovery_present = owner.browser_recovery.is_some();
-    let browser_recovery_valid = owner
-        .browser_recovery
-        .as_ref()
-        .is_none_or(|recovery| recovery.valid_for_browser());
-    if !launch_decide::browser_recovery_valid(
-        browser_recovery_present,
-        caps.browser,
-        owner.ahap_script.is_some(),
-        browser_recovery_valid,
-    ) {
-        return Err(invalid().into());
-    }
-    if restore_workspace {
-        super::workspace::restore(&owner.instance, &owner.cwd);
-    }
-    let fingerprint = super::fingerprint::fingerprint(&raw).ok();
-    let mut opened = OpenedOwner::new(
-        authority,
-        owner,
-        profile.database,
-        profile.gate,
-        profile.generation,
-    )
-    .with_fingerprint(fingerprint);
-    opened.adapter_startup = adapter_startup;
-    opened.local_cabinet = profile.local_cabinet;
-    opened.legacy_workflow_owner |= opened.local_cabinet;
-    opened.profile_path = Some(path.to_path_buf());
-    Ok(opened)
-}
-fn validate_launch_binding(
-    owner: &OwnerProfile,
-    mode: launch_decide::LaunchMode,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let caps = adapter(&owner.kind);
     match mode {
+        launch_decide::LaunchMode::CoreOnly => {}
         launch_decide::LaunchMode::Reader => {
             if !launch_decide::reader_profile_valid(
                 caps.reader,
@@ -329,7 +212,86 @@ fn validate_launch_binding(
         }
         launch_decide::LaunchMode::Reject => return Err(invalid().into()),
     }
-    Ok(())
+    validate_existing_sessions(&owner)?;
+    validate_codex_native_binding(&owner)?;
+    let autopilot_present = owner.codex_autopilot.is_some();
+    let autopilot_valid = owner
+        .codex_autopilot
+        .as_ref()
+        .is_none_or(|pilot| pilot.valid());
+    if !launch_decide::codex_autopilot_valid(
+        autopilot_present,
+        caps.thread_binding,
+        autopilot_valid,
+        owner.ahap_env.contains_key("AHAP_CODEX_SOCKET"),
+    ) {
+        return Err(invalid().into());
+    }
+    let codex_recovery_present = owner.codex_recovery.is_some();
+    let codex_recovery_valid = owner
+        .codex_recovery
+        .as_ref()
+        .is_none_or(|recovery| recovery.valid());
+    let service_runner = owner
+        .codex_recovery
+        .as_ref()
+        .is_some_and(|recovery| recovery.runner == RecoveryRunner::Service);
+    if !launch_decide::codex_recovery_valid(
+        codex_recovery_present,
+        caps.thread_binding,
+        codex_recovery_valid,
+        owner.ahap_script.is_some(),
+        owner.ahap_env.contains_key("AHAP_CODEX_BIN"),
+        service_runner,
+        owner.has_native_codex_binding(),
+        owner
+            .ahap_env
+            .get("AHAP_CODEX_SOCKET")
+            .is_some_and(|socket| Path::new(socket).is_absolute()),
+    ) {
+        return Err(invalid().into());
+    }
+    let opencode_recovery_present = owner.opencode_recovery.is_some();
+    let opencode_recovery_valid = owner
+        .opencode_recovery
+        .as_ref()
+        .is_none_or(|recovery| recovery.valid_for(&owner.kind));
+    if !launch_decide::opencode_recovery_valid(
+        opencode_recovery_present,
+        caps.http_binding,
+        owner.ahap_script.is_some(),
+        owner.ahap_base_url.is_some(),
+        opencode_recovery_valid,
+    ) {
+        return Err(invalid().into());
+    }
+    let browser_recovery_present = owner.browser_recovery.is_some();
+    let browser_recovery_valid = owner
+        .browser_recovery
+        .as_ref()
+        .is_none_or(|recovery| recovery.valid_for_browser());
+    if !launch_decide::browser_recovery_valid(
+        browser_recovery_present,
+        caps.browser,
+        owner.ahap_script.is_some(),
+        browser_recovery_valid,
+    ) {
+        return Err(invalid().into());
+    }
+    if restore_workspace {
+        super::workspace::restore(&owner.instance, &owner.cwd);
+    }
+    let fingerprint = super::fingerprint::fingerprint(&raw).ok();
+    let mut opened = OpenedOwner::new(
+        authority,
+        owner,
+        profile.database,
+        profile.gate,
+        profile.generation,
+    )
+    .with_fingerprint(fingerprint);
+    opened.profile_path = Some(path.to_path_buf());
+    Ok(opened)
 }
 /// A protected profile grants only exact existing native identities in its
 /// pinned account. No wildcard, native draft alias, or cross-provider import.

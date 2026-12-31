@@ -49,7 +49,9 @@ pub struct OwnerProfile {
     pub principal: String,
     pub node: String,
     pub instance: String,
+    #[serde(default)]
     pub executable: PathBuf,
+    #[serde(default)]
     pub code_home: PathBuf,
     pub cwd: PathBuf,
     #[serde(default = "codex_kind")]
@@ -84,6 +86,11 @@ pub(super) fn owner_request_limit<'de, D: serde::Deserializer<'de>>(
     Ok(herder::mcp::limits::resolve_limit(Some(&value.to_string()), default_owner_request_limit(), 1, herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT))
 }
 impl OwnerProfile {
+    /// A protected HTTP owner with Herder services and no harness binding.
+    pub fn is_core_only(&self) -> bool {
+        self.kind == "herder-core"
+    }
+
     pub fn is_extra_harness(&self) -> bool {
         adapter(&self.kind).reader != Reader::None
     }
