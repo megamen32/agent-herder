@@ -105,6 +105,25 @@ Three of the four kinds guard old code. Wishes about the future use the fourth k
 
 A new thing that replaces an old one is named by the old one's `to=`; the edit warning (section 8) sends the agent there. So "develop here" needs no mark of its own.
 
+## 3b. Checked against business tasks (31.12)
+
+Fourteen tasks invented by a model that knew nothing of marks, plus a few of ours, were tried against the design. What they added:
+
+| Task shape | Example | Answer |
+|---|---|---|
+| A promise that must hold | "session logs are kept 90 days, promised to a customer" | new kind **`keep`**: the marked lines may not be changed or deleted without the exemption line; the text carries the promise. The mirror of `frozen` |
+| Never again, after an incident | "a cookie must never be written into a log, in any product" | new kind **`never`**: a pattern whose count must stay 0; the text carries the incident. It has no item and no end, unless `when=` names the cause whose end removes it |
+| A rule for all repositories | the same | **shared marks**: `ci-marks.toml` may `include` the shared file kept in agent-herder; the action applies it in every connected repository |
+| Not before a date | "decide after two weeks of the experiment", "do not start before April" | **`when=date:<day>`**: a start, not a deadline; the item waits until then |
+| The work is a decision, not code | "then we decide whether it stays" | key **`who=owner`**: when the mark fires the item is filed as a question to the owner with the facts collected, not handed to a worker |
+| A number that is measured, not counted | "page opens under 2 s", "cost per task" | later: `count`/`grow` read a named `probe` that prints a number, on main only; it files an item and is never red in a PR |
+
+Fit without change: a feature that does not exist yet with a real deadline (mark on the future test, `by`), a temporary measure until an outside party delivers (`remove when=probe:`), "if X ever happens, do Y first" (`change when=probe:`), stop shipping an old format (`frozen` + `by=version:`), a quality bar that rises (`grow`), a document to rewrite by a named person (a `change` mark inside the document; no automatic proof, the person closes the item).
+
+Not for marks, by design: a recurring duty (monthly cost check) is a workflow; several repositories that must change together is a batch of PRs, marks only show which part is behind; one value copied to many places needs one source, marks can only `keep` each copy; a wish that neither a test nor a count can state stays an item in the tree.
+
+So the kinds are six: `change`, `no-new-use`, `frozen`, `remove` (the ladder of section 2), and the two that protect, `keep` and `never`. "No mark without work" holds for the first four; `keep` and `never` are standing rules that carry their reason.
+
 ## 4. How a mark looks at the future
 
 Two different things were mixed under "срок". They are separate keys.
