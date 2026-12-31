@@ -116,12 +116,57 @@ pub(crate) fn receipt_given_up(deadline: u64, answered: bool, now_ms: u64) -> bo
     now_ms >= deadline.saturating_add(if answered { 0 } else { 5 * 60_000 })
 }
 
+/// A missing/ambiguous answer to a receipt lookup is not evidence that
+/// the message was not submitted. Give the original pinned ask its bounded
+/// readback grace, never beyond its existing hard wall-clock limit.
+pub(crate) fn original_receipt_readback_deadline(call: &PendingCall, dispatch: &Value, deadline: u64) -> u64 {
+    let grace = deadline.saturating_add(5 * 60_000);
+    original_receipt_hard_deadline(call, dispatch).map_or(grace, |end| grace.min(end))
+}
+
+pub(crate) fn original_receipt_hard_deadline(call: &PendingCall, dispatch: &Value) -> Option<u64> {
+    let started = dispatch["started_at"].as_u64().or_else(|| dispatch["dispatched_at"].as_u64());
+    started.zip(call.args["max_ms"].as_u64()).map(|(started, max)| started.saturating_add(max))
+}
+
+/// Only unresolved original delivery gets the readback grace. Existing
+/// native receipt/explicit no-send outcomes settle before this decision.
+pub(crate) fn unresolved_receipt_given_up(
+    deadline: u64, answered: bool, original_readback_deadline: Option<u64>, now_ms: u64,
+) -> bool {
+    original_readback_deadline.map_or_else(
+        || receipt_given_up(deadline, answered, now_ms),
+        |end| now_ms >= end,
+    )
+}
+
 #[test]
 fn a_receipt_is_given_up_after_an_answered_look_or_five_minutes() {
     assert_eq!((receipt_look_ms(90_000, 30_000), receipt_look_ms(90_000, 80_000), receipt_look_ms(1, 80_000)), (60_000, 20_000, 20_000));
     for (now, answered, expected) in [(999, true, false), (1000, true, true), (1000, false, false), (301_000, false, true)] {
         assert_eq!(receipt_given_up(1000, answered, now), expected, "{now} {answered}");
     }
+}
+
+#[test]
+fn an_answered_missing_original_receipt_keeps_only_the_bounded_readback_window() {
+    let mut call = PendingCall {
+        key: "0:agent.ask".into(), kind: "agent.ask".into(), args: json!({}), issued_rev: 0,
+    };
+    let dispatch = json!({"started_at":1000,"dispatched_at":2000,"ask_delivery_baseline":{}});
+    let soft = 3000;
+    let end = original_receipt_readback_deadline(&call, &dispatch, soft);
+    assert_eq!(end, 303000);
+    assert!(!unresolved_receipt_given_up(soft, true, Some(end), soft));
+    assert!(!unresolved_receipt_given_up(soft, false, Some(end), end - 1));
+    assert!(unresolved_receipt_given_up(soft, false, Some(end), end));
+    call.args["max_ms"] = json!(5000);
+    let hard = original_receipt_readback_deadline(&call, &dispatch, soft);
+    assert_eq!(hard, 6000);
+    assert!(!unresolved_receipt_given_up(soft, true, Some(hard), hard - 1));
+    assert!(unresolved_receipt_given_up(soft, true, Some(hard), hard));
+    // Other receipt kinds retain the previous deadline contract.
+    assert!(unresolved_receipt_given_up(soft, true, None, soft));
 }
 
 pub(crate) fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {

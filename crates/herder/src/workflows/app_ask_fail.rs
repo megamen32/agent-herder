@@ -258,6 +258,23 @@ impl WorkflowApplication {
         ) else {
             return;
         };
+        let deadline = idle_key
+            .is_none()
+            .then(|| delivery_receipt_deadline(call, dispatch))
+            .flatten();
+        let original_readback_deadline = deadline
+            .filter(|_| dispatch["ask_delivery_baseline"].is_object())
+            .map(|deadline| original_receipt_readback_deadline(call, dispatch, deadline));
+        // Preserve the existing first look even when scheduling was delayed
+        // past the soft grace. It still cannot exceed a hard maxMs deadline.
+        let first_overdue_look = original_readback_deadline.is_some_and(|end| unix_ms() >= end)
+            && dispatch["ask_observation_retry_at"].is_null();
+        let hard_deadline = original_receipt_hard_deadline(call, dispatch);
+        if original_readback_deadline.is_some_and(|end| unix_ms() < end)
+            && dispatch["ask_observation_retry_at"].as_u64().is_some_and(|at| at > unix_ms())
+        {
+            return;
+        }
         let inflight_key = format!("receipt:{id}:{}", call.key);
         {
             let mut inflight = self
@@ -285,10 +302,6 @@ impl WorkflowApplication {
             request_key: request_key.to_owned(),
             reconcile: true,
         });
-        let deadline = idle_key
-            .is_none()
-            .then(|| delivery_receipt_deadline(&call, dispatch))
-            .flatten();
         let receipt_key = request_key.to_owned();
         let receipt_session = session_ref.to_owned();
         let expected_dispatch = dispatch.clone();
@@ -298,16 +311,32 @@ impl WorkflowApplication {
             None
         };
         tokio::spawn(async move {
-            let read = port.call(&identity, request);
-            let response = match deadline {
-                Some(deadline) => tokio::time::timeout(
-                    Duration::from_millis(receipt_look_ms(deadline, unix_ms())),
-                    read,
-                )
-                .await
-                .ok()
-                .flatten(),
-                None => read.await,
+            let response = if original_readback_deadline.is_some()
+                && hard_deadline.is_some_and(|end| unix_ms() >= end)
+            {
+                None
+            } else {
+                let read = port.call(&identity, request);
+                match deadline {
+                    Some(deadline) => tokio::time::timeout(
+                        Duration::from_millis(original_readback_deadline.map_or_else(
+                            || receipt_look_ms(deadline, unix_ms()),
+                            |end| {
+                                let budget = receipt_look_ms(deadline, unix_ms());
+                                if first_overdue_look {
+                                    hard_deadline.map_or(budget, |hard| budget.min(hard.saturating_sub(unix_ms()).max(1)))
+                                } else {
+                                    budget.min(end.saturating_sub(unix_ms()).max(1))
+                                }
+                            },
+                        )),
+                        read,
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                    None => read.await,
+                }
             };
             let answered = response.is_some();
             let mut rejected_original = false;
@@ -396,12 +425,15 @@ impl WorkflowApplication {
                     }
                 }
             }
-            if !rejected_original && let Some(read_port) = observation_port {
+            if !rejected_original && original_baseline
+                && (original_readback_deadline.is_some() || observation_port.is_some())
+            {
                 application.observe_uncertain_ask(&id, &call, &expected_dispatch, generation,
-                    &receipt_key, &read_port, &identity).await;
+                    &receipt_key, observation_port.as_ref(), &identity,
+                    if first_overdue_look { hard_deadline } else { original_readback_deadline }).await;
             }
             if !rejected_original
-                && deadline.is_some_and(|deadline| receipt_given_up(deadline, answered, unix_ms()))
+                && deadline.is_some_and(|deadline| unresolved_receipt_given_up(deadline, answered, original_readback_deadline, unix_ms()))
                 && application.ask_pending(&id, &call.key)
                 && application
                     .jobs

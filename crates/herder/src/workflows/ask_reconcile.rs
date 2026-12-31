@@ -299,6 +299,7 @@ impl WorkflowApplication {
             }
             dispatch["ask_delivery_baseline"] = evidence.clone();
             dispatch["ask_observation_retry_at"] = Value::Null;
+            dispatch["ask_observation_pause_ms"] = Value::Null;
             admitted = true;
         });
         saved.is_ok() && admitted
@@ -342,6 +343,7 @@ impl WorkflowApplication {
             dispatch["awaiting_receipt"] = json!(false);
             dispatch["ask_delivery_baseline"] = Value::Null;
             dispatch["ask_observation_retry_at"] = Value::Null;
+            dispatch["ask_observation_pause_ms"] = Value::Null;
             dispatch["refusal"] = json!({"effect":"none"});
             released = true;
         });
@@ -353,11 +355,12 @@ impl WorkflowApplication {
     /// is committed; late reads cannot replace a newer delivery.
     pub(in crate::workflows) async fn observe_uncertain_ask(
         &self, id: &str, call: &PendingCall, expected: &Value, generation: u64, key: &str,
-        port: &Arc<dyn ApplicationPort>, identity: &ConnectionIdentity,
+        port: Option<&Arc<dyn ApplicationPort>>, identity: &ConnectionIdentity,
+        readback_deadline: Option<u64>,
     ) {
         let Some(session) = expected["session_ref"].as_str() else { return; };
         let evidence = &expected["ask_delivery_baseline"];
-        if evidence["anchor"].is_null() || evidence["delivery_key"] != key
+        if evidence["delivery_key"] != key
             || evidence["session_ref"] != session || evidence["generation"].as_u64() != Some(generation) {
             return;
         }
@@ -374,11 +377,21 @@ impl WorkflowApplication {
             if !current(job) { return; }
             let dispatch = &mut job.result.as_mut().expect("active ask has result")["dispatch"][&call.key];
             if dispatch["ask_observation_retry_at"].as_u64().is_some_and(|at| at > now) { return; }
-            dispatch["ask_observation_retry_at"] = json!(now.saturating_add(REMOTE_POLL_MS));
+            let pause = dispatch["ask_observation_pause_ms"].as_u64().unwrap_or(0);
+            let pause = if readback_deadline.is_some() {
+                pause.saturating_mul(2).clamp(REMOTE_POLL_MS, 60_000)
+            } else {
+                REMOTE_POLL_MS
+            };
+            dispatch["ask_observation_pause_ms"] = json!(pause);
+            dispatch["ask_observation_retry_at"] = json!(readback_deadline
+                .map_or(now.saturating_add(pause), |end| end.min(now.saturating_add(pause))));
             claimed = true;
         });
         if saved.is_err() || !claimed { return; }
-        let value = read_page(port, identity, session, wall_deadline(call, expected["started_at"].as_u64().unwrap_or(now))).await;
+        let Some(port) = port.filter(|_| !evidence["anchor"].is_null()) else { return; };
+        let value = read_page(port, identity, session, readback_deadline.or_else(||
+            wall_deadline(call, expected["started_at"].as_u64().unwrap_or(now)))).await;
         let Some(observation) = reconcile(evidence, &value, unix_ms()) else { return; };
         let _ = self.jobs.update(id, |job| {
             if !current(job) { return; }
