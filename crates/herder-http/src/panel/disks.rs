@@ -66,7 +66,12 @@ impl Source {
     }
 
     async fn read(&self, query: &DiskQuery) -> Result<Value, Error> {
-        let data = self.call("disk_usage", query.arguments()).await?;
+        let data = match self.call("disk_usage", query.arguments()).await {
+            Err(Problem::UnknownHost) if query.path.is_none() => {
+                return Ok(json!({"host": query.host, "disks": []}));
+            }
+            result => result?,
+        };
         let free_bytes = if query.host == SERVER {
             // One stat on the local root for current capacity, not a file walk.
             rustix::fs::statvfs("/")
@@ -155,7 +160,7 @@ impl From<Problem> for Error {
     fn from(problem: Problem) -> Self {
         match problem {
             Problem::SignIn => error(StatusCode::UNAUTHORIZED, "owner_sso_required"),
-            Problem::Unavailable => {
+            Problem::Unavailable | Problem::UnknownHost => {
                 error(StatusCode::SERVICE_UNAVAILABLE, "disk_snapshot_unavailable")
             }
             Problem::MissingFolder => error(StatusCode::NOT_FOUND, "disk_folder_unavailable"),

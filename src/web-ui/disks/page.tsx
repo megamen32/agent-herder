@@ -57,6 +57,10 @@ function MachineDisks({ host, request, marks, copiesView, location, clearLocatio
     {savedCopies}
   </>;
   if (!inventory) return <p className="hint" role="status">Читаем снимок…</p>;
+  if (!inventory.disks.some(disk => disk.measured)) return <>
+    <p className="empty" role="status">Для этой машины пока нет данных о размерах папок.</p>
+    {savedCopies}
+  </>;
   const root = jump?.root ?? chosenRoot ?? inventory.disks.find(disk => disk.measured)?.measured?.root;
   const disk = inventory.disks.find(disk => (disk.measured?.root ?? disk.root) === root);
   return <>
@@ -109,7 +113,7 @@ export function DisksPage({ request }: { request: RequestDisk }) {
           {MACHINES.map(machine => <option value={machine.id} key={machine.id}>{machine.label}</option>)}
         </select>
       </div>
-      <span className="state wait">Без удаления</span>
+      <p className="hint">Удаление файлов пока недоступно. Отметки не меняют файлы.</p>
     </div>
     {visited.map(machine => <DiskReview key={machine} host={machine} request={request} visible={host === machine}
       showProposal={path => visit(machine, { host: machine, path, kind: "proposal" })}

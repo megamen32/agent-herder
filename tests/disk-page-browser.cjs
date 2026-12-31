@@ -104,7 +104,7 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
           const host = url.searchParams.get('host'), folder = url.searchParams.get('path');
           requests.push([req.method(), host, folder]);
           if (host === 'mac-mini') {
-            if (!macAvailable) return route.fulfill({ status: 503, json: { error: 'disk_snapshot_unavailable' } });
+            if (!macAvailable) return route.fulfill({ json: { host, disks: [] } });
             if (!folder) return route.fulfill({ json: { host, disks: [{ measured }, { measured: macArchive }] } });
             if (folder === '/') return route.fulfill({ json: { host, measured, folder: {
               path: '/', gib: 0, other_gib: 0, children: [],
@@ -130,6 +130,7 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         page.on('console', message => { if (message.type() === 'error') faults.push(message.text()); });
         page.on('response', response => { if (response.status() >= 500) faults.push(`${response.status()} ${response.url()}`); });
         const navigation = await page.goto(new URL('/disks', server.resolvedUrls.local[0]).href);
+        await page.getByText('Удаление файлов пока недоступно. Отметки не меняют файлы.', { exact: true }).waitFor();
         assert.equal(navigation.status(), 200);
         await page.getByRole('heading', { name: 'Диски', exact: true }).waitFor().catch(async error => {
           throw new Error(`${error.message}\n${faults.join('\n')}\n${(await page.locator('body').innerText()).slice(0, 1000)}`);
@@ -227,7 +228,7 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         }
         macAvailable = false;
         await remoteLink.click();
-        await page.getByText('Снимок этой машины пока недоступен.').waitFor();
+        await page.getByText('Для этой машины пока нет данных о размерах папок.').waitFor();
         await copies.getByRole('button', { name: /^Показать в списке: \/workspace\/film.mov/ }).click();
         await list.getByRole('button', { name: /photos/ }).waitFor();
         assert.equal(comparisons.length, 1, 'a missing snapshot leaves the comparison and its return link available');
@@ -347,7 +348,8 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         assert.equal(await review.getByText(proposal.reason).count(), 0);
         macAvailable = false;
         await page.getByLabel('Машина', { exact: true }).selectOption('mac-mini');
-        await page.getByText('Снимок этой машины пока недоступен.').waitFor();
+        await page.getByText('Для этой машины пока нет данных о размерах папок.').waitFor();
+        assert.equal(await page.getByRole('button', { name: 'Повторить', exact: true }).count(), 0);
         assert.equal(await list.count(), 0);
         await page.close();
       }

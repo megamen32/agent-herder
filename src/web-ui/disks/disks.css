@@ -1,7 +1,7 @@
 /* Shared controls and panels; the proportional chart is specific to this page. */
 .disk-page { display: grid; gap: var(--space-3); min-width: 0; }
 .disk-controls, .disk-folder-bar { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-2); }
-.disk-controls .state { margin: auto 0 var(--space-2); }
+.disk-controls .hint { margin: auto 0 var(--space-2); }
 .disk-picker { justify-self: start; max-width: 100%; }
 .disk-picker select {
   min-height: 44px; max-width: 100%; padding: 0 var(--space-3); border: 1px solid var(--border-2);

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 pub(super) enum Problem {
     SignIn,
     Unavailable,
+    UnknownHost,
     MissingFolder,
     Malformed,
 }
@@ -23,6 +24,8 @@ pub(super) fn local_path(path: &str) -> bool {
 fn tool_failure(message: &str) -> Problem {
     if message.contains("not in the snapshot") || message.contains("outside the measured roots") {
         Problem::MissingFolder
+    } else if message.starts_with("unknown host ") {
+        Problem::UnknownHost
     } else {
         Problem::Unavailable
     }
@@ -164,9 +167,6 @@ pub(super) fn project(
             disk.root.as_deref().is_some_and(local_path)
         }
     });
-    if disks.iter().all(|disk| disk.measured.is_none()) {
-        return Err(Problem::Unavailable);
-    }
     Ok(json!({"host":host,"disks":disks}))
 }
 
@@ -193,6 +193,10 @@ mod tests {
         assert_eq!(decode(&missing), Err(Problem::MissingFolder));
         assert_eq!(
             decode(&json!({"jsonrpc":"2.0","id":1,"error":{"message":"unknown host mac-mini"}})),
+            Err(Problem::UnknownHost)
+        );
+        assert_eq!(
+            decode(&json!({"jsonrpc":"2.0","id":1,"error":{"message":"source busy"}})),
             Err(Problem::Unavailable)
         );
         assert_eq!(
@@ -220,6 +224,15 @@ mod tests {
         assert_eq!(view["disks"][0]["measured"]["free_bytes"], 99);
         assert_eq!(view["disks"][1]["measured"]["free_bytes"], Value::Null);
         assert!(view["disks"][2].get("error").is_none());
+    }
+
+    #[test]
+    fn inventory_can_list_disks_without_measurements() {
+        let snapshot = json!({"host":"mac-intel-node","disks":[{"root":"/archive"}]});
+        let view = project(snapshot, "mac-mini", None, None).unwrap();
+        assert_eq!(view["host"], "mac-mini");
+        assert_eq!(view["disks"][0]["root"], "/archive");
+        assert!(view["disks"][0]["measured"].is_null());
     }
 
     #[test]
