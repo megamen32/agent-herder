@@ -16,12 +16,16 @@ const rootChildren = [
 const folders = {
   '/': { path: '/', gib: 280 / 1024, children: rootChildren, other_gib: 25 / 1024 },
   '/workspace': { path: '/workspace', gib: 80 / 1024, children: [
-    item('/workspace/film.mov', 32 / 1024, 1, false), item('/workspace/photos', 40 / 1024, 1, true),
+    item('/workspace/film.mov', 32 / 1024, 1, null), item('/workspace/photos', 40 / 1024, 1, null),
   ], other_gib: 8 / 1024 },
   '/workspace/photos': { path: '/workspace/photos', gib: 40 / 1024, children: [
-    item('/workspace/photos/film.mov', 32 / 1024, 6, false),
+    item('/workspace/photos/film.mov', 32 / 1024, 6, null),
   ], other_gib: 8 / 1024 },
 };
+
+const macMovies = '/Volumes/Archive/Movies';
+const macFilm = macMovies + '/film.mov';
+const macArchive = { ...measured, root: '/Volumes/Archive', free_bytes: null };
 
 test('disks: navigation, safe copy marks, and receipt recovery', async () => {
   const cacheDir = await mkdtemp(path.join(tmpdir(), 'disk-page-browser-'));
@@ -47,7 +51,7 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         await page.addInitScript(theme => localStorage.setItem('agent-herder.theme', theme), theme);
         page.setDefaultTimeout(9500);
         const requests = [], writes = [], comparisons = [], receiptReads = [];
-        let batch;
+        let batch, macAvailable = true;
         const proposal = { host: 'server-100', path: '/target',
           reason: 'Эта сборка осталась от старой версии.', advice: 'Проверьте, нужна ли она для отката.' };
         await page.route('**/api/**', route => {
@@ -81,20 +85,30 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
             const { scopes } = req.postDataJSON();
             comparisons.push(scopes);
             return route.fulfill({ json: {
-              scopes: scopes.map(scope => ({ ...scope, status: scope.host === 'mac-mini' ? 'unavailable' : 'complete' })),
-              groups: [{ bytes_per_file: 32 * 2 ** 20, can_plan: true, members: [
+              scopes: scopes.map(scope => ({ ...scope, status: 'complete' })),
+              groups: scopes.length === 2 ? [{ bytes_per_file: 32 * 2 ** 20, can_plan: false, members: [
+                { host: 'server-100', paths: ['/workspace/film.mov'] },
+                { host: 'mac-mini', paths: [macFilm] },
+              ] }] : [{ bytes_per_file: 32 * 2 ** 20, can_plan: true, members: [
                 { host: 'server-100', paths: ['/workspace/film.mov'] },
                 { host: 'server-100', paths: ['/workspace/photos/film.mov'] },
               ] }, { bytes_per_file: 32 * 2 ** 20, can_plan: false, members: [
                 { host: 'server-100', paths: ['/workspace/camera.mov'] },
                 { host: 'server-100', paths: ['/workspace/photos/camera.mov'] },
-              ] }].slice(0, scopes.length === 2 ? 1 : 2),
+              ] }],
             } });
           }
           if (url.pathname !== '/api/disks') return route.fulfill({ status: 404, json: { error: 'not_in_fixture' } });
           const host = url.searchParams.get('host'), folder = url.searchParams.get('path');
           requests.push([req.method(), host, folder]);
-          if (host === 'mac-mini') return route.fulfill({ status: 503, json: { error: 'disk_snapshot_unavailable' } });
+          if (host === 'mac-mini') {
+            if (!macAvailable) return route.fulfill({ status: 503, json: { error: 'disk_snapshot_unavailable' } });
+            if (!folder) return route.fulfill({ json: { host, disks: [{ measured }, { measured: macArchive }] } });
+            assert.equal(folder, macMovies, 'open the mounted disk, not the machine root');
+            return route.fulfill({ json: { host, measured: macArchive, folder: {
+              path: macMovies, gib: 32 / 1024, other_gib: 0, children: [item(macFilm, 32 / 1024, 2, null)],
+            } } });
+          }
           assert.equal(host, 'server-100');
           if (folder) return route.fulfill({ json: { host, measured, folder: folders[folder] } });
           return route.fulfill({ json: { host, disks: [{ measured, rubbish: { groups: [
@@ -136,21 +150,49 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
             await page.screenshot({ path: path.join(process.env.DISK_PICTURES, `390-map-${theme}.png`) });
           }
         }
+        await list.getByRole('button', { name: /target/ }).click();
+        await page.getByRole('region', { name: 'Предложения агентов' }).getByLabel('Решение для target').selectOption('keep');
         await row.press('ArrowRight');
         await list.getByRole('button', { name: /photos/ }).waitFor();
         const copies = page.getByRole('region', { name: 'Копии файлов' });
         assert.deepEqual(comparisons, [], 'browsing never hashes files');
         await copies.getByLabel('Машина для сравнения').selectOption('mac-mini');
-        await copies.getByLabel('Папка для сравнения').fill('/Users/test/Movies');
+        await copies.getByLabel('Папка для сравнения').fill(macMovies);
         await copies.getByRole('button', { name: 'Найти копии' }).click();
-        await copies.locator('.disk-copy-members').getByText('/workspace/photos/film.mov', { exact: true }).waitFor();
-        await copies.getByText('Недоступно', { exact: true }).waitFor();
+        await copies.locator('.disk-copy-members').getByText(macFilm, { exact: true }).waitFor();
         await copies.getByText('Освобождаемое место не подтверждено.').waitFor();
         await list.getByRole('button', { name: /film.mov.*Копия/ }).waitFor();
         await map.getByRole('button', { name: /film.mov.*Копия/ }).waitFor();
         assert.deepEqual(comparisons, [[
-          { host: 'server-100', path: '/workspace' }, { host: 'mac-mini', path: '/Users/test/Movies' },
+          { host: 'server-100', path: '/workspace' }, { host: 'mac-mini', path: macMovies },
         ]]);
+        assert.equal(await copies.getByRole('button', { name: 'Отметить копии к удалению' }).count(), 0);
+        const remoteLink = copies.getByRole('button', { name: new RegExp('^Показать в списке: ' + macFilm) });
+        await remoteLink.click();
+        const macRow = list.getByRole('button', { name: /film.mov.*Копия/ });
+        await macRow.waitFor();
+        assert.equal(await page.getByLabel('Машина', { exact: true }).inputValue(), 'mac-mini');
+        assert.equal(await page.getByLabel('Диск', { exact: true }).inputValue(), macArchive.root);
+        assert.equal(await macRow.getAttribute('aria-pressed'), 'true');
+        assert.equal(await map.getByRole('button', { name: /film.mov.*Копия/ }).getAttribute('aria-pressed'), 'true');
+        assert.equal(await page.getByRole('button', { name: 'Открыть папку' }).isDisabled(), true);
+        await copies.getByRole('button', { name: /^Показать в списке: \/workspace\/film.mov/ }).click();
+        await list.getByRole('button', { name: /photos/ }).waitFor();
+        const savedDraft = page.getByRole('region', { name: 'Решения по очистке' }).getByLabel('Решение для target');
+        assert.equal(await savedDraft.inputValue(), 'keep', 'a trip to the backup must not discard unsaved marks');
+        await savedDraft.selectOption('');
+        assert.equal(comparisons.length, 1, 'opening either copy does not repeat the comparison');
+        assert.deepEqual(writes, [], 'inspecting the backup cannot write a decision');
+        if (process.env.DISK_PICTURES) {
+          await remoteLink.evaluate(element => element.scrollIntoView({ block: 'center' }));
+          await page.screenshot({ path: path.join(process.env.DISK_PICTURES, `${width}-copies-between-machines-${theme}.png`) });
+        }
+        macAvailable = false;
+        await remoteLink.click();
+        await page.getByText('Снимок этой машины пока недоступен.').waitFor();
+        await copies.getByRole('button', { name: /^Показать в списке: \/workspace\/film.mov/ }).click();
+        await list.getByRole('button', { name: /photos/ }).waitFor();
+        assert.equal(comparisons.length, 1, 'a missing snapshot leaves the comparison and its return link available');
         // Find local copies and choose the working file explicitly.
         await copies.getByLabel('Папка для сравнения').fill('');
         await copies.getByRole('button', { name: 'Найти копии' }).click();
@@ -234,7 +276,8 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         await decisions.getByText('/workspace/photos/film.mov — Удалить — не выполнено', { exact: true }).waitFor();
         await decisions.getByText('/workspace/film.mov — Оставлено', { exact: true }).waitFor();
         assert.equal(await review.getByText(proposal.reason).count(), 0);
-        await page.getByLabel('Машина').selectOption('mac-mini');
+        macAvailable = false;
+        await page.getByLabel('Машина', { exact: true }).selectOption('mac-mini');
         await page.getByText('Снимок этой машины пока недоступен.').waitFor();
         assert.equal(await list.count(), 0);
         await page.close();

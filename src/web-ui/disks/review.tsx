@@ -45,8 +45,8 @@ export function DecisionPicker({ path, marks }: { path: string; marks: Marks }) 
   </div>;
 }
 
-export function DiskReview({ host, request, browse }: {
-  host: Machine; request: RequestDisk; browse: (marks: Marks) => React.ReactNode;
+export function DiskReview({ host, request, browse, visible }: {
+  host: Machine; request: RequestDisk; browse: (marks: Marks) => React.ReactNode; visible: boolean;
 }) {
   const [review, setReview] = React.useState<Review>();
   const [selection, setSelection] = React.useState(emptyDraft);
@@ -148,6 +148,7 @@ export function DiskReview({ host, request, browse }: {
     }
   }
 
+  if (!visible) return null;
   return <>
     {browse(marks)}
     <section className="card disk-review" aria-label="Предложения агентов">

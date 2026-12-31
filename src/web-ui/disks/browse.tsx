@@ -1,7 +1,7 @@
 import * as React from "react";
 import { DecisionPicker, type Marks } from "./review.js";
 import { DiskCopies } from "./copies.js";
-import { copyLabels, fileInLevel, type CopyReport } from "./copies-model.js";
+import { copyLabels, knownCopyInLevel, type CopyNavigation } from "./copies-model.js";
 import { type createApi } from "../codex-navigation.js";
 import {
   type DiskItem, type Group, type Machine, type Level, type Measured,
@@ -55,12 +55,12 @@ function DiskMap({ items, groups, other, selected, copies, select }: {
 type ReadTarget = { path: string; select?: string; focusList?: boolean; copy?: string };
 type ReadIssue = { target: ReadTarget; message: string };
 
-export function DiskBrowser({ host, measured, groups, request, marks }: {
+export function DiskBrowser({ host, measured, groups, request, marks, copiesView, jump }: {
   host: Machine; measured: Measured; groups: Group[]; request: RequestDisk; marks: Marks;
+  copiesView: CopyNavigation; jump?: ReadTarget;
 }) {
   const root = measured.root;
   const [level, setLevel] = React.useState<Level>();
-  const [copyReport, setCopyReport] = React.useState<CopyReport>();
   const [selected, setSelected] = React.useState<string>();
   const [issue, setIssue] = React.useState<ReadIssue>();
   const [missingCopy, setMissingCopy] = React.useState(false);
@@ -80,7 +80,7 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
     void request<Level>(diskUrl(host, target.path), { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
       focusNext.current = target.focusList === true;
-      const file = target.copy === undefined ? undefined : fileInLevel(data.folder.children, target.copy);
+      const file = target.copy === undefined ? undefined : knownCopyInLevel(data.folder.children, target.copy);
       setMissingCopy(target.copy !== undefined && !file);
       setLevel(data);
       setSelected(file?.path ?? target.select);
@@ -92,13 +92,13 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
   }, [host, request]);
 
   React.useEffect(() => {
-    read({ path: root });
+    read(jump ?? { path: root });
     return () => active.current?.abort();
-  }, [read, root]);
+  }, [read, root, jump]);
 
   const folder = level?.folder;
   const items = React.useMemo(() => folder ? sortedItems(folder) : [], [folder]);
-  const copies = React.useMemo(() => copyLabels(copyReport, host, items), [copyReport, host, items]);
+  const copies = React.useMemo(() => copyLabels(copiesView.report, host, items), [copiesView.report, host, items]);
   React.useLayoutEffect(() => {
     if (!focusNext.current) return;
     focusNext.current = false;
@@ -111,19 +111,8 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
   const up = parentOf(path, root), choice = items.find(item => item.path === selected);
   const goUp = (focusList = false) => { if (!pending && up) read({ path: up, select: path, focusList }); };
   const open = (item: DiskItem | undefined, focusList = false) => {
-    if (!pending && item && item.dir !== false) read({ path: item.path, focusList });
-  };
-
-  const showFile = (parent: string, file: string) => {
-    if (pending) return;
-    if (parent !== path) {
-      read({ path: parent, copy: file, focusList: true });
-    } else {
-      const match = fileInLevel(items, file);
-      setIssue(undefined);
-      setMissingCopy(!match);
-      setSelected(match?.path);
-      (match ? buttons.current.get(match.path) : list.current)?.focus();
+    if (!pending && item && item.dir !== false && copies.get(item.path) !== "Копия") {
+      read({ path: item.path, focusList });
     }
   };
 
@@ -134,7 +123,7 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
     <div className="disk-folder-bar">
       <button className="btn" type="button" disabled={!up || pending} onClick={() => goUp()}>На уровень выше</button>
       <span className="disk-current-path" title={path}>{path}</span>
-      <button className="btn" type="button" disabled={!choice || choice.dir === false || pending}
+      <button className="btn" type="button" disabled={!choice || choice.dir === false || copies.get(choice.path) === "Копия" || pending}
         onClick={() => open(choice)}>Открыть папку</button>
       {choice && !pending && <DecisionPicker path={choice.path} marks={marks} />}
     </div>
@@ -186,7 +175,7 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
         if (matchMedia("(min-width: 801px)").matches) buttons.current.get(next)?.scrollIntoView({ block: "nearest" });
       }} />
     </div>}
-    {folder && <DiskCopies host={host} path={folder.path} root={root} items={items} request={request} marks={marks}
-      report={copyReport} onReport={setCopyReport} opening={pending} showFile={showFile} />}
+    {(folder || copiesView.report) && <DiskCopies {...copiesView} host={host} path={folder?.path} items={items}
+      request={request} marks={marks} opening={pending} />}
   </>;
 }

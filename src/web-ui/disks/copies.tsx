@@ -2,7 +2,7 @@ import * as React from "react";
 import type { RequestDisk } from "./browse.js";
 import type { Marks } from "./review.js";
 import { MACHINES, type DiskItem, type Machine } from "./model.js";
-import { comparablePath, copyFolder, newestCopy, type CopyGroup, type CopyReport, type Scope, type ScopeStatus } from "./copies-model.js";
+import { comparablePath, newestCopy, type CopyGroup, type CopyNavigation, type CopyReport, type Scope, type ScopeStatus } from "./copies-model.js";
 
 const statusLabel: Record<ScopeStatus, string> = {
   complete: "Выборка проверена", partial: "Проверено не всё", unavailable: "Недоступно",
@@ -32,10 +32,8 @@ function MarkCopies({ members, marks }: { members: CopyGroup["members"]; marks: 
   </div>;
 }
 
-export function DiskCopies({ host, path, root, items, request, marks, report, onReport, opening, showFile }: {
-  host: Machine; path: string; root: string; items: DiskItem[]; request: RequestDisk; marks: Marks;
-  report?: CopyReport; onReport: (report: CopyReport | undefined) => void;
-  opening: boolean; showFile: (folder: string, file: string) => void;
+export function DiskCopies({ host, path, items = [], request, marks, report, onReport, opening, showCopy }: CopyNavigation & {
+  host: Machine; path?: string; items?: DiskItem[]; request: RequestDisk; marks: Marks; opening?: boolean;
 }) {
   const [comparisonHost, setComparisonHost] = React.useState(host);
   const [comparisonPath, setComparisonPath] = React.useState("");
@@ -46,7 +44,7 @@ export function DiskCopies({ host, path, root, items, request, marks, report, on
 
   async function search(event: React.FormEvent) {
     event.preventDefault();
-    if (active.current || !comparablePath(path)) return;
+    if (active.current || !path || !comparablePath(path)) return;
     if (comparisonPath && (!comparablePath(comparisonPath) || (comparisonHost === host && comparisonPath === path))) {
       setIssue("Укажите другой абсолютный путь к папке, не корень диска.");
       return;
@@ -79,7 +77,7 @@ export function DiskCopies({ host, path, root, items, request, marks, report, on
     <h2 className="section-title">Копии файлов</h2>
     <p className="hint">Сравниваем содержимое до 100 файлов в каждой папке. Это не проверка целых папок.</p>
     {path === "/" ? <p className="hint">Откройте папку внутри диска, чтобы искать копии.</p> :
-      <form className="disk-copy-form" onSubmit={event => void search(event)}>
+      path && <form className="disk-copy-form" onSubmit={event => void search(event)}>
         <label className="field disk-picker">Машина для сравнения
           <select value={comparisonHost} disabled={pending} onChange={event => {
             const machine = MACHINES.find(machine => machine.id === event.target.value);
@@ -115,17 +113,15 @@ export function DiskCopies({ host, path, root, items, request, marks, report, on
             <ul className="disk-copy-members">{members.map(({ host: memberHost, paths }) =>
               <li key={JSON.stringify([memberHost, paths])}>
                 <span>{machineName(memberHost)}</span>
-                {paths.map(file => {
-                  const parent = copyFolder({ host: memberHost, path: file }, host, root);
-                  return <div className="row-sub disk-copy-location" key={file}>
-                    <span>{file}{newest === file && " · Изменён позже остальных по снимку"}</span>
-                    {parent && <button className="btn" type="button" disabled={opening}
-                      aria-label={`Показать в списке: ${file}`} onClick={() => showFile(parent, file)}>Показать в списке</button>}
-                  </div>;
-                })}
+                {paths.map(file => <div className="row-sub disk-copy-location" key={file}>
+                  <span>{file}{memberHost === host && newest === file && " · Изменён позже остальных по снимку"}</span>
+                  {comparablePath(file) && <button className="btn" type="button" disabled={opening || pending}
+                    aria-label={`Показать в списке: ${file}${memberHost === host ? "" : `, ${machineName(memberHost)}`}`}
+                    onClick={() => showCopy({ host: memberHost, path: file })}>Показать в списке</button>}
+                </div>)}
                 {paths.length > 1 && <span className="hint">Жёсткие ссылки на один файл</span>}
               </li>)}</ul>
-            {can_plan && members.every(member => member.host === host && member.paths.length === 1)
+            {path && can_plan && members.every(member => member.host === host && member.paths.length === 1)
               ? <>
                 {newest && <p className="hint">Если это рабочий файл, оставьте его. Решение за вами.</p>}
                 <MarkCopies members={members} marks={marks} />

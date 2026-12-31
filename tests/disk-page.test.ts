@@ -1,7 +1,7 @@
 import { addCopyPlan, blockedByCopies, copyPlanProblem, emptyDraft, reservedByCopies, undoCopyPlan } from "../src/web-ui/disks/copy-plan.js";
 import { applyReceipt, matchesReceipt, maxDecisions, updateDraft, type Batch } from "../src/web-ui/disks/review-model.js";
 import { expect, test } from "vitest";
-import { comparablePath, copyFolder, copyLabels, fileInLevel, newestCopy, type CopyGroup } from "../src/web-ui/disks/copies-model.js";
+import { comparablePath, copyDestination, copyLabels, knownCopyInLevel, newestCopy, type CopyGroup } from "../src/web-ui/disks/copies-model.js";
 import {
   type DiskItem, type Folder, candidateKind, diskProblem, diskUrl, idle, kindOf, listAction,
   mapItems, nameOf, parentOf, rectangles, share, size, sortedItems,
@@ -142,14 +142,19 @@ test("opens only absolute file paths below the active disk on the selected machi
   for (const path of ["/", "/fixture/../outside", "/fixture//a", "fixture/a", "/fixture/\0a"]) {
     expect(comparablePath(path)).toBe(false);
   }
-  expect(copyFolder(local, "server-100", "/fixture")).toBe("/fixture/photos");
-  expect(copyFolder(local, "server-100", "/fixture/photos/a.mov")).toBeUndefined();
-  expect(copyFolder(local, "server-100", "/fix")).toBeUndefined();
-  expect(copyFolder(local, "mac-mini", "/")).toBeUndefined();
+  const disk = (root: string) => ({ measured: { root, hours_ago: 0, unreadable_folders: 0 } });
+  expect(copyDestination(local, "server-100", [disk("/"), disk("/fixture")])).toEqual({
+    root: "/fixture", path: "/fixture/photos", copy: local.path, focusList: true,
+  });
+  expect(copyDestination(local, "server-100", [disk("/"), { root: "/fixture" }])).toBeUndefined();
+  expect(copyDestination(local, "server-100", [disk("/"), disk(local.path)])).toBeUndefined();
+  expect(copyDestination(local, "server-100", [disk("/fix")])).toBeUndefined();
+  expect(copyDestination(local, "mac-mini", [disk("/")])).toBeUndefined();
 });
 
 test("distinguishes a sampled file from folders containing copies, without matching other machines", () => {
-  const items = [file, { ...dir, dir: true }, { ...dir, dir: true, path: "/fixture/targets" }];
+  const legacyFile = { ...file, dir: null };
+  const items = [legacyFile, dir, { ...dir, dir: true, path: "/fixture/targets" }];
   const group: CopyGroup = { bytes_per_file: 1, members: [
     { host: "server-100", paths: [file.path] },
     { host: "server-100", paths: ["/fixture/target/example"] },
@@ -158,9 +163,10 @@ test("distinguishes a sampled file from folders containing copies, without match
   expect([...copyLabels({ scopes: [], groups: [group] }, "server-100", items)])
     .toEqual([[file.path, "Копия"], [dir.path, "Есть копии"]]);
   expect(copyLabels(undefined, "server-100", items).size).toBe(0);
-  expect(fileInLevel(items, file.path)).toBe(file);
-  expect(fileInLevel(items, dir.path)).toBeUndefined();
-  expect(fileInLevel(items, "/missing")).toBeUndefined();
+  expect(knownCopyInLevel(items, file.path)).toBe(legacyFile);
+  expect(knownCopyInLevel([{ ...dir, dir: true }], dir.path)).toBeUndefined();
+  expect(knownCopyInLevel(items, "/missing")).toBeUndefined();
+  expect(copyLabels({ scopes: [], groups: [group] }, "server-100", [{ ...file, dir: true }]).size).toBe(0);
 });
 
 test("suggests the most recently changed copy only when the displayed level has comparable ages for every member", () => {
