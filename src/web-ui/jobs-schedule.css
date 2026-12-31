@@ -10,16 +10,13 @@
 /* Строка задачи: имя и приглушённая строка слева, кнопка справа; нажатие открывает результат. */
 .jobs-page .rows > li { min-width: 0; }
 .job-line { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.oc-app .job-open { flex: 1; min-width: 0; display: grid; gap: 4px; padding: 0; border: 0; background: none; color: var(--text); text-align: left; cursor: pointer; }
+.oc-app .job-open { flex: 1; min-width: 0; display: grid; gap: 4px; padding: 6px 10px; border: 0; text-align: left; cursor: pointer; }
 .job-open strong { font-size: var(--text-md); font-weight: 600; overflow-wrap: anywhere; }
-.job-open:hover strong { color: var(--accent); }
 .job-open .row-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .job-more { display: grid; gap: 8px; min-width: 0; padding-top: 6px; }
 .job-result { max-height: 320px; margin: 0; overflow: auto; padding: 10px 12px; border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-2); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* Тихая кнопка остановки: красная только под указателем. */
-.oc-app .btn.stop { flex: none; background: transparent; color: var(--text-2); }
-.oc-app .btn.stop:hover:not(:disabled) { border-color: color-mix(in srgb, var(--status-error) 55%, transparent); color: var(--status-error); }
+.oc-app .btn.stop { flex: none; }
 
 @media (max-width: 600px) {
   .btn.stop { min-height: 44px; }

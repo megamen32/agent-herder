@@ -121,6 +121,7 @@ jobs:
           npx --no-install vite build --config vite.config.ts
           export HERDER_FIXTURE_CHROMIUM="$(node --input-type=module -e 'const {chromium}=await import(process.env.PLAYWRIGHT_MODULE); console.log(chromium.executablePath())')"
           mkdir -p "$RUNNER_TEMP/browser-fixture"
+          node tests/native/web_ui_button_surfaces.mjs | tee "$RUNNER_TEMP/browser-fixture/button-surfaces.log"
           node tests/native/web_ui_permission_reply.mjs | tee "$RUNNER_TEMP/browser-fixture/permission-panel.log"
           node tests/native/web_ui_workflow_run_receipt.mjs | tee "$RUNNER_TEMP/browser-fixture/workflow-run-receipt.log"
           node tests/native/web_ui_workflow_first_screen.mjs | tee "$RUNNER_TEMP/browser-fixture/workflow-first-screen.log"

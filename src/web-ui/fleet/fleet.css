@@ -3,11 +3,12 @@
 .page-machines .page{position:relative}
 .fleet-cabinet>header{position:absolute;top:36px;right:32px}
 .fleet-cabinet .rows>li{padding:0}
-.oc-app :is(.fleet-machine,.fleet-chat){display:grid;gap:4px;width:100%;min-width:0;padding:14px 18px;border:0;border-radius:0;background:none;color:var(--text);font:inherit;text-align:left;cursor:pointer}
+.oc-app :is(.fleet-machine,.fleet-chat){display:grid;gap:4px;width:100%;min-width:0;padding:14px 18px;border:0;border-radius:0;font:inherit;text-align:left;cursor:pointer}
 .oc-app :is(.fleet-machine,.fleet-chat):hover:not(:disabled){background:var(--surface-2)}
 .oc-app :is(.fleet-machine,.fleet-chat):focus-visible{outline-offset:-2px}
 .oc-app .fleet-machine[aria-pressed=true]{background:var(--surface-2);box-shadow:inset 3px 0 0 var(--accent)}
 .oc-app .fleet-machine:disabled{opacity:1}
+.fleet-chat{color:inherit;text-decoration:none}
 .fleet-chat strong{overflow:hidden;font-size:var(--text-md);font-weight:500;text-overflow:ellipsis;white-space:nowrap}
 .fleet-chats{display:grid;gap:12px;min-width:0}
 .fleet-chats-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px}

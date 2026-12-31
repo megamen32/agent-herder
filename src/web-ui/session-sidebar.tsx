@@ -143,13 +143,13 @@ export function SessionSidebarRow({session, title, selected, pinned, canPin, sta
     onMouseEnter={show} onMouseLeave={() => setAnchor(null)} onFocusCapture={show}
     onBlurCapture={event => {if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setAnchor(null);}}
     onKeyDown={event => {if (event.key === 'Escape') {setAnchor(null); event.stopPropagation();}}}>
-    <button className={`session-row ${selected ? 'selected' : ''}`} aria-label={`${title}, ${subtitle}, ${context.status}${autopilotOn ? ', на автопилоте' : ''}`}
+    <a href={"/" + sessionAddress(keyOf(session), session.hostId)} className={`session-row ${selected ? 'selected' : ''}`} aria-label={`${title}, ${subtitle}, ${context.status}${autopilotOn ? ', на автопилоте' : ''}`}
       data-native-session-id={nativeSessionId} data-harness={session.harness}
       data-status={displayedStatus} data-host-id={session.hostId || undefined}
-      aria-describedby={anchor ? id : undefined} onClick={onSelect}>
+      aria-describedby={anchor ? id : undefined} aria-current={selected ? "page" : undefined} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); onSelect(); } }}>
       <span className="session-copy"><span className="session-title-line"><strong>{title}</strong>{autopilotOn && <svg className="session-autopilot-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><title>На автопилоте</title><path d="M2 12l9-2 1-7 2 1-1 6 7 3v1l-7-1-2 5-2-1 1-4-7-1z" /></svg>}</span>
         <small className="session-identity">{state && <span className={`state ${state.tone}`}>{state.word}</span>}{state && <span aria-hidden="true"> · </span>}{subtitle}</small></span>
-    </button>
+    </a>
     <button type="button" className="session-pin" aria-pressed={pinned} aria-label={`${pinned ? 'Открепить' : 'Закрепить'} сессию: ${title}`}
       disabled={!canPin} title={!canPin ? 'Данные машины и кабинета ещё загружаются' : pinned ? 'Открепить сессию' : 'Закрепить сессию'} onClick={onPin}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="M8 3h8M9 3v5l-3 3v3h12v-3l-3-3V3M12 14v7" /></svg>
@@ -200,10 +200,10 @@ export function ChatWelcome({entries, total, filtered, onCreate, onShowAll, onOp
       <ul className="rows">{live.map(({session}) => {
         const name = chatListTitle({...session, title: cleanSessionTitle(session.title) || session.title});
         const state = chatRowState({statusClass: statusClass(session.status), status: session.status, needsPermission: session.needsPermission === true});
-        return <li key={draftKey(keyOf(session), session.hostId)}><button type="button" className="chat-welcome-open" onClick={() => onOpen(keyOf(session), session)}>
+        return <li key={draftKey(keyOf(session), session.hostId)}><a className="chat-welcome-open" href={"/" + sessionAddress(keyOf(session), session.hostId)} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); onOpen(keyOf(session), session); } }}>
           <span className="row-top"><strong>{name}</strong>{state && <span className={`state ${state.tone}`}>{state.word}</span>}</span>
           <span className="row-sub">{[harnessLabel(session.harness), session.account, machineName(session.hostId, session.hostLabel), relativeTimeRu(session.lastActivity)].filter(Boolean).join(" · ")}</span>
-        </button></li>;
+        </a></li>;
       })}</ul></section>}
   </div>;
 }

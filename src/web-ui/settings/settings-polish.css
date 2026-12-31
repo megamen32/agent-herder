@@ -78,7 +78,7 @@
 .projects-add { display: grid; gap: 12px; }
 .projects-add-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .projects-save { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; color: var(--muted); font-size: var(--text-sm); }
-.worker-place-set { margin-left: 6px; color: var(--accent); background: none; border: 0; padding: 0 4px; min-height: 0; font: inherit; cursor: pointer; text-decoration: underline; }
+.worker-place-set { margin-left: 6px; border: 0; padding: 4px 8px; font: inherit; cursor: pointer; }
 
 @media (max-width: 720px) {
   .projects-env { grid-template-columns: minmax(0, 1fr) auto; }
@@ -94,6 +94,6 @@
 .projects-save { position: sticky; bottom: 0; z-index: 2; padding: 12px 0; background: var(--bg); }
 @media (max-width: 900px) { .projects-save { bottom: calc(60px + env(safe-area-inset-bottom)); } }
 
-/* A link inside the grey line of a model, as small as the line. */
-.worker-models li button.worker-place-set { min-width: 0; min-height: 0; padding: 0; background: none; color: var(--accent); font-size: inherit; text-decoration: underline; }
+/* Compact action next to a model. */
+.worker-models li button.worker-place-set { min-width: 0; padding: 4px 8px; font-size: inherit; }
 @media (max-width: 600px) { .herder-settings-page > .tabs { gap: 13px; } .oc-app .herder-settings-page > .tabs > button { font-size: var(--text-sm); } }
