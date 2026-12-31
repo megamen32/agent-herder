@@ -5,10 +5,10 @@
 //! the edge.
 mod owner;
 mod store;
-mod transcription;
 mod upload;
 
 use super::*;
+use herder_http::transcription;
 use axum::{
     body::{Body, to_bytes},
     http::header::{self, HeaderName},
@@ -225,12 +225,9 @@ async fn serve(
 }
 
 async fn transcribe(request: Request) -> Response {
-    let outcome = match transcription::config_from_env() {
-        None => Err(transcription::Failure {
-            status: 503,
-            message: transcription::NOT_CONFIGURED,
-        }),
-        Some(config) => run_transcription(&config, request).await,
+    let outcome = match transcription::load_from_environment() {
+        Err(failure) => Err(failure),
+        Ok(config) => run_transcription(&config, request).await,
     };
     let headers = [
         (header::CACHE_CONTROL, "no-store"),
@@ -264,7 +261,7 @@ async fn run_transcription(
             message: "Запрос превышает допустимый размер.",
         })?;
     let audio = transcription::parse_audio(&boundary, &body)?;
-    transcription::transcribe(config, audio).await
+    transcription::transcribe_with_config(config, audio).await
 }
 
 #[cfg(test)]

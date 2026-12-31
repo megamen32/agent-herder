@@ -1,0 +1,217 @@
+<style>
+/* «Кто кого ждёт»: продолжение progress.html, цвета и значки оттуда же. */
+.modes{margin:0 0 16px}.modes+#board .legend{margin:0}.legend .holds{width:24px;height:24px;font-size:13px}.asks{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.wait{position:relative;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--k,var(--limb));border-radius:8px;padding:7px 9px;font-size:14px;line-height:1.27;overflow-wrap:break-word}
+.wait>button{display:block;width:100%;min-height:0;padding:0;border:0;background:none;text-align:left;line-height:inherit;font-size:inherit}
+.wait.k-ask,.wait.k-stuck{border-color:var(--k)}.wait .line{display:flex;gap:7px}.wait .line+.line{margin-top:7px;padding-top:7px;border-top:1px solid var(--line)}.wait .mark{width:14px;height:14px;margin-top:2px;font-size:10px}
+.wait small{display:block;font-size:13px;font-weight:400;color:var(--dim)}.wait small.still{color:var(--wait);font-weight:600}
+.wait.many{box-shadow:3px 3px 0 0 var(--panel),4px 4px 0 0 var(--limb)}.wait.many b{font-size:19px;line-height:1}
+.wait .dots{margin-top:6px;gap:4px}.wait .told{display:block;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:14px;font-weight:400}.wait .told p{margin:0 0 6px}
+.wait.root{border-width:2px;border-left-width:6px;padding:11px 12px;font-size:16px;font-weight:700}.wait.root .line{align-items:center;gap:12px}
+.holds{flex:none;display:grid;place-items:center;border-radius:50%;background:var(--wait);color:var(--panel);font-weight:800;font-style:normal}
+.map{overflow-x:auto;margin:0 0 24px;padding:0 6px 6px 0}.map>div{position:relative}.map svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}.map path{fill:none;stroke:var(--limb);stroke-width:2}
+.map .wait{position:absolute}.map .wait.open{z-index:2;box-shadow:0 8px 28px rgb(0 0 0/.28)}
+.few{display:grid;grid-template-columns:repeat(auto-fit,minmax(396px,1fr));gap:0 32px}
+.hang .wait{margin:0 0 7px;font-size:15px}.hang .wait>button{min-height:30px}.hang .kids{margin-left:11px;border-left:2px solid var(--limb);padding-left:12px}.hang{margin-bottom:20px}
+</style>
+<script>
+/* pure:start — кто кого ждёт: открытые дела на входе, связки карты на выходе */
+/* Номера PR из записи дела: полный адрес или «#12», «PR 12» своего проекта. */
+function pullsOf(t) {
+  const text = [t.note, t.text].filter(Boolean).join("\n"), found = [...text.matchAll(/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/g)].map(m => m[1] + "#" + m[2]);
+  return { full: found, short: [...text.matchAll(/(?:\bPR\s*#?|(?<![\w/])#)(\d+)/g)].map(m => m[1]) };
+}
+const inChecks = (t, going) => { const { full, short } = pullsOf(t); return going.some(key => full.includes(key) || (key.split("#")[0].split("/").pop() === t.topic && short.includes(key.split("#")[1]))); };
+/* Что сейчас проверяет GitHub, знает последний проход merge-green. */
+const goingOf = runs => { const last = arr(runs).filter(r => r.result).sort((a, b) => b.updated_at_ms - a.updated_at_ms)[0]?.result; return arr(last?.going || last?.waiting?.["checks are running"]); };
+const CHECKS = "github/checks";
+function waitItems(tasks, going, lost, now) {
+  const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
+  const short = text => { const s = text.split(/(?<=[^\d\s]{2})[.:;]\s/)[0]; return s.length > 80 ? s.slice(0, 79).trimEnd() + "…" : s; };
+  const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
+  const keys = new Set(live.map(t => keyOf(t.topic, t.id)));
+  const items = live.map(t => {
+    const key = keyOf(t.topic, t.id), named = arr(t.after).map(id => full(t, id)), broken = lost.has(key);
+    const dead = t.standing === "after" && !named.some(k => keys.has(k));
+    const stuck = !t.needsOwner && (t.state === "blocked" || broken || dead);
+    /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
+    const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
+    const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
+    return { key, id: t.id, topic: t.topic, title: t.title || short(titleOf(t)) || t.id, note: firstLine(t.note), who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
+      kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
+      said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
+      still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
+      question: t.question?.text || "", until: t.until && t.standing === "later" ? t.until : "", after: named, heard };
+  });
+  const held = live.filter(t => t.state === "active" && inChecks(t, going)).map(t => keyOf(t.topic, t.id));
+  if (held.length) {
+    items.push({ key: CHECKS, id: "", topic: "", title: "Очередь проверок GitHub", note: "", who: "", kind: "active", said: plural(going.length, "PR проверяется", "PR проверяются", "PR проверяются"), still: "", question: "", until: "", after: [], heard: [] });
+    for (const i of items) if (held.includes(i.key)) i.after.push(CHECKS);
+  }
+  return items;
+}
+/* Связки: кто держит слева, кто ждёт правее; круг разрывается и помечается. */
+function waitGraph(items) {
+  // Stable keys preserve the same cycle cut and ranked layout across refreshes.
+  const ordered = [...items].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const node = new Map(ordered.map(n => [n.key, { ...n }])), down = new Map(ordered.map(n => [n.key, new Set()]));
+  for (const n of ordered) for (const a of n.after) if (node.has(a)) down.get(a).add(n.key);
+  // Mark the entire strongly connected component before cutting layout edges.
+  // A DFS back edge alone marks only its two endpoints and misses other members.
+  const index = new Map(), low = new Map(), stack = [], onStack = new Set();
+  let next = 0;
+  const component = k => {
+    index.set(k, next); low.set(k, next++); stack.push(k); onStack.add(k);
+    for (const c of down.get(k)) {
+      if (!index.has(c)) { component(c); low.set(k, Math.min(low.get(k), low.get(c))); }
+      else if (onStack.has(c)) low.set(k, Math.min(low.get(k), index.get(c)));
+    }
+    if (low.get(k) !== index.get(k)) return;
+    const group = [];
+    let c;
+    do { c = stack.pop(); onStack.delete(c); group.push(c); } while (c !== k);
+    if (group.length > 1 || down.get(k).has(k)) for (const member of group) node.get(member).loop = true;
+  };
+  for (const k of node.keys()) if (!index.has(k)) component(k);
+  const state = new Map();
+  const walk = k => { state.set(k, 1); for (const c of [...down.get(k)]) { if (state.get(c) === 1) down.get(k).delete(c); else if (!state.has(c)) walk(c); } state.set(k, 2); };
+  for (const k of node.keys()) if (!state.has(k)) walk(k);
+  const below = (k, seen = new Set()) => { for (const c of down.get(k)) if (!seen.has(c)) { seen.add(c); below(c, seen); } return seen; };
+  /* Подписка на свой же итог не ожидание: такая связь замкнула бы круг. */
+  for (const n of ordered) for (const a of [...n.heard].sort()) if (node.has(a) && !below(n.key).has(a)) down.get(a).add(n.key);
+  const all = new Map([...node.keys()].map(k => [k, below(k)]));
+  /* Ожидание, которое уже сказано через другое дело, второй линией не рисуется. */
+  for (const to of down.values()) for (const c of [...to]) if ([...to].some(o => o !== c && all.get(o).has(c))) to.delete(c);
+  const up = new Map([...node.keys()].map(k => [k, []]));
+  for (const [k, to] of down) for (const c of to) up.get(c).push(k);
+  /* Дела, которые ждут одного и держат одно, стоят стопкой. */
+  const sign = new Map(), piles = new Map();
+  for (const [k, n] of node) {
+    if (!down.get(k).size && !up.get(k).length && !n.loop) continue;
+    const s = up.get(k).length && !n.loop ? JSON.stringify([n.topic, n.kind, [...up.get(k)].sort(), [...down.get(k)].sort()]) : k;
+    sign.set(k, s); piles.set(s, [...(piles.get(s) || []), k]);
+  }
+  const uniq = keys => [...new Set(keys.map(k => sign.get(k)))];
+  const boxes = [...piles].map(([id, ks]) => ({ id, items: ks.map(k => node.get(k)), to: uniq([...down.get(ks[0])]), from: uniq(up.get(ks[0])), holds: all.get(ks[0]).size }));
+  const box = new Map(boxes.map(b => [b.id, b])), col = b => (b.col ??= b.from.length ? 1 + Math.max(...b.from.map(f => col(box.get(f)))) : 0);
+  boxes.forEach(col);
+  /* Второе начало стоит прямо перед тем, что его ждёт. */
+  for (const b of boxes) if (!b.from.length && b.to.length) b.col = Math.min(...b.to.map(t => box.get(t).col)) - 1;
+  const seen = new Set(), out = [];
+  for (const b of boxes) {
+    if (seen.has(b.id)) continue;
+    const mine = [b]; seen.add(b.id);
+    for (const x of mine) for (const y of [...x.to, ...x.from]) if (!seen.has(y)) { seen.add(y); mine.push(box.get(y)); }
+    out.push({ boxes: mine, holds: Math.max(...mine.map(x => x.holds)) });
+  }
+  return out.sort((a, b) => b.holds - a.holds);
+}
+function waitMap(items, project) {
+  const mine = i => !project || i.topic === project, clusters = waitGraph(items).filter(c => c.boxes.some(b => b.items.some(mine)));
+  const wide = c => c.holds > 2 || c.boxes.some(b => b.col > 1);
+  const drawn = new Set(clusters.flatMap(c => c.boxes.flatMap(b => b.items.map(i => i.key))));
+  return { asks: items.filter(i => i.kind === "ask" && mine(i)), big: clusters.filter(wide), few: clusters.filter(c => !wide(c)),
+    stuck: items.filter(i => i.kind === "stuck" && mine(i) && !drawn.has(i.key)), waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : b.items.filter(i => i.loop).length), 0), 0) };
+}
+/* Место каждой карточки: столбец за столбцом, соседи по линии рядом, без наложений. */
+function placeWaits(boxes, high, gap = 12) {
+  const cols = [], box = new Map(boxes.map(b => [b.id, b])), at = new Map(), mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+  for (const b of boxes) (cols[b.col] ??= []).push(b);
+  for (const c of cols) { let y = 0; for (const b of c.sort((a, b) => b.holds - a.holds)) { at.set(b, y); y += high(b) + gap; } }
+  for (let turn = 0; turn < 24; turn++) for (const c of turn % 2 ? [...cols].reverse() : cols) {
+    const want = new Map(c.map(b => { const near = (turn % 2 ? b.to : b.from).map(k => box.get(k)); return [b, near.length ? mean(near.map(n => at.get(n) + high(n) / 2)) - high(b) / 2 : at.get(b)]; }));
+    c.sort((a, b) => want.get(a) - want.get(b) || b.holds - a.holds);
+    const groups = [];
+    for (const b of c) {
+      let g = { list: [b], size: high(b), y: want.get(b) };
+      while (groups.length && groups.at(-1).y + groups.at(-1).size + gap > g.y) {
+        const p = groups.pop(), n = p.list.length, m = g.list.length;
+        g = { list: [...p.list, ...g.list], size: p.size + gap + g.size, y: (p.y * n + (g.y - p.size - gap) * m) / (n + m) };
+      }
+      groups.push(g);
+    }
+    for (const g of groups) { let y = g.y; for (const b of g.list) { at.set(b, y); y += high(b) + gap; } }
+  }
+  const top = Math.min(...at.values());
+  for (const [b, y] of at) at.set(b, y - top);
+  return { cols: cols.length, height: Math.max(...boxes.map(b => at.get(b) + high(b))), at };
+}
+/* pure:end */
+/* Рисует карту в box. ui: el, mark и opened доски, phone — узкий экран, answer — перейти к вопросу. */
+function drawWaits(box, map, { el, mark, opened, phone, answer }) {
+  const LEAF = 168, ROOT = 210, GAP = 28, later = [];
+  const line = (i, root, holds, also) => {
+    const row = el("span", "line"), words = el("span", "", i.title);
+    if (root) { const size = Math.round(34 + Math.sqrt(holds) * 5.5), n = el("i", "holds", holds); n.style.cssText = `width:${size}px;height:${size}px;font-size:${Math.round(size * .46)}px`; n.title = "держит дел: " + holds; row.append(n); } else row.append(mark(i.kind));
+    if (!root) row.append(el("span", "sr", WORDS[i.kind]));
+    [root && i.topic, i.said].filter(Boolean).forEach(t => words.append(el("small", "", t)));
+    [i.loop && "ждут друг друга по кругу", i.still, also > 1 && "ждёт ещё " + (also - 1)].filter(Boolean).forEach(t => words.append(el("small", "still", t)));
+    row.append(words); return row;
+  };
+  const more = (b, i) => {
+    const part = el("div");
+    if (b.items.length > 1) part.append(el("p", "", i.title));
+    [i.topic && [i.topic, i.who && (i.kind === "active" ? "делает " : "за ") + i.who].filter(Boolean).join(" · "), i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
+    return part;
+  };
+  const card = (b, root, also) => {
+    const many = b.items.length > 3, first = b.items[0], key = "wait/" + first.key;
+    const e = el("div", "wait k-" + first.kind + (root ? " root" : "") + (many ? " many" : "")), face = el("button"), told = el("div", "told");
+    if (many) {
+      const row = el("span", "line"), dots = el("span", "dots");
+      row.append(el("b", "", b.items.length), el("span", "", plural(b.items.length, "дело", "дела", "дел").replace(/^\d+ /, "") + " · " + first.topic));
+      b.items.forEach(i => dots.append(mark(i.kind))); face.append(row, dots);
+    } else b.items.forEach(i => face.append(line(i, root, b.holds, also)));
+    b.items.forEach(i => told.append(more(b, i)));
+    face.type = "button";
+    const show = () => { const open = opened.has(key); told.hidden = !open; e.classList.toggle("open", open); face.setAttribute("aria-expanded", String(open)); };
+    face.addEventListener("click", () => { if (!opened.delete(key)) opened.add(key); show(); });
+    e.append(face, told); show();
+    return e;
+  };
+  const rootOf = c => c.holds > 2 ? c.boxes.reduce((a, b) => b.holds > a.holds ? b : a) : null;
+  const wide = c => {
+    const outer = el("div", "map"), inner = el("div"), root = rootOf(c), cards = new Map(), byId = new Map(c.boxes.map(b => [b.id, b]));
+    const left = b => b.col ? ROOT + GAP + (b.col - 1) * (LEAF + GAP) : 0, width = b => b.col ? LEAF : ROOT;
+    for (const b of c.boxes) { const e = card(b, b === root); e.style.left = left(b) + "px"; e.style.width = width(b) + "px"; inner.append(e); cards.set(b, e); }
+    outer.append(inner);
+    later.push(() => {
+      const closed = new Map([...cards].map(([b, e]) => { const told = e.lastChild, was = told.hidden; told.hidden = true; const h = e.offsetHeight; told.hidden = was; return [b, h]; }));
+      const high = b => closed.get(b), { cols, height, at } = placeWaits(c.boxes, high), ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+      inner.style.height = height + "px"; inner.style.width = (cols > 1 ? ROOT + (cols - 1) * (LEAF + GAP) : ROOT) + "px"; svg.setAttribute("aria-hidden", "true");
+      for (const b of c.boxes) {
+        cards.get(b).style.top = at.get(b) + "px";
+        for (const id of b.to) {
+          const t = byId.get(id), path = document.createElementNS(ns, "path"), y1 = at.get(b) + high(b) / 2, x2 = left(t), y2 = at.get(t) + high(t) / 2, k = x2 - GAP + 4;
+          path.setAttribute("d", `M${left(b) + width(b)},${y1}H${k}C${k + 14},${y1} ${k + 8},${y2} ${x2},${y2}`); svg.append(path);
+        }
+      }
+      inner.prepend(svg);
+    });
+    return outer;
+  };
+  /* Телефон: то же деревом, дело стоит под последним, кого ждёт. */
+  const tall = c => {
+    const byId = new Map(c.boxes.map(b => [b.id, b])), root = rootOf(c), under = b => b.from.map(f => byId.get(f)).sort((x, y) => y.col - x.col || y.holds - x.holds)[0], outer = el("div", "hang");
+    const put = (b, to) => {
+      to.append(card(b, b === root, b.from.length));
+      const kids = c.boxes.filter(x => under(x) === b).sort((x, y) => x.holds - y.holds), part = el("div", "kids");
+      kids.forEach(k => put(k, part)); if (kids.length) to.append(part);
+    };
+    c.boxes.filter(b => !b.from.length).sort((x, y) => y.holds - x.holds).forEach(b => put(b, outer));
+    return outer;
+  };
+  const cards = (title, list) => { if (!list.length) return; const grid = el("div", "asks"); list.forEach(i => grid.append(card({ items: [i], holds: 0 }))); box.append(el("h2", "", title), grid); };
+  const key = el("div", "legend"), seen = new Set([...map.asks, ...map.stuck, ...[...map.big, ...map.few].flatMap(c => c.boxes.flatMap(b => b.items))].map(i => i.kind));
+  if (map.big.length) { const s = el("span"); s.append(el("i", "holds", "9"), "столько дел держит"); key.append(s); }
+  Object.entries(WORDS).filter(([kind]) => seen.has(kind)).forEach(([kind, word]) => { const s = el("span"); s.append(mark(kind), kind === "open" ? "ждёт" : word); key.append(s); });
+  if (seen.size) box.append(key);
+  cards("Ждут вас", map.asks);
+  if (map.big.length) { box.append(el("h2", "", "Держат больше всего")); map.big.forEach(c => box.append((phone ? tall : wide)(c))); }
+  if (map.few.length) { const grid = el("div", phone ? "" : "few"); map.few.forEach(c => grid.append((phone ? tall : wide)(c))); box.append(el("h2", "", "Держат немного"), grid); }
+  cards("Встали", map.stuck);
+  if (!seen.size) box.append(el("p", "dim", "Никто никого не ждёт."));
+  return () => later.forEach(place => place());
+}
+</script></body></html>

@@ -109,16 +109,23 @@ pub(in crate::adapters::browser) async fn sweep_idle_if_due(config: &Config) {
     let now = now_ms();
     if now.saturating_sub(LAST.load(Ordering::Relaxed)) < super::idle_tabs::EVERY.as_millis() as u64 { return; }
     LAST.store(now, Ordering::Relaxed);
+    sweep(config).await;
+}
+
+/// One sweep, whenever it is called.
+pub(in crate::adapters::browser) async fn sweep(config: &Config) {
     let (Some(browser), Ok(memory)) = (config.browser_id.as_deref(), tab_open::memory(config)) else { return };
     let Ok(listing) = tab_open::list_tabs(config).await else { return };
     let Ok(slots) = classify(config, &memory, &listing).await else { return };
-    let ids = super::idle_tabs::pick(&slots, &|id| super::idle_tabs::idle_for(browser, id), super::idle_tabs::IDLE, super::idle_tabs::PER_SWEEP);
+    use super::idle_tabs::{IDLE, PER_SWEEP, due_for, kept, pick};
+    let unused = |id| due_for(browser, id);
+    let blank = super::blank_tabs::due(config, browser, &slots, &unused, IDLE, PER_SWEEP).await;
     let mut closed = 0;
-    for id in ids {
+    for id in blank.into_iter().chain(pick(&slots, &unused, IDLE, PER_SWEEP)) {
         let Some(slot) = slots.iter().find(|slot| slot.id == id) else { continue };
-        if matches!(timeout_at(Instant::now() + Duration::from_secs(8), look(config, &memory, slot)).await, Ok(Ok(true))) { closed += 1; }
+        if matches!(timeout_at(Instant::now() + Duration::from_secs(8), look(config, &memory, slot)).await, Ok(Ok(true))) { closed += 1; } else { kept(browser, id); }
     }
-    if closed > 0 { crate::adapters::chatgpt::diag_emit(&format!("chatgpt idle tabs closed: {closed} (unused for {} min)", super::idle_tabs::IDLE.as_secs() / 60)); }
+    if closed > 0 { crate::adapters::chatgpt::diag_emit(&format!("chatgpt idle tabs closed: {closed} (unused for {} min)", IDLE.as_secs() / 60)); }
 }
 
 #[cfg(test)]

@@ -31,6 +31,8 @@ test('only text herder typed or is about to send is its own leftover', () => {
   for (const [raw, known, expected] of [
     ['продолжай', ['продолжай'], true], ['шаг 2\n\nсразу', ['шаг 2\nсразу', undefined], true],
     ['шаг 2', ['шаг 3', 'шаг 2'], true], ['шаг 2 и ещё', ['шаг 2'], false],
+    // One paste that ran twice (live 30.12): nothing but herder's text, back to back.
+    ['~~~\nшаг 2\n~~~~~~\nшаг 2\n~~~', ['~~~\nшаг 2\n~~~'], true], ['шаг 2 шаг 2 моё', ['шаг 2'], false],
     ['', [''], false], [undefined, [undefined], false], ['черновик', [null], false],
   ]) assert.equal(ownLeftover(raw, known), expected, String(raw));
 });

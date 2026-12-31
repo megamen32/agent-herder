@@ -389,6 +389,28 @@ async fn workflow_missing_original_receipt_expires_without_resending() {
     assert_eq!(child.history.lock().unwrap().len(), 1);
 }
 
+/// Seen live 30.12: on a busy server the first look at a receipt came after its deadline. Nobody asked for
+/// it, and eight workers that went on and finished were called lost.
+#[tokio::test]
+async fn a_receipt_is_looked_for_once_even_after_its_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(LostAckChild { idle: false, missing_receipt: false, history: Mutex::default() });
+    let mut application = hosted(directory.path(), child.clone());
+    Arc::get_mut(Arc::get_mut(&mut application).unwrap().host.as_mut().unwrap()).unwrap().reader = child.clone();
+    let run = application
+        .start_run("late-look".into(), "async function main() { return await ask('work', { retries: 2 }); }".into(), Value::Null)
+        .unwrap();
+    wait_for_dispatch(&application, &run.id, "awaiting_receipt").await;
+    application
+        .jobs
+        .update(&run.id, |job| {
+            job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["dispatched_at"] = json!(1);
+        })
+        .unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    assert_eq!(done.result, Some(json!("original work completed")), "{done:?}");
+}
+
 #[tokio::test]
 async fn workflow_missing_idle_receipt_cannot_hide_or_replace_original_answer() {
     for receipt in [None, Some("unrelated-turn")] {

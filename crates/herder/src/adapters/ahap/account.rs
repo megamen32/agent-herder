@@ -183,8 +183,30 @@ fn message(display: &str, wait: &Wait) -> String {
     format!("{display} приостановлен: {reason}. Откройте {page} в Chrome{host} и {action}, работа продолжится сама.")
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum NoticeRetry {
+    Deadline((usize, u64)),
+    ClockUncertain {
+        step: usize,
+        clock_floor: u64,
+        delay_ms: u64,
+    },
+}
+
+fn write_receipt(receipt: &mut fs::File, record: &str) -> io::Result<()> {
+    receipt.rewind()?;
+    receipt.write_all(record.as_bytes())?;
+    receipt.set_len(record.len() as u64)?;
+    receipt.sync_all()
+}
+
 /// One locked receipt per destination. Persist the retry deadline as well as success.
-fn attempt(path: &Path, now: u64, send: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+fn attempt(
+    path: &Path,
+    clock: impl Fn() -> io::Result<u64>,
+    send: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
     let mut receipt = fs::File::options()
         .create(true)
         .truncate(false)
@@ -197,12 +219,38 @@ fn attempt(path: &Path, now: u64, send: impl FnOnce() -> io::Result<()>) -> io::
     if data == "sent" {
         return Ok(true);
     }
-    let (step, due): (usize, u64) = if data.is_empty() {
-        (0, 0)
+    let retry: NoticeRetry = if data.is_empty() {
+        NoticeRetry::Deadline((0, 0))
     } else {
         serde_json::from_str(&data)?
     };
-    if now < due {
+    // Sample after obtaining the receipt lock; a waiting sibling must not
+    // use a stale timestamp. Measure the backoff from failure completion.
+    let now = clock()?;
+    let (step, due) = match retry {
+        NoticeRetry::Deadline(deadline) => deadline,
+        NoticeRetry::ClockUncertain {
+            step,
+            clock_floor,
+            delay_ms,
+        } => {
+            if !matches!(
+                (step, delay_ms),
+                (1, 30_000) | (2, 60_000) | (3, 300_000) | (3, 900_000)
+            ) {
+                return Err(io::Error::other("invalid account notice retry receipt"));
+            }
+            if now < clock_floor {
+                return Ok(false);
+            }
+            // Only a recovered sample after the failed delivery can start a
+            // complete retry interval. Never send on the recovery check.
+            let record = json!([step, now.saturating_add(delay_ms)]).to_string();
+            write_receipt(&mut receipt, &record)?;
+            return Ok(false);
+        }
+    };
+    if due == u64::MAX || now < due {
         return Ok(false);
     }
     let result = send();
@@ -211,13 +259,19 @@ fn attempt(path: &Path, now: u64, send: impl FnOnce() -> io::Result<()>) -> io::
         Err(error) => {
             let delay = [30, 60, 300, 900][step.min(3)];
             crate::qlog!("AHAP account notice failed: {error}; retry in {delay}s");
-            json!([step.saturating_add(1).min(3), now.saturating_add(delay * 1000)]).to_string()
+            let step = step.saturating_add(1).min(3);
+            let delay_ms = delay * 1000;
+            match clock() {
+                Ok(completed) if completed >= now => {
+                    json!([step, completed.saturating_add(delay_ms)]).to_string()
+                }
+                // Persist uncertainty instead of a permanent maximum
+                // deadline or guessing when the failed delivery completed.
+                _ => json!({"step":step,"clock_floor":now,"delay_ms":delay_ms}).to_string(),
+            }
         }
     };
-    receipt.rewind()?;
-    receipt.write_all(record.as_bytes())?;
-    receipt.set_len(record.len() as u64)?;
-    receipt.sync_all()?;
+    write_receipt(&mut receipt, &record)?;
     Ok(result.is_ok())
 }
 
@@ -230,11 +284,11 @@ fn deliver(display: &str, harness: &str, wait: &Wait, id: &str) -> io::Result<bo
         return Ok(true);
     }
     let text = message(display, wait);
-    let now = UNIX_EPOCH.elapsed().map_err(io::Error::other)?.as_millis() as u64;
-    let mail = attempt(&dir.join(format!("{id}.letter")), now, || {
+    let clock = || Ok(UNIX_EPOCH.elapsed().map_err(io::Error::other)?.as_millis() as u64);
+    let mail = attempt(&dir.join(format!("{id}.letter")), clock, || {
         letter(harness, id, &text)
     });
-    let human = attempt(&dir.join(format!("{id}.human")), now, || {
+    let human = attempt(&dir.join(format!("{id}.human")), clock, || {
         request(&home, harness, wait, id, &text)
     });
     let (mail, human) = (mail?, human?);
@@ -271,7 +325,7 @@ fn each_destination_backs_off_independently_across_restarts() {
         for now in [0, 1, 29, 30, 89, 90, 389, 390, 1289, 1290, 2190, 3090] {
             for (i, route) in ["letter", "human"].into_iter().enumerate() {
                 let path = dir.path().join(format!("{broken}-{route}"));
-                let sent = attempt(&path, now * 1000, || {
+                let sent = attempt(&path, || Ok(now * 1000), || {
                     attempts[i] += 1;
                     if route == broken && now < 2190 {
                         assert!([0, 30, 90, 390, 1290].contains(&now));
@@ -285,6 +339,94 @@ fn each_destination_backs_off_independently_across_restarts() {
         }
         assert_eq!(attempts, if broken == "letter" { [6, 1] } else { [1, 6] });
     }
+}
+
+#[test]
+fn retry_delay_begins_after_failed_delivery_not_before_another_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notice.human");
+    let now = std::cell::Cell::new(1_000u64);
+    let clock = || Ok(now.get());
+    // The sibling delivery advanced the clock before the human request began.
+    now.set(6_000);
+    assert!(!attempt(&path, clock, || {
+        now.set(8_500); // response (503) only arrives after 2.5 seconds
+        Err(io::Error::other("fixture rejected"))
+    }).unwrap());
+    for early in [31_000, 36_000, 38_499] {
+        now.set(early);
+        assert!(!attempt(&path, clock, || panic!("must not retry early")).unwrap());
+    }
+    now.set(38_500);
+    assert!(attempt(&path, clock, || Ok(())).unwrap());
+}
+
+#[test]
+fn uncertain_completion_clock_rearms_after_recovery_without_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, failed_sample) in [None, Some(999)].into_iter().enumerate() {
+        let path = dir.path().join(format!("notice-{i}.human"));
+        let now = std::cell::Cell::new(Some(1_000u64));
+        let clock = || now.get().ok_or_else(|| io::Error::other("fixture clock unavailable"));
+        assert!(!attempt(&path, clock, || {
+            now.set(failed_sample);
+            Err(io::Error::other("fixture rejected"))
+        }).unwrap());
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
+            json!({"step":1,"clock_floor":1000,"delay_ms":30000})
+        );
+        // Each attempt opens the receipt again, including after clock recovery.
+        now.set(None);
+        assert!(attempt(&path, clock, || panic!("unavailable clock")).is_err());
+        now.set(Some(999));
+        assert!(!attempt(&path, clock, || panic!("clock precedes send")).unwrap());
+        now.set(Some(100_000));
+        assert!(!attempt(&path, clock, || panic!("recovery must only re-arm")).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[1,130000]");
+        now.set(Some(129_999));
+        assert!(!attempt(&path, clock, || panic!("must not retry early")).unwrap());
+        now.set(Some(130_000));
+        assert!(attempt(&path, clock, || Ok(())).unwrap());
+        now.set(None);
+        assert!(attempt(&path, clock, || panic!("success receipt is durable")).unwrap());
+    }
+}
+
+#[test]
+fn uncertain_clock_keeps_each_original_retry_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    for (step, delay_ms) in [30_000u64, 60_000, 300_000, 900_000].into_iter().enumerate() {
+        let path = dir.path().join(format!("notice-step-{step}.human"));
+        fs::write(&path, json!([step,0]).to_string()).unwrap();
+        let now = std::cell::Cell::new(Some(1_000u64));
+        let clock = || now.get().ok_or_else(|| io::Error::other("fixture clock unavailable"));
+        assert!(!attempt(&path, clock, || {
+            now.set(None);
+            Err(io::Error::other("fixture rejected"))
+        }).unwrap());
+        now.set(Some(100_000));
+        assert!(!attempt(&path, clock, || panic!("recovery must only re-arm")).unwrap());
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
+            json!([(step + 1).min(3),100_000 + delay_ms])
+        );
+    }
+}
+
+#[test]
+fn saturated_retry_deadline_never_becomes_due_at_integer_maximum() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notice.human");
+    let now = std::cell::Cell::new(u64::MAX - 10);
+    let clock = || Ok(now.get());
+    assert!(!attempt(&path, clock, || Err(io::Error::other("fixture rejected"))).unwrap());
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&path).unwrap()).unwrap(),
+        json!([1,u64::MAX])
+    );
+    now.set(u64::MAX);
+    assert!(!attempt(&path, clock, || panic!("saturated deadline must fail closed")).unwrap());
 }
 
 #[test]
