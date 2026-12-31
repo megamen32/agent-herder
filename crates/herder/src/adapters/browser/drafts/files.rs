@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn directory_file(path: &Path, create: bool) -> io::Result<File> {
+pub(in super::super) fn directory_file(path: &Path, create: bool) -> io::Result<File> {
     let open = || {
         OpenOptions::new()
             .read(true)
