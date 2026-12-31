@@ -61,7 +61,10 @@ use herder::{
         catalog,
         transport::{ApplicationFuture, ApplicationPort},
     },
-    workflows::{AskObservation, WorkflowApplication, WorkflowCompletion, WorkflowCompletionReader},
+    workflows::{
+        take_unseen_completion, workflow_read_error, AskObservation, WorkflowApplication,
+        WorkflowCompletion, WorkflowCompletionReader,
+    },
 };
 #[cfg(test)]
 use herder::adapters::opencode::read::opencode_observation;
