@@ -88,9 +88,34 @@ fn the_model_that_takes_least_comes_first_and_measures_the_others() {
 
 #[test]
 fn a_provider_that_cannot_be_read_keeps_its_rates() {
-    let row = |id: &str| json!({"accountId": id});
-    let before = json!([row("codex:maha"), row("codex:gone"), row("claude:claude")]);
+    let row = |id: &str| json!({"accountId": id, "rateReadingPolicy": 1});
+    let before = json!([row("codex:maha"), row("codex:gone"), row("claude:claude"), json!({"accountId":"minimax:legacy","models":[{"ratio":1.07}]})]);
     let plans = json!([{"provider":"codex","windows":[{"window":"weekly"}]}, {"provider":"claude","windows":[]}]);
     assert_eq!(with_unread(vec![row("codex:maha")], &before, &plans), [row("codex:maha"), row("claude:claude")]);
     assert!(with_unread(vec![], &Value::Null, &plans).is_empty());
+}
+
+#[test]
+fn a_link_to_the_account_does_not_prove_the_historical_plan() {
+    let row = Row { provider: "codex".into(), id: "file-p".into(), name: Some("example".into()), plan: Some("prolite".into()) };
+    let confirmed = Reading { account: row.account(), plan: "ProLite".into(), ..reading(5., WEEK_END, 2) };
+    let old_week = format!("codex@{}", WEEK_END - 604_800);
+    let unknown = Reading { account: old_week.clone(), plan: String::new(), ..reading(15., WEEK_END - 604_800, 4) };
+    let different = Reading { account: old_week, plan: "pro".into(), ..reading(16., WEEK_END - 604_800, 1) };
+    let supported_old = Reading { plan: "prolite".into(), ..unknown.clone() };
+    let input = vec![unknown, different, confirmed.clone(), supported_old.clone()];
+    assert_eq!(fit_readings(&row, input.clone()), (vec![confirmed, supported_old], 2));
+    assert_eq!(fit_readings(&Row { plan: None, ..row }, input), (vec![], 4));
+}
+
+#[test]
+fn old_fit_cannot_be_reused_even_if_nothing_changed() {
+    let mut old = StoredFit { account: "codex:file-p".into(), calculated_ms: NOW - 1000, from_ms: 0, days: 7, steps: 53,
+        result: json!({"models":[{"ratio":1.07}]}) };
+    let row = Row { provider: "codex".into(), id: "file-p".into(), name: Some("example".into()), plan: Some("prolite".into()) };
+    assert!(!usable_fit(&old, &row));
+    old.result["rateReadingPolicy"] = json!(1);
+    old.result["fitPlan"] = json!("prolite");
+    assert!(usable_fit(&old, &row));
+    assert!(!usable_fit(&old, &Row { plan: Some("pro".into()), ..row }));
 }

@@ -28,11 +28,16 @@ fn an_old_week_and_its_requests_find_their_account_and_give_a_rate() {
     for i in 0..20 {
         // 1 % for every million, noticed every ten minutes.
         proxied(T + (i * 10 + 5) * MIN, 1_000_000);
-        db.execute("INSERT INTO reading(account,provider,plan,window_kind,period_s,reset_at,used_percent,first_seen_ms,last_seen_ms) VALUES(?1,'codex','','primary',604800,?2,?3,?4,?5)",
+        db.execute("INSERT INTO reading(account,provider,plan,window_kind,period_s,reset_at,used_percent,first_seen_ms,last_seen_ms) VALUES(?1,'codex','pro','primary',604800,?2,?3,?4,?5)",
             params![old_week, RESET, i as f64, T + i * 10 * MIN, T + (i * 10 + 9) * MIN]).unwrap();
     }
+    // A linked quota series with no plan must not add steps, even if its reset matches.
+    for i in 0..20 {
+        db.execute("INSERT INTO reading(account,provider,plan,window_kind,period_s,reset_at,used_percent,first_seen_ms,last_seen_ms) VALUES(?1,'codex','','secondary',604800,?2,?3,?4,?4)",
+            params![old_week, RESET, 30. + i as f64, T + (i * 10 + 3) * MIN]).unwrap();
+    }
     drop(db);
-    let plans = json!([{"provider":"codex","accounts":[{"backend_id":"key-1","windows":[{"window":"weekly","used_percent":1,"reset_at":RESET + 90_000}]}]}]);
+    let plans = json!([{"provider":"codex","accounts":[{"backend_id":"key-1","plan_type":"pro","windows":[{"window":"weekly","used_percent":1,"reset_at":RESET + 90_000}]}]}]);
     let prices = json!({"models":{"openai/gpt-6.3-astra":{"models_dev":{"model":{"cost":{"input":10,"output":10,"cache_read":1}}}}}});
     let out = build_at(&path, dir.path(), &plans, &prices, T + 300 * MIN);
     let row = &out.accounts[0];
