@@ -73,11 +73,11 @@ fn table_what_the_item_says_about_the_member() {
     let reply = |minute: i64| format!("{{\"from\":\"pro100-dot\",\"text\":\"on it\",\"replyTo\":1,\"at\":\"{}\"}}\n", at(minute));
     let letter = "{\"from\":\"herder-hands-r\",\"text\":\"Fix\",\"to\":[\"pro100-dot\"]}\n".to_owned();
     for (case, file, letters, now, wanted) in [
-        ("just asked", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 19, Step::Wait),
-        ("not taken in 20 minutes", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 20, back("pro100-dot did not take it within 20 minutes.")),
+        ("just asked", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 9, Step::Wait),
+        ("not taken in 10 minutes", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 10, back("pro100-dot did not take it within 10 minutes.")),
         ("an answer to the letter counts as taken", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 54, Step::Wait),
         ("then 90 minutes of nothing", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 100, back("pro100-dot took it, then nothing moved for 90 minutes.")),
-        ("an answer to another letter does not count", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 20, back("pro100-dot did not take it within 20 minutes.")),
+        ("an answer to another letter does not count", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 10, back("pro100-dot did not take it within 10 minutes.")),
         ("active in time", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 49, Step::Wait),
         ("halfway", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 50,
             Step::Remind { text: "Finish a.\nAnswer done or blocked with what stops you.".into() }),
