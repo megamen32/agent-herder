@@ -13,6 +13,8 @@ mod access;
 mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod browser_cache_identity;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod caller;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
@@ -462,8 +464,13 @@ async fn serve_http<S: ServerHandler + 'static>(
     } else {
         helpers
     };
+    let cache_identity = workflow_sso
+        .clone()
+        .map(|sso| browser_cache_identity::routes(fleet.clone(), sso))
+        .unwrap_or_default();
     let mut routes = Router::new()
         .merge(helpers)
+        .merge(cache_identity)
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
         .nest_service("/mcp", service)
