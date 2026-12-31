@@ -246,7 +246,16 @@ jobs:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
         run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --bin herder-http --test ui_api_routes
       - name: Mailbox, second owner, and exact permission reply over HTTP
-        run: umask 077 && cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --test mailbox_http --test mailbox_events --test mailbox_reports --test mailbox_first --test mailbox_limit --test mailbox_finished --test turn_end --test settings_owner --test lease_hold --test panel_secondary --test permission_respond_blackbox --test launcher --test owner_push_relay
+        run: umask 077 && cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --test mailbox_http --test mailbox_events --test mailbox_reports --test mailbox_first --test mailbox_limit --test mailbox_finished --test turn_end --test lease_hold --test panel_secondary --test permission_respond_blackbox --test launcher --test owner_push_relay
+      - name: Local cabinet without a harness and with each single harness
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+          HERDER_OWNER_BOOTSTRAP: ${{ github.workspace }}/target-rust-core/debug/ahap-owner-bootstrap
+        run: |
+          cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --bin ahap-owner-bootstrap
+          cargo test --locked --manifest-path crates/herder-http/Cargo.toml --test local_optional_harness -- --ignored
+      - name: Herder hook switch takes effect on the next event and survives restart
+        run: umask 077 && cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --test settings_owner hook_switch_persists -- --exact
       - name: CD updater core unit and contract tests
         run: cargo test --locked --manifest-path crates/cd-updater-core/Cargo.toml --target-dir target-rust-core
       - name: workflows-core unit tests
@@ -306,7 +315,10 @@ jobs:
       - name: Affected crates
         id: affected
         run: |
-          python3 -m unittest tests/native/test_affected_crates.py
+          # Both halves use the same planner tests; run them once (also on the single draft lane).
+          if [ "${{ matrix.part }}" != others ]; then
+            python3 -m unittest tests/native/test_affected_crates.py
+          fi
           crates=$(python3 scripts/affected-crates.py "origin/${{ github.base_ref }}" | tr '\n' ' ' | sed 's/ *$//')
           echo "crates=$crates" >> "$GITHUB_OUTPUT"
           echo "affected: ${crates:-none}"
@@ -330,6 +342,14 @@ jobs:
       - name: TypeScript for the workflow compiler tests
         if: steps.affected.outputs.crates != ''
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+      - name: Local cabinet without a harness and with each single harness
+        if: matrix.part != 'herder' && contains(format(' {0} ', steps.affected.outputs.crates), ' herder-http ')
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+          HERDER_OWNER_BOOTSTRAP: ${{ github.workspace }}/target-rust-core/debug/ahap-owner-bootstrap
+        run: |
+          cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --bin ahap-owner-bootstrap
+          cargo test --locked --manifest-path crates/herder-http/Cargo.toml --test local_optional_harness -- --ignored
       - name: cargo check and unit tests (debug)
         if: steps.affected.outputs.crates != ''
         env:

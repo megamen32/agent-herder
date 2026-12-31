@@ -18,8 +18,7 @@ impl Drop for Server {
     }
 }
 
-#[tokio::test]
-async fn mounted_owner_settings() {
+fn owner_home() -> tempfile::TempDir {
     let root = tempfile::Builder::new()
         .prefix("herder-http-")
         .tempdir_in(std::env::var_os("HOME").unwrap())
@@ -70,6 +69,14 @@ async fn mounted_owner_settings() {
     let cfg = json!({"database": db,"gate": gate,"generation":"generation","owner":{"kind":"chatgpt","principal":"test-owner","node":"http-node","instance":"fixture","code_home":root.path(),"cwd":root.path(),"executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":root.path().join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}}});
     fs::write(&profile, cfg.to_string()).unwrap();
     fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
+    root
+}
+
+#[tokio::test]
+async fn mounted_owner_settings() {
+    use serde_json::json;
+
+    let root = owner_home();
     let (server, addr) = start(root.path());
     let response = reqwest::get(format!("http://{addr}/api/settings/background-indexing"))
         .await
@@ -229,7 +236,7 @@ async fn mounted_owner_settings() {
             .any(|v| v["key"] == "NOTIFY_CENTER_TOKEN")
     );
     drop(server);
-    let (restarted, addr) = start(root.path());
+    let (_server, addr) = start(root.path());
     let origin = format!("http://{addr}");
     let endpoint = format!("{origin}/api/settings");
     let rollback = client
@@ -245,12 +252,14 @@ async fn mounted_owner_settings() {
         view["environment"]["values"]["NOTIFY_CENTER_PROJECT"]["present"],
         false
     );
-    check_hook_switch(root.path(), restarted, &origin, &client).await;
 }
 
-async fn check_hook_switch(home: &Path, server: Server, origin: &str, client: &reqwest::Client) {
+#[tokio::test]
+async fn hook_switch_persists() {
     use serde_json::{json, Value};
 
+    let root = owner_home();
+    let home = root.path();
     let dir = herder::application::harness_hook::settings::directory(home);
     fs::create_dir_all(&dir).unwrap();
     let part = |id| {
@@ -262,6 +271,9 @@ async fn check_hook_switch(home: &Path, server: Server, origin: &str, client: &r
         json!({"external":[part("test-a"),part("test-b")]}).to_string(),
     )
     .unwrap();
+    let (server, addr) = start(home);
+    let origin = format!("http://{addr}");
+    let client = reqwest::Client::new();
     let event = || {
         use std::io::Write;
         let mut child = Command::new(env!("CARGO_BIN_EXE_herder-http"))
@@ -307,7 +319,7 @@ async fn check_hook_switch(home: &Path, server: Server, origin: &str, client: &r
     }
 
     event();
-    let first = read(origin).await;
+    let first = read(&origin).await;
     assert_eq!(first["parts"].as_array().unwrap().len(), 6);
     assert_eq!(part_view(&first, "test-a")["enabled"], true);
     assert!(part_view(&first, "test-a")["lastRun"]["at"].is_string());
@@ -315,7 +327,7 @@ async fn check_hook_switch(home: &Path, server: Server, origin: &str, client: &r
 
     let reply: Value = client
         .post(format!("{origin}/api/hooks/parts/test-a"))
-        .header("Origin", origin)
+        .header("Origin", &origin)
         .json(&json!({"source":"owner","enabled":false}))
         .send()
         .await
@@ -326,13 +338,12 @@ async fn check_hook_switch(home: &Path, server: Server, origin: &str, client: &r
         .await
         .unwrap();
     assert_eq!(reply, json!({"ok":true,"id":"test-a","enabled":false}));
-    fs::remove_file(dir.join("last/test-b")).unwrap();
+    for id in ["test-a", "test-b"] {
+        fs::remove_file(dir.join("last").join(id)).unwrap();
+    }
     event();
-    let next = read(origin).await;
-    assert_eq!(
-        part_view(&next, "test-a")["lastRun"],
-        part_view(&first, "test-a")["lastRun"]
-    );
+    let next = read(&origin).await;
+    assert!(part_view(&next, "test-a")["lastRun"].is_null());
     assert_eq!(part_view(&next, "test-b")["enabled"], true);
     assert!(part_view(&next, "test-b")["lastRun"]["at"].is_string());
 

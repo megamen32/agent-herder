@@ -89,6 +89,10 @@ pub fn merge_pages(pages: &[Value]) -> Value {
         "next_cursor": last["next_cursor"],
         "backwards_cursor": last["backwards_cursor"],
         "complete": last["complete"],
+        "limitations": last["limitations"],
+        "gap": pages.iter().any(|page| page["gap"] == true || page["truncated"] == true),
+        "ended_message_ids": pages.iter().filter_map(|page| page["ended_message_ids"].as_array())
+            .flatten().collect::<Vec<_>>(),
     })
 }
 

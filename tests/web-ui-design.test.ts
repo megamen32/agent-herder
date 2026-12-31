@@ -90,6 +90,14 @@ describe("занятый сервер", () => {
     await expect(api("/api/x")).resolves.toEqual({ ok: 1 });
     expect([sent.length, waits]).toEqual([3, [500, 1000]]);
   });
+  it("распознаёт node_busy в объекте Error только для чтения", () => {
+    const busyError = new Error("node_busy");
+    expect(readAgainAfter("GET", busyError, 0)).toBe(500);
+    expect(readAgainAfter(undefined, busyError, 2)).toBe(2000);
+    expect(readAgainAfter("GET", busyError, 3)).toBeUndefined();
+    expect(readAgainAfter("POST", busyError, 0)).toBeUndefined();
+    expect(readAgainAfter("GET", new Error("source_unavailable"), 0)).toBeUndefined();
+  });
   it("запись не повторяется, другой отказ тоже, а повторы кончаются", async () => {
     const write = answers(busy), other = answers([409, { error: "source_unavailable" }]), always = answers(busy);
     await expect(write.api("/api/x", { method: "POST" })).rejects.toThrow("node_busy");
