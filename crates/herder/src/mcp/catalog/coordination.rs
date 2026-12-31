@@ -253,6 +253,8 @@ pub(super) struct MailboxRead {
     me: Option<String>,
     /// Show letters after this seq instead of the unread ones.
     cursor: Option<u64>,
+    /// Return the newest page even when the supplied cursor lags behind.
+    newest: Option<bool>,
     limit: Option<u64>,
     /// Filter read and unread letters by tag: important, question, report, log. Includes matches counted in `folded`.
     tags: Option<Vec<String>>,
@@ -430,15 +432,11 @@ pub(super) struct GoalList {
     all: Option<bool>,
     /// Items to start now in the selected topic or, without topic/cwd, every project except those with handOut false, with at most min(start, parallel) in work per project.
     start: Option<u32>,
-    /// The calling workflow follows the PR checks itself, so the worker is
-    /// asked to answer the PR address instead of waiting for CI.
-    follows_checks: Option<bool>,
     /// Branches of the plan tree only, as a tree: title, need, measure,
     /// counts, last decision, question. Without topic it fits 8 KB and counts
     /// what did not fit per topic.
     brief: Option<bool>,
     /// With topic: one item with its full text, path and direct children.
-    /// Add brief=false for its current hand-out route and settings.
     id: Option<String>,
     /// For the hand-out: which of these members of the mail is free, and the
     /// one letter for it. {topic, id, members, rooms?, prompt, folder}

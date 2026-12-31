@@ -64,15 +64,13 @@ pub(super) struct GoalSet {
     /// Shared item: S routine, M clear but real work, L hard or unclear.
     /// Join jobs of a few minutes into one item: every worker pays for its start.
     size: Option<GoalSize>,
-    /// Shared item: only native sessions may be assigned by hand-out.
-    native_only: Option<bool>,
-    /// Atomic write condition for a shared item. file_once leaves every existing
-    /// item alone; cancel_unheld cancels only the author's open, unassigned item.
-    guard: Option<GoalWriteGuard>,
     /// Shared item: what it is good for; decides who goes first. owner: the
     /// owner notices the result. upkeep (the default): herder keeps working.
     /// tidy: only the code or its tests and texts look better, e.g. a file split.
     gain: Option<GoalGain>,
+    /// Shared item: true only when the owner says so, e.g. «это форсированная задача».
+    /// It begins at once, past the time mark of the limits; all else waits. false ends it.
+    urgent: Option<bool>,
     /// Shared item: id of the item it serves, in this topic; any depth. Empty string: none.
     parent: Option<String>,
     /// Shared item: goal (what the owner wants) or direction (a way there).
@@ -88,12 +86,4 @@ pub(super) struct GoalSet {
     /// Shared item started from `goal_list {start}`: what the worker answered.
     /// herder closes it, gives it to stronger models or returns it to its author.
     answer: Option<GoalAnswer>,
-}
-
-#[derive(JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[allow(dead_code)]
-enum GoalWriteGuard {
-    FileOnce,
-    CancelUnheld,
 }

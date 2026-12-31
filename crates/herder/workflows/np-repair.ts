@@ -222,7 +222,7 @@ export function queueMove(item: Item, key: string, job: Job, queuedAt: number, m
   if (item.state === "done" || item.state === "blocked") return "report";
   if (item.state !== "open" || item.assignee) return "wait";
   const critical = ["critical", "emergency"].includes(job.incident?.severity?.toLowerCase() ?? "");
-  const configurationFailed = item.notStarted && !item.notStarted.startsWith("All accounts on this route");
+  const configurationFailed = item.notStarted && !/^(The|All) accounts on this route/.test(item.notStarted);
   if (!scheduling || item.handOut === false || configurationFailed || item.note?.startsWith("Not started, the place stayed busy")
       || critical && ms - queuedAt >= criticalWaitMs) return "cancel";
   return "wait";
