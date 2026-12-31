@@ -49,6 +49,7 @@ mod native_exec_access;
 mod review_effect_barriers;
 mod stopped_runtime;
 mod workflow_kinds;
+mod archive_record;
 use support::*;
 use support_fakes::*;
 
