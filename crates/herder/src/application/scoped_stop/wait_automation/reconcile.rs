@@ -29,9 +29,10 @@ impl WaitAutomationApplication {
         }
         let is_cloud_session = cloud_wait_session(&rule.session_ref).is_some();
         let supported = if state.phase == "armed" && !is_cloud_session {
-            *capability
+            let result = capability
                 .get_or_init(|| self.refresh_automatic_continuation())
-                .await?
+                .await;
+            *result.as_ref().map_err(|error| *error)?
         } else {
             true
         };
