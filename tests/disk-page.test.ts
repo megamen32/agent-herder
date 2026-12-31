@@ -1,7 +1,7 @@
 import { addCopyPlan, blockedByCopies, copyPlanProblem, emptyDraft, markDecision, reservedByCopies, undoCopyPlan } from "../src/web-ui/disks/copy-plan.js";
 import { applyReceipt, containsPath, matchesReceipt, maxDecisions, previewSizes, updateDraft, type Batch, type Decision, type Measurement } from "../src/web-ui/disks/review-model.js";
 import { expect, test } from "vitest";
-import { copyLabels, knownCopyInLevel, newestCopy, type CopyGroup } from "../src/web-ui/disks/copies-model.js";
+import { copyLabels, copyScopes, knownCopyInLevel, newestCopy, type CopyGroup } from "../src/web-ui/disks/copies-model.js";
 import { comparablePath, resolveEntry, snapshotDestination } from "../src/web-ui/disks/location.js";
 import {
   type DiskItem, type Folder, candidateKind, diskProblem, diskUrl, idle, kindOf, listAction,
@@ -233,6 +233,19 @@ test("resolves proposal folders but never mistakes a known directory for a match
   expect(resolveEntry([directory], { path: `${dir.path}/missing`, kind: "proposal" })).toEqual({
     missing: "В этой папке нет предложенного пути в снимке.",
   });
+});
+
+test("pairs the open folder with the pinned or typed folder, without pairing a scope with itself", () => {
+  const local = { host: "server-100", path: "/workspace" } as const;
+  const remote = { host: "mac-mini", path: "/workspace" } as const;
+  const otherFolder = { ...local, path: "/workspace/photos" };
+  expect(copyScopes(local)).toEqual([local]);
+  expect(copyScopes(local, remote)).toEqual([local, remote]);
+  expect(copyScopes(local, otherFolder)).toEqual([local, otherFolder]);
+  expect(copyScopes(undefined, remote)).toBeUndefined();
+  expect(copyScopes({ ...local, path: "/" }, remote)).toBeUndefined();
+  expect(copyScopes(local, { ...local })).toBeUndefined();
+  expect(copyScopes(local, { ...remote, path: "/a/../b" })).toBeUndefined();
 });
 
 test("distinguishes a sampled file from folders containing copies, without matching other machines", () => {

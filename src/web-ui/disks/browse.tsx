@@ -175,7 +175,7 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
         if (matchMedia("(min-width: 801px)").matches) buttons.current.get(next)?.scrollIntoView({ block: "nearest" });
       }} />
     </div>}
-    {(folder || copiesView.report) && <DiskCopies {...copiesView} host={host} path={folder?.path} items={items}
+    {(folder || copiesView.report || copiesView.pinnedScope) && <DiskCopies {...copiesView} host={host} path={folder?.path} items={items}
       request={request} marks={marks} opening={pending} />}
   </>;
 }

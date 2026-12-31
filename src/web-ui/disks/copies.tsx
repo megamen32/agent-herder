@@ -2,7 +2,7 @@ import * as React from "react";
 import type { RequestDisk } from "./browse.js";
 import type { Marks } from "./review.js";
 import { MACHINES, type DiskItem, type Machine } from "./model.js";
-import { newestCopy, type CopyGroup, type CopyNavigation, type CopyReport, type Scope, type ScopeStatus } from "./copies-model.js";
+import { copyScopes, newestCopy, type CopyGroup, type CopyNavigation, type CopyReport, type Scope, type ScopeStatus } from "./copies-model.js";
 import { comparablePath } from "./location.js";
 
 const statusLabel: Record<ScopeStatus, string> = {
@@ -33,7 +33,9 @@ function MarkCopies({ members, marks }: { members: CopyGroup["members"]; marks: 
   </div>;
 }
 
-export function DiskCopies({ host, path, items = [], request, marks, report, onReport, opening, showCopy }: CopyNavigation & {
+export function DiskCopies({
+  host, path, items = [], request, marks, report, onReport, opening, showCopy, pinnedScope, onPinScope,
+}: CopyNavigation & {
   host: Machine; path?: string; items?: DiskItem[]; request: RequestDisk; marks: Marks; opening?: boolean;
 }) {
   const [comparisonHost, setComparisonHost] = React.useState(host);
@@ -41,12 +43,22 @@ export function DiskCopies({ host, path, items = [], request, marks, report, onR
   const [issue, setIssue] = React.useState<string>();
   const [pending, setPending] = React.useState(false);
   const active = React.useRef<AbortController | null>(null);
+  const current: Scope | undefined = path ? { host, path } : undefined;
+  const canPin = !!copyScopes(current);
+  const canComparePinned = !!copyScopes(current, pinnedScope);
   React.useEffect(() => () => active.current?.abort(), []);
+
+  function pin(scope: Scope | undefined) {
+    setIssue(undefined);
+    onPinScope(scope);
+  }
 
   async function search(event: React.FormEvent) {
     event.preventDefault();
-    if (active.current || !path || !comparablePath(path)) return;
-    if (comparisonPath && (!comparablePath(comparisonPath) || (comparisonHost === host && comparisonPath === path))) {
+    if (active.current || opening || !canPin) return;
+    const scopes = copyScopes(current, pinnedScope
+      ?? (comparisonPath ? { host: comparisonHost, path: comparisonPath } : undefined));
+    if (!scopes) {
       setIssue("Укажите другой абсолютный путь к папке, не корень диска.");
       return;
     }
@@ -55,8 +67,6 @@ export function DiskCopies({ host, path, items = [], request, marks, report, onR
     setIssue(undefined);
     onReport(undefined);
     setPending(true);
-    const scopes: Scope[] = [{ host, path }];
-    if (comparisonPath) scopes.push({ host: comparisonHost, path: comparisonPath });
     try {
       const result = await request<CopyReport>("/api/disks/copies", {
         method: "POST", body: JSON.stringify({ scopes }),
@@ -77,8 +87,16 @@ export function DiskCopies({ host, path, items = [], request, marks, report, onR
   return <section className="card disk-copies" aria-label="Копии файлов">
     <h2 className="section-title">Копии файлов</h2>
     <p className="hint">Сравниваем содержимое до 100 файлов в каждой папке. Это не проверка целых папок.</p>
-    {path === "/" ? <p className="hint">Откройте папку внутри диска, чтобы искать копии.</p> :
-      path && <form className="disk-copy-form" onSubmit={event => void search(event)}>
+    {pinnedScope && <div className="notice" role="group" aria-label="Выбранная папка для сравнения">
+      <strong>Папка для сравнения: {machineName(pinnedScope.host)}</strong>
+      <p className="disk-candidate-path">{pinnedScope.path}</p>
+      <button className="btn" type="button" disabled={pending} onClick={() => pin(undefined)}>Снять выбор папки</button>
+    </div>}
+    {pinnedScope && !canComparePinned && <p className="hint">Откройте другую папку для сравнения.</p>}
+    {!pinnedScope && path === "/" && <p className="hint">Откройте папку внутри диска, чтобы искать копии.</p>}
+    {(canPin || pinnedScope) && <form className="disk-copy-form" onSubmit={event => void search(event)}>
+      {!pinnedScope && <>
+        <button className="btn" type="button" disabled={pending || opening} onClick={() => pin(current)}>Запомнить эту папку</button>
         <label className="field disk-picker">Машина для сравнения
           <select value={comparisonHost} disabled={pending} onChange={event => {
             const machine = MACHINES.find(machine => machine.id === event.target.value);
@@ -91,8 +109,11 @@ export function DiskCopies({ host, path, items = [], request, marks, report, onR
           <input value={comparisonPath} disabled={pending} maxLength={4096} placeholder="Необязательно"
             onChange={event => setComparisonPath(event.target.value)} />
         </label>
-        <button className="btn" type="submit" disabled={pending}>{pending ? "Сравниваем…" : "Найти копии"}</button>
-      </form>}
+      </>}
+      <button className="btn" type="submit" disabled={pending || opening || !canComparePinned}>
+        {pending ? "Сравниваем…" : pinnedScope ? "Сравнить копии файлов" : "Найти копии"}
+      </button>
+    </form>}
     {pending && <p className="hint" role="status">Сравниваем содержимое файлов…</p>}
     {issue && <p className="notice wait" role="alert">{issue}</p>}
     {report && <>

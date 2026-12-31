@@ -106,6 +106,12 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
           if (host === 'mac-mini') {
             if (!macAvailable) return route.fulfill({ status: 503, json: { error: 'disk_snapshot_unavailable' } });
             if (!folder) return route.fulfill({ json: { host, disks: [{ measured }, { measured: macArchive }] } });
+            if (folder === '/') return route.fulfill({ json: { host, measured, folder: {
+              path: '/', gib: 0, other_gib: 0, children: [],
+            } } });
+            if (folder === macArchive.root) return route.fulfill({ json: { host, measured: macArchive, folder: {
+              path: folder, gib: 32 / 1024, other_gib: 0, children: [item(macMovies, 32 / 1024, 2, true)],
+            } } });
             assert.equal(folder, macMovies, 'open the mounted disk, not the machine root');
             return route.fulfill({ json: { host, measured: macArchive, folder: {
               path: macMovies, gib: 32 / 1024, other_gib: 0, children: [item(macFilm, 32 / 1024, 2, null)],
@@ -168,9 +174,29 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         await list.getByRole('button', { name: /photos/ }).waitFor();
         const copies = page.getByRole('region', { name: 'Копии файлов' });
         assert.deepEqual(comparisons, [], 'browsing never hashes files');
-        await copies.getByLabel('Машина для сравнения').selectOption('mac-mini');
-        await copies.getByLabel('Папка для сравнения').fill(macMovies);
-        await copies.getByRole('button', { name: 'Найти копии' }).click();
+        const machine = page.getByLabel('Машина', { exact: true });
+        await machine.selectOption('mac-mini');
+        await page.getByLabel('Диск', { exact: true }).selectOption(macArchive.root);
+        const movies = list.getByRole('button', { name: /Movies/ });
+        await movies.click();
+        await page.getByRole('button', { name: 'Открыть папку' }).click();
+        await list.getByRole('button', { name: /film.mov/ }).waitFor();
+        await copies.getByRole('button', { name: 'Запомнить эту папку' }).click();
+        await copies.getByText('Откройте другую папку для сравнения.').waitFor();
+        assert.equal(await copies.getByRole('button', { name: 'Сравнить копии файлов' }).isDisabled(), true);
+        await machine.selectOption('server-100');
+        await row.press('ArrowRight');
+        await list.getByRole('button', { name: /photos/ }).waitFor();
+        await copies.getByText(macMovies, { exact: true }).waitFor();
+        assert.deepEqual(comparisons, [], 'pinning a folder and switching machines never hashes files');
+        assert.deepEqual(writes, [], 'remembering a folder is not a cleanup decision');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        const compare = copies.getByRole('button', { name: 'Сравнить копии файлов' });
+        if (process.env.DISK_PICK_PICTURES) {
+          await compare.evaluate(element => element.closest('section').scrollIntoView({ block: 'center' }));
+          await page.screenshot({ path: path.join(process.env.DISK_PICK_PICTURES, `${width}-pick-comparison-${theme}.png`) });
+        }
+        await compare.click();
         await copies.locator('.disk-copy-members').getByText(macFilm, { exact: true }).waitFor();
         await copies.getByText('Освобождаемое место не подтверждено.').waitFor();
         await list.getByRole('button', { name: /film.mov.*Копия/ }).waitFor();
@@ -206,7 +232,7 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         await list.getByRole('button', { name: /photos/ }).waitFor();
         assert.equal(comparisons.length, 1, 'a missing snapshot leaves the comparison and its return link available');
         // Find local copies and choose the working file explicitly.
-        await copies.getByLabel('Папка для сравнения').fill('');
+        await copies.getByRole('button', { name: 'Снять выбор папки' }).click();
         await copies.getByRole('button', { name: 'Найти копии' }).click();
         await copies.getByText('/workspace/photos/camera.mov', { exact: true }).waitFor();
         await list.getByRole('button', { name: /photos.*Есть копии/ }).waitFor();

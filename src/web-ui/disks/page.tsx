@@ -4,7 +4,7 @@ import { DiskBrowser, type RequestDisk } from "./browse.js";
 import { DiskReview, type Marks } from "./review.js";
 import { DiskCopies } from "./copies.js";
 import { DiskWarnings } from "./snapshot-warnings.js";
-import { type CopyNavigation, type CopyReport } from "./copies-model.js";
+import { type CopyNavigation, type CopyReport, type Scope } from "./copies-model.js";
 import { snapshotDestination, type DiskLocation } from "./location.js";
 import "./disks.css";
 
@@ -49,7 +49,7 @@ function MachineDisks({ host, request, marks, copiesView, location, clearLocatio
   }, [host, request, attempt]);
   const jump = React.useMemo(() => location && inventory
     ? snapshotDestination(location, host, inventory.disks) : undefined, [location, host, inventory]);
-  const savedCopies = copiesView.report && <DiskCopies {...copiesView} host={host} request={request} marks={marks} />;
+  const savedCopies = (copiesView.report || copiesView.pinnedScope) && <DiskCopies {...copiesView} host={host} request={request} marks={marks} />;
   if (issue) return <>
     <div className="notice wait" role="status">{issue}{" "}
       <button className="btn" type="button" onClick={retry}>Повторить</button>
@@ -88,12 +88,16 @@ export function DisksPage({ request }: { request: RequestDisk }) {
     host: "server-100", visited: ["server-100"],
   });
   const [report, setReport] = React.useState<CopyReport>();
+  const [pinnedScope, setPinnedScope] = React.useState<Scope>();
   const { host, visited, location } = view;
   function visit(next: Machine, location?: DiskLocation) {
     setView(current => ({ host: next, location, visited: current.visited.includes(next)
       ? current.visited : [...current.visited, next] }));
   }
-  const copiesView: CopyNavigation = { report, onReport: setReport, showCopy: member => visit(member.host, { ...member, kind: "copy" }) };
+  const copiesView: CopyNavigation = {
+    report, onReport: setReport, pinnedScope, onPinScope: setPinnedScope,
+    showCopy: member => visit(member.host, { ...member, kind: "copy" }),
+  };
   return <div className="disk-page">
     <div className="disk-controls">
       <div className="field disk-picker">

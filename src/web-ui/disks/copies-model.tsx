@@ -1,3 +1,4 @@
+import { comparablePath } from "./location.js";
 import { type DiskItem, type Machine } from "./model.js";
 
 export type Scope = { host: Machine; path: string };
@@ -16,7 +17,16 @@ export type CopyNavigation = {
   report?: CopyReport;
   onReport: (report: CopyReport | undefined) => void;
   showCopy: (member: Scope) => void;
+  pinnedScope?: Scope;
+  onPinScope: (scope: Scope | undefined) => void;
 };
+
+export function copyScopes(current: Scope | undefined, comparison?: Scope): Scope[] | undefined {
+  if (!current || !comparablePath(current.path)) return;
+  if (!comparison) return [current];
+  if (!comparablePath(comparison.path) || (current.host === comparison.host && current.path === comparison.path)) return;
+  return [current, comparison];
+}
 
 export function copyLabels(report: CopyReport | undefined, host: Machine, items: DiskItem[]) {
   const paths = new Set(report?.groups.flatMap(group => group.members
