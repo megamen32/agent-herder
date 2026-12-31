@@ -319,7 +319,7 @@ pub(super) fn opencode_failure(error: &serde_json::Value) -> String {
 }
 
 impl WorkflowCompletionReader for NativeReader {
-    fn harness(&self) -> &'static str {
+    fn harness(&self) -> &str {
         "opencode"
     }
 
