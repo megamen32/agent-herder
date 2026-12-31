@@ -79,9 +79,10 @@ impl Pace {
                     let room = target.or_else(|| {
                         let period = super::super::limit_board::week_period(limit)? as f64;
                         let left = row["weekLeft"].as_f64()?;
-                        let behind = crate::domain::limit_period::behind(
-                            100. - left, row["weekReset"].as_i64(), Some(period as u64), now,
-                        )?;
+                        let stretch = crate::domain::limit_period::period(
+                            row["weekReset"].as_i64(), Some(period as u64), None, now,
+                        );
+                        let behind = crate::domain::limit_period::behind(100. - left, stretch, now)?;
                         Some(behind + 100. * AHEAD_S / period)
                     });
                     let size = row["quotaWeekSize"].as_f64().filter(|s| *s > 0.).unwrap_or(1.);

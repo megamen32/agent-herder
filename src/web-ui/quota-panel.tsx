@@ -194,14 +194,9 @@ export function LimitBar({ window: w, now = new Date() }: { window: LimitWindow;
       <div className="limit-bar-fill" style={{ width: `${share(w.usedPercent)}%` }} />
       {passed != null && <span className={target ? "limit-bar-mark limit-bar-target" : "limit-bar-mark"} role="img" aria-label={target ? `Отметка цели: оставить ${100 - passed} % сейчас` : w.aria || w.caption || `Прошло ${Math.round(passed)} % периода`} style={{ left: `${passed}%` }} />}
     </div>
-<<<<<<< HEAD
     {!target && passed != null && w.caption && <small className="limit-bar-caption" aria-hidden="true" style={{ marginLeft: `${passed}%`, transform: `translateX(-${passed}%)` }}>{w.caption}</small>}
-    {w.resetAt ? <small className="limit-bar-reset">{resetText(w.resetAt, now)}</small> : null}
-=======
-    {passed != null && w.caption && <small className="limit-bar-caption" aria-hidden="true" style={{ marginLeft: `${passed}%`, transform: `translateX(-${passed}%)` }}>{w.caption}</small>}
-    {w.note ? <small className="limit-bar-reset">{w.note}</small> : null}
-    {(w.endAt ?? w.resetAt) ? <small className="limit-bar-reset">{resetText(w.endAt ?? w.resetAt ?? 0, now)}</small> : null}
->>>>>>> origin/main
+    {w.note && <small className="limit-bar-reset">{w.note}</small>}
+    {(w.endAt ?? w.resetAt) != null && <small className="limit-bar-reset">{resetText(w.endAt ?? w.resetAt ?? 0, now)}</small>}
   </div>;
 }
 
