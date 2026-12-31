@@ -351,6 +351,9 @@ dto!(SessionMessageView {id:String,role:Role,parts:Vec<SessionMessagePart>;model
     native_message_id:String,native_input_type:InputType,source_command_id:String,session_id:String,
     turn_id:String,phase:String,completion_status:String,end_turn:bool,native_parent_message_id:String,
     input_id:String,timestamp:String,text:String});
+dto!(ArchiveIndexObservation {id:String,metadata:Object;});
+dto!(ArchiveObservation {messages:Vec<SessionMessageView>,
+    #[serde(rename="index_observations")] index_observations:Vec<ArchiveIndexObservation>;});
 choices!(HistorySource, "kebab-case", NativeDb);
 dto!(SessionMessageHistoryPage {session_id:String,source:HistorySource,messages:Vec<SessionMessageView>,complete:bool;});
 dto!(NativeMessageLinkage {;latest_user_id:String,final_assistant_id:String,final_assistant_native_parent_message_id:String});

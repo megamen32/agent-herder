@@ -40,6 +40,7 @@ jobs:
           set -o pipefail
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/published"
           python3 scripts/release_channel.py release "$VERSION" < "$RUNNER_TEMP/published" | tee "$RUNNER_TEMP/version"
+          python3 scripts/check_replaced_code.py --expiry-only --version "$VERSION"
           previous=$(sed -n 's/^previous=//p' "$RUNNER_TEMP/version")
           python3 scripts/herder_version.py version "$GITHUB_SHA" --version "$VERSION"
           python3 scripts/herder_version.py notes "$GITHUB_SHA" --version "$VERSION" --previous "$previous" --stable > notes.md

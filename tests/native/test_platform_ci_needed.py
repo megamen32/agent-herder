@@ -50,9 +50,22 @@ class PlatformCI(unittest.TestCase):
 
     def test_a_batch_asks_for_a_mac_only_by_its_files(self):
         label=[{'name':'full-ci'}]
-        for pr,wanted in [({'labels':label},True),({'labels':label,'head':{'ref':'x'}},True),({'labels':[]},False),
-                          ({'labels':label,'head':{'ref':'merge-batch/1'}},False)]:
-            self.assertEqual(m.forced(pr),wanted)
+        own={'full_name':'owner/project'}
+        hand={'labels':label,'head':{'ref':'agent/thread','repo':own},
+              'base':{'repo':own},'body':'Batch\n\nJoins: #12, #14'}
+        for pr,wanted in [
+            ({'labels':label},True),
+            ({'labels':label,'head':{'ref':'x'}},True),
+            ({'labels':[]},False),
+            ({'labels':label,'head':{'ref':'merge-batch/1'}},False),
+            (hand,False),
+            ({**hand,'head':{'ref':'agent/thread','repo':{'full_name':'fork/project'}}},True),
+            ({**hand,'body':'Mentions Joins: #12 in prose'},True),
+        ]:
+            with self.subTest(pr=pr):
+                self.assertEqual(m.forced(pr),wanted)
+                self.assertEqual(m.archive_for('pull_request',{'pull_request':pr}),wanted)
+        self.assertTrue(m.archive_for('push',{}))
 
     def test_architecture_policy(self):
         self.assertEqual(m.targets_for('push','refs/heads/main',{}),[m.ARM])
@@ -82,12 +95,17 @@ class PlatformCI(unittest.TestCase):
         self.assertLess(verify,native)
         self.assertLess(native,upload)
         self.assertIn("inputs.macos_target == 'x86_64-apple-darwin' && 120 || inputs.macos_target != '' && 60 || 15",routing)
-        self.assertIn('HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"',routing[verify:upload])
+        self.assertIn(
+            'HERDER_RELEASE_VERSION=$(python3 scripts/herder_version.py version "$SOURCE_SHA" --version "$tag")',
+            routing[verify:upload],
+        )
+        self.assertIn('export HERDER_RELEASE_VERSION', routing[verify:upload])
         self.assertIn('test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"',routing[verify:upload])
         self.assertIn('CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core',routing[verify:upload])
         self.assertIn("if-no-files-found: error",routing[upload:])
         self.assertIn("inputs.macos_archive && 'release' || 'dev'",routing[verify:upload])
-        self.assertIn("macos_archive: ${{ github.event_name != 'pull_request' ||",mac)
+        self.assertIn("archive: ${{ steps.platform.outputs.archive }}",mac)
+        self.assertIn("macos_archive: ${{ needs.select.outputs.archive == 'true' }}",mac)
         self.assertNotIn("continue-on-error:",routing)
         self.assertNotIn("gh release",routing)
         # Ordinary Linux caller supplies only os, so pack remains off.

@@ -274,6 +274,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `getRawTranscript` | id | {bytes_base64,complete:boolean,source,timestampCoverage,limitations?}? | O | read |
 | `getCodexHistoryPage` | id, limit:number, cursor? | CodexHistoryPage? | O | read |
 | `getSessionMessages` | id, limit?:number, recoverInputId? (Claude) | SessionMessageView[]? | O | read |
+| `getArchiveObservation` | id | {messages: SessionMessageView[], index_observations: {id,metadata}[]} | O | read |
 | `listHistory` | options:{ids,fromMs,toMs,after?:{id:number}} | {entries:{id,atMs,role,text}[],read:id[],pending:id[],next?:{id:number}}: what the sessions said and which tools they called in the span; `pending` ones are ready on a later call, and `next` counts the entries already given of a session that goes on, to be passed back in `after` | O | read |
 | `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read |
 | `getFirstUserMessage` | id | SessionMessageView? | O | read |
@@ -309,6 +310,13 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `listProjects` | — | project array | O | read |
 | `createSessionWithOptions` | options:CreateSessionOptions | AgentSession | O | once |
 | `getQueuedContinuationState` | id | AgentSession? | O | read |
+
+`getArchiveObservation` is optional and returns an empty message envelope when
+there is no retained observation. It is not a request to fetch a chat:
+a runner must not open, navigate, or claim a tab or send to a provider in
+response. ChatGPT serves it from confirmed browser stream events. The owner
+applies its normal exact-session read grant before making the request and
+treats the result as partial history. Older runners may omit the method.
 
 For a declared `permissionReplyReadbackV1:true` capability, a non-remembered response additionally returns `permissionReplyReceipt` with `receiptType:permission-reply-readback-v1`, exact `sessionId`, `permissionId`, attempted `response`, literal `acknowledged` and `state:request_gone|unknown`. `request_gone` requires a successful addressed reply and a complete exact session post-read that no longer includes the ID; it does **not** prove which decision was applied. Unverifiable results stay unknown and non-retryable. The legacy `ok` remains the transport acknowledgement, not this evidence; no automatic or opposite retry is authorized by either.
 

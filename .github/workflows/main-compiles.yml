@@ -2,7 +2,7 @@ name: Main compiles
 
 # Two PRs can each be green and break main together. The full run on main waits in a queue and skips
 # commits, so this one only compiles, right after the merge. A newer merge replaces an unfinished run.
-# scripts/main_compiles_mail.py on server-100 tells the author of the merge.
+# Herder's ci-repair workflow picks up failures; do not enable the old server-100 mail timer.
 on:
   push:
     branches: [main]

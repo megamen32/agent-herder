@@ -34,11 +34,8 @@ pub(super) fn open(
     open_strict(selection, runtime, owner, authority, identity)
 }
 
-/// The offline owner is the last fallback: when native exec cannot open (for
-/// example the owner's workspace directory was deleted) it runs without
-/// workflows instead of stopping every owner in the process (fail open).
-/// Without native exec it opens no workflow engine, so no accepted exec step
-/// is answered while the executor is missing.
+/// Leave the workflow store available if the offline owner's native executor
+/// cannot open. No exec step is answered while that capability is missing.
 pub(super) fn open_or_degrade(
     selection: (Option<NativeExecConfig>, Option<&Path>),
     runtime: Option<&ProcessRuntimeConfig>,

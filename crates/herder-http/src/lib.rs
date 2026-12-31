@@ -222,7 +222,10 @@ impl ServerHandler for HttpServer {
             return Ok(window::opened().into());
         }
         let discovery = matches!(&parsed.request, catalog::Request::Discover(catalog::Discover::Instances { .. }));
-        if !discovery && let Some(message) = herder::compatibility::peer_mismatch(ctx.client_capabilities()) {
+        if !discovery
+            && let Some(message) =
+                herder::compatibility::peer_mismatch(ctx.client_capabilities().as_ref())
+        {
             return Ok(CallToolResult::structured_error(json!({"code":"fleet_protocol_mismatch","effect":"none","message":message})).into());
         }
         let mut result = self
