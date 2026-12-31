@@ -127,6 +127,10 @@ fn working_in_a_project_shows_in_its_topic() {
 {"type":"task","id":"t3","from":"worker","state":"cancelled","text":"cut"}
 "#);
     assert!(!works_in(&finished, "worker"), "a finished goal and a dropped item are no work in hand either");
+    // A personal goal of its own stream is kept by its id, not under the member's name.
+    let streamed = fold(r#"{"type":"personal_goal","id":"g-1","from":"worker","state":"active","text":"cut"}
+"#);
+    assert!(works_in(&streamed, "worker"), "a goal kept by its id is work in hand too");
 }
 
 #[test]
