@@ -47,6 +47,8 @@ use std::{
 };
 use urlobservation::UrlObservation;
 mod access;
+mod callback_interest;
+pub(crate) use callback_interest::callback_has_open_wait;
 mod change;
 mod create;
 mod cron;

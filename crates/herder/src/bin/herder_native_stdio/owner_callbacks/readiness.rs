@@ -197,6 +197,7 @@ pub(super) fn emit(
             "needs_input"
         };
         let turn = ObservedTurn {
+            completed_at_ms: None,
             turn_id: intent.clone(),
             enrolled_turn: intent.clone(),
             status: status.into(),
@@ -242,6 +243,7 @@ mod tests {
 
     fn turn(status: &str, answer: Option<&str>) -> super::ObservedTurn {
         super::ObservedTurn {
+            completed_at_ms: None,
             turn_id: "turn".into(),
             enrolled_turn: "turn".into(),
             status: status.into(),
@@ -285,6 +287,7 @@ mod tests {
     #[test]
     fn cloud_outcome_uses_the_child_harness_label() {
         let turn = super::ObservedTurn {
+            completed_at_ms: None,
             turn_id: "turn".into(),
             enrolled_turn: "turn".into(),
             status: "failed".into(),

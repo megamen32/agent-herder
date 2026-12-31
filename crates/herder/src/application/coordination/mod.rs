@@ -7,6 +7,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(unix)]
+pub mod callback_follow;
 pub mod channel;
 #[cfg(unix)]
 pub mod channel_store;

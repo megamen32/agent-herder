@@ -30,6 +30,7 @@ pub(super) fn opencode_recent_turns(
     turns.push(super::opencode_native_turn(messages, busy, Some(&newest.id)).unwrap_or(
         NativeTurn {
             turn_id: newest.id.clone(),
+            completed_at_ms: None,
             status: herder::application::scoped_stop::NativeTurnStatus::Running,
             last_assistant: None,
             failure: None,

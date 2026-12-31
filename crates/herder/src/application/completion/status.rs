@@ -4,6 +4,7 @@ use super::*;
 fn outcome(mut row: Value) -> Value {
     let state = match row["state"].as_str() {
         Some("acked") => "delivered",
+        Some(expiry::EXPIRED) => expiry::EXPIRED,
         Some("failed") => "failed",
         Some("unknown") => "unknown",
         Some("sent") => "in_flight",

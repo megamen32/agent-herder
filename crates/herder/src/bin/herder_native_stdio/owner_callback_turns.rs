@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub(super) struct ObservedTurn {
+    pub completed_at_ms: Option<u64>,
     pub turn_id: String,
     pub enrolled_turn: String,
     pub status: String,
@@ -45,6 +46,7 @@ fn observed_native_turn(
         NativeTurnStatus::Running => return None,
     };
     Some(ObservedTurn {
+        completed_at_ms: turn.completed_at_ms,
         enrolled_turn: turn.turn_id.clone(),
         turn_id: turn.turn_id,
         status: status.into(),
@@ -166,6 +168,7 @@ pub(super) fn terminal_turns(thread: &Value, retries: &HashSet<String>) -> Vec<O
         let root = retry.map_or(id, |(root, _)| root);
         if matches!(retry, Some((_, true))) && capacity_notices.insert(root) {
             events.push(ObservedTurn {
+                completed_at_ms: None,
                 turn_id: format!("retry:{root}"),
                 enrolled_turn: root.into(),
                 status: "retrying".into(),
@@ -223,6 +226,7 @@ pub(super) fn terminal_turns(thread: &Value, retries: &HashSet<String>) -> Vec<O
             failure = Some(format!("FAILED ({code}): {message}"));
         }
         events.push(ObservedTurn {
+            completed_at_ms: turn["completedAt"].as_u64().and_then(|seconds| seconds.checked_mul(1_000)),
             enrolled_turn: root.into(),
             turn_id: id.into(),
             status: status.into(),
@@ -245,6 +249,7 @@ mod tests {
         use herder::application::scoped_stop::{NativeTurn, NativeTurnStatus};
         let turn = |status| NativeTurn {
             turn_id: "turn".into(),
+            completed_at_ms: None,
             status,
             last_assistant: None,
             failure: None,
@@ -267,6 +272,7 @@ mod tests {
         let answer = "x".repeat(700);
         let observed = observed_native_turn(NativeTurn {
             turn_id: "user-message".into(),
+            completed_at_ms: None,
             status: NativeTurnStatus::Completed,
             last_assistant: Some(answer),
             failure: None,

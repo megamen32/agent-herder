@@ -461,6 +461,7 @@ for line in sys.stdin:
             reader.current_turn(&r.target).unwrap(),
             Some(NativeTurn {
                 turn_id: "t".into(),
+                completed_at_ms: None,
                 status: NativeTurnStatus::Completed,
                 last_assistant: None,
                 failure: None,

@@ -45,6 +45,9 @@ impl NativeTurnStatus {
 #[serde(deny_unknown_fields)]
 pub struct NativeTurn {
     pub turn_id: String,
+    /// Native terminal timestamp, never a turn start or observation timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<u64>,
     pub status: NativeTurnStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_assistant: Option<String>,
@@ -552,6 +555,7 @@ pub fn native_turn(turn_id: &str, status: &str) -> Option<NativeTurn> {
     };
     Some(NativeTurn {
         turn_id: turn_id.into(),
+        completed_at_ms: None,
         status,
         last_assistant: None,
         failure: None,

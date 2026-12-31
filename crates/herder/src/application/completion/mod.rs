@@ -15,6 +15,7 @@ mod discovery;
 pub use discovery::tracked_callback_rows;
 mod deliver;
 mod engine;
+mod expiry;
 mod index;
 pub(crate) use index::index_outbox;
 mod lease;
@@ -29,12 +30,14 @@ mod types;
 #[cfg(test)]
 mod delivery_tests;
 #[cfg(test)]
+mod expiry_tests;
+#[cfg(test)]
 mod tests;
 
 pub use decide::outbox_key;
 pub use recorded::{recorded_key,recorded_keys};
 use recorded::{decode_record,record_matches_key};
-pub use deliver::{CALLBACK_ROUTE_REFUSED, OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status};
+pub use deliver::{CALLBACK_ROUTE_REFUSED, OutboxStore, deliver_due, deliver_due_if, deliver_due_with_follows, outbox_for_child, outbox_status};
 pub use stale::{
     STALE_REASON, StaleClose, StalePlan, StalePolicy, StaleReason, StaleRow, plan_stale,
     read_rows, stale_report,
