@@ -65,6 +65,9 @@ impl Dispatcher for Runner {
         let started = Instant::now();
         // A chat refused a moment ago is refused again at once (see `read_refusals`): the poll that repeats it every ~2 s costs nothing.
         if method == "getSessionMessages" && super::read_refusals::recently_refused(params) {
+            crate::adapters::chatgpt::diag_emit(&super::outcome_line::tagged(
+                "chatgpt read refused reason=recent_plain_read_unavailable".into(), params,
+            ));
             return Err(RpcError::Unavailable);
         }
         let asker = read_gap::Asker::of(params);
@@ -189,9 +192,11 @@ fn next_index(queue: &VecDeque<Call>) -> usize {
     queue.iter().position(|call| !background_read(&call.method)).filter(|&at| !fixed(&queue[at].method)).unwrap_or(0)
 }
 
-/// Pure: a read that is already queued with the same parameters is not queued twice.
+/// Pure: avoid queuing identical browser work, but don't refuse a second
+/// archive observation: it reads the captured stream without claiming a tab.
 fn duplicate_read(queue: &VecDeque<Call>, call: &Call) -> bool {
-    background_read(&call.method) && queue.iter().any(|queued| queued.method == call.method && queued.params == call.params)
+    call.method != "getArchiveObservation" && background_read(&call.method)
+        && queue.iter().any(|queued| queued.method == call.method && queued.params == call.params)
 }
 
 #[cfg(test)]
@@ -481,7 +486,7 @@ pub(in crate::adapters::browser) async fn serve(
 }
 
 #[tokio::test(start_paused = true)]
-async fn identical_queued_reads_reply_to_both_requests() {
+async fn identical_queued_archive_reads_reply_to_both_requests() {
     struct Fake;
     impl Dispatcher for Fake {
         type Busy = ();
