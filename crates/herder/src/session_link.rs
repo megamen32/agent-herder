@@ -119,10 +119,11 @@ pub fn named_session_link(base: &str, name: &str) -> Option<SessionLink> {
         ("opencode", name)
     } else {
         let (harness, id) = name.split_once(['/', ':'])?;
-        if !matches!(
-            harness,
-            "opencode" | "codex" | "fast_agent" | "claude" | "chatgpt" | "zcode" | "deepseek"
-        ) {
+        if harness.is_empty()
+            || !harness
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             return None;
         }
         (harness, id)
@@ -164,14 +165,13 @@ mod tests {
             "herder-hands-run-7",
             "claude",
             "agent/one",
-            "session:opaque",
         ] {
             assert!(named_session_link("", name).is_none());
         }
-        for name in ["ses_x", "opencode:ses_x", "opencode/ses_x"] {
+        for name in ["ses_x", "opencode:ses_x", "opencode/ses_x", "custom/opaque"] {
             assert_eq!(
                 named_session_link("", name).unwrap().label,
-                "opencode/ses_x"
+                if name == "custom/opaque" { "custom/opaque" } else { "opencode/ses_x" }
             );
         }
     }
