@@ -5,7 +5,7 @@ import test from "node:test";
 
 const pureOf = name => readFileSync(new URL(`../crates/herder/src/mcp/transport/${name}`, import.meta.url), "utf8")
   .split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const page = new Function(`${pureOf("progress.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,waitWay,goingOf}`)();
+const page = new Function(`${pureOf("progress.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,waitWay,goingOf,filteredWaitMap}`)();
 
 const now = Date.parse("2026-12-30T02:00:00Z"), at = "2026-12-30T01:30:00Z";
 const task = (id, more) => ({ id, topic: "t", text: id, title: id, at, state: "open", ...more });
@@ -148,8 +148,8 @@ test("the callback listing adds only pending scoped edges to the global map", ()
   ];
   const map = page.waitMap(page.waitItems([], [], new Set(), now, rows), "");
   assert.equal(map.waiting, 1);
-  assert.deepEqual(shape(map.few), [[["child",0,1],["parent",1,0]]]);
-  assert.equal(map.few[0].boxes.find(b => names(b) === "child").to.length, 1);
+  assert.deepEqual(shape(map.chains), [[["child",0,1],["parent",1,0]]]);
+  assert.equal(map.chains[0].boxes.find(b => names(b) === "child").to.length, 1);
 });
 
 test("scoped registered callbacks and armed waits appear once, with distinct source labels", () => {
@@ -189,7 +189,7 @@ test("the wait map uses unanswered question rows and shares the holder node acro
   ];
   const map = page.waitMap(page.waitItems([], [], new Set(), now, [], questions), "");
   assert.equal(map.waiting, 3);
-  const chain = map.big.find(c => c.boxes.some(b => names(b) === "charlie"));
+  const chain = map.chains.find(c => c.boxes.some(b => names(b) === "charlie"));
   assert.deepEqual(shape([chain]), [[["charlie",0,2],["bob",1,1],["alice",2,0]]]);
   assert.ok(JSON.stringify(map).includes("Can you check?"));
   assert.ok(!JSON.stringify(map).includes("continuation"));
@@ -319,4 +319,14 @@ test("callback snapshot admits only canonical scope and marks valid partial data
     answer = {data:{...page,scope}};await read();empty();
   }
   answer = {failed:true,data:page};await read();empty();
+});
+
+test("map filters keep visible chains and neighbours of hidden cards", () => {
+  const fixtures = items([task("working", { state: "active", assignee: "codex" }),
+    task("queued", { after: ["working"] }), task("later", { after: ["queued"], standing: "later" }),
+    task("another-later", { after: ["working"], standing: "later" })]);
+  const map = page.filteredWaitMap(fixtures, "t", new Set(["open", "done"]));
+  assert.deepEqual(map.loose.map(i => i.id), ["later"]);
+  assert.deepEqual(shape(map.chains), [[["working", 0, 1], ["another-later", 1, 0]]]);
+  assert.equal(map.chains[0].holder.items[0].id, "working");
 });

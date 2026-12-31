@@ -116,7 +116,11 @@ struct ListArgs {
     /// The hand-out asks which member of a place of the mail is free.
     hand: Option<HandArgs>,
     /// The hand-out asks what an item given to a member says now.
-    watch: Option<WatchArgs>,    /// The page «Сколько стоили дела» asks what each model did with the items.
+    watch: Option<WatchArgs>,
+    /// The hand-out asks whether an answer that says done without a PR must
+    /// be asked once more for it.
+    answer: Option<AnswerArgs>,
+    /// The page «Сколько стоили дела» asks what each model did with the items.
     #[serde(default)]
     results: bool,
     #[serde(default)]
@@ -151,6 +155,15 @@ struct WatchArgs {
     quiet_ms: Option<i64>,
     #[serde(default)]
     reminded: bool,
+}
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AnswerArgs {
+    outcome: hand_out::Ended,
+    result: String,
+    /// The address of the pull request, when the worker gave one.
+    pr: Option<String>,
 }
 
 /// The named topic, else the one of the working folder.
@@ -533,7 +546,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         "goal_list" => {
             let args: ListArgs = refusal::arguments(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
-            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.wait_questions;
+            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.answer.is_some() || args.wait_questions;
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
                 return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
                     .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()))
@@ -572,6 +585,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     reminded: watch.reminded,
                     take_ms: watch.take_ms.unwrap_or(hand_out_member::TAKE_MS), quiet_ms: watch.quiet_ms.unwrap_or(hand_out_member::QUIET_MS) };
                 return Ok(json!({"watch": hand_out_member::step(channel.tasks.get(&key(&watch.id)), &letters, &given, ctx.now_ms)}));
+            }
+            if let Some(said) = args.answer {
+                return Ok(json!({"answer": hand_out::pr_ask(said.outcome, said.pr.as_deref(), &said.result)}));
             }
             let (models, _) = worker_models::file::read(store);
             let (models, limits) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {

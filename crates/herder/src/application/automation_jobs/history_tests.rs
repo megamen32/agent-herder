@@ -195,3 +195,24 @@ fn the_newest_jobs_are_the_head_of_the_sorted_list() {
         }
     }
 }
+
+/// server-100, 31.12: every look for waiting runs read all finished runs from
+/// disk (26 s median) and ran into the owner's read deadline.
+#[test]
+fn a_listing_of_waiting_runs_does_not_read_the_finished_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    yesterday(&path, FINISHED);
+    let registry = open(&path);
+    registry.start("workflow", "live", None).unwrap();
+    for (state, read) in [(Some("waiting"), 1), (Some("running"), 1), (Some("completed"), FINISHED + 1), (None, FINISHED + 1)] {
+        let seen = std::cell::Cell::new(0);
+        registry
+            .newest_in_time(Newest::Updated, 500, |_, _| true, may_be_archived(state), |_| {
+                seen.set(seen.get() + 1);
+                true
+            })
+            .unwrap();
+        assert_eq!(seen.get(), read, "{state:?}");
+    }
+}

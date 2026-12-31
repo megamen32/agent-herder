@@ -57,7 +57,7 @@ try {
     ${picking("const $ = ")}
     ${picking("const el = ")}
     ${picking("const mark = ")}
-    const opened = new Set(), project = "";
+    const opened = new Set(), project = "", hidden = new Set();
     const got = {tasks:[],merges:[],callbacksComplete:true,resourcesComplete:true,
       callbacks:[{session_ref:"opaque:owner",label:{project:"test-project",title:"Resource owner"},
         callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges:[{waiter:"opaque:callback-waiter",target:"opaque:owner",queued:1,in_flight:0}]}}],
@@ -81,7 +81,7 @@ try {
         clipped:rects.some(r=>r.bottom>root.bottom+1),overlap,minTap:Math.min(...cards.map(c=>c.firstElementChild.getBoundingClientRect().height)),
         color:getComputedStyle(cards[0]).backgroundColor};
     };
-    window.fixture={render,frame,geometry,choose(name){const b=[...document.querySelectorAll(".wait-chains button")].find(b=>b.textContent.includes(name)); b.click();return b.getAttribute("aria-pressed")},
+    window.fixture={render,frame,geometry,filtered(){hidden.add("open");render();const text=document.querySelector("#board").textContent;const result={owner:text.includes("Resource owner"),timer:text.includes("Таймер"),process:text.includes("Процесс")};hidden.clear();render();return result;},choose(name){const b=[...document.querySelectorAll(".wait-chains button")].find(b=>b.textContent.includes(name)); b.click();return b.getAttribute("aria-pressed")},
       many(){const card=document.querySelector(".wait.many");const face=card.firstElementChild,dots=face.querySelectorAll(".dots .mark").length;face.click();const details=card.querySelector(".told>details");return {dots,fold:!!details,open:!!details?.open,expanded:face.getAttribute("aria-expanded")}},
       question(){const card=[...document.querySelectorAll(".map .wait")].find(c=>c.firstElementChild.textContent.includes("asking-member"));card.firstElementChild.click();const details=card.querySelector("details");details.querySelector("summary").focus();return {open:details.open,expanded:card.firstElementChild.getAttribute("aria-expanded")}},
       externalState(){const text=document.querySelector(".map").textContent;return {timer:[...document.querySelectorAll(".map .wait.k-stuck")].some(c=>c.textContent.includes("Таймер")&&c.textContent.includes("Срок истёк")),workflow:text.includes("Выполнение workflow"),process:[...document.querySelectorAll(".map .wait.k-stuck")].some(c=>c.textContent.includes("Процесс")&&c.textContent.includes("процесс завершён")),waiter:text.includes("Scheduled chat"),raw:text.includes("opaque:external")||text.includes("private canary"),...geometry()}},
@@ -115,6 +115,8 @@ try {
     await call("Input.dispatchKeyEvent",{type:"keyUp",key:" ",code:"Space",windowsVirtualKeyCode:32,nativeVirtualKeyCode:32});
     const closed=await evaluate("(async()=>{await fixture.frame();return fixture.questionState()})()");
     assert.ok(!closed.open && closed.focused && !closed.clipped && !closed.overlap, `closing details: ${JSON.stringify(closed)}`);
+    const filtered=await evaluate("fixture.filtered()");
+    assert.deepEqual(filtered,{owner:false,timer:true,process:true}, "the filter must retain stalled synthetic waits and hide ordinary open sessions");
     await evaluate('fixture.choose("Resource owner")');
   }
   assert.notEqual(reports[0].color,reports[1].color,"actual theme colors differ");
@@ -122,5 +124,5 @@ try {
 } finally {
   socket?.close(); chrome.kill();
   if (chrome.exitCode === null) await once(chrome,"exit").catch(()=>{});
-  await rm(profile,{recursive:true,force:true});
+  await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:100});
 }

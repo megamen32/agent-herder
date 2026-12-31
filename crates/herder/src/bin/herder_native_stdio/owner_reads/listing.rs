@@ -122,6 +122,7 @@ pub(in super::super) fn registered_corpus_with_limit(
         .map_err(|_| "scope_unavailable")?;
     let mut sessions = Vec::new();
     for (session, native) in candidates {
+        herder::application::session_search_budget::checkpoint()?;
         if let Some((caller, stmt)) = mine.as_mut() {
             let raw: Option<String> = stmt
                 .query_row(

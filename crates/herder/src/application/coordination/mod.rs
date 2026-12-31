@@ -62,6 +62,8 @@ mod memory_format;
 #[cfg(unix)]
 mod memory_fs;
 #[cfg(unix)]
+pub(crate) mod memory_tidy;
+#[cfg(unix)]
 pub mod memory_import;
 pub mod memory_record;
 pub mod model_results;
