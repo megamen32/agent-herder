@@ -7,8 +7,9 @@ use super::{
     browser_backend, launch_decide,
     trust::{invalid, trusted_executable},
     types::OwnerProfile,
-    AdapterStartup, OpenedOwner, Reader, THREAD_OWNER,
+    AdapterStartup, OpenedOwner, THREAD_OWNER,
 };
+use super::owner_models::Reader;
 use herder::{
     application::{
         scoped_stop::{session_recovery::RecoveryRunner, ScopedAuthority},
