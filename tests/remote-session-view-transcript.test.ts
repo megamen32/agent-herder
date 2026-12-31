@@ -78,6 +78,24 @@ describe("RemoteSessionView native transcript integration", () => {
     expect(new URL(String(fetcher.mock.calls[1]?.[0]), "http://herder.test").searchParams.get("cursor")).toBe("older /+");
   });
 
+  it.each([true, false])("retries a busy Codex transcript without showing its code (recovers=%s)", async recovers => {
+    const busy = () => Response.json({ error: "node_busy" }, { status: 409 });
+    const fetcher = vi.fn<typeof fetch>(async () => busy()).mockImplementationOnce(async () => busy());
+    if (recovers) fetcher.mockImplementationOnce(async () => Response.json({
+      session: { id: address.nativeSessionId, harness: address.harness },
+      transcript: { scope: address, order: "latest", source: "codex-rollout", events: [], nextCursor: null, complete: true },
+    }));
+    const wait = vi.fn(async (_ms: number) => {});
+    const result = fetchIntegratorTranscriptPage({ address, expectedHostId: address.hostId, latest: true, fetcher, wait });
+    if (recovers) await expect(result).resolves.toMatchObject({ transcript: { scope: address } });
+    else await expect(result).rejects.toThrow(/^Сервер занят\. Попробуйте обновить историю\.$/);
+    const delays = recovers ? [500] : [500, 1000, 2000];
+    expect(wait.mock.calls.flat()).toEqual(delays);
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual(
+      Array(delays.length + 1).fill("/api/sessions/codex/thread%2F1/transcript?limit=100&order=latest"),
+    );
+  });
+
   it("renders transcript state only for the exact captured host, harness and session", () => {
     const transcript: TranscriptView = {
       scope: address, events: [], totalEvents: 0, nextCursor: null, complete: true, source: "native-complete-export",

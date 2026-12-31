@@ -19,6 +19,12 @@ const AGENTS_HEADING: &str = "# AGENTS.md instructions";
 /// The message without the harness's own blocks. A block that is not closed
 /// stays: better to index too much than to lose what a person wrote.
 pub(super) fn own_talk(text: &str) -> String {
+    if text.starts_with("Mail in herder (пастух), topic ")
+        || text.starts_with("Mail in herder, topic ")
+    {
+        return String::new();
+    }
+    if let Some(claude) = tagged_owner_text(text) { return claude; }
     let mut talk = without_agents_block(text);
     for tag in BLOCKS {
         let (open, close) = (format!("<{tag}"), format!("</{tag}"));
@@ -107,4 +113,33 @@ mod tests {
             "<system-notes>mine</system-notes>"
         );
     }
+}
+
+
+/// Extract only explicitly attributed person text from Claude transcript markup.
+/// A present attribution wrapper makes the surrounding row untrusted by default.
+fn tagged_owner_text(text: &str) -> Option<String> {
+    let has_attribution = text.contains("<message ") || text.contains("<cited ");
+    if !has_attribution { return None; }
+    let mut found = Vec::new();
+    for (tag, attribute) in [("message", "from=\"human\""), ("cited", "author=\"user\"")] {
+        let open_prefix = format!("<{tag} ");
+        let close = format!("</{tag}>");
+        let mut rest = text;
+        while let Some(start) = rest.find(&open_prefix) {
+            let after = &rest[start + open_prefix.len()..];
+            let Some(end_open) = after.find('>') else { break };
+            let attrs = &after[..end_open];
+            if attrs.contains(attribute) {
+                let body = &after[end_open + 1..];
+                let Some(end) = body.find(&close) else { break };
+                let content = body[..end].trim();
+                if !content.is_empty() { found.push(content); }
+                rest = &body[end + close.len()..];
+            } else {
+                rest = after;
+            }
+        }
+    }
+    Some(found.join("\n"))
 }
