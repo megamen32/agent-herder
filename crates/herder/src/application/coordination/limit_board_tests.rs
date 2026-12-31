@@ -205,7 +205,7 @@ fn an_account_refused_now_keeps_its_bars_but_gets_no_work() {
 
 fn weekly_tokens_for_display(sub: &Value, rates: &Value, now: i64) -> Option<Value> {
     let (used, _) = weekly_bar(sub["windows"].as_array()?, now)?;
-    weekly_tokens(sub, rates, now, used)
+    weekly_tokens(sub, rates, now, used, &Value::Null)
 }
 
 fn measured_rate(model: &str, rate: f64) -> Value {
@@ -226,7 +226,7 @@ fn tokens_left_uses_only_week_and_exact_account_and_keeps_model_versions() {
         ]}
     ]);
     let result = board_with_rates(&source, &limits(), &BTreeMap::new(), &named(),
-        &Names::default(), NOW, &rates, &reading);
+        &Names::default(), NOW, WeeklyEstimates { rates: &rates, read: &reading, medium_costs: &Value::Null });
     let subs = result["subscriptions"].as_array().unwrap();
     let account = subs.iter().find(|s| s["accountId"] == "codex:maha").unwrap();
     assert_eq!(account["left"], json!([
@@ -235,6 +235,30 @@ fn tokens_left_uses_only_week_and_exact_account_and_keeps_model_versions() {
     ]));
     assert!(subs.iter().filter(|s| s["accountId"] != "codex:maha")
         .all(|s| s.get("left").is_none()));
+}
+
+#[test]
+fn items_left_use_the_exact_week_and_only_the_same_models_finished_cost() {
+    let source = plans();
+    let mut sol = measured_rate("gpt-6.2-sol", 12345.);
+    sol["dollarsPerPercent"] = json!(2.5);
+    let mut astra = measured_rate("gpt-6.3-astra", 6137.);
+    astra["dollarsPerPercent"] = json!(1.);
+    let rates = json!([{"accountId":"codex:maha","models":[
+        sol, astra, measured_rate("no-dollar-rate", 200.)
+    ]}]);
+    let costs = json!({"gpt-6.2-sol": 8., "gpt-6.1-terra": 1., "no-dollar-rate": 1.});
+    let result = board_with_rates(&source, &limits(), &BTreeMap::new(), &named(),
+        &Names::default(), NOW, WeeklyEstimates {
+            rates: &rates, read: &read_weekly(&source, NOW), medium_costs: &costs
+        });
+    let account = result["subscriptions"].as_array().unwrap().iter()
+        .find(|sub| sub["accountId"] == "codex:maha").unwrap();
+    assert_eq!(account["left"], json!([
+        {"model":"gpt-6.2-sol","tokens":990000.,"items":25},
+        {"model":"gpt-6.3-astra","tokens":490000.},
+        {"model":"no-dollar-rate","tokens":16000.}
+    ]));
 }
 
 #[test]
@@ -273,7 +297,7 @@ fn unread_or_mismatched_week_never_inherits_a_stale_estimate() {
     let source = plans();
     let rates = json!([{"accountId":"codex:maha","models":[measured_rate("gpt-6.2-sol",100.)]}]);
     let common = |reading: &Value| board_with_rates(&source, &limits(), &BTreeMap::new(),
-        &named(), &Names::default(), NOW, &rates, reading);
+        &named(), &Names::default(), NOW, WeeklyEstimates { rates: &rates, read: reading, medium_costs: &Value::Null });
     let unread = json!([]);
     assert!(common(&unread)["subscriptions"].as_array().unwrap().iter().all(|s| s.get("left").is_none()));
     let mut reading = read_weekly(&source, NOW);
@@ -295,7 +319,7 @@ fn unread_or_mismatched_week_never_inherits_a_stale_estimate() {
     let read = read_weekly(&failed, NOW);
     let carried = with_last_known(stamped(failed, NOW), &stamped(source.clone(), NOW-180), NOW);
     let page = board_with_rates(&carried, &limits(), &BTreeMap::new(),
-        &named(), &Names::default(), NOW, &rates, &read);
+        &named(), &Names::default(), NOW, WeeklyEstimates { rates: &rates, read: &read, medium_costs: &Value::Null });
     let account = page["subscriptions"].as_array().unwrap().iter()
         .find(|s| s["accountId"]=="codex:maha").unwrap();
     assert_eq!(account["known"], true);
@@ -334,9 +358,9 @@ fn raw_weekly_exhaustion_and_underflow_are_distinct_from_display_rounding() {
     let rates = json!([{"accountId":"fixture:one","models":[
         measured_rate("normal",1000.), measured_rate("underflow",f64::from_bits(1)),
     ]}]);
-    assert_eq!(weekly_tokens(&account, &rates, NOW, 99.96),
+    assert_eq!(weekly_tokens(&account, &rates, NOW, 99.96, &Value::Null),
         Some(json!([{"model":"normal","tokens":40.}])));
-    assert_eq!(weekly_tokens(&account, &rates, NOW, 100.),
+    assert_eq!(weekly_tokens(&account, &rates, NOW, 100., &Value::Null),
         Some(json!([{"model":"normal","tokens":0.},{"model":"underflow","tokens":0.}])));
     assert!(same_read_week(&reading, "claude", "claude", &source(100.)[0],
         &windows(&source(100.)[0], NOW), NOW).is_none());
@@ -364,7 +388,7 @@ fn matching_week_of_two_accounts_never_guesses_a_token_estimate() {
         {"accountId":"codex:other-fixture","models":[measured_rate("fixture-model",999.)]}
     ]);
     let result = board_with_rates(&source, &limits(), &BTreeMap::new(), &names,
-        &Names::default(), NOW, &rates, &reading);
+        &Names::default(), NOW, WeeklyEstimates { rates: &rates, read: &reading, medium_costs: &Value::Null });
     let subs = result["subscriptions"].as_array().unwrap();
     assert!(subs.iter().any(|s| s["accountId"] == "codex:first-fixture" && s["known"] == true));
     assert!(subs.iter().all(|s| s.get("left").is_none()));

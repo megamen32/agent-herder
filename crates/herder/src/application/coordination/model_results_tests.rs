@@ -285,3 +285,35 @@ fn a_red_pr_is_not_solved_and_only_the_first_try_counts_as_solved() {
     let rows = [Outcome::First, Outcome::Repaired, Outcome::NotDone, Outcome::GivenOn, Outcome::Cut].map(row);
     assert_eq!(super::model_results::tried(&rows), [(("m".to_owned(), Size::S), (1, 3))].into());
 }
+
+#[test]
+fn only_five_priced_finished_medium_items_make_a_usual_cost() {
+    let row = |model: &str, size, outcome, session: &str| Row {
+        model: model.into(), size, outcome, minutes: None, sessions: vec![session.into()],
+    };
+    let mut rows = vec![
+        row("opencodex/gpt-6.2-sol", Size::M, Outcome::First, "one"),
+        row("gpt-6.2-sol", Size::M, Outcome::First, "two"),
+        row("gpt-6.2-sol", Size::M, Outcome::Repaired, "three"),
+        row("gpt-6.2-sol", Size::M, Outcome::First, "four"),
+        row("gpt-6.2-sol", Size::M, Outcome::First, "unpriced"),
+        row("gpt-6.2-sol", Size::M, Outcome::NotDone, "outlier"),
+        row("gpt-6.2-sol", Size::M, Outcome::GivenOn, "outlier"),
+        row("gpt-6.2-sol", Size::M, Outcome::Cut, "outlier"),
+        row("gpt-6.2-sol", Size::S, Outcome::First, "outlier"),
+        row("gpt-6.3-astra", Size::M, Outcome::First, "outlier"),
+    ];
+    let mut costs = std::collections::BTreeMap::from([
+        ("one".into(), 1.), ("two".into(), 2.), ("three".into(), 3.),
+        ("four".into(), 7.), ("outlier".into(), 100.),
+    ]);
+    assert!(finished_medium_costs(&rows, &costs).is_empty());
+    let mut repaired = row("opencodex/gpt-6.2-sol#high", Size::M, Outcome::Repaired, "five");
+    repaired.sessions.push("missing".into());
+    rows.push(repaired);
+    costs.insert("five".into(), 6.);
+    assert!(finished_medium_costs(&rows, &costs).is_empty());
+    costs.insert("missing".into(), 1.);
+    assert_eq!(finished_medium_costs(&rows, &costs),
+        std::collections::BTreeMap::from([("gpt-6.2-sol".into(), 3.)]));
+}

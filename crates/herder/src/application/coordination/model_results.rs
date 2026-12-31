@@ -298,6 +298,29 @@ pub fn tried(rows: &[Row]) -> BTreeMap<(String, Size), (u32, u32)> {
     found
 }
 
+/// Median API cost of successfully finished size M items, from the same
+/// observations as the model results table. Every chat needs a known cost.
+pub(super) fn finished_medium_costs(rows: &[Row], costs: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    let mut by_model = BTreeMap::<_, Vec<_>>::new();
+    for row in rows.iter().filter(|r| r.size == Size::M && matches!(r.outcome, Outcome::First | Outcome::Repaired)) {
+        if row.sessions.is_empty() {
+            continue;
+        }
+        let Some(usd) = row.sessions.iter().map(|session| costs.get(session)).sum::<Option<f64>>() else { continue };
+        if !usd.is_finite() || usd <= 0. {
+            continue;
+        }
+        // Rates use the versioned model id, without the provider or effort suffix.
+        let model = row.model.split_once('/').map_or(row.model.as_str(), |(_, id)| id);
+        let id = model.split_once('#').map_or(model, |(id, _)| id);
+        by_model.entry(id.to_owned()).or_default().push(usd);
+    }
+    by_model.into_iter()
+        .filter(|(_, prices)| prices.len() >= 5)
+        .filter_map(|(model, prices)| Some((model, median(prices)?)))
+        .collect()
+}
+
 fn median(mut values: Vec<f64>) -> Option<f64> {
     values.sort_by(f64::total_cmp);
     let n = values.len();
