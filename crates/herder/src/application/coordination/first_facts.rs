@@ -71,8 +71,9 @@ pub fn items(topics: &[(String, Channel)], member: &str, session: &str) -> Vec<S
         };
         let shared = channel.tasks.values().filter(|task| task.assignee.as_deref().is_some_and(mine));
         found.extend(shared.map(|task| (task.goal.at.as_deref(), line(&task.id, &task.goal))));
-        let own = channel.goals.iter().filter(|(id, _)| mine(id));
-        found.extend(own.map(|(_, goal)| (goal.at.as_deref(), line("own goal", goal))));
+        let own = channel.goals.values().filter(|goal| goal.session.as_deref()
+            .map_or_else(|| mine(&goal.from), |known| canonical(known) == canonical(session)));
+        found.extend(own.map(|goal| (goal.at.as_deref(), line(goal.id.as_deref().unwrap_or("own goal"), goal))));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found.into_iter().take(ITEMS).map(|(_, line)| line).collect()
@@ -128,7 +129,7 @@ mod tests {
         let topics = [("t".to_owned(), fold(t)), ("u".to_owned(), fold(other))];
         assert_eq!(items(&topics, "b", "session:1"), [
             "- t/new [done]: second\n  Result: in PR 5",
-            "- u/own goal [in work]: ship",
+            "- u/legacy:alias [in work]: ship",
             "- t/old [in work]: first",
         ]);
     }
