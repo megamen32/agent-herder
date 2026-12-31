@@ -218,7 +218,7 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
             } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !plan.levels.is_empty()) {
                 value["notStarted"] = json!(reason);
             } else if slots.select(plan.route, || route).is_none() {
-                value["notStarted"] = json!("The accounts on this route are at the time mark of their week, at their own number of items, or have nearly used their short window. It begins by itself when the mark moves on; urgent: true begins it now.");
+                value["notStarted"] = json!("The accounts on this route have exhausted their quota, reached their time mark or slot limit, nearly used their short window, or recently refused sign-in. Hand-out tries again when a place becomes available; urgent only skips the time mark.");
             }
         }
     }
@@ -477,7 +477,17 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let task = if decided.task.size.is_some() && decided.task.goal.state.open() {
                     let models = worker_models::file::read(store).0;
                     let (models, limits) = super::worker_limits::cached_for_route(store, models, ctx.now_ms / 1000);
-                    let mut slots = hand_out::Slots::read(&models, limits, store, None, ctx.now_ms).map_err(io)?;
+                    let mut task = task;
+                    let mut slots = match hand_out::Slots::read(&models, limits.clone(), store, jobs, ctx.now_ms) {
+                        Ok(slots) => slots,
+                        Err(_) => {
+                            task["modelChoiceWarning"] = json!("Current account occupancy could not be read.");
+                            hand_out::Slots::read(&models, limits, store, None, ctx.now_ms).map_err(io)?
+                        }
+                    };
+                    if slots.read_refused(jobs, ctx.now_ms).is_err() {
+                        task["modelChoiceWarning"] = json!("Current sign-in refusals could not be read.");
+                    }
                     slots.scores = hand_out::load_scores(store, &models, None);
                     with_models(&Default::default(), task, &models, &topic, &decided.task, &slots)
                 } else { task };
@@ -623,6 +633,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }
                 return Ok(json!({"start": start, "held": held, "letters": letters}));
             }
+            let refusals_unread = slots.read_refused(jobs, ctx.now_ms).is_err();
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();
             let mut tasks = Vec::new();
@@ -639,7 +650,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
+                    let mut value = with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots);
+                    if refusals_unread && value.get("modelChoice").is_some() {
+                        value["modelChoiceWarning"] = json!("Current sign-in refusals could not be read.");
+                    }
+                    value
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| {

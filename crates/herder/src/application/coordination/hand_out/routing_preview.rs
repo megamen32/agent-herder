@@ -1,7 +1,7 @@
 //! Shared inputs for a real hand-out and the read-only settings preview.
 
 use super::{RouteContext, Slots, WorkerModels};
-use crate::adapters::worker_usage::hand_out_rating;
+use crate::adapters::worker_usage::hand_out_rating::{self, Ratings};
 use crate::application::{
     automation_jobs::JobRegistry,
     coordination::{
@@ -14,12 +14,24 @@ use crate::application::{
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
-fn read_ratings(root: &Path, models: &WorkerModels) -> BTreeMap<String, u32> {
+fn read_ratings(root: &Path, models: &WorkerModels) -> Ratings {
     let places = models
         .places
         .iter()
         .filter_map(|(name, place)| Some((name.clone(), place.model.clone()?)));
     hand_out_rating::read(root, &models.coding_rating_overrides, places)
+}
+
+fn scores(ratings: Ratings, bench: Vec<levels::BenchRow>) -> levels::Scores {
+    let efforts = ratings.iter().filter_map(|(name, (_, effort))| {
+        Some((name.clone(), effort.clone()?))
+    }).collect();
+    let mut scores = levels::Scores::from_snapshot(
+        ratings.into_iter().map(|(name, (score, _))| (name, score)).collect(),
+        bench,
+    );
+    scores.efforts = efforts;
+    scores
 }
 
 pub(in crate::application::coordination) fn load_scores(
@@ -33,7 +45,7 @@ pub(in crate::application::coordination) fn load_scores(
     } else {
         model_results_read::quality(store, refresh)
     };
-    levels::Scores::from_snapshot(ratings, bench)
+    scores(ratings, bench)
 }
 
 /// Decisions for each configured size/project before a particular item's kind
@@ -46,7 +58,7 @@ pub fn previews(
 ) -> BTreeMap<String, BTreeMap<Size, levels::Plan>> {
     let models = worker_limits::with_limits(models, &limits, now);
     let mut slots = Slots::new(&models, limits, now);
-    slots.scores = levels::Scores::from_snapshot(
+    slots.scores = scores(
         read_ratings(root, &models),
         model_results_read::cached_quality(root),
     );
@@ -66,7 +78,10 @@ fn by_project(
                     let names = for_item(models, topic, size);
                     (
                         size,
-                        slots.plan(models, topic, size, &names, RouteContext::default()),
+                        slots.plan(models, topic, size, &names, RouteContext {
+                            folder: models.projects.get(topic).and_then(|project| project.folder.as_deref()),
+                            ..RouteContext::default()
+                        }),
                     )
                 })
                 .collect();
@@ -79,6 +94,13 @@ fn by_project(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rating_snapshot_retains_the_local_effort() {
+        let scores = scores([("known".into(), (9000, Some("high".into()))), ("unknown".into(), (7000, None))].into(), vec![]);
+        assert_eq!(scores.base, BTreeMap::from([("known".into(), 9000), ("unknown".into(), 7000)]));
+        assert_eq!(scores.efforts, BTreeMap::from([("known".into(), "high".into())]));
+    }
 
     #[test]
     fn preview_groups_scores_and_explains_the_model_with_more_room() {
@@ -105,8 +127,27 @@ mod tests {
     }
 
     #[test]
-    fn equal_models_use_the_remaining_room_after_another_start() {
+    fn account_metadata_without_quota_does_not_make_a_place_metered() {
         let models = serde_json::from_value(json!({
+            "sizes":{"L":["A","B"]},
+            "places":{"A":{"instance":"oc","model":"a"},"B":{"instance":"oc","model":"b"}}
+        }))
+        .unwrap();
+        let limits = json!({"a":{"accounts":{"metadata-only":{}}},"b":{"remainingPercent":60}});
+        let mut slots = Slots::new(&models, limits, 0);
+        slots.scores = levels::Scores::from_snapshot(
+            [("A".into(), 9_000), ("B".into(), 10_000)].into(),
+            vec![],
+        );
+        let preview = json!(by_project(&models, &slots));
+        assert_eq!(preview[""]["L"]["levels"].as_array().unwrap().len(), 2);
+        assert!(preview[""]["L"]["levels"][0][0]["rating"].is_null());
+        assert_eq!(preview[""]["L"]["winner"]["name"], "A");
+    }
+
+    #[test]
+    fn equal_models_use_the_remaining_room_after_another_start() {
+        let models: WorkerModels = serde_json::from_value(json!({
             "sizes":{"L":["A","B"]},
             "places":{"A":{"instance":"oc","model":"a"},"B":{"instance":"oc","model":"b"}}
         }))
@@ -119,24 +160,26 @@ mod tests {
             })
         };
         let limits = json!({"a":quota("left",60), "b":quota("right",62)});
-        let models = worker_limits::with_limits(models, &limits, 0);
-        let mut slots = Slots::new(&models, limits, 0);
-        slots.scores = levels::Scores::from_snapshot(
-            [("A".into(), 10_000), ("B".into(), 9_000)].into(),
-            vec![],
-        );
-        let pick = |slots: &Slots| {
-            slots.plan(
-                &models,
-                "",
-                Size::L,
-                &for_item(&models, "", Size::L),
-                RouteContext::default(),
-            )
-        };
-        let first = pick(&slots);
-        assert_eq!(first.route[0].model.as_deref(), Some("b"));
-        slots.take(&first.route);
-        assert_eq!(pick(&slots).route[0].model.as_deref(), Some("a"));
+        for by_mark in [true, false] {
+            let models = worker_limits::with_limits(WorkerModels { by_mark, ..models.clone() }, &limits, 0);
+            let mut slots = Slots::new(&models, limits.clone(), 0);
+            slots.scores = levels::Scores::from_snapshot(
+                [("A".into(), 10_000), ("B".into(), 9_000)].into(),
+                vec![],
+            );
+            let pick = |slots: &Slots| {
+                slots.plan(
+                    &models,
+                    "",
+                    Size::L,
+                    &for_item(&models, "", Size::L),
+                    RouteContext::default(),
+                )
+            };
+            let first = pick(&slots);
+            assert_eq!(first.route[0].model.as_deref(), Some("b"));
+            slots.take(&first.route);
+            assert_eq!(pick(&slots).route[0].model.as_deref(), Some("a"), "byMark={by_mark}");
+        }
     }
 }

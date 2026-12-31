@@ -253,13 +253,14 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             planner, urgent: task.urgent, folder: Some(&folder),
         });
         let route = slots.select(plan.route, || in_folder(models, candidates, &folder))?;
-        let by_member = slots.by_member(&route);
-        if full && !by_member { return None; }
-        slots.take(&route);
-        let steps = steps.iter().map(|name| {
+        let steps: Vec<_> = steps.iter().map(|name| {
             let places = worker_models::project_route(models, topic, std::slice::from_ref(name));
-            places.into_iter().filter(|place| route.contains(place)).collect::<Vec<_>>()
+            route.iter().filter(|place| place.members.is_empty() && places.contains(place)).cloned().collect::<Vec<_>>()
         }).filter(|places| !places.is_empty()).collect();
+        let first = steps.first().map_or(route.as_slice(), Vec::as_slice);
+        let by_member = slots.by_member(first);
+        if full && !by_member { return None; }
+        slots.take(first);
         planning |= planner;
         let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
         let router = if !planner && task.kind.is_none() {
@@ -545,6 +546,28 @@ mod tests {
             let steps: Vec<Vec<_>> = steps.into_iter().map(|step| step.into_iter().map(place).collect()).collect();
             assert_eq!(json!(start.steps), json!(steps), "{more}");
         }
+    }
+
+    #[test]
+    fn opening_ladder_step_reserves_its_own_account_not_the_rating_winner() {
+        let models = serde_json::from_value(json!({
+            "sizes":{"S":["Big"]}, "byMark":false, "projects":{"p":{"folder":"/srv/p"}},
+            "accountParallel":{"low":1},
+            "places":{"Low":{"instance":"i","model":"low"},"Big":{"instance":"i","model":"big"}},
+            "ladder":{"measure":true,"models":[["Low"]]}
+        })).unwrap();
+        let mut slots = Slots::new(&models, json!({
+            "low":{"remainingPercent":80,"accounts":{"low":{}}}, "big":{"remainingPercent":80}
+        }), 0);
+        slots.scores = worker_models::levels::Scores::from_snapshot(
+            [("Low".into(), 9_000), ("Big".into(), 10_000)].into(), vec![],
+        );
+        let file = item("a", r#","size":"S""#) + &item("b", r#","size":"S""#);
+        let started = startable(configured, &fold(&file), "p", &models, 2, 0, "r1", &[], &mut slots);
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[0].route[0].model.as_deref(), Some("big"));
+        assert_eq!(started[0].steps[0][0].model.as_deref(), Some("low"));
+        assert!(started[1].steps.is_empty());
     }
 
     #[test]

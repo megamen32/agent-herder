@@ -5,6 +5,11 @@ pub trait WorkflowCompletionReader: Send + Sync {
         manifest::DEFAULT
     }
 
+    /// Locally configured effort for a fresh child, when the adapter knows it.
+    fn configured_effort(&self, _model: &str) -> Option<String> {
+        None
+    }
+
     fn observe(
         &self,
         native_session_id: &str,

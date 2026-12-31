@@ -11,7 +11,8 @@ pub(in crate::application::coordination) struct Slots {
     pub(in crate::application::coordination) scores: levels::Scores,
     left: BTreeMap<String, usize>,
     refused: Vec<Refused>,
-    /// None: the number of items per project decides, not the mark.
+    by_mark: bool,
+    /// Running reservations also affect quota ranking when the mark is not an admission gate.
     pace: Option<Pace>,
     /// Topic and key of the items whose worker has answered: only the checks of the PR are awaited.
     answered: BTreeSet<(String, String)>,
@@ -186,8 +187,11 @@ impl Slots {
             .iter()
             .map(|(id, n)| (id.clone(), n.get()))
             .collect();
-        let pace = models.by_mark.then(|| Pace::new(models, &limits, now));
-        Self { limits, scores: levels::Scores::default(), left, refused: Vec::new(), pace, answered: BTreeSet::new(), now, member_room: 0 }
+        let reservation = limits.as_object().into_iter().flatten().any(|(_, limit)| {
+            limit["remainingPercent"].is_number() && limit["accounts"].is_object()
+        });
+        let pace = (models.by_mark || reservation).then(|| Pace::new(models, &limits, now));
+        Self { limits, scores: levels::Scores::default(), left, refused: Vec::new(), by_mark: models.by_mark, pace, answered: BTreeSet::new(), now, member_room: 0 }
     }
 
     /// Reads which places refused the sign-in lately; `fitting` passes them over.
@@ -300,7 +304,7 @@ impl Slots {
 
     fn by_pace(&self, place: &Place) -> bool {
         let model = place.model.as_deref().unwrap_or(&place.instance);
-        !place.members.is_empty() || self.pace.as_ref()
+        !self.by_mark || !place.members.is_empty() || self.pace.as_ref()
             .is_none_or(|pace| pace.begins(model, keys(&self.limits, Some(model))))
     }
 
@@ -318,7 +322,7 @@ impl Slots {
             levels::status(standing, available, paced)
         };
         let metered = |place: &Place| place.members.is_empty()
-            && place.model.as_deref().is_some_and(|model| self.limits[model].is_object());
+            && place.model.as_deref().is_some_and(|model| self.limits[model]["remainingPercent"].is_number());
         let eligible = |place: &Place| (!context.planner || place.members.is_empty())
             && context.folder.is_none_or(|folder| allowed::refusal(models, &[folder.into()], &place.instance, place.model.as_deref()).is_none());
         levels::plan(models, &self.scores, topic, size, names, eligible, status, metered)

@@ -5,7 +5,7 @@
 
 use super::channel::Size;
 use super::channel_store::ChannelStore;
-use super::model_results::{Dispatch, Said, Sized, attempts, dispatches, table_with_costs};
+use super::model_results::{Dispatch, Outcome, Row, Said, Sized, attempts, dispatches, table_with_costs};
 use super::worker_models::levels::{BenchRow, Quality};
 #[path = "model_result_costs.rs"]
 mod costs;
@@ -151,6 +151,37 @@ fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized
     (asks, sizes, issues)
 }
 
+fn bench_rows(rows: Vec<Row>) -> Vec<BenchRow> {
+    let mut by_effort = BTreeMap::<_, Quality>::new();
+    for row in rows.into_iter().filter(|row| row.outcome != Outcome::Cut) {
+        let quality = by_effort.entry((row.model, row.size, row.effort)).or_default();
+        quality.samples = quality.samples.saturating_add(1);
+        if matches!(row.outcome, Outcome::First | Outcome::Repaired) {
+            quality.finished = quality.finished.saturating_add(1);
+        }
+    }
+    by_effort.into_iter().map(|((model, size, effort), quality)| BenchRow { model, size, effort, quality }).collect()
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    #[test]
+    fn attempts_are_counted_by_effort_and_cut_attempts_are_ignored() {
+        let row = |effort: Option<&str>, outcome| Row {
+            model: "p/m".into(), effort: effort.map(str::to_owned), size: Size::M,
+            outcome, minutes: None, sessions: vec![],
+        };
+        let rows = bench_rows(vec![
+            row(None, Outcome::First), row(Some("high"), Outcome::Repaired),
+            row(Some("high"), Outcome::GivenOn), row(Some("high"), Outcome::Cut),
+        ]);
+        let counts: Vec<_> = rows.iter().map(|row| (row.effort.as_deref(), row.quality.samples, row.quality.finished)).collect();
+        assert_eq!(counts, [(None, 1, 1), (Some("high"), 2, 1)]);
+    }
+}
+
 const QUALITY_FILE: &str = "model-results-quality.json";
 
 pub(super) fn cached_quality(root: &Path) -> Vec<BenchRow> {
@@ -168,12 +199,7 @@ pub(super) fn quality(store: &ChannelStore, jobs: Option<&JobRegistry>) -> Vec<B
     let Ok(lock) = lock else { return cached_quality(root); };
     if lock.try_lock().is_err() || fresh(&file, 3600) { return cached_quality(root); }
     let (asks, sizes, _) = inputs(store, jobs);
-    let rows = attempts(&asks, &sizes);
-    let summary: Vec<_> = table_with_costs(&rows, |_, _| None).cells.into_iter().map(|cell| BenchRow {
-        model: cell.model,
-        size: cell.size,
-        quality: Quality { samples: cell.given - cell.cut, finished: cell.first + cell.repaired },
-    }).collect();
+    let summary = bench_rows(attempts(&asks, &sizes));
     save(&file, &json!(summary));
     summary
 }

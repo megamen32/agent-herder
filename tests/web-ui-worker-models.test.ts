@@ -65,6 +65,23 @@ test("the project can turn equality off; the page explains the server's chosen p
   expect(change.mock.calls[0][0].projects.app.equalPercent).toBe(0);
 });
 
+test("invalid equality tolerances restore the saved values on blur", () => {
+  const change = vi.fn();
+  const saved = { ...models, equalPercent: 14, projects: { app: { ...models.projects.app, equalPercent: 0 } } };
+  const editor = Editor({ models: saved, change, limits: {} });
+  for (const [label, invalid, expected] of [
+    ["Общий допуск равенства моделей", "101", "14"],
+    ["Допуск равенства моделей: app", "10.5", "0"],
+  ]) {
+    const input = find(editor, label);
+    const target = { value: invalid, valueAsNumber: Number(invalid), validity: { valid: false } };
+    input.onChange({ target });
+    input.onBlur({ target });
+    expect(target.value).toBe(expected);
+  }
+  expect(change).not.toHaveBeenCalled();
+});
+
 test("pointer drag, arrows, global switch and inherited project list", () => {
   const change = vi.fn();
   const cards = Cards({ models, change, limits: {}, project: "app" });
