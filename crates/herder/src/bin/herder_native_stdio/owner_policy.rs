@@ -84,10 +84,21 @@ impl OwnerPolicy {
                         // The panel reads attachment flags from
                         // capabilities.controlCapabilities; the rest of the
                         // blob (methods, delivery modes) stays behind.
-                        if let Some(control) =
-                            capabilities.get("controlCapabilities").filter(|flags| flags.is_object())
-                        {
-                            row["capabilities"] = json!({"controlCapabilities": control});
+                        let browser_features = capabilities
+                            .get("browserFeatures")
+                            .filter(|flags| flags.is_object());
+                        let control = capabilities
+                            .get("controlCapabilities")
+                            .filter(|flags| flags.is_object());
+                        if browser_features.is_some() || control.is_some() {
+                            let mut projected = serde_json::Map::new();
+                            if let Some(flags) = browser_features {
+                                projected.insert("browserFeatures".into(), flags.clone());
+                            }
+                            if let Some(flags) = control {
+                                projected.insert("controlCapabilities".into(), flags.clone());
+                            }
+                            row["capabilities"] = serde_json::Value::Object(projected);
                         }
                     }
                     if let Some(runner) = runner {
