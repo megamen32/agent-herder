@@ -1,5 +1,5 @@
 use super::super::model_fallback::with_warnings;
-use crate::application::scoped_stop::{GateError, create_recovery::RecoveredCreate};
+use crate::application::scoped_stop::{GateError, create_recovery::{RecoveredCreate, recorded_reason}};
 use crate::error::Diagnostic;
 use rmcp::model::CallToolResult;
 use serde_json::json;
@@ -19,9 +19,11 @@ pub(super) fn named_create_recovery_response(
                 warnings,
             ),
         ),
-        Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => CallToolResult::structured_error(
-            json!({"code":"create_not_sent","effect":"none"}),
-        ),
+        Ok(Ok(RecoveredCreate::DefinitelyNotSent { diagnostic, .. })) => {
+            let mut body = json!({"code":"create_not_sent","effect":"none"});
+            if let Some(reason) = recorded_reason(diagnostic.as_deref()) { body["message"] = json!(reason); }
+            CallToolResult::structured_error(body)
+        }
         Ok(Err(GateError::IdempotencyConflict)) => CallToolResult::structured_error(
             json!({"code":"idempotency_conflict","effect":"none"}),
         ),

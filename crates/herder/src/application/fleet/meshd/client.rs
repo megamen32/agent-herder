@@ -86,7 +86,7 @@ impl MeshdClient {
                 heard = std::time::Instant::now();
             }
             let failed = Failed { why, took: asked.elapsed(), elapsed: started.elapsed(), silence: heard.elapsed() };
-            if !long_call::ask_again(tool, failed) {
+            if !long_call::ask_again(tool, arguments, failed) {
                 return reply;
             }
             tokio::time::sleep(long_call::PAUSE).await;
