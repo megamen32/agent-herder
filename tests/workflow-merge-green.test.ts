@@ -129,10 +129,12 @@ test("a finished PR is merged at the judged head without a model, PRs above it m
   expect(sets).toEqual([]);
 });
 
-test("the owner scan joins owner qualifiers with OR", async () => {
+// Live 30.12: with `(user:a OR user:b)` the ISSUE search answers 0 pull requests and nothing was ever merged.
+// Several `user:` qualifiers side by side already mean either of them.
+test("the owner scan names both owners side by side, with no boolean operator", async () => {
   const { searchScripts } = world([pull]);
   await main();
-  expect(searchScripts.some(script => script.includes("(user:megamen32 OR user:bezrabot)"))).toBe(true);
+  expect(searchScripts.some(script => script.includes('search(query:"is:pr is:open user:megamen32 user:bezrabot archived:false"'))).toBe(true);
 });
 
 test("a green PR in the second owner repository is merged the same way", async () => {
@@ -165,7 +167,7 @@ test("day-old checks run again on the present base before the merge", async () =
 
 test.each([
   ["the same folder", ["crates/a/x.ts"], ["crates/a/list.txt"], false], ["other folders", ["crates/a/x.ts"], ["crates/b/y.ts"], true],
-  ["only texts", ["docs/a.md", "WISHES.md"], ["docs/b.md", "WISHES.md"], true], ["nothing new", ["a/x.ts"], [], true],
+  ["only texts", ["docs/a.md", "AGENTS.md"], ["docs/b.md", "AGENTS.md"], true], ["nothing new", ["a/x.ts"], [], true],
 ] as [string, string[], string[], boolean][])("main changed %s: apart", (_, ours, theirs, is) => expect(apart(ours, theirs)).toBe(is));
 
 test("green apart, red together: main changed the same folder, so the checks run once more on top of it", async () => {
@@ -221,6 +223,7 @@ test("a cheap worker only proposes to close, the stronger look is asked once", a
   await main();
   await main();
   expect(sets).toMatchObject([{ topic: "pr-second-look", id: "close-pr-app-9", size: "S", text: expect.stringContaining("main has it since abc") }]);
+  expect(sets[0].text).toContain('goal_list with {"topic":"app"}');
   expect(calls).toEqual([]);
 });
 

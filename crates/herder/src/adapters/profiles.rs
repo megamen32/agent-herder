@@ -31,6 +31,15 @@ pub struct LeaseWriter {
     pub methods: &'static [&'static str],
 }
 
+/// Which unattended read, if any, can refresh an archive without using a browser tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveRead {
+    #[default]
+    History,
+    CapturedTurn,
+    IndexedOnly,
+}
+
 #[derive(Default)]
 pub struct AdapterProfile {
     pub session_keys: bool,
@@ -43,6 +52,7 @@ pub struct AdapterProfile {
     pub enroll: bool,
     pub callback_inputs: bool,
     pub observe_messages: bool,
+    pub archive_read: ArchiveRead,
     /// Native message limit counts the visible normalized tail, not raw rows.
     pub native_message_tail: bool,
     pub cached_status: bool,
@@ -136,6 +146,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             tool_loop: true,
             registration: true,
             browser: true,
+            archive_read: ArchiveRead::IndexedOnly,
             ..P::default()
         },
         ENROLL_OWNER | "zai" => P {
@@ -146,6 +157,11 @@ pub fn profile(name: &str) -> AdapterProfile {
             enroll: name == ENROLL_OWNER,
             callback_inputs: name == ENROLL_OWNER,
             observe_messages: name == ENROLL_OWNER,
+            archive_read: if name == ENROLL_OWNER {
+                ArchiveRead::CapturedTurn
+            } else {
+                ArchiveRead::IndexedOnly
+            },
             native_message_tail: name == ENROLL_OWNER,
             cached_status: name == ENROLL_OWNER,
             indexed_search: name == ENROLL_OWNER,
@@ -155,6 +171,7 @@ pub fn profile(name: &str) -> AdapterProfile {
         },
         "browser-chat" => P {
             reference: true,
+            archive_read: ArchiveRead::IndexedOnly,
             ..P::default()
         },
         "qoder" => P {
