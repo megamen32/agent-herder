@@ -181,14 +181,16 @@ export default async function main() {
     [metrics.cpuPercent, metrics.rssKiB, metrics.uptimeSec] = values;
   });
   const runs = async (args: any) => parsed(await herder('workflow_runs',{instance_ref:owner,...args})).runs;
+  const memory = (await runs({name:'memory-tidy-daily',state:'completed',limit:1}).catch(() => []))[0]?.result?.projects ?? {};
   await probe('runs', 'herder workflow_runs', async (faults) => {
     const recent: any[] = [];
     for (const state of ['failed','running','queued']) {
       const updated_until_ms = state === 'failed' ? undefined : time-3600000;
       recent.push(...await runs({state,limit:500,view:'summary',updated_since_ms:since,updated_until_ms}));
     }
-    const failed = recent.filter(r => r.state === 'failed');
-    const stuck = recent.filter(r => r.state === 'running' || r.state === 'queued');
+    const monitored = recent.filter((r:any) => (r.metadata?.workflow_name ?? r.metadata?.workflow) !== 'memory-tidy-daily');
+    const failed = monitored.filter((r:any) => r.state === 'failed');
+    const stuck = monitored.filter((r:any) => ['running','queued'].includes(r.state) && r.updated_at_ms <= time-3600000);
     metrics.failed = failed.length;
     metrics.stuck = stuck.length;
     const saved = new Set<string>(parsed(await herder('workflow_list',{instance_ref:owner},{select:{workflows:[{name:true}]}})).workflows.map((w:any) => w.name));
