@@ -588,6 +588,43 @@ mod tests {
     }
 
     #[test]
+    fn question_answer_and_report_receipts_are_honest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let call = |name, args| {
+            mailbox::call(&store, name, args, &Context::now("test".into()).unwrap()).unwrap()
+        };
+        for me in ["writer", "reader"] {
+            call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+        }
+
+        let question = call(
+            "mailbox_post",
+            json!({"topic":"t","me":"writer","to":["reader"],"tag":"question","text":"which port?"}),
+        );
+        assert_eq!(question["wakes"], json!(["reader"]));
+        assert_eq!(question["wakeStatus"], "requested");
+        assert!(question["wakesMeaning"].as_str().unwrap().contains("not confirmed"));
+
+        let answer = call(
+            "mailbox_post",
+            json!({"topic":"t","me":"reader","to":["writer"],"tag":"report","replyTo":1,"text":"8080"}),
+        );
+        assert_eq!(answer["wakes"], json!(["writer"]));
+        assert_eq!(answer["wakeStatus"], "requested");
+        assert!(answer["wakesMeaning"].as_str().unwrap().contains("not confirmed"));
+
+        let report = call(
+            "mailbox_post",
+            json!({"topic":"t","me":"writer","to":["reader"],"tag":"report","text":"rolled out"}),
+        );
+        // The post response reports the matching address, not a delivery claim;
+        // the waker later filters report-only mail without starting a turn.
+        assert_eq!(report["wakes"], json!(["reader"]));
+        assert_eq!(report["wakeStatus"], "requested");
+    }
+
+    #[test]
     fn wake_diagnostic_marks_retry_decision() {
         assert!(will_retry(&Step::Retry(Pending { failures: 1, retry_at_ms: 10 })));
         assert!(!will_retry(&Step::Record(Some("adapter_refused".into()))));
