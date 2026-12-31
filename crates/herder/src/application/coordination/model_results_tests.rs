@@ -10,6 +10,7 @@ fn ask(run: &str, item: &str, model: &str, at: u64, said: Said) -> Dispatch {
         topic: "p".into(),
         item: item.into(),
         model: model.into(),
+        actual_model: None,
         at_ms: at * MIN,
         answered_ms: (said != Said::Waiting).then_some((at + 10) * MIN),
         session: Some(format!("{run}-{item}-{at}")),

@@ -24,6 +24,8 @@ use super::offers::missing_context;
 use super::worker_models::{self, WorkerModels};
 #[cfg(unix)]
 use super::{hand_out, hand_out_member, lessons};
+#[cfg(unix)]
+use super::refusal::{self, Refusal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -348,17 +350,12 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harness
 }
 
 #[cfg(unix)]
-fn decode<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, Code> {
-    serde_json::from_value(args).map_err(|_| "invalid_arguments")
-}
-
-#[cfg(unix)]
 pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
-    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
     let io = |_| "coordination_unavailable";
     match name {
         "goal_set" => {
-            let args: SetArgs = decode(args)?;
+            let args: SetArgs = refusal::arguments(args)?;
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?
                 .ok_or("topic_or_cwd_required")?;
             let path = store.topic_path(&topic).ok_or("invalid_topic")?;
@@ -474,7 +471,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }));
             }
             if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
-                return Err("id_required");
+                return Err("id_required".into());
             }
             let (goal, changed) = store
                 .transact(&path, |channel| match decide_goal(channel, line.clone()) {
@@ -491,12 +488,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             Ok(json!({"goal": goal_json(&topic, &goal), "changed": changed, "file": path}))
         }
         "goal_list" => {
-            let args: ListArgs = decode(args)?;
+            let args: ListArgs = refusal::arguments(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
                 return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
-                    .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()));
+                    .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()))
+                    .map_err(Refusal::from);
             }
             let folders = hand_out::Folders::default();
             let topics = match &picked {
@@ -559,7 +557,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     let channel = match store.read(&path) {
                         Ok(channel) => channel,
                         Err(_) if picked.is_none() => continue,
-                        Err(error) => return Err(io(error)),
+                        Err(error) => return Err(io(error).into()),
                     };
                     held.extend(hand_out::held(&channel, topic));
                     if parallel == 0 { continue; }
@@ -600,7 +598,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             }
             Ok(list)
         }
-        _ => Err("unsupported"),
+        _ => Err("unsupported".into()),
     }
 }
 

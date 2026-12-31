@@ -1,8 +1,9 @@
-//! PR waits ride the text-run tick and ledger. Only the bounded read of the existing PR watcher runs in the background.
+//! PR waits ride the text-run tick and ledger. Only the bounded read of the PR head, on the host of the chat, runs in
+//! the background.
 
 use super::*;
-use crate::application::text_commands::checks::{self, Wait};
-use crate::workflows::autopilot::read_pull_head;
+use crate::application::text_commands::{ask::Target, checks::{self, Decision, Wait}};
+use crate::adapters::chatgpt::text_run;
 
 pub(super) type Read = (String, tokio::task::JoinHandle<Result<Value, String>>);
 
@@ -22,11 +23,12 @@ impl Sessions {
         };
 
         let now = now_s();
-        let reply = if now >= wait.deadline_s {
+        let mut reading: Option<Result<Value, String>> = None;
+        if now >= wait.deadline_s {
             if let Some((_, job)) = run.check_job.take() {
                 job.abort();
             }
-            Err(String::new()) // The deadline alone decides.
+            // The deadline alone decides.
         } else if let Some((key, job)) = run.check_job.take()
             && key == wait.key
         {
@@ -35,12 +37,13 @@ impl Sessions {
                 self.look_later(remote, LOOK);
                 return true;
             }
-            job.await.unwrap_or_else(|error| Err(error.to_string()))
+            reading = Some(job.await.unwrap_or_else(|error| Err(error.to_string())));
         } else if wait.delay(now) == 0 {
-            let (url, gh) = (wait.url.clone(), text_run::settings().gh);
+            let target = checks::read_target(wait, ledger.asks.get(remote).map(|ask| &ask.target));
+            let (settings, url) = (text_run::settings(), wait.url.clone());
             run.check_job = Some((
                 wait.key.clone(),
-                tokio::spawn(async move { read_pull_head(&url, &gh).await }),
+                tokio::spawn(async move { text_run::read_checks(&settings, &target, &url).await }),
             ));
             self.look_later(remote, LOOK);
             return true;
@@ -49,7 +52,11 @@ impl Sessions {
         };
 
         let now = now_s();
-        let decision = checks::decide(wait, now, reply.as_ref().map_err(String::as_str));
+        let decision = checks::decide(wait, now, reading.as_ref().map(|read| read.as_ref().map_err(String::as_str)));
+        if let Decision::Unreadable(error) = &decision {
+            crate::adapters::chatgpt::diag_emit(&format!(
+                "text commands: chat {remote}: herder cannot read the checks of {}: {error}", wait.url));
+        }
         if let Some(message) = checks::message(wait, decision) {
             ledger
                 .blocks
@@ -82,6 +89,7 @@ impl Sessions {
         session: &str,
         answer: &str,
         url: String,
+        target: Target,
     ) {
         let key = format!("checks:{answer}");
         match book::action(ledger.blocks.get(&key)) {
@@ -99,7 +107,7 @@ impl Sessions {
                 }
                 ledger
                     .checks
-                    .insert(remote.to_owned(), Wait::new(key, url, now));
+                    .insert(remote.to_owned(), Wait::new(key, url, target, now));
                 save_working(path, &ledger);
                 self.look_later(remote, LOOK);
             }

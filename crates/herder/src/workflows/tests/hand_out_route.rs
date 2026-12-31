@@ -203,6 +203,7 @@ fn a_fixture_of_exports_lists_a_repeated_fault_with_its_sources() {
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-one-dot-1"));
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-two-dot-1"));
                     Ok(json!({"exports": [
+                        {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty", "result left empty"]},
                         {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty"]},
                         {"id": "dot-actions-plan-two-dot-1", "faults": ["result left empty", "pr named late"]},
                     ]}))
@@ -382,4 +383,54 @@ fn an_item_put_off_gets_its_time_in_the_real_sandbox() {
         }
         assert_eq!(put_off.as_deref(), Some(due), "{answer}");
     }
+}
+
+#[tokio::test]
+async fn the_recorded_opencode_switch_keeps_the_answer_and_offers_the_next_place() {
+    struct OpenCodeReplay(OpenCodeAnswerModel);
+    impl WorkflowCompletionReader for OpenCodeReplay {
+        fn completion(&self, native: &str, _: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {
+            Ok(Some(WorkflowCompletion { message_id: format!("{native}-answer"), text: native.into() }))
+        }
+
+        fn observe(&self, native: &str, _: Option<&str>, last: Option<&str>) -> AskObservation {
+            AskObservation {
+                opencode_answer_model: (native == "native-0").then(|| OpenCodeAnswerModel {
+                    model: self.0.model.clone(), completed_ms: self.0.completed_ms,
+                }),
+                terminal_turn: true,
+                outcome: self.completion(native, last),
+                ..AskObservation::default()
+            }
+        }
+    }
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/opencode-runner/model-switched.json"
+    )).unwrap();
+    let native = &fixture["data"][2];
+    let actual = format!("{}/{}", native["model"]["providerID"].as_str().unwrap(), native["model"]["id"].as_str().unwrap());
+    let requested = "opencode/deepseek-v4.1-flash-free";
+    let child = Arc::new(RetryingChild::default());
+    let directory = tempfile::tempdir().unwrap();
+    let application = retry_host(directory.path(), &child, Arc::new(OpenCodeReplay(OpenCodeAnswerModel {
+        model: actual.clone(), completed_ms: native["time"]["completed"].as_u64().unwrap(),
+    })));
+    let route = format!("[{{model:'{requested}',retries:2}},{{model:'next-place'}}]");
+    let source = format!("async function main() {{
+        const first = await ask('first item', {{route:{route}}});
+        const next = await ask('next item', {{route:{route}}});
+        return [first,next];
+    }}");
+    let run = application.start_run("opencode-switch".into(), source, Value::Null).unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    assert_eq!(done.result, Some(json!(["native-0","native-1"])), "{:?}", done.error);
+    assert_eq!(run_view::run_view(&done)["model_answers"], json!([
+        {"ask":"0:agent.ask","requested_model":requested,"actual_model":actual}
+    ]));
+    let events = child.0.lock().unwrap();
+    let created: Vec<_> = events.iter().filter(|event| event["op"] == "create")
+        .map(|event| event["model"].as_str().unwrap()).collect();
+    assert_eq!(created, [requested, "next-place"]);
+    assert_eq!(events.iter().filter(|event| event["op"] == "deliver").count(), 2);
 }
