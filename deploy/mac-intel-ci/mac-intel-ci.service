@@ -1,9 +1,0 @@
-[Unit]
-Description=Offer the private Intel Mac to same-repository CI
-After=network-online.target
-
-[Service]
-Type=oneshot
-EnvironmentFile=%h/.config/mac-intel-ci/broker.env
-ExecStart=/usr/bin/python3 %h/.local/lib/mac-intel-ci/watch.py
-TimeoutStartSec=90

@@ -1,182 +1,84 @@
 #!/usr/bin/env python3
-# Broker for macOS CI. Run one instance; credentials stay on this server.
+"""Keeps the repository variable MAC_INTEL_RUNNER in step with our Intel Mac runner.
+
+Runs every two minutes on server-100 as a systemd user timer (watch.timer), with the gh login of the owner:
+the variable names the Mac while it is online and less than three Intel jobs wait for it; absent, GitHub's
+machines take them as before. A job that was already waiting for the Mac when it went away is cancelled and
+the run started again, once, so that it goes to GitHub too. deploy/mac-intel-ci/README.md
+"""
 from datetime import datetime, timezone
 import json
-import os
-import re
 import subprocess
+import time
 
-PUBLIC = "megamen32/agent-herder"
-PRIVATE = "megamen32/agent-herder-intel-ci"
+REPOSITORY = "megamen32/agent-herder"
 VARIABLE = "MAC_INTEL_RUNNER"
-LABEL = "herder-private-intel"
-REQUEST = re.compile(r"Intel request ([0-9]+) ([0-9a-f]{40}) (true|false) (true|false)")
-KEY = re.compile(r"mac-intel/[0-9]+/[0-9]+")
-QUEUE_SECONDS = 120
-DISPATCH_SECONDS = 60
-SENT = "Intel dispatch requested"
-RUNNING = "Intel running"
-PASSED = "Intel passed"
-FAILED = "Intel failed"
-FALLBACK = "Use GitHub"
+LABELS = '["self-hosted","macOS","X64","mac-intel"]'
+RUNNER = "mac-intel"
+WORKFLOW = "macos.yml"
+MAX_WAITING = 2
+STUCK_MINUTES = 10
 
 
-def candidate(run, job, pr, repo_id, now):
-    # A name from PR YAML is not proof; resolve both repositories and merge SHA.
-    match = REQUEST.fullmatch(job["name"])
-    if not match or job["status"] != "in_progress" or run["event"] != "pull_request":
-        return None
-    number, source, herder, watch = match.groups()
-    if not job["started_at"] or not 0 <= age(now, job["started_at"]) <= DISPATCH_SECONDS:
-        return None
-    if not (
-        pr["number"] == int(number)
-        and pr["state"] == "open"
-        and (pr.get("head", {}).get("repo") or {}).get("id") == repo_id
-        and (pr.get("base", {}).get("repo") or {}).get("id") == repo_id
-        and (run.get("head_repository") or {}).get("id") == repo_id
-        and pr["head"]["sha"] == run["head_sha"]
-        and pr["merge_commit_sha"] == source
-    ):
-        return None
-    return {"key": f"mac-intel/{run['id']}/{run['run_attempt']}",
-            "source": source, "herder": herder == "true", "watch": watch == "true"}
+def decide(status, waiting):
+    """Pure: name our runner while it is online or busy and at most MAX_WAITING jobs wait for it."""
+    return status in ("online", "busy") and waiting <= MAX_WAITING
 
 
-def age(now, timestamp):
-    return (now - datetime.fromisoformat(timestamp.replace("Z", "+00:00"))).total_seconds()
+def stuck(runs_with_jobs, now, status):
+    """Pure: runs to start again: their Intel job has waited for our absent runner longer than STUCK_MINUTES,
+    and they were not started again yet. runs_with_jobs: (run, [jobs]) of the queued runs of the workflow."""
+    if status in ("online", "busy"):
+        return []
+    found = []
+    for run, jobs in runs_with_jobs:
+        for job in jobs:
+            waited = minutes(now, job["created_at"])
+            if (job["status"] == "queued" and "self-hosted" in job["labels"]
+                    and waited > STUCK_MINUTES and run["run_attempt"] == 1):
+                found.append(run["id"])
+                break
+    return found
 
 
-def offer(runners, active):
-    return not active and any(
-        runner["status"] == "online" and not runner["busy"]
-        and LABEL in {label["name"] for label in runner["labels"]}
-        for runner in runners
-    )
+def minutes(now, timestamp):
+    return (now - datetime.fromisoformat(timestamp.replace("Z", "+00:00"))).total_seconds() / 60
 
 
-def progress(run, jobs, now):
-    if run["status"] == "completed":
-        if run["conclusion"] == "success":
-            return PASSED
-        if run["conclusion"] == "failure":
-            return FAILED
-        return FALLBACK
-    if any(job["status"] == "in_progress" for job in jobs):
-        return RUNNING
-    if age(now, run["created_at"]) > QUEUE_SECONDS:
-        return FALLBACK
-    return SENT
+def api(path):
+    return json.loads(subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60, check=True).stdout)
 
 
-def api(repo, path="", *, method="GET", data=None):
-    target = f"repos/{repo}" + (f"/{path}" if path else "")
-    cmd = ["gh", "api", "--method", method, target]
-    if data is not None:
-        cmd += ["--input", "-"]
-    credential = "GH_TOKEN_PRIVATE" if repo == PRIVATE else "GH_TOKEN_PUBLIC"
-    env = {**os.environ, "GH_TOKEN": os.environ[credential]}
-    response = subprocess.run(cmd, env=env, input=json.dumps(data) if data is not None else None,
-                              capture_output=True, text=True, timeout=15, check=False)
-    if response.returncode:
-        raise RuntimeError(f"GitHub API {method} {target} failed (gh exit {response.returncode})")
-    return json.loads(response.stdout) if response.stdout else None
-
-
-def pages(repo, path, field):
-    page = 1
-    while True:
-        sep = "&" if "?" in path else "?"
-        rows = api(repo, f"{path}{sep}per_page=100&page={page}")
-        rows = rows[field] if field else rows
-        yield from rows
-        if len(rows) < 100:
-            return
-        page += 1
-
-
-def set_offer(enabled):
-    exists = any(row["name"] == VARIABLE for row in pages(PUBLIC, "actions/variables", "variables"))
-    if enabled and not exists:
-        api(PUBLIC, "actions/variables", method="POST", data={"name": VARIABLE, "value": "1"})
-    if not enabled and exists:
-        api(PUBLIC, f"actions/variables/{VARIABLE}", method="DELETE")
-
-
-def existing(head, key):
-    return next((row["description"] for row in pages(PUBLIC, f"commits/{head}/statuses", None)
-                 if row["context"] == key), None)
-
-
-def publish(head, key, description, url=None):
-    data = {"context": key, "state": "success", "description": description}
-    if url:
-        data["target_url"] = url
-    api(PUBLIC, f"statuses/{head}", method="POST", data=data)
-
-
-def tick(now):
-    if not api(PRIVATE)["private"]:
-        raise RuntimeError("Intel execution repository must be private")
-    active = False
-    # Reconcile recent runs even when the runner is offline. The previous hour
-    # of completed attempts is enough for the final poll after job completion.
-    for run in api(PRIVATE, "actions/workflows/intel.yml/runs?event=workflow_dispatch&per_page=100")["workflow_runs"]:
-        if run["status"] != "completed":
-            active = True
-        if run["status"] == "completed" and age(now, run["updated_at"]) > 3600:
-            continue
-        key = run["display_title"]
-        if not KEY.fullmatch(key):
-            continue
-        _, public_id, attempt = key.split("/")
-        parent = api(PUBLIC, f"actions/runs/{public_id}")
-        head = parent["head_sha"]
-        status = existing(head, key)
-        if status not in (SENT, RUNNING, FALLBACK):
-            continue
-        parent_waiting = parent["status"] == "in_progress" and parent["run_attempt"] == int(attempt)
-        if not parent_waiting and run["status"] == "completed":
-            continue
-        jobs = list(pages(PRIVATE, f"actions/runs/{run['id']}/jobs", "jobs"))
-        state = progress(run, jobs, now) if parent_waiting and status != FALLBACK else FALLBACK
-        if state != status:
-            publish(head, key, state, run["html_url"])
-        if state == FALLBACK and run["status"] != "completed":
-            api(PRIVATE, f"actions/runs/{run['id']}/cancel", method="POST")
-
-    capacity = offer(pages(PRIVATE, "actions/runners", "runners"), active)
-    set_offer(capacity)
-    if not capacity:
-        return
-    for run in pages(PUBLIC, "actions/workflows/macos.yml/runs?event=pull_request&status=in_progress",
-                     "workflow_runs"):
-        if (run.get("head_repository") or {}).get("id") != run["repository"]["id"]:
-            continue
-        for job in pages(PUBLIC, f"actions/runs/{run['id']}/jobs", "jobs"):
-            match = REQUEST.fullmatch(job["name"])
-            if not match or job["status"] != "in_progress":
-                continue
-            pr = api(PUBLIC, f"pulls/{match[1]}")
-            inputs = candidate(run, job, pr, run["repository"]["id"], now)
-            if not inputs or existing(run["head_sha"], inputs["key"]):
-                continue
-            # Durable intent first: an ambiguous dispatch is never sent twice.
-            # The next tick reads private runs; no receipt by 180s falls back.
-            publish(run["head_sha"], inputs["key"], SENT)
-            set_offer(False)
-            api(PRIVATE, "actions/workflows/intel.yml/dispatches", method="POST",
-                data={"ref": "main", "inputs": inputs})
-            return
+def waiting_runs(now):
+    """The queued runs of the Mac checks with their jobs; nothing older than two hours is looked at."""
+    runs = api(f"repos/{REPOSITORY}/actions/workflows/{WORKFLOW}/runs?status=queued&per_page=50")["workflow_runs"]
+    return [(run, api(f"repos/{REPOSITORY}/actions/runs/{run['id']}/jobs?per_page=50")["jobs"])
+            for run in runs if minutes(now, run["created_at"]) < 120]
 
 
 def main():
-    try:
-        tick(datetime.now(timezone.utc))
-    except (RuntimeError, subprocess.TimeoutExpired) as error:
-        # If GitHub itself is unreachable the public job has a bounded fallback.
-        set_offer(False)
-        raise SystemExit(str(error)) from None
+    now = datetime.now(timezone.utc)
+    status = next((runner["status"] for runner in api(f"repos/{REPOSITORY}/actions/runners")["runners"]
+                   if runner["name"] == RUNNER), None)
+    runs = waiting_runs(now)
+    waiting = sum(job["status"] == "queued" and "self-hosted" in job["labels"] for _, jobs in runs for job in jobs)
+    named = any(variable["name"] == VARIABLE for variable in api(f"repos/{REPOSITORY}/actions/variables")["variables"])
+    print(f"runner {status or 'absent'}, waiting {waiting}, variable {'set' if named else 'absent'}")
+    if decide(status, waiting) and not named:
+        subprocess.run(["gh", "variable", "set", VARIABLE, "--repo", REPOSITORY, "--body", LABELS], check=True, timeout=60)
+        print("variable set: the Intel jobs go to the Mac")
+    if not decide(status, waiting) and named:
+        subprocess.run(["gh", "variable", "delete", VARIABLE, "--repo", REPOSITORY], check=True, timeout=60)
+        print("variable deleted: the Intel jobs go to GitHub")
+    for run_id in stuck(runs, now, status):
+        subprocess.run(["gh", "run", "cancel", str(run_id), "--repo", REPOSITORY], check=False, timeout=60)
+        # GitHub ends a cancelled run within seconds; its own API refuses to start a run again before that.
+        for _ in range(10):
+            time.sleep(3)
+            if api(f"repos/{REPOSITORY}/actions/runs/{run_id}")["status"] == "completed":
+                break
+        subprocess.run(["gh", "run", "rerun", str(run_id), "--repo", REPOSITORY], check=True, timeout=60)
+        print(f"run {run_id} cancelled and started again on GitHub's machines")
 
 
 if __name__ == "__main__":

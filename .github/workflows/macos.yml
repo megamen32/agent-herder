@@ -58,6 +58,11 @@ jobs:
     uses: ./.github/workflows/routing.yml
     with:
       os: ${{ matrix.os }}
+      # The Intel leg goes to our own Intel Mac while the repository variable MAC_INTEL_RUNNER names it
+      # (deploy/mac-intel-ci/README.md). What stays with GitHub: the arm64 leg, since an arm64 binary does not run
+      # on that Mac and the package script refuses a non-native target; and every pull request from a fork.
+      # Neither leg gates the Linux rollout.
+      runner: ${{ matrix.target == 'x86_64-apple-darwin' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MAC_INTEL_RUNNER || '' }}
       macos_target: ${{ matrix.target }}
       macos_archive: ${{ needs.select.outputs.archive == 'true' }}
       native_herder: ${{ needs.select.outputs.herder == 'true' }}
