@@ -481,13 +481,26 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     slots.scores = hand_out::load_scores(store, &models, None);
                     with_models(&Default::default(), task, &models, &topic, &decided.task, &slots)
                 } else { task };
-                let hint = follow_hint(&decided.task).filter(|_| follows);
+                let hint = follow_hint(&decided.task).filter(|_| follows)
+                    .or(plan)
+                    .or_else(|| owner_hint(&decided.task))
+                    .or_else(|| missing_context(&decided.task).map(Into::into));
+                let hint = match decided.task.due.as_deref().filter(|_| decided.defaulted_due) {
+                    Some(due) => {
+                        let date_hint = format!("Herder set the review date to {due} (one week ahead). Pass `due` to choose another date (YYYY-MM-DD or RFC 3339).");
+                        Some(match hint {
+                            Some(hint) => format!("{date_hint}\n{hint}"),
+                            None => date_hint,
+                        })
+                    }
+                    None => hint,
+                };
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({
                     "task": task,
                     "told": decided.told,
                     "wake": wake,
-                    "hint": hint.or(plan).or_else(|| owner_hint(&decided.task)).or_else(|| missing_context(&decided.task).map(Into::into)),
+                    "hint": hint,
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
