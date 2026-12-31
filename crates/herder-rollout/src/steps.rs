@@ -40,9 +40,35 @@ pub fn running(place: &Place) -> Res<String> {
 }
 
 pub fn target(sha: Option<&str>) -> Res<plan::Build> {
-    let filter = sha.map_or("branch=main&status=success".to_owned(), |s| format!("head_sha={s}"));
-    let path = format!("actions/workflows/fleet-session.yml/runs?per_page=30&{filter}");
-    plan::green_build(&edge::github(&path)?, sha)
+    let filter = sha.map_or("branch=main&event=push".to_owned(), |s| format!("head_sha={s}"));
+    const PER_PAGE: usize = 30;
+    let mut newest = None;
+    for page in 1.. {
+        let path = format!("actions/workflows/fleet-session.yml/runs?per_page={PER_PAGE}&{filter}&page={page}");
+        let runs = edge::github(&path)?;
+        for candidate in plan::candidates(&runs, sha) {
+            let ready = if candidate.main_push {
+                plan::green_build(&edge::github_jobs(candidate.build.run)?)
+            } else {
+                candidate.state == "success"
+            };
+            if ready {
+                return Ok(candidate.build);
+            }
+            if newest.is_none() {
+                newest = Some((candidate.build.run, candidate.state.to_owned()));
+            }
+        }
+        let count = runs["workflow_runs"].as_array().ok_or("GitHub response did not contain workflow runs")?.len();
+        if count < PER_PAGE {
+            break;
+        }
+    }
+    Err(match (sha, newest) {
+        (None, _) => "no green Linux CI run of main found".to_owned(),
+        (Some(s), None) => format!("CI has no run of {s}: start fleet-session.yml on a branch build-{s} (docs/dev-release.md)"),
+        (Some(s), Some((run, state))) => format!("CI run {run} of {s} is {state}, not green for Linux: nothing installed"),
+    })
 }
 
 pub fn prepare(place: &Place, build: &plan::Build, previous: &str, drop: &[String]) -> Res<Ready> {

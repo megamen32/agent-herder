@@ -1,4 +1,13 @@
-use super::super::parse::fold;
+use super::super::{model::Channel, parse::fold, personal::{self, Refusal}};
+
+fn decide_goal(channel: &Channel, line: GoalLine) -> Result<(Goal, Option<String>), Code> {
+    let outcome = personal::decide(channel, line, None, None, "m-1");
+    match outcome.result {
+        Ok(saved) => Ok((saved.goal, outcome.line)),
+        Err(Refusal::Code(code)) => Err(code),
+        Err(Refusal::Ambiguous(_)) => panic!("test has only one goal"),
+    }
+}
 use super::*;
 
 fn line(text: Option<&str>, state: Option<GoalState>) -> GoalLine {
@@ -130,4 +139,55 @@ fn hand_written_lines_fold_beside_letters() {
         ]
     );
     assert!(channel.members.contains_key("a"), "others can write to a");
+}
+
+#[test]
+fn legacy_writes_after_rollback_cannot_overwrite_new_goals() {
+    let old = r#"{"type":"goal","from":"a","text":"old","session":"session:other"}"#;
+    let channel = fold(old);
+    let change = personal::decide(&channel, line(Some("new"), None), None, Some("chat"), "m-1");
+    let opened = change.result.unwrap().goal;
+    assert_eq!(opened.id.as_deref(), Some("g-1"));
+    let event = change.line.unwrap();
+    let rollback = r#"{"type":"goal","from":"a","state":"done"}"#;
+    let rebuilt = fold(&format!("{old}\n{event}\n{rollback}"));
+    assert!(rebuilt.skipped.is_empty());
+    assert_eq!(rebuilt.goals["a"].state, GoalState::Done);
+    assert_eq!(rebuilt.goals[&personal::key("g-1")], opened);
+}
+
+#[test]
+fn silence_is_display_only_and_needs_a_known_old_timestamp() {
+    let file = r#"{"type":"goal","from":"a","text":"old","at":"1970-01-01T00:00:00Z"}"#;
+    let channel = fold(file);
+    let goal = &channel.goals["a"];
+    let day = super::super::HOLD_MS;
+    assert!(!personal::silent(goal, day - 1));
+    assert!(personal::silent(goal, day));
+    assert_eq!(goal.state, GoalState::Active);
+    assert!(!personal::silent(&Goal::default(), day));
+    assert!(!personal::silent(&Goal { state: GoalState::Done, ..goal.clone() }, day));
+}
+
+#[test]
+fn a_hand_written_line_without_text_reaches_the_only_open_goal() {
+    let set = personal::decide(&fold(""), line(Some("ship"), None), None, Some("chat"), "m-1");
+    let event = set.line.unwrap();
+    let by_hand = r#"{"type":"goal","from":"a","state":"blocked","note":"no access"}"#;
+    let channel = fold(&format!("{event}\n{by_hand}"));
+    assert!(channel.skipped.is_empty());
+    let goal = &channel.goals[&personal::key("g-1")];
+    assert_eq!(goal.state, GoalState::Blocked);
+    assert_eq!(goal.note.as_deref(), Some("no access"));
+    assert_eq!((goal.id.as_deref(), goal.mark.as_deref()), (Some("g-1"), Some("chat")));
+    assert_eq!(channel.goals.len(), 1);
+}
+
+#[test]
+fn a_hand_written_line_is_not_guessed_between_two_open_goals() {
+    let first = personal::decide(&fold(""), line(Some("one"), None), None, Some("x"), "m-1").line.unwrap();
+    let second = personal::decide(&fold(&first), line(Some("two"), None), None, Some("y"), "m-2").line.unwrap();
+    let by_hand = r#"{"type":"goal","from":"a","state":"done"}"#;
+    let channel = fold(&format!("{first}\n{second}\n{by_hand}"));
+    assert!(channel.goals.values().all(|goal| goal.state == GoalState::Active));
 }
