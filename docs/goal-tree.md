@@ -49,6 +49,10 @@ Put-off work always has a date, so that nothing is put off for ever: `until` or 
 
 **What the owner put off** (`remind: true`) comes back to the owner. On its day herder writes the question «Вы откладывали: … Что делаем?» on the item, once; from then on it is an ordinary question of the board, and nobody starts the item meanwhile. «Делаем сейчас» frees it for the hand-out, «Напомнить через неделю» moves the date, «Больше не нужно» cancels it. Words of the owner's own go to whoever filed it, and until those are acted on the owner is asked again the next day. Whoever starts the item ends the reminder.
 
+**A blocked item** has a \`blockedHandler\` in the full and single-item \`goal_list\` views. A follower with a bound mailbox session gets the decision request; a recorded refusal moves it to the direction's reachable lead, or to the project's coordinator role if there is no reachable lead. The role can keep the letter for its next holder. A letter is written at most once to each selected recipient per blocked episode, even across restarts or note edits. A blocked item does not start another worker or a parallel planner for the same blockage.
+
+Only an explicit \`needsOwner\` question with options goes on the board as a decision for the owner. Its mail goes to \`claude-goal-tree\`, not to the owner. A bare mark or question without options stays with a reviewer to sort out. Herder does not infer a blocking reason from a note.
+
 **What an agent put off** with `until` is **Later** and nobody is offered it until its `due`. Then it needs a decision, like a branch: its lead gets one letter, or a planner starts. The planner's prompt names the condition and the reason; it starts the work (`until: ""`, state open, no assignee), puts it off again with a fresh reason (a week later, or on the new `due`), or asks the owner if only the owner can know. An older item without a date is looked at 7 days after its last change. The planner's answer on such an item is a decision, never its proof of work. Put-off items under a branch are listed in each decision prompt of that branch with their conditions (`Put off … until: …`).
 
 An agent that joins a topic with a goal (`mailbox_join`), or calls `goal_list {topic, me}` there first, gets `tree`: two lines, the goal and the direction its own items serve, or the ids of the open directions when it has none. Once per agent and topic (marked in `tree-told.jsonl` beside the topics).
@@ -59,7 +63,7 @@ The server instructions say in one line that what the owner wants or puts off go
 
 ## Wishes
 
-The tree replaces the files `WISHES.md` (owner, 30.12.2026). What the files did better is kept as a rule for the item: the first line of `text` is the owner's own words with the date and, where there is one, the link to the message; `gain: owner` is only for what the owner asked for. An agent's own idea begins with «Предложение агента <name>» and is never shown as the owner's wish. A standing requirement ("always do it so") is not work: it goes into the project's `AGENTS.md`.
+The shared goal tree is the only list of wishes (owner, 30.12.2026). File a wish in the same turn with `goal_set` in the project topic under the direction it serves. Start `text` with the owner's own words and include the date and a link to the message when available. Set `gain: owner` only for what the owner asked for. Begin an agent proposal with «Предложение агента <name>». When putting work off, set a `due` date; if the owner put it off, set `remind: true` as well. A standing requirement goes into the project's `AGENTS.md`, not the work queue.
 
 ## Above the projects
 
