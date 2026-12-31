@@ -271,6 +271,15 @@ fn lease_actor(v: &Value) -> Option<Value> {
     }
     Some(actor)
 }
+async fn claude_reconcile(State(home): State<PathBuf>) -> Json<Value> {
+    let report = tokio::task::spawn_blocking(move || {
+        herder::adapters::unfinished::claude_diagnostics(&home)
+    })
+    .await
+    .unwrap_or_else(|_| json!({"status":"unavailable"}));
+    Json(report)
+}
+
 pub fn routes(home: PathBuf, _host: String, _server: Primary) -> Router {
     let activity = activity::router(home.clone());
     Router::new()
@@ -287,6 +296,7 @@ pub fn routes(home: PathBuf, _host: String, _server: Primary) -> Router {
         .route("/api/health/remediation", post(health::remediate))
         .route("/api/state-separation", get(state_separation::read))
         .route("/api/logs", get(logs::logs))
+        .route("/api/diagnostics/claude-reconcile", get(claude_reconcile))
         .with_state(home)
         .merge(activity)
         .layer(axum::middleware::map_response(
