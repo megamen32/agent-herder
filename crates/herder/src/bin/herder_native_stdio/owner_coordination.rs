@@ -256,6 +256,9 @@ pub(super) fn mount(
     })
 }
 
+#[path = "owner_coordination/wait_resources.rs"]
+mod wait_resources;
+
 struct Mounted {
     inner: Arc<dyn ApplicationPort>,
     coordinator: OwnerCoordination,
@@ -271,7 +274,32 @@ impl ApplicationPort for Mounted {
         if let Request::Coordination { name, arguments } = request {
             Box::pin(async move {
                 if mailbox::TOOLS.contains(&name) {
-                    return self.coordinator.mailbox(identity, name, arguments).await;
+                    let mut arguments = arguments;
+                    let wait_resources = if name == "goal_list" {
+                        match arguments.as_object_mut().and_then(|a| a.remove("waitResources")) {
+                            None => false,
+                            Some(Value::Bool(value)) => value,
+                            Some(_) => return Some(refused("invalid_arguments")),
+                        }
+                    } else { false };
+                    let want_resources = wait_resources
+                        && ["start","hand","watch","results"].iter().all(|key| arguments[*key].is_null() || arguments[*key] == false);
+                    let mut answer = self.coordinator.mailbox(identity, name, arguments).await?;
+                    if want_resources && answer.is_error != Some(true) {
+                        // The same authenticated identity and existing resource
+                        // policy still decide access; failed/refused reads
+                        // never become an empty complete queue snapshot.
+                        let source = self.inner.call(identity, Request::Resource(herder::mcp::catalog::Resource::Status { resource_ref: None })).await;
+                        let (rows, complete) = wait_resources::project(source);
+                        if let Some(value) = answer.structured_content.as_mut() {
+                            value["waitResources"] = json!(rows);
+                            value["waitResourcesComplete"] = json!(complete);
+                        }
+                        if let Some(value) = answer.structured_content.take() {
+                            return Some(CallToolResult::structured(value));
+                        }
+                    }
+                    return Some(answer);
                 }
                 self.coordinator.call(
                     identity,

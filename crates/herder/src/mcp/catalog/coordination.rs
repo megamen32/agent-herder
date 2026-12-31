@@ -449,6 +449,8 @@ pub(super) struct GoalList {
     results: Option<bool>,
     /// Optional newest unanswered mailbox questions for the progress map (first line only).
     wait_questions: Option<bool>,
+    /// Optional bounded shared-resource queue graph through the existing authorized resource status read.
+    wait_resources: Option<bool>,
 }
 
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {

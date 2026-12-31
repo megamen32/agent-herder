@@ -86,7 +86,42 @@ function questionItems(rows) {
   }
   return [...members.values()];
 }
-function waitItems(tasks, going, lost, now, callbackRows = [], questions = []) {
+/* Join exact session refs already present in the callback graph. A resource
+ * is a distinct node; an unknown holder is not turned into an invented chat. */
+function resourceItems(callbacks, rows) {
+  const nodes = new Map(callbacks.map(i => [i.key,i]));
+  const valid = s => typeof s === "string" && s.length > 0 && s.length <= 4096 && !/[\x00-\x1f\x7f]/.test(s);
+  function session(ref) {
+    const key = "callback-session/" + encodeURIComponent(ref);
+    if (!nodes.has(key)) nodes.set(key,{key,id:ref,topic:"",title:"Сессия без названия",kind:"open",said:"",note:"",who:"",still:"",question:"",until:"",after:[],heard:[]});
+    return nodes.get(key);
+  }
+  let remaining = 200;
+  for (const row of arr(rows).slice(0,200)) {
+    if (!remaining) break;
+    if (!valid(row?.resource) || !Array.isArray(row.queue)) continue;
+    const holder = valid(row.holder) ? row.holder : null;
+    const queue = [...new Set(row.queue.filter(ref => valid(ref) && ref !== holder))].slice(0,remaining);
+    if (!queue.length) continue;
+    const key = "resource-wait/" + encodeURIComponent(row.resource);
+    if (nodes.has(key)) continue;
+    remaining -= queue.length;
+    const resource = {key,id:row.resource,topic:"",title:row.resource.slice(0,160),kind:holder && !row.unavailable ? "active" : "stuck",said:holder ? "ресурс занят" : "держатель не подтверждён",note:row.unavailable ? "Состояние ресурса неполное" : "",who:"",still:"",question:"",until:"",after:[],heard:[]};
+    nodes.set(key,resource);
+    if (holder) {
+      const owner = session(holder);
+      if (!owner.said.includes("держит ресурс")) owner.said = [owner.said,"держит ресурс"].filter(Boolean).join("; ");
+      resource.after.push(owner.key);
+    }
+    for (const ref of queue) {
+      const waiter = session(ref);
+      if (!waiter.said.includes("ожидает ресурса")) waiter.said = [waiter.said,"ожидает ресурса"].filter(Boolean).join("; ");
+      waiter.after.push(key);
+    }
+  }
+  return [...nodes.values()];
+}
+function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], resources = []) {
   const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
   const short = text => { const s = text.split(/(?<=[^\d\s]{2})[.:;]\s/)[0]; return s.length > 80 ? s.slice(0, 79).trimEnd() + "…" : s; };
   const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
@@ -109,7 +144,7 @@ function waitItems(tasks, going, lost, now, callbackRows = [], questions = []) {
     items.push({ key: CHECKS, id: "", topic: "", title: "Очередь проверок GitHub", note: "", who: "", kind: "active", said: "На проверке: " + plural(going.length, "изменение", "изменения", "изменений"), still: "", question: "", until: "", after: [], heard: [] });
     for (const i of items) if (held.includes(i.key)) i.after.push(CHECKS);
   }
-  return [...items, ...callbackItems(callbackRows), ...questionItems(questions)];
+  return [...items, ...resourceItems(callbackItems(callbackRows), resources), ...questionItems(questions)];
 }
 /* Связки: кто держит слева, кто ждёт правее; круг разрывается и помечается. */
 function waitGraph(items) {
