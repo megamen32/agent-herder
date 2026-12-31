@@ -302,17 +302,14 @@ pub(super) fn build_with_reason(
         &authority,
         &identity,
     );
-    let workflows = native_exec
-        .map(|native| {
-            let application = Arc::new(
-                herder::workflows::WorkflowApplication::open(&policy.db)?
-                    .with_legacy_jobs(false)
-                    .with_native_exec(native),
-            );
-            application.start_tick();
-            Ok::<_, std::io::Error>(application)
-        })
-        .transpose()?;
+    let application = herder::workflows::WorkflowApplication::open(&policy.db)?
+        .with_legacy_jobs(false);
+    let application = match native_exec {
+        Some(native) => application.with_native_exec(native),
+        None => application,
+    };
+    application.start_tick();
+    let workflows = Some(Arc::new(application));
     let workflow_engine = workflows.is_some();
     let source = Arc::new(DependencySource::new(
         authority.clone(),

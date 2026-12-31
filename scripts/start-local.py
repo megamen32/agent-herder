@@ -137,7 +137,7 @@ def run(home):
         if code_home is not None:
             env['CODEX_HOME'] = str(code_home)
         for key in ('AGENT_HERDER_MESHD_SOCKET', 'AGENT_HERDER_MESHD_SERVICE_SOCKET',
-                    'AGENT_HERDER_MESHD_ALLOWED_PEERS', 'AGENT_HERDER_MAIL_HOME'):
+                    'AGENT_HERDER_MESHD_ALLOWED_PEERS', 'AGENT_HERDER_MAIL_HOME', 'AGENT_HERDER_TYPESCRIPT_MODULE'):
             if key in os.environ:
                 env[key] = os.environ[key]
         address=f'127.0.0.1:{port}'

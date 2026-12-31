@@ -66,6 +66,8 @@ pub fn stop_callback_scans() {
 
 #[path = "transcript_archive.rs"]
 mod transcript_archive;
+#[path = "session_copies.rs"]
+mod session_copies;
 
 #[path = "transcript_digest.rs"]
 mod transcript_digest;
