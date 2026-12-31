@@ -363,6 +363,34 @@ class GitHub:
         return True
 
 
+PREPUSH_CONTEXT = "herder / local prepush"
+
+
+def prepush_candidates(github, candidates):
+    """Opt-in belongs to the trusted default branch; no receipt is not a pass."""
+    try:
+        config = github.api("contents/.herder-prepush.json?ref=main")
+    except CommandError as error:
+        if "(HTTP 404)" not in str(error) and str(error) != "HTTP 404":
+            raise
+        return candidates
+    blob = config.get("sha", "")
+    if config.get("type") != "file" or not SHA.fullmatch(blob):
+        raise CommandError("invalid local pre-push configuration reference")
+    allowed = []
+    for number, sha in candidates:
+        if not SHA.fullmatch(sha):
+            continue
+        result = github.api(f"commits/{sha}/status?per_page=100")
+        if result.get("sha") != sha:
+            continue
+        status = next((s for s in result["statuses"] if s["context"] == PREPUSH_CONTEXT), {})
+        if (status.get("state"), status.get("description")) in (
+                ("success", "PASSED " + blob), ("error", "NOT_CHECKED " + blob)):
+            allowed.append([number, sha])
+    return allowed
+
+
 def main(args):
     if args[0] == "mode":
         print(queue_mode(args[1]))
@@ -382,6 +410,8 @@ def main(args):
         github = GitHub(repo, cwd)
         if github.api(f"actions/workflows/{WORKFLOW}")["state"] != "active":
             sys.exit(f"{WORKFLOW} is not active in {repo}; no ref changed")
+        candidates = prepush_candidates(github, candidates)
+        urgent = [member for member in urgent if member in candidates]
         print(tick(github, mode, candidates, urgent))
 
 
