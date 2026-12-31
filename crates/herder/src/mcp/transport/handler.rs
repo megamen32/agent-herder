@@ -220,7 +220,7 @@ impl ServerHandler for NativeServer {
             }
         };
         if !matches!(&parsed.request, catalog::Request::Discover(catalog::Discover::Instances { .. }))
-            && let Some(message) = crate::compatibility::peer_mismatch(ctx.client_capabilities()) {
+            && let Some(message) = crate::compatibility::peer_mismatch(ctx.client_capabilities().as_ref()) {
             return Ok(CallToolResult::structured_error(json!({"code":"fleet_protocol_mismatch","effect":"none","message":message})).into());
         }
         if let catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot, .. }) = &mut parsed.request {
