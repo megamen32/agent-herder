@@ -1,6 +1,7 @@
 import * as React from "react";
 import "./logs-console.css";
 import { plural } from "./projects-settings.js";
+import { processTitle, runReason } from "./workflow-screen.js";
 
 // Pure model of the logs console: turns raw journal rows into readable events,
 // infers levels (herder-http writes everything to stderr, so the journal marks
@@ -407,6 +408,45 @@ export async function readLogWindow(
   return { data, incremental: Boolean(after) && typeof data.cursor === "string" };
 }
 
+type StoppedRun = { id: string; state: string; updated_at_ms: number; error?: string | null; metadata?: { workflow?: string } | null };
+export type StoppedProcess = { name: string; title: string; reason: string; count: number; lastMs: number };
+/** What stopped work within a day: one row per process and reason, the latest first. */
+export function stoppedToday(runs: readonly StoppedRun[], nowMs: number): StoppedProcess[] {
+  const rows = new Map<string, StoppedProcess>();
+  for (const run of new Map(runs.map((item) => [item.id, item])).values()) {
+    if (!["failed", "interrupted"].includes(run.state) || nowMs - run.updated_at_ms > 86_400_000) continue;
+    const name = run.metadata?.workflow ?? "", title = processTitle(name), reason = runReason(run.error ?? undefined);
+    const known = rows.get(`${name}\n${reason}`);
+    rows.set(`${name}\n${reason}`, { name, title, reason, count: (known?.count ?? 0) + 1, lastMs: Math.max(known?.lastMs ?? 0, run.updated_at_ms) });
+  }
+  return [...rows.values()].sort((a, b) => b.lastMs - a.lastMs);
+}
+
+/** The answer most people open the journal for, before the technical records. */
+function StoppedWork() {
+  const [rows, setRows] = React.useState<StoppedProcess[]>();
+  const [failed, setFailed] = React.useState(false);
+  React.useEffect(() => {
+    let current = true;
+    const load = () => void Promise.all(["failed", "interrupted"].map(async (state) => {
+      const answer = await fetch(`/api/workflow-runs?state=${state}&limit=500`, { cache: "no-store", signal: AbortSignal.timeout(30_000) });
+      if (!answer.ok) throw new Error(String(answer.status));
+      return ((await answer.json()) as { runs?: StoppedRun[] }).runs ?? [];
+    })).then((pages) => { if (current) setRows(stoppedToday(pages.flat(), Date.now())); }, () => { if (current) setFailed(true); });
+    load();
+    const timer = window.setInterval(() => { if (!document.hidden) load(); }, 60_000);
+    return () => { current = false; window.clearInterval(timer); };
+  }, []);
+  return <section className="log-stopped" aria-label="Что остановилось за сутки"><h2 className="section-title">Что остановилось за сутки</h2>
+    {!rows && <p className="hint" role="status">{failed ? "Не удалось узнать, что останавливалось. Откройте страницу ещё раз." : "Смотрю, что останавливалось…"}</p>}
+    {rows?.length === 0 && <p className="hint">Ни один процесс не остановился.</p>}
+    {!!rows?.length && <ul className="rows">{rows.map((row) => <li key={row.name + row.reason}>
+      <span className="row-top"><strong>{row.title}</strong><span className="state bad">{row.count > 1 ? `${row.count} ${plural(row.count, "раз", "раза", "раз")}` : "Остановился"}</span></span>
+      <span className="row-sub">{row.reason} · {row.count > 1 ? "последний раз " : ""}{new Date(row.lastMs).toLocaleString("ru", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" })}</span></li>)}</ul>}
+    <p className="hint"><a href="/?page=workflows">Все процессы</a> · <a href="/?page=unfinished">Застрявшие дела</a></p>
+    <h2 className="section-title">Технические записи</h2></section>;
+}
+
 const SINCE_OPTIONS = [
   { value: "5 min ago", label: "5 минут" },
   { value: "15 min ago", label: "15 минут" },
@@ -476,7 +516,7 @@ export function LogsConsole(): React.ReactElement {
   const [loading, setLoading] = React.useState(false);
   const [paused, setPaused] = React.useState(false);
   const [lineCount, setLineCount] = React.useState(1000);
-  const [since, setSince] = React.useState("15 min ago");
+  const [since, setSince] = React.useState("6 hours ago");
   const [view, setView] = React.useState<"feed" | "summary">("feed");
   const [limit, setLimit] = React.useState(PAGE);
   const [filter, setFilter] = React.useState<LogFilter>(() => ({ levels: levelsForChoice("important"), component: "", session: "", template: "", text: "", muted: readMuted() }));
@@ -553,6 +593,7 @@ export function LogsConsole(): React.ReactElement {
 
   return (
     <section className="logs-console" aria-label="Журнал">
+        <StoppedWork/>
         <div className="logs-console-controls">
           <label className="field log-search">Поиск<input type="search" placeholder="Найти в журнале" value={filter.text} onChange={(e) => update({ text: e.target.value })} /></label>
           <label className="field">Уровень<select value={levelChoice(filter.levels)} onChange={(e) => update({ levels: levelsForChoice(e.target.value as LevelChoice) })}><option value="important">Важное</option><option value="normal">Важное и обычное</option><option value="all">Все уровни</option>{levelChoice(filter.levels) === "custom" && <option value="custom" disabled>Выбрано вручную</option>}{LOG_LEVELS.map((level) => <option key={level} value={level}>{LEVEL_LABELS[level]}</option>)}</select></label>
