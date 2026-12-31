@@ -23,6 +23,7 @@ type ResumeError = fn(&Value) -> Option<&'static str>;
 /// What differs between the command line workers that share this runner.
 pub(in crate::adapters) struct Driver {
     pub harness: &'static str,
+    pub controls: fn() -> Value,
     /// Variable that names the CLI's home; the sessions live below it.
     pub home: &'static str,
     pub default_model: &'static str,
@@ -35,6 +36,7 @@ pub(in crate::adapters) struct Driver {
 }
 const CLAUDE: Driver = Driver {
     harness: "claude",
+    controls: super::cli_controls,
     home: "CLAUDE_CONFIG_DIR",
     default_model: "sonnet",
     punctuation: b"._-:",
@@ -137,7 +139,8 @@ fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super
         "getSessionMessages","sendMessage","stopSession","cancelTurn","getTranscript",
     ];
     if question_owner.is_some(){methods.push("subscribeEvents");}
-    let mut profile=Profile::new(driver.harness,&methods).unwrap().with_delivery_modes(&["queue"]);
+    let mut profile=Profile::new(driver.harness,&methods).unwrap().with_delivery_modes(&["queue"])
+        .with_declarations(json!({"controlCapabilities":(driver.controls)()}));
     if let Some(launch)=question_owner.as_ref(){
         profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate","cancelByInput",
             super::private_questions::CAPABILITY,super::private_questions::PRIVATE_CAPABILITY]);

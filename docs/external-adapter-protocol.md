@@ -143,6 +143,8 @@ Fleet creation and the control panel consume the adapter's own declaration.
 For named, workspace-based creation, declare `create: true` and implement
 `createSession`. A legacy declaration of `createSession` in `methods` also
 advertises creation; an explicit `create: false` overrides that inference.
+A literal `createOptions.browser: true` means the fleet composer creates a
+projectless chat: it sends `cwd: "/"` and omits the model.
 The `createOptions` object may declare `serviceTier` or `reasoningEffort` as
 booleans if creation accepts those parameters. `preferModelVariants` advertises
 that the model picker should prefer explicit variants to their catalog alias.

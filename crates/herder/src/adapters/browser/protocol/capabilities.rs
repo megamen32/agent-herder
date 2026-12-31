@@ -20,6 +20,7 @@ pub(super) fn capabilities(config: &Config) -> Value {
         "createInsideSession":provider == Provider::ChatGpt && transport == "bezbrowser",
         "registryArchive":methods::registry_archive(provider),
         "controlCapabilities":provider.control_capabilities(),
+        "createOptions":{"browser":matches!(provider, Provider::ChatGpt | Provider::Zai)},
         "browserFeatures":{"projects":false,"modelSwitch":matches!(provider, Provider::ChatGpt),"attachments":provider.supports_attachments(),
             "accountArchiveViaCdp":methods.contains(&"archiveSession"),
             "guardedRecovery":provider.supports_guarded_recovery(),
@@ -42,6 +43,9 @@ fn chatgpt_archive_is_declared_as_a_registry_hide() {
             .map(|method| method.as_str().unwrap())
             .collect();
         assert_eq!(declared["registryArchive"], provider == Provider::ChatGpt);
+        assert_eq!(declared["createOptions"]["browser"], provider != Provider::DeepSeek);
+        assert_eq!(declared["controlCapabilities"]["autopilot"].as_bool(),
+            (provider != Provider::DeepSeek).then_some(true));
         // A direct-cdp adapter archives nothing natively, on any provider.
         assert!(!native.contains(&"archiveSession"));
         assert_eq!(declared["browserFeatures"]["accountArchiveViaCdp"], false);

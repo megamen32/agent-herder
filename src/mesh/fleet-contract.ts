@@ -18,7 +18,7 @@ export interface FleetScope {profileId:string;userId:string}
 export interface FleetHost extends FleetHostDefinition {
  state:"ready"|"offline"|"unavailable"|"stale";
  fetchedAt:number|null;expiresAt:number|null;generation:number|null;
- createHarnesses:string[];createOptions?:Record<string,{serviceTier?:boolean;reasoningEffort?:boolean;preferModelVariants?:boolean}>;reason?:string;unavailableInstances?:string[];
+ createHarnesses:string[];createOptions?:Record<string,{serviceTier?:boolean;reasoningEffort?:boolean;preferModelVariants?:boolean;browser?:boolean}>;reason?:string;unavailableInstances?:string[];
 }
 export interface FleetSession extends MeshSession {key:string}
 export interface FleetView {hosts:FleetHost[];sessions:FleetSession[];complete:boolean;limited:boolean}

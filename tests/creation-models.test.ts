@@ -34,6 +34,7 @@ it('says beside a grey button what is still missing, one thing at a time',()=>{
   const ready={loading:false,host:true,cwd:'/work/a',task:'x',busy:false};
   expect(whyNotStart(ready)).toBeUndefined();
   expect(whyNotStart({...ready,cwd:'',task:''})).toContain('Выберите проект');
+  expect(whyNotStart({...ready,cwd:'',browser:true})).toBeUndefined();
   expect(whyNotStart({...ready,task:'  '})).toBe('Напишите, что нужно сделать.');
   expect(whyNotStart({...ready,host:false,loading:true})).toBe('Ищу свободного агента…');
   expect(whyNotStart({...ready,host:false})).toBeUndefined();

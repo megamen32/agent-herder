@@ -43,7 +43,7 @@ pub(super) fn profile(cold: bool, writes: &[&'static str]) -> Profile<'static> {
         .with_declarations(json!({
             "controlCapabilities": {
                 "continueByMessage": writes.contains(&"sendMessage"), "steer": writes.contains(&"sendMessage"),
-                "indexedSearch": true,
+                "indexedSearch": true, "autopilot": writes.contains(&"sendMessage"),
             },
             "createOptions": {"preferModelVariants":true},
         }));

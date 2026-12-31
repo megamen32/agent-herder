@@ -178,7 +178,7 @@ async function talk(seat: Seat, accounts: string[], prompt: string, key: string)
   throw Error(`ChatGPT did not answer in three minutes${trouble}`);
 }
 
-async function serve(f: Found, args: Args): Promise<unknown> {
+async function serve(f: Found, args: Args, accounts: string[]): Promise<unknown> {
   // Two runs may see the same message: the first to write its name here has it.
   try { await state.set(`taken:${f.messageId}`, f.createdAt, { expectedRevision: 0 }); } catch { return "taken by another run"; }
   const chat = (action: string, more = {}) => tool(f.target, "browser_chat", { browserId: f.browserId, messageId: f.messageId, action, ...more }, again);
@@ -193,8 +193,6 @@ async function serve(f: Found, args: Args): Promise<unknown> {
     for (let i = 0; offset !== null && i < 6; i++) { const part: any = await chat("get", { offset }); bytes += part.data; offset = part.nextOffset; }
     const request = requested(utf8(bytes), offset !== null);
     const seatKey = `chat:${f.conversationId}`, turns = args.turns ?? 12;
-    // Owner 29.12: Instant runs on pro100 only, never on maha.
-    const accounts = args.accounts ?? [];
     let seat: Seat = seated(await state.get(seatKey), accounts), page = await look(f, 0), skip = 0;
     const attached = attachments(request.context);
     let prompt = opening(!seat, request.text, attached, page);
@@ -264,7 +262,10 @@ export const listenUntil = (at: number) => (Math.floor(at / (10 * minute)) + 1) 
 
 // One loop for all machines, because a run does its calls one after another: a long wait would hold up the answers.
 export default async function main(args: Args = {}) {
-  if (!args.accounts?.length) throw Error("Configure the permitted accounts in workflow args.accounts before enabling the recipe");
+  const accounts: unknown = args.accounts ?? await state.get("accounts");
+  if (!Array.isArray(accounts) || !accounts.length || !accounts.every(account => typeof account === "string" && account.trim())) {
+    throw Error("Configure the permitted accounts in workflow state accounts, or pass args.accounts for a manual run");
+  }
   const from = await now(), until = args.listenMs === undefined ? listenUntil(from) : from + args.listenMs;
   const seen = new Set<string>(), served: Promise<unknown>[] = [], restUntil: Record<string, number> = {};
   let busy = 0;
@@ -277,7 +278,7 @@ export default async function main(args: Args = {}) {
       for (const f of found) if (!seen.has(f.messageId)) {
         seen.add(f.messageId);
         busy++;
-        served.push(serve(f, args).catch(error => why(error)).then(done => { busy--; return done; }));
+        served.push(serve(f, args, accounts).catch(error => why(error)).then(done => { busy--; return done; }));
       }
     }
     // Every look in between slows the answer in work, so a second person waits a little.

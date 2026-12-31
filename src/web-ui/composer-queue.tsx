@@ -410,10 +410,10 @@ type ChatFolder = {cwd?:string|null; hostId?:string|null};
 export const recentProjects = (chats:readonly ChatFolder[],hostId:string,localHostId:string) =>
   [...new Set(filterKnownProjectPaths(chats.filter(chat=>(chat.hostId||localHostId)===hostId).map(chat=>(chat.cwd??'').replace(/(.)\/+$/,'$1'))))];
 /** Why «Начать» is grey, in words that say what to do. Nothing while it can be pressed. */
-export function whyNotStart(state:{loading:boolean;host:boolean;cwd:string;task:string;busy:boolean}):string|undefined {
+export function whyNotStart(state:{loading:boolean;host:boolean;cwd:string;task:string;busy:boolean;browser?:boolean}):string|undefined {
   if(state.busy) return undefined;
   if(!state.host) return state.loading ? 'Ищу свободного агента…' : undefined;
-  if(!state.cwd.startsWith('/')) return 'Выберите проект: это папка, в которой агент будет работать.';
+  if(!state.browser && !state.cwd.startsWith('/')) return 'Выберите проект: это папка, в которой агент будет работать.';
   return state.task.trim() ? undefined : 'Напишите, что нужно сделать.';
 }
 export function creationPreset(agents:string[], projects:string[], saved?:Partial<CreationDraft>) {
@@ -501,7 +501,9 @@ export function useCreateSession(api:CreationApi) {
   const suggestions=query===undefined?[]:query.startsWith('/')?dirs:projects.map(path=>({path,name:projectName(path)}))
     .filter(p=>p.name.toLowerCase().includes(query.toLowerCase()));
   const pick=(path:string)=>{edited.current=true;setQuery(undefined);setCwd(path);};
-  const canStart=!!(host && agent && cwd.startsWith('/') && task.trim() && !busy);
+  const browser=!!agent && host?.createOptions?.[agent]?.browser === true;
+  const reason=whyNotStart({loading:!error,host:!!(host&&agent),cwd,task,busy,browser});
+  const canStart=!!(host && agent && !busy && !reason);
   const createNewSession=async(open:(agent:string,id:string,host:string,task:string)=>void)=>{
     if(!canStart || !host || !agent)return;
     await runAutomationWrite(gate,async()=>{
@@ -525,16 +527,15 @@ export function useCreateSession(api:CreationApi) {
       } finally {setBusy(false);}
     });
   };
-  const reason=whyNotStart({loading:!error,host:!!(host&&agent),cwd,task,busy});
-  return {reason,showCreateSession,setShowCreateSession,prepare,createNewSession,task,setTask,host,hosts,chooseHost,agent,chooseAgent,
+  return {reason,browser,showCreateSession,setShowCreateSession,prepare,createNewSession,task,setTask,host,hosts,chooseHost,agent,chooseAgent,
     cwd,query,setQuery,setCwd,pick,suggestions,models,model,setModel,tier,setTier,busy,error,canStart,failed,edited};
 }
 
 function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
   const [opened,toggle]=React.useState(false);
   const {host,agent,cwd}=c;
-  // Without a project nothing can start, so its field is never hidden then.
-  const missing=!!host && !cwd.startsWith('/') && c.query===undefined;
+  // Keep the project picker open when a project is required but missing.
+  const missing=!!host && !c.browser && !cwd.startsWith('/') && c.query===undefined;
   React.useEffect(()=>{if(missing)toggle(true);},[missing]);
   const expanded=opened||missing;
   const openProjects=()=>{if(c.query===undefined)c.setQuery('');};
@@ -546,15 +547,15 @@ function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
     {c.error && <div className="notice bad" role="alert">{c.error}</div>}
     {host && agent && <><div className="hint">{creationSummary(host,agent,cwd)} <button type="button" className="quiet-button" aria-expanded={expanded} onClick={()=>toggle(!expanded)}>{expanded?'Скрыть настройки':'Изменить'}</button></div>
     {expanded && <fieldset className="composer-create-row" disabled={c.busy} onChange={()=>{c.edited.current=true;}}>
-      <div className="cwd-picker" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))c.setQuery(undefined);}}>
+      {!c.browser && <div className="cwd-picker" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))c.setQuery(undefined);}}>
         <label className="field">Проект<input value={c.query??projectName(cwd)} placeholder="Название или путь" autoComplete="off" onFocus={openProjects} onClick={openProjects} onChange={e=>{const value=e.target.value;c.setQuery(value);c.setCwd(value.startsWith('/')?value:'');}}/></label>
         {(!c.suggestions.length || !cwd) && <div className="hint">{cwd || 'Папка, в которой агент будет работать.'}</div>}
         {!!c.suggestions.length && <div className="cwd-suggestions">{c.suggestions.map(p=><button type="button" className="btn" key={p.path} onClick={()=>c.pick(p.path)}><span>{p.name}</span><span className="hint">{p.path}</span></button>)}</div>}
         {c.query!==undefined && !c.suggestions.length && !cwd && <div className="hint" role="status">{c.query ? 'Такого проекта нет в списке. Впишите полный путь к папке, он начинается с «/».' : 'Проектов на этой машине пока нет. Впишите полный путь к папке, он начинается с «/».'}</div>}
-      </div>
+      </div>}
       <label className="field">Агент<select value={agent} onChange={e=>c.chooseAgent(e.target.value)}>{host.createHarnesses.map(id=><option key={id} value={id}>{Object.hasOwn(agentNames,id) ? agentNames[id] : id}</option>)}</select></label>
       <label className="field">Машина<select value={host.hostId} onChange={e=>c.chooseHost(c.hosts[e.target.selectedIndex]!)}>{c.hosts.map(h=><option key={h.hostId} value={h.hostId}>{machineName(h.hostId,h.label)}</option>)}</select></label>
-      <label className="field">Модель{c.models.length?<select value={c.model} onChange={e=>c.setModel(e.target.value)}><option value="">Выберет сам агент</option>{c.models.map(m=><option key={m}>{m}</option>)}</select>:<input placeholder="Выберет сам агент" value={c.model} onChange={e=>c.setModel(e.target.value)}/>}</label>
+      {!c.browser && <label className="field">Модель{c.models.length?<select value={c.model} onChange={e=>c.setModel(e.target.value)}><option value="">Выберет сам агент</option>{c.models.map(m=><option key={m}>{m}</option>)}</select>:<input placeholder="Выберет сам агент" value={c.model} onChange={e=>c.setModel(e.target.value)}/>}</label>}
       {host.createOptions?.[agent]?.serviceTier === true && <label className="field">Режим ответа<select value={c.tier} onChange={e=>c.setTier(e.target.value as Choice['serviceTier'])}><option value="normal">Normal</option><option value="fast">Fast</option></select></label>}
     </fieldset>}</>}
   </div>;

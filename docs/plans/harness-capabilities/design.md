@@ -10,10 +10,14 @@
 При обновлении рецептов `hand-out`, `worktree-sweep` и `ci-repair` прежний
 маршрут проверки можно передать в `args.reviewRoute`; без него используется
 инстанс, на котором запущен рецепт. Для `focus-group` маршруты передаются в
-`args.textRoute` и `args.visualRoute`. Перед включением `bezbrowser-chat` и
-`nightly-live-path` укажите разрешённые аккаунты явно: `args.accounts` и
-`args.account` соответственно. Эти рецепты больше не подставляют учётную
-запись другой установки. У `daily-check` можно задать `args.ownerInstance`
+`args.textRoute` и `args.visualRoute`. Перед обновлением или включением расписания
+сохраните разрешённые аккаунты через `workflow_state_set` в состоянии каждой
+сохранённой копии: `accounts` (массив строк) для `bezbrowser-chat`, `account`
+(строка) для `nightly-live-path`. Для существующих расписаний перенесите в
+состояние прежний разрешённый аккаунт до обновления. Cron не передаёт эти
+аргументы, а ручной запуск может переопределить их через `args.accounts` или
+`args.account`. Рецепты не подставляют аккаунт другой установки.
+У `daily-check` можно задать `args.ownerInstance`
 для области проверок и `args.mcpClientConfig` для отдельной пробы `tools/list`.
 
 Кабинет показывает управление очередью по `controlCapabilities.queueProcessing`.

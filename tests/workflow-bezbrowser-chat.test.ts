@@ -105,6 +105,14 @@ test("a message is claimed, worked on in its tab and answered once, although ope
   expect(kept.get("chat:c1").session).toBe("s1");
 });
 
+test("a cron tick uses the permitted accounts from saved workflow state", async () => {
+  const { calls, kept } = world(['{"actions":[],"reply":"готово"}']);
+  kept.set("accounts", ["saved-account"]);
+  const tick = { source: "cron", event: "schedule", payload: { scheduled_at_ms: 0 }, browsers: ["b"] };
+  expect(await main(tick)).toEqual(["готово"]);
+  expect(new Set(calls.filter(c => c.name === "session_create").map(c => c.args.instance_ref))).toEqual(new Set(["saved-account"]));
+});
+
 test("a page that is still loading after a click is read again", async () => {
   const { calls } = world(['{"actions":[{"do":"click","n":1}],"reply":""}', '{"actions":[],"reply":"ок"}'], 2);
   expect(await main({ browsers: ["b"], accounts: ["fixture-account"], listenMs: 60000 })).toEqual(["ок"]);

@@ -22,12 +22,17 @@ mod web;
 pub use web::questions::web_questions;
 
 pub(crate) fn web_declarations() -> serde_json::Value {
-    serde_json::json!({"cloudParentHost":"claude-web"})
+    serde_json::json!({"cloudParentHost":"claude-web","controlCapabilities":cli_controls()})
+}
+
+pub(super) fn cli_controls() -> serde_json::Value {
+    serde_json::json!({"autopilot":true})
 }
 
 #[test]
 fn web_declares_its_cloud_parent() {
     assert_eq!(web_declarations()["cloudParentHost"], "claude-web");
+    assert_eq!(web_declarations()["controlCapabilities"]["autopilot"], true);
 }
 pub(super) mod worker;
 #[cfg(test)]

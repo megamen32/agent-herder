@@ -13,6 +13,7 @@ pub(super) fn creation_options(metadata: &Value) -> Option<Value> {
         "reasoningEffort": caps["createOptions"]["reasoningEffort"] == true,
         "serviceTier": caps["createOptions"]["serviceTier"] == true,
         "preferModelVariants": caps["createOptions"]["preferModelVariants"] == true,
+        "browser": caps["createOptions"]["browser"] == true,
     }))
 }
 
@@ -116,9 +117,9 @@ mod tests {
         for (caps, expected) in [
             (json!({}), None),
             (json!({"create":false,"methods":["createSession"]}), None),
-            (json!({"methods":["createSession"]}), Some(json!({"reasoningEffort":false,"serviceTier":false,"preferModelVariants":false}))),
-            (json!({"create":true,"createOptions":{"serviceTier":true,"reasoningEffort":"yes"}}),
-                Some(json!({"reasoningEffort":false,"serviceTier":true,"preferModelVariants":false}))),
+            (json!({"methods":["createSession"]}), Some(json!({"reasoningEffort":false,"serviceTier":false,"preferModelVariants":false,"browser":false}))),
+            (json!({"create":true,"createOptions":{"serviceTier":true,"reasoningEffort":"yes","browser":true}}),
+                Some(json!({"reasoningEffort":false,"serviceTier":true,"preferModelVariants":false,"browser":true}))),
         ] {
             assert_eq!(creation_options(&fixture(caps)), expected);
         }

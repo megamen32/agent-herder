@@ -182,6 +182,11 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
         } else {
             &["noSessionConvert", "quotaFallback"]
         });
+    let profile = if claude {
+        profile.with_declarations(json!({"controlCapabilities":crate::adapters::claude::cli_controls()}))
+    } else {
+        profile
+    };
     let mut conn = Connection::new(Delivery::Push);
     let home = env::var_os("HOME").map(|h| PathBuf::from(h).join(format!(".{harness}")));
     let mut state = State {

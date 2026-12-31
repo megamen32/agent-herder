@@ -117,7 +117,7 @@ pub(super) async fn directory(
                 host.create.push(peer.harness.clone());
             }
             let advertised = host.create_options.entry(peer.harness.clone()).or_insert_with(|| json!({}));
-            for field in ["reasoningEffort", "serviceTier", "preferModelVariants"] {
+            for field in ["reasoningEffort", "serviceTier", "preferModelVariants", "browser"] {
                 advertised[field] = json!(advertised[field] == true || options[field] == true);
             }
         }

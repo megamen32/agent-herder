@@ -108,10 +108,10 @@ impl Provider {
         let mut controls = serde_json::json!({"cancelTurn":true,"permissionReply":false,"steer":false});
         if matches!(self, Self::ChatGpt | Self::Zai) {
             controls["pollHistory"] = serde_json::json!(true);
+            controls["autopilot"] = serde_json::json!(true);
         }
         if self == Self::ChatGpt {
             controls["composerGoal"] = serde_json::json!(true);
-            controls["autopilot"] = serde_json::json!(true);
             controls["attachmentCaptionRequired"] = serde_json::json!(false);
             controls["sessionAttachmentDeliveryV1"] = serde_json::json!(true);
         } else if self == Self::Zai && self.supports_attachments() {
