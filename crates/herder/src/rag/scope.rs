@@ -207,7 +207,7 @@ fn corpus_witness(record:&Record,generation:&str,revision:&str)->Result<super::s
     corpus_witness_for_scope(record,&record_source_scope(record,generation),revision)
 }
 fn corpus_witness_for_scope(record:&Record,source_scope:&str,revision:&str)->Result<super::source::SourceFingerprint,&'static str> {
-    let fields=vec!["rag-source-word-index-v2".into(),revision.into(),source_scope.into(),
+    let fields=vec!["rag-source-word-index-v3".into(),revision.into(),source_scope.into(),
         record.project.to_str().ok_or("RAG source identity mismatch")?.into()];
     Ok(super::source::SourceFingerprint{digest:digest(&fields),last_changed_ms:0})
 }

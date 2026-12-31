@@ -393,6 +393,8 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskDecision {
     pub task: Task,
+    /// This change saved herder's default date for put-off work.
+    pub defaulted_due: bool,
     /// Somebody else is on it, so nothing changed.
     pub held_by: Option<String>,
     /// Who gets a letter about it.
@@ -475,17 +477,18 @@ pub fn decide_task(
     let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
-    let mut line = if line.question.is_some() || line.choice.is_some() {
+    let line = if line.question.is_some() || line.choice.is_some() {
         owner_ask::settled(current, line, clock.now_ms)
     } else {
         follow::as_follower(current, line)
     };
-    line = super::remind::dated(current, line, clock.now_ms);
+    let (mut line, defaulted_due) = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;
     let unchanged = |held_by: Option<&str>| {
         current.map(|task| TaskDecision {
             task: task.clone(),
+            defaulted_due: false,
             held_by: held_by.map(Into::into),
             asked: None,
             released: vec![],
@@ -636,6 +639,7 @@ pub fn decide_task(
     let released = free.iter().map(|task| task.id.clone()).collect();
     Ok(TaskDecision {
         task: next,
+        defaulted_due,
         held_by: None,
         asked,
         released,
