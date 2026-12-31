@@ -71,7 +71,7 @@ async fn answer(bytes: &[u8], allowed: &BTreeSet<String>, dispatch: &Dispatch, c
         return Err("meshd_peer_not_allowed");
     }
     if inbound.tool == wire::PING {
-        return Ok(serde_json::json!({"service": wire::SERVICE}));
+        return Ok(serde_json::json!({"service": wire::SERVICE,"herderPeer":crate::compatibility::peer_advertisement()}));
     }
     calls.answer(&inbound.peer, inbound.tool, inbound.arguments, dispatch, DISPATCH_DEADLINE).await
 }

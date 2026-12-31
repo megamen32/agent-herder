@@ -47,7 +47,18 @@ but the protocol is general: any language can implement it.
    - `AGENT_HERDER_AUTOPILOT_STATE_DIR=<dir>` (for any durable state the
      adapter wants to read/write next to the supervisor's state).
 2. Adapter reads `initialize` request first and replies with its
-   capabilities (which HarnessAdapter methods it actually implements).
+   capabilities (which HarnessAdapter methods it actually implements). Both
+   sides declare `ahapVersion` (`major.minor`) and `productVersion`; the
+   supervisor advertises the connection features it supports in `capabilities`.
+   The MCP bridge uses `capabilities.experimental["agent-herder/ahap"].version`
+   in the MCP initialize exchange (not MCP's date-based `protocolVersion`).
+   A missing capability is unsupported, not an error. A minor may only add
+   optional fields or features; a different major isolates this connection
+   and tells the caller to update the incompatible component. A legacy
+   adapter without a reply version is treated as 0.1. The legacy 0.1
+   supervisor must still be able to start a same-major adapter. For major 0,
+   the supervisor leaves `AHAP_VERSION` and its request's `ahapVersion` at the
+   0.1 wire floor and advertises the actual offer as `supportedAhapVersion`.
 3. Supervisor caches the capability set and only calls methods the adapter
    declared. Unsupported methods return error code `-32601` and the
    supervisor falls back to the same path as when an in-process adapter

@@ -45,10 +45,12 @@ fn envelopes_and_handshake() {
     assert_eq!(p.advance(PendingInit, &init, false), Failed);
     for args in [
         json!({"ahapVersion":"0.1","harness":"chatgpt"}),
-        json!({"ahapVersion":"2","harness":"zai"}),
     ] {
         assert_eq!(p.route(New, "initialize", args).unwrap_err(), PARAMS);
     }
+    let invalid = json!({"ahapVersion":"1.0","harness":"zai"});
+    assert_eq!(p.route(New, "initialize", invalid).unwrap_err().message, crate::compatibility::UPDATE_HERDER);
+    assert!(p.route(New, "initialize", json!({"ahapVersion":"0.2","harness":"zai"})).is_ok());
     assert_eq!(p.route(Ready, "initialize", hello).unwrap_err(), PARAMS);
 }
 

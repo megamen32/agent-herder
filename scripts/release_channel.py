@@ -109,7 +109,7 @@ def pack(binaries, web, version, sha, out, *, target=TARGET):
     name = bundle_name(target, sha)
     root = out / "agent-herder"
     (root / "bin").mkdir(parents=True)
-    for source in sorted(p for p in binaries.iterdir() if p.name not in ("SOURCE_SHA", "SHA256SUMS")):
+    for source in sorted(p for p in binaries.iterdir() if p.name not in ("VERSION", "SOURCE_SHA", "SHA256SUMS")):
         shutil.copy(source, root / "bin" / source.name)
         (root / "bin" / source.name).chmod(0o755)
     shutil.copytree(web, root / "web-static")

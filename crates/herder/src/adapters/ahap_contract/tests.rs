@@ -80,7 +80,7 @@ fn schemas_cover_both_sides_and_reject_bad_payloads() {
     );
     assert!(
         serde_json::from_value::<InitializeParams>(json!({"ahapVersion":"0.2","harness":"x"}))
-            .is_err()
+            .is_ok()
     );
 }
 use std::collections::HashSet;

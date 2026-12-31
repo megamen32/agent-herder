@@ -1,5 +1,8 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() {
+    if herder::compatibility::print_version() {
+        return;
+    }
     herder::process::worker_cli::worker_main();
 }
 

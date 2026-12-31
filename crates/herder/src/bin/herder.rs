@@ -5,6 +5,9 @@ use herder::cli::ownership;
 mod launcher_acceptance;
 
 fn main() {
+    if herder::compatibility::print_version() {
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((command, rest)) if command == "reconcile-delivery" => {

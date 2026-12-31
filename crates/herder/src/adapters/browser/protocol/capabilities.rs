@@ -25,7 +25,7 @@ pub(super) fn capabilities(config: &Config) -> Value {
             "guardedRecovery":provider.supports_guarded_recovery(),
             "attachmentCaptionRequired":provider.requires_attachment_caption(),
             "maxAttachments":crate::domain::attachment::MAX_ATTACHMENTS,"maxAttachmentBytes":super::super::MAX_ATTACHMENT_BYTES}}});
-    crate::adapters::ahap_dispatch::manifest::browser_init(manifest)
+    crate::compatibility::ahap_advertise(crate::adapters::ahap_dispatch::manifest::browser_init(manifest))
 }
 
 #[test]

@@ -61,6 +61,7 @@ pub enum AhapError {
     CodexCreateQuotaNotSubmitted,
     CodexInvalidCreateOptions,
     Protocol,
+    Incompatible(&'static str),
     Initialization {
         phase: &'static str,
         cause: Box<AhapError>,
@@ -307,7 +308,12 @@ fn rpc(
             if !valid {
                 return Err(protocol_failure(s, method));
             }
-            return Err(if safe_read(method) {
+            return Err(if method == "initialize"
+                && object["error"]["code"] == -32602
+                && object["error"]["message"] == crate::compatibility::UPDATE_HERDER
+            {
+                AhapError::Incompatible(crate::compatibility::UPDATE_HERDER)
+            } else if safe_read(method) {
                 AhapError::Read(ReadFailure::remote_of(&object["error"], method, &read_failure::subject(&s.instance, &params)))
             } else if let Some(failure) = admitted_turn_failed(method, &object["error"]) {
                 failure
@@ -419,7 +425,7 @@ impl AhapClient {
             .current_dir(&config.cwd)
             .env_clear()
             .envs(env::forwarded(&config.env, env::current))
-            .env("AHAP_VERSION", "0.1")
+            .env("AHAP_VERSION", crate::compatibility::ahap_wire_floor(crate::compatibility::AHAP))
             .env("AHAP_HARNESS", &config.harness)
             .env("AHAP_ROLE", "adapter")
             .stdin(Stdio::piped())
@@ -485,7 +491,7 @@ impl AhapClient {
         let init = rpc(
             &mut state,
             "initialize",
-            json!({"harness":config.harness,"ahapVersion":"0.1"}),
+            crate::compatibility::ahap_request(&config.harness),
             deadline.saturating_duration_since(Instant::now()),
             &config.harness,
         )
@@ -496,6 +502,7 @@ impl AhapClient {
         if init.get("harness").and_then(Value::as_str) != Some(config.harness.as_str()) {
             return Err(AhapError::Protocol);
         }
+        let protocol_version = crate::compatibility::ahap_reply_version(&init).map_err(AhapError::Incompatible)?.to_owned();
         let entries = init
             .pointer("/capabilities/methods")
             .and_then(Value::as_array)
@@ -558,6 +565,7 @@ impl AhapClient {
             concurrent_reads: init.pointer("/capabilities/concurrentReads")
                 == Some(&Value::Bool(true)),
             capabilities: Arc::new(init["capabilities"].clone()),
+            protocol_version,
             methods,
             side,
             listed: Arc::default(),
@@ -642,6 +650,10 @@ impl AhapClient {
     }
     /// Adapter-advertised initialize capabilities, preserved without inference. The snapshot is
     /// the one of the runner in place now.
+    pub fn protocol_version(&self) -> String {
+        self.live().protocol_version.clone()
+    }
+
     pub fn capabilities(&self) -> Arc<Value> {
         self.live().capabilities.clone()
     }

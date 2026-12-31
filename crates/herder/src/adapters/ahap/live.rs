@@ -12,6 +12,7 @@ pub(super) struct Live {
     pub(super) allow_owner_question_events:bool,
     pub(super) config: AhapConfig,
     pub(super) methods: HashSet<String>,
+    pub(super) protocol_version: String,
     pub(super) capabilities: Arc<Value>,
     pub(super) concurrent_reads: bool,
     pub(super) side: Arc<Side>,

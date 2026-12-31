@@ -69,8 +69,13 @@ impl MeshdClient {
         if !wire::is_read_only(tool) {
             // A write is sent only to a peer whose herder service answers;
             // otherwise the failure is known to precede dispatch.
-            match self.send(peer, wire::PING, &serde_json::json!({})).await {
-                Ok(_) => {}
+            let hello = serde_json::json!({"herderPeer":crate::compatibility::peer_advertisement()});
+            match self.send(peer, wire::PING, &hello).await {
+                Ok(reply) => match crate::compatibility::peer_state(&reply["herderPeer"]) {
+                    "update_peer" => return Err(MeshdFailure::Refused("fleet_protocol_update_peer")),
+                    "update_local" => return Err(MeshdFailure::Refused("fleet_protocol_update_local")),
+                    _ => {}
+                },
                 Err(MeshdFailure::Refused(code)) => return Err(MeshdFailure::Refused(code)),
                 Err(_) => return Err(MeshdFailure::NoService),
             }

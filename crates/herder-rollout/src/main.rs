@@ -16,6 +16,10 @@ Without SHA: the newest main that CI finished green. SHA: all 40 characters.";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!("{}", option_env!("HERDER_RELEASE_VERSION").unwrap_or("local"));
+        return;
+    }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = match run(&words) {
         Ok(true) => 0,

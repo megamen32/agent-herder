@@ -8,7 +8,12 @@ use std::{
     time::Duration,
 };
 
+use herder::compatibility::{self, AHAP};
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if herder::compatibility::print_version() {
+        return Ok(());
+    }
     let mut args = std::env::args().skip(1);
     let config_path = match args.next() {
         Some(flag) if flag == "--contract" && args.next().is_none() => {
@@ -25,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = core::parse_config(&std::fs::read_to_string(config_path)?)?;
     let mut clients: HashMap<String, AhapClient> = HashMap::new();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
+    let mut compatible = true;
     for line in io::stdin().lock().lines() {
         let line = line?;
         let request: Value = match serde_json::from_str(&line) {
@@ -45,8 +51,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let method = request["method"].as_str().unwrap_or("");
         let response = match method {
             "initialize" => {
-                json!({"result":{"protocolVersion":core::protocol_version(request["params"]["protocolVersion"].as_str()),"capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"herder-ahap-mcp","version":"0.1.0"}}})
+                let offered = request["params"]["capabilities"]["experimental"].get("agent-herder/ahap");
+                compatible = offered.is_none_or(|value| compatibility::ahap_accepts(value["version"].as_str()));
+                if compatible {
+                    json!({"result":{"protocolVersion":core::protocol_version(request["params"]["protocolVersion"].as_str()),"capabilities":{"tools":{"listChanged":true},"experimental":{"agent-herder/ahap":{"version":AHAP}}},"serverInfo":{"name":"herder-ahap-mcp","version":herder::VERSION}}})
+                } else {
+                    json!({"error":{"code":-32602,"message":"Incompatible AHAP version: update this MCP client or the bridge so their AHAP majors match."}})
+                }
             }
+            "tools/list" | "tools/call" if !compatible => json!({"error":{"code":-32602,"message":"Initialize with a compatible AHAP major first."}}),
             "ping" => json!({"result":{}}),
             "tools/list" => {
                 let methods: Vec<String> = clients
@@ -103,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         let client = &clients[&a.instance_id];
-                        adapters.push(json!({"instance_id":a.instance_id,"harness":a.harness,"capabilities":*client.capabilities()}));
+                        adapters.push(json!({"instance_id":a.instance_id,"harness":a.harness,"ahap_version":client.protocol_version(),"capabilities":*client.capabilities()}));
                     }
                     writeln!(
                         stdout,
@@ -142,6 +155,8 @@ fn error_text(error: &AhapError) -> String {
         AhapError::OutcomeUnknown | AhapError::BrowserSendUnconfirmed(_) => {
             "OutcomeUnknown: operation may have happened; verify before retrying".into()
         }
+        AhapError::Incompatible(message) => (*message).into(),
+        AhapError::Initialization { cause, .. } if matches!(cause.as_ref(), AhapError::Incompatible(_)) => error_text(cause),
         AhapError::Initialization { .. } => "adapter initialization failed".into(),
         other => format!("AHAP error: {other:?}"),
     }

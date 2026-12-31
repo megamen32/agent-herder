@@ -68,8 +68,8 @@ pub(super) async fn directory(
         }
         let peer = peer.clone();
         tasks.spawn(async move {
-            let meta = peer.metadata().await;
-            let list = if inventory && meta.is_ok() {
+            let meta = peer.report().await;
+            let list = if inventory && meta.as_ref().is_ok_and(|row| !matches!(herder::compatibility::peer_state(&row["herderPeer"]), "update_local" | "update_peer")) {
                 Some(
                     peer.read(
                         "session_list",
@@ -86,6 +86,7 @@ pub(super) async fn directory(
     #[derive(Default)]
     struct Host {
         live: bool,
+        reports: BTreeMap<String, Value>,
         reason: Option<&'static str>,
         create: Vec<String>,
         unavailable: Vec<String>,
@@ -106,6 +107,16 @@ pub(super) async fn directory(
                 continue;
             }
         };
+        let report = &meta["herderPeer"];
+        if report.is_object() {
+            host.reports.insert(peer.instance.clone(), report.clone());
+        }
+        if matches!(herder::compatibility::peer_state(report), "update_local" | "update_peer") {
+            host.reason = Some("fleet_protocol_mismatch");
+            host.unavailable.push(peer.instance.clone());
+            host.partial = true;
+            continue;
+        }
         host.live = true;
         let methods = meta
             .pointer("/capabilities/methods")
@@ -162,6 +173,12 @@ pub(super) async fn directory(
         complete &= host.live;
         let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else{"ready"},
             "createHarnesses":host.create,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
+        row["herderVersions"] = json!(host.reports.values().map(|report| json!({
+            "version":report["version"],"compatibility":herder::compatibility::peer_state(report)
+        })).fold(Vec::<Value>::new(), |mut versions, report| {
+            if !versions.contains(&report) { versions.push(report); }
+            versions
+        }));
         if let Some(reason) = host.reason {
             row["reason"] = json!(reason);
         }
@@ -190,7 +207,7 @@ pub(super) async fn directory(
     Ok(Json(if inventory {
         json!({"hosts":hosts,"pages":pages,"scopeKey":scope})
     } else {
-        json!({"hosts":hosts,"complete":complete,"scopeKey":scope,"defaultHostId":fleet.local_host,"sessionReadSupported":true})
+        json!({"hosts":hosts,"complete":complete,"scopeKey":scope,"defaultHostId":fleet.local_host,"herderVersion":herder::VERSION,"sessionReadSupported":true})
     }))
 }
 

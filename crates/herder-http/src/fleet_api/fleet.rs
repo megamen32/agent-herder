@@ -42,6 +42,10 @@ impl Fleet {
             // The owner's own answer below verifies the target. Metadata only names
             // the reason when that answer fails too.
             let metadata = peer.metadata().await;
+            if let Err(error @ ("fleet_protocol_update_peer" | "fleet_protocol_update_local" | "fleet_protocol_mismatch")) = metadata {
+                last_error = Some(error);
+                continue;
+            }
             let mapping = peer
                 .read(
                     "session_resolve",

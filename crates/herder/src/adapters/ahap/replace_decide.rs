@@ -71,6 +71,7 @@ pub(super) fn startup_text(error: &AhapError) -> String {
 pub(super) fn cause_kind(error: &AhapError) -> &'static str {
     match error {
         AhapError::InvalidConfig => "invalid configuration",
+        AhapError::Incompatible(message) => message,
         AhapError::Protocol => "protocol error",
         AhapError::Remote => "refused the request",
         AhapError::BeforeSend => "not sent",

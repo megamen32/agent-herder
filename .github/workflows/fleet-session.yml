@@ -47,6 +47,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  wire-compatibility:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    name: Peer and AHAP compatibility with the last numbered release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/herder -> ../../target-compat
+            crates/herder-http -> ../../target-compat
+            deploy/fleet/owner-bootstrap -> ../../../target-compat
+          shared-key: release-wire-compat
+      - name: Fetch the published baseline and run the cross-version matrix
+        run: scripts/check-release-compatibility.sh
   routing:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     uses: ./.github/workflows/routing.yml
@@ -95,6 +121,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -102,6 +129,13 @@ jobs:
       - run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
       - run: npm ci --ignore-scripts
       - run: npx vite build --config vite.config.ts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Stamp the web build
+        env:
+          RELEASE_TAG: ${{ inputs.version }}
+        run: python3 scripts/herder_version.py version "$GITHUB_SHA" --version "$RELEASE_TAG" > dist/web-static/VERSION
       - uses: actions/upload-artifact@v4
         with:
           name: web-static
@@ -130,14 +164,15 @@ jobs:
             files: herder-rollout
           - part: herder
             manifest: crates/herder/Cargo.toml
-            files: herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap
+            files: herder herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap herder_ahap_mcp
     env:
-      HERDER_RELEASE_VERSION: ${{ inputs.version || (contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && format('dev-{0}', github.sha)) || '' }}
+      RELEASE_TAG: ${{ inputs.version }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -147,9 +182,14 @@ jobs:
             crates/herder -> ../../target-rust-core
           shared-key: rust-release-22.04-${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - name: Release build of the deployed binaries
         shell: bash
         run: |
+          HERDER_RELEASE_VERSION=$(python3 scripts/herder_version.py version "$GITHUB_SHA" --version "$RELEASE_TAG")
+          export HERDER_RELEASE_VERSION
           bins=(); for f in ${{ matrix.files }}; do bins+=(--bin "$f"); done
           cargo build --locked --release --manifest-path "${{ matrix.manifest }}" "${bins[@]}"
           mkdir part && cd target-rust-core/release && cp ${{ matrix.files }} ../../part/
@@ -194,10 +234,14 @@ jobs:
         run: |
           mkdir release-binaries
           cd target-rust-core/release
-          cp herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap herder-rollout ahap-owner-bootstrap ../../release-binaries/
+          cp herder-http herder herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap herder_ahap_mcp herder-rollout ahap-owner-bootstrap ../../release-binaries/
           cd ../../release-binaries
           git rev-parse HEAD > SOURCE_SHA
-          sha256sum herder* ahap-owner-bootstrap > SHA256SUMS
+          ./herder-http --version > VERSION
+          for bin in herder herder_native_stdio herder_zcode_ahap herder_ahap_mcp; do
+            test "$(./"$bin" --version)" = "$(cat VERSION)"
+          done
+          sha256sum herder* ahap-owner-bootstrap VERSION > SHA256SUMS
           tar --zstd -cf ../release-binaries.tar.zst *
       - uses: actions/upload-artifact@v4
         with:

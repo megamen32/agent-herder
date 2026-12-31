@@ -35,8 +35,10 @@ def receipt(folder, expected_sha):
     if sha!=expected_sha or inner_target!=target:
         raise ValueError("inner source or target mismatch")
     if release_channel.parse_version(version):
-        tag=version
-    elif re.fullmatch(r"dev-\d{8}\.\d{4}-"+sha[:8],version):
+        tag=version  # archives created before the SemVer stamp
+    elif release_channel.parse_version("v"+version):
+        tag="v"+version
+    elif re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-dev\.[1-9]\d*\+"+sha,version) or re.fullmatch(r"dev-\d{8}\.\d{4}-"+sha[:8],version):
         tag="dev"
     else:
         raise ValueError("invalid native release version")

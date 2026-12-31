@@ -153,7 +153,7 @@ impl<'a> Profile<'a> {
             caps["quotaWait"] = json!(true);
             caps["quotaRetry429"] = json!(true);
         }
-        json!({"harness":self.harness,"name":self.harness,"capabilities":caps})
+        crate::compatibility::ahap_advertise(json!({"harness":self.harness,"name":self.harness,"capabilities":caps}))
     }
 
     fn call(&self, name: &str, params: Value) -> Result<Call, Fault> {
@@ -173,10 +173,12 @@ impl<'a> Profile<'a> {
         match method {
             "initialize"
                 if phase != Phase::New
-                    || params["harness"] != self.harness
-                    || params["ahapVersion"] != "0.1" =>
+                    || params["harness"] != self.harness =>
             {
                 Err(PARAMS)
+            }
+            "initialize" if !crate::compatibility::ahap_accepts_request(&params) => {
+                Err(fault(-32602, crate::compatibility::UPDATE_HERDER))
             }
             "initialize" => Ok(Action::Initialized(self.initialize_result())),
             _ if phase == Phase::New => Err(INVALID),

@@ -24,7 +24,7 @@ pub fn contract_document() -> Value {
         (m.name.to_owned(), json!({"tool":m.tool,"required":m.requirement==Requirement::Required,
             "effect":effect,"retryable":may_retry(m.name),"params":m.params_schema(),"result":m.result_schema()}))
     }).collect();
-    json!({"ahapVersion":Version::V01,"methods":methods,
+    json!({"ahapVersion":crate::compatibility::AHAP,"methods":methods,
         "initialize":{"params":schema::<InitializeParams>(),"result":schema::<InitializeResult>()},
         "shutdown":{"params":schema::<Empty>(),"result":schema::<()>()},
         "event":schema::<HarnessEvent>(),"error":schema::<RpcError>(),
