@@ -81,6 +81,59 @@ fn only_one_exact_name_is_found() {
 }
 
 #[test]
+fn enable_can_only_use_a_recognized_saved_app() {
+    let list = listing(answer(true)).unwrap();
+    let app = named(&list, "docs").unwrap().unwrap();
+    let disabled = Plugin { enabled: false, ..app.clone() };
+    let unrecognized = Plugin { app: None, ..app.clone() };
+    for (app, expected) in [
+        (Some(app), Ok(app)),
+        (None, Err("not_found_in_scope")),
+        (Some(&disabled), Err("chatgpt_saved_app_disabled")),
+        (Some(&unrecognized), Err("chatgpt_saved_app_not_recognized")),
+    ] {
+        assert_eq!(saved_app(app), expected);
+    }
+}
+
+#[test]
+fn saved_account_link_is_reused_and_only_a_visible_connect_control_is_used() {
+    use SavedConnection::{Connect, Report};
+    use ExtensionOutcome::{NotConfirmed, NotConnected, Working};
+    for (links, connect, expected) in [
+        (json!(["ACTIVE"]), false, Report(Working)),
+        (json!(["ACTIVE"]), true, Report(Working)),
+        (json!([]), true, Connect),
+        (json!([]), false, Report(NotConnected)),
+        (json!(null), false, Report(NotConfirmed)),
+        (json!(null), true, Connect),
+    ] {
+        // App-page observations never need to include the server's URL for enable.
+        let page: AppPage = serde_json::from_value(json!({"links": links, "connect": connect})).unwrap();
+        assert_eq!(saved_connection(&page), expected);
+    }
+}
+
+#[test]
+fn the_connection_receipt_counts_the_effect_and_pins_the_saved_app() {
+    let list = listing(answer(true)).unwrap();
+    let app = named(&list, "docs").unwrap().unwrap();
+    let replacement = Plugin { id: "another".into(), ..app.clone() };
+    let new_connector = Plugin { app: Some("asdk_app_2".into()), ..app.clone() };
+    for (effect, without_link, with_link, accepts_replacement) in [
+        (ConnectEffect::Created, true, true, true),
+        (ConnectEffect::Existing, false, false, true),
+        (ConnectEffect::Saved(app), false, true, false),
+    ] {
+        assert_eq!(effect.changed(false), without_link);
+        assert_eq!(effect.changed(true), with_link);
+        assert!(effect.accepts(app));
+        assert_eq!(effect.accepts(&replacement), accepts_replacement);
+        assert_eq!(effect.accepts(&new_connector), accepts_replacement);
+    }
+}
+
+#[test]
 fn only_a_whole_list_proves_a_deletion() {
     for (complete, id, expected) in [
         (true, "plugin_asdk_app_9", true),
