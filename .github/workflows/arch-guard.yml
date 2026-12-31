@@ -30,3 +30,7 @@ jobs:
           python3 -m pip install --quiet pytest
           python3 -m pytest -q tests/native/test_check_remove_after.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_full_build_once.py tests/native/test_tested_tree.py tests/native/test_traz.py
           python3 scripts/check_remove_after.py
+      - name: Check replaced code
+        env:
+          REPLACED_CODE_PR_BODY: ${{ github.event_path }}
+        run: python3 scripts/check_replaced_code.py --manifest docs/replaced-code.json --base "${{ github.event.pull_request.base.sha }}"

@@ -1,0 +1,15 @@
+{
+  "paths": [
+    {
+      "old": "packages/agent-resume/src/legacy-retirement.ts",
+      "replacement": "crates/herder/src/workflows/resume.rs",
+      "remove_after": "2027-06-30"
+    }
+  ],
+  "disabled_features": [
+    {
+      "setting": "new_feature_enabled",
+      "replacement": "the existing implementation or a removal entry"
+    }
+  ]
+}
