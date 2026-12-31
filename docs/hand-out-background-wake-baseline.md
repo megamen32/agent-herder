@@ -35,6 +35,39 @@ python3 scripts/report-hand-out-background-wakes.py \
   --db ~/.local/share/opencode/opencode.db --end 2026-12-31T15:00:00+03:00
 \`\`\`
 
+## Red probe at the OpenCode HTTP boundary
+
+On server-100, the installed OpenCode v2.6.7 started a fake-model turn after a
+completed `waits` answer. The fixture waited for that exact terminal answer,
+confirmed one live shell in the same session, then released its file barrier.
+No user input was sent after the original prompt. The fake provider received
+a new request with the shell's `<background-result>`, and the quiet cancel of
+the job from the earlier snapshot still returned HTTP 204.
+
+Run this expected-red probe in the existing disposable native test stand,
+using the installed native binary (not the service-selecting launcher):
+
+```sh
+export PATH="$HOME/.npm-global/bin:$PATH"
+python3 -uB tests/native/launch.py -- \
+  python3 -uB "$PWD/tests/native/opencode_worker_end_probe.py" \
+  --opencode "$(readlink -f "$(command -v opencode)")"
+```
+
+```text
+Native waits answer is terminal; 1 background shell is still running.
+Quiet cancel HTTP 204; model turns started by the shell result: 1.
+RuntimeError: a completed shell started another model turn after the waits answer
+```
+
+This deliberately exercises the losing side of a read-then-cancel race. It
+proves an HTTP 204 is not evidence that the completion was fenced. It does
+not drive Herder's acceptance, test persistent-work survival, or substitute
+for the hand-out acceptance test below. [OpenCode's open archive-wake PR][archive]
+would suppress the automatic wake for archived sessions; it does not stop
+shells or provide a hand-out settlement operation for a session that must
+remain available to letters.
+
 ## Remaining runtime work
 
 - The native OpenCode workflow reader in
@@ -61,6 +94,9 @@ python3 scripts/report-hand-out-background-wakes.py \
   an already queued result cannot start a model request after success, while
   an already admitted real letter can run. It must leave persistent work and
   real inbox items alone and acknowledge only after the covered jobs stop.
+  OpenCode already records `persistent: true` for explicitly persistent shell
+  jobs when that tool option is enabled; use the native marker rather than
+  guessing from command text.
   Repeating settlement for the same reply must read back the same result. Only
   then should the adapter declare support in AHAP; no capability by inference
   from OpenCode version or the presence of the job-cancel endpoint.
@@ -79,6 +115,7 @@ python3 scripts/report-hand-out-background-wakes.py \
 
 [cancel]: https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/job.ts#L680-L706
 [api]: https://github.com/anomalyco/opencode/blob/v2.7.0/packages/protocol/src/groups/job.ts
+[archive]: https://github.com/anomalyco/opencode/pull/75498
 
 ## After rollout
 
