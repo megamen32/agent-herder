@@ -122,13 +122,11 @@ fn redact_account(entry: &Value) -> Value {
 
 async fn view(owner: &Owner, doc: Document) -> Json<Value> {
     let inventory = owner.instances().await;
+    let adapters = super::adapter_listing::harness_declarations(
+        inventory.as_deref().unwrap_or_default(),
+    );
     let mut ids: BTreeSet<_> = doc.harnesses.keys().cloned().collect();
-    if let Ok(rows) = &inventory {
-        ids.extend(
-            rows.iter()
-                .filter_map(|r| r["harness"].as_str().map(str::to_owned)),
-        );
-    }
+    ids.extend(adapters.keys().map(|id| (*id).to_owned()));
     let default_limit = env::var("AGENT_HERDER_BROWSER_CHAT_PREWARM_LIMIT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -138,7 +136,8 @@ async fn view(owner: &Owner, doc: Document) -> Json<Value> {
     let rows:Vec<_>=ids.into_iter().map(|id|{
         let default=Entry::default();
         let e=doc.harnesses.get(&id).unwrap_or(&default);
-        json!({"id":id,"name":id,"pollingEnabled":e.polling_enabled.unwrap_or(doc.polling_enabled),"pollingOverride":e.polling_enabled,"hooksEnabled":e.hooks_enabled.unwrap_or(true),"hooksOverride":e.hooks_enabled,"promptPollingEnabled":e.prompt_polling_enabled.unwrap_or(true),"promptPollingOverride":e.prompt_polling_enabled,"prewarmLimit":e.prewarm_limit.unwrap_or(default_limit),"prewarmLimitOverride":e.prewarm_limit})
+        let availability = adapters.get(id.as_str()).map(|(status, _)| *status);
+        json!({"id":id,"name":id,"availability":availability,"pollingEnabled":e.polling_enabled.unwrap_or(doc.polling_enabled),"pollingOverride":e.polling_enabled,"hooksEnabled":e.hooks_enabled.unwrap_or(true),"hooksOverride":e.hooks_enabled,"promptPollingEnabled":e.prompt_polling_enabled.unwrap_or(true),"promptPollingOverride":e.prompt_polling_enabled,"prewarmLimit":e.prewarm_limit.unwrap_or(default_limit),"prewarmLimitOverride":e.prewarm_limit})
     }).collect();
     v["harnesses"] = json!(rows);
     v["ok"] = json!(true);

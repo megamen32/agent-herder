@@ -28,6 +28,7 @@ import { SwitchedOffLine } from "../switched-off.js";
 export interface HarnessRuntimeHarnessView {
   id: string;
   name: string | null;
+  availability?: "active" | "not_installed" | "unavailable" | null;
   pollingEnabled: boolean;
   pollingOverride: boolean | null;
   promptPollingEnabled: boolean;
@@ -54,7 +55,7 @@ export interface HarnessRuntimeView {
 
 /** The harnesses whose sessions live on a site the herder can watch. */
 export function environmentName({id, name}: Pick<HarnessRuntimeHarnessView, 'id' | 'name'>): string {
-  return ({chatgpt: 'ChatGPT', codex: 'Codex', zai: 'Z.ai'} as Record<string, string>)[id] || name || 'Среда без названия';
+  return ({none: 'Без среды', chatgpt: 'ChatGPT', codex: 'Codex', zai: 'Z.ai'} as Record<string, string>)[id] || name || 'Среда без названия';
 }
 
 export function environmentText(enabled: boolean, scannedAt?: number): string {
@@ -63,7 +64,9 @@ export function environmentText(enabled: boolean, scannedAt?: number): string {
 }
 
 /** Whether an environment works, in a word and a coloured dot. */
-export function environmentState(harness: Pick<HarnessRuntimeHarnessView, 'hooksEnabled' | 'inventory'>): { tone: 'ok' | 'wait'; word: string; detail: string } {
+export function environmentState(harness: Pick<HarnessRuntimeHarnessView, 'hooksEnabled' | 'inventory' | 'availability'>): { tone: 'ok' | 'wait'; word: string; detail: string } {
+  if (harness.availability === 'not_installed') return { tone: 'wait', word: 'Не установлена', detail: 'Можно работать без среды или установить только ту, которой пользуетесь.' };
+  if (harness.availability === 'unavailable') return { tone: 'wait', word: 'Недоступна', detail: 'Остальные среды и функции пастуха работают независимо.' };
   return {
     tone: harness.hooksEnabled ? 'ok' : 'wait',
     word: harness.hooksEnabled ? 'Работает' : 'Не работает',
@@ -282,7 +285,7 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
             </a>
             <label className="switch-label">
               <span>События</span>
-              <input type="checkbox" role="switch" className="switch" checked={harness.hooksEnabled} disabled={busy}
+              <input type="checkbox" role="switch" className="switch" checked={harness.hooksEnabled} disabled={busy || harness.availability === 'not_installed'}
                 aria-label={`События: ${name}`}
                 onChange={() => void changeHarness(harness.id, 'hooksEnabled', !harness.hooksEnabled, harness.hooksEnabled ? `События ${name} выключены.` : `События ${name} включены.`)} />
             </label>
