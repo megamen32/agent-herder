@@ -220,6 +220,21 @@ test("completed hand-out without an answer requests only exact conditional recov
   }]);
 });
 
+// The workflow dispatcher wraps completed results if a run saved artifacts.
+test("an ended run with an artifact and no answer frees the exact active claim on the next pass", async () => {
+  const item = { topic: "agent-herder", id: "watchdog-tick-on-events", me: "herder-hands-ended", run_id: "ended", revision: "claim" };
+  const status = { state: "completed", metadata: { workflow: "hand-out", workflow_name: "hand-out" },
+    result: { value: [], artifacts: { "dot-action": { id: "dot-action" } } } };
+  const { sets } = await run([], [], undefined, [item], { ended: status });
+  expect(sets).toEqual([expect.objectContaining({ id: item.id, state: "open", recoverRevision: "claim" })]);
+});
+
+test("definitive worker exit is handed back distinctly from an unreadable worker", async () => {
+  const died = Object.assign(new Error("worker process exited without an answer"), { workerGone: true });
+  const { sets } = await run(["a"], [died]);
+  expect(sets.at(-1).answer).toMatchObject({ outcome: "worker_gone" });
+});
+
 test("an unknown holder status does not stop the pass or release that item", async () => {
   const order: string[] = [];
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
