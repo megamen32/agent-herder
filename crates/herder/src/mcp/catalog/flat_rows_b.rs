@@ -33,7 +33,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "wait_register",
         tool: "wait",
         action: Some("register"),
-        description: "Register a durable wake: an idle session waits for its next turn, not its last completed turn; a running session waits for that turn. If the delivery or letter gives you the exact turn ID, pass it in kind.binding.turns with kind.kind=sessions; end your turn.",
+        description: "Register a durable wake: an idle session waits for its next turn, not its last completed turn; a running session waits for that turn. Given the exact turn ID, pass it in kind.binding.turns with kind.kind=sessions; end your turn.",
         read_only: false,
     },
     Flat {
@@ -159,7 +159,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_post",
         tool: "mailbox_post",
         action: None,
-        description: "Write shared mail. Pass a random nonce to deduplicate retries. For a notice, copy its topic and full recipient id (including ~code) as me; set replyTo to the letter number. For a full letter, you can instead end your turn with `Answer <topic>#<number>: …` and no tool call after it. Always set tag; important, question and answers to questions request a wake. to can be a member id, alias or role@project; addresses shows who holds each role. Without topic, use the role's project or agents. wakes with wakeStatus=requested lists wake attempts, not delivery; failures or missing confirmation arrive in a letter to the sender. asleep explains which members cannot be woken and why.",
+        description: "Write shared mail. Pass a random nonce to deduplicate retries. For a notice, copy its topic and full recipient id (including ~code) as me; set replyTo to the letter number. For a full letter, you can instead end your turn with `Answer <topic>#<number>: …` and no tool call after it. Always set tag; important, question and answers to questions request a wake. to can be a member id, alias or role@project; addresses shows who holds each role. Without topic, use the role's project or agents. wakes with wakeStatus=requested lists wake attempts, not delivery; a failed or unconfirmed wake is reported to the sender. asleep explains which members cannot be woken and why.",
         read_only: false,
     },
     Flat {
@@ -194,7 +194,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_list",
         tool: "goal_list",
         action: None,
-        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it; models: who to give it to by its size, the first choice first; a branch of the plan tree has need, reason and children counts, an item under one its path of ids; brief:true gives branches only, id one item), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
+        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it; models: who to give it to by its size, the first choice first), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
         read_only: true,
     },
     Flat {

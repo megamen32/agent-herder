@@ -171,9 +171,9 @@ async fn unknown_delivery_effect_is_not_retried() {
     application.jobs.update(&run.id, |job| {
         let result = job.result.as_mut().unwrap();
         let key = result["pending"][0]["key"].as_str().unwrap().to_owned();
-        let row = &mut result["dispatch"][key];
-        row["started_at"] = json!(1);
-        row["expiry_seen_at"] = json!(1);
+        // The ask has no wall clock limit here, so the receipt deadline is what ends it:
+        // past it herder gives the unknown effect up and never sends the message again.
+        result["dispatch"][key]["dispatched_at"] = json!(1);
     }).unwrap();
     let done = terminal_with_ticks(&application, &run.id).await;
 
