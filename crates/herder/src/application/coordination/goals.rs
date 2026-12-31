@@ -2,6 +2,7 @@
 //! is left. Goals live in the topic file next to the letters but are read
 //! separately.
 
+use super::channel::personal;
 use super::channel::{Channel, Goal, GoalState, Task, TodoState, gains, plan_hint, standing};
 #[cfg(unix)]
 use super::harness_lists::lists_json;
@@ -9,7 +10,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, owner_hint, topic_for_workspace,
+    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_task, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -62,6 +63,7 @@ struct SetArgs {
     todos: Option<Vec<Todo>>,
     session: Option<String>,
     id: Option<String>,
+    goal_id: Option<String>,
     title: Option<String>,
     area: Option<String>,
     assignee: Option<String>,
@@ -175,6 +177,14 @@ fn goal_json(topic: &str, goal: &Goal) -> Value {
     value
 }
 
+#[cfg(unix)]
+fn personal_summary(topic: &str, goal: &Goal) -> Value {
+    json!({
+        "id": goal.id, "text": goal.text, "since": goal.since,
+        "close": {"topic": topic, "me": goal.from, "goalId": goal.id, "state": "done"},
+    })
+}
+
 fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value {
     let mut value = serde_json::to_value(task).expect("task serializes");
     value["topic"] = json!(topic);
@@ -284,7 +294,7 @@ fn shown(channel: &Channel, all: bool) -> Vec<&Goal> {
 
 /// Goals as text for a link page. Agents' words are quoted, so they cannot
 /// pass for the page's own instructions.
-pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harnesses: &Listing) -> String {
+pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harnesses: &Listing, now_ms: i64) -> String {
     let quoted = |text: &str| -> String {
         text.lines()
             .map(|line| format!("> {line}\n"))
@@ -334,7 +344,10 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harness
     };
     let goals: String = shown(channel, all)
         .into_iter()
-        .map(|goal| entry(&goal.from, goal))
+        .map(|goal| {
+            let silence = if personal::silent(goal, now_ms) { ", молчит" } else { "" };
+            entry(&format!("{} ({}{silence})", goal.from, goal.id.as_deref().unwrap_or_default()), goal)
+        })
         .collect();
     let closed = channel.goals.len() - shown(channel, false).len() + channel.tasks.len()
         - shown_tasks(channel, false).len();
@@ -381,6 +394,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 via: Some(ctx.via.clone()),
                 at: Some(ctx.at.clone()),
             };
+            if shared && args.goal_id.is_some() {
+                return Err("invalid_arguments".into());
+            }
             if shared {
                 // The author gets the letter when the item becomes due.
                 let named = [Some(args.me.clone()), args.assignee.clone()];
@@ -506,19 +522,31 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required".into());
             }
-            let (goal, changed) = store
-                .transact(&path, |channel| match decide_goal(channel, line.clone()) {
-                    Ok((goal, line)) => Outcome {
-                        result: Ok((goal, line.is_some())),
-                        line,
-                    },
-                    Err(code) => Outcome {
-                        line: None,
-                        result: Err(code),
-                    },
-                })
-                .map_err(io)??;
-            Ok(json!({"goal": goal_json(&topic, &goal), "changed": changed, "file": path}))
+            let session = ctx.session.as_deref().map(canonical).or(own_session);
+            let line = GoalLine { session, ..line };
+            let (result, changed) = store.transact(&path, |channel| {
+                let Outcome { line, result } = personal::decide(
+                    channel, line.clone(), args.goal_id.as_deref(), ctx.mark.as_deref(), &ctx.new_id,
+                );
+                Outcome { result: (result, line.is_some()), line }
+            }).map_err(io)?;
+            match result {
+                Ok(saved) => {
+                    let others: Vec<_> = saved.others.iter().map(|goal| personal_summary(&topic, goal)).collect();
+                    let mut answer = json!({"goal": goal_json(&topic, &saved.goal), "changed": changed, "file": path});
+                    if !others.is_empty() {
+                        answer["otherActive"] = json!(others);
+                        answer["hint"] = json!("Use a close call with goal_set only if that goal is yours and finished.");
+                    }
+                    Ok(answer)
+                }
+                Err(personal::Refusal::Code(code)) => Err(code.into()),
+                Err(personal::Refusal::Ambiguous(candidates)) => Ok(json!({
+                    "code": "ambiguous_goal", "effect": "none", "changed": false,
+                    "candidates": candidates.iter().map(|goal| personal_summary(&topic, goal)).collect::<Vec<_>>(),
+                    "hint": "Nothing changed. Pass goalId for your own goal. Use a close call only if it is yours and finished.",
+                })),
+            }
         }
         "goal_list" => {
             let args: ListArgs = refusal::arguments(args)?;
@@ -620,7 +648,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
                 }));
                 areas.extend(areas_json(topic, &channel));
-                goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
+                goals.extend(shown.into_iter().map(|goal| {
+                    let mut row = goal_json(topic, goal);
+                    if personal::silent(goal, ctx.now_ms) {
+                        row["silent"] = json!(true);
+                    }
+                    row
+                }));
             }
             let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
             if let Some(lines) = told.pop() {
