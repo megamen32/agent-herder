@@ -242,3 +242,60 @@ fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
     assert_eq!(set(None, 15, json!({"goalId":new["goal"]["id"],"state":"cancelled"}))["goal"]["state"], "cancelled");
     assert_eq!(list(16)["goals"], json!([]));
 }
+
+#[cfg(unix)]
+#[test]
+fn ci_repair_l_with_only_dot_and_dot_banned_reports_a_route_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let models = serde_json::from_value(json!({
+        "sizes": {"L": ["Other"]},
+        "projects": {"ci-repair": {"sizes": {"L": ["ChatGPT Dot"]}, "without": ["Dot"], "folder": dir.path()}},
+        "places": {"ChatGPT Dot": {"members": ["maha-dot", "pro100-dot"]}, "Other": {"instance": "oc"}}
+    })).unwrap();
+    worker_models::file::write(&store, models).unwrap();
+    // The hand-out reads this isolated cache without starting a live limits refresh.
+    std::fs::write(store.root().join("worker-limits.json"), "{}").unwrap();
+    let ctx = Context {
+        now_ms: 0, at: "1970-01-01T00:00:00Z".into(), new_id: "run".into(), new_key: "test".into(),
+        via: "test".into(), session: None, mark: None, public_base: "https://herder.example".into(),
+        harnesses: Default::default,
+    };
+    let invoke = |tool, mut args: Value| {
+        args["topic"] = json!("ci-repair");
+        call(&store, tool, args, &ctx, None).unwrap()
+    };
+    let mut nonce = None;
+    for urgent in [false, true] {
+        invoke("goal_set", json!({"id":"repair","me":"lead","text":"Repair CI","state":"open","size":"L","urgent":urgent}));
+        let list = invoke("goal_list", json!({}));
+        let item = &list["tasks"][0];
+        assert_eq!(item["state"], "open");
+        assert_eq!(item["standing"], "route_error", "{list}");
+        let reason = item["notStarted"].as_str().unwrap();
+        let detail = invoke("goal_list", json!({"id":"repair"}));
+        assert_eq!(detail["item"]["standing"], "route_error", "{detail}");
+        assert_eq!(detail["item"]["notStarted"], reason);
+        for part in ["L", "without", "ChatGPT Dot"] {
+            assert!(reason.contains(part), "{reason}");
+        }
+        let hand_out = invoke("goal_list", json!({"start": 1}));
+        assert_eq!(hand_out["start"], json!([]));
+        assert_eq!(hand_out["routeErrors"][0]["id"], "repair", "{hand_out}");
+        assert_eq!(hand_out["routeErrors"][0]["reason"], reason);
+        assert!(hand_out["letters"][0]["text"].as_str().unwrap().contains(reason));
+        let current_nonce = hand_out["letters"][0]["nonce"].clone();
+        if let Some(previous) = nonce.replace(current_nonce.clone()) {
+            assert_eq!(previous, current_nonce);
+        }
+    }
+
+    let mut fixed = worker_models::file::read(&store).0;
+    fixed.projects.get_mut("ci-repair").unwrap().without.clear();
+    worker_models::file::write(&store, fixed).unwrap();
+    // Even with no member free, the repaired route is valid and the item is not an error.
+    let item = &invoke("goal_list", json!({}))["tasks"][0];
+    assert_eq!(item["standing"], "free");
+    assert_eq!(item["route"][0]["members"], json!(["maha-dot", "pro100-dot"]));
+    assert_eq!(invoke("goal_list", json!({"start": 1}))["routeErrors"], json!([]));
+}

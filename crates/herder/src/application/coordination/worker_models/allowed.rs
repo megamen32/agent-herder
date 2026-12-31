@@ -37,7 +37,7 @@ fn begins(whole: &str, part: &str) -> bool {
 
 /// The account of an instance and model; the most exact place wins. An account
 /// named inside the model id needs no place of its own.
-pub(super) fn account(models: &WorkerModels, instance: &str, model: Option<&str>) -> Option<String> {
+pub(in crate::application::coordination) fn account(models: &WorkerModels, instance: &str, model: Option<&str>) -> Option<String> {
     let place = model.map_or(instance.to_owned(), |model| format!("{instance}/{model}"));
     let (_, found) = models.account_places.iter()
         .flat_map(|(account, places)| places.iter().map(move |known| (known, account)))
@@ -96,9 +96,12 @@ pub fn concerns(models: &WorkerModels, instance: &str) -> bool {
 
 /// Whether the project takes this place of the hand-out.
 pub fn takes(models: &WorkerModels, topic: &str, instance: &str, model: Option<&str>) -> bool {
-    account(models, instance, model).is_none_or(|account| {
-        models.projects.iter().filter(|(name, project)| called(name, project, topic)).all(|(_, project)| permits(project, &account))
-    })
+    account(models, instance, model).is_none_or(|account| topic_rule(models, topic, &account).is_none())
+}
+
+pub(in crate::application::coordination) fn topic_rule<'a>(models: &'a WorkerModels, topic: &str, account: &str) -> Option<&'a str> {
+    models.projects.iter().find(|(name, project)| called(name, project, topic) && !permits(project, account))
+        .map(|(name, _)| name.as_str())
 }
 
 /// All projects with a rule that these paths belong to (`refusal`).

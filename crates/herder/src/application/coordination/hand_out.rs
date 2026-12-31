@@ -12,6 +12,7 @@ use std::cmp::Reverse;
 mod accounts;
 mod ladder;
 mod pace;
+pub(super) mod routing;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
@@ -104,7 +105,15 @@ pub(super) fn every_name(steps: &[String], usual: Vec<String>) -> Vec<String> {
 
 /// The places a folder takes: it may lie in another project as well, whose accounts count too.
 pub(super) fn in_folder(models: &WorkerModels, mut route: Vec<Place>, folder: &str) -> Vec<Place> {
-    route.retain(|place| allowed::refusal(models, &[folder.into()], &place.instance, place.model.as_deref()).is_none());
+    let paths = [folder.into()];
+    route.retain_mut(|place| {
+        if place.instance.is_empty() {
+            place.members.retain(|member| allowed::refusal(models, &paths, member, None).is_none());
+            !place.members.is_empty()
+        } else {
+            allowed::refusal(models, &paths, &place.instance, place.model.as_deref()).is_none()
+        }
+    });
     route
 }
 
@@ -136,12 +145,11 @@ impl Folders {
     }
 }
 
-pub(super) fn reason(enabled: bool, folder: Option<&str>, exists: bool, routed: bool) -> Option<&'static str> {
-    match (enabled, folder, exists, routed) {
-        (false, _, _, _) => Some("Hand-out is off for this project; enable it in settings."),
-        (_, None, _, _) => Some("No folder known; pass cwd or set the project folder."),
-        (_, _, false, _) => Some("Folder not found on this machine; set an existing project folder."),
-        (_, _, _, false) => Some("No model in this list has a place; set where to run one in settings."),
+pub(super) fn reason(enabled: bool, folder: Option<&str>, exists: bool) -> Option<&'static str> {
+    match (enabled, folder, exists) {
+        (false, _, _) => Some("Hand-out is off for this project; enable it in settings."),
+        (_, None, _) => Some("No folder known; pass cwd or set the project folder."),
+        (_, _, false) => Some("Folder not found on this machine; set an existing project folder."),
         _ => None,
     }
 }
@@ -464,13 +472,13 @@ mod tests {
 
     #[test]
     fn reasons_explain_what_to_fix() {
-        for (enabled, folder, exists, routed, text) in [
-            (false, None, false, false, "off"), (true, None, false, true, "cwd"),
-            (true, Some("/p"), false, true, "not found"), (true, Some("/p"), true, false, "model"),
+        for (enabled, folder, exists, text) in [
+            (false, None, false, "off"), (true, None, false, "cwd"),
+            (true, Some("/p"), false, "not found"),
         ] {
-            assert!(reason(enabled, folder, exists, routed).unwrap().contains(text));
+            assert!(reason(enabled, folder, exists).unwrap().contains(text));
         }
-        assert_eq!(reason(true, Some("/p"), true, true), None);
+        assert_eq!(reason(true, Some("/p"), true), None);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_task, follow_hint, owner_hint, topic_for_workspace,
+    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, Standing, TaskLine, Todo, decide_task, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -192,24 +192,30 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
     value
 }
 
+#[cfg(unix)]
+fn mark_route_error(value: &mut Value, reason: String) {
+    value["standing"] = json!("route_error");
+    value["notStarted"] = json!(reason);
+}
+
 /// An open item with its size also says which models to give it to, where they
 /// can be started and in which folder.
 #[cfg(unix)]
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
-        let names = hand_out::every_name(&hand_out::steps(models, topic, task), hand_out::names(models, topic, task, size));
-        let route = worker_models::project_route(models, topic, &names);
-        value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
-        let route = match folder { Some(folder) => hand_out::in_folder(models, route, folder), None => route };
+        let (names, route) = hand_out::routing::configured(models, topic, task, size, folder);
+        value["models"] = json!(names);
         value["route"] = json!(route);
         value["folder"] = json!(folder);
         if value["standing"] == "free" {
+            if let Some(reason) = hand_out::routing::empty_reason(models, topic, task, size, folder, &names, &route) {
+                mark_route_error(&mut value, reason);
+                return value;
+            }
             let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
-            if task.without_gpt && route.is_empty() && enabled {
-                value["notStarted"] = json!("GPT refused it (cyber_policy); it waits for a model that is not GPT.");
-            } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
+            if let Some(reason) = hand_out::reason(enabled, folder, exists) {
                 value["notStarted"] = json!(reason);
             } else if slots.fitting(route, task.urgent).is_none() {
                 value["notStarted"] = json!("The accounts on this route are at the time mark of their week, at their own number of items, or have nearly used their short window. It begins by itself when the mark moves on; urgent: true begins it now.");
@@ -533,7 +539,22 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
-                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
+                let detail = |channel: &Channel, task: &Task, mut value: Value| {
+                    let Some(size) = task.size.filter(|_| standing(channel, task, ctx.now_ms) == Standing::Free) else { return value; };
+                    let Some(topic) = picked.as_deref() else { return value; };
+                    let mut models = worker_models::file::read(store).0;
+                    if let Some(jobs) = jobs.filter(|_| models.ladder.is_some()) {
+                        models.tried = super::model_results_read::tried(store, jobs);
+                    }
+                    let folders = hand_out::Folders::default();
+                    let folder = folders.find(&models, topic, task.cwd.as_deref());
+                    let (names, route) = hand_out::routing::configured(&models, topic, task, size, folder);
+                    if let Some(reason) = hand_out::routing::empty_reason(&models, topic, task, size, folder, &names, &route) {
+                        mark_route_error(&mut value, reason);
+                    }
+                    value
+                };
+                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms, detail)
                     .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()))
                     .map_err(Refusal::from);
             }
@@ -576,7 +597,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 super::worker_limits::for_start(store, models, ctx.now_ms / 1000)
             } else { (models, Value::Null) };
             let mut models = models;
-            if let Some(jobs) = jobs.filter(|_| args.start.is_some() && models.ladder.is_some()) {
+            if let Some(jobs) = jobs.filter(|_| models.ladder.is_some()) {
                 models.tried = super::model_results_read::tried(store, jobs);
             }
             let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
@@ -587,11 +608,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     slots.free_members(hand_out_member::room(&hand_out_member::seen(&members, &all()?, &Default::default(), ctx.now_ms)));
                 }
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
-                let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
+                let mut letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
                     .iter().filter_map(hand_out::refusal_letter).collect();
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
                 let mut held = Vec::new();
+                let mut route_errors = Vec::new();
                 for topic in &hand_out::fair(topics, ctx.now_ms) {
                     let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
                     let Some(path) = store.topic_path(topic) else { continue };
@@ -601,6 +623,18 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                         Err(error) => return Err(io(error).into()),
                     };
                     held.extend(hand_out::held(&channel, topic));
+                    if picked.is_some() || models.projects.get(topic).is_none_or(|p| p.hand_out) {
+                        for task in channel.tasks.values().filter(|task| standing(&channel, task, ctx.now_ms) == Standing::Free) {
+                            let Some(size) = task.size else { continue; };
+                            let folder = folders.find(&models, topic, task.cwd.as_deref());
+                            let (names, route) = hand_out::routing::configured(&models, topic, task, size, folder);
+                            if let Some(reason) = hand_out::routing::empty_reason(&models, topic, task, size, folder, &names, &route) {
+                                let error = hand_out::routing::RouteError { topic, id: &task.id, reason };
+                                letters.push(error.letter());
+                                route_errors.push(json!(error));
+                            }
+                        }
+                    }
                     if parallel == 0 { continue; }
                     let resolve = |models: &WorkerModels, topic: &str, task: &Task| {
                         folders.find(models, topic, task.cwd.as_deref())
@@ -610,7 +644,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
                         ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), &fitting, &mut slots));
                 }
-                return Ok(json!({"start": start, "held": held, "letters": letters}));
+                return Ok(json!({"start": start, "held": held, "letters": letters, "routeErrors": route_errors}));
             }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();

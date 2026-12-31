@@ -270,11 +270,21 @@ pub fn wants_brief(topic: bool, id: bool, brief: Option<bool>, asks: bool) -> bo
 
 /// `goal_list` with `id` or `brief`: reads the topics and answers.
 #[cfg(unix)]
-pub fn read(store: &super::channel_store::ChannelStore, picked: Option<&str>, id: Option<&str>, now_ms: i64) -> Result<Value, super::channel::Code> {
+pub fn read(
+    store: &super::channel_store::ChannelStore, picked: Option<&str>, id: Option<&str>, now_ms: i64,
+    detail: impl FnOnce(&Channel, &Task, Value) -> Value,
+) -> Result<Value, super::channel::Code> {
     let load = |topic: &str| store.topic_path(topic).and_then(|path| store.read(&path).ok());
     match (picked, id) {
         (None, Some(_)) => Err("topic_or_cwd_required"),
-        (Some(topic), Some(id)) => item(topic, &load(topic).ok_or("coordination_unavailable")?, id, now_ms).ok_or("task_not_found"),
+        (Some(topic), Some(id)) => {
+            let channel = load(topic).ok_or("coordination_unavailable")?;
+            let task = channel.tasks.get(&task_key(id)).ok_or("task_not_found")?;
+            let mut answer = item(topic, &channel, id, now_ms).ok_or("task_not_found")?;
+            let value = std::mem::take(&mut answer["item"]);
+            answer["item"] = detail(&channel, task, value);
+            Ok(answer)
+        }
         (Some(name), None) => Ok(topic(name, &load(name).ok_or("coordination_unavailable")?, now_ms)),
         (None, None) => {
             let names = store.topics().map_err(|_| "coordination_unavailable")?;
