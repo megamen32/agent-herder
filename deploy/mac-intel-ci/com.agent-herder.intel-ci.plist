@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agent-herder.intel-ci</string>
+  <key>UserName</key><string>herderci</string>
+  <key>WorkingDirectory</key><string>/Users/herderci/intel-ci</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/herderci/intel-ci/run.sh</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>/Users/herderci</string>
+    <key>PATH</key><string>/Users/herderci/intel-ci/cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>CARGO_HOME</key><string>/Users/herderci/intel-ci/cargo</string>
+    <key>RUSTUP_HOME</key><string>/Users/herderci/intel-ci/rustup</string>
+    <key>CARGO_BUILD_JOBS</key><string>4</string>
+    <key>RUNNER_TOOL_CACHE</key><string>/Users/herderci/intel-ci/tool-cache</string>
+    <key>npm_config_cache</key><string>/Users/herderci/intel-ci/npm-cache</string>
+    <key>ACTIONS_RUNNER_HOOK_JOB_COMPLETED</key><string>/Users/herderci/intel-ci/clean-work.sh</string>
+    <key>DEVELOPER_DIR</key><string>/Applications/Xcode.app/Contents/Developer</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>Nice</key><integer>15</integer>
+</dict>
+</plist>

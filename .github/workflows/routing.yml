@@ -15,6 +15,10 @@ on:
         # that everything compiles there and runs the native tests; main, the night and a release build the archive.
         type: boolean
         default: true
+      intel_source:
+        # Only the private dispatcher uses this exact public merge commit.
+        type: string
+        default: ''
       native_herder:
         type: boolean
         default: false
@@ -22,21 +26,31 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: read
-
 jobs:
   routing:
     name: ${{ inputs.os }}
-    runs-on: ${{ inputs.os }}
+    runs-on: ${{ fromJSON(github.repository == 'megamen32/agent-herder-intel-ci' && inputs.intel_source != '' && '["self-hosted","macOS","X64","herder-private-intel"]' || toJSON(inputs.os)) }}
     # Intel runner 162174081818 finished all four release builds in ~55m
     # then hit the 60m job cap compiling the required native tests. Keep the
     # release/test gate intact and give that slower architecture a real budget.
     timeout-minutes: ${{ inputs.macos_target == 'x86_64-apple-darwin' && 120 || inputs.macos_target != '' && 60 || 15 }}
     steps:
       - uses: actions/checkout@v4
+        if: inputs.intel_source == ''
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch verified public PR merge commit without credentials
+        if: inputs.intel_source != ''
+        env:
+          SOURCE_SHA: ${{ inputs.intel_source }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == megamen32/agent-herder-intel-ci && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git fetch --no-tags --depth=1 https://github.com/megamen32/agent-herder.git "$SOURCE_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       # TS/Node checks run on PRs only when the diff touches TS/JS or package manifests;
       # always on main/nightly/manual and on full-ci PRs. Pure function of the changed-file list.
       - name: Detect TS/Node changes
@@ -55,7 +69,7 @@ jobs:
         if: steps.ts.outputs.run == 'true'
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ inputs.intel_source == '' && 'npm' || '' }}
       # The lockfile pins a public Git dependency using an SSH URL; hosted
       # runners have no SSH identity, so fetch that public dependency over HTTPS.
       - run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
@@ -120,13 +134,14 @@ jobs:
         if: inputs.macos_target != ''
         shell: bash
         env:
+          EXPECTED_SHA: ${{ inputs.intel_source || github.sha }}
           TARGET: ${{ inputs.macos_target }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
           ARCHIVE: ${{ inputs.macos_archive }}
         run: |
           set -euo pipefail
           SOURCE_SHA="$(git rev-parse HEAD)"
-          test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$SOURCE_SHA" = "$(git rev-parse "$EXPECTED_SHA^{commit}")"
           export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
           args=(--source-sha "$SOURCE_SHA" --target "$TARGET" --web-dir dist/web-static
             --output "$RUNNER_TEMP/macos-release-$TARGET")
@@ -142,6 +157,7 @@ jobs:
         if: inputs.macos_target != ''
         shell: bash
         env:
+          EXPECTED_SHA: ${{ inputs.intel_source || github.sha }}
           TARGET: ${{ inputs.macos_target }}
           NATIVE_HERDER: ${{ inputs.native_herder }}
           NATIVE_WATCH: ${{ inputs.native_watch }}
@@ -152,7 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           SOURCE_SHA="$(git rev-parse HEAD)"
-          test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$SOURCE_SHA" = "$(git rev-parse "$EXPECTED_SHA^{commit}")"
           export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             export HERDER_RELEASE_VERSION="$GITHUB_REF_NAME"

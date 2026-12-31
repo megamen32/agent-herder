@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  statuses: read
 
 concurrency:
   group: macos-${{ github.ref }}
@@ -47,17 +48,75 @@ jobs:
         run: |
           python3 scripts/platform-ci-needed.py >> "$GITHUB_OUTPUT"
 
-  macos:
+  # Intel cannot run arm64 tests. Keep arm64, release archives, and fork
+  # checks on GitHub; neither architecture is a Linux rollout prerequisite.
+  arm64:
     needs: select
-    if: needs.select.outputs.macos == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.select.outputs.targets) }}
+    if: needs.select.outputs.macos == 'true' && contains(needs.select.outputs.targets, 'aarch64-apple-darwin')
     uses: ./.github/workflows/routing.yml
     with:
-      os: ${{ matrix.os }}
-      macos_target: ${{ matrix.target }}
+      os: macos-15
+      macos_target: aarch64-apple-darwin
+      macos_archive: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'merge-batch/')) }}
+      native_herder: ${{ needs.select.outputs.herder == 'true' }}
+      native_watch: ${{ needs.select.outputs.watch == 'true' }}
+
+  intel_request:
+    needs: select
+    if: >-
+      needs.select.outputs.macos == 'true' &&
+      contains(needs.select.outputs.targets, 'x86_64-apple-darwin') &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      !(contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'merge-batch/')) &&
+      vars.MAC_INTEL_RUNNER == '1'
+    # The watcher independently verifies the repository and this merge SHA
+    # before dispatch. A name supplied by modified PR YAML is not proof.
+    name: Intel request ${{ github.event.pull_request.number }} ${{ github.sha }} ${{ needs.select.outputs.herder }} ${{ needs.select.outputs.watch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    outputs:
+      handled: ${{ steps.wait.outputs.handled }}
+    steps:
+      - name: Wait for the private Intel runner, or fall back to GitHub
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          context="mac-intel/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+          deadline=$((SECONDS + 180))
+          finish=$((SECONDS + 7650))
+          while (( SECONDS < deadline && SECONDS < finish )); do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/statuses?per_page=100" --paginate --slurp |
+              jq -r --arg context "$context" 'flatten | map(select(.context == $context)) | first | .description // empty') || state=
+            case "$state" in
+              'Intel running') deadline=$finish ;;
+              'Intel passed') echo 'handled=true' >> "$GITHUB_OUTPUT"; exit 0 ;;
+              'Intel failed')
+                echo 'handled=true' >> "$GITHUB_OUTPUT"
+                echo 'failed=true' >> "$GITHUB_OUTPUT"
+                exit 0 ;;
+              'Use GitHub') break ;;
+            esac
+            sleep 15
+          done
+          echo '::notice::Private Intel runner unavailable; using GitHub-hosted Intel'
+      - name: Report the private Intel test failure
+        if: steps.wait.outputs.failed == 'true'
+        run: exit 1
+
+  intel_hosted:
+    needs: [select, intel_request]
+    if: >-
+      !cancelled() && needs.select.result == 'success' &&
+      needs.select.outputs.macos == 'true' &&
+      contains(needs.select.outputs.targets, 'x86_64-apple-darwin') &&
+      needs.intel_request.outputs.handled != 'true'
+    uses: ./.github/workflows/routing.yml
+    with:
+      os: macos-15-intel
+      macos_target: x86_64-apple-darwin
       macos_archive: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'merge-batch/')) }}
       native_herder: ${{ needs.select.outputs.herder == 'true' }}
       native_watch: ${{ needs.select.outputs.watch == 'true' }}
