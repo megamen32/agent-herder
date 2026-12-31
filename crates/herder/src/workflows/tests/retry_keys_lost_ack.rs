@@ -566,7 +566,7 @@ impl ApplicationPort for MissingReceiptChat {
                             state.receipt_looks == 1
                         };
                         if first {
-                            tokio::time::sleep(Duration::from_millis(550)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
                         }
                     }
                     Some(CallToolResult::structured(json!({"found":false})))

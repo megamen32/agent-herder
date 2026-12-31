@@ -275,13 +275,16 @@ impl WorkflowApplication {
         let original_readback_deadline = deadline
             .filter(|_| dispatch["ask_delivery_baseline"].is_object())
             .map(|deadline| original_receipt_readback_deadline(call, dispatch, deadline));
-        // Preserve the existing first look even when scheduling was delayed
-        // past the soft grace. It still cannot exceed a hard maxMs deadline.
-        let first_overdue_look = original_readback_deadline.is_some_and(|end| unix_ms() >= end)
-            && dispatch["ask_observation_retry_at"].is_null();
+        let now = unix_ms();
+        let retry_at = dispatch["ask_observation_retry_at"].as_u64();
+        // Keep one initial look if scheduling was delayed past the soft grace.
+        let first_look = retry_at.is_none();
         let hard_deadline = original_receipt_hard_deadline(call, dispatch);
-        if original_readback_deadline.is_some_and(|end| unix_ms() < end)
-            && dispatch["ask_observation_retry_at"].as_u64().is_some_and(|at| at > unix_ms())
+        let readback_cutoff = original_readback_deadline.and_then(|end| {
+            if first_look && now >= end { hard_deadline } else { Some(end) }
+        });
+        if original_readback_deadline.is_some_and(|end| now < end)
+            && retry_at.is_some_and(|at| at > now)
         {
             return;
         }
@@ -321,30 +324,18 @@ impl WorkflowApplication {
             None
         };
         tokio::spawn(async move {
-            let response = if original_readback_deadline.is_some()
-                && hard_deadline.is_some_and(|end| unix_ms() >= end)
-            {
+            let now = unix_ms();
+            let response = if readback_cutoff.is_some_and(|end| now >= end) {
                 None
             } else {
                 let read = port.call(&identity, request);
                 match deadline {
-                    Some(deadline) => tokio::time::timeout(
-                        Duration::from_millis(original_readback_deadline.map_or_else(
-                            || receipt_look_ms(deadline, unix_ms()),
-                            |end| {
-                                let budget = receipt_look_ms(deadline, unix_ms());
-                                if first_overdue_look {
-                                    hard_deadline.map_or(budget, |hard| budget.min(hard.saturating_sub(unix_ms()).max(1)))
-                                } else {
-                                    budget.min(end.saturating_sub(unix_ms()).max(1))
-                                }
-                            },
-                        )),
-                        read,
-                    )
-                    .await
-                    .ok()
-                    .flatten(),
+                    Some(deadline) => {
+                        let budget = receipt_look_ms(deadline, now);
+                        let budget = readback_cutoff.map_or(budget, |end| budget.min(end - now));
+                        tokio::time::timeout(Duration::from_millis(budget), read)
+                            .await.ok().flatten()
+                    }
                     None => read.await,
                 }
             };
@@ -438,9 +429,10 @@ impl WorkflowApplication {
             if !rejected_original && original_baseline
                 && (original_readback_deadline.is_some() || observation_port.is_some())
             {
-                application.observe_uncertain_ask(&id, &call, &expected_dispatch, generation,
-                    &receipt_key, observation_port.as_ref(), &identity,
-                    if first_overdue_look { hard_deadline } else { original_readback_deadline }).await;
+                application.observe_uncertain_ask(
+                    &id, &call, &expected_dispatch, generation, &receipt_key,
+                    observation_port.as_ref(), &identity, readback_cutoff,
+                ).await;
             }
             if !rejected_original
                 && deadline.is_some_and(|deadline| unresolved_receipt_given_up(deadline, answered, original_readback_deadline, unix_ms()))

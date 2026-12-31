@@ -161,7 +161,12 @@ fn remote_answer_bound(
     {
         return Ok(None);
     }
-    let reply_ended = message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
+    // OpenCode's message view exports the native finish reason and the
+    // parent prompt, not the browser endTurn flag or an index marker.
+    let linked_stop = observed_prompt.is_some_and(|prompt| {
+        message["phase"] == "stop" && message["nativeParentMessageId"] == prompt
+    });
+    let reply_ended = linked_stop || message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
         || message["id"].as_str().is_some_and(|id| {
             messages["page"]["ended_message_ids"].as_array().is_some_and(|ids| ids.iter().any(|ended| ended == id))
         });
@@ -575,6 +580,11 @@ mod observed_prompt_tests {
         let mut partial = page.clone();
         partial["page"]["messages"][3]["endTurn"]=json!(false);
         assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None));
+        partial["page"]["messages"][3]["phase"] = json!("stop");
+        partial["page"]["messages"][3]["nativeParentMessageId"] = json!("other");
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None));
+        partial["page"]["messages"][3]["nativeParentMessageId"] = json!("observed");
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed").unwrap().unwrap().message_id, "right");
         let mut duplicate = page.clone();
         duplicate["page"]["messages"][4]["id"]=json!("observed");
         assert_eq!(remote_observed_answer(&status,&duplicate,None,"observed"),Ok(None));

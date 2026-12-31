@@ -22,8 +22,12 @@ fn message_id(row: &Value) -> Option<&str> {
 }
 
 fn timestamp(row: &Value) -> Option<u64> {
-    let at = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok()?;
-    u64::try_from(at.timestamp_millis()).ok()
+    if let Some(at) = row["timestamp"].as_str() {
+        let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+        return u64::try_from(at.timestamp_millis()).ok();
+    }
+    // Older OpenCode transcript rows expose creation time in epoch milliseconds.
+    row["timestamp"].is_null().then(|| row["created"].as_u64()).flatten()
 }
 
 fn row_digest(row: &Value) -> String {
@@ -41,7 +45,9 @@ struct Page<'a> {
 // An explicit complete page is also accepted. Never treat an arbitrary partial page,
 // an error, or a cursor/gap as the latest-window contract.
 fn page<'a>(value: &'a Value, requested: &str) -> Option<Page<'a>> {
-    if value.get("code").is_some() || value.get("observation").is_some() || value["isError"] == true {
+    if value.get("code").is_some() || value.get("observation").is_some()
+        || value["isError"] == true || value["wait"]["readsPaused"] == true
+        || value["page"]["draft_history_unknown"] == true {
         return None;
     }
     let scope = short_id(&value["session_ref"])?;
@@ -84,7 +90,9 @@ fn capture_anchor(value: &Value, requested: &str, before_send_ms: u64) -> Option
         return Some(json!({"scope":page.scope,"kind":"message","id":message_id(row)?,
             "digest":row_digest(row),"at_ms":at}));
     }
-    page.complete.then(|| json!({"scope":page.scope,"kind":"empty"}))
+    // A successful empty latest window is useful for positive evidence only:
+    // it does not certify complete history or prove that a later send failed.
+    Some(json!({"scope":page.scope,"kind":"empty"}))
 }
 
 /// Pure: one baseline, including an unavailable marker. It is bound to the actual transformed
@@ -125,14 +133,18 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
             }
             (&page.rows[index + 1..], at)
         }
-        "empty" if page.complete && page.tail_start.is_none() => (page.rows, 0),
+        "empty" if page.tail_start.is_none()
+            && (page.complete || page.rows.first().is_some_and(|row| row["role"] == "user")) => (page.rows, 0),
         _ => return None,
     };
+    // An empty window has no retained anchor ID: any older row makes
+    // this look ambiguous, even if an equal prompt appears later.
+    let was_empty = anchor["kind"] == "empty";
     let expected = baseline["prompt_digest"].as_str()?;
     let mut matching = None;
     for row in suffix {
         let at = timestamp(row)?;
-        if at < previous_at || at > read_at_ms { return None; }
+        if at < previous_at || at > read_at_ms || was_empty && at <= before_send { return None; }
         previous_at = at;
         let role = row["role"].as_str()?;
         if role != "user" { continue; }
@@ -262,6 +274,10 @@ async fn read_page(port: &Arc<dyn ApplicationPort>, identity: &ConnectionIdentit
         .and_then(|result| result.structured_content).unwrap_or(Value::Null)
 }
 
+fn next_observation_pause(previous: u64) -> u64 {
+    previous.saturating_mul(2).clamp(REMOTE_POLL_MS, 60_000)
+}
+
 fn wall_deadline(call: &PendingCall, started_at: u64) -> Option<u64> {
     call.args["max_ms"].as_u64().map(|max| started_at.saturating_add(max))
 }
@@ -378,11 +394,7 @@ impl WorkflowApplication {
             let dispatch = &mut job.result.as_mut().expect("active ask has result")["dispatch"][&call.key];
             if dispatch["ask_observation_retry_at"].as_u64().is_some_and(|at| at > now) { return; }
             let pause = dispatch["ask_observation_pause_ms"].as_u64().unwrap_or(0);
-            let pause = if readback_deadline.is_some() {
-                pause.saturating_mul(2).clamp(REMOTE_POLL_MS, 60_000)
-            } else {
-                REMOTE_POLL_MS
-            };
+            let pause = next_observation_pause(pause);
             dispatch["ask_observation_pause_ms"] = json!(pause);
             dispatch["ask_observation_retry_at"] = json!(readback_deadline
                 .map_or(now.saturating_add(pause), |end| end.min(now.saturating_add(pause))));
@@ -489,22 +501,37 @@ mod tests {
     }
 
     #[test]
-    fn empty_baseline_requires_complete_page_and_unavailable_marker_is_bound_to_key() {
-        let mut empty = latest(vec![]);
-        let unknown = baseline(&empty, SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000);
+    fn empty_latest_window_only_proves_positive_readback() {
+        let empty = latest(vec![]);
+        let known = baseline(&empty, SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000);
+        assert!(reconcile(&known, &empty, 1300).is_none());
+        let mut page = latest(vec![row("prompt", "user", PROMPT, 1100)]);
+        // The serialized OpenCode reader also has a numeric creation time.
+        page["page"]["messages"][0]["timestamp"] = Value::Null;
+        page["page"]["messages"][0]["created"] = json!(1100);
+        assert_eq!(reconcile(&known, &page, 1300).unwrap()["prompt_id"], "prompt");
+        page["page"]["messages"].as_array_mut().unwrap().insert(0, row("old", "user", "old", 900));
+        assert!(reconcile(&known, &page, 1300).is_none());
+
+        let mut paused = empty;
+        paused["wait"]["readsPaused"] = json!(true);
+        let unknown = baseline(&paused, SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000);
         assert!(unknown["anchor"].is_null());
         let bad = latest(vec![row("later","user","old",200),row("earlier","assistant","old",100)]);
         assert!(baseline(&bad,SESSION,KEY,3,&digest(PROMPT.as_bytes()),1000)["anchor"].is_null());
-        assert!(baseline_matches(&unknown,SESSION,KEY,3,&digest(PROMPT.as_bytes())));
-        assert!(!baseline_matches(&unknown,SESSION,"new-key",3,&digest(PROMPT.as_bytes())));
-        assert!(!baseline_matches(&unknown,SESSION,KEY,4,&digest(PROMPT.as_bytes())));
-        assert!(!baseline_matches(&unknown,SESSION,KEY,3,"different-prompt"));
-        empty["page"]["complete"]=json!(true);
-        let known = baseline(&empty,SESSION,KEY,3,&digest(PROMPT.as_bytes()),1000);
-        let mut page = latest(vec![row("prompt","user",PROMPT,1100)]);
-        assert!(reconcile(&known,&page,1300).is_none());
-        page["page"]["complete"]=json!(true);
-        assert_eq!(reconcile(&known,&page,1300).unwrap()["prompt_id"], "prompt");
+        assert!(baseline_matches(&unknown, SESSION, KEY, 3, &digest(PROMPT.as_bytes())));
+        assert!(!baseline_matches(&unknown, SESSION, "new-key", 3, &digest(PROMPT.as_bytes())));
+        assert!(!baseline_matches(&unknown, SESSION, KEY, 4, &digest(PROMPT.as_bytes())));
+        assert!(!baseline_matches(&unknown, SESSION, KEY, 3, "different-prompt"));
+    }
+
+    #[test]
+    fn unreadable_transcript_uses_bounded_exponential_backoff() {
+        let mut pause = 0;
+        for expected in [5000, 10000, 20000, 40000, 60000, 60000] {
+            pause = next_observation_pause(pause);
+            assert_eq!(pause, expected);
+        }
     }
 
     #[test]
