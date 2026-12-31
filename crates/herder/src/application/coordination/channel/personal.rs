@@ -165,7 +165,13 @@ pub fn decide(
         }
     }
     let allocated = || {
-        let stem = format!("g-{}", new_id.strip_prefix("m-").unwrap_or(new_id));
+        let suffix: String = new_id
+            .strip_prefix("m-")
+            .unwrap_or(new_id)
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' { ch } else { '-' })
+            .collect();
+        let stem = format!("g-{suffix}");
         if !channel.goals.contains_key(&key(&stem)) {
             return stem;
         }

@@ -58,11 +58,24 @@ fn by_session(goals: Vec<Declared>) -> BTreeMap<String, Vec<Declared>> {
 }
 
 pub fn for_run<'a>(goals: &'a [Declared], run: Option<&Run>) -> Option<&'a Declared> {
-    let claim = run.and_then(|run| run.declared.as_ref());
-    if let Some((id, topic)) = claim.and_then(|claim| claim["goalId"].as_str().zip(claim["topic"].as_str())) {
+    let Some(shown) = run.and_then(|run| run.declared.as_ref()) else {
+        return goals.iter().max_by(|a, b| (&a.goal.since, &a.goal.at).cmp(&(&b.goal.since, &b.goal.at)));
+    };
+    if let Some(id) = shown["goalId"].as_str() {
+        let topic = shown["topic"].as_str()?;
         return goals.iter().find(|row| row.goal.id.as_deref() == Some(id) && row.topic == topic);
     }
-    goals.iter().max_by(|a, b| (&a.goal.since, &a.goal.at).cmp(&(&b.goal.since, &b.goal.at)))
+    // Old runs have a snapshot but no pin. Never replace that snapshot with
+    // the newest goal if the original disappeared or cannot be identified.
+    let mut matching = goals.iter().filter(|row| same_claim(shown, &row.goal));
+    let found = matching.next()?;
+    matching.next().is_none().then_some(found)
+}
+
+fn same_claim(shown: &Value, goal: &Goal) -> bool {
+    shown["goal"] == json!(goal.text)
+        && shown["check"] == json!(goal.check)
+        && shown["since"] == json!(goal.since)
 }
 
 fn started_ms(goal: &Goal) -> Option<i64> {
@@ -92,15 +105,14 @@ pub fn refresh(run: &mut Run, brief: Option<Brief>, messages: &[NormalizedMessag
     let seconds = messages.iter().find(|m| m.id == command_id).and_then(|m| m.create_time);
     run.command_ms = run.command_ms.or(seconds.map(|seconds| (seconds * 1000.0) as i64));
     let brief = brief.unwrap_or_default();
-    let next = claim(brief.goal, run.command_ms);
     let id = run.declared.as_ref().and_then(|seen| seen["goalId"].as_str());
-    // An unread topic is not a reason to forget the pin or to adopt another goal.
-    if id.is_none() || (next.is_some() && brief.goal.and_then(|goal| goal.id.as_deref()) == id) {
-        run.declared = next.map(|mut value| {
-            value["goalId"] = json!(brief.goal.and_then(|goal| goal.id.as_deref()));
-            value["topic"] = json!(brief.topic);
-            value
-        });
+    // An unread topic is not a reason to forget the claim or adopt another goal.
+    if (id.is_none() || brief.goal.and_then(|goal| goal.id.as_deref()) == id)
+        && let Some(mut value) = claim(brief.goal, run.command_ms)
+    {
+        value["goalId"] = json!(brief.goal.and_then(|goal| goal.id.as_deref()));
+        value["topic"] = json!(brief.topic);
+        run.declared = Some(value);
     }
     run.facts = brief.facts.cloned();
 }
@@ -111,7 +123,9 @@ pub fn refresh(run: &mut Run, brief: Option<Brief>, messages: &[NormalizedMessag
 pub fn verdict_line(before: &ChatRecord, after: &ChatRecord, goal: &Goal) -> Option<GoalLine> {
     let shown = before.runtime.run.as_ref()?.declared.as_ref()?;
     // The same text set again after a close is another goal: `since` tells them apart.
-    let reviewed = shown["goal"] == json!(goal.text) && shown["check"] == json!(goal.check) && shown["since"] == json!(goal.since);
+    // for_run already resolved an unpinned legacy claim to a unique goal.
+    let id_matches = shown["goalId"].as_str().is_none_or(|id| goal.id.as_deref() == Some(id));
+    let reviewed = id_matches && same_claim(shown, goal);
     let count = |record: &ChatRecord| record.runtime.run.as_ref().map_or(0, |run: &Run| run.state.corrections.len());
     let (state, note) = if after.runtime.run.is_none() {
         let stop = after.last_stop.as_ref().filter(|stop| Some(*stop) != before.last_stop.as_ref())?;

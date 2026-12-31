@@ -116,3 +116,40 @@ fn the_run_keeps_its_id_when_another_goal_is_filed() {
     assert_eq!(for_run(&goals[1..], run), None);
     assert!(verdict_line(&before, &stopped("done"), &goals[1].goal).is_none());
 }
+
+#[test]
+fn a_legacy_run_keeps_the_claim_it_already_showed() {
+    let row = |id: &str, topic: &str, when: &str, state| Declared {
+        topic: topic.into(),
+        goal: Goal {
+            id: Some(id.into()),
+            since: Some(when.into()),
+            ..goal(Some("session:1"), when, state)
+        },
+    };
+    let when = "2026-01-01T00:00:00Z";
+    let old = row("legacy:a", "old", when, GoalState::Done);
+    let same_start = row("g-other", "other", when, GoalState::Active);
+    let newer = row("g-new", "new", "2026-01-02T00:00:00Z", GoalState::Done);
+    let shown = json!({"goal":"ship","check":null,"since":when,"state":"done"});
+    let before = record_with(0, Some(shown.clone()));
+    let mut run = before.runtime.run.clone().unwrap();
+    let goals = [old.clone(), newer.clone()];
+    assert_eq!(for_run(&goals, Some(&run)), Some(&old));
+    assert_eq!(for_run(&[newer], Some(&run)), None);
+    assert_eq!(for_run(&[old.clone(), same_start], Some(&run)), None);
+    assert_eq!(
+        verdict_line(&before, &record_with(1, None), &old.goal).and_then(|line| line.state),
+        Some(GoalState::Active)
+    );
+    refresh(&mut run, None, &[], "cmd");
+    assert_eq!(run.declared, Some(shown));
+    refresh(
+        &mut run,
+        Some(Brief { goal: Some(&old.goal), topic: Some(&old.topic), facts: None }),
+        &[],
+        "cmd",
+    );
+    assert_eq!(run.declared.as_ref().unwrap()["goalId"], "legacy:a");
+    assert_eq!(run.declared.as_ref().unwrap()["topic"], "old");
+}
