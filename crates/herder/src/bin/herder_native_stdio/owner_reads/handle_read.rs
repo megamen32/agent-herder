@@ -20,6 +20,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             | Request::Session(
                 Session::Recent { .. } | Session::Context { .. } | Session::Messages { .. }
                 | Session::Status { include_limit: Some(true), .. }
+                | Session::ObserveForArchive { .. }
             )
             | Request::Discover(Discover::Projects { .. })
     ) {
@@ -124,6 +125,17 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 revision.as_ref(),
             ));
             Ok(exported)
+        }
+        Request::Session(Session::ObserveForArchive { session_ref }) => {
+            let (session, address, _) = authorize_reference(identity, policy, instance, session_ref)?;
+            let expected = observation_revision(identity, policy, &session)?;
+            let raw = native("getArchiveObservation", json!({"id":address.native_session_id}))
+                .map_err(|_| "archive_observation_unavailable")?;
+            let (_, rows) = native_messages_with_observation(raw, true)?;
+            if !rows.is_empty() {
+                observe_messages_at(identity, policy, &session, &rows, false, &expected);
+            }
+            Ok(json!({"session_ref":session.0,"observed":rows.len()}))
         }
         Request::Session(
             Session::Messages {

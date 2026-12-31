@@ -3,10 +3,13 @@ use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 impl Serialize for OpenCodeMessage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut message = serializer.serialize_struct("OpenCodeMessage", 9)?;
+        let mut message = serializer.serialize_struct("OpenCodeMessage", 10)?;
         message.serialize_field("id", &self.id)?;
         message.serialize_field("parent_id", &self.parent_id)?;
         message.serialize_field("role", &self.role)?;
+        if let Some(model) = &self.model {
+            message.serialize_field("model", model)?;
+        }
         message.serialize_field("text", &self.text)?;
         message.serialize_field("created", &self.created)?;
         message.serialize_field("completed", &self.completed)?;
