@@ -23,3 +23,28 @@ def test_rule():
 
 def test_a_manual_run_on_main_starts_no_job():
     assert jobs_without_guard(WORKFLOW.read_text()) == []
+
+
+def ancestors_only_for_pull_requests(text: str, name: str) -> list:
+    """Pure: jobs that `name` waits for, directly or not, which never start outside a pull request."""
+    jobs = re.split(r"^  (?=[\w-]+:\n)", text.split("\njobs:\n", 1)[1], flags=re.M)[1:]
+    bodies = {job.split(":", 1)[0]: job for job in jobs}
+
+    def needs(job):
+        found = re.search(r"^    needs: \[?([^\]\n]+)", bodies[job], re.M)
+        return [part.strip() for part in found[1].split(",")] if found else []
+
+    pending, seen = needs(name), []
+    while pending:
+        job = pending.pop()
+        if job not in seen:
+            seen.append(job)
+            pending += needs(job)
+    only = r"^    if: (?:\$\{\{ )?github\.event_name == 'pull_request'( &&|$)"
+    return sorted(job for job in seen if re.search(only, bodies[job], re.M))
+
+
+def test_the_job_that_packs_the_release_waits_for_nothing_that_a_push_skips():
+    # GitHub skips a job without a status function when any job before it was skipped:
+    # main then has no release-binaries and no server can install it.
+    assert ancestors_only_for_pull_requests(WORKFLOW.read_text(), "rust-core") == []

@@ -47,4 +47,5 @@ def test_the_fast_tier_runs_on_a_batch_too():
     assert condition == ("${{ github.event_name == 'pull_request' && !cancelled() && needs.scope.result != 'skipped'"
                          " && needs.scope.outputs.docs-only != 'true' }}")
     # A batch carries `full-ci`: its paths are never classified, so it can never count as documentation only.
-    assert job(FLOW, "scope").count("if: \"!contains(github.event.pull_request.labels.*.name, 'full-ci')\"") == 2
+    guard = "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')"
+    assert job(FLOW, "scope").count(guard) == 2
