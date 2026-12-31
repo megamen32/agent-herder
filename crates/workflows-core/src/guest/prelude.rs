@@ -82,7 +82,9 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   let everyUnsent = true;
   let lastBusy = false;
   const failed = () => Object.assign(new Error(lastError), guarded || everyUnsent ? {unsent:true} : {},
-    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt});
+    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried});
+  // What each place answered last, for whoever reports the failure.
+  const tried = [];
   const legacyErrors = [];
   for (const [index, step] of route.entries()) {
     for (let attempt = 1; ; attempt++) {
@@ -115,6 +117,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           resetsAt = failure.resetsAt;
           everyUnsent = everyUnsent && failure.unsent === true;
           lastBusy = failure.busy === true;
+          if (failure.action !== "retry") tried.push(`${[step.instance, step.model].filter(Boolean).join("/") || "default"}: ${lastError}`);
           if (mutating) throw new Error(lastError);
           if (guarded && failure.unsent !== true) throw new Error(lastError);
           if (failure.action === "retry") continue;
@@ -154,7 +157,9 @@ const makeFacade = call => {
     catch (_) { return Promise.reject(Object.assign(new Error("exec options must be JSON values"), { code: "exec_invalid_arguments" })); }
   };
   facade.git = operation => call("git", operation);
-  facade.herder = (tool, args, options) => call("herder", { tool, args, ...__onCut(options) });
+  facade.herder = (tool, args, options) => call("herder", {
+    tool, args, ...__onCut(options), ...(options?.select === undefined ? {} : { select: options.select }),
+  });
   facade.http = request => call("http", request);
   facade.browser = (target, tool, args) => call("browser", { target, tool, args });
   facade.state = {

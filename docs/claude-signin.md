@@ -1,8 +1,8 @@
 # Sign Claude in from the web page
 
 Page «Лимиты», card «Вход в Claude». It lists every Claude profile folder herder
-knows on this host (`HERDER_CLAUDE_WEB_CONFIG_DIRS`, `HERDER_CLAUDE_WEB_CONFIG_DIR`,
-`$HOME/.claude`, the same list the limits use) and says for each: signed in until
+knows on this host (`HERDER_CLAUDE_WEB_CONFIG_DIRS` and `HERDER_CLAUDE_WEB_CONFIG_DIR`;
+`$HOME/.claude` only when neither names one; the same list the limits use) and says for each: signed in until
 a date, or needs a sign-in.
 
 ## How a sign-in runs
