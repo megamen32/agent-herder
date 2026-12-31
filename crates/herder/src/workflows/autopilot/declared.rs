@@ -111,7 +111,15 @@ pub fn refresh(run: &mut Run, brief: Option<Brief>, messages: &[NormalizedMessag
 pub fn verdict_line(before: &ChatRecord, after: &ChatRecord, goal: &Goal) -> Option<GoalLine> {
     let shown = before.runtime.run.as_ref()?.declared.as_ref()?;
     // The same text set again after a close is another goal: `since` tells them apart.
-    let reviewed = shown["goal"] == json!(goal.text) && shown["check"] == json!(goal.check) && shown["since"] == json!(goal.since);
+    let id_matches = match (shown.get("goalId").and_then(Value::as_str), goal.id.as_deref()) {
+        (Some(shown_id), Some(goal_id)) => shown_id == goal_id,
+        (None, None) => true,
+        _ => false,
+    };
+    let reviewed = id_matches
+        && shown["goal"] == json!(goal.text)
+        && shown["check"] == json!(goal.check)
+        && shown["since"] == json!(goal.since);
     let count = |record: &ChatRecord| record.runtime.run.as_ref().map_or(0, |run: &Run| run.state.corrections.len());
     let (state, note) = if after.runtime.run.is_none() {
         let stop = after.last_stop.as_ref().filter(|stop| Some(*stop) != before.last_stop.as_ref())?;
