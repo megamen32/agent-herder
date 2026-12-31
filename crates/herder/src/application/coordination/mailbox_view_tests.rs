@@ -49,6 +49,19 @@ fn cursor_unread_and_limit() {
 }
 
 #[test]
+fn newest_ignores_a_lagging_cursor() {
+    let channel = fold(
+        "{\"from\":\"a\",\"text\":\"m1\"}\n{\"from\":\"a\",\"text\":\"m2\"}\n{\"from\":\"a\",\"text\":\"m3\"}\n{\"from\":\"a\",\"text\":\"m4\"}\n",
+    );
+    let newest = Ask { newest: true, ..ask(Some("reader"), Some(1), 2) };
+    let view = read_view(&channel, newest, 0);
+    assert_eq!(seqs(&view), [3, 4], "{view}");
+    assert_eq!(view["cursor"], 4);
+    assert_eq!(read_line(&channel, newest, &view, 0, "t"), None,
+        "skipped unread letters must remain recoverable");
+}
+
+#[test]
 fn a_cursor_after_given_letters_and_letters_to_others_marks_what_it_shows() {
     let lines = |given: &str, to: &str| {
         fold(&format!(

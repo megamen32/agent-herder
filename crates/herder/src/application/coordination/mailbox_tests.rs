@@ -183,7 +183,7 @@ fn mailbox_list_counts_members_without_their_ids() {
 #[test]
 fn schema_valid_nulls_are_accepted() {
     let args = json!({"topic":"t","me":"a","text":"x","to":null,"replyTo":null,"nonce":null});
-    assert!(decode::<PostArgs>(args).is_ok());
+    assert!(refusal::arguments::<PostArgs>(args).is_ok());
 }
 
 #[test]
