@@ -36,11 +36,23 @@ pub fn call(home: &Path, host: &str, call: &Call) -> Result<Value, ()> {
             if call.method() == "getSession" {
                 Ok(session(requested, host, &dir, &meta))
             } else {
-                Ok(json!(project_history(id, &history)?))
+                Ok(json!(message_tail(&project_history(id, &history)?, params.limit)))
             }
         }
         _ => Err(()),
     }
+}
+
+fn message_tail(rows: &[Value], limit: Option<u32>) -> &[Value] {
+    &rows[rows.len().saturating_sub(limit.unwrap_or(200) as usize)..]
+}
+
+#[test]
+fn archive_limits_the_projected_tail_without_renumbering_messages() {
+    let rows = [json!({"id":"s:0"}), json!({"id":"s:1"})];
+    assert_eq!(message_tail(&rows, Some(1)), &rows[1..]);
+    assert!(message_tail(&rows, Some(0)).is_empty());
+    assert_eq!(message_tail(&rows, None), &rows[..]);
 }
 
 fn session(id: &str, host: &str, dir: &Path, meta: &Value) -> Value {

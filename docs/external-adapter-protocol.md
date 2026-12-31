@@ -64,7 +64,7 @@ entry) at an AHAP program. No built-in harness name, Codex installation or
 registry entry is needed. Example `owner` section of an already provisioned
 profile (keep its database, gate and generation):
 
-\`\`\`json
+```json
 {
   "kind": "my-worker",
   "principal": "owner",
@@ -76,21 +76,21 @@ profile (keep its database, gate and generation):
   "cwd": "/home/owner/project",
   "restrict_cwd": true
 }
-\`\`\`
+```
 
-\`ahap_args\` is literal argv (no shell expansion); even an empty array
-explicitly selects a direct AHAP executable. The existing \`ahap_script\`
+`ahap_args` is literal argv (no shell expansion); even an empty array
+explicitly selects a direct AHAP executable. The existing `ahap_script`
 option also works for a trusted executable plus one trusted script instead.
-Do not specify both. \`kind\` is the exact ID returned by \`initialize\`, not a
-display name or \`AHAP_HARNESS\` environment override. It accepts ASCII
+Do not specify both. `kind` is the exact ID returned by `initialize`, not a
+display name or `AHAP_HARNESS` environment override. It accepts ASCII
 letters, digits, dot, underscore and dash. The configured child gets its
-profile's \`HOME\`, \`AHAP_HOST_ID\`, and \`AHAP_INSTANCE_ID\`; pass adapter-private
-settings in \`ahap_env\` as \`AHAP_ADAPTER_*\` or load them in the trusted
+profile's `HOME`, `AHAP_HOST_ID`, and `AHAP_INSTANCE_ID`; pass adapter-private
+settings in `ahap_env` as `AHAP_ADAPTER_*` or load them in the trusted
 executable. Keep credentials out of argv and repository files.
 
-The site uses the same negotiated methods: \`createSession\` adds the harness
+The site uses the same negotiated methods: `createSession` adds the harness
 to the new-chat picker, and sending uses the advertised delivery modes.
-For a guarded native stop, advertise \`cancelTurn\` and \`cancelByInput:true\`
+For a guarded native stop, advertise `cancelTurn` and `cancelByInput:true`
 and return the exact input-message acknowledgement described below.
 For answering native permissions on the page, advertise both readback
 and detail capabilities below. Without these guarantees a hold or the

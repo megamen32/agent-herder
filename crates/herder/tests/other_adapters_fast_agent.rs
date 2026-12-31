@@ -1,6 +1,5 @@
-#[path = "../src/adapters/fast_agent/mod.rs"]
-mod fast_agent;
 use herder::{
+    adapters::fast_agent,
     application::scoped_stop::mcp_read::ScopedMessageReader,
     domain::address::{InstanceRef, NodeRef, SessionAddress},
 };

@@ -1,13 +1,10 @@
 import type { TaskOptions, SettingsDecision } from "../effort-tier-policy.js";
 import type { EffectiveSessionSettings } from "../types/common.js";
 import {isBrowserMeshHarness,type MeshAddress,type MeshSession} from "./protocol.js";
-/** Harness IDs are negotiated AHAP identifiers, not a closed UI enum. */
 export type FleetHarness=string;
-/** Harnesses a fleet node can host. Extending this list is one edit here, but every
- * node must already observe that harness; a node that cannot fails closed instead of
- * silently disappearing from the fleet view. */
+/** Legacy expected-host defaults, not a list of supported AHAP harness IDs. */
 export const fleetHarnesses:readonly FleetHarness[]=["codex","zcode","opencode"];
-/** An addressed browser chat also has owner details. Creation and control keep their own allowlist. */
+/** Valid owner chat IDs are independent of the legacy defaults. */
 export function supportsFleetChatDetails(harness:string):boolean {
  return /^[A-Za-z0-9._-]{1,128}$/.test(harness)||isBrowserMeshHarness(harness);
 }

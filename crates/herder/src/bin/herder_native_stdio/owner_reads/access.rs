@@ -144,6 +144,24 @@ fn native_references_accept_new_harnesses_without_losing_the_prefix() {
     }
 }
 
+/// An opaque native ID can look like a foreign address. Never decode that
+/// spelling on fallback: only its exact principal-scoped binding can match.
+fn opaque_double_colon_key(supplied: &str) -> Option<String> {
+    let (prefix, _) = supplied.split_once("::")?;
+    (herder::adapters::profiles::valid_harness_id(prefix)
+        && supplied.len() <= 4096
+        && !supplied.chars().any(char::is_control))
+        .then(|| supplied.to_owned())
+}
+
+#[test]
+fn raw_double_colon_lookup_does_not_unwrap_links_or_encoded_addresses() {
+    assert_eq!(opaque_double_colon_key("tenant::thread").as_deref(), Some("tenant::thread"));
+    for input in ["tenant%3A%3Athread", "https://foreign.example/#tenant::thread", "tenant::a\n"] {
+        assert_eq!(opaque_double_colon_key(input), None);
+    }
+}
+
 /// Resolve either the durable Herder reference or the exact native session ID
 /// that is already bound to it. Native IDs are never adopted from adapter
 /// discovery: the lookup is restricted to this owner principal, instance and
@@ -163,7 +181,9 @@ pub(in super::super) fn authorize_reference(
     // A browser chat binds its id as given (`chatgpt::draft%3A…`); the decoded
     // form below drops the harness and the encoding, so both are looked up.
     let stored = supplied;
-    let supplied = native_reference(supplied, policy, instance).ok_or(direct_error)?;
+    let supplied = native_reference(supplied, policy, instance)
+        .or_else(|| opaque_double_colon_key(supplied))
+        .ok_or(direct_error)?;
     // Only consult the exact principal-scoped binding, including for opaque Codex thread IDs.
     if supplied.is_empty() || supplied.len() > 4096 || supplied.chars().any(char::is_control) {
         return Err(direct_error);

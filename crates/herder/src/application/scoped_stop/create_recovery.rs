@@ -108,6 +108,15 @@ pub(super) struct Receipt {
     native_input: Option<String>,
 }
 
+/// Untagged receipts are accepted only in the legacy context that wrote them.
+fn create_receipt_owner_matches(receipt: Option<&str>, owner: Option<&str>) -> bool {
+    match (receipt, owner) {
+        (Some(receipt), Some(owner)) => receipt == owner,
+        (None, Some(owner)) => crate::adapters::profiles::profile(owner).registration,
+        (_, None) => true,
+    }
+}
+
 impl ScopedAuthority {
     /// Exact principal, instance, request key and create payload are required.
     /// This operation performs no native action; missing or uncertain state is
@@ -201,7 +210,7 @@ impl ScopedAuthority {
                     || receipt.instance != *instance
                     || receipt.native_session_id.is_empty()
                     || receipt.session_ref.is_empty()
-                    || receipt.harness.as_ref().zip(self.owner_harness.as_ref()).is_some_and(|(receipt, owner)| receipt != owner)
+                    || !create_receipt_owner_matches(receipt.harness.as_deref(), self.owner_harness.as_deref())
                     || receipt.parent_ref.is_some()
                     || receipt.native_parent != options.parent
                     || receipt.native_input.is_some() != options.parent.is_some()
@@ -230,6 +239,20 @@ impl ScopedAuthority {
 #[cfg(test)]
 mod recorded_reason_tests {
     use super::recorded_reason;
+
+    #[test]
+    fn only_legacy_owners_can_recover_untagged_receipts() {
+        use super::create_receipt_owner_matches;
+        for (receipt, owner, expected) in [
+            (None, None, true),
+            (None, Some("codex"), true),
+            (None, Some("new-worker"), false),
+            (Some("codex"), Some("new-worker"), false),
+            (Some("new-worker"), Some("new-worker"), true),
+        ] {
+            assert_eq!(create_receipt_owner_matches(receipt, owner), expected);
+        }
+    }
 
     #[test]
     fn a_repeated_refusal_keeps_its_recorded_reason() {

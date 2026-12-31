@@ -1,12 +1,67 @@
 //! Persisted messages from a selected MiniMax Code v2 session store.
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use serde_json::{json, Value};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     fs,
     io::{BufRead, BufReader},
+    path::Path,
 };
-pub fn messages(sessions: &std::path::Path, native_id: &str, limit: usize) -> Result<Value, ()> {
+
+fn archive_id(encoded: &str, manifest: Option<&[u8]>) -> Option<String> {
+    manifest
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|data| data["sessionId"].as_str().map(str::to_owned))
+        .or_else(|| {
+            String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?)
+                .ok()
+                .filter(|id| id.starts_with("mvs_"))
+        })
+}
+
+fn archive_message(native_id: &str, index: usize, line: &str) -> Option<Value> {
+    let row = serde_json::from_str::<Value>(line).ok()?;
+    let msg = &row["message"];
+    let role = msg["role"].as_str()?;
+    let text = match &msg["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.as_str().or_else(|| p["text"].as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    let id = row["message_id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{native_id}:{index}"));
+    Some(json!({
+        "id":id,"role":role,"text":text,"turn_id":row["turn_id"],"timestamp":msg["timestamp"]
+    }))
+}
+
+fn message_tail(
+    native_id: &str,
+    lines: impl Iterator<Item = std::io::Result<String>>,
+    limit: usize,
+) -> Result<Value, ()> {
+    let mut rows = VecDeque::new();
+    for (i, line) in lines.enumerate() {
+        if let Some(row) = archive_message(native_id, i, &line.map_err(|_| ())?) {
+            rows.push_back(row);
+            if rows.len() > limit {
+                rows.pop_front();
+            }
+        }
+    }
+    Ok(json!(rows))
+}
+
+pub fn messages(sessions: &Path, native_id: &str, limit: usize) -> Result<Value, ()> {
     if native_id.is_empty() || limit == 0 {
         return Err(());
     }
@@ -25,18 +80,10 @@ pub fn messages(sessions: &std::path::Path, native_id: &str, limit: usize) -> Re
             let name = e.file_name();
             let name = name.to_string_lossy();
             if let Some((_, encoded)) = name.split_once("-session_") {
-                let manifest = fs::read(path.join("manifest.json"))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-                let id = manifest
-                    .as_ref()
-                    .and_then(|m| m["sessionId"].as_str().map(str::to_owned))
-                    .or_else(|| {
-                        String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?)
-                            .ok()
-                            .filter(|s| s.starts_with("mvs_"))
-                    });
-                if id.as_deref() == Some(native_id) && source.replace(path).is_some() {
+                let manifest = fs::read(path.join("manifest.json")).ok();
+                if archive_id(encoded, manifest.as_deref()).as_deref() == Some(native_id)
+                    && source.replace(path).is_some()
+                {
                     return Err(());
                 }
             } else if depth < 3 && !name.starts_with('.') {
@@ -45,36 +92,42 @@ pub fn messages(sessions: &std::path::Path, native_id: &str, limit: usize) -> Re
         }
     }
     let file = fs::File::open(source.ok_or(())?.join("messages.jsonl")).map_err(|_| ())?;
-    let mut rows = VecDeque::new();
-    for (i, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|_| ())?;
-        let Ok(row) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let msg = &row["message"];
-        let Some(role) = msg["role"].as_str() else {
-            continue;
-        };
-        let text = match &msg["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(parts) => parts
-                .iter()
-                .filter_map(|p| p.as_str().or_else(|| p["text"].as_str()))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => continue,
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        let id = row["message_id"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{native_id}:{i}"));
-        rows.push_back(json!({"id":id,"role":role,"text":text,"turn_id":row["turn_id"],"timestamp":msg["timestamp"]}));
-        if rows.len() > limit {
-            rows.pop_front();
-        }
+    message_tail(native_id, BufReader::new(file).lines(), limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_identity_precedes_the_encoded_directory_fallback() {
+        let fallback = URL_SAFE_NO_PAD.encode("mvs_fallback");
+        assert_eq!(archive_id(&fallback, None).as_deref(), Some("mvs_fallback"));
+        assert_eq!(
+            archive_id(&fallback, Some(br#"{"sessionId":"mvs_exact"}"#)).as_deref(),
+            Some("mvs_exact")
+        );
+        assert_eq!(archive_id(&URL_SAFE_NO_PAD.encode("other"), None), None);
     }
-    Ok(json!(rows))
+
+    #[test]
+    fn message_projection_preserves_the_native_id_and_visible_parts() {
+        let line = r#"{"message_id":"n","message":{"role":"user","content":["one",{"text":"two"}]}}"#;
+        let message = archive_message("s", 2, line).unwrap();
+        assert_eq!(message["id"], "n");
+        assert_eq!(message["text"], "one\ntwo");
+        assert!(archive_message("s", 0, "invalid").is_none());
+    }
+
+    #[test]
+    fn tail_skips_nonmessages_and_keeps_stable_original_indices() {
+        let lines = [
+            r#"{"message":{"role":"user","content":"first"}}"#,
+            "invalid",
+            r#"{"message":{"role":"assistant","content":"last"}}"#,
+        ];
+        let tail = message_tail("s", lines.into_iter().map(|line| Ok(line.to_owned())), 1).unwrap();
+        assert_eq!(tail.as_array().unwrap().len(), 1);
+        assert_eq!(tail[0]["id"], "s:2");
+    }
 }

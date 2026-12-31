@@ -26,7 +26,7 @@ pub(super) fn local_adapter(
     if placeholder || !executable_present {
         AdapterStartup::NotInstalled
     } else if executable_trusted
-        && (matches!(mode, LaunchMode::ThreadNative | LaunchMode::Reader)
+        && (matches!(mode, LaunchMode::ThreadNative | LaunchMode::Direct)
             || mode == LaunchMode::NativeRunner && no_runner_paths)
     {
         AdapterStartup::Ready
@@ -44,7 +44,7 @@ fn a_bare_local_profile_never_launches_an_absent_or_untrusted_adapter() {
         (ThreadNative, false, false, false, true, NotInstalled),
         (ThreadNative, false, true, false, true, NeedsConfiguration),
         (ThreadNative, false, true, true, true, Ready),
-        (Reader, false, true, true, true, Ready),
+        (Direct, false, true, true, true, Ready),
         (NativeRunner, false, true, true, true, Ready),
         (NativeRunner, false, true, true, false, NeedsConfiguration),
         (BrowserNative, false, true, true, true, NeedsConfiguration),

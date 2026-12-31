@@ -90,23 +90,12 @@ impl ApplicationPort for RefuseNative {
 struct App {
     workflows: Arc<herder::workflows::WorkflowApplication>,
     adapter_startup: Option<AdapterStartup>,
-    messages: Option<std::sync::Mutex<super::owner_extra_harnesses::BoundMessages>>,
     models: super::owner_policy::models::Reader,
     policy: Arc<OwnerPolicy>,
     waits: Arc<WaitAutomationApplication>,
     refuse: Arc<RefuseNative>,
     reason: String,
 }
-pub(super) fn message_page_complete(harness: &str, page: &serde_json::Value) -> bool {
-    match page.get("complete").and_then(serde_json::Value::as_bool) {
-        Some(complete) => complete,
-        None => {
-            use super::owner_enroll::profiles::{Reader, profile};
-            profile(harness).reader == Reader::Archive && page["partial"] == false
-        }
-    }
-}
-
 fn export_failure_reason<'a>(code: &str, startup_reason: &'a str) -> Option<&'a str> {
     (code == "owner_adapter_unavailable").then_some(startup_reason)
 }
@@ -159,56 +148,8 @@ impl ApplicationPort for App {
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
-            if let (
-                Some(reader),
-                catalog::Request::Session(catalog::Session::Messages {
-                    session_ref,
-                    cursor,
-                    ..
-                }),
-            ) = (&self.messages, &request)
-            {
-                use herder::application::scoped_stop::mcp_read::ScopedMessageReader;
-                let result = match super::owner_reads::authorize_reference(
-                    identity,
-                    &self.policy,
-                    &self.policy.instance,
-                    session_ref,
-                ) {
-                    Err(code) => Err(code),
-                    Ok(_) if cursor.is_some() => Err("unsupported_cursor"),
-                    Ok((reference, address, _)) => {
-                        let revision = super::owner_reads::observation_revision(
-                            identity,
-                            &self.policy,
-                            &reference,
-                        )
-                        .ok();
-                        reader.lock().map_err(|_| ())
-                            .and_then(|mut reader| reader.read_messages(&address))
-                            .map(|page| {
-                                let rows = page["messages"].as_array().map(|rows| herder::search::observation::message_observations(rows)).unwrap_or_default();
-                                if let Some(expected) = &revision {
-                                    super::owner_reads::observe_messages_at(identity, &self.policy, &reference, &rows, message_page_complete(&self.policy.harness, &page), expected);
-                                }
-                                // The private evidence leaves the public page: name the replies the index holds final first.
-                                let mut page = page;
-                                page["ended_message_ids"] = json!(herder::search::observation::final_message_ids(&rows));
-                                json!({"session_ref":reference.0,"page":herder::search::observation::public_page(page)})
-                            })
-                            .map_err(|_| "source_unavailable")
-                    }
-                };
-                return Some(match result {
-                    Ok(data) => CallToolResult::structured(data),
-                    Err(code) => {
-                        CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
-                    }
-                });
-            }
             if let Some(mut result) = self.policy.discover_instance(identity, &request, None, None) {
-                if self.messages.is_none()
-                    && result.is_error != Some(true)
+                if result.is_error != Some(true)
                     && let Some(mut data) = result.structured_content.take()
                 {
                     let (status, status_reason) =
@@ -277,19 +218,7 @@ pub(super) fn build_with_reason(
         node: NodeRef(opened.owner.node.clone()),
         instance_id: opened.owner.instance.clone(),
     };
-    let mounted = if opened.adapter_offline_at_launch() {
-        None
-    } else {
-        super::owner_extra_harnesses::Mounted::from_owner(&opened.owner, instance.clone())
-    };
-    let (models, messages) = match mounted {
-        Some(m) => (
-            m.models,
-            m.messages.ok().flatten().map(std::sync::Mutex::new),
-        ),
-        None => (super::owner_policy::models::Reader::new(model_source), None),
-    };
-    let adapter_available = messages.is_some();
+    let models = super::owner_policy::models::Reader::new(model_source);
     let harness = opened.owner.kind;
     let principal = PrincipalId(opened.owner.principal);
     let identity = ConnectionIdentity::new(
@@ -383,7 +312,6 @@ pub(super) fn build_with_reason(
         workflows: workflows.clone(),
         adapter_startup: opened.adapter_startup,
         models,
-        messages,
         policy: policy.clone(),
         waits: waits.clone(),
         refuse,
@@ -406,7 +334,7 @@ pub(super) fn build_with_reason(
         callback_mode: None,
         callback_control: None,
         callback_events: None,
-        adapter_available,
+        adapter_available: false,
         autopilot: None,
         harness,
         session_recovery: None,
@@ -424,24 +352,7 @@ pub(super) fn build_with_reason(
 
 #[cfg(test)]
 mod export_diagnostic_tests {
-    use super::{export_failure_reason, message_page_complete};
-    use serde_json::json;
-
-    #[test]
-    fn native_message_completeness_requires_explicit_source_evidence() {
-        for (harness, page, expected) in [
-            ("qoder", json!({"partial":false}), true),
-            ("qoder", json!({"partial":true}), false),
-            ("qoder", json!({}), false),
-            ("external", json!({}), false),
-            ("external", json!({"partial":false}), false),
-            ("external", json!({"complete":true}), true),
-            ("qoder", json!({"complete":false,"partial":false}), false),
-            ("qoder", json!({"complete":true}), true),
-        ] {
-            assert_eq!(message_page_complete(harness, &page), expected, "{harness}: {page}");
-        }
-    }
+    use super::export_failure_reason;
 
     #[test]
     fn auth_failure_hides_startup_diagnostic() {

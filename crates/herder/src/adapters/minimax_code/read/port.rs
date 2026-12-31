@@ -163,10 +163,11 @@ impl Port {
                 let Some(port) = self.controller() else {
                     return if c.method() == "getSessionMessages" { archived_messages() } else { Err(FAILED) };
                 };
-                let body = self.get(port, id, "", None)?;
-                if body.is_null() && c.method() == "getSessionMessages" {
-                    return archived_messages();
-                }
+                let body = match self.get(port, id, "", None) {
+                    Ok(body) if !body.is_null() => body,
+                    _ if c.method() == "getSessionMessages" => return archived_messages(),
+                    result => result?,
+                };
                 if body.is_null() {
                     return Ok(Value::Null);
                 }
@@ -174,7 +175,10 @@ impl Port {
                 identity(id, row)?;
                 if c.method() == "getSessionMessages" {
                     let n = c.params.limit.unwrap_or(100).clamp(1, 5000) as usize;
-                    return messages(id, &self.get(port, id, "message", Some(n))?["messages"], n);
+                    return match self.get(port, id, "message", Some(n)) {
+                        Ok(body) => messages(id, &body["messages"], n),
+                        Err(_) => archived_messages(),
+                    };
                 }
                 let state = continuation(&self.get(port, id, "turn-continuation", None)?)?;
                 Ok(self.project(self.db().as_ref(), row.clone(), Some(state), now()))
