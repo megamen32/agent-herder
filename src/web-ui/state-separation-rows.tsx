@@ -74,7 +74,10 @@ export function sessionStopText(held: HeldSessionList | null, failed: boolean): 
   if (!held) return "состояние читается…";
   const { sessions, complete } = held;
   if (sessions.length === 0) return complete ? "остановленных сессий в списке нет" : "данные неполные: состояние остановленных сессий неизвестно";
-  const names = sessions.slice(0, 5).flatMap((session) => session.title && session.title !== session.id && session.title !== session.link?.label ? [session.title] : []);
+  const names = sessions.slice(0, 5).map((session) => {
+    if (session.title && session.title !== session.id && session.title !== session.link?.label) return session.title;
+    return session.link?.label || session.id;
+  });
   const rest = sessions.length > names.length ? ` и ещё ${sessions.length - names.length}` : "";
   return `${complete ? "" : "данные неполные: в полученном списке "}остановлено сессий: ${sessions.length} (${names.join(", ")}${rest})`;
 }
