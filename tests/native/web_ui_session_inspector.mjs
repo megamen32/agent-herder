@@ -415,7 +415,7 @@ try {
         if(target===b){await heldBDetails;return route.fulfill({json:{session:bDetails,messages:[],history:{complete:true}}});}
         return route.fulfill({json:{session:target,messages:[],history:{complete:true}}});
       }
-      if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
+      if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{autopilot:true}}]}});
       return route.fulfill({json:{sessions:[a,b],total:2,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await scopedPage.goto(origin+'/#/session/'+encodeURIComponent(targetKey(a)));
@@ -682,12 +682,13 @@ try {
   for(const [status,lookup,action] of [['deferred',503,'cancel'],['pending',404,'cancel'],['deferred',200,'cancel'],['deferred',503,'steer'],['ready',503,'cancel'],['deferred',200,'known-cancel']]){
     const cancelPage=await browser.newPage({viewport:{width:1363,height:820}});
     cancelPage.setDefaultTimeout(10000);
+    const writes=[],lookups=[];
     try {
       const hostId='cancel-fixture',harness=action==='steer'?'codex':'chatgpt',id=action==='steer'?'fixture-steer':'chatgpt::11111111-2222-4333-8444-555555555555';
       const session={id,harness,hostId,title:'Cancellation uncertainty fixture',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
       const inputId='uncertain-'+lookup,sessionKey=harness+':'+id;
       const text='May already have reached agent '+lookup;
-      const writes=[],lookups=[];let cancelArmed=false;
+      let cancelArmed=false;
       const known=action==='known-cancel';
       const images=action==='steer'?undefined:[{id:'a'.repeat(64),fileName:'fixture.png',mimeType:'image/png',bytes:10,url:'/api/session-images/'+'a'.repeat(64)}];
       await cancelPage.addInitScript(({hostId,sessionKey,inputId,text,status,known,images})=>{
@@ -714,7 +715,7 @@ try {
         if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
         if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
         if(url.pathname.endsWith('/details'))return route.fulfill({json:{session,messages:[],history:{complete:true}}});
-        if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{}}]}});
+        if(url.pathname==='/api/adapters')return route.fulfill({json:{adapters:[{id:harness,active:true,capabilities:{steer:action==='steer'}}]}});
         return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
       await cancelPage.goto(origin+'/#/session/'+encodeURIComponent(sessionKey));

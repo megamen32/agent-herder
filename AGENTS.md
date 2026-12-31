@@ -7,7 +7,7 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 - State: read [the current state](docs/AGENT-HERDER-CURRENT-STATE.md); check the installed version and saved results before you repeat a check. First isolated run from source: [dev-instance](docs/dev-instance.md). What herder can do: [overview](docs/overview.md).
 - Continue existing work in its isolated checkout: first find its owner and saved results, then fix confirmed review findings there. No duplicates.
 - Choose by gain to the owner: what they notice or asked for (`gain: owner` in the shared list), then what keeps herder working, tidying last. Set `gain` in `goal_set`. [Details](docs/agents/delivery.md#what-to-do-first)
-- The owner wants something in this project or puts it off: file it in the same turn with `goal_set` (topic `agent-herder`, `parent`), their own words first in `text`, `gain: owner`; put off by the owner: `due` and `remind: true`. Your own proposals begin with «Предложение агента <name>». A standing requirement goes into this file. [Details](docs/goal-tree.md#wishes)
+- Use the shared goal tree as the only list of wishes. In the same turn use `goal_set` (topic `agent-herder`, `parent`), with the owner’s own words first in `text`, the date and source link if available, and `gain: owner`. Always set `due` when putting work off; also set `remind: true` when the owner put it off. Start agent proposals with «Предложение агента <name>». Put standing requirements in this file. [Details](docs/goal-tree.md#wishes)
 
 ## Strict rules
 
@@ -38,7 +38,7 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 - Every PR begins with whose request it is: the owner's words or the item (`topic/id`, who filed it), a link to the thread or session, and one line on what the user gets.
 - The workflow `merge-green` merges finished PRs; keep an unfinished one a draft: a draft is only compiled with its unit tests, on one machine; marking it ready starts the checks. Checks wanted, merge not yet: ready with the label `hold`. Never close a PR as useless yourself: propose it with proof as an item in the topic `pr-second-look`, where Sonnet decides.
 - If you merge by hand, merge ready green PRs in a batch, after one joint `cargo check --lib --tests`; an urgent fix doesn't wait. [Details](docs/agents/delivery.md#merging-in-a-batch)
-- Done means accepted live on the user's real path; PR, CI, artifact and deploy alone are not. Nobody accepts their own work on their word alone: the proof is something another can check. Only the owner's explicit exception allows skipping merge or deploy. Multi-step delivery: [workflow](docs/agents/delivery.md#multi-step-delivery).
+- Do not accept your own work without an independent check against the goal and the facts. Done means accepted live on the user's real path; PR, CI, artifact and deploy alone are not. Nobody accepts their own work on their word alone: the proof is something another can check. Only the owner's explicit exception allows skipping merge or deploy. Multi-step delivery: [workflow](docs/agents/delivery.md#multi-step-delivery).
 - Add an MCP tool only if no existing one covers the need. Give deprecated things a removal date: a tool in `flat_rows_retired.rs`, other code by a comment `REMOVE_AFTER(YYYY-MM-DD): what to delete and what replaces it`. Overdue turns PRs red: delete it, don't extend without a reason.
 - Repeated wake-ups belong to the [workflow recipe](docs/cadence-scheduler.md). The old file is only for migration and rollback; never run two owners at once.
 
@@ -46,4 +46,5 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 
 - Before a herder or bezbrowser restart, a run on a Chrome profile or work with a phone: `resource_acquire`; afterwards `resource_lease_release`. It warns and never blocks. [Details](docs/agents/together.md#shared-resources)
 - What can be undone (merge, rollout, restart) you do at once and silently; roll out yourself with `herder-rollout apply`. Write a letter only when something others use is broken (`important`) or your work stands still without the answer (`question`), with the whole context in it. Only the owner can forbid or order waiting. Ask them before deleting data, spending, changing keys or stopping a shared service.
+- Scenario outcomes for reversible actions, irreversible actions and an explicit owner prohibition: [coordination decision checks](docs/agents/together.md#coordination-decision-checks).
 - Waiting for somebody's work: `goal_set` with `follow: true` on its item, no polling. [Details](docs/agents/together.md#waiting-for-other-work)

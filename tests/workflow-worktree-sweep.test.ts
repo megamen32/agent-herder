@@ -40,7 +40,9 @@ test("one chat reads the works of one repository, at most six", () => {
   const queue = [work("a"), work("x", { common: "/h/q/.git" }), ...["b", "c", "d", "e", "f", "g"].map(name => work(name))];
   expect(nextBatch(queue).map(one => one.branch)).toEqual(["a", "b", "c", "d", "e", "f"]);
   expect(nextBatch([])).toEqual([]);
-  expect(question([work("a")])).toContain("commit c-a, branch a, folder was /w/a");
+  const prompt = question([work("a")]);
+  expect(prompt).toContain("commit c-a, branch a, folder was /w/a");
+  expect(prompt).toContain('goal_list with {"topic":"p"}');
 });
 
 test("useful and unclear work is told, useless only noted, an unread one is asked again and then told as unclear", () => {

@@ -10,6 +10,7 @@ use super::{
     channel_store::ChannelStore,
     first_answer::Model,
     first_facts::short,
+    hand_out_member::asks_for_work,
     mailbox::Context,
 };
 use std::time::Duration;
@@ -50,6 +51,7 @@ pub fn judged(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) -> 
     let plain = |post: &Post| {
         post.tag == Some(Tag::Important)
             && !HERDER.contains(&post.from.as_str())
+            && !asks_for_work(post)
             && !answers(post)
             && !insists(channel, post)
     };
@@ -125,6 +127,8 @@ mod tests {
             (vec![one, later, one], vec![2]),
             (vec![one, later, answer], vec![]),
             (vec![r#"{"from":"herder-queue","text":"your turn","to":["b"],"tag":"important"}"#], vec![]),
+            (vec![r#"{"from":"herder-hands-job-1","text":"Fix it\n\nHow to answer: when you start, goal_set {}.","to":["b"],"tag":"important"}"#], vec![]),
+            (vec![r#"{"from":"herder-hands-job-1","text":"the item is closed","to":["b"],"tag":"important"}"#], vec![1]),
             (vec![r#"{"from":"a","text":"x","to":["b"],"tag":"important","via":"lead"}"#], vec![1]),
         ] {
             assert_eq!(asks(&lines), judged, "{lines:?}");

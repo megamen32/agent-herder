@@ -136,7 +136,9 @@ fn mixed_selectors_validate_only_the_connected_ingress() {
         "timeout":{"mode":"hold","delayMs":0},"maxContinuationsPerSession":3,
         "card":{"includeUserMessage":true,"includeAssistantMessage":true,"includeReason":true}});
     assert!(llm_policy(&policy, &caps));
-    policy["harnesses"][0] = json!("typo");
+    policy["harnesses"][0] = json!("another");
+    assert!(llm_policy(&policy, &caps));
+    policy["harnesses"][0] = json!(" ");
     assert!(!llm_policy(&policy, &caps));
     policy["harnesses"] = json!([]);
     policy["scope"]["selectors"][0]["ingressId"] = json!("wrong");
