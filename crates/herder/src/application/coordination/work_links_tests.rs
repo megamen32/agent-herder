@@ -10,6 +10,7 @@ fn ask(id: &str, session_ref: &str, role: WorkRole) -> Dispatch {
         topic: "p".into(),
         item: id.into(),
         model: "fixture".into(),
+        actual_model: None,
         at_ms: 10,
         answered_ms: None,
         session: None,

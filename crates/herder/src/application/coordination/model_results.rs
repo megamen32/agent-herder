@@ -84,6 +84,8 @@ pub struct Dispatch {
     pub topic: String,
     pub item: String,
     pub model: String,
+    #[serde(default)]
+    pub actual_model: Option<String>,
     pub at_ms: u64,
     pub answered_ms: Option<u64>,
     pub session: Option<String>,
@@ -176,6 +178,7 @@ pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool)
             topic: topic.into(),
             item: id.into(),
             model: model.into(),
+            actual_model: d["actual_model"].as_str().map(str::to_owned),
             at_ms,
             answered_ms: d["last_activity_at"].as_u64().filter(|_| answered),
             // The cost reader knows chats by the id of their harness.
@@ -195,7 +198,7 @@ pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool)
         let Some((topic, prompt)) = starts.next() else { continue };
         if starts.any(|(other, _)| other != topic) { continue; }
         out.push(Dispatch {
-            run: run.into(), topic: topic.into(), item: id.into(), model: String::new(),
+            run: run.into(), topic: topic.into(), item: id.into(), model: String::new(), actual_model: None,
             at_ms: 0, answered_ms: None, session: None, said: Said::Done, end: end_of(finals, ended, id),
             work: Some(WorkReceipt {
                 session_ref: session_ref.into(), role: crate::workflows::archive_policy::work_role(prompt),
@@ -227,6 +230,10 @@ fn work_receipt(saved: &Value, dispatch: &Value, key: &str, journal: Option<&Val
         .or_else(pending_role).or_else(from_start);
     let pr = ok.and_then(|row| row["value"]["pr"].as_str()).map(str::to_owned);
     Some(WorkReceipt { session_ref, role, pr })
+}
+
+fn answering_model(ask: &Dispatch) -> &str {
+    ask.actual_model.as_deref().unwrap_or(&ask.model)
 }
 
 /// A cut ask ends its try; so does the end of a run that saved how the item ended there.
@@ -262,7 +269,7 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
         for d in list {
             let Some(size) = size_at(sizes, d.at_ms) else { continue };
             match tries.last_mut() {
-                Some((s, asks)) if *s == size && asks[0].model == d.model && !ends_try(asks.last().unwrap(), d) => asks.push(d),
+                Some((s, asks)) if *s == size && answering_model(asks[0]) == answering_model(d) && !ends_try(asks.last().unwrap(), d) => asks.push(d),
                 _ => tries.push((size, vec![d])),
             }
         }
@@ -290,7 +297,7 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
             };
             let sessions: BTreeSet<_> = asks.iter().filter_map(|d| d.session.clone()).collect();
             rows.push(Row {
-                model: asks[0].model.clone(),
+                model: answering_model(asks[0]).to_owned(),
                 size,
                 outcome,
                 minutes: last.answered_ms.map(|end| end.saturating_sub(asks[0].at_ms) as f64 / 60_000.),
@@ -378,7 +385,12 @@ fn share(part: u32, of: u32) -> u32 {
 }
 
 /// Rows to the table: one cell per model and size, by model and then S, M, L.
+#[cfg(test)]
 pub fn table(rows: &[Row], costs: &BTreeMap<String, f64>) -> Table {
+    table_with_costs(rows, |session, _| costs.get(session).copied())
+}
+
+pub(super) fn table_with_costs(rows: &[Row], cost: impl Fn(&str, &str) -> Option<f64>) -> Table {
     let mut groups = BTreeMap::<(&str, Size), Vec<&Row>>::new();
     for row in rows {
         groups.entry((row.model.as_str(), row.size)).or_default().push(row);
@@ -393,7 +405,7 @@ pub fn table(rows: &[Row], costs: &BTreeMap<String, f64>) -> Table {
                 (count(Outcome::First), count(Outcome::Repaired), count(Outcome::GivenOn), count(Outcome::NotDone));
             let usd = counted.iter().filter_map(|r| {
                 (!r.sessions.is_empty())
-                    .then(|| r.sessions.iter().map(|s| costs.get(s)).sum::<Option<f64>>())
+                    .then(|| r.sessions.iter().map(|s| cost(s, model)).sum::<Option<f64>>())
                     .flatten()
             });
             Cell {
