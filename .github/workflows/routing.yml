@@ -7,6 +7,10 @@ on:
       os:
         required: true
         type: string
+      runner:
+        # JSON labels of our own machine instead of GitHub's `os` (deploy/mac-intel-ci/README.md); empty: GitHub's.
+        type: string
+        default: ''
       macos_target:
         type: string
         default: ''
@@ -28,7 +32,7 @@ permissions:
 jobs:
   routing:
     name: ${{ inputs.os }}
-    runs-on: ${{ inputs.os }}
+    runs-on: ${{ fromJSON(inputs.runner || toJSON(inputs.os)) }}
     # Intel runner 162174081818 finished all four release builds in ~55m
     # then hit the 60m job cap compiling the required native tests. Keep the
     # release/test gate intact and give that slower architecture a real budget.
@@ -90,6 +94,7 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_runner_config.py
           python3 -m unittest discover -s tests/native -p test_limit_requests.py
           python3 -m unittest discover -s tests/native -p test_platform_ci_needed.py
+          python3 -m unittest discover -s tests/native -p test_mac_runner_guard.py
           python3 -m unittest discover -s tests/native -p test_build_v1_core.py
           python3 -m unittest discover -s tests/native -p test_candidate_release_gate.py
           python3 -m unittest discover -s tests/native -p test_merge_job_history.py
