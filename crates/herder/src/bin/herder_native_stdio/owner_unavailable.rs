@@ -1,6 +1,10 @@
 //! Preserve a configured owner's authority when only its adapter transport is offline.
 //! Native workflows require their own explicit protected-profile capability.
-use super::{owner_opencode::BoundOwner, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
+use super::{
+    owner_opencode::BoundOwner,
+    owner_policy::OwnerPolicy,
+    scoped_profile::{AdapterStartup, OpenedOwner},
+};
 use herder::{
     application::scoped_stop::{
         create_prompt::FreshSessionGrantPolicy,
@@ -40,6 +44,15 @@ struct UnavailableReader;
 impl NativeTurnReader for UnavailableReader {
     fn current_turn(&self, _: &SessionAddress) -> Result<Option<NativeTurn>, ReadError> {
         Err(ReadError("owner adapter unavailable".into()))
+    }
+}
+impl herder::workflows::WorkflowCompletionReader for UnavailableReader {
+    fn completion(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Option<herder::workflows::WorkflowCompletion>, String> {
+        Err("owner adapter unavailable".into())
     }
 }
 struct NoReconciliation;
@@ -87,7 +100,8 @@ impl ApplicationPort for RefuseNative {
     }
 }
 struct App {
-    workflows: Option<Arc<herder::workflows::WorkflowApplication>>,
+    workflows: Arc<herder::workflows::WorkflowApplication>,
+    adapter_startup: Option<AdapterStartup>,
     messages: Option<std::sync::Mutex<super::owner_extra_harnesses::BoundMessages>>,
     models: super::owner_policy::models::Reader,
     policy: Arc<OwnerPolicy>,
@@ -108,6 +122,20 @@ pub(super) fn message_page_complete(harness: &str, page: &serde_json::Value) -> 
 fn export_failure_reason<'a>(code: &str, startup_reason: &'a str) -> Option<&'a str> {
     (code == "owner_adapter_unavailable").then_some(startup_reason)
 }
+
+/// Missing providers are a normal installation state. A configured provider
+/// that failed remains diagnosable, while the capability-free owner is not an
+/// error at all.
+fn availability(
+    adapter_startup: Option<AdapterStartup>,
+    reason: &str,
+) -> (&'static str, Option<&str>) {
+    match adapter_startup {
+        Some(AdapterStartup::NotInstalled) => ("not_installed", None),
+        Some(AdapterStartup::NeedsConfiguration) => ("unavailable", Some("adapter_configuration_required")),
+        Some(AdapterStartup::Ready) | None => ("unavailable", Some(reason)),
+    }
+}
 impl ApplicationPort for App {
     fn call<'a>(
         &'a self,
@@ -127,18 +155,18 @@ impl ApplicationPort for App {
             if matches!(
                 &request,
                 catalog::Request::Workflow(_) | catalog::Request::Block(_)
-            ) && let Some(workflows) = &self.workflows
+            )
             {
-                return workflows.call(identity, request).await;
+                return self.workflows.call(identity, request).await;
             }
             if matches!(
                 &request,
                 catalog::Request::JobGet(_)
                     | catalog::Request::JobCancel(_)
                     | catalog::Request::JobList(_)
-            ) && let Some(workflows) = &self.workflows
+            )
             {
-                return workflows.call_jobs(identity, request).await;
+                return self.workflows.call_jobs(identity, request).await;
             }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
@@ -195,11 +223,15 @@ impl ApplicationPort for App {
                     && result.is_error != Some(true)
                     && let Some(mut data) = result.structured_content.take()
                 {
+                    let (status, status_reason) =
+                        availability(self.adapter_startup, &self.reason);
                     for field in ["instances"] {
                         if let Some(rows) = data[field].as_array_mut() {
                             for row in rows {
-                                row["availability"] = json!("unavailable");
-                                row["reason"] = json!(self.reason);
+                                row["availability"] = json!(status);
+                                if let Some(reason) = status_reason {
+                                    row["reason"] = json!(reason);
+                                }
                             }
                         }
                     }
@@ -257,8 +289,11 @@ pub(super) fn build_with_reason(
         node: NodeRef(opened.owner.node.clone()),
         instance_id: opened.owner.instance.clone(),
     };
-    let mounted =
-        super::owner_extra_harnesses::Mounted::from_owner(&opened.owner, instance.clone());
+    let mounted = if opened.adapter_offline_at_launch() {
+        None
+    } else {
+        super::owner_extra_harnesses::Mounted::from_owner(&opened.owner, instance.clone())
+    };
     let (models, messages) = match mounted {
         Some(m) => (
             m.models,
@@ -301,27 +336,41 @@ pub(super) fn build_with_reason(
     let native_exec = super::owner_exec::open_or_degrade(
         (
             opened.owner.native_exec.clone(),
-            opened
-                .owner_host_exec
-                .then_some(opened.owner.cwd.as_path()),
+            opened.owner_host_exec.then_some(opened.owner.cwd.as_path()),
         ),
         runtime.as_ref(),
         &policy,
         &authority,
         &identity,
     );
-    let workflows = native_exec
-        .map(|native| {
-            let application = Arc::new(
-                herder::workflows::WorkflowApplication::open(&policy.db)?
-                    .with_legacy_jobs(false)
-                    .with_native_exec(native),
-            );
-            application.start_tick();
-            Ok::<_, std::io::Error>(application)
-        })
-        .transpose()?;
-    let workflow_engine = workflows.is_some();
+    let refuse = Arc::new(RefuseNative {
+        principal: principal.clone(),
+        reason: reason.clone(),
+    });
+    let workflow_jobs = Arc::new(herder::workflows::WorkflowApplication::open_jobs(&policy.db)?);
+    let mut application = herder::workflows::WorkflowApplication::open_with_jobs(
+        &policy.db, workflow_jobs.clone(),
+    )?.with_legacy_jobs(opened.local_cabinet && opened.legacy_workflow_owner);
+    // A personal cabinet is its own scheduler. A fleet adapter going offline
+    // must not take over scheduled work from another owner using the same store.
+    if opened.local_cabinet {
+        application = application.with_host(herder::workflows::WorkflowHost {
+            identity: identity.clone(),
+            create: refuse.clone(),
+            create_resolver: None,
+            deliver: refuse.clone(),
+            mcp: herder::application::fleet::relay::Relay::link(),
+            callback: None,
+            reader: Arc::new(UnavailableReader),
+            instance_ref: instance.instance_id.clone(),
+            cwd: opened.owner.cwd.to_string_lossy().into_owned(),
+            reads: Default::default(),
+        });
+    }
+    let workflows = Arc::new(match native_exec {
+        Some(native) => application.with_native_exec(native),
+        None => application,
+    });
     let source = Arc::new(DependencySource::new(
         authority.clone(),
         instance.clone(),
@@ -331,10 +380,6 @@ pub(super) fn build_with_reason(
         policy.clone(),
         Arc::new(UnavailableReader),
     ));
-    let refuse = Arc::new(RefuseNative {
-        principal,
-        reason: reason.clone(),
-    });
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -347,7 +392,8 @@ pub(super) fn build_with_reason(
         .with_automatic_continuation(false),
     );
     let app = Arc::new(App {
-        workflows,
+        workflows: workflows.clone(),
+        adapter_startup: opened.adapter_startup,
         models,
         messages,
         policy: policy.clone(),
@@ -355,7 +401,11 @@ pub(super) fn build_with_reason(
         refuse,
         reason: reason.clone(),
     });
-    let app = super::owner_coordination::mount(app, None, registry, &instance.node.0, authority.caller_session());
+    let app = super::owner_coordination::mount(
+        app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session(),
+    );
+    workflows.attach_reads(app.clone());
+    workflows.start_tick();
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())
@@ -363,8 +413,8 @@ pub(super) fn build_with_reason(
     Ok(BoundOwner {
         seat: Default::default(),
         canonical_chat_owner: false,
-        workflow_engine,
-        legacy_workflow_owner: false,
+        workflow_engine: true,
+        legacy_workflow_owner: opened.local_cabinet && opened.legacy_workflow_owner,
         callback_mode: None,
         callback_control: None,
         callback_events: None,
@@ -441,5 +491,23 @@ mod export_diagnostic_tests {
         let request = catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None });
         let answer = refuse.call(&stranger, request).await.unwrap();
         assert_eq!(answer.is_error, Some(true));
+    }
+
+    #[test]
+    fn missing_unconfigured_and_failed_adapters_have_distinct_diagnostics() {
+        use super::{AdapterStartup, availability};
+        assert_eq!(
+            availability(Some(AdapterStartup::NotInstalled), "ignored"),
+            ("not_installed", None),
+        );
+        assert_eq!(
+            availability(Some(AdapterStartup::NeedsConfiguration), "ignored"),
+            ("unavailable", Some("adapter_configuration_required")),
+        );
+        assert_eq!(
+            availability(Some(AdapterStartup::Ready), "handshake failed"),
+            ("unavailable", Some("handshake failed")),
+        );
+    }
     }
 }
