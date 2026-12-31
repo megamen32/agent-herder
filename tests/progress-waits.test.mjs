@@ -139,10 +139,12 @@ test("equivalent reorderings of visible tasks and references yield the same grap
   assert.ok(!JSON.stringify(shapeOf(tasks)).includes("unlisted/opaque"));
 });
 
-test("map filters keep visible neighbours even when their connecting card is hidden", () => {
+test("map filters keep visible chains and neighbours of hidden cards", () => {
   const fixtures = items([task("working", { state: "active", assignee: "codex" }),
-    task("queued", { after: ["working"] }), task("later", { after: ["queued"], standing: "later" })]);
+    task("queued", { after: ["working"] }), task("later", { after: ["queued"], standing: "later" }),
+    task("another-later", { after: ["working"], standing: "later" })]);
   const map = page.filteredWaitMap(fixtures, "t", new Set(["open", "done"]));
-  assert.deepEqual(map.loose.map(i => i.id).sort(), ["later", "working"]);
-  assert.deepEqual([...map.big, ...map.few], []);
+  assert.deepEqual(map.loose.map(i => i.id), ["later"]);
+  assert.deepEqual(shape(map.chains), [[["working", 0, 1], ["another-later", 1, 0]]]);
+  assert.equal(map.chains[0].holder.items[0].id, "working");
 });

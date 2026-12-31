@@ -6,7 +6,7 @@
 .wait-chains{display:grid;gap:6px;max-width:640px;max-height:224px;overflow:auto;padding:3px;margin:0 0 10px}
 .wait-chains button{display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;padding:7px 10px}
 .wait-chains button[aria-pressed=true]{border-color:var(--wait);background:color-mix(in srgb,var(--wait) 12%,var(--panel))}
-.wait-chain-name{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.wait-chain-name{overflow-wrap:anywhere}
 .wait-chain-count{flex:none;color:var(--dim);font-size:13px}
 .wait{position:relative;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--k,var(--limb));border-radius:8px;padding:7px 9px;font-size:14px;line-height:1.27;overflow-wrap:anywhere}
 .wait>button{display:block;width:100%;min-height:28px;padding:0;border:0;text-align:left;line-height:inherit;font-size:inherit}
@@ -117,11 +117,9 @@ function waitGraph(items) {
 }
 function waitMap(items, project) {
   const mine = i => !project || i.topic === project, clusters = waitGraph(items).filter(c => c.boxes.some(b => b.items.some(mine)));
-  const wide = c => c.holds > 2 || c.boxes.some(b => b.col > 1);
   const chains = clusters.map(c => ({ ...c, holder: c.boxes.reduce((a, b) => b.holds > a.holds ? b : a) }));
   const drawn = new Set(clusters.flatMap(c => c.boxes.flatMap(b => b.items.map(i => i.key))));
   return { asks: items.filter(i => i.kind === "ask" && mine(i)), chains,
-    big: clusters.filter(wide), few: clusters.filter(c => !wide(c)),
     stuck: items.filter(i => (i.kind === "stuck" || i.problem) && mine(i) && !drawn.has(i.key)),
     waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : b.items.filter(i => i.loop).length), 0), 0) };
 }
@@ -140,8 +138,7 @@ function waitWay(boxes, id) {
 }
 /* Убрали связь — оставляем видимого соседа отдельной карточкой. */
 function filteredWaitMap(items, project, hidden) {
-  const members = m => [...new Map([...m.asks, ...m.stuck, ...[...m.big, ...m.few]
-    .flatMap(c => c.boxes.flatMap(b => b.items))].map(i => [i.key, i])).values()];
+  const members = m => [...new Map([...m.asks, ...m.stuck, ...m.chains.flatMap(c => c.boxes.flatMap(b => b.items))].map(i => [i.key, i])).values()];
   const canonical = items.map(i => ({ ...i, kind: i.filterKind || i.kind, problem: i.kind === "stuck" }));
   const original = waitMap(canonical, project), visible = members(original).filter(i => !hidden.has(i.kind));
   if (visible.length === members(original).length) return { ...original, loose: [] };
@@ -243,7 +240,7 @@ function drawWaits(box, map, { el, mark, opened, appendSession, phone, answer, s
   });
   if (seen.size) box.append(key);
   cards("Ждут вас", map.asks);
-  if (!chains.length) {
+  const otherCards = () => {
     cards("Встали", map.stuck);
     cards("Без видимых связей", map.loose || []);
     if (!seen.size) box.append(el("p", "dim", "Никто никого не ждёт."));
