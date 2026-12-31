@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
             "timeout": 10,
             "statusMessage": "Пастух · Agent Herder"
           }
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
             "timeout": 10,
             "statusMessage": "Пастух · Agent Herder"
           }
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
             "timeout": 10,
             "statusMessage": "Пастух · Agent Herder"
           }
@@ -42,7 +42,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
             "timeout": 10,
             "statusMessage": "Пастух · Agent Herder"
           }
@@ -54,7 +54,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
             "timeout": 10,
             "statusMessage": "Пастух · Agent Herder"
           }
@@ -66,7 +66,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
             "timeout": 10,
             "statusMessage": "Пастух · Agent Herder"
           }
@@ -78,7 +78,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
             "timeout": 10,
             "statusMessage": "Пастух · Agent Herder"
           }
@@ -90,7 +90,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
             "timeout": 3,
             "statusMessage": "Пастух · Agent Herder"
           }
