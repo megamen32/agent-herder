@@ -371,6 +371,49 @@ fn goal_set_defaults_a_review_date_and_goal_list_brings_work_back_on_its_day() {
     }
 }
 
+#[test]
+fn goal_set_reopening_work_drops_only_the_hand_out_review_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let mut context = Context::now("mcp:test".into()).unwrap();
+    context.at = "2026-12-31T12:00:00Z".into();
+    context.now_ms = chrono::DateTime::parse_from_rfc3339(&context.at).unwrap().timestamp_millis();
+    let call = |name: &str, mut args: serde_json::Value| {
+        args["topic"] = "herder".into();
+        mailbox::call(&store, name, args, &context).unwrap()
+    };
+    let due = "2027-01-01T10:00:00Z";
+    for (id, waiter, expected) in [
+        ("automatic", "herder-hands-test", "free"),
+        ("intentional", "author", "later"),
+    ] {
+        call("goal_set", serde_json::json!({
+            "me":"author", "id":id, "text":"Finish the PR", "state":"open", "assignee":""
+        }));
+        let taken = call("goal_set", serde_json::json!({"me":waiter,"id":id,"state":"active"}));
+        assert_eq!(taken["task"]["assignee"], waiter, "{taken}");
+        let waiting = call("goal_set", serde_json::json!({
+            "me":waiter, "id":id, "state":"open", "assignee":"", "due":due, "note":"CI still queued"
+        }));
+        assert_eq!(waiting["task"]["standing"], "later", "{waiting}");
+        let note = call("goal_set", serde_json::json!({"me":"author","id":id,"note":"CI still queued, checked once"}));
+        assert_eq!(note["task"]["due"], due, "{note}");
+        let reopened = call("goal_set", serde_json::json!({
+            "me":"author", "id":id, "state":"open", "assignee":"", "note":"Found new work"
+        }));
+        assert_eq!(reopened["task"]["standing"], expected, "{reopened}");
+        // Read a fresh store view, rather than relying on goal_set's transient response.
+        let listed = call("goal_list", serde_json::json!({}));
+        let item = listed["tasks"].as_array().unwrap().iter().find(|task| task["id"] == id).unwrap();
+        assert_eq!(item["standing"], expected, "{item}");
+        if expected == "free" {
+            assert!(item["due"].is_null(), "{item}");
+        } else {
+            assert_eq!(item["due"], due, "{item}");
+        }
+    }
+}
+
 /// A plan is items that name what goes before them: whoever waits is woken
 /// once, when the work can really start.
 #[tokio::test(flavor = "multi_thread")]
