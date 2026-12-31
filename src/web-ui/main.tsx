@@ -53,6 +53,7 @@ import { sessionPinKey} from './session-pins.js';
 import {SessionList, ChatWelcome, ChatOpenProblem, ChatHeader, SESSION_LIST_WINDOW, readSessionListWindow, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
 import { MessageAdmissionDispatcher, appendOutboxEntry, beginOutboxAttempt, canDeleteOutboxEntry, canSteerOutboxEntry, cancelOutcomeOfJob, classifyMessageDelivery, deliveryConnectionFailure, deliveryModeLabel, isOutboxUnfinished, isTerminalJobState, newInputId, outboxStatusLabel, planContinuation, readDefaultDeliveryMode, readDeliveryModePinned, readOutboxJobId, readStoredOutbox, reconcileMessageStatus, removeOutboxEntry, updateOutboxEntry, withOutboxJobId, writeDefaultDeliveryMode, writeDeliveryModePinned, writeStoredOutbox, type CancelOutcome, type DeliveryMode, type OutboxEntry } from "./composer-delivery.js";
 import { formatJsonPayload, readJsonRenderingOptOut, writeJsonRenderingOptOut } from "./json-rendering.js";
+import { parseWorkerAnswer, WorkerAnswer } from "./worker-answer.js";
 import { applyTheme, readTheme, writeTheme, type HerderTheme } from "./theme.js";
 import { readSessionSearchPreferences, writeSessionSearchPreferences } from "./search-preferences.js";
 import { readDisplayPreference, writeDisplayPreference, REASONING_DISPLAY_STORAGE_KEY, TOOLS_DISPLAY_STORAGE_KEY } from "./display-preferences.js";
@@ -161,7 +162,6 @@ function JsonMessageBlock({ json }: { json: string }) {
     <pre className="json-message-body">{json}</pre>
   </div>;
 }
-
 function MessageParts({ message, showReasoning, showTools, jsonRendering }: { message: SessionMessage; showReasoning: boolean; showTools: boolean; jsonRendering: boolean }) {
   const parts: SessionMessage["parts"] = message.parts.length > 0 ? message.parts : message.text ? [{ type: "text", text: message.text }] : [];
   return <>
@@ -172,9 +172,9 @@ function MessageParts({ message, showReasoning, showTools, jsonRendering }: { me
       if (visibleMessageAttachment(part)) return <MessageAttachment part={part} key={partKey} />;
       if (part.type === "text") {
         const { text, blocks } = chatParts(part.text || "");
-        const jsonText = jsonRendering ? formatJsonPayload(text) : undefined;
+        const answer = message.role === "assistant" ? parseWorkerAnswer(text) : undefined; const jsonText = !answer && jsonRendering ? formatJsonPayload(text) : undefined;
         return <div className="markdown-content" key={partKey}>
-          {jsonText ? <JsonMessageBlock json={jsonText} /> : text && <Markdown>{text}</Markdown>}
+          {answer ? <WorkerAnswer answer={answer} /> : jsonText ? <JsonMessageBlock json={jsonText} /> : text && <Markdown>{text}</Markdown>}
           {!!blocks.length && <details className="service-note part-service-note">
             <summary className="service-note-head">Служебная часть</summary>
             {blocks.map((block,i)=><pre key={i} className="service-note-body">{block.label}{"\n"}{block.body}</pre>)}
