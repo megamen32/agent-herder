@@ -417,6 +417,13 @@ impl Reservation {
         remaining()?;
         let db = Writer::configure(db, version)?;
         db.busy_timeout(remaining()?)?;
+        let search_deadline = crate::search::deadline::current();
+        if let Some(deadline) = search_deadline {
+            // Abort expensive queries as well as native reads. The lease clears
+            // this per-request hook before the connection returns to the pool.
+            db.progress_handler(1_000, Some(move || Instant::now() >= deadline))?;
+            db.busy_handler(Some(search_busy))?;
+        }
         if self
             .pool
             .as_ref()
@@ -428,6 +435,7 @@ impl Reservation {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
+                search_limited: search_deadline.is_some(),
             },
         })
     }
@@ -474,15 +482,27 @@ impl Drop for Reservation {
     }
 }
 
+fn search_busy(_: i32) -> bool {
+    let Some(left) = crate::search::deadline::current()
+        .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+    else {
+        return false;
+    };
+    std::thread::sleep(left.min(Duration::from_millis(5)));
+    !crate::search::deadline::expired()
+}
+
 pub(crate) struct Lease {
     db: Option<Connection>,
     permit: Option<Reservation>,
+    search_limited: bool,
 }
 impl From<Connection> for Lease {
     fn from(db: Connection) -> Self {
         Self {
             db: Some(db),
             permit: None,
+            search_limited: false,
         }
     }
 }
@@ -508,6 +528,12 @@ impl Drop for Lease {
         let Some(permit) = &self.permit else { return };
         let Some(pool) = &permit.pool else { return };
         let Some(db) = self.db.take() else { return };
+        if self.search_limited
+            && (db.progress_handler(0, None::<fn() -> bool>).is_err()
+                || db.busy_handler(None).is_err())
+        {
+            return;
+        }
         if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
             return;
         }

@@ -95,7 +95,16 @@ impl ScopedAuthority {
                 Action::Read,
             )
             .map_err(|_| GateError::Invalid)?;
-        let (_gate, mut writer) = self.lock_bounded(Self::INDEX_WAIT)?;
+        let wait = if let Some(deadline) = crate::search::deadline::current() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(GateError::Busy);
+            }
+            left.min(Self::INDEX_WAIT)
+        } else {
+            Self::INDEX_WAIT
+        };
+        let (_gate, mut writer) = self.lock_bounded(wait)?;
         let address = writer
             .resolve(session)
             .map_err(|_| GateError::Unavailable)?

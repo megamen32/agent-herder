@@ -106,6 +106,89 @@ async fn nested_read_keeps_permits(disconnect: bool) {
     assert_eq!(node_slots.available_permits(), 1);
 }
 
+
+#[tokio::test]
+async fn codex_session_search_deadline_releases_owner_and_node_slots() {
+    use crate::adapters::codex::{connection::CodexInstance, control::CodexControl};
+    use crate::domain::address::{InstanceRef, NodeRef, SessionAddress};
+
+    struct CodexSearch {
+        control: CodexControl,
+        target: SessionAddress,
+        read_exits: Arc<AtomicUsize>,
+    }
+
+    impl ApplicationPort for CodexSearch {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                assert!(matches!(request, catalog::Request::Search(catalog::Search::Search { .. })));
+                let result = self.control.read_snapshot_thread(&self.target);
+                assert!(result.is_err(), "the fake Codex server never answers thread/read");
+                self.read_exits.fetch_add(1, Ordering::SeqCst);
+                Some(CallToolResult::structured(json!({"native_read_exited":true})))
+            })
+        }
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let code_home = fixture.path().join("home");
+    std::fs::create_dir(&code_home).unwrap();
+    std::fs::write(fixture.path().join("app-server"), r#"
+import json, os, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        result = {"codexHome": os.path.realpath(os.environ["CODEX_HOME"])}
+        print(json.dumps({"id": request["id"], "result": result}), flush=True)
+    if request["method"] == "thread/read":
+        open("thread-read-started", "w").close()
+"#).unwrap();
+    let instance = InstanceRef {
+        node: NodeRef("test-node".into()),
+        instance_id: "test-codex".into(),
+    };
+    let control = CodexControl::open(
+        CodexInstance {
+            instance_id: instance.instance_id.clone(),
+            executable: "/usr/bin/python3".into(),
+            code_home,
+            cwd: fixture.path().to_path_buf(),
+            socket_path: None,
+        },
+        instance.clone(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let read_exits = Arc::new(AtomicUsize::new(0));
+    let app: Arc<dyn ApplicationPort> = Arc::new(CodexSearch {
+        control,
+        target: SessionAddress { instance, native_session_id: "thread-1".into() },
+        read_exits: read_exits.clone(),
+    });
+    let mut server = NativeServer::with_application(Caller::Unknown, app.clone());
+    server.set_owner_request_limit(1);
+    let isolation = Arc::get_mut(server.isolation.as_mut().unwrap()).unwrap();
+    isolation.read_timeout = Duration::from_millis(700);
+    let owner = isolation.slots.clone();
+    let node = Arc::new(Semaphore::new(1));
+    server.set_node_slots(node.clone());
+
+    let request = catalog::dispatch("search_sessions", json!({"query":"needle"})).unwrap();
+    let result = server.call_application(&app, request).await.unwrap();
+    assert_eq!(result.structured_content.unwrap()["code"], "owner_read_timeout");
+    assert!(fixture.path().join("thread-read-started").exists(), "no native read was tested");
+    let _permits = tokio::time::timeout(Duration::from_millis(350), async {
+        (owner.acquire().await.unwrap(), node.acquire().await.unwrap())
+    })
+    .await
+    .expect("search_sessions kept admission slots after its deadline");
+    assert_eq!(read_exits.load(Ordering::SeqCst), 1, "admission ended before the native read");
+}
+
 #[tokio::test]
 async fn timed_out_owner_read_keeps_capacity_and_mutations_keep_their_outcome() {
     let concrete = Arc::new(SlowApplication {

@@ -1,4 +1,8 @@
 use serde_json::{Value, json};
+use std::{
+    sync::TryLockError,
+    time::{Duration, Instant},
+};
 
 use crate::adapters::codex::connection::RpcError;
 use crate::domain::{
@@ -225,18 +229,37 @@ impl CodexControl {
         if target.instance != self.instance || target.native_session_id.is_empty() {
             return Err(ReadError("wrong Codex instance or empty thread".into()));
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ReadError("Codex control lock poisoned".into()))?;
-        let response = state
-            .connection
-            .request(
-                "thread/read",
-                json!({"threadId": target.native_session_id, "includeTurns": include_turns}),
-                self.timeout,
-            )
-            .map_err(|e| ReadError(e.to_string()))?;
+        let cutoff = crate::search::deadline::current();
+        let mut state = if let Some(deadline) = cutoff {
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(ReadError("Codex session search deadline elapsed".into()));
+                }
+                match self.state.try_lock() {
+                    Ok(state) => break state,
+                    Err(TryLockError::WouldBlock) => {
+                        std::thread::sleep(left.min(Duration::from_millis(5)));
+                    }
+                    Err(error) => return Err(ReadError(lock_reason(error).into())),
+                }
+            }
+        } else {
+            self.state.lock().map_err(|_| ReadError("Codex control lock poisoned".into()))?
+        };
+        let params = json!({"threadId": target.native_session_id, "includeTurns": include_turns});
+        let response = match cutoff {
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(ReadError("Codex session search deadline elapsed".into()));
+                }
+                let rpc_deadline = now.checked_add(self.timeout).map_or(deadline, |end| end.min(deadline));
+                state.connection.request_before("thread/read", params, rpc_deadline)
+            }
+            None => state.connection.request("thread/read", params, self.timeout),
+        }
+        .map_err(|e| ReadError(e.to_string()))?;
         let thread = response
             .get("thread")
             .filter(|t| {

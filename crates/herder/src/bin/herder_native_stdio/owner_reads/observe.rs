@@ -202,6 +202,7 @@ pub(in super::super) fn ingest(
     expected: Option<&herder::search::messages::ObservationRevision>,
 ) -> ReadResult<bool> {
     let snapshot = search_snapshot(raw)?;
+    herder::search::deadline::checkpoint()?;
     let Caller::Principal(principal) = identity.caller() else {
         return Err("unauthorized");
     };

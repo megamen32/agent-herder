@@ -48,7 +48,9 @@ impl Writer {
     /// adapter is inside a native handoff.
     #[track_caller]
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        authority::store(path).reader(path,authority::Wait::bounded(std::time::Duration::from_secs(5)))
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let end = crate::search::deadline::current().map_or(end, |search| end.min(search));
+        authority::store(path).reader(path, authority::Wait::Until(end))
     }
 
     pub(crate) fn holder_site(&self) -> Option<&'static std::panic::Location<'static>> {

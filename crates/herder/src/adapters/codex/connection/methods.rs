@@ -157,6 +157,15 @@ impl CodexConnection {
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
+        self.request_before(method, params, deadline)
+    }
+
+    pub(in crate::adapters::codex) fn request_before(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, RpcError> {
         if self.child.try_wait().map_err(RpcError::Process)?.is_some() {
             return Err(RpcError::NotRunning);
         }
