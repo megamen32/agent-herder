@@ -176,6 +176,7 @@ pub fn sync_automations(
                 updated_at_ms: now,
                 next_fire_at_ms: if allow_invalid { None } else { next_fire_at_ms },
                 last_fired_at_ms: None,
+                last_admitted_at_ms: None,
                 last_run_id: None,
                 diagnostic: None,
             },

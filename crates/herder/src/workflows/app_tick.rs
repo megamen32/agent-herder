@@ -423,14 +423,18 @@ impl WorkflowApplication {
         if self.host.is_none() { return; }
         let due = match self.workflows.claim_due_cron(now) {
             Ok(due) => due,
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("cron schedule read failed: {error}");
+                return;
+            }
         };
         for occurrence in due {
-            let _ = self.workflows.admit_cron(&occurrence, &self.jobs, |workflow| {
-                self.admit_workflow_run(
-                    workflow.name.clone(), workflow.source.clone(), occurrence.event(), None, None, Some(&occurrence),
-                ).ok()
-            });
+            if let Err(error) = self.workflows.admit_cron(&occurrence, &self.jobs, |workflow| {
+                self.admit_cron_run(workflow, &occurrence)
+            }) {
+                eprintln!("cron admission or diagnostic write failed: automation={} scheduled_at_ms={}: {error}",
+                    occurrence.automation_ref, occurrence.scheduled_at_ms);
+            }
         }
     }
 }

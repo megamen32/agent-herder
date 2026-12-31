@@ -118,7 +118,9 @@ fn download(work: &Path, build: &plan::Build) -> Res<()> {
         if edge::sha256(&path)? != sum {
             return Err(format!("{name} differs from its checksum"));
         }
-        edge::install(&path, &path)?;
+        if !name.starts_with("typescript/") {
+            edge::install(&path, &path)?;
+        }
     }
     edge::write(&done, b"", 0o600)?;
     say(&format!("downloaded CI run {} of {}", build.run, build.sha));

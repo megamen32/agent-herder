@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
 import main_guard, post_rollout_check, invoker_identity, profile_swap, shared_resource, owner_list
 import http_process_pair as pair
+import workflow_compiler
 import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 release_state, require_unchanged = CHECK["release_state"], CHECK["require_unchanged"]
@@ -58,6 +59,7 @@ def candidate(catalog: Path, sha: str) -> tuple[Path, dict[str, object]]:
         raise ValueError("rust_candidate_revision_invalid")
     release = (catalog / "releases" / sha).resolve(strict=True)
     manifest = json.loads((release / "rust-runtime.json").read_text())
+    workflow_compiler.check_compiler(release, manifest.get("workflow_compiler"))
     binary = release / "herder-http"
     if (manifest.get("runtime") != "rust-http" or manifest.get("source_sha") != sha
             or digest(binary) != manifest.get("binary_sha256")):
