@@ -117,6 +117,8 @@ struct ListArgs {
     cwd: Option<String>,
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    recent_goals: bool,
     start: Option<usize>,
     /// Branches only, in brief (goal_brief.rs). Without a topic this is the
     /// default; `false` asks for every item of every topic.
@@ -397,8 +399,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             // An id, or a state nobody's own goal has, means a shared item.
             let shared = args.id.is_some() || args.follow.is_some() || args.state == Some(GoalState::Open);
             let own_session = args.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(canonical);
-            let line = GoalLine {
+            let mut line = GoalLine {
                 from: args.me.trim().into(),
+                thread: None,
                 text: args.text,
                 check: args.check,
                 state: args.state,
@@ -531,17 +534,20 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 return Err("id_required".into());
             }
             let session = ctx.session.as_deref().map(canonical).or(own_session);
-            let line = GoalLine { session, ..line };
-            let (result, changed) = store.transact(&path, |channel| {
+            let thread = goal_thread(ctx.mark.as_deref(), session.as_deref());
+            let line = GoalLine { session, thread, ..line };
+            let (result, changed, hint) = store.transact(&path, |channel| {
+                let hint = collision_hint(channel, &line);
                 let Outcome { line, result } = personal::decide(
                     channel, line.clone(), args.goal_id.as_deref(), ctx.mark.as_deref(), &ctx.new_id,
                 );
-                Outcome { result: (result, line.is_some()), line }
+                Outcome { result: (result, line.is_some(), hint), line }
             }).map_err(io)?;
             match result {
                 Ok(saved) => {
                     let others: Vec<_> = saved.others.iter().map(|goal| personal_summary(&topic, goal)).collect();
                     let mut answer = json!({"goal": goal_json(&topic, &saved.goal), "changed": changed, "file": path});
+                    if let Some(hint) = hint { answer["hint"] = json!(hint); }
                     if !others.is_empty() {
                         answer["otherActive"] = json!(others);
                         answer["hint"] = json!("Use a close call with goal_set only if that goal is yours and finished.");
@@ -567,7 +573,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.answer.is_some();
             // The one-item detail can expose the current route without scanning
             // the entire topic (also after cancellation, for an external reserve).
-            if !asks && let (Some(topic), Some(id), Some(false)) = (picked.as_deref(), args.id.as_deref(), args.brief) {
+            if !args.recent_goals && !asks && let (Some(topic), Some(id), Some(false)) = (picked.as_deref(), args.id.as_deref(), args.brief) {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
                 let task = channel.tasks.get(&super::channel::task_key(id)).ok_or("task_not_found")?;
@@ -584,7 +590,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 one["item"] = item_inspector::with_models(&Default::default(), summary, &models, topic, task, &slots);
                 return Ok(super::goal_tree::with_link(one, &ctx.public_base, Some(topic)));
             }
-            if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
+            if !args.recent_goals && super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
                 return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
                     .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()))
                     .map_err(Refusal::from);
@@ -674,9 +680,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut areas = Vec::new();
             let mut closed = 0;
             let mut told = Vec::new();
+            let since_ms = args.recent_goals.then(|| ctx.now_ms.saturating_sub(DAY_MS));
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
-                let channel = store.read(&path).map_err(io)?;
+                let channel = store.read_goals_since(&path, since_ms).map_err(io)?;
                 if let Some(me) = args.me.as_deref().filter(|_| picked.is_some()) {
                     told.extend(super::goal_tree::tell_once(store, topic, me, &channel));
                 }
@@ -689,12 +696,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| {
-                    let mut row = goal_json(topic, goal);
+                    let mut row = board_goal_json(topic, &channel, goal, args.recent_goals);
                     if personal::silent(goal, ctx.now_ms) {
                         row["silent"] = json!(true);
                     }
                     row
                 }));
+                if args.recent_goals {
+                    goals.extend(recent_done(&channel, args.all, ctx.now_ms)
+                        .map(|goal| board_goal_json(topic, &channel, goal, true)));
+                }
             }
             let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
             if let Some(lines) = told.pop() {
@@ -705,6 +716,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         _ => Err("unsupported".into()),
     }
 }
+
+#[cfg(unix)]
+#[path = "goal_activity.rs"]
+mod activity;
+#[cfg(unix)]
+use activity::{DAY_MS, board_goal_json, collision_hint, goal_thread, recent_done};
 
 #[cfg(test)]
 #[path = "goals_tests.rs"]

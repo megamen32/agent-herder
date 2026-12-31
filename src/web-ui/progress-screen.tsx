@@ -151,7 +151,7 @@ export function ProgressBoard({cache,scope}:{cache?:SessionViewCache;scope?:stri
       if(activeCopy.current&&step.init.method==="POST"){refuse(step.id,"Пока показана сохранённая копия. Дождитесь свежего списка.");return;}
       const requestedScope=scopeRef.current;
       const tool=new URL(step.url,location.origin).searchParams;
-      const primary=tool.get("tool")==="goal_list"&&tool.get("arguments")==='{"brief":false}';
+      const primary=tool.get("tool")==="goal_list"&&tool.get("arguments")==='{"brief":false,"recentGoals":true}';
       try {
         const response = await fetch(step.url, {...step.init, signal:controller.signal});
         if (!response.ok) {refuse(step.id, failureText(response.status));return;}

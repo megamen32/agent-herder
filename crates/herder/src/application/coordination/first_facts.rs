@@ -72,7 +72,7 @@ pub fn items(topics: &[(String, Channel)], member: &str, session: &str) -> Vec<S
         let shared = channel.tasks.values().filter(|task| task.assignee.as_deref().is_some_and(mine));
         found.extend(shared.map(|task| (task.goal.at.as_deref(), line(&task.id, &task.goal))));
         let own = channel.goals.values().filter(|goal| goal.session.as_deref()
-            .map_or_else(|| mine(&goal.from), |known| canonical(known) == canonical(session)));
+            .map_or_else(|| goal.thread.is_none() && mine(&goal.from), |known| canonical(known) == canonical(session)));
         found.extend(own.map(|goal| (goal.at.as_deref(), line(goal.id.as_deref().unwrap_or("own goal"), goal))));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));

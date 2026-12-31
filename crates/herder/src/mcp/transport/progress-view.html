@@ -26,6 +26,55 @@ function ago(ms) {
   const m = Math.max(0, Math.floor(ms / 60000));
   return m < 1 ? "только что" : m < 60 ? m + " мин" : m < 1440 ? Math.floor(m / 60) + " ч " + m % 60 + " мин" : Math.floor(m / 1440) + " дн";
 }
+const activityKey = (topic, id) => JSON.stringify([topic, id]);
+function chatOf(ref) {
+  const match = /^(claude-web):(chan_|session_)([A-Za-z0-9_-]+)$/.exec(ref || "");
+  if (match) return "https://claude.ai/" + (match[2] === "chan_" ? "duet/" : "code/") + match[2] + match[3];
+  return /^(session|chatgpt|claude|codex|opencode|fast-agent|hermes|openchamber|zcode|gemini|mesh):[^\s]+$/.test(ref || "")
+    ? "https://agent.bezrabotnyi.com/#/session/" + encodeURIComponent(ref) : "";
+}
+function activity(goals, tasks, now) {
+  const live = [], done = [], mirrored = new Set(), people = new Map(), shared = new Map();
+  const group = (map, key, row) => { if (!map.has(key)) map.set(key, []); map.get(key).push(row); };
+  for (const goal of arr(goals)) {
+    if (goal.state === "active" || goal.state === "blocked") group(people, activityKey(goal.topic, goal.from), goal);
+  }
+  for (const task of arr(tasks)) {
+    if (task.assignee && !task.level && ["active", "blocked"].includes(task.state)) group(shared, activityKey(task.topic, task.assignee), task);
+  }
+  const sameItem = (g, t) => g.text === t.text || g.text === t.title ||
+    (t.id?.length >= 5 && String(g.text || "").split(/[^\w.-]+/).includes(t.id));
+  const time = at => Date.parse(at) || 0;
+  const add = row => {
+    const age = now - time(row.lastAt || row.at);
+    const status = row.state === "active" && age >= 3 * 3600000 ? "quiet" : row.state;
+    const todos = arr(row.todos).filter(t => t.state !== "cancelled");
+    const progress = todos.length ? [todos.filter(t => t.state === "completed" || t.state === "done").length, todos.length] : null;
+    const out = { ...row, status, progress };
+    if (status === "done" && now - time(row.at) < 864e5) done.push(out);
+    else if (["active", "blocked", "quiet"].includes(status)) live.push(out);
+  };
+  for (const goal of arr(goals)) {
+    const key = activityKey(goal.topic, goal.from), items = shared.get(key) || [];
+    const same = items.filter(t => sameItem(goal, t));
+    const peers = people.get(key) || [];
+    const item = !peers.includes(goal) ? null : same.length === 1 &&
+        peers.filter(g => sameItem(g, same[0])).length === 1 ? same[0] : null;
+    if (item) mirrored.add(activityKey(item.topic, item.id));
+    const waits = item && (item.needsOwner || item.state === "blocked");
+    const lastAt = [goal.lastAt, goal.at, item?.at].sort((a, b) => time(b) - time(a))[0];
+    add({ ...goal, item: item?.id, lastAt, session: goal.session || item?.session,
+      state: waits ? "blocked" : goal.state, note: goal.note || (waits ? blockedText(item) || item.question?.text || item.note : "") });
+  }
+  for (const items of shared.values()) for (const item of items) {
+    if (!mirrored.has(activityKey(item.topic, item.id))) add({ ...item, from: item.assignee,
+      state: item.needsOwner ? "blocked" : item.state, note: blockedText(item) || item.question?.text || item.note });
+  }
+  const order = { active: 0, blocked: 1, quiet: 2 };
+  live.sort((a, b) => order[a.status] - order[b.status] || time(b.lastAt || b.at) - time(a.lastAt || a.at));
+  done.sort((a, b) => time(b.at) - time(a.at));
+  return { live, done, mirrored };
+}
 function plural(n, one, few, many) {
   const d = n % 10, h = n % 100;
   return n + " " + (d === 1 && h !== 11 ? one : d > 1 && d < 5 && (h < 12 || h > 14) ? few : many);

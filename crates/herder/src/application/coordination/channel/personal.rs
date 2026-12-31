@@ -2,7 +2,7 @@
 //! their writes still address the legacy slot, not any of these streams.
 use super::decide::{Code, Outcome};
 use super::deferred::{parse_due, HOLD_MS};
-use super::goal::{check_goal_line, next_goal, Goal, GoalLine};
+use super::goal::{check_goal_line, next_personal_goal, Goal, GoalLine};
 use super::model::{Channel, Entry};
 use super::parse::render_entry;
 use super::session::canonical;
@@ -35,8 +35,8 @@ pub fn key(id: &str) -> String {
 }
 
 pub fn legacy(current: Option<&Goal>, line: GoalLine) -> Option<Goal> {
-    let mut goal = next_goal(current, line)?;
-    goal.id = Some(format!("{LEGACY}{}", goal.from));
+    let mut goal = next_personal_goal(current, line)?;
+    goal.id = Some(format!("{LEGACY}{}", super::goal::goal_key(&goal.from, goal.thread.as_deref())));
     Some(goal)
 }
 
@@ -47,7 +47,7 @@ pub fn next(current: Option<&Goal>, mut line: PersonalLine) -> Option<Goal> {
     } else {
         None
     };
-    let mut goal = next_goal(current, line.goal)?;
+    let mut goal = next_personal_goal(current, line.goal)?;
     if let Some(text) = text {
         goal.text = text;
     }

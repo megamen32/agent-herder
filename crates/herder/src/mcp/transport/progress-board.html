@@ -259,6 +259,44 @@ const folded = (box, title, rows, draw) => {
   rows.forEach(r => ul.append(draw(r)));
   d.append(el("summary", "", title + ": " + rows.length), ul); box.append(d);
 };
+const statusWords = { active: "в работе", blocked: "ждёт", quiet: "давно молчит", done: "готово" };
+const when = at => at && Number.isFinite(Date.parse(at))
+  ? new Date(at).toLocaleString("ru", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "неизвестно";
+function person(r) {
+  const li = el("li"), top = el("div", "top");
+  const who = r.from + (r.thread ? " · тред " + r.thread.slice(0, 8) : "");
+  const url = chatOf(r.session), author = el(url ? "a" : "b", url ? "chat" : "", who);
+  if (url) {
+    author.href = url; author.title = "Открыть чат"; author.target = "_blank"; author.rel = "noopener";
+    author.addEventListener("click", e => { e.preventDefault(); ask("ui/open-link", { url }).catch(() => {}); });
+  }
+  top.append(author, el("span", "chip status-" + r.status, statusWords[r.status]));
+  li.append(top, el("p", "dim", r.item ? r.topic + " · " + r.item : r.topic), el("p", "what", r.text));
+  const note = r.note || (r.status === "blocked" ? "Причина не указана" : r.status === "done" ? "Подтверждение не указано" : "");
+  if (note) li.append(el("p", "what", note));
+  li.append(el("p", "dim", "С " + when(r.since || r.at) + " · Последний сигнал: " + when(r.lastAt || r.at)));
+  if (r.progress) {
+    const [did, total] = r.progress, label = "Шаги: " + did + " из " + total, meter = el("progress");
+    meter.max = total; meter.value = did; meter.setAttribute("aria-label", label);
+    const p = el("p", "dim"); p.append(meter, " " + label); li.append(p);
+  }
+  return li;
+}
+function whoDoesWhat(box, { live, done }, work) {
+  const part = el("section", "people");
+  part.append(el("h2", "", "Кто чем занят"));
+  const ul = el("ul"), steps = new Map(work.map(r => [activityKey(r.topic, r.id), r]));
+  live.forEach(row => {
+    const li = person(row), step = steps.get(activityKey(row.topic, row.item));
+    if (step && row.status === "active") li.append(track(step));
+    if (step?.said) li.append(el("p", step.warn ? "warn" : "dim", step.said));
+    if (step?.pr) li.append(link(step.pr));
+    ul.append(li);
+  });
+  part.append(live.length ? ul : el("p", "dim", "Нет открытых целей и назначенных дел."));
+  folded(part, "Готово за последние 24 часа", done, person);
+  box.append(part);
+}
 function draw() {
   /* Пока владелец пишет ответ, доска стоит: иначе поле потеряет курсор. */
   if (!got.tasks || ($("board").contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
@@ -277,8 +315,11 @@ function draw() {
   const noRuns = !got.waiting;
   section(box, "Ждёт вашего решения", v.asks, decide);
   section(box, "Вы ответили", v.answered, told);
+  const activityNow = activity(got.goals, got.tasks, Date.now());
+  const distinct = rows => rows.filter(r => !activityNow.mirrored.has(activityKey(r.topic, r.id)));
+  whoDoesWhat(box, activityNow, noRuns ? [] : v.work);
   planned(box, plan(got.tasks, project));
-  section(box, "Сейчас в работе", v.work, r => {
+  section(box, "Сейчас в работе", distinct(v.work), r => {
     const li = line(r, [r.topic, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
     if (!noRuns) {
       li.append(track(r));
@@ -287,10 +328,10 @@ function draw() {
     }
     return li;
   }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
-  section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
+  section(box, "Застряло", distinct(v.stuck), r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
   const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
   folded(box, "В очереди", v.queue, waiting);
-  folded(box, "Агенты ведут сами", v.rest, waiting);
+  folded(box, "Агенты ведут сами", distinct(v.rest), waiting);
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
   section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
   /* Каждая минута перерисовывает доску: ряд остаётся там, куда его пролистали. */
@@ -322,7 +363,7 @@ async function read(name, tool, input, take) {
     const { failed, data } = await call(tool, input);
     if (failed) throw new Error(data?.message || data?.code || "отказ");
     got[name] = arr(data?.[take]); delete bad[name];
-    if (tool === "goal_list") everywhere = arr(data.topics);
+    if (tool === "goal_list") { everywhere = arr(data.topics); got.goals = arr(data.goals); }
   } catch (e) { bad[name] = e.message; }
 }
 async function findHosts() {
@@ -348,7 +389,7 @@ async function refresh() {
   if (busy || document.hidden) return;
   busy = true;
   const list = async () => {
-    await read("tasks", "goal_list", { brief: false }, "tasks");
+    await read("tasks", "goal_list", { brief: false, recentGoals: true }, "tasks");
     if (!bad.tasks) stamp = Date.now();
     else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
   };

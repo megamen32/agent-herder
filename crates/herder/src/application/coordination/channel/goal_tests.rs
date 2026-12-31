@@ -168,3 +168,12 @@ fn silence_is_display_only_and_needs_a_known_old_timestamp() {
     assert!(!personal::silent(&Goal::default(), day));
     assert!(!personal::silent(&Goal { state: GoalState::Done, ..goal.clone() }, day));
 }
+
+
+#[test]
+fn the_since_time_of_a_reopened_personal_goal_is_the_new_start() {
+    let closed = Goal { from: "a".into(), text: "ship".into(), state: GoalState::Done,
+        at: Some("two".into()), since: Some("one".into()), ..Goal::default() };
+    let reopen = GoalLine { at: Some("three".into()), ..line(None, Some(GoalState::Active)) };
+    assert_eq!(next_personal_goal(Some(&closed), reopen).unwrap().since.as_deref(), Some("three"));
+}

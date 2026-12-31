@@ -9,7 +9,7 @@ pub(super) struct GoalSet {
     topic: Option<String>,
     /// Project folder; its last path component is the topic.
     cwd: Option<String>,
-    /// Your own id, the same as in the mailbox.
+    /// Your own id, the same as in the mailbox; personal goals use the caller thread.
     me: String,
     /// The goal. Required the first time.
     text: Option<String>,
@@ -21,7 +21,7 @@ pub(super) struct GoalSet {
     note: Option<String>,
     /// The whole list, not only the changes.
     todos: Option<Vec<GoalTodo>>,
-    /// Your herder session_ref, if you know it.
+    /// Your herder session_ref, if known; reuse it for personal updates.
     session: Option<String>,
     /// Changes the shared item with this id instead of your own goal. A new id
     /// with `text` files a new item; without an id, `state: open` files one.

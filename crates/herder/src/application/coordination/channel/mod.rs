@@ -46,7 +46,7 @@ pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_
 pub use follow::follow_hint;
 pub use gather::About;
 pub use known::{Way, taught, way};
-pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
+pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
@@ -58,7 +58,7 @@ pub(super) use task::next_task;
 pub use task::{Clock, Task, TaskLine, decide_task, task_key};
 pub use trial::Trial;
 pub use owner_ask::{Choice, OwnerAsk, owner_hint};
-pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
+pub use parse::{Parsed, fold, fold_goals_since, line_id, parse_line, render_entry};
 pub use wake::{
     FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Waits, Wake, after_delivery, calls_for, can_wait, due_wakes, failure_lines, may_try, tell_unreachable, wakes_for,
 };

@@ -243,8 +243,10 @@ pub struct Channel {
     #[serde(skip)]
     pub later: BTreeMap<String, BTreeSet<u64>>,
     pub questions: BTreeMap<String, Question>,
-    /// Personal goals; legacy slots are keyed by member, new ones by personal::key.
+    /// Personal goals keyed by legacy slot or by stable goal ID.
     pub goals: BTreeMap<String, Goal>,
+    #[serde(skip)]
+    pub finished_goals: Vec<Goal>,
     /// The shared to-do items by `task_key`.
     pub tasks: BTreeMap<String, Task>,
     #[serde(skip)]
