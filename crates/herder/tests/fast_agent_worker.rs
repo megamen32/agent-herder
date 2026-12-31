@@ -49,6 +49,74 @@ fn runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
     rpc
 }
 
+fn turn_after_retry(prompt: &str) -> (Value, Value) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cli = root.join("fast-agent");
+    fs::write(
+        &cli,
+        r#"#!/usr/bin/python3
+import json,pathlib,sys
+def arg(name): return sys.argv[sys.argv.index(name)+1]
+raw=json.loads(pathlib.Path(arg('--prompt-file')).read_text())['messages'][0]['content']['text']
+prompt=raw.splitlines()[-1]
+print('▲ Provider Error: 429 Too Many Requests',file=sys.stderr)
+print('⟳ Retrying in 2s... (Attempt 1/3)',file=sys.stderr)
+if prompt=='retry-crash': sys.exit('worker crashed')
+assert prompt=='retry-ok',raw
+sid='native-retry'
+session=pathlib.Path(arg('--home'))/'sessions'/sid
+session.mkdir(parents=True)
+(session/'session.json').write_text(json.dumps(dict(session_id=sid)))
+pathlib.Path(arg('--trajectory-output')).write_text(json.dumps(dict(session_id=sid,steps=[
+    dict(source='user',message=prompt),
+    dict(source='agent',message='I will check.'),
+    dict(source='agent',message='The final answer.'),
+    dict(source='system',message='Export complete.'),
+])))
+print('progress on stdout')
+print('The final answer.')
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rpc = runner(root);
+    let id = rpc("createSession", json!({"options":{"cwd":root,"name":"retry"}}))["id"].clone();
+    assert_eq!(
+        rpc(
+            "sendMessage",
+            json!({"id":id,"options":{"inputId":"retry","message":prompt}}),
+        )["ok"],
+        true
+    );
+    let key = json!({"id":id});
+    for _ in 0..500 {
+        let row = rpc("getSession", key.clone());
+        if row["status"] != "running" {
+            return (row, rpc("getSessionMessages", key));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("FastAgent fixture did not finish");
+}
+
+#[test]
+fn retry_then_crash_reports_the_terminal_error() {
+    let (row, _) = turn_after_retry("retry-crash");
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["failure"], "worker crashed", "{row}");
+}
+
+#[test]
+fn retry_then_success_reports_only_the_final_trajectory_step() {
+    let (row, messages) = turn_after_retry("retry-ok");
+    assert_eq!(row["status"], "idle", "{row}");
+    assert!(row["failure"].is_null(), "{row}");
+    let answer = messages.as_array().unwrap().last().unwrap();
+    assert_eq!(answer["role"], "assistant", "{messages}");
+    assert_eq!(answer["text"], "The final answer.", "{messages}");
+}
+
 #[test]
 fn durable_fast_agent() {
     let tmp = tempfile::tempdir().unwrap();
@@ -134,7 +202,8 @@ if msg.startswith('-'): assert msg=='-'+('x'*150000)+'\n---ASSISTANT'
 d=home/'sessions'/sid;d.mkdir(parents=True,exist_ok=True)
 (d/'session.json').write_text(json.dumps(dict(session_id=sid)))
 t=pathlib.Path(arg('--trajectory-output'));assert not t.exists()
-t.write_text(json.dumps(dict(session_id=sid,final_metrics=dict(total_prompt_tokens=10,total_cached_tokens=3,total_completion_tokens=2))))
+t.write_text(json.dumps(dict(session_id=sid,steps=[dict(source='user',message=msg),dict(source='agent',message='ok')],
+    final_metrics=dict(total_prompt_tokens=10,total_cached_tokens=3,total_completion_tokens=2))))
 print('ok')
 "#).unwrap();
     fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
