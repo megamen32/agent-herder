@@ -19,6 +19,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod driver;
 pub mod note;
 pub mod parse;
 mod pass;
@@ -27,7 +28,8 @@ pub mod steps;
 mod store;
 pub mod weeks;
 
-pub use pass::{Pass, pass, run_once, spawn};
+pub use driver::spawn;
+pub use pass::{Pass, pass, run_once};
 pub use sources::Sources;
 pub use store::{account_names, path, steps_for};
 pub(crate) use store::{StoredFit, account_facts, last_readings_at, latest_fits, names_in, readings_for, save_fit};
