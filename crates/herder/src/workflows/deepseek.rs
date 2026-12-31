@@ -1,3 +1,4 @@
+mod decide;
 mod progress;
 mod session;
 use super::*;
@@ -149,52 +150,14 @@ impl WorkflowApplication {
         pending: Vec<PendingCall>,
         call: PendingCall,
     ) {
-        let options: AskOptions = match serde_json::from_value(call.args["options"].clone()) {
+        let options = match decide::parse_options(&call.args["options"]) {
             Ok(value) => value,
             Err(error) => {
-                return self.fail_deepseek(
-                    &id,
-                    &source,
-                    &journal,
-                    &pending,
-                    &call,
-                    format!("invalid DeepSeek options: {error}"),
-                );
+                return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
             }
         };
-        if let Some(tool) = options.tools.iter().find(|tool| {
-            !matches!(
-                tool.name.as_str(),
-                "herder" | "git" | "mcp" | "deliver" | "callback"
-            )
-        }) {
-            return self.fail_deepseek(
-                &id,
-                &source,
-                &journal,
-                &pending,
-                &call,
-                format!(
-                    "DeepSeek tool '{}' is not available to workflows",
-                    tool.name
-                ),
-            );
-        }
-        if let Some(tool) = options.tools.iter().find(|tool| {
-            matches!(tool.name.as_str(), "herder" | "git")
-                != (tool.effect == crate::deepseek_workflow::ToolEffect::Read)
-        }) {
-            return self.fail_deepseek(
-                &id,
-                &source,
-                &journal,
-                &pending,
-                &call,
-                format!(
-                    "DeepSeek tool '{}' has an unsafe effect declaration",
-                    tool.name
-                ),
-            );
+        if let Some(error) = decide::tool_validation_error(&options.tools) {
+            return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
         }
         let loop_ = match options.loop_() {
             Ok(value) => value,
@@ -210,8 +173,7 @@ impl WorkflowApplication {
             .and_then(|job| job.result)
             .unwrap_or_else(|| json!({}));
         let saved = &dispatch["dispatch"][&call.key];
-        let mut state: ToolLoopState =
-            serde_json::from_value(saved["tool_loop_state"].clone()).unwrap_or_default();
+        let mut state = decide::saved_tool_loop_state(&saved["tool_loop_state"]);
         let session_ref = match saved["session_ref"].as_str() {
             Some(value) => value.to_owned(),
             None => match self.create_deepseek_session(&id, &call).await {
@@ -221,8 +183,8 @@ impl WorkflowApplication {
                 }
             },
         };
-        let stage = saved["stage"].as_str().unwrap_or("ready");
-        if stage == "reconcile" {
+        let stage = decide::saved_stage(&saved["stage"]);
+        if stage == decide::SavedStage::Reconcile {
             return self.fail_deepseek(
                 &id,
                 &source,
@@ -233,18 +195,11 @@ impl WorkflowApplication {
                     .into(),
             );
         }
-        if stage == "executing" {
-            let plan: Vec<ExecutionStep> = match serde_json::from_value(saved["plan"].clone()) {
+        if stage == decide::SavedStage::Executing {
+            let plan = match decide::saved_plan(&saved["plan"]) {
                 Ok(value) => value,
-                Err(_) => {
-                    return self.fail_deepseek(
-                        &id,
-                        &source,
-                        &journal,
-                        &pending,
-                        &call,
-                        "saved DeepSeek tool plan is invalid".into(),
-                    );
+                Err(error) => {
+                    return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
                 }
             };
             let results = match self
@@ -273,15 +228,14 @@ impl WorkflowApplication {
             );
             return;
         }
-        if stage == "ready" {
-            let prompt = if state.rounds == 0 {
-                loop_.protocol_prompt(
-                    call.args["prompt"].as_str().unwrap_or_default(),
-                    &options.tools,
-                )
-            } else {
-                saved["next_prompt"].as_str().unwrap_or_default().to_owned()
-            };
+        if stage == decide::SavedStage::Ready {
+            let prompt = decide::ready_prompt(
+                &state,
+                &saved["next_prompt"],
+                &call.args["prompt"],
+                &loop_,
+                &options.tools,
+            );
             if let Err(error) = self
                 .send_deepseek(&id, &call, &session_ref, &prompt, state.rounds + 1)
                 .await
@@ -297,17 +251,19 @@ impl WorkflowApplication {
             .await
         {
             Ok(Some(value)) => value,
-            Ok(None) if unix_ms().saturating_sub(sent_at) <= options.timeout_ms => return,
-            Ok(None) => {
-                return self.fail_deepseek(
-                    &id,
-                    &source,
-                    &journal,
-                    &pending,
-                    &call,
-                    "DeepSeek answer timed out".into(),
-                );
-            }
+            Ok(None) => match decide::answer_poll(unix_ms(), sent_at, options.timeout_ms) {
+                decide::AnswerPoll::Wait => return,
+                decide::AnswerPoll::Timeout => {
+                    return self.fail_deepseek(
+                        &id,
+                        &source,
+                        &journal,
+                        &pending,
+                        &call,
+                        "DeepSeek answer timed out".into(),
+                    );
+                }
+            },
             Err(error) => {
                 return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
             }
@@ -318,12 +274,7 @@ impl WorkflowApplication {
             &format!("workflow:{id}:{}", call.key),
         ) {
             Ok(value) => value,
-            Err(
-                error @ (ProtocolError::InvalidJson
-                | ProtocolError::InvalidEnvelope
-                | ProtocolError::InvalidFinal
-                | ProtocolError::InvalidArguments(_)),
-            ) => {
+            Err(error) if decide::is_schema_correction(&error) => {
                 let correction = format!(
                     "Your previous response was rejected: {error:?}. Reply again with exactly one valid JSON protocol object and no prose."
                 );
@@ -404,8 +355,6 @@ impl WorkflowApplication {
             }
         }
     }
-
-
 }
 
 fn tool_result(call_id: String, result: Result<Value, String>) -> Value {
