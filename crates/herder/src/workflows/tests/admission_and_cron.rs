@@ -500,5 +500,8 @@ fn manual_run_after_save_uses_new_definition_revision() {
         .unwrap();
     assert_ne!(first.id, second.id);
     assert_ne!(first.request_key, second.request_key);
-    assert_ne!(first.metadata["definition_revision"], second.metadata["definition_revision"]);
+    assert_ne!(
+        first.metadata.as_ref().unwrap()["definition_revision"],
+        second.metadata.as_ref().unwrap()["definition_revision"]
+    );
 }
