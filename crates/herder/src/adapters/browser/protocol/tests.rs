@@ -175,6 +175,71 @@ pub(super) fn config(provider: Provider) -> Config {
 }
 
 #[tokio::test]
+async fn activity_reports_a_provider_429_and_a_bridge_pause_differently() {
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    use std::sync::Arc;
+    const CHAT: &str = "c0010000-0000-4000-8000-000000000001";
+    struct Browser(bool);
+    impl BrowserMcp for Browser {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            Ok(match tool {
+                "browser_tabs" if args["action"] == "list" => json!({"tabs":[],"leases":[]}),
+                "browser_tabs" if args["action"] == "create" => json!({
+                    "tab":{"tabId":1}, "lease":{"leaseId":"activity-anchor"}
+                }),
+                "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                    let expression = args["params"]["expression"].as_str().unwrap();
+                    let mut page = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64)});
+                    if expression.contains("herder.chatgpt.activity") {
+                        if self.0 {
+                            return Err(ParentSinkError {
+                                code:"browser_chat_tool_error", retry_at:None,
+                                retry_after_ms:Some(7250), message:"owner_read_cooling_down".into(),
+                            });
+                        }
+                        page["error"] = json!("provider");
+                        page["status"] = json!(429);
+                        page["retryAfter"] = json!("600");
+                    }
+                    json!({"result":{"value":page}})
+                }
+                "browser_script_save" | "browser_script_delete" => json!({"armed":false}),
+                "browser_script_list" => json!({"value":[]}),
+                "browser_script_events" => json!({"events":[],"next":0}),
+                _ => json!({}),
+            })
+        }
+    }
+    for (bridge, code, ms) in [(false, "rate_limited", 600_000), (true, "local_read_pause", 7_250)] {
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg = config(Provider::ChatGpt);
+        let browser = format!("fixture-activity-limit-{bridge}");
+        cfg.home = home.path().into();
+        cfg.endpoint = "https://chatgpt.com".into();
+        cfg.bezbrowser = Some(Arc::new(Browser(bridge)));
+        cfg.browser_id = Some(browser.clone());
+        cfg.bezbrowser_namespace = Some(browser.clone());
+        cfg.identity.browser_context_id = browser;
+        cfg.identity.target_id = "bezbrowser-anchor".into();
+        cfg.scope = "a".repeat(64);
+        let sessions = Sessions::open(&cfg).await.unwrap();
+        let mut runner = Runner {
+            config: cfg, initialized: true, ready: true, sessions: Some(sessions),
+            reopen: None, closing: Default::default(),
+        };
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"getSession",
+            "params":{"id":format!("chatgpt::{CHAT}")}}).to_string() + "\n";
+        let mut output = Vec::new();
+        super::serve::serve_with(
+            &mut runner, tokio::io::BufReader::new(request.as_bytes()), &mut output,
+            std::time::Duration::from_secs(8),
+        ).await.unwrap();
+        let reply: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply["error"]["data"], json!({"error":code,"retry_after_ms":ms}), "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn bounded_frames_resynchronize_without_opening_a_browser() {
     for provider in [Provider::ChatGpt, Provider::Zai] {
         let mut input = vec![b'x'; MAX_FRAME + 27];
