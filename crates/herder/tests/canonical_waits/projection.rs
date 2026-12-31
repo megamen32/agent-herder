@@ -164,7 +164,7 @@ async fn armed_wait_projection_reads_only_current_pending_dependencies_and_dedup
     let all = project(&parent, &empty, visible);
     assert_eq!(
         all,
-        json!({"scope":"authorized_armed_session_waits","complete":true,"edges":[edge(&a), edge(&b)]})
+        json!({"scope":"authorized_armed_session_waits","complete":true,"edges":[edge(&a), edge(&b)],"external_waits":[{"waiter":parent.session,"kind":"timer","target_ref":reference(&non_session),"due_unix_ms":non_session["due_unix_ms"]}]})
     );
     let queued = BTreeSet::from([(parent.session.clone(), a.clone())]);
     assert_eq!(
@@ -196,7 +196,7 @@ async fn armed_wait_projection_reads_only_current_pending_dependencies_and_dedup
     parent.store.change(&format!("DELETE FROM settings WHERE scope='automation:canonical-wait:alice' AND setting_key='state:{}'", reference(&first)));
     assert_eq!(
         project(&parent, &empty, visible),
-        json!({"scope":"authorized_armed_session_waits","complete":false,"edges":[]})
+        json!({"scope":"authorized_armed_session_waits","complete":false,"edges":[],"external_waits":[{"waiter":parent.session,"kind":"timer","target_ref":reference(&non_session),"due_unix_ms":non_session["due_unix_ms"]}]})
     );
 }
 
@@ -215,6 +215,60 @@ async fn armed_projection_does_not_expose_a_dependency_owned_by_another_instance
     // expand the snapshot's per-instance authority.
     assert_eq!(
         project(&parent, &BTreeSet::new(), |_| true),
-        json!({"scope":"authorized_armed_session_waits","complete":false,"edges":[]})
+        json!({"scope":"authorized_armed_session_waits","complete":false,"edges":[],"external_waits":[]})
     );
+}
+
+
+#[tokio::test]
+async fn armed_external_waits_show_only_authorized_admitted_timer_and_workflow() {
+    use herder::application::automation_jobs::JobRegistry;
+    let parent = Owner::new("parent");
+    let jobs = Arc::new(JobRegistry::open(parent.store.root.join("jobs.json")).unwrap());
+    let run = jobs.start("workflow", "fixture", Some(parent.session.clone())).unwrap();
+    jobs.update(&run.id, |job| {
+        job.metadata = Some(json!({
+            "owner_principal":"alice",
+            "owner_instance_id":parent.instance.instance_id,
+            "native_exec_policy":"fixture"
+        }));
+    }).unwrap().unwrap();
+    let app = Arc::try_unwrap(parent.app(registry(&[&parent]))).ok().unwrap()
+        .with_workflow_jobs(Some(jobs));
+    let timer = call(&app, parent.timer("timer", catalog::TimerTrigger::Delay { delay_ms: 60_000 })).await;
+    assert_eq!(timer["status"], "armed");
+    let workflow = call(&app, catalog::Automation::Create {
+        session_ref: parent.session.clone(),
+        request_key: "workflow".into(),
+        rule: catalog::AutomationRule::WorkflowRunCompletion {
+            run_id: run.id.clone(),
+            wake_message: "private-message-canary".into()
+        }
+    }).await;
+    assert_eq!(workflow["status"], "armed");
+    let empty = BTreeSet::new();
+    let visible = |r: &str| r == parent.session.as_str();
+    let result = project(&parent, &empty, visible);
+    assert_eq!(result["edges"], json!([]));
+    assert_eq!(result["complete"], true);
+    assert_eq!(result["external_waits"], json!([
+        {"waiter":parent.session,"kind":"timer","target_ref":reference(&timer),"due_unix_ms":timer["due_unix_ms"]},
+        {"waiter":parent.session,"kind":"workflow_run","target_ref":run.id}
+    ]));
+    assert!(!result.to_string().contains("private-message-canary"));
+    let denied = project(&parent, &empty, |_| false);
+    assert_eq!(denied["complete"], false);
+    assert_eq!(denied["external_waits"], json!([]));
+    assert!(!denied.to_string().contains(&run.id));
+    assert_eq!(call(&app, catalog::Automation::Pause {
+        rule_ref: reference(&workflow),
+        revision: workflow["revision"].as_u64().unwrap()
+    }).await["status"], "paused");
+    assert_eq!(project(&parent, &empty, visible)["external_waits"], json!([
+        {"waiter":parent.session,"kind":"timer","target_ref":reference(&timer),"due_unix_ms":timer["due_unix_ms"]}
+    ]));
+    // STOP cancels the existing registration and it must disappear.
+    parent.stop_and_release();
+    let stale = project(&parent, &empty, visible);
+    assert_eq!(stale["external_waits"], json!([]));
 }
