@@ -188,6 +188,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         tool: "goal_set",
         action: None,
         description: "Personal: new text adds a goal; goalId selects one to update or close. Updates only supplied fields; todos replaces the list. Shared: use id; file with state open and a one-line Russian title (80 chars max). Take with state active, finish with state done and proof in note. Use due for later, follow:true for a wake on close. An assignee your project bans is not filed until ownerSaid carries the owner's word. See skill://via-herder/SKILL.md and docs/goal-tree.md.",
+        read_only: false,
     },
     Flat {
         name: "goal_list",
