@@ -41,7 +41,7 @@ try {
           if(input.query==='empty-complete')events=events.map(event=>event.type==='results'?{...event,results:[]}:event);
           return route.fulfill({contentType:'text/event-stream',body:events.map(event=>'data: '+JSON.stringify(event)+'\n\n').join('')});
         }
-        if(method!=='GET')return route.abort();
+        if(url.pathname==='/api/adapters'&&method==='GET')return route.fulfill({json:{adapters:[{id:'codex',capabilities:{indexedSearch:true}},{id:'zcode',capabilities:{indexedSearch:true}},{id:'opencode',capabilities:{indexedSearch:true}}]}});\n        if(method!=='GET')return route.abort();
         return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
       await ragPage.goto(origin+'/?page=search&q=fixture&harness=codex&project=%2Ffixture&from=2026-01-01&to=2026-01-02');
