@@ -1,5 +1,5 @@
 //! Owner-only filesystem overview. GrepMesh owns inventory; this route has no write commands.
-use super::{Error, error, human_question_owner};
+use super::{Error, Panel, error, human_question_owner};
 use axum::{
     Json, Router,
     extract::{Query, State},
