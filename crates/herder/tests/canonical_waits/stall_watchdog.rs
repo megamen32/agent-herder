@@ -280,8 +280,13 @@ async fn run_ticks(case: Case) {
                 "BEGIN;
                  UPDATE intents SET created_at='2000-01-01T00:00:00Z', updated_at='2000-01-01T00:00:00Z'
                    WHERE state='unknown' AND request_key LIKE 'stall-continue:%';
-                 UPDATE humanstop_dispatches SET updated_at='2000-01-01T00:00:00Z'
-                   WHERE intent_id IN (SELECT intent_id FROM intents
+                 UPDATE humanstop_dispatches
+                   SET phase='handing_off'
+                   WHERE phase='claimed' AND intent_id IN (SELECT intent_id FROM intents
+                     WHERE state='unknown' AND request_key LIKE 'stall-continue:%');
+                 UPDATE humanstop_dispatches
+                   SET phase='finished', updated_at='2000-01-01T00:00:00Z'
+                   WHERE phase='handing_off' AND intent_id IN (SELECT intent_id FROM intents
                      WHERE state='unknown' AND request_key LIKE 'stall-continue:%');
                  COMMIT;",
             );
