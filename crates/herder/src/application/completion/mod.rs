@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 mod bundle;
 mod decide;
+mod discovery;
+pub use discovery::tracked_callback_rows;
 mod deliver;
 mod engine;
 mod index;

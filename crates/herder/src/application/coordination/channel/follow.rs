@@ -107,7 +107,7 @@ fn happened(before: &Task, after: &Task) -> Option<&'static str> {
         GoalState::Done if was != is => "it is over",
         GoalState::Cancelled if was != is => "it was cancelled, so what you wait for may not have happened",
         _ if is.open() && !was.open() => "it is open again, so the last news no longer holds",
-        GoalState::Blocked if was != is => "it is stuck",
+        GoalState::Blocked => return None, // The blocked-item handoff replaces broadcast news.
         _ if before.goal.note == after.goal.note || after.goal.note.is_none() => return None,
         _ if is.open() => "news, it is not over yet",
         _ => "it stays closed, but the result is told anew",
