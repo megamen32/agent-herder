@@ -21,7 +21,7 @@ pub(crate) fn declarations(name: &str) -> Value {
         "claude" => json!({"cloudParentHost":"claude-web"}),
         "chatgpt" => {
             json!({"singleTurn":true,"idleSessionCosts":true,"oneContinueInARow":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
-            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove","enable"]}}})
+            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove","enable"],"enableByDisplayName":true}}})
         }
         "zai" => json!({"preclickDiagnostics":true}),
         _ => json!({}),
@@ -87,6 +87,8 @@ fn local_port_contracts() {
         local_extensions("chatgpt")["extensions"]["mcp"]["actions"],
         json!(["list", "add", "remove", "enable"])
     );
+    assert_eq!(local_extensions("chatgpt")["extensions"]["mcp"]["enableByDisplayName"], true);
+    assert!(local_extensions("opencode")["extensions"]["mcp"]["enableByDisplayName"].is_null());
     assert_eq!(callback_owner("other"), "other");
     for id in ["chatgpt", "opencode", "codex", "claude"] {
         let profile = super::Profile::new(id, &["init"]).unwrap();

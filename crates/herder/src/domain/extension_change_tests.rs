@@ -54,22 +54,28 @@ fn the_arguments_must_describe_exactly_what_is_attached() {
 }
 
 #[test]
-fn only_saved_chatgpt_mcp_enable_accepts_a_display_name() {
-    let all = caps(json!(["global"]), json!(["enable", "add"]));
+fn only_declared_mcp_enable_accepts_a_display_name() {
+    let actions = json!(["enable", "add"]);
+    let ids = caps(json!(["global"]), actions.clone());
+    let display = json!({"scopes":["global"],"actions":actions,"enableByDisplayName":true});
+    let named = ExtensionCaps::declared(&json!({"extensions":{"mcp":display,"skill":display}}));
+    let malformed = ExtensionCaps::declared(&json!({"extensions":{
+        "mcp":{"scopes":["global"],"actions":["enable"],"enableByDisplayName":"true"}
+    }}));
     let long = "a".repeat(257);
-    for (harness, action, kind, name, want) in [
-        ("chatgpt", "enable", "mcp", "Документы команды", Ok(())),
-        ("chatgpt", "enable", "mcp", "Docs v2", Ok(())),
-        ("chatgpt", "enable", "mcp", " ", Err("invalid_name")),
-        ("chatgpt", "enable", "mcp", "Docs\n2", Err("invalid_name")),
-        ("chatgpt", "enable", "mcp", long.as_str(), Err("invalid_name")),
-        ("chatgpt", "enable", "skill", "Docs v2", Err("invalid_name")),
-        ("chatgpt", "add", "mcp", "Docs v2", Err("invalid_name")),
-        ("codex", "enable", "mcp", "Docs v2", Err("invalid_name")),
-        ("opencode", "enable", "mcp", "Docs v2", Err("invalid_name")),
+    for (caps, action, kind, name, want) in [
+        (&named, "enable", "mcp", "Документы команды", Ok(())),
+        (&named, "enable", "mcp", "Docs v2", Ok(())),
+        (&named, "enable", "mcp", " ", Err("invalid_name")),
+        (&named, "enable", "mcp", "Docs\n2", Err("invalid_name")),
+        (&named, "enable", "mcp", long.as_str(), Err("invalid_name")),
+        (&named, "enable", "skill", "Docs v2", Err("invalid_name")),
+        (&named, "add", "mcp", "Docs v2", Err("invalid_name")),
+        (&ids, "enable", "mcp", "Docs v2", Err("invalid_name")),
+        (&malformed, "enable", "mcp", "Docs v2", Err("invalid_name")),
     ] {
         let request = change(json!({"change":action,"kind":kind,"name":name}));
-        assert_eq!(plan_change_for_harness(&all, &request, Some(harness)), want);
+        assert_eq!(plan_change(caps, &request), want);
     }
 }
 

@@ -69,7 +69,7 @@ def run(stack, bins, root):
     exact([row["right"] for row in world.rows("login")], [True], "the password was typed by the agent")
     exact(change("private", url=LOGIN)[:2], ("working", False), "after the login")
 
-    exact(listed(), {"gptadmin": "installed", "docs": "installed", "private": "installed"}, "the list after")
+    exact(listed(), {"gptadmin": "installed", SAVED: "installed", "docs": "installed", "private": "installed"}, "the list after")
     exact(change("private", url=OPEN, force=True)[:2], ("working", True), "replaced by force")
     exact(len(world.rows("connect")), 5, "every question to connect is answered once")
     refused = change("docs", url="https://bad.fixture/mcp", force=True)

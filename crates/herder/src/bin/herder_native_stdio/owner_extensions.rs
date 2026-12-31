@@ -13,7 +13,7 @@ use herder::{
         },
     },
     auth::identity::{Caller, ConnectionIdentity},
-    domain::extension_change::{ExtensionAction, ExtensionChange, plan_change_for_harness},
+    domain::extension_change::{ExtensionAction, ExtensionChange, plan_change},
     domain::extensions::{ExtensionCaps, ExtensionKind, ListPlan, plan_list, valid_project},
     mcp::catalog::{Discover, Request},
 };
@@ -412,7 +412,7 @@ async fn set(
             .collect()
     } else if let Some(code) = changes
         .iter()
-        .find_map(|change| plan_change_for_harness(&caps, change, Some(policy.harness.as_str())).err())
+        .find_map(|change| plan_change(&caps, change).err())
     {
         changes
             .iter()
