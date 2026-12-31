@@ -369,6 +369,18 @@ fn recorded_chatgpt_answers_drive_three_steps_to_done_with_one_callback() {
     assert_eq!(world.log.borrow().len(), before, "a tick after the end sends nothing");
 }
 
+#[test]
+fn forbidden_original_task_is_carried_into_the_leader_correction() {
+    let task = "Do NOT run cargo or Rust builds here.";
+    let (store, world) = started_with(&format!("/autopilot\n@run server-100:/w\n{task}"));
+    let rounds = Cell::new(0);
+    for now in [1_000, 2_000, 3_000] {
+        tick(&store, &world, &rounds, now);
+    }
+    let deliveries: Vec<_> = world.log.borrow().iter().filter(|line| line.starts_with("deliver:")).cloned().collect();
+    assert!(deliveries.iter().any(|line| line.contains(task) && line.contains(crate::adapters::chatgpt::autopilot_review::TASK_CONSTRAINTS_RULE)), "{deliveries:?}");
+}
+
 /// Two chats of one ChatGPT account: the second starts while the first still runs (23.12: it waited for it).
 #[test]
 fn a_second_chat_of_the_account_starts_while_the_first_runs() {
