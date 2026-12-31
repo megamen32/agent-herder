@@ -13,7 +13,7 @@ pub(crate) fn next_delivery(store: &impl OutboxStore) -> Result<Option<u64>, &'s
             .prepare(index::LIVE_ROWS)
             .map_err(|_| "callback_schedule_unavailable")?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([index::time_bound(u64::MAX)], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|_| "callback_schedule_unavailable")?;
