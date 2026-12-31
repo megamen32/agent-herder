@@ -456,6 +456,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
     };
     let answer: any;
+    let measured = false;
     let dotActionExports: string[] = [];
     let prompt = start.prompt;
     // A GPT `cyber_policy` refusal: the item goes at once to the places that are not GPT (`start.away`),
@@ -480,10 +481,18 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     };
     try {
       try {
-        // One model and effort after the other, each from the same beginning, until one solves it.
-        for (const [n, step] of steps.entries()) {
-          const said = await runner(step)(prompt + (n ? AFRESH : ""));
-          if (said.outcome === "done") { answer = said; break; }
+        // The free head members get first refusal before any measurement step.
+        const firstModel = route.findIndex((place: any) => !place.members);
+        const head = firstModel < 0 ? route.length : firstModel;
+        if (head && await walk(route.slice(0, head)) === "gone") return { id: start.id, outcome: "gone" };
+        route = route.slice(head);
+        if (!answer) {
+          // One model and effort after the other, each from the same beginning, until one solves it.
+          for (const [n, step] of steps.entries()) {
+            measured = true;
+            const said = await runner(step)(prompt + (n ? AFRESH : ""));
+            if (said.outcome === "done") { answer = said; break; }
+          }
         }
         if (steps.length && !answer) {
           route = route.filter((place: any) => !steps.some(step => keptPlaces([place], step).length));
@@ -526,7 +535,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
     await call("goal_set", { ...item, answer: told });
     // The item is closed; the checks of its PR only say how good the model was.
-    const red = steps.length && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
+    const red = measured && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
     return {
       id: start.id,
       outcome: answer.outcome,
