@@ -612,10 +612,17 @@ function drawMap(box, v) {
   if (got.callbacksComplete !== true) $("head").textContent += " · callback: неполные данные";
   if (got.resourcesComplete !== true) $("head").textContent += " · ресурсы: неполные данные";
   const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
-  const slid = [...$("board").querySelectorAll(".map")].map(x => x.scrollLeft);
+  const board = $("board"), active = document.activeElement;
+  const focusKey = board.contains(active) ? active.dataset.waitFocus : null;
+  const slid = [...board.querySelectorAll(".map")].map(x => x.scrollLeft);
+  const chainsScrolled = board.querySelector(".wait-chains")?.scrollTop || 0;
   document.querySelector("main").classList.add("wide");
-  $("board").replaceChildren(box); place();
-  $("board").querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
+  board.replaceChildren(box); place();
+  board.querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
+  const chainList = board.querySelector(".wait-chains");
+  if (chainList) chainList.scrollTop = chainsScrolled;
+  if (focusKey) [...board.querySelectorAll("[data-wait-focus]")]
+    .find(x => x.dataset.waitFocus === focusKey)?.focus({preventScroll:true});
   fresh();
 }
 function mode(on) { waits = on; tellHome(); draw(); if (on) refresh(); }

@@ -21,7 +21,8 @@
 .map .wait{position:absolute}.map .wait.on-way{border-color:var(--wait)}
 .map .wait.open{outline:2px solid var(--wait)}
 .map .off-way:not(:focus-within):not(:hover){opacity:.42}
-@media (max-width:759px){.wait>button{min-height:34px}}
+.wait details>summary{cursor:pointer;min-height:34px;padding:7px 0;color:var(--ink)}
+@media (max-width:759px){.wait>button,.wait details>summary{min-height:44px}}
 </style>
 <script>
 /* pure:start — кто кого ждёт: открытые дела на входе, связки карты на выходе */
@@ -257,6 +258,20 @@ function placeWaits(boxes, high, width, across, gap = 12) {
 const waitSelection = new WeakMap();
 function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   const width = phone ? 158 : 216, gap = 30;
+  let relayout = () => {};
+  const folding = (key, title, parts) => {
+    const details = el("details"), summary = el("summary", "", title);
+    const openedKey = "wait-details/" + key;
+    summary.dataset.waitFocus = openedKey;
+    details.open = opened.has(openedKey);
+    details.append(summary, ...parts);
+    details.addEventListener("toggle", () => {
+      if (!details.isConnected) return;
+      if (details.open) opened.add(openedKey); else opened.delete(openedKey);
+      relayout();
+    });
+    return details;
+  };
   const line = (i, also) => {
     const row = el("span", "line"), words = el("span", "", i.title);
     row.append(mark(i.kind), el("span", "sr", WORDS[i.kind]));
@@ -272,10 +287,8 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     [i.topic, i.who, i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
     for (const q of arr(i.questions).slice(0,2)) part.append(el("p", "what", q));
     if (arr(i.questions).length > 2) {
-      const details = el("details");
-      details.append(el("summary", "", "Ещё " + (i.questions.length - 2)));
-      for (const q of i.questions.slice(2)) details.append(el("p", "what", q));
-      part.append(details);
+      part.append(folding("questions/" + i.key, "Ещё " + (i.questions.length - 2),
+        i.questions.slice(2).map(q => el("p", "what", q))));
     }
     if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
     return part;
@@ -286,11 +299,17 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     if (many) {
       const row = el("span", "line"), dots = el("span", "dots");
       row.append(el("b", "", plural(b.items.length, "дело", "дела", "дел")));
-      b.items.forEach(i => dots.append(mark(i.kind))); face.append(row, dots);
+      b.items.slice(0,12).forEach(i => dots.append(mark(i.kind)));
+      if (b.items.length > 12) dots.append(el("span", "dim", "+" + (b.items.length - 12)));
+      face.append(row, dots);
     } else b.items.forEach(i => face.append(line(i, b.from?.length)));
-    b.items.forEach(i => told.append(more(b, i)));
+    const shown = b.items.length > 6 ? 3 : b.items.length;
+    b.items.slice(0,shown).forEach(i => told.append(more(b, i)));
+    if (b.items.length > shown) told.append(folding("group/" + (b.id || first.key),
+      "Ещё " + (b.items.length - shown), b.items.slice(shown).map(i => more(b,i))));
     if (!told.textContent) told.append(el("p", "dim", "Подробностей пока нет."));
-    face.type = "button"; face.addEventListener("click", press);
+    face.type = "button"; face.dataset.waitFocus = "card/" + (b.id || first.key);
+    face.addEventListener("click", press);
     const show = open => {
       told.hidden = !open; e.classList.toggle("open", open);
       face.setAttribute("aria-expanded", String(open));
@@ -326,7 +345,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   }
 
   const list = el("div", "wait-chains"), outer = el("div", "map"), inner = el("div");
-  outer.setAttribute("role", "region"); outer.setAttribute("aria-label", "Выбранная цепочка"); outer.tabIndex = 0;
+  outer.setAttribute("role", "region"); outer.setAttribute("aria-label", "Выбранная цепочка"); outer.tabIndex = 0; outer.dataset.waitFocus = "map-region";
   list.setAttribute("role", "group"); list.setAttribute("aria-label", "Выбрать цепочку");
   outer.append(inner);
   box.append(el("h2", "", "Цепочки ожидания"), list,
@@ -368,6 +387,16 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     }
     inner.querySelector("svg")?.remove(); inner.prepend(svg);
   };
+  // Nested details change actual measured heights asynchronously. Recompute
+  // arrows and positions after native toggle, but do not retain detached maps.
+  let pendingLayout = 0;
+  relayout = () => {
+    if (pendingLayout) return;
+    pendingLayout = requestAnimationFrame(() => {
+      pendingLayout = 0;
+      if (inner.isConnected && views) layout();
+    });
+  };
   const showFocus = () => {
     waitSelection.set(opened, { chain: chain.holder.id, focus });
     for (const [b, { show }] of views) show(b.id === focus);
@@ -385,7 +414,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   };
   const buttons = chains.map(c => {
     const button = el("button"), title = c.holder.items[0].title;
-    button.type = "button"; button.title = title;
+    button.type = "button"; button.title = title; button.dataset.waitFocus = "chain/" + c.holder.id;
     button.append(el("span", "wait-chain-name", title),
       el("span", "wait-chain-count", plural(c.holds, "дело ждёт", "дела ждут", "дел ждут")));
     button.addEventListener("click", () => {

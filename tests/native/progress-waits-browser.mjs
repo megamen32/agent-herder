@@ -69,7 +69,7 @@ try {
     document.documentElement.innerHTML='<head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><main><h1 id="head"></h1><div id="board"></div></main></body>';
     const style=document.createElement("style"); style.textContent=${JSON.stringify(styleOf(progress)+styleOf(waits))}; document.head.append(style);
     const render=()=>drawMap(el("div"),{work:[]});
-    const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    const frame=()=>new Promise(resolve=>setTimeout(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve)),50));
     const geometry=()=>{
       const viewport=document.querySelector(".map"), inner=viewport.firstElementChild, root=inner.getBoundingClientRect();
       const cards=[...inner.querySelectorAll(".wait")], rects=cards.map(c=>c.getBoundingClientRect());
@@ -97,14 +97,18 @@ try {
     assert.ok(many.dots<=12 && many.fold && !many.open && many.expanded==="true",`long grouped queue not folded: ${JSON.stringify(many)}`);
     const question=await evaluate(`fixture.choose("holding-member");fixture.question()`);
     assert.deepEqual(question,{open:false,expanded:"true"});
-    await call("Input.dispatchKeyEvent",{type:"keyDown",key:"Enter",code:"Enter",windowsVirtualKeyCode:13});
-    await call("Input.dispatchKeyEvent",{type:"keyUp",key:"Enter",code:"Enter",windowsVirtualKeyCode:13});
+    await call("Input.dispatchKeyEvent",{type:"keyDown",key:" ",code:"Space",text:" ",unmodifiedText:" ",windowsVirtualKeyCode:32,nativeVirtualKeyCode:32});
+    await call("Input.dispatchKeyEvent",{type:"keyUp",key:" ",code:"Space",windowsVirtualKeyCode:32,nativeVirtualKeyCode:32});
     const expanded=await evaluate("(async()=>{await fixture.frame();return fixture.questionState()})()");
     assert.ok(expanded.open && expanded.focused && !expanded.clipped && !expanded.overlap,`expanded details geometry/focus: ${JSON.stringify(expanded)}`);
     const refreshed=await evaluate("(async()=>{fixture.render();await fixture.frame();return fixture.questionState()})()");
     assert.ok(refreshed.open && refreshed.focused && !refreshed.clipped && !refreshed.overlap,`refresh lost fold/focus: ${JSON.stringify(refreshed)}`);
     reports.push({width,theme,color:initial.color,queueDots:many.dots,expanded:true,refreshFocus:true,scroll:initial.scrollWidth>initial.mapWidth});
-    // Reset card focus via another chain before testing the next viewport.
+    // A keyboard close must shrink the map too, then reset between fixtures.
+    await call("Input.dispatchKeyEvent",{type:"keyDown",key:" ",code:"Space",text:" ",unmodifiedText:" ",windowsVirtualKeyCode:32,nativeVirtualKeyCode:32});
+    await call("Input.dispatchKeyEvent",{type:"keyUp",key:" ",code:"Space",windowsVirtualKeyCode:32,nativeVirtualKeyCode:32});
+    const closed=await evaluate("(async()=>{await fixture.frame();return fixture.questionState()})()");
+    assert.ok(!closed.open && closed.focused && !closed.clipped && !closed.overlap, `closing details: ${JSON.stringify(closed)}`);
     await evaluate('fixture.choose("Resource owner")');
   }
   assert.notEqual(reports[0].color,reports[1].color,"actual theme colors differ");
