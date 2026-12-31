@@ -126,6 +126,35 @@ async fn a_change_is_refused_with_the_reason_and_what_it_was_about() {
     assert_eq!((&value["name"], &value["instance_ref"]), (&json!("docs"), &json!("one")));
 }
 
+#[tokio::test]
+async fn only_chatgpt_enable_takes_the_name_the_account_shows() {
+    let identity = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal { id: PrincipalId("local-owner".into()) }),
+        None,
+    );
+    let caps = json!({"extensions":{"mcp":{"scopes":["global"],"actions":["list","add","enable"]}}});
+    // `source_unavailable`: past the name rule, stopped only because the test owner has no adapter.
+    for (harness, change, name, code) in [
+        ("chatgpt", "enable", "Документы команды", "source_unavailable"),
+        ("chatgpt", "enable", "Docs v2", "source_unavailable"),
+        ("chatgpt", "add", "Docs v2", "invalid_name"),
+        ("custom", "enable", "Docs v2", "invalid_name"),
+    ] {
+        let arguments =
+            json!({"action":"set_extension","instance_ref":"one","change":change,"kind":"mcp","name":name});
+        let mut policy = policy();
+        policy.harness = harness.into();
+        let request = Request::Discover(serde_json::from_value(arguments).unwrap());
+        let value = call(&identity, &request, &policy, &caps, Source::None)
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let row = if value["results"].is_array() { &value["results"][0] } else { &value };
+        assert_eq!(row["code"], code, "{harness} {change} {name}");
+    }
+}
+
 #[test]
 fn a_request_becomes_one_change_of_the_contract() {
     use herder::adapters::ahap_contract::by_name;
