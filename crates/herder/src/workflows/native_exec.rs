@@ -37,6 +37,14 @@ pub struct ExecOptions {
     pub env: BTreeMap<String, String>,
     pub timeout_ms: Option<u64>,
     pub max_output_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_cut: Option<ExecOnCut>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecOnCut {
+    Repeat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +193,8 @@ fn cancellation_receipt(descriptor: PreparedExec, status: &Value) -> ExecJournal
 }
 
 mod application;
+mod cut;
+pub(super) use self::cut::pending_exec_args;
 mod tick;
 pub(super) use self::tick::ExecTick;
 use self::tick::*;
