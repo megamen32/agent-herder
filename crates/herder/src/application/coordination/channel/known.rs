@@ -20,7 +20,7 @@ pub enum Way {
 pub fn way(channel: &Channel, me: &str, session: &str) -> Way {
     // DeepSeek browser chats use GET even if a bridge posted via MCP
     // under the same member id.
-    if session.starts_with("deepseek:") {
+    if session.starts_with("deepseek::") {
         return Way::Link;
     }
     let used = |start: &str| {
@@ -68,6 +68,7 @@ mod tests {
             assert_eq!(way(&channel, "a", "session:a"), expected, "{vias:?}");
             assert_eq!(way(&channel, "b", "session:b"), Way::Unknown);
             assert_eq!(way(&channel, "a", "deepseek::chat"), Way::Link, "{vias:?}");
+            assert_eq!(way(&channel, "a", "deepseek:run:0:agent.ask"), expected, "{vias:?}");
         }
     }
 
