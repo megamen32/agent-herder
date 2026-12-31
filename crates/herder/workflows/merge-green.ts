@@ -134,6 +134,10 @@ export function batches(pulls: Pull[], off: string[], time: number, reruns: Coun
 }
 const aloneKey = (p: Pull) => `${keyOf(p)}@alone@${p.head}`;
 const jointKey = (p: Pull) => `${keyOf(p)}@joint@${p.head}`;
+type JointScope = Record<string, string>;
+const activeJointRepair = (p: Pull, items: Item[], scope: JointScope | undefined, heads: JointScope) =>
+  items.some(item => item.id === itemOf(p) && !["done", "cancelled"].includes(item.state))
+  && (!scope || Object.entries(scope).every(([key, head]) => !!heads[key] && (!head || heads[key] === head)));
 
 // Pure: a red batch goes on as its two halves, so one bad PR does not hold up the rest.
 export const halves = <T>(all: T[]): T[][] => [all.slice(0, Math.ceil(all.length / 2)), all.slice(Math.ceil(all.length / 2))].filter(half => half.length);
@@ -241,15 +245,28 @@ async function sameFiles(one: Pull, other: Pull) {
 
 // The heads are merged on GitHub itself, so no clone is needed. It prints the numbers that fit together; a
 // repository that takes no merge commits gets none, because only they make GitHub close the members.
-const dropBranch = `gh api -X DELETE "repos/$1/git/refs/heads/$2" --silent`;
+const deleteRef = `delete_ref() {
+  local error
+  if ! error=$(gh api -X DELETE "repos/$1/git/refs/heads/$2" --silent 2>&1); then
+    # GitHub can report a missing ref as 422 on DELETE; confirm with GET.
+    if error=$(gh api "repos/$1/git/ref/heads/$2" --silent 2>&1) || [[ $error != *"(HTTP 404)"* ]]; then
+      printf '%s\\n' "$error" >&2; return 1
+    fi
+  fi
+}`;
+const dropBranch = `# drop ref
+${deleteRef}
+delete_ref "$1" "$2"`;
 const join = `# batch
 set -e
 repo=$1 base=$2 branch=$3 start=$4; shift 4
 allowed=$(gh api "repos/$repo" --jq .allow_merge_commit)
 [ "$allowed" = true ] || exit 0
-if [ "$start" = - ]; then start=$(gh api "repos/$repo/git/ref/heads/$base" --jq .object.sha); fi
-gh api "repos/$repo/git/refs" -f ref="refs/heads/$branch" -f sha="$start" --silent ||
-  gh api "repos/$repo/git/ref/heads/$branch" --silent
+if [ "$start" != + ]; then
+  if [ "$start" = - ]; then start=$(gh api "repos/$repo/git/ref/heads/$base" --jq .object.sha); fi
+  gh api "repos/$repo/git/refs" -f ref="refs/heads/$branch" -f sha="$start" --silent ||
+    gh api "repos/$repo/git/ref/heads/$branch" --silent
+fi
 for one in "$@"; do
   number=\${one%%:*}
   if reply=$(gh api "repos/$repo/merges" -f base="$branch" -f head="\${one#*:}" -f commit_message="Merge #$number" --silent 2>&1); then
@@ -268,7 +285,8 @@ repo=$1 base=$2 branch=$3
 number=$(gh api "repos/$repo/pulls" -f base="$base" -f head="$branch" -f title="$4" -f body="$5" --jq .number) ||
   number=$(gh api -X GET "repos/$repo/pulls" -f state=open -f base="$base" -f head="\${repo%/*}:$branch" --jq '.[0].number // empty')
 [ -n "$number" ]
-gh api "repos/$repo/issues/$number/labels" -f "labels[]=full-ci" --silent || true`;
+gh api "repos/$repo/issues/$number/labels" -f "labels[]=full-ci" --silent || true
+printf '%s\\n' "$number"`;
 // Recheck the exact head immediately before publishing a replacement; a job may have started since the scan.
 const queuedRuns = `# queued
 set -e -o pipefail
@@ -314,7 +332,20 @@ for one in "$@"; do
   [ $moved = true ] && gh api -X DELETE "repos/$repo/git/refs/heads/$branch" --silent 2>/dev/null
 done; true`;
 const close = `# close
-gh api -X PATCH "repos/$1/pulls/$2" -f state=closed --silent && gh api -X DELETE "repos/$1/git/refs/heads/$3" --silent`;
+${deleteRef}
+gh api -X PATCH "repos/$1/pulls/$2" -f state=closed --silent && delete_ref "$1" "$3"`;
+const integrated = `# integrated
+set -e
+repo=$1 base=$2; shift 2
+for head in "$@"; do
+  ancestor=$(gh api "repos/$repo/compare/$head...$base" --jq .merge_base_commit.sha)
+  if [ "$ancestor" = "$head" ]; then printf '%s\\n' "$head"; fi
+done`;
+
+// The sandbox caps argv at 256. Chunk the calls, not the set of members in the PR.
+async function inChunks<T>(all: T[], call: (chunk: T[], index: number) => Promise<unknown>) {
+  for (let i = 0; i < all.length; i += 200) await call(all.slice(i, i + 200), i);
+}
 
 // Never cancel a run for a different head or one that already started.
 const waitingRuns = (all: Pull[]) => [...new Set(all.flatMap(p => p.checks
@@ -323,18 +354,27 @@ const waitingRuns = (all: Pull[]) => [...new Set(all.flatMap(p => p.checks
 const recheck = async (p: Pull) => (await shell(queuedRuns, p.repo, String(p.number), p.branch, p.head)).trim().split("\n").filter(Boolean);
 const queuedIds = (runs: string[]) => runs.filter(run => /^\d+$/.test(run));
 async function cancelMembers(repo: string, all: Pull[]) {
-  const runs = waitingRuns(all);
-  if (runs.length) await shell(cancel, repo, ...runs);
+  await inChunks(waitingRuns(all), chunk => shell(cancel, repo, ...chunk));
 }
 const covered = (p: Pull, batch: Pull) => members(batch).includes(p.number) && batch.batchHeads?.[p.number] === p.head;
 
 // Publish and confirm the successor before touching the old batch or any member's runs.
-async function makeBatch(all: Pull[], branch: string, minimum: number, extend?: Pull) {
+type Build = { joined: Pull[]; left: Pull[]; conflicts: Pull[]; published?: string; warning?: string };
+async function makeBatch(all: Pull[], branch: string, minimum: number, extend?: Pull): Promise<Build> {
   const { repo, base } = all[0], previous = extend ? members(extend) : [];
   if (extend && (!previous.every(number => extend.batchHeads?.[number]) || !queuedIds(await recheck(extend)).length))
     return { joined: [], left: all, conflicts: [] };
-  const result = (await shell(join, repo, base, branch, extend?.head ?? "-", ...all.map(p => `${p.number}:${p.head}`))).trim();
-  const lines = result ? result.split("\n") : [];
+  const lines: string[] = [];
+  try {
+    await inChunks(all, async (chunk, index) => {
+      const result = (await shell(join, repo, base, branch, index ? "+" : extend?.head ?? "-", ...chunk.map(p => `${p.number}:${p.head}`))).trim();
+      if (result) lines.push(...result.split("\n"));
+    });
+  } catch (error) {
+    // No PR was sent. The caller can restore the members even if ref cleanup fails.
+    const cleanup = await shell(dropBranch, repo, branch).then(() => "", error => `; ref cleanup failed: ${error.message}`);
+    return { joined: [], left: all, conflicts: [], warning: `batch build failed: ${(error as Error).message}${cleanup}` };
+  }
   const joined = all.filter(p => lines.includes(String(p.number)));
   const left = all.filter(p => !joined.includes(p));
   const conflicts = left.filter(p => lines.includes(`conflict:${p.number}`));
@@ -346,17 +386,18 @@ async function makeBatch(all: Pull[], branch: string, minimum: number, extend?: 
   const heads = [...previous.map(number => `- #${number} at ${extend!.batchHeads![number]}`), ...joined.map(p => `- #${p.number} at ${p.head}`)];
   const marker = extend ? `\n\nReplaces batch: #${extend.number}` : "";
   const title = `Batch of ${numbers.length} PRs: ${numbers.map(number => `#${number}`).join(" ")}`;
-  await shell(open, repo, base, branch, title.length > 240 ? `${title.slice(0, 237)}…` : title,
-    `Requested by the owner on 27.12.2026: finished PRs go through the checks together instead of queueing one by one. The workflow merge-green made this batch, merges it when it is green and splits it when it is red. Do not push here: change the PR itself.${marker}\n\n${heads.join("\n")}`);
-  return { joined, left, conflicts };
+  const published = (await shell(open, repo, base, branch, title.length > 240 ? `${title.slice(0, 237)}…` : title,
+    `Requested by the owner on 27.12.2026: finished PRs go through the checks together instead of queueing one by one. The workflow merge-green made this batch, merges it when it is green and splits it when it is red. Do not push here: change the PR itself.${marker}\n\n${heads.join("\n")}`)).trim();
+  if (!/^\d+$/.test(published)) throw Error("No replacement PR number returned by GitHub");
+  return { joined, left, conflicts, published };
 }
 
 // Only after a successor is visible may the old queued PR give up its slot. A running
-// predecessor is left alone; the successor can still carry its heads after it lands.
+// predecessor is left alone; its duplicate replacement is discarded.
 async function retire(batch: Pull) {
   const status = await recheck(batch), runs = queuedIds(status);
   if (runs.length) {
-    await shell(cancel, batch.repo, ...runs.map(run => `${run}:${batch.head}`));
+    await inChunks(runs, chunk => shell(cancel, batch.repo, ...chunk.map(run => `${run}:${batch.head}`)));
     if (!(await recheck(batch)).length) return false;
   } else if (!status.includes("stopped")) return false;
   await shell(close, batch.repo, String(batch.number), batch.branch);
@@ -384,6 +425,9 @@ export default async function main() {
   const off: string[] = await state.get("off") ?? offByDefault;
   const items: Item[] = (await herder("goal_list", { topic, all: true })).tasks;
   const tries: Counts = await state.get("tries") ?? {}, reruns: Counts = await state.get("reruns") ?? {};
+  const scopes: Record<string, JointScope> = await state.get("jointScopes") ?? {};
+  const heads = Object.fromEntries(pulls.map(p => [keyOf(p), p.head]));
+  for (const p of pulls) if (reruns[jointKey(p)] && !activeJointRepair(p, items, scopes[jointKey(p)], heads)) delete reruns[jointKey(p)];
   const seen: { [key: string]: string } = await state.get("seen") ?? {};
   await state.set("seen", readyNow(pulls, off, time));
   const told: { [what: string]: string } = {}, waiting: { [why: string]: string[] } = {};
@@ -464,12 +508,18 @@ export default async function main() {
     await shell(close, batch.repo, String(batch.number), batch.branch);
     const said: string[] = [];
     for (const [n, part] of parts.entries()) {
-      const { joined, left } = part.length > 1 ? await makeBatch(part, `${batchBranch}${time}-${batch.number}-${n}`, 2) : { joined: [], left: part };
+      const { joined, left, warning }: Build = part.length > 1
+        ? await makeBatch(part, `${batchBranch}${time}-${batch.number}-${n}`, 2)
+        : { joined: [], left: part, conflicts: [] };
+      if (warning) said.push(warning);
+      for (const p of left) { await alone(p); said.push(`alone: #${p.number}`); }
       if (joined.length) {
-        await cancelMembers(batch.repo, joined);
+        await attempt(`${batch.repo} #${batch.number} part ${n} member checks`, async () => {
+          await cancelMembers(batch.repo, joined);
+          return "cancelled waiting member checks";
+        });
         said.push(`together: ${joined.map(p => `#${p.number}`).join(" ")}`);
       }
-      for (const p of left) { await alone(p); said.push(`alone: #${p.number}`); }
     }
     return said.join("; ");
   };
@@ -484,10 +534,20 @@ export default async function main() {
       return "rerun";
     }
     const good = await fit(inside);
-    if (said === "ready" && good.length === members(batch).length) {
-      await press(batch, "merge");
-      await shell(landed, batch.repo, batch.base, batch.branch, ...inside.map(p => `${p.number}:${p.branch}:${aboveOf(p, pulls).join(",")}`));
-      return `merged ${inside.length} PRs`;
+    if (said === "ready" && good.length === inside.length) {
+      const missing = members(batch).filter(n => !inside.some(p => p.number === n));
+      const possible = missing.map(n => batch.batchHeads?.[n]).filter((head): head is string => !!head);
+      const onBase = new Set<string>();
+      await inChunks(possible, async chunk => {
+        for (const head of (await shell(integrated, batch.repo, batch.base, ...chunk)).trim().split("\n")) onBase.add(head);
+      });
+      if (possible.length === missing.length && possible.every(head => onBase.has(head))) {
+        await press(batch, "merge");
+        const args = inside.map(p => `${p.number}:${p.branch}:${aboveOf(p, pulls).join(",")}`);
+        if (args.length) await inChunks(args, chunk => shell(landed, batch.repo, batch.base, batch.branch, ...chunk));
+        else await shell(landed, batch.repo, batch.base, batch.branch);
+        return `merged ${inside.length} PRs`;
+      }
     }
     for (const p of inside.filter(one => !good.includes(one) && !one.draft)) await alone(p);
     return rebuild(batch, said === "red" && !known ? halves(good) : [good].filter(part => part.length));
@@ -502,11 +562,18 @@ export default async function main() {
   const retired = new Set<string>();
   for (const batch of pulls.filter(ownedBatch).filter(p => !off.includes(p.repo) && !withdrawn(p))) {
     const previous = predecessor(batch, pulls);
-    if (previous && !withdrawn(previous)) await attempt(`${keyOf(previous)} replacement`, async () => {
-      if (!(await retire(previous))) return "previous batch already started";
-      retired.add(keyOf(previous));
-      return `replaced by #${batch.number}`;
-    });
+    if (previous) {
+      await attempt(`${keyOf(previous)} replacement`, async () => {
+        if (!withdrawn(previous) && await retire(previous)) {
+          retired.add(keyOf(previous));
+          return `replaced by #${batch.number}`;
+        }
+        await shell(close, batch.repo, String(batch.number), batch.branch);
+        retired.add(keyOf(batch));
+        return "duplicate replacement closed; predecessor left intact";
+      });
+      if (!retired.has(keyOf(previous))) continue;
+    }
     const coveredWaiters = pulls.filter(p => p.repo === batch.repo && covered(p, batch));
     if (waitingRuns(coveredWaiters).length) await attempt(`${keyOf(batch)} member checks`, async () => {
       await cancelMembers(batch.repo, coveredWaiters);
@@ -519,18 +586,31 @@ export default async function main() {
     const minimum = extend || pulls.some(p => ownedBatch(p) && sameQueue(p, incoming[0])) ? 1 : 2;
     if (good.length < minimum) return "too few without open remarks";
     const branch = `${batchBranch}${time}-${good[0].number}`;
-    const { joined, left, conflicts } = await makeBatch(good, branch, minimum, extend);
-    if (joined.length) {
+    const { joined, left, conflicts, published, warning } = await makeBatch(good, branch, minimum, extend);
+    if (published) {
+      if (extend && !(await retire(extend))) {
+        await shell(close, repo, published, branch);
+        return "duplicate replacement closed; predecessor left intact";
+      }
+      if (extend) retired.add(keyOf(extend));
       touched.push(repo);
-      if (extend && await retire(extend)) retired.add(keyOf(extend));
-      await cancelMembers(repo, joined);
+      await attempt(`${repo} #${published} member checks`, async () => {
+        await cancelMembers(repo, joined);
+        return "cancelled waiting member checks";
+      });
     }
     for (const p of conflicts) {
-      const alongside = [...(extend ? members(extend) : []), ...good.slice(0, good.indexOf(p)).filter(q => !conflicts.includes(q)).map(q => q.number)];
+      const peers = good.slice(0, good.indexOf(p)).filter(q => !conflicts.includes(q));
+      const alongside = [...(extend ? members(extend) : []), ...peers.map(q => q.number)];
       await repair(p, `It conflicts with the joined changes for ${base} (PRs ${alongside.map(n => `#${n}`).join(", ")}). Resolve the conflict with those changes on this PR and keep their meaning, then run its checks again.`);
-      if (told[keyOf(p)]?.startsWith("repair:")) reruns[jointKey(p)] = time;
+      if (told[keyOf(p)]?.startsWith("repair:")) {
+        reruns[jointKey(p)] = time;
+        const scope = Object.fromEntries((extend && !published ? [extend, ...peers] : peers).map(q => [keyOf(q), q.head]));
+        if (published) scope[`${repo}#${published}`] = ""; // the replacement must still be open
+        scopes[jointKey(p)] = scope;
+      }
     }
-    return joined.length ? `together: ${joined.map(p => `#${p.number}`).join(" ")}` : `nothing joined: ${left.length}`;
+    return warning ?? (joined.length ? `together: ${joined.map(p => `#${p.number}`).join(" ")}` : `nothing joined: ${left.length}`);
   });
   for (const p of [...pulls].sort((a, b) => a.committedMs - b.committedMs)) {
     const key = keyOf(p), said = look(p, pulls, off, time);
@@ -586,5 +666,6 @@ export default async function main() {
   const present = pulls.map(keyOf), kept = (counts: Counts) => Object.fromEntries(Object.entries(counts).filter(([key]) => present.includes(key.split("@")[0])));
   await state.set("tries", kept(tries));
   await state.set("reruns", kept(reruns));
+  await state.set("jointScopes", Object.fromEntries(pulls.flatMap(p => scopes[jointKey(p)] && reruns[jointKey(p)] ? [[jointKey(p), scopes[jointKey(p)]]] : [])));
   return { open: pulls.length, told, waiting };
 }
