@@ -322,11 +322,13 @@ enum NativeReadError {
     Query,
 }
 
-fn load_native_fact(path: &Path, id: &str, raw: &str) -> Result<NativeFact, NativeReadError> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+fn load_native_fact(db: &Connection, id: &str, raw: &str) -> Result<NativeFact, NativeReadError> {
+    // All native fields in one task observation must describe one SQLite snapshot.
+    let tx = db
+        .unchecked_transaction()
         .map_err(|_| NativeReadError::Open)?;
     let mut fact = NativeFact::default();
-    if let Some((directory, time)) = db
+    if let Some((directory, time)) = tx
         .query_row(
             "select directory,time_updated from session where id=?",
             [id],
@@ -339,7 +341,7 @@ fn load_native_fact(path: &Path, id: &str, raw: &str) -> Result<NativeFact, Nati
         fact.updated = time.unwrap_or_default();
     }
     fact.tail = tail_for_status(raw, || {
-        db.query_row(
+        tx.query_row(
             "select case when json_extract(data,'$.role')='assistant'
              and json_extract(data,'$.finish')='tool-calls' then time_updated else 0 end
              from message where session_id=? order by sequence desc limit 1",
@@ -348,29 +350,35 @@ fn load_native_fact(path: &Path, id: &str, raw: &str) -> Result<NativeFact, Nati
         )
         .unwrap_or_default()
     });
-    fact.last_turn = last_turn(&db, id).map_err(|_| NativeReadError::Query)?;
+    fact.last_turn = last_turn(&tx, id).map_err(|_| NativeReadError::Query)?;
+    tx.rollback().map_err(|_| NativeReadError::Query)?;
     Ok(fact)
 }
 
-fn native_fact(
+fn native_fact_with_connection(
     path: &Path,
     id: &str,
     raw: &str,
     period: Duration,
     now: Instant,
+    db: Option<&Connection>,
 ) -> Result<NativeFact, Fault> {
     if !path.is_file() {
         return Ok(NativeFact::default());
     }
+    let Some(db) = db else {
+        // Preserve the task-index fallback without retrying an unavailable open
+        // once per selected task in the same inventory pass.
+        return Ok(NativeFact::default());
+    };
     match native_memo().get(
         &native_key(path, id, tail_relevant(raw)),
         &sqlite_files(path),
         period,
         now,
-        || load_native_fact(path, id, raw),
+        || load_native_fact(db, id, raw),
     ) {
         Ok(fact) => Ok(fact),
-        // Preserve the task-index fallback without memoizing a failed open.
         Err(NativeReadError::Open) => Ok(NativeFact::default()),
         Err(NativeReadError::Query) => Err(BAD),
     }
@@ -553,10 +561,24 @@ impl Observer {
             )
             .map_err(|_| BAD)?;
         let wall = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
+        // Reuse one read-only connection for every native-cache miss in this
+        // inventory pass; each fact starts its own read transaction.
+        let native_db = if self.native.is_file() {
+            Connection::open_with_flags(&self.native, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+        } else {
+            None
+        };
         select_tasks(&tasks, call.params.id.as_deref())
             .into_iter()
             .map(|task| {
-                let fact = native_fact(&self.native, &task.id, &task.status, period, now)?;
+                let fact = native_fact_with_connection(
+                    &self.native,
+                    &task.id,
+                    &task.status,
+                    period,
+                    now,
+                    native_db.as_ref(),
+                )?;
                 project_session(
                     task,
                     fact,

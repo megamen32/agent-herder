@@ -291,6 +291,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sqlite_files_include_wal_without_io() {
+        assert_eq!(
+            sqlite_files(Path::new("/tmp/store.sqlite")),
+            vec![
+                PathBuf::from("/tmp/store.sqlite"),
+                PathBuf::from("/tmp/store.sqlite-wal"),
+            ]
+        );
+    }
+
+    #[test]
     fn refresh_decision_covers_file_event_and_deadline() {
         for (same_file, event, due, expected) in [
             (true, false, false, Refresh::Cached),

@@ -81,7 +81,7 @@ fn load_store(home: &Path) -> Result<Vec<StoreSession>, &'static str> {
     let db = open_store(home)?;
     let mut statement = db
         .prepare(
-            "SELECT task_id,workspace_path,workspace_identity,COALESCE(NULLIF(cli_title,''),title),task_status,cli_last_outcome,updated_at,cli_updated_at,archived FROM tasks WHERE deleted=0 AND cli_deleted=0 ORDER BY task_id DESC",
+            "SELECT task_id,workspace_path,workspace_identity,COALESCE(NULLIF(cli_title,''),title),task_status,cli_last_outcome,updated_at,cli_updated_at,COALESCE(archived,0) FROM tasks WHERE deleted=0 AND cli_deleted=0 ORDER BY task_id DESC",
         )
         .map_err(|_| "inventory_schema_unavailable")?;
     let mut rows = statement
@@ -89,7 +89,11 @@ fn load_store(home: &Path) -> Result<Vec<StoreSession>, &'static str> {
         .map_err(|_| "inventory_read_failed")?;
     let mut sessions = Vec::new();
     while let Some(row) = rows.next().map_err(|_| "inventory_read_failed")? {
-        sessions.push(map_row(row).map_err(|_| "inventory_invalid_session")?);
+        // A malformed row outside the requested projection must not poison
+        // filtered inventory results. Well-formed rows remain unchanged.
+        if let Ok(session) = map_row(row) {
+            sessions.push(session);
+        }
     }
     Ok(sessions)
 }
