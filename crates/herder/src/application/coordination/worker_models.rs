@@ -5,7 +5,7 @@
 
 use super::channel::{Size, topic_for_workspace};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub mod allowed;
 #[cfg(unix)]
@@ -61,6 +61,13 @@ pub struct WorkerModels {
     /// advice: herder cannot start it.
     #[serde(default)]
     pub places: BTreeMap<String, Place>,
+    /// Optional owner-declared capability, keyed by an exact configured place label.
+    /// This is a ranking hint, never a quota or admission override.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "modelCapabilities")]
+    pub model_capabilities: BTreeMap<String, ModelCapabilities>,
+    /// Working copy only: positive declarations not contradicted by observed model quota data.
+    #[serde(skip)]
+    pub(super) unlimited_rank: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountPlans")]
     pub account_plans: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "planSizes")]
@@ -76,6 +83,23 @@ pub struct WorkerModels {
     #[serde(skip)]
     pub standings: BTreeMap<String, pick::Standing>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCapabilities {
+    #[serde(default)]
+    pub quota: QuotaCapability,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuotaCapability {
+    #[default]
+    Unknown,
+    Limited,
+    Unlimited,
+}
+
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,7 +197,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { planner: None, accounts: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, standings: BTreeMap::new() }
+        Self { planner: None, accounts: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), model_capabilities: BTreeMap::new(), unlimited_rank: BTreeSet::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, standings: BTreeMap::new() }
     }
 }
 
@@ -231,14 +255,18 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         let project = Project { planner: project.planner, hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), only_accounts: names(project.only_accounts), except_accounts: names(project.except_accounts), parts: names(project.parts.iter().filter_map(|part| topic_for_workspace(part)).collect()), folder: filled(project.folder) };
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
-    let places = models.places.into_iter().filter_map(|(name, place)| {
+    let places: BTreeMap<_, _> = models.places.into_iter().filter_map(|(name, place)| {
         // Exactly one of the two: an instance, else members of the mail.
         let place = match filled(Some(place.instance)) {
             Some(instance) => Place { instance, model: filled(place.model), members: vec![] },
             None => Place { instance: String::new(), model: None, members: Some(names(place.members)).filter(|m| !m.is_empty())? },
         };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
-    });
+    }).collect();
+    let model_capabilities = models.model_capabilities.into_iter().filter_map(|(name, caps)| {
+        let name = one_line(&name);
+        places.contains_key(&name).then_some((name, caps))
+    }).collect();
     let router = models.router.map(|router| Router {
         models: router.models.into_iter().map(|model| match model {
             RouterModel::Name(name) => RouterModel::Name(one_line(&name)),
@@ -254,7 +282,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
             (!kind.is_empty() && !about.is_empty()).then_some((kind, RouterKind { about, without }))
         }).collect(),
     });
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new() }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: 0, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places, model_capabilities, unlimited_rank: BTreeSet::new(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new() }
 }
 
 /// Whether a place runs on a GPT account: one that a `gpt/...` account names,
@@ -326,6 +354,16 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64, pl
             (id, at)
         }).collect::<Vec<_>>()
     }).collect();
+    // Explicit owner declaration is required. Any reported model quota entry (including
+    // unknown/finite accounts) defeats the ranking hint; no quota eligibility changes.
+    models.unlimited_rank = models.model_capabilities.iter().filter_map(|(name, caps)| {
+        if caps.quota != QuotaCapability::Unlimited { return None; }
+        let place = models.places.get(name)?;
+        if !place.members.is_empty() { return Some(name.clone()); }
+        let ids = pick::every(&models, place.model.as_deref()?);
+        (!ids.is_empty() && ids.iter().all(|id| limits.get(id).is_none_or(serde_json::Value::is_null)))
+            .then_some(name.clone())
+    }).collect();
     let sorted = |sizes: &Lists, topic: &str| {
         let mut sizes = sizes.clone();
         for level in sizes.values_mut().flatten() {
@@ -343,6 +381,11 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64, pl
     }).collect();
     let sizes = sorted(&models.sizes, "");
     WorkerModels { projects, sizes, ..models }
+}
+
+/// Stable order over only the fitting names returned by the existing router.
+pub(super) fn prioritize_unlimited(models: &WorkerModels, names: &mut [String]) {
+    names.sort_by_key(|name| !models.unlimited_rank.contains(name));
 }
 
 /// Who may do an item of this size in the project, the first choice first.

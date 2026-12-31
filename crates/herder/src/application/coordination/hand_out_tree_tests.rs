@@ -63,3 +63,30 @@ fn only_leaf_starts_and_cancellation_is_reversible() {
     assert!(ids(&cancelled,"p",4).is_empty());
     assert_eq!(ids(&(cancelled + r#"{"type":"task","from":"lead","id":"plan","state":"open"}"#),"p",4),["leaf"]);
 }
+
+
+#[test]
+fn an_explicitly_unlimited_fitting_place_precedes_limited_places_for_every_size() {
+    let configured: WorkerModels = serde_json::from_value(serde_json::json!({
+        "sizes": {"S": ["Limited", "Unlimited"], "M": ["Limited", "Unlimited"], "L": ["Limited", "Unlimited"]},
+        "places": {
+            "Limited": {"instance": "limited", "model": "provider/limited"},
+            "Unlimited": {"instance": "unlimited", "model": "provider/unlimited"},
+            "Unfit": {"instance": "unfit", "model": "provider/unfit"}
+        },
+        "modelCapabilities": {"Unlimited": {"quota": "unlimited"}},
+        "projects": {"p": {"folder": "/srv/p"}}
+    })).unwrap();
+    let ranked = worker_models::ranked(
+        worker_models::tidy(configured),
+        &serde_json::json!({"provider/limited": {"remainingPercent": 50}}),
+        0,
+        |_, _| None,
+    );
+    for size in [Size::S, Size::M, Size::L] {
+        let names = worker_models::for_item(&ranked, "p", size);
+        let route = worker_models::project_route(&ranked, "p", &names);
+        assert_eq!(route.first().and_then(|place| place.model.as_deref()), Some("provider/unlimited"));
+        assert!(!route.iter().any(|place| place.instance == "unfit"));
+    }
+}
