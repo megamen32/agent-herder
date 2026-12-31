@@ -159,7 +159,7 @@ fn a_start_goes_to_the_account_behind_the_mark_and_past_it_the_item_waits() {
     let begun = |a: f64, b: f64, urgent: bool| {
         let mut slots = Slots::new(&WorkerModels::default(), json!({"p/a": model("x", a), "q/b": model("y", b)}), 0);
         let mut first = Vec::new();
-        while let Some(route) = slots.fitting(places(&["p/a", "q/b"]), urgent).filter(|_| first.len() < 5) {
+        while let Some(route) = slots.fitting(places(&["p/a", "q/b"]), &models, urgent).filter(|_| first.len() < 5) {
             slots.take(&route);
             first.push(route[0].model.clone().unwrap());
         }
@@ -198,7 +198,7 @@ fn an_answered_ask_is_told_from_one_still_at_work() {
 }
 
 #[test]
-fn only_the_latest_dispatch_of_a_place_counts() {
+fn an_authenticated_answer_after_the_refusal_clears_the_pause() {
     let auth = r#"OpenCode turn reported an error: {"cause":"auth","httpStatus":401}"#;
     let refusal = |at: u64, item: &str| json!({"model":"p/a","instance":"oc","last_error":auth,"failed_at":at,"hand_out_item":["t",item]});
     let answered = |at: u64| json!({"model":"p/a","instance":"oc","dispatched_at":at - 10,"last_activity_at":at,"hand_out_item":["t","ok"]});
@@ -212,16 +212,18 @@ fn only_the_latest_dispatch_of_a_place_counts() {
         (vec![answered(500), refusal(1_000, "a")], 2_000, first(1_000, "a")),
         (vec![refusal(1_000, "a"), answered(1_500), refusal(1_800, "b")], 2_000, first(1_800, "b")),
         (vec![refusal(1_000, "a"), refusal(1_800, "b")], 2_000, first(1_000, "a")),
-        (vec![refusal(1_000, "a"), other_error(1_500)], 2_000, None),
+        (vec![refusal(1_000, "a"), other_error(1_500)], 2_000, first(1_000, "a")),
         (vec![refusal(1_000, "a"), elsewhere(1_500)], 2_000, first(1_000, "a")),
         (vec![refusal(1_000, "a"), refusal(1_800, "b")], 1_000 + REFUSED_MS + 1, first(1_000, "a")),
         (vec![refusal(1_000, "a"), refusal(1_800, "b")], 1_800 + REFUSED_MS, None),
     ] {
         let dispatch: serde_json::Map<String, Value> = rows.iter().enumerate().map(|(n, row)| (n.to_string(), row.clone())).collect();
-        let run = json!({ "dispatch": dispatch });
+        let journal: serde_json::Map<String, Value> = dispatch.iter().filter(|(_, row)| row["last_activity_at"].is_number())
+            .map(|(key, _)| (key.clone(), json!({"ok":true,"value":"done"}))).collect();
+        let run = json!({ "dispatch": dispatch, "journal": journal });
         let found: Vec<_> = refused(std::iter::once(&run), &WorkerModels::default(), now)
             .into_iter()
-            .filter(|refusal| refusal.instance.as_deref() == Some("oc"))
+            .filter(|refusal| refusal.scope == SignInScope::Instance("oc".into()))
             .map(|refusal| (refusal.since_ms, refusal.item.unwrap_or_default()))
             .collect();
         assert_eq!(found, wanted.into_iter().collect::<Vec<_>>(), "{rows:?} at {now}");

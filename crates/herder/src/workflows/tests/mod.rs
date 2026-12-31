@@ -21,6 +21,7 @@ mod hand_out_follow;
 mod daily_check;
 mod journal_store;
 mod hand_out_route;
+mod sign_in_refused;
 mod release_sync;
 mod remote_poll_writes;
 mod nightly_live_path;

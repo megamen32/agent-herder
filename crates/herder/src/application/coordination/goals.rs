@@ -575,7 +575,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
                 let letters: Vec<_> = slots.read_refused(jobs, &models, ctx.now_ms).map_err(io)?
-                    .iter().filter_map(hand_out::refusal_letter).collect();
+                    .iter().filter_map(|refusal| hand_out::refusal_letter(refusal, &models)).collect();
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
                 let mut held = Vec::new();

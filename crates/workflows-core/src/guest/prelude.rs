@@ -76,13 +76,16 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   let previous = null;
   let lastError;
   let resetsAt;
+  // The place whose provider refused the sign-in and so ended the step that failed last.
+  let refuser;
   const guarded = options.onlyUnsent === true;
   // Every failure so far proven not sent (the engine says so): the caller may start it again.
   // `busy`: and the last place was given up because its node stayed busy.
   let everyUnsent = true;
   let lastBusy = false;
   const failed = () => Object.assign(new Error(lastError), guarded || everyUnsent ? {unsent:true} : {},
-    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried});
+    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried},
+    refuser === undefined ? {} : {signInRefused:true, place: refuser});
   // What each place answered last, for whoever reports the failure.
   const tried = [];
   const legacyErrors = [];
@@ -110,6 +113,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
       } catch (error) {
         previous = key;
         lastError = String(error);
+        refuser = undefined;
         if (!lastError.startsWith("workflow_ask:")) everyUnsent = lastBusy = false;
         if (lastError.startsWith("workflow_ask:")) {
           const failure = JSON.parse(lastError.slice("workflow_ask:".length));
@@ -117,6 +121,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           resetsAt = failure.resetsAt;
           everyUnsent = everyUnsent && failure.unsent === true;
           lastBusy = failure.busy === true;
+          if (failure.class === "sign_in") refuser = `${step.instance ? step.instance + "/" : ""}${step.model ?? "default"}`;
           if (failure.action !== "retry") tried.push(`${[step.instance, step.model].filter(Boolean).join("/") || "default"}: ${lastError}`);
           if (mutating) throw new Error(lastError);
           if (guarded && failure.unsent !== true) throw new Error(lastError);

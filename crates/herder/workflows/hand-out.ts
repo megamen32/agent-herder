@@ -67,6 +67,18 @@ export function quotaAnswer(error: unknown, route: any[], before?: { result?: st
   return { outcome: "quota", result: names + earlier, until };
 }
 
+// Pure: what herder is told when no model finished the item. Herder proved that nothing was sent
+// (the node stayed busy): the item is open for the next run. The provider of the last place refused
+// the sign-in: nobody is at it, so herder gives the item back to the list and passes the place over.
+export function failureAnswer(error: unknown, before?: { result?: string; pr?: string }): { outcome: "unsent" | "lost" | "sign_in_refused"; result: string } {
+  const said = failure(error as any);
+  const fault = error as { unsent?: boolean; busy?: boolean; signInRefused?: boolean; place?: string } | null;
+  if (fault?.signInRefused !== true) return { outcome: fault?.unsent === true && fault?.busy === true ? "unsent" : "lost", result: said };
+  const pr = before?.pr ? ` Its PR is open, go on with it: ${before.pr}` : "";
+  const earlier = before ? `. Work was begun: ${String(before.result ?? "").slice(0, 600)}${pr}` : "";
+  return { outcome: "sign_in_refused", result: `${fault.place}: ${said}${earlier}` };
+}
+
 // Pure: what the checks of a PR say about the model that made it; undefined while they run.
 export function verdict(pull: Pick<GitPull, "state" | "checks">): "green" | "red" | undefined {
   if (pull.state === "MERGED") return "green";
@@ -522,9 +534,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
-      // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
-      const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
+      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? failureAnswer(error, answer);
     }
     if (answer.outcome === "waits") {
       await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), note: `Waits, nothing to do until then: ${answer.result}` });
