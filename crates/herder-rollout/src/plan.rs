@@ -21,27 +21,71 @@ pub struct Build {
     pub sha: String,
 }
 
-/// The newest CI run that is green as a whole; a pull request's run builds another commit.
-pub fn green_build(runs: &Value, sha: Option<&str>) -> Result<Build, String> {
-    let mine: Vec<&Value> = runs["workflow_runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        // Started by hand on main, the workflow skips every job: no build.
-        .filter(|r| r["event"] != "pull_request" && r["conclusion"] != "skipped" && sha.is_none_or(|s| r["head_sha"] == s))
-        .collect();
-    let green = mine.iter().find(|r| r["conclusion"] == "success");
-    match green.and_then(|r| Some((r["id"].as_u64()?, r["head_sha"].as_str()?))) {
-        Some((run, sha)) => Ok(Build { run, sha: sha.to_owned() }),
-        None => Err(match (sha, mine.first()) {
-            (None, _) => "no green CI run of main found".to_owned(),
-            (Some(s), None) => format!("CI has no run of {s}: start fleet-session.yml on a branch build-{s} (docs/dev-release.md)"),
-            (Some(s), Some(r)) => {
-                let state = r["conclusion"].as_str().or(r["status"].as_str()).unwrap_or("unknown");
-                format!("CI run {} of {s} is {state}, not green: nothing installed", r["id"])
+#[derive(Debug, PartialEq)]
+pub struct Candidate<'a> {
+    pub build: Build,
+    pub main_push: bool,
+    pub state: &'a str,
+}
+
+/// GitHub sends runs newest first. Only an explicit SHA may use a manual or branch build.
+pub fn candidates<'a>(runs: &'a Value, sha: Option<&str>) -> Vec<Candidate<'a>> {
+    runs["workflow_runs"].as_array().into_iter().flatten().filter_map(|run| {
+        let head = run["head_sha"].as_str().filter(|s| is_sha(s))?;
+        let main_push = run["event"] == "push" && run["head_branch"] == "main";
+        if run["event"] == "pull_request" || run["conclusion"] == "skipped"
+            || !sha.map_or(main_push, |s| s == head)
+        {
+            return None;
+        }
+        let state = run["conclusion"].as_str().or(run["status"].as_str()).unwrap_or("unknown");
+        Some(Candidate {
+            build: Build { run: run["id"].as_u64()?, sha: head.to_owned() },
+            main_push,
+            state,
+        })
+    }).collect()
+}
+
+/// Only explicitly macOS-labelled jobs are exempt. A job without runner labels
+/// can still be identified by the macOS caller's name in a reusable workflow.
+pub fn green_build(pages: &Value) -> bool {
+    let Some(pages) = pages.as_array() else { return false };
+    let Some(total) = pages.first().and_then(|p| p["total_count"].as_u64()) else { return false };
+    let mut count = 0;
+    let mut succeeded = false;
+    for page in pages {
+        let Some(jobs) = page["jobs"].as_array() else { return false };
+        if page["total_count"].as_u64() != Some(total) {
+            return false;
+        }
+        for job in jobs {
+            count += 1;
+            let labels = job["labels"].as_array();
+            let macos = labels.into_iter().flatten().filter_map(Value::as_str)
+                .any(|label| {
+                    let label = label.to_ascii_lowercase();
+                    label == "macos" || label.starts_with("macos-")
+                });
+            let macos_caller = labels.is_none_or(Vec::is_empty)
+                && job["name"].as_str().is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    name.starts_with("macos (") || name.starts_with("macos /")
+                });
+            if macos || macos_caller {
+                continue;
             }
-        }),
+            if job["status"] != "completed" {
+                return false;
+            }
+            match job["conclusion"].as_str() {
+                Some("success") => succeeded = true,
+                Some("skipped") => (),
+                _ => return false,
+            }
+        }
     }
+    count == total && succeeded
 }
 
 #[derive(Debug, PartialEq)]

@@ -18,6 +18,8 @@ name=$(basename "$0"); M=@M@
 echo "$name $*" >> "$M/calls"
 case "$name $*" in
   *"runs?"*) cat "$M/runs.json";;
+  *"/jobs?"*) printf '['; cat "$M/jobs.json"; printf ']';;
+  *"/compare/"*) echo '{"status":"ahead"}';;
   *"/artifacts?"*) cat "$M/artifacts.json";;
   *"artifacts/1/zip"*) cat "$M/ui.zip";;
   *"artifacts/2/zip"*)
@@ -139,8 +141,12 @@ impl Machine {
     }
 
     fn ci(&self, conclusion: &str) {
-        let run = json!({"workflow_runs": [{"id": 9, "head_sha": NEW, "event": "push", "status": "completed", "conclusion": conclusion}]});
+        let run = json!({"workflow_runs": [{"id": 9, "head_sha": NEW, "head_branch": "main", "event": "push", "status": "completed", "conclusion": conclusion}]});
         file(&self.at("runs.json"), run.to_string().as_bytes());
+        let jobs = json!({"total_count": 1, "jobs": [
+            {"name": "Linux release", "status": "completed", "conclusion": conclusion}
+        ]});
+        file(&self.at("jobs.json"), jobs.to_string().as_bytes());
     }
 
     /// An adapter in herder's own list, not in the arguments of the service.
@@ -184,6 +190,35 @@ impl Machine {
     fn json(&self, path: &str) -> Value {
         serde_json::from_slice(&fs::read(self.at(path)).unwrap()).unwrap()
     }
+}
+
+#[test]
+fn status_and_auto_accept_linux_ready_while_macos_is_queued() {
+    let m = Machine::new();
+    let runs = json!({"workflow_runs": [{
+        "id": 9, "head_sha": NEW, "head_branch": "main",
+        "event": "push", "status": "in_progress", "conclusion": null
+    }]});
+    file(&m.at("runs.json"), runs.to_string().as_bytes());
+    let jobs = json!({"total_count": 2, "jobs": [
+        {"name": "Linux release", "labels": ["ubuntu-22.04"], "status": "completed", "conclusion": "success"},
+        {"name": "macOS checks", "labels": ["macos-15"], "status": "queued", "conclusion": null}
+    ]});
+    file(&m.at("jobs.json"), jobs.to_string().as_bytes());
+    let (code, said) = m.run(&["status"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("newest green main: {NEW}")), "{said}");
+    let (code, said) = m.run(&["auto"]);
+    assert_eq!(code, 0, "{said}\n{}", m.calls());
+    let log = fs::read_to_string(m.at(&format!("herder-artifacts/rollouts/{NEW}/auto-here.log"))).unwrap();
+    assert!(log.contains(&format!("now running: {NEW}")), "{log}");
+
+    let (code, said) = m.run(&["back"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("now running: {OLD}")), "{said}");
+    let (code, said) = m.run(&["auto"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("automatic rollout already attempted"), "{said}");
 }
 
 #[test]
