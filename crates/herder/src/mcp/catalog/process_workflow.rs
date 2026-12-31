@@ -92,6 +92,7 @@ pub enum Workflow {
     Run {
         instance_ref: Option<String>,
         name: String,
+        #[serde(default)]
         args: serde_json::Value,
         limits: Option<WorkflowLimits>,
         /// Per-run leader session that answers child questions: {session_ref}
