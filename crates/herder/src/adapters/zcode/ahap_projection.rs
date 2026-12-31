@@ -1,9 +1,9 @@
 //! Opt-in ZCode observer. No workspace initialization, cold load or queue mutation.
 use super::archive;
-use super::create_model;
 use super::cold_continuation::{self, Continuation, Probe, Step};
 use super::cold_read::{self, ColdQueue};
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
+use super::create_model;
 use super::directory::bare;
 use super::message_view::{message_views, resolve_message_limit, session_entry};
 use super::native_api;
@@ -46,8 +46,14 @@ type Reply = Result<Value, Fault>;
 /// tail. Do not fetch a potentially large JSON row solely to discard it.
 fn tail_relevant(raw: &str) -> bool {
     ![
-        "completed", "aborted", "cancelled", "canceled", "stopped",
-        "error", "waiting", "needs_input",
+        "completed",
+        "aborted",
+        "cancelled",
+        "canceled",
+        "stopped",
+        "error",
+        "waiting",
+        "needs_input",
     ]
     .iter()
     .any(|state| raw.eq_ignore_ascii_case(state))
@@ -74,11 +80,7 @@ fn status(
         _ => {}
     }
     let recent = |at: i64| at > 0 && now.saturating_sub(at) < window;
-    if tail_relevant(&raw)
-        && tail > mark.map_or(0, |m| m.1)
-        && tail <= now
-        && recent(tail)
-    {
+    if tail_relevant(&raw) && tail > mark.map_or(0, |m| m.1) && tail <= now && recent(tail) {
         return Running;
     }
     if let Some((state, at)) = mark
@@ -315,10 +317,14 @@ fn load_tasks(path: &Path) -> Result<Vec<TaskFact>, ()> {
     Ok(rows)
 }
 
-fn load_native_fact(path: &Path, id: &str, raw: &str) -> Result<NativeFact, ()> {
-    let Ok(db) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return Ok(NativeFact::default());
-    };
+enum NativeReadError {
+    Open,
+    Query,
+}
+
+fn load_native_fact(path: &Path, id: &str, raw: &str) -> Result<NativeFact, NativeReadError> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| NativeReadError::Open)?;
     let mut fact = NativeFact::default();
     if let Some((directory, time)) = db
         .query_row(
@@ -327,7 +333,7 @@ fn load_native_fact(path: &Path, id: &str, raw: &str) -> Result<NativeFact, ()> 
             |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
         )
         .optional()
-        .map_err(|_| ())?
+        .map_err(|_| NativeReadError::Query)?
     {
         fact.directory = directory;
         fact.updated = time.unwrap_or_default();
@@ -342,7 +348,7 @@ fn load_native_fact(path: &Path, id: &str, raw: &str) -> Result<NativeFact, ()> 
         )
         .unwrap_or_default()
     });
-    fact.last_turn = last_turn(&db, id).map_err(|_| ())?;
+    fact.last_turn = last_turn(&db, id).map_err(|_| NativeReadError::Query)?;
     Ok(fact)
 }
 
@@ -352,17 +358,22 @@ fn native_fact(
     raw: &str,
     period: Duration,
     now: Instant,
-) -> Result<NativeFact, ()> {
+) -> Result<NativeFact, Fault> {
     if !path.is_file() {
         return Ok(NativeFact::default());
     }
-    native_memo().get(
+    match native_memo().get(
         &native_key(path, id, tail_relevant(raw)),
         &sqlite_files(path),
         period,
         now,
         || load_native_fact(path, id, raw),
-    )
+    ) {
+        Ok(fact) => Ok(fact),
+        // Preserve the task-index fallback without memoizing a failed open.
+        Err(NativeReadError::Open) => Ok(NativeFact::default()),
+        Err(NativeReadError::Query) => Err(BAD),
+    }
 }
 
 /// A ZCode event invalidates exactly what it says changed: a message only the
@@ -409,7 +420,12 @@ impl Observer {
                     .await
                     .map_err(|_| BAD)?;
                 let view = conn
-                    .request("model-selection", "getView", json!([]), Duration::from_secs(5))
+                    .request(
+                        "model-selection",
+                        "getView",
+                        json!([]),
+                        Duration::from_secs(5),
+                    )
                     .await;
                 let _ = conn.close().await;
                 return Ok(json!(create_model::pins(&view.map_err(|_| BAD)?.payload)));
@@ -537,7 +553,20 @@ impl Observer {
             )
             .map_err(|_| BAD)?;
         let wall = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
-        self.sessions(&tasks, Some(&self.native), call, wall, now, period, lifecycle)
+        select_tasks(&tasks, call.params.id.as_deref())
+            .into_iter()
+            .map(|task| {
+                let fact = native_fact(&self.native, &task.id, &task.status, period, now)?;
+                project_session(
+                    task,
+                    fact,
+                    &self.instance.reference.node.0,
+                    lifecycle(&task.id),
+                    wall,
+                    self.window_ms,
+                )
+            })
+            .collect()
     }
 
     /// Exact native transcript: the unbounded native snapshot first, then the
@@ -633,66 +662,53 @@ impl Observer {
             .map_err(|_| BAD)?;
         Ok(message_views(&messages, &row.id))
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn sessions(
-        &self,
-        tasks: &[TaskFact],
-        native: Option<&Path>,
-        call: &Call,
-        now: i64,
-        instant: Instant,
-        period: Duration,
-        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
-    ) -> Result<Vec<AgentSession>, Fault> {
-        let native = native.filter(|path| path.is_file());
-        let mut seen = std::collections::HashSet::new();
-        let mut rows = vec![];
-        for task in tasks {
-            if call
-                .params
-                .id
-                .as_deref()
-                .is_some_and(|wanted| wanted != task.id)
-            {
-                continue;
-            }
-            if !seen.insert(task.id.clone()) {
-                continue;
-            }
-            // The index repeats the registered root; a live session is found by the bare directory.
-            let mut cwd = bare(&task.workspace_path).to_owned();
-            let mut updated = 0;
-            let mut tail = 0;
-            let mut meta = json!({});
-            if let Some(native) = native {
-                let fact = native_fact(native, &task.id, &task.status, period, instant)
-                    .map_err(|_| BAD)?;
-                if let Some(path) = fact.directory.filter(|s| !s.is_empty()) {
-                    cwd = bare(&path).to_owned();
-                }
-                updated = fact.updated;
-                tail = fact.tail;
-                if let Some(turn) = fact.last_turn {
-                    meta["nativeLastTurn"] = turn;
-                }
-            }
-            if !Path::new(&cwd).is_absolute() {
-                return Err(BAD);
-            }
-            let status = status(
-                &task.status,
-                task.updated_at,
-                updated,
-                lifecycle(&task.id),
-                tail,
-                now,
-                self.window_ms,
-            );
-            let at = DateTime::from_timestamp_millis(task.updated_at.max(updated)).ok_or(BAD)?;
-            let session = json!({"id":&task.id,"hostId":self.instance.reference.node.0,"harness":"zcode","cwd":cwd,"title":&task.title,"model":&task.model,"status":status,"needsPermission":status==AgentStatus::NeedsInput,"lastActivity":at.to_rfc3339(),"meta":meta});
-            rows.push(serde_json::from_value(session).map_err(|_| BAD)?);
-        }
-        Ok(rows)
+fn select_tasks<'a>(tasks: &'a [TaskFact], wanted: Option<&str>) -> Vec<&'a TaskFact> {
+    let mut seen = std::collections::HashSet::new();
+    tasks
+        .iter()
+        .filter(|task| wanted.is_none_or(|id| id == task.id) && seen.insert(task.id.as_str()))
+        .collect()
+}
+
+fn project_session(
+    task: &TaskFact,
+    fact: NativeFact,
+    host: &str,
+    lifecycle: Option<(AgentStatus, i64)>,
+    now: i64,
+    window: i64,
+) -> Result<AgentSession, Fault> {
+    // The index repeats the registered root; the native session directory wins.
+    let cwd = bare(
+        fact.directory
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&task.workspace_path),
+    );
+    if !Path::new(cwd).is_absolute() {
+        return Err(BAD);
     }
+    let status = status(
+        &task.status,
+        task.updated_at,
+        fact.updated,
+        lifecycle,
+        fact.tail,
+        now,
+        window,
+    );
+    let at = DateTime::from_timestamp_millis(task.updated_at.max(fact.updated)).ok_or(BAD)?;
+    let mut meta = json!({});
+    if let Some(turn) = fact.last_turn {
+        meta["nativeLastTurn"] = turn;
+    }
+    serde_json::from_value(json!({
+        "id":task.id, "hostId":host, "harness":"zcode", "cwd":cwd,
+        "title":task.title, "model":task.model, "status":status,
+        "needsPermission":status==AgentStatus::NeedsInput,
+        "lastActivity":at.to_rfc3339(), "meta":meta,
+    }))
+    .map_err(|_| BAD)
 }

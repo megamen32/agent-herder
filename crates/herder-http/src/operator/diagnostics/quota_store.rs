@@ -11,7 +11,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::OnceLock,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default, Deserialize)]
@@ -48,27 +48,42 @@ pub(super) fn read(home: &Path, view: &str, f: &Filter) -> Result<Value> {
 }
 fn sql_memo() -> &'static Memo<Value> {
     static MEMO: OnceLock<Memo<Value>> = OnceLock::new();
-    MEMO.get_or_init(|| Memo::new("omniroute quota lens"))
+    MEMO.get_or_init(|| Memo::bounded("omniroute quota lens", 32usize.try_into().unwrap()))
+}
+
+fn query_key(path: &Path, view: &str, f: &Filter, wall_period: u64) -> String {
+    let days = f.days.filter(|d| *d > 0. && *d <= 90.).unwrap_or(7.);
+    let rows = (view == "rows").then(|| {
+        (
+            f.limit(400),
+            f.model.as_deref().filter(|s| !s.is_empty()),
+            f.key.as_deref().filter(|s| !s.is_empty()),
+        )
+    });
+    // SQL uses a moving window even if SQLite doesn't receive a write.
+    json!([
+        path.as_os_str().as_encoded_bytes(),
+        view,
+        days,
+        rows,
+        wall_period
+    ])
+    .to_string()
 }
 
 fn sql(path: &Path, view: &str, f: &Filter) -> std::result::Result<Value, ()> {
-    let days = f.days.filter(|d| *d > 0. && *d <= 90.).unwrap_or(7.);
-    let key = format!(
-        "{view}:{days}:{}:{}:{}",
-        f.limit.filter(|v| *v > 0).unwrap_or(400),
-        f.model.as_deref().unwrap_or(""),
-        f.key.as_deref().unwrap_or("")
-    );
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let period = read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400);
+    let key = query_key(path, view, f, seconds / period.as_secs());
     let files = sqlite_files(path);
     let path: PathBuf = path.to_owned();
     sql_memo()
-        .get(
-            &key,
-            &files,
-            read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400),
-            Instant::now(),
-            || sql_uncached(&path, view, f).map_err(|_| ()),
-        )
+        .get(&key, &files, period, Instant::now(), || {
+            sql_uncached(&path, view, f).map_err(|_| ())
+        })
         .map_err(|_| ())
 }
 
@@ -220,4 +235,47 @@ fn sessions(path: &Path) -> Result<Value> {
         out.push(json!({"id":format!("session-{}",&digest(id.as_bytes())[..20]),"created":date(v["created_at"].as_str().unwrap_or("")),"last_activity":date(v["last_activity"].as_str().unwrap_or("")),"first_user":"","messages":messages}));
     }
     Ok(json!(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_lens_keys_track_actual_filters_and_clock_window() {
+        let path = Path::new("store.sqlite");
+        let a = Filter {
+            model: Some("m:".into()),
+            ..Filter::default()
+        };
+        let b = Filter {
+            model: Some("m".into()),
+            key: Some(":".into()),
+            ..Filter::default()
+        };
+        assert_ne!(
+            query_key(path, "rows", &a, 59),
+            query_key(path, "rows", &b, 59)
+        );
+        assert_eq!(
+            query_key(path, "summary", &a, 59),
+            query_key(path, "summary", &b, 59)
+        );
+        assert_ne!(
+            query_key(path, "summary", &a, 0),
+            query_key(path, "summary", &a, 1)
+        );
+        let limited = Filter {
+            limit: Some(3000),
+            ..Filter::default()
+        };
+        let cap = Filter {
+            limit: Some(2000),
+            ..Filter::default()
+        };
+        assert_eq!(
+            query_key(path, "rows", &limited, 60),
+            query_key(path, "rows", &cap, 60)
+        );
+    }
 }

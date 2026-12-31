@@ -1,7 +1,7 @@
 //! Memo for readings of local stores. A reading is reused while its files keep
 //! the same stamps; a file change, an event or the rare runtime-set reconcile
 //! reads again. The decision is pure; the lock and file stamps are the edge.
-use crate::file_stamp::{stamp, Stamp};
+use crate::file_stamp::{Stamp, stamp};
 use crate::workflows::autopilot::settings::{document_path, read_section};
 use serde_json::Value;
 use std::{
@@ -14,6 +14,7 @@ use std::{
 
 pub struct Memo<V> {
     label: &'static str,
+    capacity: Option<std::num::NonZeroUsize>,
     state: Mutex<State<V>>,
 }
 
@@ -36,6 +37,7 @@ impl<V> Default for Memo<V> {
     fn default() -> Self {
         Self {
             label: "",
+            capacity: None,
             state: Mutex::new(State {
                 generation: 0,
                 entries: HashMap::new(),
@@ -50,12 +52,20 @@ impl<V> Memo<V> {
     pub fn new(label: &'static str) -> Self {
         Self {
             label,
+            capacity: None,
             state: Mutex::new(State {
                 generation: 0,
                 entries: HashMap::new(),
                 event_changes: 0,
                 reconcile_changes: 0,
             }),
+        }
+    }
+
+    pub fn bounded(label: &'static str, capacity: std::num::NonZeroUsize) -> Self {
+        Self {
+            capacity: Some(capacity),
+            ..Self::new(label)
         }
     }
 
@@ -126,15 +136,61 @@ pub fn settings_period(section: &str, key: &str, default: u64, min: u64, max: u6
     Duration::from_secs(period_seconds(&section, key, default, min, max))
 }
 
-/// Whether a changed file can be cheaply reconciled by comparing its probe.
-/// Periodic and event-driven refreshes always perform the complete read.
-fn should_probe(same_file: bool, event: bool, due: bool) -> bool {
-    !same_file && !event && !due
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refresh {
+    Cached,
+    Initial,
+    Event,
+    File,
+    Deadline { same_file: bool },
+}
+
+fn refresh(same_file: bool, event: bool, due: bool) -> Refresh {
+    match (same_file, event, due) {
+        (_, true, _) => Refresh::Event,
+        (_, false, true) => Refresh::Deadline { same_file },
+        (false, false, false) => Refresh::File,
+        (true, false, false) => Refresh::Cached,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadAction {
+    Reuse,
+    Read,
+    Reconcile { had_signal: bool },
+}
+
+fn after_probe(refresh: Refresh, stored: Option<&str>, current: Option<&str>) -> ReadAction {
+    let matching = current.is_some() && current == stored;
+    match refresh {
+        Refresh::Cached => ReadAction::Reuse,
+        Refresh::File if matching => ReadAction::Reuse,
+        Refresh::Deadline { same_file } => ReadAction::Reconcile {
+            had_signal: !same_file && !matching,
+        },
+        _ => ReadAction::Read,
+    }
+}
+
+fn eviction_key<'a, V>(
+    entries: &'a HashMap<String, Entry<V>>,
+    key: &str,
+    capacity: Option<std::num::NonZeroUsize>,
+) -> Option<&'a str> {
+    let capacity = capacity?;
+    if entries.len() < capacity.get() || entries.contains_key(key) {
+        return None;
+    }
+    entries
+        .iter()
+        .min_by_key(|(key, entry)| (entry.last_full, *key))
+        .map(|(key, _)| key.as_str())
 }
 
 impl<V: Clone + PartialEq> Memo<V> {
-    /// Read `key` through `read` only when its files changed, an event
-    /// invalidated it, or `period` passed since its last full read.
+    /// Read \`key\` through \`read\` only when its files changed, an event
+    /// invalidated it, or \`period\` passed since its last full read.
     pub fn get<E>(
         &self,
         key: &str,
@@ -143,104 +199,85 @@ impl<V: Clone + PartialEq> Memo<V> {
         now: Instant,
         read: impl FnOnce() -> Result<V, E>,
     ) -> Result<V, E> {
-        self.get_with_probe(key, files, period, now, None, read)
+        self.get_with_probe(
+            key,
+            files,
+            period,
+            now,
+            || Ok(()),
+            (|_: &()| None, |_: &()| read()),
+        )
     }
 
-    /// Like `get`, with a cheap `probe` of the relevant data. When a file
-    /// changed but the probe still has the stored value (an unrelated table
-    /// was written), the full read is skipped.
-    pub fn get_with_probe<E>(
+    /// The cheap probe and full read use the same source. For SQLite, open a
+    /// read transaction here so the probe can never describe a different
+    /// snapshot than the cached value.
+    pub fn get_with_probe<E, S>(
         &self,
         key: &str,
         files: &[PathBuf],
         period: Duration,
         now: Instant,
-        probe: Option<&dyn Fn() -> Option<String>>,
-        read: impl FnOnce() -> Result<V, E>,
+        open: impl FnOnce() -> Result<S, E>,
+        (probe, read): (
+            impl FnOnce(&S) -> Option<String>,
+            impl FnOnce(&S) -> Result<V, E>,
+        ),
     ) -> Result<V, E> {
-        let observed = stamps(files);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let old = state.entries.get(key).map(|entry| {
-            (
-                entry.value.clone(),
-                entry.stamps.clone(),
-                entry.generation,
-                entry.probe.clone(),
-                entry.last_full,
+        let observed = stamps(files);
+        let old = state.entries.get(key);
+        let reason = old.map_or(Refresh::Initial, |entry| {
+            refresh(
+                entry.stamps == observed,
+                entry.generation != state.generation,
+                now.saturating_duration_since(entry.last_full) >= period,
             )
         });
-        let Some((previous, before, generation, stored_probe, last_full)) = old else {
-            let probe_value = probe.and_then(|probe| probe());
-            let value = read()?;
-            let generation = state.generation;
-            state.entries.insert(
-                key.to_owned(),
-                Entry {
-                    stamps: observed,
-                    generation,
-                    probe: probe_value,
-                    value: value.clone(),
-                    last_full: now,
-                },
-            );
-            return Ok(value);
-        };
-        let same_file = before == observed;
-        let event = generation != state.generation;
-        let due = now.saturating_duration_since(last_full) >= period;
-        if same_file && !event && !due {
-            return Ok(previous);
+        if reason == Refresh::Cached {
+            return Ok(old.expect("cached entry").value.clone());
         }
-        if same_file && !event && due {
-            let value = read()?;
-            let changed = value != previous;
-            if changed {
-                state.reconcile_changes += 1;
-            }
+        let source = open()?;
+        let probed = probe(&source);
+        let action = after_probe(
+            reason,
+            old.and_then(|entry| entry.probe.as_deref()),
+            probed.as_deref(),
+        );
+        if action == ReadAction::Reuse {
+            let entry = state.entries.get_mut(key).expect("probed entry");
+            entry.stamps = observed;
+            return Ok(entry.value.clone());
+        }
+        let value = read(&source)?;
+        drop(source);
+        if let ReadAction::Reconcile { had_signal } = action {
+            let changed = old.is_some_and(|entry| entry.value != value);
+            let missed = changed && !had_signal;
+            state.reconcile_changes += u64::from(missed);
             crate::qlog!(
-                "{} reconcile: missed_changes={} missed_total={} event_changes={}",
+                "{} reconcile: missed_changes={} missed_total={} event_changes={} had_signal={} changed={}",
                 self.label,
-                usize::from(changed),
+                usize::from(missed),
                 state.reconcile_changes,
-                state.event_changes
+                state.event_changes,
+                had_signal,
+                changed
             );
-            let generation = state.generation;
-            state.entries.insert(
-                key.to_owned(),
-                Entry {
-                    stamps: observed,
-                    generation,
-                    probe: stored_probe.or_else(|| probe.and_then(|probe| probe())),
-                    value: value.clone(),
-                    last_full: now,
-                },
-            );
-            return Ok(value);
         }
-        if event {
+        if reason == Refresh::Event {
             state.event_changes += 1;
         }
-        let mut probed = None;
-        if should_probe(same_file, event, due)
-            && let Some(probe) = probe
-        {
-            probed = probe();
-            if probed.is_some() && probed == stored_probe {
-                if let Some(entry) = state.entries.get_mut(key) {
-                    entry.stamps = observed;
-                }
-                return Ok(previous);
-            }
+        if let Some(oldest) = eviction_key(&state.entries, key, self.capacity).map(str::to_owned) {
+            state.entries.remove(&oldest);
         }
-        let probe_value = probed.or_else(|| probe.and_then(|probe| probe()));
-        let value = read()?;
         let generation = state.generation;
         state.entries.insert(
             key.to_owned(),
             Entry {
                 stamps: observed,
                 generation,
-                probe: probe_value,
+                probe: probed,
                 value: value.clone(),
                 last_full: now,
             },
@@ -254,14 +291,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn probe_decision_requires_changed_file_without_event_or_due_reconcile() {
+    fn refresh_decision_covers_file_event_and_deadline() {
         for (same_file, event, due, expected) in [
-            (false, false, false, true), (true, false, false, false),
-            (false, true, false, false), (false, false, true, false),
-            (true, true, true, false),
+            (true, false, false, Refresh::Cached),
+            (false, false, false, Refresh::File),
+            (true, true, false, Refresh::Event),
+            (false, true, false, Refresh::Event),
+            (true, false, true, Refresh::Deadline { same_file: true }),
+            (false, false, true, Refresh::Deadline { same_file: false }),
+            (true, true, true, Refresh::Event),
+            (false, true, true, Refresh::Event),
         ] {
-            assert_eq!(should_probe(same_file, event, due), expected);
+            assert_eq!(refresh(same_file, event, due), expected);
         }
+    }
+
+    #[test]
+    fn probe_decision_preserves_attribution_and_only_skips_pre_deadline_reads() {
+        let same = Some("same");
+        let changed = Some("changed");
+        let quiet = Refresh::Deadline { same_file: true };
+        let busy = Refresh::Deadline { same_file: false };
+        let missed = ReadAction::Reconcile { had_signal: false };
+        let signalled = ReadAction::Reconcile { had_signal: true };
+        for (reason, previous, current, expected) in [
+            (Refresh::Cached, None, None, ReadAction::Reuse),
+            (Refresh::Initial, None, None, ReadAction::Read),
+            (Refresh::Event, same, same, ReadAction::Read),
+            (Refresh::File, same, same, ReadAction::Reuse),
+            (Refresh::File, same, changed, ReadAction::Read),
+            (Refresh::File, None, None, ReadAction::Read),
+            (quiet, same, changed, missed),
+            (busy, same, same, missed),
+            (busy, same, changed, signalled),
+            (busy, None, None, signalled),
+        ] {
+            assert_eq!(after_probe(reason, previous, current), expected);
+        }
+    }
+
+    #[test]
+    fn bounded_cache_evicts_only_for_a_new_key_when_full() {
+        let now = Instant::now();
+        let entry = |last_full| Entry {
+            stamps: vec![],
+            generation: 0,
+            probe: None,
+            value: (),
+            last_full,
+        };
+        let entries = HashMap::from([
+            ("older".to_owned(), entry(now)),
+            ("newer".to_owned(), entry(now + Duration::from_secs(1))),
+        ]);
+        assert_eq!(eviction_key(&entries, "incoming", None), None);
+        assert_eq!(
+            eviction_key(&entries, "incoming", std::num::NonZeroUsize::new(3)),
+            None
+        );
+        assert_eq!(
+            eviction_key(&entries, "newer", std::num::NonZeroUsize::new(2)),
+            None
+        );
+        assert_eq!(
+            eviction_key(&entries, "incoming", std::num::NonZeroUsize::new(2)),
+            Some("older")
+        );
     }
 
     #[test]
@@ -357,12 +452,15 @@ mod tests {
         let period = Duration::from_secs(60);
         let reads = std::cell::Cell::new(0);
         let value = std::cell::Cell::new(1);
-        let probe = || Some("same".to_owned());
-        let read = || {
+        let probe = |_: &()| Some("same".to_owned());
+        let read = |_: &()| {
             reads.set(reads.get() + 1);
             Ok::<_, ()>(value.get())
         };
-        let get = |at| memo.get_with_probe("k", &files, period, at, Some(&probe), &read).unwrap();
+        let get = |at| {
+            memo.get_with_probe("k", &files, period, at, || Ok(()), (&probe, &read))
+                .unwrap()
+        };
         assert_eq!(get(now), 1);
         value.set(2);
         for seconds in 1..60 {
@@ -387,19 +485,19 @@ mod tests {
         let period = Duration::from_secs(1800);
         let reads = std::cell::Cell::new(0);
         let probed = std::cell::Cell::new("same");
-        let probe = || Some(probed.get().to_owned());
-        let read = || {
+        let probe = |_: &()| Some(probed.get().to_owned());
+        let read = |_: &()| {
             reads.set(reads.get() + 1);
             Ok::<_, ()>(reads.get())
         };
         assert_eq!(
-            memo.get_with_probe("k", &files, period, now, Some(&probe), &read)
+            memo.get_with_probe("k", &files, period, now, || Ok(()), (&probe, &read))
                 .unwrap(),
             1
         );
         fs::write(&path, "unrelated write").unwrap();
         assert_eq!(
-            memo.get_with_probe("k", &files, period, now, Some(&probe), &read)
+            memo.get_with_probe("k", &files, period, now, || Ok(()), (&probe, &read))
                 .unwrap(),
             1
         );
@@ -407,7 +505,7 @@ mod tests {
         probed.set("changed");
         fs::write(&path, "another unrelated write").unwrap();
         assert_eq!(
-            memo.get_with_probe("k", &files, period, now, Some(&probe), &read)
+            memo.get_with_probe("k", &files, period, now, || Ok(()), (&probe, &read))
                 .unwrap(),
             2
         );

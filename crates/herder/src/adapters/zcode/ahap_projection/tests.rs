@@ -3,9 +3,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[test]
 fn zcode_launcher_caps_match_its_initialize_handshake() {
-    let caps =
-        crate::domain::harness_caps::HarnessCaps::from_init(&profile(false, &[]).initialize_result())
-            .unwrap();
+    let caps = crate::domain::harness_caps::HarnessCaps::from_init(
+        &profile(false, &[]).initialize_result(),
+    )
+    .unwrap();
     assert!(
         caps.stop_fence
             && caps.stop_check_idle
@@ -128,8 +129,14 @@ fn persisted_activity_and_lifecycle() {
 #[test]
 fn terminal_or_explicit_state_skips_last_message_read_without_changing_status() {
     for raw in [
-        "completed", "ABORTED", "cancelled", "canceled", "stopped",
-        "ERROR", "waiting", "NEEDS_INPUT",
+        "completed",
+        "ABORTED",
+        "cancelled",
+        "canceled",
+        "stopped",
+        "ERROR",
+        "waiting",
+        "NEEDS_INPUT",
     ] {
         let skipped = tail_for_status(raw, || panic!("unused tail must not be read"));
         assert_eq!(skipped, 0);
@@ -471,8 +478,7 @@ fn list_cwd_filter_normalizes_after_observing_persisted_rows() {
 }
 
 #[test]
-fn list_sessions_does_not_open_an_unchanged_task_store_again() {
-    use std::os::unix::fs::PermissionsExt;
+fn list_reuses_unchanged_task_stamp_until_a_zcode_event() {
     let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
     let dir = tempfile::Builder::new()
         .prefix("zcode-cached-list-")
@@ -523,9 +529,97 @@ fn list_sessions_does_not_open_an_unchanged_task_store_again() {
     };
     let first = list(&observer);
     assert_eq!(first["result"][0]["id"], "task", "{first}");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
-    let second = list(&observer);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(second["result"][0]["id"], "task", "{second}");
-    assert!(second.get("error").is_none(), "{second}");
+    let metadata = std::fs::metadata(&path).unwrap();
+    let before = crate::file_stamp::stamp(&metadata);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("update tasks set title='U' where task_id='task';")
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    assert_eq!(
+        crate::file_stamp::stamp(&std::fs::metadata(&path).unwrap()),
+        before
+    );
+    let cached = list(&observer);
+    assert_eq!(cached["result"][0]["title"], "T", "{cached}");
+    let event = serde_json::from_value(json!({
+        "kind":"session.updated", "harness":"zcode", "sessionId":"task"
+    }))
+    .unwrap();
+    note_event(&observer.tasks, &observer.native, &event);
+    let refreshed = list(&observer);
+    assert_eq!(refreshed["result"][0]["title"], "U", "{refreshed}");
+}
+
+#[test]
+fn task_selection_and_session_projection_use_only_observed_facts() {
+    let first = TaskFact {
+        id: "a".into(),
+        workspace_path: "/index/".into(),
+        title: "first".into(),
+        status: "completed".into(),
+        updated_at: 20,
+        model: None,
+    };
+    let mut duplicate = first.clone();
+    duplicate.title = "duplicate".into();
+    let mut other = first.clone();
+    other.id = "b".into();
+    let tasks = [first, duplicate, other];
+    let all = select_tasks(&tasks, None);
+    assert_eq!(
+        all.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let selected = select_tasks(&tasks, Some("a"));
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].title, "first");
+    for (directory, expected) in [
+        (None, "/index"),
+        (Some(""), "/index"),
+        (Some("/native/"), "/native"),
+    ] {
+        let row = project_session(
+            selected[0],
+            NativeFact {
+                directory: directory.map(str::to_owned),
+                updated: 40,
+                ..NativeFact::default()
+            },
+            "node",
+            None,
+            100,
+            300,
+        )
+        .unwrap();
+        assert_eq!(row.cwd, expected);
+    }
+    assert!(
+        project_session(
+            selected[0],
+            NativeFact {
+                directory: Some("relative".into()),
+                ..NativeFact::default()
+            },
+            "node",
+            None,
+            100,
+            300
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn memo_keys_scope_tasks_and_native_tail_modes() {
+    let db = Path::new("/db");
+    assert_eq!(tasks_key(db), "tasks:/db");
+    assert_eq!(native_key(db, "a", true), "native:/db:a:1");
+    assert_eq!(native_key(db, "a", false), "native:/db:a:0");
+    assert_ne!(native_key(db, "b", true), native_key(db, "a", true));
 }
