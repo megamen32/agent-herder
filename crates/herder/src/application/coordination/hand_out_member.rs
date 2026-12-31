@@ -27,6 +27,7 @@ pub struct Seen {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<&'static str>,
     pub held: usize,
+    pub limit: usize,
 }
 
 /// Pure: the free member with the fewest items, the first of the place on a tie.
@@ -36,7 +37,7 @@ pub fn pick(seen: &[Seen]) -> Option<&Seen> {
 
 /// Pure: how many further items the free members take.
 pub fn room(seen: &[Seen]) -> usize {
-    seen.iter().filter(|seen| seen.why.is_none()).map(|seen| EACH.saturating_sub(seen.held)).sum()
+    seen.iter().filter(|seen| seen.why.is_none()).map(|seen| seen.limit.saturating_sub(seen.held)).sum()
 }
 
 /// Items a member holds at once: the Dots work several threads beside each other.
@@ -52,7 +53,9 @@ const COPIED: &str = "known-elsewhere";
 /// `rooms` the answers of `session_messages` read for the members, where a
 /// missing or unreadable one holds nothing back.
 pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<String, Value>, now_ms: i64) -> Vec<Seen> {
+    let health = super::hand_out_member_health::history(channels);
     members.iter().map(|id| {
+        let limit = if health.get(id.as_str()).is_some_and(|health| health.limited()) { 1 } else { EACH };
         // Where it joined itself, before a topic that only copied its session.
         let bound_in = |copied: bool| channels.iter().find_map(|(topic, channel)| {
             let member = channel.members.get(id).filter(|m| (m.via.as_deref() == Some(COPIED)) == copied)?;
@@ -71,15 +74,25 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
             }
         }).count()).sum::<usize>();
         let taken = rooms.get(id).is_some_and(|page| take::taken(page, now_ms.max(0) as u64));
-        let why = match (&bound, held >= EACH, taken) {
+        let why = match (&bound, held >= limit, taken) {
             (None, _, _) => Some(ASLEEP),
             (_, true, _) => Some(BUSY),
             (_, _, true) => Some(TAKEN),
             _ => None,
         };
         let (topic, session) = bound.unzip();
-        Seen { id: id.clone(), topic, session, why, held }
+        Seen { id: id.clone(), topic, session, why, held, limit }
     }).collect()
+}
+
+/// A stale chooser must not move an item from a different holder. A retry
+/// of the same transfer may see the offer already written.
+pub(super) fn can_offer(task: Option<&Task>, from: &str, member: &str) -> bool {
+    task.is_some_and(|task| match (task.goal.state, task.assignee.as_deref()) {
+        (GoalState::Active, Some(holder)) => holder == from,
+        (GoalState::Open, Some(holder)) => holder == member,
+        _ => false,
+    })
 }
 
 /// The one letter: the request first, how to answer right after it, then
@@ -106,6 +119,8 @@ pub enum Step {
     /// Take the item back and go on with the next place. `late` is the short
     /// letter that tells the member the item went on.
     Back { note: String, late: String },
+    /// No worker started: fall through without using a run.
+    Miss { note: String, late: String },
     /// The member says it is done; the checks decide as for every worker.
     Done {
         note: String,
@@ -133,6 +148,17 @@ fn pr(text: &str) -> Option<String> {
     (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(url)
 }
 
+fn answered(letters: &Channel, given: &Given<'_>) -> Option<i64> {
+    let replies = letters.posts.iter().filter(|post| post.from == given.member && given.letter_seq.is_some() && post.reply_to == given.letter_seq);
+    replies.filter_map(|post| super::channel::parse_due(post.at.as_deref()?)).max()
+}
+
+/// Acceptance is visible before a result: this is when normal capacity returns.
+pub(super) fn accepted(task: Option<&Task>, letters: &Channel, given: &Given<'_>) -> bool {
+    task.is_some_and(|task| task.assignee.as_deref() == Some(given.member)
+        && (task.goal.state != GoalState::Open || answered(letters, given).is_some()))
+}
+
 /// Pure: what the item and the member's answers to the letter say now.
 /// `active` or any answer to the letter counts as taken.
 pub fn step(task: Option<&Task>, letters: &Channel, given: &Given<'_>, now_ms: i64) -> Step {
@@ -141,14 +167,15 @@ pub fn step(task: Option<&Task>, letters: &Channel, given: &Given<'_>, now_ms: i
     let said = task.goal.note.clone().unwrap_or_default();
     let late = format!("The item {} went on to another worker; you need not answer it.", task.id);
     let back = |note: String| Step::Back { note, late: late.clone() };
-    let replies = letters.posts.iter().filter(|post| post.from == member && given.letter_seq.is_some() && post.reply_to == given.letter_seq);
-    let answered = replies.filter_map(|post| super::channel::parse_due(post.at.as_deref()?)).max();
+    let answered = answered(letters, given);
     match task.goal.state {
         GoalState::Done => Step::Done { pr: pr(&said), note: said },
         GoalState::Blocked | GoalState::Cancelled => back(format!("{member} could not do it: {said}")),
         GoalState::Open if answered.is_none() => {
             let minutes = given.take_ms / 60_000;
-            if now_ms - given.given_ms >= given.take_ms { back(format!("{member} did not take it within {minutes} minutes.")) } else { Step::Wait }
+            if now_ms - given.given_ms >= given.take_ms {
+                Step::Miss { note: format!("{member} did not take it within {minutes} minutes."), late: late.clone() }
+            } else { Step::Wait }
         }
         GoalState::Open | GoalState::Active => {
             let last = (now_ms - quiet_for(task, now_ms)).max(answered.unwrap_or(i64::MIN)).max(given.given_ms);

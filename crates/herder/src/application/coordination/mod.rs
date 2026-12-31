@@ -19,6 +19,7 @@ mod goal_tree;
 mod goal_brief;
 pub mod hand_out;
 pub mod hand_out_member;
+mod hand_out_member_health;
 pub mod harness_lists;
 #[cfg(unix)]
 pub mod handover;

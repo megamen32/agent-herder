@@ -90,6 +90,8 @@ struct SetArgs {
     #[serde(default, deserialize_with = "yes_or_no")]
     follow: Option<bool>,
     answer: Option<hand_out::Answer>,
+    /// Internal hand-out transfer: admit the named member only if it still has room.
+    offer_from: Option<String>,
 }
 
 #[cfg(unix)]
@@ -353,12 +355,18 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harness
 pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
     jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
     let io = |_| "coordination_unavailable";
+    let key = |id: &str| id.trim().to_lowercase();
     match name {
         "goal_set" => {
             let args: SetArgs = refusal::arguments(args)?;
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?
                 .ok_or("topic_or_cwd_required")?;
             let path = store.topic_path(&topic).ok_or("invalid_topic")?;
+            if args.offer_from.as_deref().is_some_and(|from| !hand_out::is_hands(from)
+                || args.id.is_none() || args.assignee.as_deref() != Some(args.me.as_str())
+                || args.state != Some(GoalState::Open) || args.answer.is_some()) {
+                return Err("invalid_member_offer".into());
+            }
             // An id, or a state nobody's own goal has, means a shared item.
             let shared = args.id.is_some() || args.follow.is_some() || args.state == Some(GoalState::Open);
             let own_session = args.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(canonical);
@@ -429,8 +437,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let fitting = if hand_out::is_hands(&me) {
                     lessons::fitting(&topic, lessons::read(&topic), &lessons::read(lessons::COMMON))
                 } else { vec![] };
-                let (task, plan, decided) = store
-                    .transact(&path, |channel| {
+                let returning = line.goal.state == Some(GoalState::Active)
+                    && line.assignee.as_deref() == Some(me.as_str()) && hand_out::is_hands(&me);
+                let write = || store.transact(&path, |channel| {
+                        if let Some(from) = args.offer_from.as_deref()
+                            && !hand_out_member::can_offer(channel.tasks.get(&key(&line.id)), from, &me) {
+                            return Outcome { result: Err("member_offer_changed"), line: None };
+                        }
                         let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
                         let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
@@ -444,8 +457,28 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                                 result: Err(code),
                             },
                         }
-                    })
-                    .map_err(io)??;
+                    }).map_err(io)?;
+                let saved = if args.offer_from.is_some() {
+                    store.with_member_offers(|| {
+                        let channels = store.read_topics().map_err(io)?;
+                        let task = channels.iter().find(|(name, _)| name == &topic)
+                            .and_then(|(_, channel)| channel.tasks.get(&key(&line.id)));
+                        let repeated = task.is_some_and(|task| task.assignee.as_deref() == Some(me.as_str()));
+                        let free = repeated || hand_out_member::pick(&hand_out_member::seen(
+                            std::slice::from_ref(&me), &channels, &Default::default(), ctx.now_ms,
+                        )).is_some();
+                        if free { write() } else { Err("member_offer_full") }
+                    }).map_err(io)?
+                } else if returning {
+                    // A miss receipt is written before the hand-back. Either the
+                    // admission sees the old hold, or it sees the updated health.
+                    store.with_member_offers(write).map_err(io)?
+                } else { write() };
+                let (task, plan, decided) = match saved {
+                    Err("member_offer_full") => return Ok(json!({"offered": false})),
+                    Err("member_offer_changed") => return Ok(json!({"offered": false, "gone": true})),
+                    other => other?,
+                };
                 let unbound = |channel: Channel| channel.members.get(&me).is_none_or(|member| member.session.is_none());
                 if waits && store.read(&path).is_ok_and(unbound) {
                     // News is worth nothing to a session that herder cannot
@@ -501,21 +534,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 Some(topic) => vec![topic.clone()],
                 None => store.topics().map_err(io)?,
             };
-            let key = |id: &str| id.trim().to_lowercase();
             if args.results {
                 let jobs = jobs.ok_or("coordination_unavailable")?;
                 return Ok(json!({"results": super::model_results_read::read(store, jobs)}));
             }
-            let all = || -> Result<Vec<_>, &'static str> {
-                let mut channels = Vec::new();
-                for topic in store.topics().map_err(io)? {
-                    let Some(path) = store.topic_path(&topic) else { continue };
-                    if let Ok(channel) = store.read(&path) { channels.push((topic, channel)); }
-                }
-                Ok(channels)
-            };
             if let Some(hand) = args.hand {
-                let channels = all()?;
+                let channels = store.read_topics().map_err(io)?;
                 let seen = hand_out_member::seen(&hand.members, &channels, &hand.rooms, ctx.now_ms);
                 let task = channels.iter().find(|(topic, _)| *topic == hand.topic).and_then(|(_, channel)| channel.tasks.get(&key(&hand.id)));
                 let pick = hand_out_member::pick(&seen);
@@ -528,7 +552,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let given = hand_out_member::Given { member: &watch.member, given_ms: watch.given_ms, letter_seq: watch.letter_seq,
                     reminded: watch.reminded,
                     take_ms: watch.take_ms.unwrap_or(hand_out_member::TAKE_MS), quiet_ms: watch.quiet_ms.unwrap_or(hand_out_member::QUIET_MS) };
-                return Ok(json!({"watch": hand_out_member::step(channel.tasks.get(&key(&watch.id)), &letters, &given, ctx.now_ms)}));
+                let task = channel.tasks.get(&key(&watch.id));
+                return Ok(json!({
+                    "watch": hand_out_member::step(task, &letters, &given, ctx.now_ms),
+                    "taken": hand_out_member::accepted(task, &letters, &given),
+                }));
             }
             let (models, _) = worker_models::file::read(store);
             let (models, limits) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {
@@ -541,13 +569,15 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
                 let members: std::collections::BTreeSet<String> = models.places.values().flat_map(|place| place.members.clone()).collect();
+                // A quiet member or a refused sign-in is reported to its coordinator once.
+                let mut letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
+                    .iter().filter_map(hand_out::refusal_letter).collect();
                 if !members.is_empty() {
                     let members: Vec<String> = members.into_iter().collect();
-                    slots.free_members(hand_out_member::room(&hand_out_member::seen(&members, &all()?, &Default::default(), ctx.now_ms)));
+                    let channels = store.read_topics().map_err(io)?;
+                    slots.free_members(hand_out_member::room(&hand_out_member::seen(&members, &channels, &Default::default(), ctx.now_ms)));
+                    letters.extend(super::hand_out_member_health::notices(&members, &channels));
                 }
-                // A place that refused the sign-in is passed over; its coordinator hears it once.
-                let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
-                    .iter().filter_map(hand_out::refusal_letter).collect();
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
                 let mut held = Vec::new();
