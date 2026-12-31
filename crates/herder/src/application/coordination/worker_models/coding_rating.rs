@@ -48,15 +48,7 @@ pub(super) fn valid_score(score: f64) -> bool {
 /// namespaces in the application layer. The source list is the authority for
 /// harmless punctuation differences in an API model ID.
 fn model_key(resolved: &str) -> String {
-    let lower = resolved.to_ascii_lowercase();
-    let id = lower.rsplit_once('/').map_or(lower.as_str(), |(_, id)| id);
-    source::MODELS
-        .iter()
-        .find_map(|(_, key)| {
-            let canonical = key.rsplit_once('/').map_or(*key, |(_, id)| id);
-            (canonical == id || canonical.replace('.', "-") == id).then(|| (*key).to_owned())
-        })
-        .unwrap_or(lower)
+    source::model_key(resolved).unwrap_or_else(|| resolved.to_ascii_lowercase())
 }
 
 /// The effective numbers used by the page and available to hand-out policy.
