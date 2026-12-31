@@ -56,5 +56,8 @@ it("shows weekly token estimates on one scale, not a five-hour quota", () => {
   for (const text of ["GPT-6.2 Sol", "GPT-6.3 Astra", "Claude Opus 5.6", "80 млн", "40 млн", "20 млн", "0 токенов", "Нет оценки", "не учитывает окно 5 ч"]) expect(html).toContain(text);
   expect(html.match(/class="limit-left-fill" style="width:[^"]+"/g)).toEqual([100, 50, 25, 0].map(width => `class="limit-left-fill" style="width:${width}%"`));
   expect(html).toContain('aria-label="GPT-6.2 Sol: примерно 80');
-  expect(html.match(/≈ \d+ дел/g)).toEqual(["≈ 25 дел"]);
+  const labels = [...html.matchAll(/class="limit-left-label"><span>([^<]+)<\/span><b>([^<]+)<\/b>/g)];
+  expect(labels.map(([, model, label]) => [model, label.split(" · ")[1] ?? null])).toEqual([
+    ["GPT-6.2 Sol", "≈ 25 дел"], ["GPT-6.3 Astra", null], ["Claude Opus 5.6", null], ["Claude Sonnet 5.6", null],
+  ]);
 });
