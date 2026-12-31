@@ -144,7 +144,7 @@ pub(crate) fn waiting_for(job: &JobRecord) -> Value {
                 let question = &dispatch["question"];
                 question["state"]
                     .as_str()
-                    .filter(|state| matches!(*state, "leader" | "human"))?;
+                    .filter(|state| matches!(*state, "coordinator" | "leader" | "human"))?;
                 Some(json!({
                     "waiting_for": question["state"],
                     "question_id": question["id"],
