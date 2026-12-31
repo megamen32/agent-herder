@@ -90,6 +90,7 @@ pub fn rows(
             target: server.target,
             source: Some(source.clone().into_owned()),
             description: None,
+                project: None,
             }
         }));
     }
@@ -124,6 +125,7 @@ pub fn rows(
                 target: None,
                 source: Some(path.to_string_lossy().into_owned()),
                 description: description(text),
+                project: None,
             });
         }
     }
@@ -175,6 +177,7 @@ pub fn server_step(
         (ExtensionAction::Remove, _) => Edit::Remove,
         (ExtensionAction::Enable, _) => Edit::Enabled(true),
         (ExtensionAction::Disable, _) => Edit::Enabled(false),
+        (ExtensionAction::ProjectOnly, _) => return Err("action_unsupported"),
     };
     let next = match harness {
         Harness::Codex => codex_toml::edit(text.unwrap_or_default(), &change.name, edit),
