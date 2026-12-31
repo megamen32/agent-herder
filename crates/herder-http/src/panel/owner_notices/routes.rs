@@ -41,6 +41,7 @@ async fn read(State(state): State<Notified>) -> Result<Json<Value>, Error> {
         list.iter()
             .map(|n| {
                 let mut v = json!(n);
+                v["sessionLink"] = json!(views::notice_session_link(&n.session));
                 if let Some((host, harness, id)) = views::session_target(&n.session) {
                     v["target"] = json!({"hostId":host,"harness":harness,"sessionId":id});
                 }

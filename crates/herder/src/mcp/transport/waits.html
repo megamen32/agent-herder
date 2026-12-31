@@ -46,7 +46,7 @@ function waitItems(tasks, going, lost, now) {
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
     const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
     const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
-    return { key, id: t.id, topic: t.topic, title: titleOf(t) || "Дело без названия", detail: itemLabel(t).detail, filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
+    return { key, id: t.id, topic: t.topic, title: titleOf(t) || "Дело без названия", detail: itemLabel(t).detail, filterKind: stateKind(kindOf(statusOf(t))), session: t.assigneeLink, who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : assigneeName(t), note: firstLine(t.note),
       kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
       said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
       still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
@@ -174,7 +174,7 @@ function placeWaits(boxes, high, width, across, gap = 12) {
 /* pure:end */
 /* Сохраняем выбор при обновлении доски, но не переносим его в другую доску. */
 const waitSelection = new WeakMap();
-function drawWaits(box, map, { el, mark, opened, phone, answer, settings }) {
+function drawWaits(box, map, { el, mark, opened, appendSession, phone, answer, settings }) {
   const width = phone ? 158 : 216, gap = 30;
   const line = (i, also) => {
     const row = el("span", "line"), words = el("span", "", i.title);
@@ -196,6 +196,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer, settings }) {
       } else part.append(el("p", "", i.title));
     }
     [i.topic && [i.topic, i.who && (i.kind === "active" ? "делает " : "за ") + i.who].filter(Boolean).join(" · "), i.question, i.until && "Пока не: " + i.until, i.note, i.detail].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    appendSession?.(part, i.session);
     if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
     return part;
   };

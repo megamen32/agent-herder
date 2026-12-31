@@ -2,15 +2,7 @@
 //! letters do, answered with the address the panel opens: machine, harness, native id.
 use super::*;
 
-/// The reference inside a link: a harness-style prefix may repeat the word `session`.
-fn canonical(raw: &str) -> Option<String> {
-    let mut id = raw;
-    while let Some(rest) = id.strip_prefix("session:") {
-        id = rest;
-    }
-    let plain = !id.is_empty() && id.len() <= 512 && !id.contains(|c: char| c == ':' || c.is_control());
-    (plain && raw.len() > id.len()).then(|| format!("session:{id}"))
-}
+use herder::session_link::opaque_reference as canonical;
 
 /// The one row of an owner's list that carries this reference.
 fn address(page: &Value, reference: &str, harness: &str, host: &str) -> Option<Value> {

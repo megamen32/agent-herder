@@ -1,6 +1,7 @@
 <script>
 /* pure:start — данные на входе, вид на выходе; без сети, часов и DOM */
 const HANDS = "herder-hands-";
+const assigneeName = t => t.assigneeLink ? "" : (t.assigneeDisplayName ?? t.assignee ?? "");
 const STEPS = ["Взято", "Пишет код", "Проверки", "Готово"];
 const arr = x => Array.isArray(x) ? x : [];
 const firstLine = text => {
@@ -112,7 +113,7 @@ function view(tasks, waiting, running, failed, now, project) {
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
   const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id)), byKey = keyed(all);
   const serves = t => { const up = arr(t.path).at(-1); return up ? titleOf(byKey.get(keyOf(t.topic, up))) || up : ""; };
-  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), kind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
+  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), session: t.assigneeLink, kind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
   const out = { asks: [], answered: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
     const active = statusOf(t) === "в работе";
@@ -133,21 +134,21 @@ function view(tasks, waiting, running, failed, now, project) {
     if (t.state === "active" && !hasHolder(t) && !t.needsOwner) {
       out.rest.push({ ...row(t), why: "исполнителя нет" });
     } else if (!dealt && t.state !== "blocked") {
-      const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
+      const who = assigneeName(t), why = !who ? (t.assigneeLink ? "" : "исполнителя нет") : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
       if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
     } else if (active && !t.needsOwner) {
       const ask = held && asks.get(t.topic + "/" + t.id);
       const fresh = now - Date.parse(t.at) < 5 * 60000;
       const [step, said, warn] = !held ? [null, "", false] : ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
         : following ? [2, "", false] : fresh ? [0, "", false] : [2, "запуск не найден, похоже, оборвался", true];
-      out.work.push({ ...row(t), who: [held ? "herder" : t.assignee, t.session_id].filter(Boolean).join(" · "), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
+      out.work.push({ ...row(t), who: [held ? "herder" : assigneeName(t), t.assigneeLink ? "" : t.session_id].filter(Boolean).join(" · "), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
     } else if (t.needsOwner && t.question?.text) out.asks.push({ ...row(t), question: t.question.text, options: arr(t.question.options) });
     else if (t.needsOwner) out.stuck.push({ ...row(t), why: "разбирает координатор проекта" });
     else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
     else if (t.state === "open") {
       const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
       const why = t.standing === "later" ? "отложено" : before.length ? "после: " + before.join(", ")
-        : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assignee || "исполнителя"));
+        : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assigneeLink ? "сессию" : assigneeName(t) || "исполнителя"));
       out.queue.push({ ...row(t), why });
     }
   }
@@ -266,7 +267,7 @@ function plan(tasks, project) {
   const node = t => {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
-    return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: Math.min(rankOf(status), ...kids.map(k => k.rank)), branch: !!(t.level || t.need || kids.length),
+    return { key, id: t.id, topic: t.topic, session: t.assigneeLink, title: titleOf(t), status, rank: Math.min(rankOf(status), ...kids.map(k => k.rank)), branch: !!(t.level || t.need || kids.length),
       limb: isLimb(t), detail: itemLabel(t).detail, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);

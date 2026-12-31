@@ -252,7 +252,10 @@ pub(super) fn listing(rows: &[Value]) -> Nodes {
             continue;
         };
         let node = nodes.entry(id.into()).or_default();
-        node.title = row["title"].as_str().unwrap_or(id).to_owned();
+        node.link = crate::session_link::inventory_link(row);
+        node.title = row["title"].as_str().filter(|title| *title != id
+            && node.link.as_ref().is_none_or(|link| *title != link.label))
+            .unwrap_or("Без названия").to_owned();
         if let Some(parent) = row["parent"]
             .as_str()
             .or(row["parentSession"]["nativeSessionId"].as_str())

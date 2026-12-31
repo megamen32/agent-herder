@@ -60,11 +60,15 @@ self.addEventListener('push', event => {
     })());
     return;
   }
-  let navigate = null;
-  try {
-    const candidate = new URL(message.notification?.navigate, self.location.origin);
-    if (candidate.origin === self.location.origin) navigate = candidate.href;
-  } catch { /* Keep the ordinary inbox fallback. */ }
+  const sameOrigin = value => {
+    if (typeof value !== 'string') return null;
+    try {
+      const candidate = new URL(value, self.location.origin);
+      return candidate.origin === self.location.origin ? candidate.href : null;
+    } catch { return null; }
+  };
+  const navigate = sameOrigin(message.notification?.navigate);
+  const fallback = sameOrigin(message.notification?.questionFallback);
   const standard = message.web_push === 8030 && message.notification;
   const actions = Array.isArray(message.notification?.actions) &&
     message.notification.actions.length <= (self.Notification?.maxActions ?? 0)
@@ -77,7 +81,7 @@ self.addEventListener('push', event => {
     body: when ? `${body} · ${when.label}` : body,
     icon: '/assets/herder-icon-192.png',
     tag: id ? 'herder-question-' + id : 'herder-question',
-    data: { id, url: navigate, reply: actions.length ? message.reply : undefined, ...(message.kind === 'finished' ? {kind: 'finished'} : {}) },
+    data: { id, url: navigate, ...(fallback ? {fallback} : {}), reply: actions.length ? message.reply : undefined, ...(message.kind === 'finished' ? {kind: 'finished'} : {}) },
     ...(when ? {timestamp: when.timestamp} : {}),
     ...(actions.length ? {actions} : {}),
     ...(message.kind === 'question' && !/Android|iPhone|iPad|iPod/.test(self.navigator?.userAgent ?? '') ? {requireInteraction: true} : {}),
@@ -91,11 +95,12 @@ self.addEventListener('notificationclick', event => {
     event.waitUntil(self.clients.openWindow(target));
     return;
   }
-  const url = new URL(event.notification.data?.url || '/questions', self.location.origin);
-  url.pathname = '/questions';
-  url.searchParams.delete('page');
-  const finished = event.notification.data?.kind === 'finished';
-  const id = finished ? null : questionId(event.notification.data?.id);
+  const data = event.notification.data;
+  const url = new URL((event.action ? data?.fallback || data?.url : data?.url) || '/questions', self.location.origin);
+  const sessionTap = !event.action && url.hash.startsWith('#/session/');
+  const finished = data?.kind === 'finished';
+  if (!sessionTap) { url.pathname = '/questions'; url.searchParams.delete('page'); }
+  const id = finished || sessionTap ? null : questionId(data?.id);
   if (id) url.searchParams.set('question', id);
   event.waitUntil((async () => {
     const answer = event.action ? buttonReply(id, event.notification.data?.reply, event.action) : null;

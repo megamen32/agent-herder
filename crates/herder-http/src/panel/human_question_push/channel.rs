@@ -52,7 +52,7 @@ fn rfc3339(at: i64) -> Value {
 /// comes as `asked_at`.
 pub(super) fn notice_payload(n: &Notice, details: bool) -> Value {
     let id = push_id(&n.id);
-    let (title, body) = if details {
+    let (mut title, body) = if details {
         let title = match &n.project {
             Some(p) if !p.is_empty() => format!("{} · {p}", n.title),
             _ => n.title.clone(),
@@ -69,14 +69,24 @@ pub(super) fn notice_payload(n: &Notice, details: bool) -> Value {
         Kind::Finished => "finished",
         Kind::Question => "question",
     };
-    json!({"web_push":8030,"kind":kind,"id":id,"asked_at":rfc3339(n.at),
-        "notification":{"title":title,"body":body,"navigate":n.address}})
+    let session = details.then(|| super::super::owner_notices::views::notice_session_link(&n.session)).flatten();
+    if let Some(link) = &session {
+        title = if n.title == link.label || link.label.split_once('/').is_some_and(|(_, id)| n.title == id) {
+            link.label.clone()
+        } else {
+            format!("{} · {title}", link.label)
+        };
+    }
+    let navigate = session.as_ref().map_or(n.address.as_str(), |link| link.url.as_str());
+    json!({"web_push":8030,"kind":kind,"id":id,"asked_at":rfc3339(n.at),"sessionLink":session,
+        "notification":{"title":title,"body":body,"navigate":navigate,"questionFallback":n.address}})
 }
 
 /// A question rings with the inbox's own message (its buttons); an unknown
 /// session's question carries the mark.
 pub(super) fn question_payload(n: &Notice, inbox: Option<&Value>, details: bool) -> Value {
-    let mut payload = inbox.cloned().unwrap_or_else(|| notice_payload(n, details));
+    // Without an inbox row we cannot tell whether its content is safe on the lock screen.
+    let mut payload = inbox.cloned().unwrap_or_else(|| notice_payload(n, false));
     if details && n.text.starts_with(UNKNOWN_MARK) {
         let body = payload["notification"]["body"].as_str().unwrap_or("").to_owned();
         if !body.starts_with(UNKNOWN_MARK) {
@@ -208,6 +218,17 @@ mod tests {
         assert_eq!(close, json!({"kind":"close","id":"codex:abc"}));
         assert!(close.get("web_push").is_none());
         assert_eq!(close_payload(&finished.id)["id"], p["id"], "a close finds the ring by the same id");
+    }
+
+    #[test]
+    fn phone_details_link_the_session_without_exposing_it_in_private_mode() {
+        let mut done = notice("finished:one", Kind::Finished, "Работа готова");
+        done.session = crate::panel::owner_notices::views::session_token("host", "codex", "thread");
+        done.title = "thread".to_owned();
+        let detailed = notice_payload(&done, true);
+        assert_eq!(detailed["notification"]["title"], "codex/thread");
+        assert_eq!(detailed["notification"]["navigate"], "/#/session/codex%3Athread?hostId=host");
+        assert!(notice_payload(&done, false)["sessionLink"].is_null());
     }
 
     #[test]

@@ -152,6 +152,17 @@ describe("the held-session row is read from the scoped filtered list", () => {
       .toEqual({ sessions: [], complete: false });
   });
 
+  it("uses a readable link or session id when a held session has no title", () => {
+    const held = { complete: true, sessions: [
+      { id: "native-a", harness: "codex", link: { label: "codex/native-a", url: "/#/session/codex%3Anative-a" } },
+      { id: "native-b", harness: "codex" },
+    ] };
+    const text = sessionStopText(held, false);
+    expect(text).toContain("codex/native-a");
+    expect(text).toContain("native-b");
+    expect(text).not.toContain("( и ещё");
+  });
+
   it("distinguishes confirmed empty from partial known holds and malformed coverage", async () => {
     const row = { id: "held-a", harness: "codex", title: "Fixture", meta: { humanStopHeld: true } };
     const read = (body: unknown) => loadHeldSessions(vi.fn(async () => jsonResponse(body)) as typeof globalThis.fetch);

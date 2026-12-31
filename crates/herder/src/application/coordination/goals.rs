@@ -691,8 +691,18 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    let summary = task_json(&channel, topic, task, ctx.now_ms);
-                    if task.goal.state.open() { item_inspector::with_models(&folders, summary, &models, topic, task, &slots) } else { summary }
+                    let mut row = task_json(&channel, topic, task, ctx.now_ms);
+                    let link = |name| crate::session_link::named_session_link(&ctx.public_base, name);
+                    if let Some(name) = task.assignee.as_deref() {
+                        let address = channel.members.get(name).and_then(|member| member.session.as_deref()).unwrap_or(name);
+                        if let Some(reference) = crate::session_link::opaque_reference(address) {
+                            row["assigneeSessionRef"] = json!(reference);
+                            row["assigneeDisplayName"] = json!(if name == address { "" } else { name });
+                        } else if let Some(link) = link(address) {
+                            row["assigneeLink"] = json!(link);
+                        }
+                    }
+                    if task.goal.state.open() { item_inspector::with_models(&folders, row, &models, topic, task, &slots) } else { row }
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| {

@@ -1,4 +1,4 @@
-import { sessionUrl } from "./session-list.js";
+import type { SessionLinkData } from "./session-link.js";
 export type WorkflowRunStatus = "queued" | "running" | "waiting" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
 export type WorkflowStepStatus = "pending" | "running" | "waiting" | "completed" | "failed" | "skipped" | "unknown"; export type WorkflowStepKind = "trigger" | "phase" | "agent" | "branch" | "wait" | "retry" | "receipt" | "code";
 export interface WorkflowDefinitionSummary { kind?: string; expires?: number; usedAt?: number; description?: string; name: string; revision: number; updatedAt: string; }
@@ -90,16 +90,15 @@ const automationView = (value: RuntimeAutomation): WorkflowAutomation => ({
   updatedAt: date(value.updated_at_ms), nextRunAt: value.next_fire_at_ms == null ? undefined : date(value.next_fire_at_ms),
   diagnostic: value.diagnostic ?? undefined,
 });
-type RuntimeChild = { session_ref: string; native_session_id?: string; harness?: string; remote?: boolean };
+type RuntimeChild = { session_ref: string; session?: SessionLinkData };
 type RuntimeGraph = { run_id?: string; workflow?: string; status?: WorkflowRunStatus; nodes: RuntimeNode[]; child_sessions?: RuntimeChild[] };
 const runStatuses = new Set<WorkflowRunStatus>(["queued", "running", "waiting", "cancelling", "completed", "failed", "cancelled", "interrupted"]);
 const traceView = (graph?: RuntimeGraph): Pick<WorkflowExecution, "steps" | "childSessions"> => ({
-  steps: (graph?.nodes ?? []).map((node) => ({ id: node.id, kind: operationKind(node.kind), label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: sessionUrl({ harness: node.harness, id: node.native_session_id }) } : undefined) })),
+  steps: (graph?.nodes ?? []).map((node) => ({ id: node.id, kind: operationKind(node.kind), label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session })),
   childSessions: graph?.child_sessions?.map(child => ({
     reference: child.session_ref,
-    label: child.remote === false && child.native_session_id ? child.native_session_id : child.session_ref,
-    url: child.remote === false && child.harness && child.native_session_id
-      ? sessionUrl({ harness: child.harness, id: child.native_session_id }) : undefined,
+    label: child.session?.label ?? "Сессия не определена",
+    url: child.session?.url,
   })),
 });
 const runView = (value: RuntimeRun, graph?: RuntimeGraph, state: RuntimeState[] = []): WorkflowExecution => ({

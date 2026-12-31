@@ -4,7 +4,7 @@ import path from 'node:path';
 const {chromium}=await import(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const root=path.resolve(process.env.BUILD_DIR||'dist/web-static');
 const origin='https://bezharness-unfinished-fixture.test';
-const row={harness:'codex',id:'synthetic-unfinished',title:'Synthetic unfinished',goal:'Synthetic retained task',state:'blocked',cwd:'/fixture',project:'fixture',movedAtMs:1790000000000,remaining:[],openCount:0,doneCount:0};
+const row={harness:'codex',id:'synthetic-unfinished',title:'Synthetic unfinished',goal:'Synthetic retained task',link:{label:'codex/synthetic-unfinished',url:'#/session/codex%3Asynthetic-unfinished'},state:'blocked',cwd:'/fixture',project:'fixture',movedAtMs:1790000000000,remaining:[],openCount:0,doneCount:0};
 const unavailable={harness:'zcode',error:'store_unreadable',lastReadAtMs:null};
 const browser=await chromium.launch({executablePath:process.env.HERDER_FIXTURE_CHROMIUM});
 try {
@@ -30,8 +30,8 @@ try {
       assert.deepEqual(reads,[]);
       await page.getByText('Начатые и брошенные сессии').click();
       await page.getByRole('group',{name:'Харнесс'}).waitFor();
-      if(items.length){await page.getByRole('link',{name:'Synthetic retained task'}).waitFor();await page.getByRole('button',{name:/Codex/}).click();}
-      observed.push({label,absolute:await page.getByText('Незаконченной работы не нашлось.',{exact:true}).count(),qualified:await page.getByText('В прочитанных данных незаконченной работы не нашлось.',{exact:true}).count(),degraded:await page.locator('.unfinished-degraded').count(),row:await page.getByRole('link',{name:'Synthetic retained task'}).count(),reads,writes});
+      if(items.length){await page.getByText('Synthetic retained task',{exact:true}).waitFor();await page.getByRole('link',{name:'codex/synthetic-unfinished'}).waitFor();await page.getByRole('button',{name:/Codex/}).click();}
+      observed.push({label,absolute:await page.getByText('Незаконченной работы не нашлось.',{exact:true}).count(),qualified:await page.getByText('В прочитанных данных незаконченной работы не нашлось.',{exact:true}).count(),degraded:await page.locator('.unfinished-degraded').count(),row:await page.getByRole('link',{name:'codex/synthetic-unfinished'}).count(),reads,writes});
     } finally {await page.close();}
   }
   console.log('unfinished coverage fixture',JSON.stringify(observed));

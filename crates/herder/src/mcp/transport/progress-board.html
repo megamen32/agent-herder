@@ -60,11 +60,19 @@ const bindSettings = (button, item) => {
 const settingsFace = (item, title) => home && item.topic && item.id
   ? bindSettings(el("button", "item-settings-link", title), item)
   : el("b", "", title);
+const appendSession = (node, session) => {
+  if (!session?.label || !/^https?:\/\//.test(session.url)) return;
+  const a = el("a", "session-link", session.label);
+  a.href = session.url; a.target = "_blank"; a.rel = "noopener";
+  a.addEventListener("click", e => { e.preventDefault(); ask("ui/open-link", { url: a.href }).catch(() => {}); });
+  node.append(a);
+};
 const line = (r, right) => {
   const li = el("li"), top = el("div", "top");
   const face = settingsFace(r, r.title || (r.plain ? r.what || "Дело без названия" : r.id || r.name));
   top.append(face, el("span", "dim", r.title && !r.plain ? [right, r.id].filter(Boolean).join(" · ") : right));
   li.append(top);
+  appendSession(li, r.session);
   if (r.detail && !r.plain) { const d = el("details", "item-detail"); d.append(el("summary", "", "Подробнее"), el("p", "what", r.detail)); li.append(d); }
   if (r.serves && !r.plain) li.append(el("p", "dim", "Для: " + r.serves));
   return li;
@@ -117,6 +125,7 @@ const decide = r => {
   const li = el("li");
   if (r.topic && r.id) li.append(settingsFace(r, r.title || r.id), el("p", "dim", r.topic + " · ждёт " + r.age), el("p", "ask", r.question));
   else li.append(el("p", "ask", r.question), el("p", "dim", about(r)));
+  appendSession(li, r.session);
   choices(li, r);
   forms.set(key, li);
   return li;
@@ -128,6 +137,7 @@ const told = r => {
   top.append(el("span", "", r.question), el("b", "", "✓ " + r.answer));
   if (r.known) { const b = el("button", "", open ? "Оставить как есть" : "Изменить"); b.type = "button"; b.addEventListener("click", () => { if (!changing.delete(key)) changing.add(key); forms.delete(key); draw(); }); top.append(b); }
   li.append(top);
+  appendSession(li, r.session);
   if (open) { choices(li, r); forms.set(key, li); }
   return li;
 };
@@ -193,7 +203,7 @@ const knot = (n, cls, onOpen = () => {}) => {
   }
   [!n.context && n.status + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note, n.detail].filter(Boolean)
     .forEach(text => more.append(el("p", "what detail", text)));
-  more.append(sayTo(n)); box.append(more);
+  appendSession(more, n.session); more.append(sayTo(n)); box.append(more);
   if (home && !n.branch) {
     bindSettings(face, n);
     more.hidden = true;
@@ -377,7 +387,7 @@ function drawMap(box, v) {
   const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
   const map = filteredWaitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now()), project, hidden);
   $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
-  const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false), settings: home ? showSettings : null });
+  const place = drawWaits(box, map, { el, mark, opened, appendSession, phone: innerWidth < 760, answer: () => mode(false), settings: home ? showSettings : null });
   const slid = [...$("board").querySelectorAll(".map")].map(x => x.scrollLeft);
   document.querySelector("main").classList.add("wide");
   $("board").replaceChildren(box); place();

@@ -119,3 +119,8 @@
 .composer-create-reason { color:var(--text-2); font-size:var(--text-sm); }
 .sessions-pane .chat-list-hidden { padding:12px 10px; }
 .cwd-suggestions { margin-top:var(--space-1); }
+
+.session-row-actions:has(> .herder-session-link) { display:grid; grid-template-columns:minmax(0,1fr) auto; }
+.session-row-actions > .herder-session-link { grid-row:2; grid-column:1; padding:0 10px 6px; font-size:.8rem; }
+.session-row-actions > .session-pin { grid-row:1; grid-column:2; }
+.herder-session-label { overflow-wrap:anywhere; }

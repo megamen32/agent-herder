@@ -13,7 +13,8 @@ pub(super) async fn control(
     if write != matches!(op, "message" | "stop" | "resume" | "set-target") {
         return Err(invalid("fleet_invalid_control"));
     }
-    let (peer, reference, session) = fleet.session(&q).await?;
+    let (peer, reference, mut session) = fleet.session(&q).await?;
+    session["link"] = json!(herder::session_link::inventory_link(&session));
     let key = input["inputId"].as_str().filter(|k| !k.is_empty());
     match op {
         "transcript" => {

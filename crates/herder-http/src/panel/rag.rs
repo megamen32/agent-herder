@@ -17,7 +17,7 @@ pub(super) async fn search(
     panel
         .call("search_transcripts", json!(input))
         .await
-        .map(Json)
+        .map(|mut result| { attach_links(&mut result); Json(result) })
 }
 
 pub(super) async fn subscribe(
@@ -47,7 +47,8 @@ pub(super) async fn subscribe(
             let t = Instant::now();
             input.mode = mode;
             match panel.call("search_transcripts", json!(input)).await {
-                Ok(result) => {
+                Ok(mut result) => {
+                    attach_links(&mut result);
                     let elapsed = t.elapsed().as_millis();
                     times[format!("{stage}Ms")] = json!(elapsed);
                     let unavailable = result["semantic"] == "unavailable";
@@ -77,4 +78,25 @@ pub(super) async fn subscribe(
         let value = rx.recv().await?;
         Some((Ok(Event::default().data(value.to_string())), rx))
     }))
+}
+
+fn attach_links(result: &mut Value) {
+    use herder::session_link::{SessionRoute, session_link};
+    for row in result["results"].as_array_mut().into_iter().flatten().filter(|row| row.is_object()) {
+        let link = row["harness"].as_str().zip(row["session_id"].as_str()).and_then(|(harness, id)| {
+            session_link("", harness, id, SessionRoute::Native { id, host: row["hostId"].as_str() })
+        });
+        row["link"] = json!(link);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn search_projects_the_hit_as_a_session_link() {
+        let mut result = json!({"results":[{"session_id":"ses_1","harness":"opencode","text":"hit"}]});
+        attach_links(&mut result);
+        assert_eq!(result["results"][0]["link"], json!({"label":"opencode/ses_1","url":"/#/session/opencode%3Ases_1"}));
+    }
 }
