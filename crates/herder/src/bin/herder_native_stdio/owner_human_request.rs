@@ -453,6 +453,10 @@ fn panel_row(instance_ref: &str, host_id: &str, harness: &str, scope: &Scope, re
     });
     if user {
         item["question"] = json!(record.question.question);
+        // Only a plain agent question, not a protected Notice Place request.
+        if !writable && record.question.incident_ref.is_none() {
+            item["reply_in_chat"] = json!(true);
+        }
     }
     if writable {
         let c = &record.question.choices;
@@ -469,6 +473,7 @@ fn kept_row(instance_ref: &str, host_id: &str, harness: &str, scope: &Scope, rec
     let mut item = panel_row(instance_ref, host_id, harness, scope, record);
     item["read_only"] = json!(true);
     item["delivery"] = json!("unconfirmed");
+    item.as_object_mut().map(|o| o.remove("reply_in_chat"));
     item["question"] = json!(format!("{KEPT_UNCONFIRMED}. Вопрос: {}", record.question.question));
     for key in ["options", "multi", "allow_free_text"] { item.as_object_mut().map(|o| o.remove(key)); }
     item
