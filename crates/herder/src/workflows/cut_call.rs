@@ -1,6 +1,6 @@
 //! What becomes of an external call that a stop of herder cut before its answer was saved.
 use crate::mcp::catalog;
-use serde_json::Value;
+use serde_json::{Value, json};
 use workflows_core::journal::{Journal, JournalValue, sequence_journal, stamp_journal, unconfirmed_external_effect};
 use workflows_core::model::PendingCall;
 
@@ -15,6 +15,50 @@ pub(super) enum AfterCut {
     Throw,
     /// Nobody can tell whether it happened: the run ends and says so.
     Stop,
+}
+
+/// What becomes of a `goal_set` with an id that was cut, after the item was read back.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GoalSetAfterCut {
+    /// The item is as it was when the intent was saved: the write did not happen, write it.
+    Repeat,
+    /// The fields of the call are in the item: it was written.
+    Done,
+    /// Somebody else changed the item meanwhile: a second write would undo it, so the call counts as done.
+    NewerChange,
+    /// No snapshot or no item: nobody can tell.
+    Stop,
+}
+
+/// The fields of `goal_set` that an item shows under the same name; the rest (who asks, where) is not state.
+const GOAL_ITEM_FIELDS: [&str; 10] =
+    ["text", "check", "state", "note", "area", "title", "assignee", "due", "until", "after"];
+
+/// Pure: three-way comparison of the arguments of the call, the item saved with the intent and the item now.
+pub(super) fn goal_set_after_cut(args: &Value, before: Option<&Value>, now: Option<&Value>) -> GoalSetAfterCut {
+    let (Some(before), Some(now)) = (before, now) else { return GoalSetAfterCut::Stop };
+    let asked: Vec<_> = GOAL_ITEM_FIELDS.iter().filter_map(|field| Some((*field, args.get(*field).filter(|v| !v.is_null())?))).collect();
+    // An untouched item comes first: the call may change fields that no item shows, so matching fields prove nothing.
+    if before == now {
+        GoalSetAfterCut::Repeat
+    } else if !asked.is_empty() && asked.iter().all(|(field, value)| now.get(*field) == Some(value)) {
+        GoalSetAfterCut::Done
+    } else {
+        GoalSetAfterCut::NewerChange
+    }
+}
+
+/// Pure: the journal after the decision. Repeat only opens the call again; the others settle it with the item read back.
+pub(super) fn settle_goal_set(journal: &mut Journal, call: &PendingCall, decision: &GoalSetAfterCut, now: &Value) {
+    match decision {
+        GoalSetAfterCut::Stop => {}
+        GoalSetAfterCut::Repeat => { journal.remove(&call.key); }
+        GoalSetAfterCut::Done | GoalSetAfterCut::NewerChange => {
+            journal.remove(&call.key);
+            let value = json!({"readBack": true, "item": now});
+            stamp_journal(journal, call, JournalValue::Ok { ok: true, value, rev: 0, issued_rev: 0 });
+        }
+    }
 }
 
 fn filled(args: &Value, field: &str) -> bool {
@@ -114,6 +158,44 @@ mod tests {
             ("mcp", json!({"target":"shell:server-100","tool":"shell_exec","args":{},"onCut":"later"}), AfterCut::Stop),
         ] {
             assert_eq!(after_cut(kind, &args), expected, "{kind} {args}");
+        }
+    }
+
+    #[test]
+    fn goal_set_with_an_id_is_decided_by_reading_the_item_back() {
+        use GoalSetAfterCut::*;
+        let args = json!({"topic":"t","id":"i","me":"m","state":"active","note":"n"});
+        let open = json!({"id":"i","state":"open","note":"old","from":"m"});
+        let written = json!({"id":"i","state":"active","note":"n"});
+        let other = json!({"id":"i","state":"blocked","note":"theirs"});
+        for (args, before, now, expected, why) in [
+            (&args, Some(&open), Some(&written), Done, "the fields are there"),
+            (&args, Some(&open), Some(&open), Repeat, "unchanged since the intent"),
+            (&args, Some(&open), Some(&other), NewerChange, "somebody else changed it"),
+            (&args, None, Some(&open), Stop, "no snapshot: unknown"),
+            (&args, None, Some(&written), Stop, "no snapshot: unknown even if it looks written"),
+            (&args, Some(&open), None, Stop, "no item now"),
+            (&json!({"id":"i","me":"m","parent":"p"}), Some(&open), Some(&open), Repeat, "only a field that is not compared, item unchanged"),
+            (&json!({"id":"i","me":"m","state":"open","gain":"owner"}), Some(&open), Some(&open), Repeat, "a compared field was already so, the other change is still missing"),
+            (&json!({"id":"i","me":"m","parent":"p"}), Some(&open), Some(&other), NewerChange, "only a field that is not compared, item changed"),
+        ] {
+            assert_eq!(goal_set_after_cut(args, before, now), expected, "{why}");
+        }
+    }
+
+    #[test]
+    fn only_a_decision_that_wrote_nothing_opens_the_call_again() {
+        use GoalSetAfterCut::*;
+        let call = PendingCall { key: "k".into(), kind: "herder".into(), args: json!({}), issued_rev: 0 };
+        let item = json!({"state":"active"});
+        let cut = || -> Journal {
+            [("k".to_owned(), JournalValue::Err { ok: false, error: UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 1, issued_rev: 0 })].into()
+        };
+        for (decision, present, settled) in [(Repeat, false, false), (Done, true, true), (NewerChange, true, true), (Stop, true, false)] {
+            let mut journal = cut();
+            settle_goal_set(&mut journal, &call, &decision, &item);
+            assert_eq!(journal.contains_key("k"), present, "{decision:?}");
+            assert_eq!(journal.get("k").is_some_and(JournalValue::is_ok), settled, "{decision:?}");
         }
     }
 
