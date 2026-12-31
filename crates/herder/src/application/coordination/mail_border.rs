@@ -35,8 +35,10 @@ pub struct Facts {
     /// A member of the mail.
     pub member: String,
     pub account: Option<String>,
-    /// The name of the place the member belongs to, as the lists name models.
+    /// The name of the place the member belongs to, as the lists name models, else the model id its harness recorded.
     pub model: Option<String>,
+    /// The service of a member the settings name no account of: a harness of its own, or the provider of its recorded model.
+    pub service: Option<String>,
     /// The session of the member, when it named one.
     pub session: Option<String>,
 }
@@ -57,16 +59,24 @@ pub fn bans(project: &Project) -> bool {
     !project.only_accounts.is_empty() || !project.except_accounts.is_empty() || !project.without.is_empty()
 }
 
-/// What the settings know about a member. Its account is named by its id or
-/// by the harness of its session; its model by the place that lists it.
-pub fn facts(models: &WorkerModels, member: &str, session: Option<&str>) -> Facts {
+/// What the settings and the harness of a member know about it. Its account is
+/// named by its id or by the harness of its session; its model by the place
+/// that lists it. What the settings name not, the model id its harness
+/// recorded for its session says (`session_record`): its start names the
+/// account, its provider a service of its own.
+pub fn facts(models: &WorkerModels, member: &str, session: Option<&str>, record: Option<&str>) -> Facts {
     let harness = session.and_then(|session| session.split_once(':')).map(|(harness, _)| harness);
-    let account = allowed::account(models, member, None)
+    let by_settings = allowed::account(models, member, None)
         .or_else(|| harness.and_then(|harness| allowed::account(models, harness, None)));
+    let (account, service) = by_settings.map_or_else(
+        || record.map(|record| allowed::recorded(models, record)).unwrap_or((None, None)),
+        |account| (Some(account), None),
+    );
     let model = models.places.iter()
         .find(|(_, place)| place.members.iter().any(|known| known == member))
-        .map(|(name, _)| name.clone());
-    Facts { member: member.into(), account, model, session: session.map(str::to_owned) }
+        .map(|(name, _)| name.clone())
+        .or_else(|| record.map(str::to_owned));
+    Facts { member: member.into(), account, model, service, session: session.map(str::to_owned) }
 }
 
 /// The parts of model names a project does not use, as `for_item` reads them.
@@ -92,9 +102,10 @@ pub fn judge(projects: &[(&str, &Project)], facts: &Facts) -> Verdict {
     }
     let mut missing = Vec::new();
     for (_, project) in projects {
-        // A project that bans no account does not need to know one.
+        // A project that bans no account does not need to know one; nor one whose rules name another service than the member's.
+        let names = |service: &str| project.only_accounts.iter().chain(&project.except_accounts).any(|name| allowed::service(name) == service);
         let account = !project.only_accounts.is_empty() || !project.except_accounts.is_empty();
-        if account && facts.account.is_none() && !missing.contains(&"account") {
+        if account && facts.account.is_none() && facts.service.as_deref().is_none_or(names) && !missing.contains(&"account") {
             missing.push("account");
         }
         if !project.without.is_empty() && facts.model.is_none() && !missing.contains(&"model") {
@@ -134,7 +145,7 @@ pub fn audience(topic: &str, projects: &[(&str, &Project)], readers: &[Facts]) -
         _ => (banned + 1, unknown),
     });
     (banned + unknown > 0).then(|| (
-        Facts { member: format!("*{topic}"), account: None, model: None, session: None },
+        Facts { member: format!("*{topic}"), account: None, model: None, service: None, session: None },
         Verdict::Everyone { members: readers.len(), banned, unknown },
     ))
 }
@@ -143,7 +154,7 @@ pub fn audience(topic: &str, projects: &[(&str, &Project)], readers: &[Facts]) -
 /// not tell, and for a letter to everyone how many readers that is. `None`
 /// when the account and the model were known, and banned.
 fn unknown(projects: &[(&str, &Project)], verdict: &Verdict) -> Option<(Vec<&'static str>, Option<usize>)> {
-    let nobody = Facts { member: String::new(), account: None, model: None, session: None };
+    let nobody = Facts { member: String::new(), account: None, model: None, service: None, session: None };
     match verdict {
         Verdict::Unknown(missing) => Some((missing.clone(), None)),
         // One row for a letter to everyone: what the projects need to know, and how many readers lack it.
@@ -206,9 +217,11 @@ fn member(channel: &Channel, to: &str) -> Option<String> {
     holder_of(channel, to).or_else(|| channel.members.contains_key(to).then(|| to.to_owned()))
 }
 
-/// What the settings know about a member of a topic.
+/// What the settings and the harness of a member of a topic know about it.
 fn known(models: &WorkerModels, channel: &Channel, member: &str) -> Facts {
-    facts(models, member, channel.members.get(member).and_then(|member| member.session.as_deref()))
+    let session = channel.members.get(member).and_then(|member| member.session.as_deref());
+    let record = session.and_then(crate::adapters::session_record::read);
+    facts(models, member, session, record.as_deref())
 }
 
 /// The member a name reaches, with what the sender's projects say about it.
@@ -255,7 +268,7 @@ fn named(
     // A name that reaches no member now waits for whoever joins later: it goes out as it is.
     let one = |to: Option<String>, found: Option<(Facts, Verdict)>| match found {
         Some((facts, verdict)) => (to, facts, verdict),
-        None => (to.clone(), Facts { member: to.unwrap_or_default(), account: None, model: None, session: None }, Verdict::Allowed),
+        None => (to.clone(), Facts { member: to.unwrap_or_default(), account: None, model: None, service: None, session: None }, Verdict::Allowed),
     };
     let mut all = Vec::new();
     let mut reached = Vec::new();

@@ -47,8 +47,30 @@ pub(in crate::application::coordination) fn account(models: &WorkerModels, insta
     Some(named.map_or(found.clone(), |alias| format!("{}/{alias}", service(found))))
 }
 
-pub(super) fn service(account: &str) -> &str {
+pub(in crate::application::coordination) fn service(account: &str) -> &str {
     account.split_once('/').map_or(account, |(service, _)| service)
+}
+
+/// What a model id that a harness recorded for a session says about its
+/// account: the same model on every instance a place of `accountPlaces`
+/// names (`instance/...`) gives that account; one place for each of two
+/// accounts gives none, and so does a start the places name. A provider no
+/// place names is a service of its own: the rule of another service, say a
+/// ban on an account, says nothing about it. `(account, service)`.
+pub(in crate::application::coordination) fn recorded(models: &WorkerModels, model: &str) -> (Option<String>, Option<String>) {
+    let places = models.account_places.values().flatten().collect::<Vec<_>>();
+    let instances = places.iter().filter_map(|place| place.split_once('/')).map(|(instance, _)| instance).collect::<Vec<_>>();
+    let mut accounts = instances.iter()
+        .filter_map(|instance| account(models, instance, Some(model)))
+        .collect::<Vec<_>>();
+    accounts.sort();
+    accounts.dedup();
+    if let [one] = accounts.as_slice() {
+        return (Some(one.clone()), None);
+    }
+    let provider = model.split('/').next().unwrap_or(model);
+    let named = places.iter().any(|place| place.split_once('/').map_or(place.as_str(), |(_, start)| start).split('/').next() == Some(provider));
+    (!named).then(|| (None, Some(provider.to_owned()))).unwrap_or((None, None))
 }
 
 /// The names of one service limit only that service: `gpt/pro100` says
@@ -195,6 +217,26 @@ mod tests {
         assert_eq!(found.text(), "account_not_allowed: project video_watching takes only gpt pro100, this session runs on gpt maha");
         assert_eq!(refusal(&set, &["/w/no-maha".into()], "codex", None).unwrap().text(), "account_not_allowed: project no-maha does not take gpt maha, this session runs on gpt maha");
         assert_eq!(crate::error::delivery_refusal_reason(&found.text(), "hello"), Some(found.text()));
+    }
+
+    /// What the model id recorded for a session says: an account by its start on one instance, a
+    /// service of its own where the places name the provider nowhere, nothing where two disagree.
+    #[test]
+    fn a_recorded_model_names_one_account_or_a_service_of_its_own() {
+        let set = models();
+        for (model, account, service) in [
+            ("pool/main/gpt-6", Some("gpt/maha"), None),
+            ("pool/gpt-6", Some("gpt/pro100"), None),
+            ("pool/maha/gpt-6", Some("gpt/maha"), None),
+            ("zai/glm", None, Some("zai")),
+            ("claude-web", None, Some("claude-web")),
+        ] {
+            assert_eq!(recorded(&set, model), (account.map(str::to_owned), service.map(str::to_owned)), "{model}");
+        }
+        let mut two = set.clone();
+        two.account_places.get_mut("gpt/pro100").unwrap().push("x/pool/main".into());
+        assert_eq!(recorded(&two, "pool/main/gpt-6"), (None, None), "two accounts on one start, and the places name that start");
+        assert_eq!(recorded(&two, "zai/glm").1.as_deref(), Some("zai"));
     }
 
     #[test]

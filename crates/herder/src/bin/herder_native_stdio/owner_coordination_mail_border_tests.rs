@@ -6,7 +6,8 @@ use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
 use herder::application::coordination::channel::{GoalState, Task, fold};
 use herder::application::coordination::worker_models;
 
-/// `films` bans the maha account and Claude models; `free` bans nothing.
+/// `films` bans the maha account and Claude models; `free` bans nothing. `stranger` is of a harness
+/// whose sessions herder cannot read.
 fn settings() -> Value {
     json!({
         "accountPlaces": {"gpt/maha": ["astra-maha"], "gpt/pro100": ["astra-pro100"], "claude/own": ["sonnet-own"]},
@@ -32,7 +33,7 @@ fn mail(settings: Value) -> Mail {
     std::fs::create_dir_all(store.root()).unwrap();
     std::fs::write(store.root().join("worker-models.json"), settings.to_string()).unwrap();
     for me in ["astra-pro100", "astra-maha", "sonnet-own", "stranger"] {
-        let session = (me == "stranger").then_some("claude-web:session_1");
+        let session = (me == "stranger").then_some("zcode:sess_1");
         let join = json!({"topic": "films", "me": me, "session": session});
         mailbox::call(&store, "mailbox_join", join, &mailbox::Context::now("test".into()).unwrap()).unwrap();
     }
@@ -133,8 +134,24 @@ fn an_unknown_account_or_model_is_not_sent_and_logged() {
     let log = std::fs::read_to_string(mail.store.root().join("mail-border.jsonl")).unwrap();
     assert_eq!(log.lines().count(), 1, "{log}");
     let line: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
-    assert_eq!((line["member"].as_str(), line["harness"].as_str(), line["session"].as_str()), (Some("stranger"), Some("claude-web"), Some("claude-web:session_1")), "{line}");
+    assert_eq!((line["member"].as_str(), line["harness"].as_str(), line["session"].as_str()), (Some("stranger"), Some("zcode"), Some("zcode:sess_1")), "{line}");
     assert_eq!(line["missing"], json!(["account", "model"]), "{line}");
+}
+
+/// The settings name `web` not; what its harness recorded does. A chat of claude.ai runs Claude, so the
+/// project that bans Claude models does not take it: known and banned, held without a row to repair.
+#[test]
+fn a_member_the_settings_name_not_is_known_by_what_its_harness_recorded() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({"topic": "films", "me": "web", "session": "claude-web:session_1"}));
+    let refused = call(&mail.store, "mailbox_post", letter("web"));
+    assert_eq!((refused["code"].as_str(), refused["refused"][0]["reason"].as_str()), (Some("owner_consent_needed"), Some("project films does not use claude-web")), "{refused}");
+    assert!(posts(&mail.store, "worker").is_empty(), "the letter was written all the same");
+    assert!(journal(&mail.store).is_empty(), "known and banned is nothing to repair");
+    // Where nothing is banned the record is not asked for.
+    let mut from_free = letter("web");
+    from_free["cwd"] = json!("/srv/free/src");
+    assert_ne!(call(&mail.store, "mailbox_post", from_free)["code"], "owner_consent_needed", "a project without bans holds nothing");
 }
 
 #[test]
@@ -296,7 +313,7 @@ fn herders_hand_out_jobs_are_outside_the_border() {
 #[test]
 fn an_open_item_in_a_banned_project_holds_the_members_letters_from_any_folder() {
     let mail = mail(settings());
-    direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "stranger", "session": "claude-web:session_1"}));
+    direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "stranger", "session": "zcode:sess_1"}));
     let filed = direct(&mail.store, "goal_set", json!({"topic": "films", "me": "worker", "state": "open", "text": "cut the trailer", "check": "it is cut"}));
     let mut letter = json!({"topic": "free", "me": "worker", "text": "the list is ready", "to": ["stranger"]});
     let held = call(&mail.store, "mailbox_post", letter.clone());
