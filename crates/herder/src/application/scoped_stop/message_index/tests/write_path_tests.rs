@@ -6,8 +6,7 @@ use crate::store::authority::{self, AuthorityStore};
     /// after it has seen the write arrive and find the store busy.
     fn while_store_is_briefly_held<T>(fixture: &Fixture, write: impl FnOnce() -> T) -> T {
         let db = fixture.root.path().join("state.db");
-        let file = fs::metadata(&db).unwrap();
-        authority::register(&db, (file.dev(), file.ino())).unwrap();
+        fixture.authority.enable_wal().unwrap();
         let arrivals = || {
             let stats = authority::store(&db).stats().unwrap();
             stats.waits + stats.writer_try_busy

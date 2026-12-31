@@ -1,6 +1,8 @@
 //! Connection ownership for registered owner databases. Provisioning and migration
 //! tools which have not started an owner continue to use independent connections.
 use super::Writer;
+#[path = "authority_files.rs"]
+mod files;
 #[path = "authority_usage.rs"]
 mod usage;
 #[path = "authority_wal.rs"]
@@ -75,6 +77,8 @@ impl Role {
 
 #[derive(Default)]
 struct State {
+    files: Option<files::Files>,
+    recovery_warned: bool,
     readers: Lane,
     writer: Lane,
     stats: Stats,
@@ -104,7 +108,10 @@ fn identity(_: &Path) -> Option<Identity> {
 }
 
 struct Pool {
+    path: PathBuf,
     file: Identity,
+    maintenance: Mutex<Option<Connection>>,
+    _claim: std::fs::File,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -115,16 +122,17 @@ pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
         return Err(Error::InvalidPath(path.into()));
     }
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if pools.get(path).is_none_or(|p| p.file != file) {
-        pools.insert(
-            path.into(),
-            Arc::new(Pool {
-                file,
-                state: Default::default(),
-                ready: Condvar::new(),
-            }),
-        );
+    if let Some(pool) = pools.get(path) {
+        return if pool.file == file { Ok(()) } else { Err(Error::InvalidPath(path.into())) };
     }
+    let claim = files::claim(path, true)?;
+    let (connection, pinned) = files::keeper(path, file)?;
+    wal::monitor()?;
+    pools.insert(path.into(), Arc::new(Pool {
+        path: path.into(), file, maintenance: Mutex::new(Some(connection)), _claim: claim,
+        state: Mutex::new(State { files: Some(pinned), ..State::default() }),
+        ready: Condvar::new(),
+    }));
     Ok(())
 }
 
@@ -360,11 +368,21 @@ impl Reservation {
         let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
         remaining()?;
         let read = self.role == Role::Reader;
-        let cached = if let Some(pool) = &self.pool {
-            if identity(path) != Some(pool.file) {
-                return Err(Error::InvalidPath(path.into()));
+        let claim = if self.pool.is_none() && !read {
+            Some(files::claim(path, false)?)
+        } else {
+            if self.pool.is_none() {
+                files::check_recovery_marker(path)?;
             }
+            None
+        };
+        let cached = if let Some(pool) = &self.pool {
             let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            if read {
+                files::check_paths(pool, &state)?;
+            } else {
+                pool.check_files(&mut state, true)?;
+            }
             let db = state.lane(self.role).idle.pop();
             if db.is_some() {
                 state.stats.reuses += 1;
@@ -395,6 +413,9 @@ impl Reservation {
                         OpenFlags::SQLITE_OPEN_READ_WRITE
                     },
                 )?;
+                if self.pool.is_some() || read {
+                    files::no_close_checkpoint(&db)?;
+                }
                 if self.pool.is_some() && !read {
                     observe_transactions(&db);
                     wal::defer(&db);
@@ -417,17 +438,15 @@ impl Reservation {
         remaining()?;
         let db = Writer::configure(db, version)?;
         db.busy_timeout(remaining()?)?;
-        if self
-            .pool
-            .as_ref()
-            .is_some_and(|p| identity(path) != Some(p.file))
-        {
-            return Err(Error::InvalidPath(path.into()));
+        if let Some(pool) = &self.pool {
+            let state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            files::check_paths(pool, &state)?;
         }
         Ok(Writer {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
+                _claim: claim,
             },
         })
     }
@@ -477,12 +496,14 @@ impl Drop for Reservation {
 pub(crate) struct Lease {
     db: Option<Connection>,
     permit: Option<Reservation>,
+    _claim: Option<std::fs::File>,
 }
 impl From<Connection> for Lease {
     fn from(db: Connection) -> Self {
         Self {
             db: Some(db),
             permit: None,
+            _claim: None,
         }
     }
 }
@@ -514,12 +535,11 @@ impl Drop for Lease {
         if std::thread::panicking() || !db.is_autocommit() || super::durability::wait_again(&db).is_err() {
             return;
         }
-        pool.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lane(permit.role)
-            .idle
-            .push(db);
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lane(permit.role).idle.push(db);
+        if permit.role == Role::Writer {
+            let _ = pool.check_files(&mut state, true);
+        }
     }
 }
 

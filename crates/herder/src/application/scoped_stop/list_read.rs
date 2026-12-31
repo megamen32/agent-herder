@@ -24,12 +24,16 @@ impl ScopedAuthority {
         let mode = writer
             .connection()
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0));
-        crate::store::authority::register(&self.db, (file.dev(), file.ino()))
-            .map_err(|_| GateError::Unavailable)?;
         if !mode.is_ok_and(|value| value.eq_ignore_ascii_case("wal")) {
             return Err(GateError::Store);
         }
-        Ok(())
+        // Release the standalone writer's shared claim before registering the
+        // exclusive process owner, while still holding the scoped target gate.
+        drop(writer);
+        crate::store::authority::register(&self.db, (file.dev(), file.ino())).map_err(|error| {
+            crate::application::log_queue::line(format!("authority: {error}"));
+            GateError::Unavailable
+        })
     }
 
     pub(crate) fn list_read(&self) -> Result<ListRead<'_>, GateError> {

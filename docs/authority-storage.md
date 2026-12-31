@@ -22,6 +22,46 @@ clients, take an online backup, run `PRAGMA wal_checkpoint(TRUNCATE)` and verify
 the busy result is zero. Then run `PRAGMA journal_mode=DELETE` and verify `delete`
 on a fresh connection before starting the older binary. Never delete sidecars by hand.
 
+## Detached authority files
+
+The serving process holds an exclusive advisory claim on
+\`state.db.herder-writer.lock\`. Current standalone Herder writers take a shared
+claim before opening SQLite and are refused while the server owns it; a
+read-only open does not take this claim. Leave the lock file in place: the
+kernel releases the claim on process exit. The server keeps an open SQLite
+connection, so a legacy client's ordinary close cannot become the last SQLite
+close. The claim is not a permission boundary for old binaries or arbitrary
+programs with the same filesystem access. Run those on an isolated copy or
+grant them read-only filesystem access; never run two writable releases on the
+same authority.
+
+If the DB, WAL, or SHM identity changes, Herder drains the in-process leases
+and backs up the still-open SQLite connection to a fresh \`authority-rescue-*.db\`
+beside the database. If only the WAL name is missing, it checkpoints the original
+open WAL into the original pinned main inode and reopens normal service. Look
+for one \`authority operation=rescue … status=resumed\` entry. If it cannot safely
+resume, \`state.db.herder-recovery-required\` points to the saved copy and prevents
+a subsequent Herder from silently serving the changed files. Reconcile under
+the normal offline authority procedure, keeping both the rescue and the
+displaced files; move the marker aside only once the reconciled store and its
+authority pin have been verified. A failed backup leaves the original
+connection open for retry.
+
+### 31 December 2026, server-100
+
+The first logged disk I/O checkpoint failure for PID 3916316 was at
+08:48:45 MSK (\`journalctl --user\`); the main file in the rescue had mtime
+08:42:00. The saved WAL came from deleted inode 12810156. The retained journal
+has no matching audit path for that inode or the live \`state.db-wal\` in the
+window. Audit does show a copy of workflow JSON to
+\`~/.cache/herder-audit-old-workflow-reading/authority/\` at 08:47:45–08:47:55;
+the copy of \`state.db\` itself was logged at 08:52:29, after the first error.
+Neither entry records an unlink. The reported 08:59:59 start of 4f6c3653 is
+also too late to explain the first failure. The actor that unlinked the WAL
+remains unconfirmed. The checkpoint code in cad7d1f3e explains why failures
+recurred: it reopened the database by name, independently of the pooled
+writer's already-open WAL.
+
 ## PostgreSQL cutover
 
 Move when multiple hosts must write, or queue timeouts persist after long writer
