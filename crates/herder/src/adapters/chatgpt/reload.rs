@@ -108,6 +108,9 @@ pub(crate) fn boxless_reload_js() -> String {
     format!("(id=>{{{RELOAD_GUARD_JS}\nreturn scheduleGuardedReload(() => location.pathname==='/c/'+id && !document.querySelector('#prompt-textarea,'+draftEditorSelector) && reloadStreamsClear(globalThis.__bezbrowserChatgptNetworkStreams),setTimeout,() => location.reload());}})")
 }
 
+/// Whether the page draws no message of a chat at all (the site refused the chat to it, or it is still loading).
+pub(crate) const EMPTY_JS: &str = "!document.querySelector('main [data-message-id],main [data-message-author-role],main [data-user-message-bubble],main [data-response-body]')";
+
 /// Pure preliminary stream gate. The final page observation is still required before scheduling a reload.
 pub(crate) fn allowed(streams_open: Option<u64>) -> bool {
     streams_open.is_none_or(|open| open == 0)

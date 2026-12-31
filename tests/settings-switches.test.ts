@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { environmentState } from "../src/web-ui/settings/harness-runtime-section.js";
 import { hookSwitchView, hooksOffNote } from "../src/web-ui/hooks-runtime-switch.js";
-import { needsPlace } from "../src/web-ui/settings/worker-models.js";
+import { needsPlace, versionedName } from "../src/web-ui/settings/worker-models.js";
 
 it("says in words whether an environment works", () => {
   expect(environmentState({ hooksEnabled: true })).toEqual({ tone: "ok", word: "Работает", detail: "События приходят" });
@@ -25,4 +25,10 @@ it("offers to say where to run a model that has no place and no note", () => {
   expect(needsPlace(models, "GLM 9")).toBe(true);
   expect(needsPlace(models, "GPT Luna")).toBe(false);
   expect(needsPlace(models, "ChatGPT Instant")).toBe(false);
+});
+
+it("calls a model in the lists with the version that its place runs", () => {
+  const places = { "GPT Sol": { model: "opencodex/gpt-6.2-sol-high" }, "Claude Opus": { model: "opus" }, "Ночная": { model: "opencodex/gpt-6-luna" }, "ChatGPT Dot": { members: ["dot"] } };
+  expect(Object.keys(places).map((name) => versionedName({ places }, name))).toEqual(["GPT-6.2 Sol", "Claude Opus", "Ночная", "ChatGPT Dot"]);
+  expect(versionedName({ places }, "GPT Terra")).toBe("GPT Terra");
 });

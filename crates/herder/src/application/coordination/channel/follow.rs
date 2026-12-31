@@ -27,7 +27,13 @@ fn listens(line: &TaskLine) -> bool {
 
 /// Changes nothing but who follows, so it says nothing of how the work goes.
 pub(super) fn only_follows(line: &TaskLine) -> bool {
+    line.follow.is_some() && line.title.is_none() && no_news(line)
+}
+
+/// Only another name or follower: the item keeps the time of its last movement.
+pub(super) fn no_news(line: &TaskLine) -> bool {
     let bare = TaskLine {
+        title: line.title.clone(),
         cwd: line.cwd.clone(),
         id: line.id.clone(),
         follow: line.follow,
@@ -40,7 +46,7 @@ pub(super) fn only_follows(line: &TaskLine) -> bool {
         },
         ..TaskLine::default()
     };
-    line.follow.is_some() && *line == bare
+    (line.follow.is_some() || line.title.is_some()) && *line == bare
 }
 
 /// What a follower's call means. An open item keeps its words, its state and
@@ -101,7 +107,7 @@ fn happened(before: &Task, after: &Task) -> Option<&'static str> {
         GoalState::Done if was != is => "it is over",
         GoalState::Cancelled if was != is => "it was cancelled, so what you wait for may not have happened",
         _ if is.open() && !was.open() => "it is open again, so the last news no longer holds",
-        GoalState::Blocked if was != is => "it is stuck",
+        GoalState::Blocked => return None, // The blocked-item handoff replaces broadcast news.
         _ if before.goal.note == after.goal.note || after.goal.note.is_none() => return None,
         _ if is.open() => "news, it is not over yet",
         _ => "it stays closed, but the result is told anew",

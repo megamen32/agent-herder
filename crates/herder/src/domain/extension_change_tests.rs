@@ -65,9 +65,9 @@ fn names_stay_inside_their_folder() {
         (Mcp, "a/b", false),
         (Mcp, "a b", false),
     ] {
-        assert_eq!(valid_name(kind, name), valid, "{name:?}");
+        assert_eq!(valid_name(kind, ExtensionAction::Remove, name), valid, "{name:?}");
     }
-    assert!(!valid_name(Mcp, &"a".repeat(65)));
+    assert!(!valid_name(Mcp, ExtensionAction::Remove, &"a".repeat(65)));
 }
 
 #[test]

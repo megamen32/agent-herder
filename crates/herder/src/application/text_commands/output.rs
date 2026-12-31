@@ -5,7 +5,7 @@
 pub const HEAD: &str = "[Output of your block]";
 /// The reminder; it is sent once per round.
 pub const REMINDER: &str =
-    "[Reminder] End your message with one ```run block to go on, or with a line that begins with DONE: and the proof.";
+    "[Reminder] End your message with one ```run block, a WAIT: checks OWNER/REPO#N line to wait, or a DONE: line with the proof.";
 /// About how long a result message may be, in characters.
 pub const LIMIT: usize = 14_000;
 /// The share of the limit stderr may take when stdout needs the room.
@@ -27,6 +27,11 @@ pub struct Outcome<'a> {
 
 pub fn is_output(text: &str) -> bool {
     text.trim_start().starts_with(HEAD)
+}
+
+/// A wait result is internal output too, but only shell output counts toward the block limit.
+pub fn is_block_output(text: &str) -> bool {
+    is_output(text) && !text.trim_start().lines().nth(1).is_some_and(|line| line.starts_with(super::checks::RESULT_LINE))
 }
 
 pub fn is_reminder(text: &str) -> bool {
@@ -119,8 +124,13 @@ mod tests {
 
     #[test]
     fn table_the_reminder_and_the_owners_text_are_told_apart() {
-        for (text, output, reminder) in [(REMINDER, false, true), ("[Output of your block]\nexit 0", true, false), ("Привет", false, false)] {
-            assert_eq!((is_output(text), is_reminder(text)), (output, reminder), "{text}");
+        for (text, output, block, reminder) in [
+            (REMINDER, false, false, true),
+            ("[Output of your block]\nexit 0", true, true, false),
+            ("[Output of your block]\nGitHub checks for https://github.com/o/r/pull/1:\nall green", true, false, false),
+            ("Привет", false, false, false),
+        ] {
+            assert_eq!((is_output(text), is_block_output(text), is_reminder(text)), (output, block, reminder), "{text}");
         }
     }
 }

@@ -28,6 +28,20 @@ fn two_owners() -> Vec<BindingView> {
 }
 
 #[test]
+fn a_switch_without_instance_targets_every_reachable_owner() {
+    let branch = branch(
+        "extension_set",
+        &args(json!({"change":"disable","kind":"skill","name":"one"})),
+        &[
+            view("one", "node", "codex", true, false),
+            view("two", "node", "opencode", false, false),
+            view("three", "node", "opencode", true, false),
+        ],
+    );
+    assert_eq!(branch, Branch::SwitchAll(vec![0, 1, 2]));
+}
+
+#[test]
 fn branch_table_names_owner_or_denial_in_precedence_order() {
     let views = two_owners();
     let cases: Vec<(&str, Value, Branch)> = vec![
