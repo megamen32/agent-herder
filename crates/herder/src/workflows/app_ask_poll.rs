@@ -78,6 +78,12 @@ impl WorkflowApplication {
             crate::application::log_queue::line(format!("[workflow {id}] discarded stale poll for {}", call.key));
             return;
         }
+        if let Some(answer) = &observed.opencode_answer_model
+            && observed.read_error.is_none()
+            && matches!(&observed.outcome, Ok(Some(_)))
+        {
+            self.record_opencode_answer(id, &call.key, dispatch, answer, unix_ms());
+        }
         let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {
             if observed.terminal_turn {
                 self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
@@ -361,6 +367,7 @@ impl WorkflowApplication {
             // Whether the turn runs, as the child's own status says (None: it says nothing, e.g. a chat with no tab).
             let turn = super::ask_accepted::child_turn(&status, dispatch["dispatched_at"].as_u64().unwrap_or(u64::MAX));
             let mut observed = AskObservation {
+                opencode_answer_model: None,
                 native_question: None,
                 activity: (evidence_current && !messages.is_null()).then(|| {
                     digest(
@@ -387,6 +394,11 @@ impl WorkflowApplication {
                     remote_answer(&status, &messages, last_message_id.as_deref(), turn_id.as_deref())
                 },
             };
+            if !observed_only && let Ok(Some(answer)) = &observed.outcome {
+                observed.opencode_answer_model = super::opencode_model_quota::remote_answer_model(
+                    &messages, turn_id.as_deref(), &answer.message_id,
+                );
+            }
             if observed_only {
                 observed.last_assistant = observed.outcome.as_ref().ok()
                     .and_then(|answer| answer.as_ref().map(|answer| answer.text.clone()));
