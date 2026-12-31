@@ -28,7 +28,7 @@ fn recorded_claim(metadata: &Value, topic: &str, task: &Task, me: &str) -> bool 
         // The workflow host retains direct or sequenced successful herder
         // receipts. Only a changed goal_set task receipt qualifies; neither
         // a read-back guess, a model answer nor a missing receipt does.
-        let entry = entry.get("settlement").and_then(|v| v.get("result")).unwrap_or(entry);
+        let entry = settled(entry);
         let receipt = &entry["value"];
         let seen = &receipt["task"];
         entry["ok"] == true && receipt["changed"] == true && receipt.get("heldBy") == Some(&Value::Null)
@@ -54,10 +54,99 @@ pub(in crate::application::coordination) fn matching_recovery(
             }
             // Completed workflow output is the ordinary hand-out result array.
             // If it already contains this item's answer, leave it for reconciliation.
-            job.result.as_ref().and_then(Value::as_array).is_some_and(|rows|
+            job.result.as_ref().and_then(|result| result.as_array().or_else(|| result["value"].as_array())).is_some_and(|rows|
                 rows.iter().all(|row| row["id"].as_str().is_some_and(|id| !id.is_empty() && id != task.id)))
         }
         // Interrupted can resume; live/missing/unknown is never proof of death.
         _ => false,
     }
+}
+
+fn settled(entry: &Value) -> &Value {
+    entry.pointer("/settlement/result").unwrap_or(entry)
+}
+
+fn pr_in(text: &str) -> Option<&str> {
+    static PR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+").unwrap());
+    PR.find(text).map(|found| found.as_str())
+}
+
+fn branch_in(text: &str) -> Option<&str> {
+    static BRANCH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"(?i)\bbranch(?::[ \t]*|[ \t]+\`)([a-z0-9_][a-z0-9_./-]*)").unwrap());
+    BRANCH.captures(text)?.get(1).map(|name| name.as_str())
+}
+
+fn artifact_line(pr: Option<&str>, branch: Option<&str>) -> String {
+    match (pr, branch) {
+        (Some(pr), Some(branch)) => format!("branch {branch}; PR {pr}"),
+        (Some(pr), None) => format!("PR {pr}"),
+        (None, Some(branch)) => format!("branch {branch}; no PR recorded"),
+        (None, None) => "no branch or PR recorded; check the worker's existing worktree".into(),
+    }
+}
+
+pub(in crate::application::coordination) fn exit_note(task: &Task, reply: &str) -> String {
+    let previous = task.goal.note.as_deref().unwrap_or_default();
+    let pr = pr_in(reply).or_else(|| pr_in(previous));
+    let branch = branch_in(reply).or_else(|| branch_in(previous));
+    format!("Worker exited without an answer; {}.", artifact_line(pr, branch))
+}
+
+/// Recover only item-bound work: one run can dispatch several items at once.
+pub(in crate::application::coordination) fn recovery_note(job: &JobRecord, topic: &str, task: &Task, reason: &str) -> String {
+    let metadata = job.metadata.as_ref().unwrap_or(&Value::Null);
+    let result = job.result.as_ref().unwrap_or(&Value::Null);
+    let journal = metadata["journal"].as_object().or_else(|| result["journal"].as_object());
+    let dispatch = metadata["dispatch"].as_object().or_else(|| result["dispatch"].as_object());
+    let latest = dispatch.into_iter().flatten().filter_map(|(key, row)| {
+        let item = &row["hand_out_item"];
+        if item[0] != topic || item[1] != task.id { return None; }
+        let receipt = settled(journal?.get(key)?);
+        if receipt["ok"] != true { return None; }
+        let answer = &receipt["value"];
+        let pr = answer["pr"].as_str().and_then(pr_in)
+            .or_else(|| answer["result"].as_str().and_then(pr_in))?;
+        Some((row["dispatched_at"].as_u64().unwrap_or_default(), pr))
+    }).max();
+    let previous = task.goal.note.as_deref().unwrap_or_default();
+    let pr = latest.map(|(_, pr)| pr).or_else(|| pr_in(previous));
+    let branch = pr.and_then(|pr| journal?.iter().filter_map(|(key, entry)| {
+        let entry = settled(entry);
+        let value = &entry["value"];
+        if !key.ends_with(":git") || entry["ok"] != true || value["url"] != pr { return None; }
+        value["branch"].as_str().filter(|branch| !branch.is_empty() && !branch.chars().any(char::is_whitespace))
+    }).next()).or_else(|| branch_in(previous));
+    // Never use a PR taken from an unbound error or a different item in the run.
+    let reason = reason.split("; PR ").next().unwrap_or(reason).split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{}; {}.", reason.chars().take(400).collect::<String>(), artifact_line(pr, branch))
+}
+
+#[test]
+fn notes_use_only_the_items_recorded_pr_and_branch() {
+    let task = Task { id: "watchdog-tick-on-events".into(), ..Task::default() };
+    let pr = "https://github.com/megamen32/agent-herder/pull/2097";
+    let other = "https://github.com/megamen32/agent-herder/pull/2096";
+    let job = JobRecord {
+        id: "job".into(), kind: "workflow".into(), request_key: "test".into(), state: JobState::Failed,
+        created_at_ms: 0, updated_at_ms: 0, owner_session_id: None, progress: 0, status_message: None, result: None,
+        metadata: Some(serde_json::json!({
+            "dispatch": {
+                "67:agent.ask": {"hand_out_item":["another-topic","watchdog-tick-on-events"],"dispatched_at":20},
+                "75:agent.ask": {"hand_out_item":["agent-herder","watchdog-tick-on-events"],"dispatched_at":10}
+            },
+            "journal":{
+                "67:agent.ask":{"ok":true,"value":{"pr":other}},
+                "75:agent.ask":{"settlement":{"result":{"ok":true,"value":{"pr":pr}}}},
+                "216:git":{"settlement":{"result":{"ok":true,"value":{"url":pr,"branch":"chatgpt/watchdog-tick-on-events"}}}}
+            }
+        })), error: None,
+    };
+    assert_eq!(recovery_note(&job, "agent-herder", &task, "Run ended\nfailed"),
+        format!("Run ended failed; branch chatgpt/watchdog-tick-on-events; PR {pr}."));
+    assert_eq!(exit_note(&task, pr), format!("Worker exited without an answer; PR {pr}."));
+    assert_eq!(exit_note(&task, "Branch: fix/watchdog"),
+        "Worker exited without an answer; branch fix/watchdog; no PR recorded.");
+    assert!(exit_note(&task, "").contains("no branch or PR recorded"));
 }

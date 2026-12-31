@@ -158,7 +158,9 @@ print('ok')
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(root.join(msg).exists());
-            assert_eq!(rpc("getSession", key.clone())["status"], "running");
+            let running = rpc("getSession", key.clone());
+            assert_eq!(running["status"], "running");
+            assert!(running["workerGoneTurn"].is_null());
             fs::write(root.join(format!("{msg}.exit")), "").unwrap();
         }
         let mut row = Value::Null;
@@ -172,6 +174,9 @@ print('ok')
         assert_eq!(row["status"], status, "{row}");
         if msg == "firstcut" {
             assert!(row["failure"].as_str().unwrap().contains("native session"));
+            assert_eq!(row["workerGoneTurn"], sent["nativeInputMessageId"]);
+        } else {
+            assert!(row["workerGoneTurn"].is_null(), "{row}");
         }
         if msg == "mismatch" {
             assert_ne!(rpc("sendMessage", send(id, msg))["admitted"], true);

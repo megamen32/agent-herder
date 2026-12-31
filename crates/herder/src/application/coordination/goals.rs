@@ -236,6 +236,8 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
             goal.state = Some(super::channel::GoalState::Open);
             if task.needs_owner || task.due.as_deref().and_then(super::channel::parse_due).is_some_and(|due| due > now_ms) {
                 goal.note = task.goal.note.clone();
+            } else if answer.outcome == hand_out::Ended::WorkerGone {
+                goal.note = Some(hand_out::exit_note(task, &answer.result));
             } else {
                 goal.note = Some(answer.result.clone());
             }
@@ -369,6 +371,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
     let io = |_| "coordination_unavailable";
     match name {
         "goal_set" => {
+            if args.get("recoverRevision").is_some_and(|value| !value.is_null())
+                && args.as_object().is_some_and(|fields| fields.keys().any(|key|
+                    !matches!(key.as_str(), "topic" | "me" | "id" | "state" | "note" | "recoverRevision")))
+            {
+                return Err("invalid_arguments".into());
+            }
             let args: SetArgs = refusal::arguments(args)?;
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?
                 .ok_or("topic_or_cwd_required")?;
@@ -463,16 +471,20 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 } else { None };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
+                        let mut line = line.clone();
                         if let Some(revision) = args.recover_revision.as_deref() {
-                            let eligible = recover_job.as_ref().is_some_and(|(job, _lease)|
-                                channel.tasks.get(&line.id.trim().to_lowercase()).is_some_and(|task|
+                            let eligible = recover_job.as_ref().and_then(|(job, _lease)|
+                                channel.tasks.get(&line.id.trim().to_lowercase()).filter(|task|
                                     !super::channel::tree::cancelled(channel, task)
-                                        && hand_out::matching_recovery(job, &topic, task, &me, revision)));
-                            if !eligible {
+                                        && hand_out::matching_recovery(job, &topic, task, &me, revision))
+                                    .map(|task| (job, task)));
+                            let Some((job, task)) = eligible else {
                                 return Outcome { line: None, result: Err("hand_out_holder_changed") };
-                            }
+                            };
+                            let reason = line.goal.note.as_deref().unwrap_or("Hand-out run ended without an answer");
+                            line.goal.note = Some(hand_out::recovery_note(job, &topic, task, reason));
                         }
-                        let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
+                        let line = lessons::taken(channel, &topic, line, &fitting, ctx.now_ms);
                         let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => {

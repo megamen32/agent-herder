@@ -48,12 +48,12 @@ impl WorkflowApplication {
         allow_retry: bool,
         expected: Option<&Value>,
     ) {
-        self.finish_ask_failure(id, source, journal, call, error, allow_retry, expected, false);
+        self.finish_ask_failure(id, source, journal, call, error, allow_retry, expected, false, false);
     }
 
     pub(super) fn finish_ask_failure(
         &self, id: &str, source: &str, journal: &Journal, call: &PendingCall,
-        error: &str, allow_retry: bool, expected: Option<&Value>, proven_unsent: bool,
+        error: &str, allow_retry: bool, expected: Option<&Value>, proven_unsent: bool, worker_gone: bool,
     ) {
         let allow_retry = allow_retry && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
         let class = classify(error);
@@ -162,6 +162,9 @@ impl WorkflowApplication {
             "unsent": unsent,
             "busy": unsent && busy.is_some(),
         });
+        if worker_gone {
+            failure["workerGone"] = json!(true);
+        }
         if let Some(resets_at) = resets_at {
             failure["resetsAt"] = json!(resets_at);
         }

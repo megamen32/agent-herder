@@ -13,7 +13,7 @@ mod accounts;
 mod ladder;
 mod pace;
 mod recovery;
-pub(super) use recovery::{claim_revision, matching_recovery, run_id};
+pub(super) use recovery::{claim_revision, exit_note, matching_recovery, recovery_note, run_id};
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
@@ -230,6 +230,9 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         match standing(channel, task, now_ms) {
             Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
             Standing::Held | Standing::Asked if is_busy(&task) && !slots.only_waits(topic, task) => busy += 1,
+            Standing::Free if task.goal.state == GoalState::Active && slots.holder_live(task) => {
+                if !slots.only_waits(topic, task) { busy += 1; }
+            }
             Standing::Free => free.push((key, task, false)),
             Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
             _ => (),
@@ -327,6 +330,8 @@ pub enum Ended {
     NotDone,
     /// No answer came. The worker may still be at it, so the next one is sent after a pause.
     Lost,
+    /// The durable runner proved that the accepted worker has exited.
+    WorkerGone,
     /// GPT refused it as `cyber_policy` and no other model had a place: it waits for one.
     Refused,
     /// Herder proved that nothing was sent (the node stayed busy): no worker started.
@@ -396,6 +401,10 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None, tries: None },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None, tries: None },
         (Ended::NotDone, None) => again("Not finished by the strongest models", None),
+        (Ended::WorkerGone, _) => Change {
+            due: Some(String::new()),
+            ..free(recovery::exit_note(task, result))
+        },
         (Ended::Lost, _) => again("The worker did not answer; look for its branch or PR first and go on from there", time(now_ms + LOST_PAUSE_MS)),
         (Ended::Broken, _) => again("Its draft PR does not pass; go on in that PR, repair what is red, and mark it ready when its narrow tests pass", Some(String::new())),
         // No place answered, so it says nothing about the item and is not counted.
@@ -411,7 +420,7 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
 pub fn tried(answer: &Answer, change: &Change) -> Try {
     match (answer.outcome, change.state) {
         (Ended::Done, _) => Try::Done,
-        (Ended::Lost | Ended::Broken | Ended::Unchecked | Ended::Refused | Ended::Unsent | Ended::Quota, _) => Try::Lost,
+        (Ended::Lost | Ended::WorkerGone | Ended::Broken | Ended::Unchecked | Ended::Refused | Ended::Unsent | Ended::Quota, _) => Try::Lost,
         (Ended::NotDone, GoalState::Open) if change.size.is_some() => Try::Raised,
         (Ended::NotDone, _) => Try::GaveUp,
     }
@@ -638,6 +647,16 @@ mod tests {
     }
 
     #[test]
+    fn a_live_hand_out_holder_is_not_replaced_when_its_claim_ages_out() {
+        let channel = fold(&item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0","at":"2026-12-31T01:00:36.193Z""#));
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-02T00:00:00Z").unwrap().timestamp_millis();
+        assert_eq!(standing(&channel, &channel.tasks["run"], now), Standing::Free);
+        let starts = |slots: &mut Slots| startable(configured, &channel, "p", &models(), 1, now, "r1", &[], slots);
+        assert!(starts(&mut Slots::default().with_live_holder("r0")).is_empty());
+        assert_eq!(starts(&mut Slots::default()).len(), 1);
+    }
+
+    #[test]
     fn recovery_candidates_are_only_active_hand_out_holders() {
         let file = item("dead", r#","size":"S","state":"active","assignee":"herder-hands-run-1""#)
             + &item("person", r#","size":"S","state":"active","assignee":"lead""#)
@@ -718,6 +737,7 @@ mod tests {
             ("M", Ended::NotDone, GoalState::Open, Some(Size::L), None, Try::Raised),
             ("L", Ended::NotDone, GoalState::Open, None, Some(""), Try::GaveUp),
             ("S", Ended::Lost, GoalState::Open, None, Some(""), Try::Lost),
+            ("S", Ended::WorkerGone, GoalState::Open, None, Some(""), Try::Lost),
             ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
             ("M", Ended::Broken, GoalState::Open, None, Some(""), Try::Lost),
             ("M", Ended::Unchecked, GoalState::Open, None, Some(""), Try::Lost),
@@ -728,10 +748,11 @@ mod tests {
             let got = change(&channel.tasks["a"], &answer, 0);
             assert_eq!(tried(&answer, &got), expected);
             assert_eq!((got.state, got.size, got.assignee.as_deref()), (state, next, assignee), "{size} {outcome:?}");
-            assert!(got.note.contains("why"));
+            assert!(got.note.contains(if outcome == Ended::WorkerGone { "Worker exited" } else { "why" }));
             let due = match outcome {
                 Ended::Quota => Some("2027-01-03T02:06:22.000Z"),
                 Ended::Lost => Some("1970-01-01T00:30:00.000Z"),
+                Ended::WorkerGone => Some(""),
                 Ended::Broken => Some(""),
                 Ended::Unchecked => Some("1970-01-01T06:00:00.000Z"),
                 _ => None,

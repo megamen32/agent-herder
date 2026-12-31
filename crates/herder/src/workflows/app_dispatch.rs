@@ -63,7 +63,7 @@ impl WorkflowApplication {
         let generation = saved_result["generations"][&call.key].as_u64().unwrap_or(0);
         let dispatch = &saved_result["dispatch"];
         let current = &dispatch[&call.key];
-        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, true);
+        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, true, false);
         let previous_key = args["continue_key"].as_str();
         let previous = previous_key
             .map(|key| &dispatch[key])

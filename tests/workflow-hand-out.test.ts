@@ -227,6 +227,10 @@ test("an ended run with an artifact and no answer frees the exact active claim o
     result: { value: [], artifacts: { "dot-action": { id: "dot-action" } } } };
   const { sets } = await run([], [], undefined, [item], { ended: status });
   expect(sets).toEqual([expect.objectContaining({ id: item.id, state: "open", recoverRevision: "claim" })]);
+  // Recorded for watchdog-tick-on-events at 16:58Z: a pending timer, not a dead run.
+  const waiting = await run([], [], undefined, [item], { ended: { ...status, state: "waiting",
+    result: { pending: [{ key: "218:sleep", kind: "sleep", args: { value: 3600000 } }] } } });
+  expect(waiting.sets).toEqual([]);
 });
 
 test("definitive worker exit is handed back distinctly from an unreadable worker", async () => {

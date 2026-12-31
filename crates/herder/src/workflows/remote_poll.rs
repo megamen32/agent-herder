@@ -196,6 +196,36 @@ pub(crate) fn receipt_message_id(turn_id: &str) -> Option<String> {
     (body["kind"] == "message").then(|| body["native_id"].as_str().map(str::to_owned)).flatten()
 }
 
+/// Only a durable runner's positive exit for the exact accepted hand-out
+/// prompt ends the ask early. An idle, missing, or unreadable child is not proof.
+pub(super) fn hand_out_worker_gone(status: &Value, dispatch: &Value, observed: &super::AskObservation) -> bool {
+    if status["status"] != "failed" || status["status_authoritative"] != true
+        || !dispatch["hand_out_item"].is_array() || observed.read_error.is_some()
+        || matches!(observed.outcome, Ok(Some(_)))
+    {
+        return false;
+    }
+    dispatch["turn_id"].as_str().and_then(receipt_message_id).is_some_and(|id|
+        !id.is_empty() && status["workerGoneTurn"].as_str() == Some(id.as_str()))
+}
+
+#[test]
+fn only_a_confirmed_exit_for_this_prompt_releases_the_hand_out_worker() {
+    let dispatch = serde_json::json!({
+        "hand_out_item":["agent-herder","work"], "turn_id":r#"ahap-receipt:v1:{"kind":"message","native_id":"turn"}"#
+    });
+    let outcome = super::AskObservation::default();
+    for (state, authoritative, turn, gone) in [
+        ("failed", true, "turn", true), ("failed", false, "turn", false),
+        ("failed", true, "older", false), ("running", true, "turn", false),
+        ("idle", true, "turn", false), ("unknown", false, "", false),
+    ] {
+        let status = serde_json::json!({"status":state,"status_authoritative":authoritative,"workerGoneTurn":turn});
+        assert_eq!(hand_out_worker_gone(&status, &dispatch, &outcome), gone);
+        assert!(!hand_out_worker_gone(&status, &Value::Null, &outcome));
+    }
+}
+
 /// Native OpenCode readers can receive either a bare id or a message receipt.
 pub fn opencode_prompt_id(turn: &str) -> String {
     receipt_message_id(turn).unwrap_or_else(|| turn.to_owned())

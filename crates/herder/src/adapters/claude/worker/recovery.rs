@@ -162,6 +162,11 @@ fn reconcile_with(
                 }
             }
         };
+        // Unlike a failed read or a lost PID, this is a confirmed process exit
+        // and the durable runner has decided it will not resume this turn.
+        if status == "failed" && gone && !row["process"].is_null() {
+            row["info"]["workerGoneTurn"] = row["turn"].clone();
+        }
         row["info"]["status"] = json!(status);
         row["info"]["nativeLastTurn"]["status"] =
             json!(if stopped { "interrupted" } else { "failed" });

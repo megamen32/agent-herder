@@ -92,6 +92,9 @@ pub(super) fn session_snapshot(provider: &str, owner: &str, id: &str, read: Resu
     if status == "failed" && value["failure"].is_string() {
         out["failure"] = value["failure"].clone();
     }
+    if status == "failed" && value["workerGoneTurn"].is_string() {
+        out["workerGoneTurn"] = value["workerGoneTurn"].clone();
+    }
     if status == "idle" && value["event"] == "completed" {
         out["event"] = json!("completed");
     }
@@ -108,6 +111,7 @@ fn a_session_without_a_transcript_still_has_a_status() {
         let seen = of(Ok(json!({"id":"x","status":status,(key):value})));
         assert_eq!(seen[key], value);
     }
+    assert_eq!(of(Ok(json!({"id":"x","status":"failed","workerGoneTurn":"turn"})))["workerGoneTurn"], "turn");
     for (status, known) in [("running", true), ("idle", true), ("unknown", false)] {
         let seen = of(Ok(json!({"id":"x","status":status})));
         assert_eq!(seen["status"], status);

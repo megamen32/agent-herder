@@ -367,6 +367,8 @@ pub(super) enum GoalOutcome {
     NotDone,
     /// No answer came.
     Lost,
+    /// The worker's exact turn ended without an answer.
+    WorkerGone,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "snake_case")]

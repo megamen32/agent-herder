@@ -273,7 +273,7 @@ fn guarded_dead_handout_recovery_requires_current_claim_and_exact_completed_rece
     }}});
     jobs.update(&job.id, |job| {
         job.state = JobState::Completed;
-        job.result = Some(json!([]));
+        job.result = Some(json!({"value": [], "artifacts": {"dot-action":{"id":"dot-action"}}}));
         job.metadata = Some(json!({"workflow":"hand-out","workflow_name":"hand-out","journal":{
             "0:herder":claim("good"),"1:herder":claim("closed"),"2:herder":claim("changed"),
             "3:herder":claim("owner-wait")
@@ -290,6 +290,9 @@ fn guarded_dead_handout_recovery_requires_current_claim_and_exact_completed_rece
     let answer = recover("good").unwrap();
     assert_eq!(answer["task"]["state"],"open");
     assert!(answer["task"]["assignee"].is_null());
+    assert_eq!(answer["task"]["standing"], "free");
+    assert_eq!(answer["task"]["note"], "worker ended; no branch or PR recorded; check the worker's existing worktree.");
+    assert!(recover("good").is_err(), "a second pass cannot append a second note");
     let latest = store.read(&path).unwrap();
     assert_eq!(latest.tasks["closed"].goal.state, GoalState::Done);
     assert_eq!(latest.tasks["changed"].goal.note.as_deref(),Some("newer progress"));
