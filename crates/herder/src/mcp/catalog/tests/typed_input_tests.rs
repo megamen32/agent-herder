@@ -9,6 +9,11 @@ use super::*;
     }
 
     #[test]
+    fn a_workflow_runs_without_arguments() {
+        assert!(dispatch("workflow_run", json!({"name":"nightly"})).is_ok());
+    }
+
+    #[test]
     fn ownership_claim_schema_requires_question_id() {
         let schema = coordination_schema("coordination_ownership_claim").unwrap();
         assert!(

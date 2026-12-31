@@ -38,7 +38,7 @@ describe("OmniRoute fallback model controls", () => {
   });
 
   it("requires full provider/model identifiers without changing duplicate/current skip semantics", () => {
-    expect(fallbackModelIssue("  ")).toMatch(/полный OmniRoute ID/i);
+    expect(fallbackModelIssue("  ")).toMatch(/провайдер\/модель/i);
     expect(fallbackModelIssue("model-only")).toMatch(/провайдер\/модель/i);
     expect(fallbackModelIssue("omniroute/test-provider/model")).toBeUndefined();
   });
@@ -138,7 +138,7 @@ describe("OmniRoute fallback model controls", () => {
   });
 
   it("preserves duplicate and current-model skip semantics while blocking incomplete model IDs", () => {
-    expect(fallbackModelsSaveIssue({ opencode: ["", "omniroute/test-provider/current"] })).toMatch(/полный OmniRoute ID/i);
+    expect(fallbackModelsSaveIssue({ opencode: ["", "omniroute/test-provider/current"] })).toMatch(/провайдер\/модель/i);
     expect(fallbackModelsSaveIssue({ opencode: ["omniroute/test-provider/current", "omniroute/test-provider/current"] })).toBeUndefined();
     expect(fallbackModelsSaveIssue({ zcode: Array.from({ length: 9 }, (_, index) => `omniroute/test-provider/${index}`) })).toMatch(/не более 8/);
     expect(normalizeFallbackModelMap({ opencode: [" omniroute/test-provider/a ", "OMNIROUTE/test-provider/A", "omniroute/test-provider/b"] })).toEqual({
