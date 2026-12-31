@@ -58,6 +58,7 @@ impl WorkflowApplication {
         let allow_retry = allow_retry && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
         let class = classify(error);
         let now = unix_ms();
+        let unavailable = proven_unsent && super::busy_retry::code(error).as_deref() == Some(super::owner_outage::CODE);
         // A start refused at admission sent nothing: it waits for the node, whatever the retry cap.
         let busy = allow_retry.then(|| {
             let started = self.jobs.get(id).ok().flatten().and_then(|job| job.result)
@@ -79,7 +80,7 @@ impl WorkflowApplication {
                     Some(RetryDecision::RetryAt(now.saturating_add(pause)))
                 }
                 Some(super::busy_retry::Busy::GiveUp) => None,
-                None => allow_retry.then(|| retry_decision(call, class, error, now, id)),
+                None => (allow_retry && !unavailable).then(|| retry_decision(call, class, error, now, id)),
             }
         };
         let (next_at, resets_at) = match decision {
@@ -91,7 +92,7 @@ impl WorkflowApplication {
             "fail"
         } else if next_at.is_some() {
             "retry"
-        } else if busy.is_some() {
+        } else if busy.is_some() || unavailable {
             "fallback"
         } else if error.starts_with("code: unsupported_model") {
             "model_fallback"
@@ -123,12 +124,7 @@ impl WorkflowApplication {
                     result["dispatch"][key]["slot"] = Value::Null;
                 }
                 let dispatch = &mut result["dispatch"][&call.key];
-                unsent = proven_unsent && dispatch["dispatched"] != true
-                    && dispatch["attempts"] == 1
-                    && dispatch["create_check_at"].is_null()
-                    && !super::ask_accepted::reconcile::armed(dispatch)
-                    // A session this ask made stays empty while its first letter waits for a busy node.
-                    && (busy.is_some() || dispatch["session_ref"].is_null() || call.args["session"] == dispatch["session_ref"]);
+                unsent = proven_unsent && super::owner_outage::before_send(dispatch, &call.args["session"], busy.is_some());
                 if has_status(error, "429")
                     && let Ok(key) = serde_json::from_value::<SlotKey>(dispatch["slot"].clone())
                 {
@@ -157,10 +153,11 @@ impl WorkflowApplication {
             return;
         }
         let mut failure = json!({
-            "action": action,
+            "action": if unavailable && !unsent { "fail" } else { action },
             "error": error,
             "unsent": unsent,
             "busy": unsent && busy.is_some(),
+            "workerGone": error == super::owner_outage::WORKER_GONE,
         });
         if let Some(resets_at) = resets_at {
             failure["resetsAt"] = json!(resets_at);
@@ -454,6 +451,9 @@ impl WorkflowApplication {
                 let dispatch = &mut result["dispatch"][&call.key];
                 dispatch["read_error"] = json!({"code": error, "summary": error.summary()});
                 if error.retryable() {
+                    if error == WorkflowReadError::ConnectionUnavailable {
+                        dispatch["owner_read_interrupted"] = json!(true);
+                    }
                     let now = unix_ms();
                     let started = dispatch["read_retry_started_at"].as_u64().unwrap_or(now);
                     dispatch["read_retry_started_at"] = json!(started);
@@ -500,7 +500,10 @@ impl WorkflowApplication {
             }
         }
         let worth = changed && activity_worth_saving(&expected, observed.terminal_turn, unix_ms());
-        if worth || dispatch["read_retry_started_at"].is_number() {
+        if worth || dispatch["read_retry_started_at"].is_number() || dispatch["owner_read_interrupted"] == true {
+            dispatch["read_retry_started_at"] = Value::Null;
+            dispatch["read_retry_at"] = Value::Null;
+            dispatch["owner_read_interrupted"] = Value::Null;
             let _ = self.jobs.update(id, |job| {
                 if poll_matches(job, key, &expected)
                     && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
@@ -520,6 +523,7 @@ impl WorkflowApplication {
                     }
                     stored["read_retry_started_at"] = Value::Null;
                     stored["read_retry_at"] = Value::Null;
+                    stored["owner_read_interrupted"] = Value::Null;
                 }
             });
         }

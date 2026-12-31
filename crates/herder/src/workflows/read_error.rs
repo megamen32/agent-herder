@@ -85,7 +85,7 @@ impl WorkflowReadError {
 pub(crate) fn workflow_read_error_code(code: Option<&str>) -> Option<WorkflowReadError> {
     match code {
         Some("owner_read_timeout" | "owner_read_cooling_down") => Some(WorkflowReadError::Timeout),
-        Some("source_unavailable" | "owner_busy" | "owner_execution_unavailable") => {
+        Some("source_unavailable" | "owner_busy" | "owner_execution_unavailable" | "owner_adapter_unavailable") => {
             Some(WorkflowReadError::ConnectionUnavailable)
         }
         Some("rate_limited") => Some(WorkflowReadError::RateLimited),
@@ -209,6 +209,7 @@ mod remote_read_error_tests {
         for (messages, expected) in [
             (json!({"code": "source_unavailable", "error": "rate_limited"}), Some(WorkflowReadError::RateLimited)),
             (json!({"code": "source_unavailable"}), Some(WorkflowReadError::ConnectionUnavailable)),
+            (json!({"code": "owner_adapter_unavailable"}), Some(WorkflowReadError::ConnectionUnavailable)),
             (json!({"code": "source_unavailable", "error": "other"}), Some(WorkflowReadError::ConnectionUnavailable)),
             (json!({"code": "owner_read_timeout"}), Some(WorkflowReadError::Timeout)),
             (json!({"page": {"messages": []}}), None),

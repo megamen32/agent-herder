@@ -204,6 +204,10 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
         let route = match folder { Some(folder) => hand_out::in_folder(models, route, folder), None => route };
         value["route"] = json!(route);
         value["folder"] = json!(folder);
+        let resting = slots.resting(&route);
+        if !resting.is_empty() {
+            value["resting"] = json!(resting);
+        }
         if value["standing"] == "free" {
             let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
@@ -211,6 +215,8 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
                 value["notStarted"] = json!("GPT refused it (cyber_policy); it waits for a model that is not GPT.");
             } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
                 value["notStarted"] = json!(reason);
+            } else if resting.len() == route.len() {
+                value["notStarted"] = json!("All allowed places are resting after their adapters failed to start.");
             } else if slots.fitting(route, task.urgent).is_none() {
                 value["notStarted"] = json!("The accounts on this route are at the time mark of their week, at their own number of items, or have nearly used their short window. It begins by itself when the mark moves on; urgent: true begins it now.");
             }
@@ -587,8 +593,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     slots.free_members(hand_out_member::room(&hand_out_member::seen(&members, &all()?, &Default::default(), ctx.now_ms)));
                 }
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
-                let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
+                let mut letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
                     .iter().filter_map(hand_out::refusal_letter).collect();
+                letters.extend(slots.outage_letters());
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
                 let mut held = Vec::new();

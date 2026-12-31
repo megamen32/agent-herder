@@ -102,3 +102,54 @@ impl ServerHandler for MultiOwner {
             .await
     }
 }
+
+/// Stdio lives across adapter restarts; each request sees one roster snapshot.
+pub(super) struct CurrentOwners(pub(super) super::serve::LiveOwners);
+
+impl ServerHandler for CurrentOwners {
+    herder::hand_out_guide!();
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.0.server_handler().get_tool(name)
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        self.0.server_handler().get_info()
+    }
+
+    fn accepted_subscription_filter(&self, filter: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        self.0.server_handler().accepted_subscription_filter(filter)
+    }
+
+    async fn listen(&self, subscription: SubscriptionContext) -> Result<(), ErrorData> {
+        self.0.server_handler().listen(subscription).await
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        self.0.server_handler().supported_protocol_versions()
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        self.0.server_handler().list_tools(request, ctx).await
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.0.server_handler().call_tool(request, ctx).await
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        self.0.server_handler().get_task(request, ctx).await
+    }
+}

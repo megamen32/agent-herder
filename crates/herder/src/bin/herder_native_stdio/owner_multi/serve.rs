@@ -117,8 +117,7 @@ impl NodeLimits {
     }
 }
 
-/// One built owner, and its profile when the owner is a native OpenCode server that could not
-/// be reached: that one is tried again in the background.
+/// One built owner, with its profile if a temporary startup failure needs a background retry.
 type Built = (BoundOwner, Option<OpenedOwner>);
 
 /// Builds one owner from its profile. A profile whose adapter fails to start
@@ -149,7 +148,10 @@ fn build_one(
         owner_opencode::build_with_registry(profile, registry.clone())
     };
     match result {
-        Ok(binding) => Ok((seat(binding), None)),
+        Ok(binding) => {
+            let retry = (ahap_runner && !binding.adapter_available).then_some(fallback);
+            Ok((seat(binding), retry))
+        }
         Err(error) => {
             let unreachable = native_opencode
                 && owner_native_opencode::start_failure(error.as_ref())
@@ -159,7 +161,8 @@ fn build_one(
                 "owner adapter startup unavailable harness={} instance={} cause={reason}",
                 harness, instance
             );
-            let retry = unreachable.then(|| fallback.clone());
+            let retry_ahap = ahap_runner && error.is::<super::super::owner_unavailable::AdapterStartupUnavailable>();
+            let retry = (unreachable || retry_ahap).then(|| fallback.clone());
             super::super::owner_unavailable::build_with_reason(fallback, registry, reason)
                 .map(|binding| (seat(binding), retry))
                 .map_err(|error| error.to_string())
@@ -178,7 +181,7 @@ struct Assembled {
     registry: Arc<DependencyRegistry>,
     driver: GrowableDriver,
     limits: NodeLimits,
-    /// Native OpenCode owners that could not reach their server at start.
+    /// Owners whose configured adapter failed to start.
     retrying: Vec<OpenedOwner>,
 }
 
@@ -267,7 +270,7 @@ async fn assemble(
 #[derive(Clone)]
 pub struct LiveOwners {
     retries: Arc<std::sync::RwLock<HashMap<String, String>>>,
-    /// Native OpenCode owners tried again in the background: instance and profile fingerprint.
+    /// Owners with a startup retry pending: instance and profile fingerprint.
     native_retries: Arc<std::sync::RwLock<HashMap<String, String>>>,
     desired_profiles: Arc<std::sync::RwLock<Option<std::collections::HashMap<String, String>>>>,
     roster: Arc<Roster<BoundOwner>>,
@@ -528,8 +531,11 @@ pub async fn build_http(
 }
 
 pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error::Error>> {
-    let assembled = assemble(profiles).await?;
-    serve_bindings(assembled.bindings).await
+    let live = build_http(profiles).await?;
+    start_hooks(&live.roster.owners()).await?;
+    super::server_handler::CurrentOwners(live)
+        .serve(rmcp::transport::stdio()).await?.waiting().await?;
+    Ok(())
 }
 pub(in super::super) async fn serve_bindings(
     bindings: Vec<BoundOwner>,
@@ -538,19 +544,21 @@ pub(in super::super) async fn serve_bindings(
     let _waker = super::super::owner_callbacks::start(Arc::downgrade(&roster));
     super::port::FleetPort::attach(&roster);
     let owners = roster.owners();
+    start_hooks(&owners).await?;
+    MultiOwner { bindings: owners }
+        .serve(rmcp::transport::stdio()).await?.waiting().await?;
+    Ok(())
+}
+
+async fn start_hooks(owners: &[Arc<BoundOwner>]) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(address) = std::env::var_os("AGENT_HERDER_WORKFLOW_HOOK_ADDR") {
         let address = address.to_string_lossy().into_owned();
         let secret = std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
             .map(std::path::PathBuf::from)
             .ok_or("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE is required with workflow hooks")?;
-        let server = primary_of(&owners).server.clone();
+        let server = primary_of(owners).server.clone();
         super::super::owner_launch::start_workflow_hook_server(&address, secret, server).await?;
     }
-    MultiOwner { bindings: owners }
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
     Ok(())
 }
 

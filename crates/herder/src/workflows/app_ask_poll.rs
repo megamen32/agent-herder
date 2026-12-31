@@ -84,6 +84,13 @@ impl WorkflowApplication {
         {
             self.record_opencode_answer(id, &call.key, dispatch, answer, unix_ms());
         }
+        let missing = observed.read_error == Some(WorkflowReadError::SessionMissing);
+        let empty_terminal = observed.terminal_turn && matches!(&observed.outcome, Ok(None) | Err(_))
+            && observed.last_assistant.is_none();
+        if super::owner_outage::worker_is_gone(dispatch, missing, empty_terminal) {
+            self.fail_ask_with_retry(id, source, journal, call, super::owner_outage::WORKER_GONE, false, Some(dispatch));
+            return;
+        }
         let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {
             if observed.terminal_turn {
                 self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
@@ -109,7 +116,15 @@ impl WorkflowApplication {
                     super::ask_accepted::AtTimeout::Wait => {}
                     // The prompt is in the child's chat: end the ask by what the chat holds, never by sending it again.
                     super::ask_accepted::AtTimeout::Complete(answer) => self.settle_agent_answer(id, source, journal, call, &dispatch, &answer, host).await,
-                    super::ask_accepted::AtTimeout::NoAnswer(error) => self.fail_ask_with_retry(id, source, journal, call, &error, false, Some(&dispatch)),
+                    super::ask_accepted::AtTimeout::NoAnswer(error) => {
+                        let stopped = matches!(turn, super::ask_accepted::ChildTurn::Idle | super::ask_accepted::ChildTurn::Ended);
+                        let error = if super::owner_outage::worker_is_gone(&dispatch, false, stopped) {
+                            super::owner_outage::WORKER_GONE
+                        } else {
+                            &error
+                        };
+                        self.fail_ask_with_retry(id, source, journal, call, error, false, Some(&dispatch));
+                    }
                     super::ask_accepted::AtTimeout::Continue => self.poll_ask_timeout(id, source, journal, call, &dispatch, &host),
                 },
                 Err(ref error) => self.fail_ask_with_retry(
@@ -332,7 +347,8 @@ impl WorkflowApplication {
                     port
                         .call(&identity, request)
                         .await
-                        .filter(|result| !observed_only || result.is_error != Some(true))
+                        .filter(|result| !observed_only || result.is_error != Some(true)
+                            || result.structured_content.as_ref().and_then(remote_read_error).is_some())
                         .and_then(|result| result.structured_content)
                         .unwrap_or(Value::Null)
                 }

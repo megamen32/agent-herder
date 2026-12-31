@@ -42,3 +42,22 @@ async fn a_working_child_does_not_rewrite_the_job_file_on_every_move() {
     look("move-21".into(), true);
     assert_eq!(saved().result.unwrap()["dispatch"][key]["activity"], "move-21", "an old mark is renewed");
 }
+
+#[tokio::test]
+async fn a_successful_read_clears_the_interrupted_read_marker() {
+    let directory = tempfile::tempdir().unwrap();
+    let application = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
+    let key = "0:agent.ask";
+    let job = application.jobs.start("workflow", "read-recovers", None).unwrap();
+    application.jobs.update(&job.id, |job| {
+        job.state = JobState::Waiting;
+        job.result = Some(json!({"source": "", "journal": {},
+            "pending": [{"key": key, "kind": "agent.ask", "args": {}, "issued_rev": 0}],
+            "dispatch": {key: {"dispatched": true, "owner_read_interrupted": true, "read_retry_started_at": 10}}}));
+    }).unwrap();
+    let dispatch = application.jobs.get(&job.id).unwrap().unwrap().result.unwrap()["dispatch"][key].clone();
+    let observed = AskObservation { activity: Some("still-running".into()), ..AskObservation::default() };
+    application.record_ask_activity(&job.id, key, &dispatch, &observed);
+    let recovered = application.jobs.get(&job.id).unwrap().unwrap().result.unwrap()["dispatch"][key].clone();
+    assert_ne!(recovered["owner_read_interrupted"], true);
+}
