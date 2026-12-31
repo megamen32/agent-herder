@@ -95,5 +95,5 @@ use super::*;
             .iter()
             .map(|tool| tool.name.len() + tool.description.len() + tool.input_schema.to_string().len())
             .sum();
-        assert!(chars < 65_000, "tools/list costs {chars} characters");
+        assert!(chars < 64_000, "tools/list costs {chars} characters");
     }
