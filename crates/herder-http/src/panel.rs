@@ -656,3 +656,10 @@ mod workflow_access_tests {
         server.abort();
     }
 }
+
+#[test]
+fn source_row_defaults_to_unknown_when_a_legacy_source_has_no_attribution() {
+    let row = json!({"id":"legacy","native":{"id":"legacy","title":"A chat"}});
+    let session = Panel::source_row(&row, "opencode", "h1").unwrap();
+    assert_eq!(session["startedBy"], json!({"by":"unknown","reason":"unknown"}));
+}
