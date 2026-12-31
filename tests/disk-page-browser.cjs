@@ -258,10 +258,20 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
         const decisions = page.getByRole('region', { name: 'Решения по очистке' });
         await decisions.getByText('Отмечено: 5').waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-        await decisions.getByText('Освобождаемое место пока не подтверждено.').waitFor();
+        const backupDecision = decisions.getByLabel('Решение для backup.tar', { exact: true });
+        await decisions.getByText('Удалить: 25 МиБ по снимку. Без размера: 1.').waitFor();
+        await backupDecision.selectOption('keep');
+        await decisions.getByText('Удалить: размер неизвестен. Без размера: 1.').waitFor();
+        await backupDecision.selectOption('remove');
+        await decisions.getByText('Удалить: 25 МиБ по снимку. Без размера: 1.').waitFor();
+        await decisions.getByText('Перенести: 20 МиБ по снимку.').waitFor();
+        await decisions.getByText('Сколько места освободится, пока неизвестно.').waitFor();
         assert.deepEqual(writes, [], 'selecting an action never writes');
         if (process.env.DISK_PICTURES) {
-          await decisions.evaluate(element => element.scrollIntoView({ block: 'center' }));
+          await decisions.evaluate(element => {
+            element.scrollIntoView({ block: 'start' });
+            window.scrollBy(0, -72);
+          });
           await page.screenshot({ path: path.join(process.env.DISK_PICTURES, [width, 'review', theme].join('-') + '.png') });
         }
         await decisions.getByRole('button', { name: 'Сохранить решения' }).click();

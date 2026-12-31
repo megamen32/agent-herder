@@ -2,12 +2,12 @@ import * as React from "react";
 import type { RequestDisk } from "./browse.js";
 import { type Machine, diskProblem, nameOf } from "./model.js";
 import {
-  type Action, type Batch, type Decision, type Review, applyReceipt, decisionLabels,
-  matchesReceipt, maxDecisions, updateDraft,
+  type Action, type Batch, type Decision, type Measurement, type Review, applyReceipt, decisionLabels,
+  matchesReceipt, maxDecisions, previewSizes,
 } from "./review-model.js";
 
 import {
-  addCopyPlan, blockedByCopies, copyPlanProblem, emptyDraft, reservedByCopies, undoCopyPlan, type CopyPlan,
+  addCopyPlan, blockedByCopies, copyPlanProblem, emptyDraft, markDecision, reservedByCopies, undoCopyPlan, type CopyPlan,
 } from "./copy-plan.js";
 
 const endpoint = "/api/disks/review";
@@ -16,14 +16,14 @@ const requestTimeout = () => AbortSignal.timeout(10_000);
 export type Marks = {
   draft: Decision[];
   locked: boolean;
-  mark: (path: string, action?: Action) => void;
+  mark: (path: string, action?: Action, measured?: Measurement) => void;
   reserved: (path: string) => boolean;
   blocks: (path: string, action: Action) => boolean;
   copyProblem: (plan: CopyPlan) => string | undefined;
   markCopies: (plan: CopyPlan) => void;
 };
 
-export function DecisionPicker({ path, marks }: { path: string; marks: Marks }) {
+export function DecisionPicker({ path, marks, measured }: { path: string; marks: Marks; measured?: Measurement }) {
   const id = React.useId();
   const action = marks.draft.find(decision => decision.path === path)?.action;
   const reserved = marks.reserved(path);
@@ -36,7 +36,7 @@ export function DecisionPicker({ path, marks }: { path: string; marks: Marks }) 
       onChange={event => {
         const value = event.target.value;
         if (!value) marks.mark(path);
-        else if (value === "keep" || value === "remove" || value === "move") marks.mark(path, value);
+        else if (value === "keep" || value === "remove" || value === "move") marks.mark(path, value, measured);
       }}>
       <option value="">Не отмечено</option>
       {Object.entries(decisionLabels).map(([key, label]) => <option key={key} value={key} disabled={marks.blocks(path, key as Action)}>{label}</option>)}
@@ -88,8 +88,7 @@ export function DiskReview({ host, request, browse, visible }: {
     blocks: (path, action) => blockedByCopies(selection, path, action),
     copyProblem: plan => copyPlanProblem(selection, plan),
     markCopies: plan => editDraft(current => addCopyPlan(current, plan)),
-    mark: (path, action) => editDraft(current => blockedByCopies(current, path, action) ? current
-      : { ...current, decisions: updateDraft(current.decisions, path, action) }),
+    mark: (path, action, measured) => editDraft(current => markDecision(current, path, action, measured)),
   };
 
   function confirmed(batch: Batch) {
@@ -149,6 +148,7 @@ export function DiskReview({ host, request, browse, visible }: {
   }
 
   if (!visible) return null;
+  const preview = previewSizes(draft, selection.measurements);
   return <>
     {browse(marks)}
     <section className="card disk-review" aria-label="Предложения агентов">
@@ -177,8 +177,12 @@ export function DiskReview({ host, request, browse, visible }: {
       {saveError && <p className="notice wait" role="alert">{saveError}</p>}
       {draft.length ? <>
         <p className="hint">Отмечено: {draft.length}{draft.length === maxDecisions && " (предел на одно сохранение)"}</p>
-        <p className="hint">{draft.every(decision => decision.action === "keep")
-          ? "Место не освободится." : "Освобождаемое место пока не подтверждено."}</p>
+        <div role="status">
+          {preview.rows.map(row => <p className="hint" key={row}>{row}</p>)}
+          {preview.nested && <p className="hint">Вложенные отметки на том же диске отдельно не посчитаны.</p>}
+          <p className="hint">{preview.rows.length
+            ? "Сколько места освободится, пока неизвестно." : "Место не освободится."}</p>
+        </div>
         {selection.copyPlans.map(plan => <div className="row-top disk-copy-undo" key={plan.keep}>
           <span className="disk-candidate-path">Останется: {plan.keep}</span>
           <button className="btn" type="button" disabled={locked}

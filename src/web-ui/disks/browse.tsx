@@ -125,7 +125,7 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
       <span className="disk-current-path" title={path}>{path}</span>
       <button className="btn" type="button" disabled={!choice || choice.dir === false || copies.get(choice.path) === "Копия" || pending}
         onClick={() => open(choice)}>Открыть папку</button>
-      {choice && !pending && <DecisionPicker path={choice.path} marks={marks} />}
+      {choice && !pending && <DecisionPicker path={choice.path} marks={marks} measured={{ root: level?.measured.root ?? root, gib: choice.gib }} />}
     </div>
     {pending && <p className="hint" role="status">Читаем снимок…</p>}
     {issue && <div className="notice bad" role="alert">{issue.message}{" "}

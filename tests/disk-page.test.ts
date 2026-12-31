@@ -1,5 +1,5 @@
-import { addCopyPlan, blockedByCopies, copyPlanProblem, emptyDraft, reservedByCopies, undoCopyPlan } from "../src/web-ui/disks/copy-plan.js";
-import { applyReceipt, matchesReceipt, maxDecisions, updateDraft, type Batch } from "../src/web-ui/disks/review-model.js";
+import { addCopyPlan, blockedByCopies, copyPlanProblem, emptyDraft, markDecision, reservedByCopies, undoCopyPlan } from "../src/web-ui/disks/copy-plan.js";
+import { applyReceipt, containsPath, matchesReceipt, maxDecisions, previewSizes, updateDraft, type Batch, type Decision, type Measurement } from "../src/web-ui/disks/review-model.js";
 import { expect, test } from "vitest";
 import { comparablePath, copyDestination, copyLabels, knownCopyInLevel, newestCopy, type CopyGroup } from "../src/web-ui/disks/copies-model.js";
 import {
@@ -9,6 +9,7 @@ import {
 
 const file: DiskItem = { path: "/fixture/a zip.tar", gib: 20, idle_days: 11, dir: false };
 const dir: DiskItem = { path: "/fixture/target", gib: 50, idle_days: 1 };
+const measurement = (gib: number, root = "/"): Measurement => ({ root, gib });
 
 test("sorts by size without mutating the snapshot and only walks up inside the disk", () => {
   const snapshot: Folder = { path: "/fixture", gib: 100, other_gib: 30, children: [file, dir] };
@@ -109,7 +110,7 @@ test("uses a matching batch receipt and suppresses only kept proposals on that m
 
 test("plans duplicate decisions atomically and protects the kept file through parent paths", () => {
   const unrelated = [{ path: "/workspace-other", action: "move" as const }];
-  const draft = { decisions: unrelated, copyPlans: [] };
+  const draft = markDecision(emptyDraft, unrelated[0].path, unrelated[0].action, measurement(2));
   const plan = { keep: "/workspace/a", remove: ["/workspace/b"] };
   const next = addCopyPlan(draft, plan);
   expect(next.decisions).toEqual([...unrelated,
@@ -127,13 +128,62 @@ test("plans duplicate decisions atomically and protects the kept file through pa
 
 test("rejects a duplicate plan with no survivor, a conflict, or too many marks", () => {
   const plan = { keep: "/workspace/a", remove: ["/elsewhere/b"] };
-  const draft = { decisions: [{ path: "/workspace", action: "remove" as const }], copyPlans: [] };
+  const draft = markDecision(emptyDraft, "/workspace", "remove");
   expect(copyPlanProblem(emptyDraft, { ...plan, remove: [plan.keep] })).toMatch(/Выберите/);
   expect(copyPlanProblem(emptyDraft, { ...plan, remove: [] })).toMatch(/Выберите/);
   expect(copyPlanProblem(draft, plan)).toMatch(/Сначала отмените/);
   expect(addCopyPlan(draft, plan)).toBe(draft);
-  expect(copyPlanProblem({ copyPlans: [], decisions: Array.from({ length: maxDecisions - 1 },
+  expect(copyPlanProblem({ ...emptyDraft, decisions: Array.from({ length: maxDecisions - 1 },
     (_, i) => ({ path: "/unrelated/" + i, action: "keep" })) }, plan)).toMatch(/не поместится/);
+});
+
+test("keeps measured sizes through edits, clears them with their marks, and never measures a reserved path", () => {
+  const marked = markDecision(emptyDraft, "/work/a", "remove", measurement(2));
+  expect(marked.measurements.get("/work/a")?.gib).toBe(2);
+  expect(markDecision(marked, "/work/a", "move").measurements.get("/work/a")?.gib).toBe(2);
+  expect(markDecision(marked, "/work/a", "move", measurement(3)).measurements.get("/work/a")?.gib).toBe(3);
+  expect(markDecision(marked, "/work/a").measurements.has("/work/a")).toBe(false);
+  for (const invalid of [-1, NaN, Infinity, undefined]) {
+    expect(markDecision(emptyDraft, "/work/a", "remove", invalid === undefined ? undefined : measurement(invalid)).measurements.has("/work/a")).toBe(false);
+  }
+  expect(markDecision(emptyDraft, "/work/a", "remove", measurement(0)).measurements.get("/work/a")?.gib).toBe(0);
+  const copies = addCopyPlan(marked, { keep: "/work/b", remove: ["/work/c"] });
+  expect(markDecision(copies, "/work", "remove", measurement(5))).toBe(copies);
+  expect(copies.measurements.get("/work/a")?.gib).toBe(2);
+  expect(copies.measurements.has("/work/c")).toBe(false);
+});
+
+test("preview counts only outermost marked paths and does not claim that unknown sizes are zero", () => {
+  expect(containsPath("/photo", "/photo")).toBe(true);
+  expect(containsPath("/", "/photo")).toBe(true);
+  expect(containsPath("/photo", "/photo/x")).toBe(true);
+  expect(containsPath("/photo", "/photos")).toBe(false);
+  const decisions: Decision[] = [
+    { path: "/photo/x", action: "move" },
+    { path: "/photo", action: "remove" },
+    { path: "/photos", action: "move" },
+    { path: "/other", action: "remove" },
+    { path: "/proposal-without-size", action: "remove" },
+    { path: "/keep", action: "keep" },
+  ];
+  const measurements = new Map([
+    ["/photo", measurement(4)], ["/photo/x", measurement(2)],
+    ["/photos", measurement(3)], ["/other", measurement(1)], ["/keep", measurement(15)],
+  ]);
+  expect(previewSizes(decisions, measurements)).toEqual({
+    rows: ["Удалить: 5 ГиБ по снимку. Без размера: 1.", "Перенести: 3 ГиБ по снимку."],
+    nested: true,
+  });
+  expect(previewSizes(decisions, new Map())).toEqual({
+    rows: ["Удалить: размер неизвестен. Без размера: 3.", "Перенести: размер неизвестен. Без размера: 2."],
+    nested: false,
+  });
+  const mounted = new Map(measurements).set("/photo/x", measurement(2, "/photo/x"));
+  expect(previewSizes(decisions, mounted)).toEqual({
+    rows: ["Удалить: 5 ГиБ по снимку. Без размера: 1.", "Перенести: 5 ГиБ по снимку."],
+    nested: false,
+  });
+  expect(previewSizes([{ path: "/keep", action: "keep" }], measurements)).toEqual({ rows: [], nested: false });
 });
 
 test("opens only absolute file paths below the active disk on the selected machine", () => {
