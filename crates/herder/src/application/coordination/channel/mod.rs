@@ -50,7 +50,7 @@ pub use model::{
 pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases, decide_role, find_project, renewal};
 pub use tag::{TAGS, Tag};
 pub use measure::Measure;
-pub use plan::{Gain, Size, chains, gains, plan_hint};
+pub use plan::{Gain, Size, chains, gains, plan_hint, waited_for};
 pub use task::{Clock, Task, TaskDecision, TaskLine, decide_task, task_key};
 pub use trial::Trial;
 pub use owner_ask::{Choice, OwnerAsk, owner_hint};
