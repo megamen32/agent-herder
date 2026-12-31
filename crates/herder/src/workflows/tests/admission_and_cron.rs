@@ -482,3 +482,23 @@ async fn cron_due_is_not_lost_before_run_admission() {
     assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
     assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
 }
+
+#[test]
+fn manual_run_after_save_uses_new_definition_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
+    let first_source = "export default async function main() { return 'first'; }";
+    app.workflows.save_source("sample", first_source, Some(0)).unwrap();
+    let first = app
+        .admit_workflow_run("sample".into(), first_source.into(), json!({"value": 1}), None, None, None)
+        .unwrap();
+    let revision = app.workflows.get("sample").unwrap().unwrap().revision;
+    let second_source = "export default async function main() { return 'second'; }";
+    app.workflows.save_source("sample", second_source, Some(revision)).unwrap();
+    let second = app
+        .admit_workflow_run("sample".into(), second_source.into(), json!({"value": 1}), None, None, None)
+        .unwrap();
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.request_key, second.request_key);
+    assert_ne!(first.metadata["definition_revision"], second.metadata["definition_revision"]);
+}

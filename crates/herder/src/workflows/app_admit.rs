@@ -69,11 +69,20 @@ impl WorkflowApplication {
                 .map(|leader| format!(":leader:{}", digest(leader.to_string().as_bytes())))
                 .unwrap_or_default()
         );
+        let definition_revision = if let Some(cron) = cron {
+            cron.definition_revision
+        } else {
+            self.workflows
+                .get(&name)
+                .map_err(|_| "workflow_store_unavailable")?
+                .filter(|definition| definition.source == source)
+                .map_or(0, |definition| definition.revision)
+        };
         let lifetime = self.workflows.read().map_err(|_| "workflow_store_unavailable")?
             .deleted_workflow_revisions.get(&name).copied();
         let default_key = |args: &str| match lifetime {
-            Some(deleted) => format!("{name}:lifetime:{deleted}:default:{args}"),
-            None => format!("{name}:default:{args}"),
+            Some(deleted) => format!("{name}:lifetime:{deleted}:revision:{definition_revision}:default:{args}"),
+            None => format!("{name}:revision:{definition_revision}:default:{args}"),
         };
         let derived_key = cron.map_or_else(
             || default_key(&args_key),
@@ -91,15 +100,6 @@ impl WorkflowApplication {
             .blocks
             .list()
             .map_err(|_| "workflow_store_unavailable")?;
-        let definition_revision = if let Some(cron) = cron {
-            cron.definition_revision
-        } else {
-            self.workflows
-                .get(&name)
-                .map_err(|_| "workflow_store_unavailable")?
-                .filter(|definition| definition.source == source)
-                .map_or(0, |definition| definition.revision)
-        };
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
         if cron.is_none() && manual_key.is_none() {
