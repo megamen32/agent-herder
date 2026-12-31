@@ -569,6 +569,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
             "checkedAt": now.to_rfc3339(),
             "limits": limits,
             "plans": plans,
+            "readWeekly": super::limit_board::read_weekly(&read_now, now_seconds),
             "modelRates": limit_rates::with_unread(rates.accounts, &old["modelRates"], &read_now),
         })
     })
