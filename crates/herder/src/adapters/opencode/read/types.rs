@@ -44,6 +44,14 @@ pub struct OpenCodeSessionPage {
     pub next: Option<String>,
 }
 
+/// Verified native metadata for the requested IDs. `complete` means all
+/// requested IDs were found; partial results retain the verified rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenCodeSearchInventory {
+    pub sessions: Vec<OpenCodeSession>,
+    pub complete: bool,
+}
+
 /// One native OpenCode message projected without inventing turn links.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenCodeMessage {
