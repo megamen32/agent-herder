@@ -79,6 +79,7 @@ pub mod adapters {
         pub(crate) mod rollout_watch;
     }
     pub mod harness_files;
+    pub(crate) mod skill_scope;
     pub mod opencode {
         pub mod connection;
         pub mod control;
@@ -86,6 +87,7 @@ pub mod adapters {
         pub mod interrupt;
         pub mod create;
         pub mod extension_edit;
+        mod skill_scope;
         pub mod extension_files;
         pub mod extension_set;
         pub mod extensions;
