@@ -73,6 +73,9 @@ jobs:
       - name: Exercise the progress window against a fake chat
         if: steps.ts.outputs.run == 'true'
         run: node --test tests/progress-window.test.mjs
+      - name: Verify the progress waits map
+        if: steps.ts.outputs.run == 'true'
+        run: node --test tests/progress-waits.test.mjs
       - name: Exercise the nightly live path against a fake herder
         if: steps.ts.outputs.run == 'true'
         run: node --experimental-strip-types --test tests/nightly-live-path.test.mjs
