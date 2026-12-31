@@ -75,6 +75,9 @@ fn table_what_the_item_says_about_the_member() {
     for (case, file, letters, now, wanted) in [
         ("just asked", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 9, Step::Wait),
         ("not taken in 10 minutes", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 10, back("pro100-dot did not take it within 10 minutes.")),
+        ("forced offer gets one more minute", item("a", "pro100-dot", "open", r#","urgent":true"#), letter.clone(), 1, Step::Wait),
+        ("forced offer expires after two minutes", item("a", "pro100-dot", "open", r#","urgent":true"#), letter.clone(), 2,
+            back("pro100-dot did not take it within 2 minutes.")),
         ("an answer to the letter counts as taken", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 54, Step::Wait),
         ("then 90 minutes of nothing", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 100, back("pro100-dot took it, then nothing moved for 90 minutes.")),
         ("an answer to another letter does not count", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 10, back("pro100-dot did not take it within 10 minutes.")),
@@ -144,7 +147,7 @@ fn a_member_holds_six_items_and_the_least_loaded_counts_its_room() {
         + &held("pro100-dot", EACH) + &held("maha-dot", EACH - 4))))];
     let got = seen(&dots, &channels, &Map::new(), 0);
     assert_eq!(got.iter().map(|seen| (seen.why, seen.held)).collect::<Vec<_>>(), [(Some(BUSY), EACH), (None, EACH - 4)]);
-    assert_eq!(room(&got), 4);
+    assert_eq!(room(&got), [("maha-dot".to_owned(), 4)].into());
     assert_eq!(pick(&got).unwrap().id, "maha-dot");
     let channels = vec![("p".to_owned(), fold(&(join("pro100-dot", "chatgpt:a") + &join("maha-dot", "chatgpt:b") + &held("pro100-dot", 1))))];
     assert_eq!(pick(&seen(&dots, &channels, &Map::new(), 0)).unwrap().id, "maha-dot", "the one with less to do");

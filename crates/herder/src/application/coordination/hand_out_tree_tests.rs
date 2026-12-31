@@ -73,9 +73,56 @@ fn what_a_free_member_takes_costs_the_project_no_number() {
     let file = item("held", r#","assignee":"pro100-dot","state":"active""#) + &item("a", "") + &item("b", "") + &item("c", "");
     let ids = |room: usize| {
         let mut slots = Slots::default();
-        slots.free_members(room);
+        slots.free_members([("pro100-dot".to_owned(), room)].into());
         startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut slots).len()
     };
     assert_eq!(ids(0), 1, "the held item of a member takes no number, one start is left");
     assert_eq!(ids(2), 3, "two go to the member, one to the model");
+}
+
+#[test]
+fn forced_routes_offer_a_dot_at_every_size_without_bypassing_project_rules() {
+    let models: WorkerModels = serde_json::from_value(json!({
+        "sizes": {"S": ["Luna", "GLM", "DeepSeek", "Dot"], "M": ["Luna"], "L": ["Luna"]},
+        "places": {"Luna":{"instance":"luna"}, "GLM":{"instance":"glm"},
+            "DeepSeek":{"instance":"ds"}, "Dot":{"members":["maha-dot","pro100-dot"]}},
+        "accountPlaces": {"gpt/maha": ["maha-dot"], "gpt/pro100": ["pro100-dot"]},
+        "projects": {"p":{"exceptAccounts":["gpt/maha"]}, "no-dots":{"without":["Dot"]},
+            "ci-repair":{"sizes":{"S":["GLM"]}}}
+    })).unwrap();
+    let route = |topic, size: &str, more: &str| {
+        let line = format!(r#","size":"{size}"{more}"#);
+        let task = fold(&item("a", &line)).tasks.into_values().next().unwrap();
+        worker_models::project_route(&models, topic, &names(&models, topic, &task, task.size.unwrap()))
+    };
+    for size in ["S", "M", "L"] {
+        let path = route("p", size, r#","urgent":true"#);
+        assert_eq!(path[0].members, ["pro100-dot"], "{size}");
+        assert_eq!(path[1].instance, "luna");
+    }
+    assert_eq!(route("p", "S", "")[0].instance, "luna");
+    assert_eq!(route("no-dots", "S", r#","urgent":true"#)[0].instance, "luna");
+    assert_eq!(route("p", "S", r#","urgent":true,"withoutGPT":true"#)[0].instance, "luna");
+    assert_eq!(route("ci-repair", "S", r#","urgent":true"#)[1].instance, "glm");
+}
+
+#[test]
+fn free_dot_room_goes_to_forced_work_before_ordinary_work_in_any_project() {
+    let models: WorkerModels = serde_json::from_value(json!({
+        "sizes":{"S":["Dot","GLM"]}, "places":{"Dot":{"members":["maha-dot","pro100-dot"]}, "GLM":{"instance":"oc"}},
+        "accountPlaces":{"gpt/maha":["maha-dot"], "gpt/pro100":["pro100-dot"]},
+        "projects":{"p":{"folder":"/srv/p","exceptAccounts":["gpt/maha"]}, "other":{"folder":"/srv/other"}}
+    })).unwrap();
+    let forced = fold(&item("urgent", r#","size":"S","urgent":true"#));
+    let ordinary = fold(&item("normal", r#","size":"S""#));
+    for room in [0, 1] {
+        let mut slots = Slots::default();
+        slots.free_members([("maha-dot".into(), 1), ("pro100-dot".into(), room)].into());
+        let (starts, used) = startable_pass(configured, &forced, "p", &models, 1, 0, "r", &[], &mut slots, Some(true), (0, false));
+        assert_eq!(starts[0].route.last().unwrap().instance, "oc");
+        assert_eq!(starts[0].route[0].members.len(), room);
+        assert_eq!(used, 1 - room);
+        let (starts, _) = startable_pass(configured, &ordinary, "other", &models, 1, 0, "r", &[], &mut slots, Some(false), (0, false));
+        assert_eq!(starts[0].route[0].members, ["maha-dot"]);
+    }
 }

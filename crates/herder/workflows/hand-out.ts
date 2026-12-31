@@ -330,7 +330,8 @@ export function parts(route: any[]): Part[] {
 export function keptPlaces(route: any[], judged: any[]): any[] {
   const key = (place: any) => JSON.stringify([place.instance ?? null, place.model ?? null, place.members ?? null]);
   const allowed = new Set(judged.map(key));
-  return route.filter(place => allowed.has(key(place)));
+  return route.filter(place => allowed.has(key(place)) || (place.members?.length > 0
+    && judged.some(candidate => place.members.every((member: string) => candidate.members?.includes(member)))));
 }
 
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.

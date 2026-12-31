@@ -104,7 +104,14 @@ pub(super) fn every_name(steps: &[String], usual: Vec<String>) -> Vec<String> {
 
 /// The places a folder takes: it may lie in another project as well, whose accounts count too.
 pub(super) fn in_folder(models: &WorkerModels, mut route: Vec<Place>, folder: &str) -> Vec<Place> {
-    route.retain(|place| allowed::refusal(models, &[folder.into()], &place.instance, place.model.as_deref()).is_none());
+    let paths = [folder.into()];
+    route.retain_mut(|place| {
+        if place.members.is_empty() {
+            return allowed::refusal(models, &paths, &place.instance, place.model.as_deref()).is_none();
+        }
+        place.members.retain(|member| allowed::refusal(models, &paths, member, None).is_none());
+        !place.members.is_empty()
+    });
     route
 }
 
@@ -171,8 +178,22 @@ pub fn known_projects(store: &super::channel_store::ChannelStore, models: &Worke
 /// and without another model it waits.
 pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size) -> Vec<String> {
     let mut names = worker_models::for_item_kind(models, topic, size, task.kind.as_deref());
-    let gpt = |name: &String| models.places.get(name).is_some_and(|place| worker_models::gpt(models, place));
-    names.retain(|name| !task.without_gpt || !gpt(name));
+    if task.urgent {
+        // A size override changes the model fallback, not the first offer to configured Dots.
+        let mut dots: Vec<_> = names.iter().filter(|name| models.places.get(*name)
+            .is_some_and(|place| !place.members.is_empty())
+            && worker_models::takes_kind(models, topic, task.kind.as_deref(), name)).cloned().collect();
+        names.retain(|name| models.places.get(name).is_none_or(|place| place.members.is_empty()));
+        for (name, place) in &models.places {
+            if !place.members.is_empty() && worker_models::takes_kind(models, topic, task.kind.as_deref(), name)
+                && !dots.contains(name) {
+                dots.push(name.clone());
+            }
+        }
+        dots.append(&mut names);
+        names = dots;
+    }
+    names.retain(|name| !task.without_gpt || !models.places.get(name).is_some_and(|place| worker_models::gpt(models, place)));
     names
 }
 
@@ -210,7 +231,15 @@ pub fn router_prompt(models: &WorkerModels, task: &Task) -> Option<String> {
 
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
+#[cfg(test)]
 pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, fitting: &[Lesson], slots: &mut Slots) -> Vec<Start> {
+    startable_pass(resolve, channel, topic, models, parallel, now_ms, run, fitting, slots, None, (0, false)).0
+}
+
+/// Production runs the forced pass across all projects before spending leftover Dot room.
+pub(super) fn startable_pass(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str,
+    models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, fitting: &[Lesson], slots: &mut Slots,
+    urgent: Option<bool>, (spent, mut planning): (usize, bool)) -> (Vec<Start>, usize) {
     use super::channel::planner;
     let enabled = models.projects.get(topic).and_then(|p| p.planner).or(models.planner).unwrap_or(true);
     // An item given to a member of the mail counts as well, asked or taken.
@@ -218,8 +247,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| is_hands(who) || members.iter().any(|m| *m == who));
     // Members have their own room, so what they hold takes none of the project's number.
     let is_busy = |task: &&Task| task.assignee.as_deref().is_some_and(is_hands);
-    let mut planning = false;
-    let mut busy = 0;
+    let mut busy = 0_usize;
     let mut free = Vec::new();
     for (key, task) in &channel.tasks {
         match standing(channel, task, now_ms) {
@@ -230,6 +258,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             _ => (),
         }
     }
+    free.retain(|(_, task, _)| urgent.is_none_or(|urgent| task.urgent == urgent));
     let (chains, gains) = (chains(channel), gains(channel));
     free.sort_by_cached_key(|(key, task, _)| (!task.urgent, gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let members_free = slots.members_free();
@@ -241,7 +270,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
-        let route = slots.fitting(in_folder(models, route, &folder), task.urgent)?;
+        let route = slots.fitting(slots.member_route(in_folder(models, route, &folder)), task.urgent)?;
         let by_member = slots.by_member(&route);
         if full && !by_member { return None; }
         slots.take(&route);
@@ -275,14 +304,19 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         }))
     };
     // An urgent item begins above the number of the project as well.
-    let mut room = parallel.saturating_sub(busy);
-    free.into_iter().filter_map(|item| {
+    let mut room = parallel.saturating_sub(busy.saturating_add(spent));
+    let mut used = 0;
+    let starts = free.into_iter().filter_map(|item| {
         let full = !item.1.urgent && room == 0;
         if full && !members_free { return None; }
         let (by_member, started) = start(item, full)?;
-        if !by_member { room = room.saturating_sub(1); }
+        if !by_member {
+            room = room.saturating_sub(1);
+            used += 1;
+        }
         Some(started)
-    }).collect()
+    }).collect();
+    (starts, used)
 }
 
 /// Parts of every worker's prompt that a member of the mail is told otherwise.
