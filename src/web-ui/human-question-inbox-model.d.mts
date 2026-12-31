@@ -9,6 +9,7 @@ export type HumanQuestion = {
   status: "pending";
   question?: string;
   read_only: boolean;
+  reply_in_chat?: boolean;
   asked_at?: string;
   fields?: CommonField[];
   session?: {hostId: string; harness: string; nativeSessionId: string};
@@ -24,3 +25,9 @@ export function questionsOfSession(rows: HumanQuestion[], target: {hostId: strin
 export function outcome(status: string): Outcome;
 export function folded(q: HumanQuestion, answers: Record<string, string[]>, result: Outcome): {title: string; text: string};
 export function silentSources(failed: unknown): string;
+export type QuestionTurn = {id:string; rows:HumanQuestion[]; session?: NonNullable<HumanQuestion["session"]>};
+export type NativeDraft = {choices:Record<string,string[]>; text:Record<string,string>};
+export function questionTurns(rows:HumanQuestion[]):QuestionTurn[];
+export function ordinaryReply(rows:HumanQuestion[],text:Record<string,string>):{ids:string[];message:string};
+export function nativeReply(fields:CommonField[],draft:NativeDraft):{visible:CommonField[];answers:Record<string,string[]>;missing:CommonField[]};
+export function messageReceipt(reply:unknown,id:string):"sent"|"failed"|"pending"|"unknown";

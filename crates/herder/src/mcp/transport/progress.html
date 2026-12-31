@@ -386,7 +386,7 @@ const appendSession = (node, session) => {
 };
 const line = (r, right) => {
   const li = el("li"), top = el("div", "top");
-  top.append(el("b", "", r.title || (r.plain ? r.what || "Дело без названия" : r.id || r.name)), el("span", "dim", r.title && !r.plain ? [right, r.id].filter(Boolean).join(" · ") : right));
+  top.append(el("b", "", r.title || (r.plain ? r.what || "Дело без названия" : r.id || r.name)), el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
   li.append(top);
   appendSession(li, r.session);
   if (r.what && !r.plain) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
@@ -439,7 +439,7 @@ const decide = r => {
   const key = JSON.stringify([r.topic, r.id, r.title, r.question, r.options]);
   if (forms.has(key)) return forms.get(key);
   const li = el("li");
-  if (r.title) li.append(el("b", "", r.title), el("p", "dim", r.topic + " · ждёт " + r.age), el("p", "ask", r.question));
+  if (r.title) li.append(el("b", "", r.title), el("p", "dim", [r.topic, r.id, "ждёт " + r.age].filter(Boolean).join(" · ")), el("p", "ask", r.question));
   else li.append(el("p", "ask", r.question), el("p", "dim", about(r)));
   appendSession(li, r.session);
   choices(li, r);

@@ -2,7 +2,7 @@
 //! in, the letters out. Reports and logs that do not call for the reader are
 //! counted in one line instead of being shown.
 
-use super::channel::{Channel, Post, Tag, calls_for, decide_read, events_after, unread_for};
+use super::channel::{Channel, Member, Post, Tag, calls_for, decide_read, events_after, unread_for};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -106,6 +106,20 @@ fn letter_json(post: &Post) -> Value {
         fields.retain(|name, _| !matches!(name.as_str(), "id" | "nonce" | "via"));
     }
     letter
+}
+
+/// Keeps only participants whose mailbox has a live herder session. The rest
+/// remain available as a count; `help:true` is the explicit full-roster path.
+pub fn compact_members<'a>(members: impl IntoIterator<Item = &'a Member>) -> Value {
+    let mut live = Vec::new();
+    let mut total = 0;
+    for member in members {
+        total += 1;
+        if member.session.as_deref().is_some_and(|session| !session.is_empty()) {
+            live.push(member.from.clone());
+        }
+    }
+    json!({"live": live, "other": total - live.len()})
 }
 
 /// Letters after `cursor`, else the unread ones for `me`, else the newest

@@ -173,12 +173,13 @@ export function EmptyChatActions({ onCreate, onShowAll, filtered }: { onCreate: 
   return <div className="empty-chat-actions"><button type="button" className="btn" onClick={onCreate}>Новый чат</button>{filtered && <button type="button" className="btn" onClick={onShowAll}>Показать все чаты</button>}</div>;
 }
 
-/** A chat that did not open: one message, what to do, the raw answer only under «Подробности». */
+/** A chat that did not open: one plain message, with backend codes kept out of the busy state. */
 export function ChatOpenProblem({error, onRetry}: {error: string; onRetry?: () => void}) {
   const text = sessionDetailsErrorText(error);
+  const busy = /^node_busy\b/.test(error);
   return <div className="chat-open-problem notice wait" role="alert"><strong>{text?.reason}</strong><span>{text?.hint}</span>
     {onRetry && <button type="button" className="btn" onClick={onRetry}>Повторить</button>}
-    <details><summary>Подробности</summary><code>{error}</code></details></div>;
+    {!busy && <details><summary>Подробности</summary><code>{error}</code></details>}</div>;
 }
 
 /** After some seconds the wait gets a reason, so that the page does not look frozen. */
