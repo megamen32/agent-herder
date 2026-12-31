@@ -1,0 +1,77 @@
+{
+  "data": [
+    {
+      "id": "msg_2c7f4bfa6001NWN8AxlxXAhBjb",
+      "type": "user",
+      "sessionID": "ses_d380b43c9ffeo5WDU3xBXL5Tc5",
+      "time": {
+        "created": 1798651035690
+      },
+      "text": "[redacted prompt]"
+    },
+    {
+      "id": "msg_2c7f4c56e001Tbtly1v46IrE4u",
+      "type": "model-switched",
+      "sessionID": "ses_d380b43c9ffeo5WDU3xBXL5Tc5",
+      "time": {
+        "created": 1798651037038
+      },
+      "model": {
+        "id": "glm-5.3-flash",
+        "providerID": "zai-coding-plan",
+        "variant": "high"
+      },
+      "previous": {
+        "id": "deepseek-v4.1-flash-free",
+        "providerID": "opencode",
+        "variant": "default"
+      }
+    },
+    {
+      "id": "msg_2c7f4c0c5001jkWWJmFre3FZLi",
+      "type": "assistant",
+      "sessionID": "ses_d380b43c9ffeo5WDU3xBXL5Tc5",
+      "time": {
+        "created": 1798651037229,
+        "firstToken": 1798651038290,
+        "streamed": 1798651039673,
+        "completed": 1798651039735
+      },
+      "model": {
+        "id": "glm-5.3-flash",
+        "providerID": "zai-coding-plan",
+        "variant": "high"
+      },
+      "finish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 2801,
+        "output": 23,
+        "reasoning": 122,
+        "cache": {
+          "read": 24960,
+          "write": 0
+        }
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "[redacted reply]"
+        }
+      ]
+    },
+    {
+      "id": "msg_2c7f4d0020015v7jQyKJNqXg29",
+      "type": "idle",
+      "sessionID": "ses_d380b43c9ffeo5WDU3xBXL5Tc5",
+      "time": {
+        "created": 1798651039746
+      },
+      "outcome": "succeeded"
+    }
+  ],
+  "cursor": {
+    "previous": null,
+    "next": null
+  }
+}

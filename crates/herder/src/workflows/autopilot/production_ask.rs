@@ -6,6 +6,8 @@ use super::{
     ask_queue::Ask,
     ask_run::{self, Admit, RunView},
     tick::Receipt,
+    unknown_ask::{Decision, Recovery},
+    DiscoveryEdge, edge::WorkflowEdge,
 };
 use crate::{application::automation_jobs::JobRecord, workflows::WorkflowApplication};
 
@@ -39,11 +41,15 @@ pub fn run_views(app: &WorkflowApplication) -> Result<Vec<RunView>, String> {
 /// admitted run and never repeats it. Only a known not-sent attempt gets the next attempt
 /// (`ask_run::next_attempt`); an ask behind its session head is reported as an error and not admitted.
 pub fn admit_ask(app: &WorkflowApplication, ask: &Ask) -> Result<(), String> {
+    admit_looked(app, ask, None)
+}
+
+fn admit_looked(app: &WorkflowApplication, ask: &Ask, looked: Option<u32>) -> Result<(), String> {
     let runs = run_views(app)?;
     let open = ask_run::open_queue(&runs);
     match ask_run::admit(&open, ask).map_err(str::to_owned)? {
         Admit::Behind => Err(ask_run::BEHIND.into()),
-        Admit::Now => match ask_run::next_attempt(&runs, &ask.key) {
+        Admit::Now => match ask_run::next_attempt_after_look(&runs, &ask.key, looked) {
             None => Ok(()),
             Some(attempt) => app
                 .start_run_with_request_key(
@@ -57,6 +63,54 @@ pub fn admit_ask(app: &WorkflowApplication, ask: &Ask) -> Result<(), String> {
                 .map_err(str::to_owned),
         },
     }
+}
+
+/// Look in the role's own session. Commit the observation to the executor's
+/// chat record before admitting a new keyed attempt; never mutate a terminal job.
+pub async fn reconcile_ask(
+    edge: &WorkflowEdge<'_>,
+    port: &dyn crate::mcp::transport::ApplicationPort,
+    identity: &crate::auth::identity::ConnectionIdentity,
+    ask: &Ask,
+    now_ms: u64,
+) -> Result<(), String> {
+    let (mut record, token) = edge.load(edge.profile, edge.chat).map_err(|error| error.to_string())?;
+    if record.active.as_ref().is_none_or(|active| active.off_requested)
+        || !record.runtime.pending.iter().any(|intent| intent.key == ask.key && intent.receipt.is_none())
+    {
+        return Ok(());
+    }
+
+    let app = edge.application;
+    let prefix = ask_run::request_prefix();
+    let attempts: Vec<_> = app.jobs.list_keyed(|key| key.starts_with(&prefix))
+        .map_err(|error| error.to_string())?.iter().filter_map(|job| {
+            let view = view_of(job);
+            (ask_run::ask_of_run(&view).as_ref() == Some(ask)).then_some((view, job.created_at_ms))
+        }).collect();
+    let Some((view, _)) = attempts.iter().max_by_key(|(view, _)| ask_run::attempt_of(view)) else {
+        return Ok(());
+    };
+    let Some(recovery) = Recovery::for_attempt(record.runtime.role_recovery.as_ref(), &ask.key, view) else {
+        return Ok(());
+    };
+    if recovery.due(now_ms) != Decision::Look {
+        return Ok(());
+    }
+    let since_ms = attempts.iter().map(|(_, created)| *created).min().unwrap_or(now_ms);
+    let (status, messages) = super::session_edge::read_session(port, identity, &ask.session, &[], 0).await;
+    let page = messages["page"].as_object().map_or(&messages, |_| &messages["page"]);
+    let sent_digest = view.dispatches.iter().find_map(|dispatch| dispatch["sent_prompt"]["digest"].as_str());
+    let reading = super::unknown_ask::read_chat(page, &status, ask, since_ms, sent_digest);
+    let (next, decision) = recovery.observed(reading, now_ms);
+    record.runtime.role_recovery = Some(next);
+    record.version = record.version.checked_add(1).ok_or("autopilot revision overflow")?;
+    if edge.compare_and_set(&record, token).map_err(|error| error.to_string())?
+        && decision == Decision::AskAgain
+    {
+        admit_looked(app, ask, Some(ask_run::attempt_of(view)))?;
+    }
+    Ok(())
 }
 
 /// Effect: the receipt of a completed ask, to be passed to the tick as an observation receipt.

@@ -123,6 +123,9 @@ fn redelivery_steps(after: &[Intent], known: &HashSet<String>) -> Vec<Step> {
 /// `deliver` and `notify` answer with the id of the message the chat accepted, when they have one.
 pub trait Edges {
     async fn enqueue(&self, ask: &Ask) -> Result<(), String>;
+    async fn reconcile(&self, _ask: &Ask, _now_ms: u64) -> Result<(), String> {
+        Err("role-chat reconciliation is not wired for this edge".into())
+    }
     async fn deliver(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String>;
     async fn notify(&self, key: &str, text: &str, model: Option<&str>) -> Result<Option<String>, String>;
     async fn callback(&self, key: &str, thread: &str, text: &str) -> Result<(), String>;
@@ -134,10 +137,15 @@ pub trait Edges {
 /// Runs every step in order, one outcome per step: the message id of a delivery, or nothing.
 /// A failed step does not stop later steps: each carries its own key.
 pub async fn execute<E: Edges>(edges: &E, steps: &[Step]) -> Vec<Result<Option<String>, String>> {
+    execute_at(edges, steps, crate::workflows::util::unix_ms()).await
+}
+
+pub async fn execute_at<E: Edges>(edges: &E, steps: &[Step], now_ms: u64) -> Vec<Result<Option<String>, String>> {
     let mut results = Vec::with_capacity(steps.len());
     for step in steps {
         results.push(match step {
             Step::Enqueue(ask) => edges.enqueue(ask).await.map(|()| None),
+            Step::Reconcile(ask) => edges.reconcile(ask, now_ms).await.map(|()| None),
             Step::Deliver { key, text, model } => edges.deliver(key, text, model.as_deref()).await,
             Step::Notify { key, text, model } => edges.notify(key, text, model.as_deref()).await,
             Step::Callback { key, thread, text } => edges.callback(key, thread, text).await.map(|()| None),
@@ -246,6 +254,10 @@ mod tests {
 
         async fn enqueue(&self, ask: &Ask) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("enqueue:{}:{:?}", ask.key, ask.role));
+            Ok(())
+        }
+        async fn reconcile(&self, ask: &Ask, _: u64) -> Result<(), String> {
+            self.calls.borrow_mut().push(format!("reconcile:{}:{:?}", ask.key, ask.role));
             Ok(())
         }
         async fn deliver(&self, key: &str, text: &str, _: Option<&str>) -> Result<Option<String>, String> {

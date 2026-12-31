@@ -88,10 +88,10 @@ fn a_changed_fragment_asks_once_and_a_moved_one_does_not() {
     for id in ["../../escape", ".hidden", "MEMORY", "README", "memory", "readme"] {
         for removed in [false, true] {
             let args = json!({"topic":"other","me":"a","id":id,"text":"x","removed":removed});
-            assert_eq!(write(args), Err("invalid_memory_id"));
+            assert_eq!(write(args).unwrap_err().code, "invalid_memory_id");
         }
     }
-    assert_eq!(write(json!({"topic":"../../escape","me":"a","text":"x"})), Err("invalid_topic"));
+    assert_eq!(write(json!({"topic":"../../escape","me":"a","text":"x"})).unwrap_err().code, "invalid_topic");
     assert!(!dir.path().join("escape.md").exists());
 }
 

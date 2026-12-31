@@ -31,12 +31,13 @@ impl WorkflowApplication {
                 return;
             }
         };
-        let reconcile_create = || {
+        let reconcile_create = |error: &str| {
             // Named create is durable and idempotent on this unchanged name and cwd.
             let _ = self.jobs.update(&id, |job| {
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
-                    result["dispatch"][&call.key]["create_check_at"] =
-                        json!(unix_ms().saturating_add(5_000));
+                    let dispatch = &mut result["dispatch"][&call.key];
+                    dispatch["create_check_at"] = json!(unix_ms().saturating_add(5_000));
+                    dispatch["create_error"] = json!(error);
                 }
             });
         };
@@ -97,6 +98,22 @@ impl WorkflowApplication {
         let instance = remote_instance.unwrap_or(&host.instance_ref);
         let harness = harness.unwrap_or(if is_codex { manifest::DEFAULT } else { "" });
         let model = args["model"].as_str();
+        let asked_model = model.filter(|_| !role_session && (is_codex || remote_instance.is_some() || bound));
+        // An existing create or send has to be read back, never discarded because a
+        // different turn exhausted this place while the receipt was in flight.
+        if current["create_request"].is_null()
+            && current["session_ref"].is_null()
+            && current["dispatched"] != true
+            && let Some(at) = self.opencode_quota_skip(instance, asked_model, &id, &call.key, unix_ms())
+        {
+            unsent(&format!(
+                "{}: {} on {instance}; {}",
+                super::opencode_model_quota::EXHAUSTED,
+                model.unwrap_or_default(),
+                json!({"reset_at_ms": at})
+            ));
+            return;
+        }
         let cwd = args["cwd"]
             .as_str()
             .filter(|cwd| !cwd.is_empty())
@@ -257,7 +274,7 @@ impl WorkflowApplication {
                     .await
                     .and_then(|result| result.structured_content)
                 else {
-                    reconcile_create();
+                    reconcile_create("the create task gave no result");
                     return;
                 };
                 content = resolved;
@@ -269,7 +286,7 @@ impl WorkflowApplication {
                 if create_effect_is_none(&content) {
                     unsent(&error);
                 } else {
-                    reconcile_create();
+                    reconcile_create(&error);
                 }
                 return;
             };
@@ -299,6 +316,7 @@ impl WorkflowApplication {
                     dispatch["remote"] = json!(via_fleet);
                     dispatch["harness"] = json!(harness);
                     dispatch["model"] = json!(model);
+                    dispatch["asked_model"] = json!(asked_model);
                     dispatch["cwd"] = json!(cwd);
                     dispatch["started_at"] = json!(started_at);
                     dispatch["continued_from"] =
@@ -455,7 +473,7 @@ impl WorkflowApplication {
                 "deliver failed: {}",
                 result.structured_content.unwrap_or_default()
             );
-            if role_session && no_effect { unsent(&error); } else { fail(&error); }
+            if no_effect { unsent(&error); } else { fail(&error); }
             return;
         }
         let turn_id = native_delivery_id(&result);

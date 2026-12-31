@@ -49,6 +49,7 @@ pub struct OpenCodeSessionPage {
 pub struct OpenCodeMessage {
     pub id: String,
     pub parent_id: Option<String>,
+    pub model: Option<String>,
     pub role: String,
     pub text: String,
     pub created: f64,

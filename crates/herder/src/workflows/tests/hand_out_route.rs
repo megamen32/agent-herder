@@ -54,6 +54,24 @@ fn a_model_out_of_quota_is_followed_by_the_models_after_a_dot() {
     }
 }
 
+/// The engine tells the workflow what each place answered.
+#[test]
+fn a_failed_item_names_every_place_that_was_tried() {
+    let source = compile_workflow("async function main() { try { await ask('x', { route: [{instance:'i',model:'a'},{instance:'i',model:'b'}] }); } catch (e) { return (e as any).tried; } }").unwrap();
+    let mut journal = Journal::new();
+    for _ in 0..4 {
+        match run_step(&source, &journal, &json!({})) {
+            StepResult::Completed(value) => return assert_eq!(json!(value), json!(["i/a: refused a", "i/b: refused b"])),
+            StepResult::Suspended(calls) => for call in calls {
+                let error = format!("workflow_ask:{}", json!({"action": "fallback", "error": format!("refused {}", call.args["model"].as_str().unwrap()), "unsent": true}));
+                journal.insert(call.key, JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 });
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("the ask does not end");
+}
+
 /// What the free judge writes goes through the engine's own reader of structured answers,
 /// so an answer the engine cannot take shows here as a worker on the usual route.
 #[test]
@@ -185,6 +203,7 @@ fn a_fixture_of_exports_lists_a_repeated_fault_with_its_sources() {
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-one-dot-1"));
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-two-dot-1"));
                     Ok(json!({"exports": [
+                        {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty", "result left empty"]},
                         {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty"]},
                         {"id": "dot-actions-plan-two-dot-1", "faults": ["result left empty", "pr named late"]},
                     ]}))
@@ -256,4 +275,92 @@ fn a_run_without_new_exports_reads_nothing_again() {
     let completed = completed.expect("the ordinary run still finishes");
     assert_eq!(completed[0]["outcome"], "done", "{completed}");
     assert_eq!((reviews, stores, listed), (0, 0, 0), "nothing is read again without fresh exports");
+}
+
+/// The sandbox has no `Date`: 30.12 every run that put an item off died with "not a function".
+#[test]
+fn an_item_put_off_gets_its_time_in_the_real_sandbox() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let start = json!({"id": "one", "topic": "plan", "me": "herder-hands-job", "folder": "/", "prompt": "do it",
+        "route": [{"instance": "i", "model": "luna"}]});
+    for (answer, due) in [
+        (json!({"outcome": "waits", "result": "checks", "checked": "nothing"}), "2027-01-01T05:59:59Z"),
+        (json!({"outcome": "done", "result": "draft", "checked": "nothing", "pr": "https://github.com/o/r/pull/1"}), "2027-01-01T20:59:59Z"),
+    ] {
+        let (mut journal, mut put_off) = (Journal::new(), None);
+        for _ in 0..12 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let args = &call.args["args"];
+                let value = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) => answer.clone(),
+                    // 2026-12-31T23:59:59Z
+                    ("now", _) => json!(1_798_761_599_000u64),
+                    (_, Some("goal_list")) => json!({"start": [start], "held": []}),
+                    (_, Some("goal_set")) => {
+                        if args["due"].is_string() { put_off = args["due"].as_str().map(str::to_owned); }
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                journal.insert(call.key, JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 });
+            }
+            if put_off.is_some() { break; }
+        }
+        assert_eq!(put_off.as_deref(), Some(due), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn the_recorded_opencode_switch_keeps_the_answer_and_offers_the_next_place() {
+    struct OpenCodeReplay(OpenCodeAnswerModel);
+    impl WorkflowCompletionReader for OpenCodeReplay {
+        fn completion(&self, native: &str, _: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {
+            Ok(Some(WorkflowCompletion { message_id: format!("{native}-answer"), text: native.into() }))
+        }
+
+        fn observe(&self, native: &str, _: Option<&str>, last: Option<&str>) -> AskObservation {
+            AskObservation {
+                opencode_answer_model: (native == "native-0").then(|| OpenCodeAnswerModel {
+                    model: self.0.model.clone(), completed_ms: self.0.completed_ms,
+                }),
+                terminal_turn: true,
+                outcome: self.completion(native, last),
+                ..AskObservation::default()
+            }
+        }
+    }
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/opencode-runner/model-switched.json"
+    )).unwrap();
+    let native = &fixture["data"][2];
+    let actual = format!("{}/{}", native["model"]["providerID"].as_str().unwrap(), native["model"]["id"].as_str().unwrap());
+    let requested = "opencode/deepseek-v4.1-flash-free";
+    let child = Arc::new(RetryingChild::default());
+    let directory = tempfile::tempdir().unwrap();
+    let application = retry_host(directory.path(), &child, Arc::new(OpenCodeReplay(OpenCodeAnswerModel {
+        model: actual.clone(), completed_ms: native["time"]["completed"].as_u64().unwrap(),
+    })));
+    let route = format!("[{{model:'{requested}',retries:2}},{{model:'next-place'}}]");
+    let source = format!("async function main() {{
+        const first = await ask('first item', {{route:{route}}});
+        const next = await ask('next item', {{route:{route}}});
+        return [first,next];
+    }}");
+    let run = application.start_run("opencode-switch".into(), source, Value::Null).unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    assert_eq!(done.result, Some(json!(["native-0","native-1"])), "{:?}", done.error);
+    assert_eq!(run_view::run_view(&done)["model_answers"], json!([
+        {"ask":"0:agent.ask","requested_model":requested,"actual_model":actual}
+    ]));
+    let events = child.0.lock().unwrap();
+    let created: Vec<_> = events.iter().filter(|event| event["op"] == "create")
+        .map(|event| event["model"].as_str().unwrap()).collect();
+    assert_eq!(created, [requested, "next-place"]);
+    assert_eq!(events.iter().filter(|event| event["op"] == "deliver").count(), 2);
 }

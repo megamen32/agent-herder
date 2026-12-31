@@ -9,13 +9,12 @@
 #   install.sh --start-local     install/update and run the local cabinet (foreground)
 #   install.sh --autostart       install/update and run it as a user service
 #
+# --start-local works without any harness; install only the provider CLI or AHAP adapter you use.
 # It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
 # and the links `current` and `previous`; optional --start-local uses a separate persistent owner
 # directory. It never starts, stops or restarts any existing service.
 set -eu
-# Leave no group write behind even under a user-private-group umask
-# (Ubuntu default 0002): start-local refuses group-writable ancestors.
-umask 022
+umask 077
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
