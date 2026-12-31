@@ -67,10 +67,11 @@ fn only_leaf_starts_and_cancellation_is_reversible() {
 #[test]
 fn an_item_returned_by_a_member_skips_that_member_in_the_route() {
     let models: WorkerModels = serde_json::from_value(json!({
-        "sizes": {"S": ["Dots", "GLM"]},
+        "sizes": {"S": ["Author", "Other", "GLM"]},
         "projects": {"p": {"folder": "/srv/p"}},
         "places": {
-            "Dots": {"members": ["author", "other"]},
+            "Author": {"members": ["author"]},
+            "Other": {"members": ["other"]},
             "GLM": {"instance": "oc", "model": "glm"}
         }
     })).unwrap();
@@ -82,7 +83,10 @@ fn an_item_returned_by_a_member_skips_that_member_in_the_route() {
     let starts = startable(configured, &fold(file), "p", &models, 1, 0, "r1", &[], &mut slots);
 
     assert_eq!(starts.len(), 1);
-    assert_eq!(starts[0].route[0].members, ["other"]);
+    assert_eq!(json!(starts[0].route), json!([
+        {"members": ["other"]},
+        {"instance": "oc", "model": "glm"}
+    ]));
 }
 
 #[test]

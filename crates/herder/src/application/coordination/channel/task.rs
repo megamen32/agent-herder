@@ -283,31 +283,27 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         }
     };
     let holder = current.and_then(|task| task.assignee.clone());
-    // An author explicitly releasing work must not remain its next assignee.
-    // Otherwise an expired due/old hold can turn the release into another letter
-    // to the same author instead of leaving the item for the route.
-    let released_by_holder = current.is_some_and(|task| task.assignee.as_deref() == Some(from.as_str()))
-        && asked == Some(GoalState::Open)
-        && given(&line.assignee).is_none()
-        && given(&line.due).is_none();
-    let assignee = if released_by_holder {
-        None
-    } else {
-        match (&line.assignee, asked) {
-            (Some(_), _) => given(&line.assignee).map(Into::into),
-            (None, Some(GoalState::Active)) => Some(from),
-            // Who puts work off knows it best and is asked first when it is due.
-            (None, Some(GoalState::Open)) => given(&line.due).map(|_| from),
-            (None, Some(_)) => holder.or(Some(from)),
-            (None, None) => holder,
-        }
-    };
-    let returned_by = if released_by_holder {
-        Some(line.goal.from.clone())
-    } else if asked == Some(GoalState::Active) || given(&line.assignee).is_some() || given(&line.due).is_some() {
+    let assigned = given(&line.assignee);
+    let due = given(&line.due);
+    // Inspect the sender before moving it into the assignee. A temporary
+    // hand-out claim is not a new member accepting the item.
+    let hands = super::super::hand_out::is_hands;
+    let returned_by = if freed && holder.as_deref() == Some(from.as_str()) && assigned.is_none() && due.is_none() {
+        Some(from.clone())
+    } else if assigned.is_some_and(|to| !hands(to))
+        || (!hands(&from) && (asked == Some(GoalState::Active) || due.is_some()))
+    {
         None
     } else {
         current.and_then(|task| task.returned_by.clone())
+    };
+    let assignee = match (&line.assignee, asked) {
+        (Some(_), _) => assigned.map(Into::into),
+        (None, Some(GoalState::Active)) => Some(from),
+        // Who puts work off knows it best and is asked first when it is due.
+        (None, Some(GoalState::Open)) => due.map(|_| from),
+        (None, Some(_)) => holder.or(Some(from)),
+        (None, None) => holder,
     };
     let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
     let kept = |new: &Option<String>, old: Option<String>| match new {
