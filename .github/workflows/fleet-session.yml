@@ -245,7 +245,7 @@ jobs:
     # One cargo invocation per crate builds the lib test binary and the integration tests together,
     # so dependencies compile once and linking overlaps.
     needs: [tested, scope]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.core != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) }}
+    if: (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.core != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
     name: Rust core tests (herder-http, herder, cd-updater)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -436,7 +436,7 @@ jobs:
 
   native-recovery:
     needs: [tested, scope]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.native != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) }}
+    if: (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.native != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04
     timeout-minutes: 25
