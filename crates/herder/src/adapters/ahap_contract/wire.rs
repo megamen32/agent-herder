@@ -73,6 +73,8 @@ pub mod error_code {
 
 dto!(Empty {;});
 dto!(Id {id:String;});
+dto!(ObserveTurn {id:String;turn_id:String,last_message_id:String});
+dto!(ObserveTurnResult {session_id:String,observation:crate::workflows::AskObservation;turn_id:String});
 dto!(Model {model:String;});
 dto!(FindNamed {name:String,cwd:String;});
 dto!(ListSessions {;options:ListSessionsOptions});

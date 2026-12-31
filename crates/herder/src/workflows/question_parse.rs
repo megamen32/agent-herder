@@ -24,7 +24,7 @@ pub(crate) fn leader_from_run(leader: Option<&Value>, source: &str) -> Result<Op
 }
 
 /// A child turn that ends with a question instead of an answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChildQuestion {
     pub question: String,
     #[serde(default)]
@@ -158,7 +158,7 @@ pub(crate) fn waiting_for(job: &JobRecord) -> Value {
 /// Static check only: the script is type-checked against the facade and never executed here.
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkflowCompletion {
     pub message_id: String,
     pub text: String,
