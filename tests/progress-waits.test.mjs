@@ -179,3 +179,18 @@ test("wait nodes show authorized human labels and do not display opaque session 
   assert.deepEqual([byId["opaque:unknown"].title,byId["opaque:unknown"].topic],["Сессия без названия",""]);
   assert.ok(Object.values(byId).every(i => !i.title.includes("opaque:")));
 });
+
+test("the wait map uses unanswered question rows and shares the holder node across directions", () => {
+  const questions = [
+    {topic:"t",seq:1,from:"alice",to:["bob"],at:"2026-01-02T00:00:00Z",question:"Can you check?"},
+    {topic:"t",seq:2,from:"bob",to:["charlie"],at:"2026-01-02T00:00:00Z",question:"Can you merge?"},
+    {topic:"t",seq:3,from:"unknown",to:[],at:null,question:"Anybody?"},
+    {topic:"t",seq:4,from:"bad",to:["bob"],question:"bad\ncontinuation"},
+  ];
+  const map = page.waitMap(page.waitItems([], [], new Set(), now, [], questions), "");
+  assert.equal(map.waiting, 3);
+  const chain = map.few.find(c => c.boxes.some(b => names(b) === "charlie"));
+  assert.deepEqual(shape([chain]), [[["charlie",0,2],["bob",1,1],["alice",2,0]]]);
+  assert.ok(JSON.stringify(map).includes("Can you check?"));
+  assert.ok(!JSON.stringify(map).includes("continuation"));
+});
