@@ -130,7 +130,7 @@ fn tagged_owner_text(text: &str) -> Option<String> {
             let after = &rest[start + open_prefix.len()..];
             let Some(end_open) = after.find('>') else { break };
             let attrs = &after[..end_open];
-            if attrs.split_whitespace().any(|part| part.trim_matches('"') == attribute) {
+            if attrs.contains(attribute) {
                 let body = &after[end_open + 1..];
                 let Some(end) = body.find(&close) else { break };
                 let content = body[..end].trim();
