@@ -54,8 +54,7 @@ fn detect_delivery_and_dependency_without_taking_over_other_conditions() {
 
 #[test]
 fn github_readings_report_the_actual_wait_and_repair_bad_prs() {
-    let c = fold(BASE);
-    let wait = current(&c.tasks["a"]).unwrap();
+    let wait = delivery(PR).unwrap();
     let facts = |conflict, passed, pending: Vec<&str>, failed: Vec<&str>, draft, state| {
         json!({
             "state": state, "conflict": conflict, "draft": draft,
@@ -147,18 +146,28 @@ fn merge_event_clears_a_future_date_and_makes_the_item_startable() {
     let wait = current(t).unwrap();
     assert_eq!(wait.stage, Stage::Merge);
     assert!(update(t, wait.clone(), Reading::Waiting(Stage::Merge), None).is_none());
-    for read in [Reading::Merged, Reading::Repair("PR checks failed")] {
-        let edit = update(t, wait.clone(), read, None).unwrap();
-        let data = decide_task(&c, "agent-herder", edit, &clock)
-            .unwrap()
-            .line
-            .unwrap();
-        let c = fold(&format!("{persisted}\n{data}"));
-        let t = &c.tasks["a"];
-        assert_eq!(standing(&c, t, NOW), Standing::Free);
-        assert!(t.until.is_none() && t.due.is_none() && t.deferred_by.is_none());
-        assert!(t.goal.note.as_deref().unwrap().contains(PR));
-    }
+    let red = json!({"state":"OPEN","checks":{"failed":["ci"]}});
+    let read = reading(&red, false, &wait).unwrap();
+    assert_eq!(read, Reading::Waiting(Stage::Repair));
+    let edit = update(t, wait, read, None).unwrap();
+    let data = decide_task(&c, "agent-herder", edit, &clock).unwrap().line.unwrap();
+    let persisted = format!("{persisted}\n{data}");
+    let c = fold(&persisted);
+    let t = &c.tasks["a"];
+    assert_eq!(standing(&c, t, NOW), Standing::Pull);
+    assert_eq!(t.due.as_deref(), Some("2027-01-06"));
+    assert_eq!(t.deferred_by.as_deref(), Some("planner"));
+    let wait = current(t).unwrap();
+    let edit = update(t, wait, Reading::Merged, None).unwrap();
+    let data = decide_task(&c, "agent-herder", edit, &clock)
+        .unwrap()
+        .line
+        .unwrap();
+    let c = fold(&format!("{persisted}\n{data}"));
+    let t = &c.tasks["a"];
+    assert_eq!(standing(&c, t, NOW), Standing::Free);
+    assert!(t.until.is_none() && t.due.is_none() && t.deferred_by.is_none());
+    assert!(t.goal.note.as_deref().unwrap().contains(PR));
 }
 
 #[test]

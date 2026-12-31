@@ -135,6 +135,7 @@ const itemLabel = t => t.title ? { title: t.title, what: "" } : { what: firstLin
 const blockedText = t => ({
   follower: "Разбирает агент, который следит за делом. С вас ничего не нужно.",
   planner: "Разбирает планировщик направления. С вас ничего не нужно.",
+  author: "Разбирает автор дела. С вас ничего не нужно.",
   coordinator: "Разбирает координатор проекта. С вас ничего не нужно.",
 })[t.blockedHandler?.kind] || "";
 function view(tasks, waiting, running, failed, now, project) {
@@ -202,7 +203,7 @@ const dateOf = due => { const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(due || ""
 const NEED = { owner: "ждёт вас", decide: "решается следующий шаг", moving: "движется", closed: "цель достигнута" };
 const deferred = t => !t.deferredBy ? "" : " · отложил " + ({ owner: "владелец", herder: "пастух" }[t.deferredBy] || "агент " + t.deferredBy);
 const later = t => (dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено") + deferred(t);
-const PULL_STATUS = { unknown: "ждёт сведений о PR", checks: "ждёт проверок PR", review: "ждёт готовности PR к слиянию", merge: "ждёт слияния PR", rollout: "ждёт выкладки PR" };
+const PULL_STATUS = { unknown: "ждёт сведений о PR", checks: "ждёт проверок PR", review: "ждёт готовности PR к слиянию", merge: "ждёт слияния PR", rollout: "ждёт выкладки PR", repair: "ждёт исправления PR" };
 const isPull = status => Object.values(PULL_STATUS).includes(status);
 function statusOf(t) {
   if (t.pullWait && !t.needsOwner) return (PULL_STATUS[t.pullWait.stage] || PULL_STATUS.unknown) + deferred(t);

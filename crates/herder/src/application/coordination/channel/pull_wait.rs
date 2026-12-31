@@ -16,6 +16,7 @@ pub(crate) enum Stage {
     Review,
     Merge,
     Rollout,
+    Repair,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,15 +174,24 @@ pub(crate) enum Reading {
 /// The shared head-check reader deduplicates reruns and treats cancelled
 /// checks as pending. Unknown mergeability is not evidence of a conflict.
 pub(crate) fn reading(pull: &Value, rolled_out: bool, wait: &PullWait) -> Option<Reading> {
+    let repair = |reason| {
+        if wait.start {
+            // Its own delivery item can return to work. A dependent item still
+            // cannot start before the named PR is actually merged or live.
+            Reading::Waiting(Stage::Repair)
+        } else {
+            Reading::Repair(reason)
+        }
+    };
     match pull["state"].as_str()? {
-        "CLOSED" => Some(Reading::Repair("The PR was closed without merging")),
+        "CLOSED" => Some(repair("The PR was closed without merging")),
         "MERGED" if !wait.rollout || rolled_out => Some(Reading::Merged),
         "MERGED" => Some(Reading::Waiting(Stage::Rollout)),
         "OPEN" => {
             if pull["conflict"] == true {
-                Some(Reading::Repair("The PR has a merge conflict"))
+                Some(repair("The PR has a merge conflict"))
             } else if !pull["checks"]["failed"].as_array()?.is_empty() {
-                Some(Reading::Repair("PR checks failed"))
+                Some(repair("PR checks failed"))
             } else if !pull["checks"]["pending"].as_array()?.is_empty()
                 || (pull["checks"]["passed"].as_u64()? == 0 && pull["mergeState"] != "CLEAN")
             {
@@ -252,14 +262,12 @@ pub(crate) fn update(
         }
         Reading::Repair(reason) => {
             line.goal.via = Some("pull-repair".into());
-            let action = if wait.start {
-                "Check and arrange repair of the dependency first; its rollout is still required before the original work."
-            } else {
-                "Continue in that PR; repair it instead of creating another."
-            };
-            line.goal.note = Some(format!("{reason}: {}. {action}\n{result}", wait.url));
+            line.goal.note = Some(format!(
+                "{reason}: {}. Continue in that PR; repair it instead of creating another.\n{result}",
+                wait.url
+            ));
             line.goal.state = Some(GoalState::Open);
-            line.assignee = Some(if task.size.is_none() || wait.start {
+            line.assignee = Some(if task.size.is_none() {
                 recovery.unwrap_or_default()
             } else {
                 String::new()

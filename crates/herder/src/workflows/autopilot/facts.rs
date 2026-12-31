@@ -273,6 +273,14 @@ fi
     }
 
     #[test]
+    fn the_pr_read_requests_and_exposes_the_merge_commit_for_rollout() {
+        let oid = "a".repeat(40);
+        let fact = pull_fact("u", &json!({"state":"MERGED","mergeCommit":{"oid":oid}}));
+        assert!(checks::GH_FIELDS.split(',').any(|field| field == "mergeCommit"));
+        assert_eq!(fact["mergeCommit"].as_str(), Some(oid.as_str()));
+    }
+
+    #[test]
     fn pull_fact_reports_conflict_base_and_unknown_mergeability() {
         let pull = |mergeable: Value, merge_state: Value| pull_fact("u", &json!({"state":"OPEN", "mergeable":mergeable,
             "mergeStateStatus":merge_state, "baseRefName":"main", "statusCheckRollup":[

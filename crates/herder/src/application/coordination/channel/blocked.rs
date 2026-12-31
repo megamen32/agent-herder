@@ -13,6 +13,7 @@ pub const QUESTION_READER: &str = "claude-goal-tree";
 pub enum Handler<'a> {
     Follower { name: &'a str },
     Planner { name: &'a str },
+    Author { name: &'a str },
     Coordinator { name: &'a str },
     Owner,
 }
@@ -56,7 +57,7 @@ pub fn handler<'a>(
     task: &'a Task,
     now_ms: i64,
 ) -> Option<Handler<'a>> {
-    if task.goal.state != GoalState::Blocked {
+    if task.goal.state != GoalState::Blocked || super::pull_wait::current(task).is_some() {
         return None;
     }
     if task.needs_owner
@@ -72,6 +73,13 @@ pub fn handler<'a>(
     }
     if let Some(name) = planner(c, topic, task, now_ms) {
         return Some(Handler::Planner { name });
+    }
+    let author = task.goal.from.as_str();
+    if !matches!(author, "owner" | super::deferred::HERDER)
+        && !super::super::hand_out::is_hands(author)
+        && reachable(c, author)
+    {
+        return Some(Handler::Author { name: author });
     }
     let name = c
         .addresses
@@ -104,7 +112,7 @@ pub(super) fn letter(
         }
         handler => {
             let name = match handler {
-                Handler::Follower { name } | Handler::Planner { name } => name,
+                Handler::Follower { name } | Handler::Planner { name } | Handler::Author { name } => name,
                 _ => address::COORDINATOR,
             };
             let note = task.goal.note.as_deref().map(start_of).unwrap_or_default();
@@ -160,6 +168,26 @@ mod tests {
             })
         );
         assert_eq!(handler(&c, "t", &c.tasks["plan"], 1), None);
+    }
+
+    #[test]
+    fn only_the_genuine_block_gets_one_letter_to_its_author() {
+        let input = r#"{"type":"join","from":"writer","session":"codex:three"}
+{"type":"task","from":"writer","id":"broken","text":"Investigate a failure","state":"blocked"}
+{"type":"task","from":"writer","id":"waiting","text":"Await a dependency","state":"blocked","until":"https://github.com/o/r/pull/42 is merged"}"#;
+        let c = fold(input);
+        let clock = Clock {
+            now_ms: 2,
+            at: "1970-01-01T00:00:00.002Z",
+            new_id: "mail",
+        };
+        assert_eq!(handler(&c, "t", &c.tasks["waiting"], 2), None);
+        let lines = due_lines(&c, "t", &clock);
+        assert_eq!(lines.len(), 1);
+        let reread = fold(&format!("{input}\n{}", lines[0]));
+        assert_eq!(reread.posts[0].to, ["writer"]);
+        assert!(reread.posts[0].text.contains("t/broken"));
+        assert!(due_lines(&reread, "t", &clock).is_empty());
     }
 
     #[test]

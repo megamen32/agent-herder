@@ -299,6 +299,7 @@ test("rendered legacy untitled task and question keep their prior labels", () =>
   assert.deepEqual(visible(render.line(ordinary, "t")), ["legacy-id", "t", "Old worker text"]);
   const question = { id: "legacy-question", topic: "t", what: "Old worker text", age: "1 ч", question: "Продолжать?", options: ["Да", "Нет"] };
   assert.deepEqual(visible(render.decide(question)), ["Продолжать?", "t · legacy-question · ждёт 1 ч"]);
+});
 
 test("a finished PR awaiting merge is not stuck; deferral names its author, not its assignee", () => {
   const pr = "https://github.com/o/r/pull/42";
@@ -313,4 +314,9 @@ test("a finished PR awaiting merge is not stuck; deferral names its author, not 
   }
 });
 
+test("a genuinely blocked item can be looked after by its author without involving the owner", () => {
+  const item = task("blocked-author", { state: "blocked", blockedHandler: { kind: "author", name: "writer" } });
+  const seen = page.view([item], [], [], [], now, "");
+  assert.equal(seen.stuck[0].why, "Разбирает автор дела. С вас ничего не нужно.");
+  assert.deepEqual(seen.asks, []);
 });

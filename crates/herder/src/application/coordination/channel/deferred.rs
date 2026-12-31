@@ -207,8 +207,10 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
     let mut letters = follow::silent(channel, topic, clock);
     let mut asked = Vec::new();
     for (key, task) in &channel.tasks {
-        let id = format!("{}-recovery-{}", clock.new_id, asked.len());
-        asked.extend(super::recovery::letter(channel, topic, task, &Clock { new_id: &id, ..*clock }));
+        if task.goal.state == GoalState::Blocked {
+            letters.extend(super::blocked::letter(channel, topic, task, clock.now_ms));
+            continue;
+        }
         if super::remind::come(task, clock.now_ms) && !super::tree::cancelled(channel, task) {
             let clock = Clock { new_id: &format!("{}-remind-{}", clock.new_id, asked.len()), ..*clock };
             let ask = super::remind::ask(task, HERDER);
