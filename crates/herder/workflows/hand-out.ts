@@ -70,7 +70,7 @@ export function advance(f: Follower, seen: Seen): Move {
     if (f.last) return finish(f.base, neverFinished, "not_done");
     const errors = f.errors + 1;
     if (errors === 3) return finish(f.base, `checks were not followed: ${seen.error}`);
-    return { move: "sleep", next: { ...f, errors, delayMs: interval } };
+    return { move: "sleep", next: { ...f, errors, plain: 0, delayMs: interval } };
   }
   const { state, checks } = seen.pull;
   if (state === "CLOSED") return finish(f.base, "the PR was closed");
@@ -78,7 +78,13 @@ export function advance(f: Follower, seen: Seen): Move {
   if (seen.pull.conflict === true) {
     const decision = `The PR conflicts with ${seen.pull.base}: merge origin/${seen.pull.base} into the branch, keep both sides, push`;
     if (f.repairs === 2 || f.last) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
-    return { move: "repair", note: decision, next: { ...f, errors: 0 } };
+    return { move: "repair", note: decision, next: { ...f, plain: 0, errors: 0 } };
+  }
+  // An unknown conflict state is not evidence that a no-check PR is safe to finish.
+  // Keep waiting (or report the deadline) and discard the no-check streak.
+  if (seen.pull.conflict == null) {
+    if (f.last) return finish(f.base, neverFinished, "not_done");
+    return { move: "sleep", next: { ...f, plain: 0, errors: 0, delayMs: interval } };
   }
   // Two reads apart, a PR with no checks registered is green as it stands (30.12.2026,
   // server-100: five items sat held ~12 h on such PRs, and the items after them never started).
@@ -86,17 +92,13 @@ export function advance(f: Follower, seen: Seen): Move {
     if (f.plain || f.last) return finish(f.base, "no checks run on this PR");
     return { move: "sleep", next: { ...f, plain: 1, errors: 0, delayMs: interval } };
   }
-  if (f.last && (seen.pull.conflict == null || checks.pending.length)) {
-    return finish(f.base, neverFinished, "not_done");
-  }
-  if (seen.pull.conflict == null) return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
   if (checks.pending.length) {
     return { move: "sleep", next: { ...f, plain: 0, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, rarest) } };
   }
   if (!checks.failed.length) return finish(f.base, "all checks green");
   const decision = checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`).join("\n");
   if (f.repairs === 2 || f.last) return finish(f.base, `Failed checks:\n${decision}`, "not_done");
-  return { move: "repair", note: decision, next: { ...f, errors: 0 } };
+  return { move: "repair", note: decision, next: { ...f, plain: 0, errors: 0 } };
 }
 
 type Held = { topic: string; id: string; me: string; run_id: string };

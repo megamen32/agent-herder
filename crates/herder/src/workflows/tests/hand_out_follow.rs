@@ -12,7 +12,7 @@ export default async function main() {
   const green = { passed: 2, failed: [], pending: [] } as any;
   const red = { passed: 0, failed: [{ name: "ci", detailsUrl: null }], pending: [] } as any;
   const pull = (state: any, conflict: any, checks: any): Seen =>
-    ({ kind: "read", pull: { url: "u", state, draft: false, branch: "b", mergeable: "MERGEABLE", conflict, base: "main", checks } });
+    ({ kind: "read" as const, pull: { url: "u", state, draft: false, branch: "b", mergeable: "MERGEABLE", conflict, base: "main", checks } });
   const first: any = advance({ ...base }, pull("OPEN", false, noChecks));
   const second: any = advance({ ...base, plain: 1 }, pull("OPEN", false, noChecks));
   const queuedAgain: any = advance({ ...base, plain: 1 }, pull("OPEN", false, queued));
@@ -30,8 +30,8 @@ export default async function main() {
     failedCheck: [failedCheck.move, failedCheck.note?.includes("ci")],
     gone: deadRunNote(item, { state: "failed", error: "boom" }, 0)?.includes("ended failed: boom"),
     cancelled: deadRunNote(item, { state: "cancelled" }, 0)?.includes("ended cancelled"),
-    waiting: deadRunNote(item, { state: "waiting" }, 0),
-    interrupted: deadRunNote(item, { state: "interrupted" }, 0),
+    waiting: deadRunNote(item, { state: "waiting", updated_at_ms: minute }, 32 * minute),
+    interrupted: deadRunNote(item, { state: "interrupted", updated_at_ms: minute }, 32 * minute),
     lostAnswer: deadRunNote(item, { state: "completed", updated_at_ms: minute }, 32 * minute)?.includes("ended without an answer for this item"),
     settled: deadRunNote(item, { state: "completed", updated_at_ms: minute }, 20 * minute),
     foreign: deadRunNote({ ...item, me: "herder-hands-r2" }, { state: "failed" }, 0),

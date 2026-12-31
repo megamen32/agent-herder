@@ -19,7 +19,7 @@ test.each([
   [{}, { kind: "woke", nowMs: day }, { move: "read", next: { ...base, last: true } }],
   [{ last: true }, { kind: "read", pull: { ...empty, checks: { ...empty.checks, pending: ["lint"] } } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
   [{ last: true }, { kind: "read", pull: empty }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nno checks run on this PR` }],
-  [{ last: true }, { kind: "read", pull: { ...empty, conflict: null } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nno checks run on this PR` }],
+  [{ last: true }, { kind: "read", pull: { ...empty, conflict: null } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
   [{ last: true }, { kind: "read", error: "offline" }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
   [{ last: true }, { kind: "read", pull: good }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{ last: true }, { kind: "read", pull: { ...empty, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
@@ -375,6 +375,12 @@ test.each([
   [{ topic: "p", id: "a", me: "other-agent", run_id: "run-1" }, { state: "failed", error: "x" }, undefined],
 ] as [any, any, string | undefined][]) ("only dead hand-out holders are released %#", (item, run, expected) => {
   expect(deadRunNote(item, run)).toBe(expected);
+});
+
+test("a stale completed run is released only after the grace period", () => {
+  const item = { topic: "p", id: "a", me: "herder-hands-run-1", run_id: "run-1" };
+  expect(deadRunNote(item, { state: "completed", updated_at_ms: 60000 }, 20 * 60000)).toBeUndefined();
+  expect(deadRunNote(item, { state: "completed", updated_at_ms: 60000 }, 32 * 60000)).toBe("Hand-out run run-1 ended completed: ended without an answer for this item");
 });
 
 test.each([
