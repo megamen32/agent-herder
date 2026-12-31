@@ -29,6 +29,7 @@ export type Pull = {
   repo: string; number: number; title: string; labels: string[]; author: string; fork: boolean; draft: boolean;
   head: string; branch: string; base: string; mergeable: string; merge: string; rollup: string | null;
   committedMs: number; updatedMs: number; checkedMs: number; checks: Check[];
+  evidence?: { complete: boolean; checks: unknown[] };
   joins?: number[]; // the line "Joins: #1, #2" of its description: PRs that somebody put together by hand
 };
 export type Thread = { resolved: boolean; outdated: boolean; author: string; last: string; url: string; body: string };
@@ -180,9 +181,14 @@ export function apart(ours: string[], theirs: string[]) {
 export const requested = (body: string) => /requested|по чьей просьбе\s+(?!<!--|##)\S|claude\.ai\/code|session_|goal_set|item [\w-]+\/[\w-]+/i.test(body);
 
 // One page at a time: herder cuts the output of a process at 64 KiB, and GitHub gives up after 10 seconds. The first line names the next page.
-const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String){search(query:"is:pr is:open ${owners.map(owner => `user:${owner}`).join(" ")} archived:false",type:ISSUE,first:25,after:$after){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{
+const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String){search(query:"is:pr is:open ${owners.map(owner => `user:${owner}`).join(" ")} archived:false",type:ISSUE,first:25,after:$after){issueCount pageInfo{hasNextPage endCursor} nodes{... on PullRequest{
 number title body isDraft mergeable mergeStateStatus isCrossRepository updatedAt headRefName headRefOid baseRefName author{login} repository{nameWithOwner} labels(first:20){nodes{name}}
-commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,joins:[(.body//"")|scan("(?im)^Joins:.*")|scan("#([0-9]+)")[0]|tonumber],head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" then {name:"",app,state,run:null} else . end]|unique})'`;
+commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){totalCount nodes{__typename ... on CheckRun{databaseId name status conclusion startedAt completedAt checkSuite{app{slug} workflowRun{databaseId workflow{databaseId}}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {count:.data.search.issueCount,next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,joins:[(.body//"")|scan("(?im)^Joins:.*")|scan("#([0-9]+)")[0]|tonumber],head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" then {name:"",app,state,run:null} else . end]|unique,evidence:(if .repository.nameWithOwner=="megamen32/agent-herder" then
+  [$k[]|select(.checkSuite.app.slug=="github-actions" and (.conclusion|IN("SUCCESS","FAILURE","TIMED_OUT","STARTUP_FAILURE","ACTION_REQUIRED","ERROR")))] as $jobs
+  |{complete:($c.oid==.headRefOid and ($c.statusCheckRollup.contexts.totalCount//0)==($k|length)
+      and all($jobs[]; .databaseId!=null and .checkSuite.workflowRun.databaseId!=null and .checkSuite.workflowRun.workflow.databaseId!=null and .completedAt!=null)),
+    checks:[$jobs[]|{id:.databaseId,run:.checkSuite.workflowRun.databaseId,workflow:.checkSuite.workflowRun.workflow.databaseId,name,state:.conclusion,start:(.startedAt|ms),end:(.completedAt|ms)}]}
+  else null end)})'`;
 
 const read = `gh api graphql -f owner="\${1%/*}" -f name="\${1#*/}" -F number="$2" -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){body reviewThreads(first:100){nodes{isResolved isOutdated first:comments(first:1){nodes{url body author{login}}} last:comments(last:1){nodes{author{login}}}}}}}}' --jq '.data.repository.pullRequest|{body:(.body//""),threads:[.reviewThreads.nodes[]|{resolved:.isResolved,outdated:.isOutdated,author:(.first.nodes[0].author.login//""),last:(.last.nodes[0].author.login//""),url:(.first.nodes[0].url//""),body:((.first.nodes[0].body//"")[0:1500])}]}'`;
 
@@ -274,12 +280,26 @@ gh api -X DELETE "repos/$repo/git/refs/heads/$branch" --silent 2>/dev/null || tr
 export default async function main() {
   const time = await now();
   const pulls: Pull[] = [];
+  let count: number | undefined, complete = true;
   for (let next: string | null = ""; next !== null;) {
     const [page, ...rows]: any[] = (await retry(3, () => shell(scan, next!))).split("\n").filter(Boolean).map(line => JSON.parse(line));
+    count ??= page.count;
+    complete &&= count === page.count;
     pulls.push(...rows);
     next = page.next;
   }
   const off: string[] = await state.get("off") ?? offByDefault;
+  // Journal the observed GitHub stops before any rerun, repair or merge can erase the rollup.
+  // Evidence failure must not change who can merge; the missing slot suppresses recommendations.
+  try {
+    await git({ op: "ci-observe", scan: {
+      at: time,
+      complete: complete && count === pulls.length && new Set(pulls.map(keyOf)).size === count
+        && !off.includes("megamen32/agent-herder"),
+      pulls: pulls.filter(p => p.repo === "megamen32/agent-herder" && owners.includes(p.author) && !p.fork && !withdrawn(p))
+        .map(p => ({number:p.number, head:p.head, complete:p.evidence?.complete ?? false, checks:p.evidence?.checks ?? []})),
+    }});
+  } catch (e) { await log(`CI evidence unavailable: ${String(e)}`); }
   const items: Item[] = (await herder("goal_list", { topic, all: true })).tasks;
   const tries: Counts = await state.get("tries") ?? {}, reruns: Counts = await state.get("reruns") ?? {};
   const seen: { [key: string]: string } = await state.get("seen") ?? {};

@@ -118,6 +118,9 @@ interface GitPull {
   checks: { passed: number; failed: { name: string; detailsUrl: string | null }[]; pending: string[] };
 }
 declare function git(operation: { op: "pull"; url: string }): Promise<GitPull>;
+/** Internal receipts of the merge-green controller, read by daily-check. */
+declare function git(operation: { op: "ci-observe"; scan: unknown }): Promise<null>;
+declare function git(operation: { op: "ci-fade"; at: number }): Promise<string>;
 /** Read-only git for one repository on this host. */
 declare function git(operation: { op: "branches"; path: string; main?: string }): Promise<GitBranches>;
 declare function git(operation: { op: "diff"; path: string; base: string; head: string; files?: string[]; max_bytes?: number; full?: boolean }): Promise<GitDiff>;

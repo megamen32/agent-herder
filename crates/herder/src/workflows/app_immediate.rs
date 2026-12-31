@@ -72,6 +72,9 @@ impl WorkflowApplication {
                     .ok_or_else(|| "cloud callback is unavailable".to_owned())?;
                 callback.send(session_ref, message, &call.key)
             }
+            "git" if matches!(call.args["op"].as_str(), Some("ci-observe" | "ci-fade")) => {
+                super::check_fade::run(self, run_id, call).await
+            }
             "git" if call.args["op"] == "pull" => {
                 let url = call.args["url"].as_str().ok_or("git pull url is required")?;
                 autopilot::pull(url, std::path::Path::new("gh")).await

@@ -71,6 +71,10 @@ fn morning_using_reads(
                     json!({"exitCode": 0, "stdout": stdout, "truncated": false})
                 }
                 ("sleep", _) => Value::Null,
+                ("git", _) if call.args["op"] == "ci-fade" => {
+                    assert_eq!(call.args["at"], at);
+                    json!("Затухание проверок: нет непрерывной записи; кандидатов нет.")
+                }
                 ("mcp", Some("list_locations")) => json!({"state": "done", "host_status": [
                     {"host_id": "archive", "ok": true, "state": "ok"},
                     {"host_id": "server-100", "ok": true, "state": "ok"},
@@ -209,6 +213,7 @@ fn a_good_morning_runs_in_the_engine_and_is_filed_under_its_moscow_day() {
         assert_eq!((result["date"].as_str(), saved.as_str()), (Some(day), day));
         assert_eq!(letter["nonce"], format!("daily-check:{}", iso(at)));
         assert!(letter["text"].as_str().unwrap().contains("let the cheap model press the buttons itself"));
+        assert!(letter["text"].as_str().unwrap().contains("Затухание проверок: нет непрерывной записи; кандидатов нет."));
     }
 }
 
