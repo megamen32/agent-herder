@@ -331,6 +331,60 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn pending_usage_report_survives_rejection_until_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let topic = store.topic_path("usage-test").unwrap();
+        fs::create_dir_all(topic.parent().unwrap()).unwrap();
+        let bind = |session: &str, at: i64| {
+            let join = json!({"type":"join", "from":"lead", "session":session});
+            let role = json!({
+                "type":"address", "from":"owner", "name":"coordinator",
+                "kind":"role", "holder":"lead", "untilMs":at + 100_000, "atMs":at
+            });
+            fs::write(&topic, format!("{join}\n{role}\n")).unwrap();
+        };
+
+        let now = 1_798_621_200_000;
+        let mut state: State = serde_json::from_value(json!({
+            "pending": {
+                "topic":"usage-test", "recipient":"lead",
+                "session":"claude-web:chan_ABC", "at":now
+            },
+            "accounts": {}
+        }))
+        .unwrap();
+        let path = dir.path().join(FILE);
+        publish(&path, &state).unwrap();
+        let pending = fs::read(&path).unwrap();
+
+        bind("chan_DEF", now);
+        flush(&store, &path, &mut state, now).unwrap();
+        assert!(state.pending.is_some(), "a rejected send must remain pending");
+        assert_eq!(state.reported, None);
+        assert_eq!(fs::read(&path).unwrap(), pending);
+        assert!(store.read(&topic).unwrap().posts.is_empty());
+
+        let retry = now + HOUR_MS;
+        bind("chan_ABC", retry);
+        let mut state: State = serde_json::from_slice(&pending).unwrap();
+        flush(&store, &path, &mut state, retry).unwrap();
+        assert!(state.pending.is_none());
+        assert_eq!(state.reported, Some(retry));
+        assert_eq!(store.read(&topic).unwrap().posts.len(), 1);
+        let saved: State = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.pending.is_none());
+        assert_eq!(saved.reported, Some(retry));
+
+        // Replay the original pending record as if the process had stopped
+        // after appending the post but before saving the receipt.
+        let mut state: State = serde_json::from_slice(&pending).unwrap();
+        flush(&store, &path, &mut state, retry + HOUR_MS).unwrap();
+        assert!(state.pending.is_none());
+        assert_eq!(store.read(&topic).unwrap().posts.len(), 1);
+    }
+
+    #[test]
     fn only_session_identifiers_in_unrestricted_rows_are_selected() {
         let project = json!({"channel_session_id":"cse_ABC"});
         let rows = [
