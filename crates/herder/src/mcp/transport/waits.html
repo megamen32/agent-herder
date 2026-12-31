@@ -1,7 +1,7 @@
 <style>
 /* «Кто кого ждёт»: продолжение progress.html, цвета и значки оттуда же. */
-.modes{margin:0 0 16px}.modes+#board .legend{margin:0}.legend .holds{width:24px;height:24px;font-size:13px}.asks{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
-.wait{position:relative;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--k,var(--limb));border-radius:8px;padding:7px 9px;font-size:14px;line-height:1.27;overflow-wrap:break-word}
+.modes{margin:0 0 16px}.map-key .holds{width:24px;height:24px;font-size:13px}.asks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:10px}
+.wait{position:relative;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--k,var(--limb));border-radius:8px;padding:7px 9px;font-size:14px;line-height:1.27;overflow-wrap:anywhere}
 .wait>button{display:block;width:100%;min-height:0;padding:0;border:0;background:none;text-align:left;line-height:inherit;font-size:inherit}
 .wait.k-ask,.wait.k-stuck{border-color:var(--k)}.wait .line{display:flex;gap:7px}.wait .line+.line{margin-top:7px;padding-top:7px;border-top:1px solid var(--line)}.wait .mark{width:14px;height:14px;margin-top:2px;font-size:10px}
 .wait small{display:block;font-size:13px;font-weight:400;color:var(--dim)}.wait small.still{color:var(--wait);font-weight:600}
@@ -27,7 +27,6 @@ const goingOf = runs => { const last = arr(runs).filter(r => r.result).sort((a, 
 const CHECKS = "github/checks";
 function waitItems(tasks, going, lost, now) {
   const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
-  const short = text => { const s = text.split(/(?<=[^\d\s]{2})[.:;]\s/)[0]; return s.length > 80 ? s.slice(0, 79).trimEnd() + "…" : s; };
   const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
   const keys = new Set(live.map(t => keyOf(t.topic, t.id)));
   const items = live.map(t => {
@@ -37,7 +36,7 @@ function waitItems(tasks, going, lost, now) {
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
     const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
     const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
-    return { key, id: t.id, topic: t.topic, title: t.title || short(titleOf(t)) || t.id, note: firstLine(t.note), who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
+    return { key, id: t.id, topic: t.topic, title: titleOf(t) || t.id, detail: itemLabel(t).detail, filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note), who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
       kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
       said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
       still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
@@ -111,7 +110,17 @@ function waitMap(items, project) {
   const wide = c => c.holds > 2 || c.boxes.some(b => b.col > 1);
   const drawn = new Set(clusters.flatMap(c => c.boxes.flatMap(b => b.items.map(i => i.key))));
   return { asks: items.filter(i => i.kind === "ask" && mine(i)), big: clusters.filter(wide), few: clusters.filter(c => !wide(c)),
-    stuck: items.filter(i => i.kind === "stuck" && mine(i) && !drawn.has(i.key)), waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : b.items.filter(i => i.loop).length), 0), 0) };
+    stuck: items.filter(i => (i.kind === "stuck" || i.problem) && mine(i) && !drawn.has(i.key)), waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : b.items.filter(i => i.loop).length), 0), 0) };
+}
+/* Убрали связь — оставляем видимого соседа отдельной карточкой. */
+function filteredWaitMap(items, project, hidden) {
+  const members = m => [...new Map([...m.asks, ...m.stuck, ...[...m.big, ...m.few]
+    .flatMap(c => c.boxes.flatMap(b => b.items))].map(i => [i.key, i])).values()];
+  const canonical = items.map(i => ({ ...i, kind: i.filterKind || i.kind, problem: i.kind === "stuck" }));
+  const original = waitMap(canonical, project), visible = members(original).filter(i => !hidden.has(i.kind));
+  if (visible.length === members(original).length) return { ...original, loose: [] };
+  const map = waitMap(visible, project), drawn = new Set(members(map).map(i => i.key));
+  return { ...map, loose: visible.filter(i => !drawn.has(i.key) && i.key !== CHECKS) };
 }
 /* Место каждой карточки: столбец за столбцом, соседи по линии рядом, без наложений. */
 function placeWaits(boxes, high, gap = 12) {
@@ -151,11 +160,11 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   const more = (b, i) => {
     const part = el("div");
     if (b.items.length > 1) part.append(el("p", "", i.title));
-    [i.topic && [i.topic, i.who && (i.kind === "active" ? "делает " : "за ") + i.who].filter(Boolean).join(" · "), i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    [i.topic && [i.topic, i.who && (i.kind === "active" ? "делает " : "за ") + i.who].filter(Boolean).join(" · "), i.question, i.until && "Пока не: " + i.until, i.note, i.detail].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
     if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
     return part;
   };
-  const card = (b, root, also) => {
+  const card = (b, root, also, layout = () => {}) => {
     const many = b.items.length > 3, first = b.items[0], key = "wait/" + first.key;
     const e = el("div", "wait k-" + first.kind + (root ? " root" : "") + (many ? " many" : "")), face = el("button"), told = el("div", "told");
     if (many) {
@@ -166,7 +175,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     b.items.forEach(i => told.append(more(b, i)));
     face.type = "button";
     const show = () => { const open = opened.has(key); told.hidden = !open; e.classList.toggle("open", open); face.setAttribute("aria-expanded", String(open)); };
-    face.addEventListener("click", () => { if (!opened.delete(key)) opened.add(key); show(); });
+    face.addEventListener("click", () => { if (!opened.delete(key)) opened.add(key); show(); layout(); });
     e.append(face, told); show();
     return e;
   };
@@ -174,11 +183,12 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   const wide = c => {
     const outer = el("div", "map"), inner = el("div"), root = rootOf(c), cards = new Map(), byId = new Map(c.boxes.map(b => [b.id, b]));
     const left = b => b.col ? ROOT + GAP + (b.col - 1) * (LEAF + GAP) : 0, width = b => b.col ? LEAF : ROOT;
-    for (const b of c.boxes) { const e = card(b, b === root); e.style.left = left(b) + "px"; e.style.width = width(b) + "px"; inner.append(e); cards.set(b, e); }
+    for (const b of c.boxes) { const e = card(b, b === root, 0, () => place()); e.style.left = left(b) + "px"; e.style.width = width(b) + "px"; inner.append(e); cards.set(b, e); }
     outer.append(inner);
-    later.push(() => {
-      const closed = new Map([...cards].map(([b, e]) => { const told = e.lastChild, was = told.hidden; told.hidden = true; const h = e.offsetHeight; told.hidden = was; return [b, h]; }));
-      const high = b => closed.get(b), { cols, height, at } = placeWaits(c.boxes, high), ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+    const place = () => {
+      inner.querySelector("svg")?.remove();
+      const heights = new Map([...cards].map(([b, e]) => [b, e.offsetHeight]));
+      const high = b => heights.get(b), { cols, height, at } = placeWaits(c.boxes, high), ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
       inner.style.height = height + "px"; inner.style.width = (cols > 1 ? ROOT + (cols - 1) * (LEAF + GAP) : ROOT) + "px"; svg.setAttribute("aria-hidden", "true");
       for (const b of c.boxes) {
         cards.get(b).style.top = at.get(b) + "px";
@@ -188,7 +198,8 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
         }
       }
       inner.prepend(svg);
-    });
+    };
+    later.push(place);
     return outer;
   };
   /* Телефон: то же деревом, дело стоит под последним, кого ждёт. */
@@ -203,15 +214,13 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     return outer;
   };
   const cards = (title, list) => { if (!list.length) return; const grid = el("div", "asks"); list.forEach(i => grid.append(card({ items: [i], holds: 0 }))); box.append(el("h2", "", title), grid); };
-  const key = el("div", "legend"), seen = new Set([...map.asks, ...map.stuck, ...[...map.big, ...map.few].flatMap(c => c.boxes.flatMap(b => b.items))].map(i => i.kind));
-  if (map.big.length) { const s = el("span"); s.append(el("i", "holds", "9"), "столько дел держит"); key.append(s); }
-  Object.entries(WORDS).filter(([kind]) => seen.has(kind)).forEach(([kind, word]) => { const s = el("span"); s.append(mark(kind), kind === "open" ? "ждёт" : word); key.append(s); });
-  if (seen.size) box.append(key);
+  if (map.big.length) { const key = el("div", "map-key legend"), s = el("span"); s.append(el("i", "holds", "9"), "столько дел держит"); key.append(s); box.append(key); }
   cards("Ждут вас", map.asks);
   if (map.big.length) { box.append(el("h2", "", "Держат больше всего")); map.big.forEach(c => box.append((phone ? tall : wide)(c))); }
   if (map.few.length) { const grid = el("div", phone ? "" : "few"); map.few.forEach(c => grid.append((phone ? tall : wide)(c))); box.append(el("h2", "", "Держат немного"), grid); }
   cards("Встали", map.stuck);
-  if (!seen.size) box.append(el("p", "dim", "Никто никого не ждёт."));
+  cards("Без видимых связей", map.loose || []);
+  if (!map.asks.length && !map.stuck.length && !map.big.length && !map.few.length && !map.loose?.length) box.append(el("p", "dim", "Никто никого не ждёт."));
   return () => later.forEach(place => place());
 }
 </script></body></html>

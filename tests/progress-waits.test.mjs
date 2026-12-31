@@ -5,7 +5,7 @@ import test from "node:test";
 
 const pureOf = name => readFileSync(new URL(`../crates/herder/src/mcp/transport/${name}`, import.meta.url), "utf8")
   .split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const page = new Function(`${pureOf("progress.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,goingOf}`)();
+const page = new Function(`${pureOf("progress.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,filteredWaitMap,placeWaits,goingOf}`)();
 
 const now = Date.parse("2026-12-30T02:00:00Z"), at = "2026-12-30T01:30:00Z";
 const task = (id, more) => ({ id, topic: "t", text: id, title: id, at, state: "open", ...more });
@@ -105,4 +105,12 @@ test("equivalent reorderings of visible tasks and references yield the same grap
   const map = page.waitMap(items(tasks), "");
   assert.ok(map.stuck.some(i => i.key === "t/missing"));
   assert.ok(!JSON.stringify(shapeOf(tasks)).includes("unlisted/opaque"));
+});
+
+test("map filters keep visible neighbours even when their connecting card is hidden", () => {
+  const fixtures = items([task("working", { state: "active", assignee: "codex" }),
+    task("queued", { after: ["working"] }), task("later", { after: ["queued"], standing: "later" })]);
+  const map = page.filteredWaitMap(fixtures, "t", new Set(["open", "done"]));
+  assert.deepEqual(map.loose.map(i => i.id).sort(), ["later", "working"]);
+  assert.deepEqual([...map.big, ...map.few], []);
 });
