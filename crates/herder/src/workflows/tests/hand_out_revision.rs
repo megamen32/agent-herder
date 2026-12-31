@@ -46,8 +46,10 @@ impl ApplicationPort for EditedItem {
                         prompt: format!("one: you do this one item of the shared list \"p\".\n\n{text}\n\nDone when: {check}"),
                         brief_revision: hand_out::brief_revision(text, Some(check)),
                         route: vec![Place { instance: "test-instance".into(), model: Some("test-model".into()), members: vec![] }],
+                        steps: vec![],
                         away: vec![],
                         router: None,
+                        awaited: false,
                     };
                     json!({"start":[start],"held":[]})
                 }
@@ -137,7 +139,7 @@ impl WorkflowCompletionReader for EditedItem {
         };
         Ok(Some(WorkflowCompletion {
             message_id,
-            text: json!({"outcome":"done","result":result}).to_string(),
+            text: json!({"outcome":"done","result":result,"checked":"no_code"}).to_string(),
         }))
     }
 }
