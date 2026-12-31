@@ -38,7 +38,7 @@ def jobs_of_a_draft(text: str) -> list[str]:
     jobs = re.split(r"^  (?=[\w-]+:\n)", text.split("\njobs:\n", 1)[1], flags=re.M)[1:]
     conditions = {job.split(":", 1)[0]: re.search(r"^    if: (.+)$", job, re.M) for job in jobs if "\n    needs:" not in job}
     never = ("pull_request.draft", "event_name == 'push'", "github.event_name != 'pull_request' &&", "(github.event_name != 'pull_request' || contains(")
-    return [name for name, found in conditions.items() if not found or not any(part in found[1] for part in never)]
+    return [name for name, found in conditions.items() if not found or not (found[1].startswith('inputs.integration') or any(part in found[1] for part in never))]
 
 
 def test_a_draft_takes_one_machine_until_it_is_ready():
@@ -51,3 +51,18 @@ def test_a_draft_takes_one_machine_until_it_is_ready():
     # Its matrix has one part for a draft: compile and unit tests of the changed crates.
     assert """&& '["draft"]' ||""" in on_pr["fleet-session.yml"]
     assert [name for name, text in on_pr.items() if "ready_for_review" not in text] == []
+
+def test_integration_mode_allocates_no_runner_for_an_own_pr():
+    for path in WORKFLOWS.glob("*.yml"):
+        text = path.read_text()
+        if not re.search(r"^  pull_request:", text, re.M):
+            continue
+        jobs = re.split(r"^  (?=[\w-]+:\n)", text.split("\njobs:\n", 1)[1], flags=re.M)[1:]
+        for job in jobs:
+            if "\n    needs:" in job:
+                continue
+            condition = re.search(r"^    if: (.+)$", job, re.M)[1]
+            assert ("github.event.pull_request.head.repo.full_name != github.repository" in condition
+                    and "vars.INTEGRATION_CI != 'merge'" in condition
+                    and "vars.INTEGRATION_CI != 'check'" in condition
+                    or condition.startswith(("inputs.integration", "github.event_name == 'push' &&"))), (path.name, condition)

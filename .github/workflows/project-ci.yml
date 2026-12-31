@@ -1,13 +1,13 @@
 name: Project CI (shared)
 
-# One way of checking for every repository of the owner: short on a pull request, full once on a batch of
-# merge-green (label `full-ci`), at night and by hand; main repeats nothing that passed on the same files.
+# Short then full once on integration; forks and rollback keep short PR checks.
+# Main repeats nothing that passed on the same files.
 # How to take it into a repository: docs/project-ci.md.
 on:
   workflow_call:
     inputs:
       short:
-        description: 'Commands of a few minutes that every pull request runs'
+        description: 'Commands of a few minutes to compile and run unit tests'
         type: string
         required: true
       full:
@@ -36,7 +36,9 @@ jobs:
     name: Project checks
     # A draft takes no machine, and a stranger's pull request never runs on the owner's own one.
     if: >-
-      !github.event.pull_request.draft && (!contains(inputs.runner, 'self-hosted') ||
+      !github.event.pull_request.draft &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository ||
+      (vars.INTEGRATION_CI != 'merge' && vars.INTEGRATION_CI != 'check')) && (!contains(inputs.runner, 'self-hosted') ||
       github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ fromJSON(inputs.runner) }}
     timeout-minutes: ${{ inputs.minutes }}
@@ -57,7 +59,7 @@ jobs:
           full=true tested=false
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$LABELLED" != true ]; then full=false; fi
           # A mark counts only from a run of this repository itself: a fork could name its files at will.
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" != refs/heads/integration ]; then
             tested=$(curl -fsS --max-time 30 -H "Authorization: Bearer $GH_TOKEN" \
               "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-full-$tree" |
               python3 -c 'import json,sys; print(str(any(not a["expired"] and a["workflow_run"]["head_repository_id"] == a["workflow_run"]["repository_id"] for a in json.load(sys.stdin)["artifacts"])).lower())') || tested=false
@@ -78,10 +80,10 @@ jobs:
         if: inputs.full != '' && steps.plan.outputs.full == 'true' && steps.plan.outputs.tested != 'true'
         run: ${{ inputs.full }}
       - name: Remember which files passed
-        if: github.event_name == 'pull_request' && steps.plan.outputs.full == 'true'
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/integration') && steps.plan.outputs.full == 'true'
         run: echo "${{ steps.plan.outputs.tree }}" > "$RUNNER_TEMP/tested-tree"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'pull_request' && steps.plan.outputs.full == 'true'
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/integration') && steps.plan.outputs.full == 'true'
         with:
           name: tested-full-${{ steps.plan.outputs.tree }}
           path: ${{ runner.temp }}/tested-tree

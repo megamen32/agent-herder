@@ -39,8 +39,16 @@ def test_every_lane_leaves_its_mark_and_asks_for_it():
     for lane, name in [("core", "rust-core-tests"), ("native", "native-recovery"), ("browser", "browser-full")]:
         condition = re.search(r"^    if: (.+)$", job(FLOW, name), re.M)[1]
         # `!cancelled()`: without a gate (a PR, the night) or with a broken one the tests run.
-        assert condition.endswith(" && !cancelled()") and f"needs.tested.outputs.{lane} != 'true'" in condition
+        assert " && !cancelled()" in condition and f"needs.tested.outputs.{lane} != 'true'" in condition
 
 
 def test_the_fast_tier_runs_on_a_batch_too():
-    assert re.search(r"^    if: (.+)$", job(FLOW, "rust-fast"), re.M)[1] == "github.event_name == 'pull_request'"
+    condition = re.search(r"^    if: (.+)$", job(FLOW, "rust-fast"), re.M)[1]
+    assert "github.event_name == 'pull_request'" in condition and "|| (inputs.integration" in condition
+    # After an integration push there is no github.base_ref.
+    assert "github.base_ref || 'main'" in job(FLOW, "rust-fast")
+    for name in ("browser-full", "rust-core-build", "rust-core-tests", "native-recovery"):
+        block = job(FLOW, name)
+        assert "needs.rust-fast.result == 'success'" in block
+        assert "needs.architecture.result == 'success'" in block
+        assert "needs.routing.result == 'success'" in block

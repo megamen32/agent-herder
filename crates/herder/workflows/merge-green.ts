@@ -1,10 +1,7 @@
 // Merges the owner's finished pull requests by itself: no model looks, merges or decides. What stands
 // in the way (conflict, red check, unanswered P0/P1 review) becomes an item for the cheap models of
 // the topic `ci-repair` (worker-models.json). It never rolls anything out.
-// When several PRs of one repository wait for GitHub's machines, they go through the checks together as one
-// batch: a PR of its own whose branch merge-batch/… holds the heads of its members (owner, 27.12.2026). A
-// PR joins while it still waits (owner, 30.12.2026); the halves of a red batch find who broke it, and a
-// fresh worker repairs that one while the others land.
+// Opted-in repositories send ready heads to the standing integration CI lane; no individual run is required.
 // Save as merge-green on opencode-noticeplace-local. Needs trusted exec with a signed-in gh.
 // Off for one PR: draft, or "do not merge" in its title or a label. Off for a repository: put its full
 // name into the list `off` of the workflow state (it replaces the list below).
@@ -16,7 +13,7 @@ const topic = "ci-repair", me = "merge-green", owners = ["megamen32", "bezrabot"
 const offByDefault = ["ServersAdministartion", "bezhands", "gptadmin", "mesh-core"].flatMap(name => owners.map(o => `${o}/${name}`));
 const minute = 60000, day = 1440 * minute;
 const settle = 5 * minute;   // reviewers answer a few minutes after the checks; the second look comes 5 later
-const stopped = 180 * minute; // checks are cancelled on purpose, to make room: they begin again only when nobody came back
+const stopped = 180 * minute; // the legacy/fork path gives a cancelled check time to come back
 const quiet = 60 * minute;   // whoever opened it may be repairing it
 const stale = day;           // checks older than this are run again on top of the present base
 const old = 3 * day;         // older heads are sorted by somebody who reads them
@@ -40,22 +37,19 @@ export const itemOf = (p: Pull) => `pr-${p.repo.split("/")[1]}-${p.number}`.toLo
 const urlOf = (p: Pull) => `https://github.com/${p.repo}/pull/${p.number}`;
 const forbids = /\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|не (сливать|вливать|мерж)/i;
 const bad = ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED", "ERROR"];
-const batchBranch = "merge-batch/";
 // Pure: the same checks are red on the base itself, so the PR is not to blame. A check of a called workflow has the
 // caller's name in front on one of the two sides: "Browser fixture (full tier) / Browser fixture".
 const last = (name: string) => name.split(" / ").slice(-1)[0]!;
 export const inherited = (red: string[], base: string[]) => red.length > 0 && red.every(name => base.some(one => last(one) === last(name)));
 const going = ["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"];
 export const failed = (p: Pull) => p.checks.filter(check => bad.includes(check.state));
-// Pure: nothing failed, the checks were only stopped (30.12: a repair began on a PR whose checks a batch had replaced).
+// Pure: nothing failed, the legacy checks were only stopped.
 const cut = (p: Pull) => failed(p).length > 0 && failed(p).every(check => check.state === "CANCELLED");
 
 const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].join("\n")) || p.labels.some(label => /\bhold\b/i.test(label));
 
-// Pure: the PRs that a batch carries; its title names them.
-export const members = (p: Pull) => p.branch.startsWith(batchBranch) ? [...p.title.matchAll(/#(\d+)/g)].map(found => Number(found[1])) : [];
 const carries = (other: Pull, p: Pull) => other.repo === p.repo && other.number !== p.number
-  && (members(other).includes(p.number) || (owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number)));
+  && owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number);
 
 // Pure: what the list alone says about one PR. "ready" still has to be read for reviews.
 export function look(p: Pull, all: Pull[], off: string[], time: number): "ready" | "conflict" | "red" | string {
@@ -68,11 +62,10 @@ export function look(p: Pull, all: Pull[], off: string[], time: number): "ready"
   if (all.some(other => other.repo === p.repo && other.branch === p.base)) return "waits for the PR below it";
   if (p.committedMs < time - old) return "old";
   const since = time - Math.max(p.updatedMs, p.checkedMs, p.committedMs);
-  const patience = members(p).length ? settle : quiet; // nobody repairs a batch by hand
-  if (p.mergeable === "CONFLICTING") return since < patience ? "settling" : "conflict";
+  if (p.mergeable === "CONFLICTING") return since < quiet ? "settling" : "conflict";
   if (p.checks.some(check => going.includes(check.state))) return "checks are running";
-  if (cut(p) && !members(p).length && since < stopped) return "its checks were cancelled";
-  if (failed(p).length) return since < patience ? "settling" : "red";
+  if (cut(p) && since < stopped) return "its checks were cancelled";
+  if (failed(p).length) return since < quiet ? "settling" : "red";
   // A review bot's own status is no test, and neither is a run that skipped everything.
   if (!p.checks.some(check => check.app === "github-actions" && check.state === "SUCCESS")) return "no checks";
   if (p.rollup !== "SUCCESS" || p.mergeable !== "MERGEABLE") return "GitHub is still counting";
@@ -90,25 +83,6 @@ export const serious = (threads: Thread[]) => threads.filter(thread => !thread.r
 // the PR looks green without it (#1716 was refreshed in the middle of its macOS checks).
 export const readyNow = (pulls: Pull[], off: string[], time: number): { [key: string]: string } =>
   Object.fromEntries(pulls.filter(p => look(p, pulls, off, time) === "ready").map(p => [keyOf(p), p.head]));
-
-// Pure: the PRs of one repository and base that still wait for a machine, when there are at least two. One batch
-// (and its halves) at a time; a PR that a batch gave back proves itself alone.
-export function batches(pulls: Pull[], off: string[], time: number, reruns: Counts): Pull[][] {
-  const waits = pulls.filter(p => {
-    const open = p.checks.filter(check => going.includes(check.state));
-    return look(p, pulls, off, time) === "checks are running" && !members(p).length && !failed(p).length && p.mergeable === "MERGEABLE"
-      && time - p.committedMs >= 2 * settle && open.some(check => check.state !== "IN_PROGRESS") && !reruns[aloneKey(p)]
-      && !pulls.some(other => other.repo === p.repo && members(other).length);
-  });
-  const queues = new Map<string, Pull[]>();
-  for (const p of waits) queues.set(`${p.repo} ${p.base}`, [...queues.get(`${p.repo} ${p.base}`) ?? [], p]);
-  return [...queues.values()].filter(queue => queue.length > many)
-    .map(queue => queue.sort((a, b) => a.committedMs - b.committedMs).slice(0, most));
-}
-const aloneKey = (p: Pull) => `${keyOf(p)}@alone@${p.head}`;
-
-// Pure: a red batch goes on as its two halves, so one bad PR does not hold up the rest.
-export const halves = <T>(all: T[]): T[][] => [all.slice(0, Math.ceil(all.length / 2)), all.slice(Math.ceil(all.length / 2))].filter(half => half.length);
 
 // Pure: a line of the description that begins with a ban counts, a mention in a sentence does not.
 export const banned = (body: string) => /^[\s>*_#-]*(do not|don'?t) merge\b/im.test(body);
@@ -184,7 +158,7 @@ const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String)
 number title body isDraft mergeable mergeStateStatus isCrossRepository updatedAt headRefName headRefOid baseRefName author{login} repository{nameWithOwner} labels(first:20){nodes{name}}
 commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,joins:[(.body//"")|scan("(?im)^Joins:.*")|scan("#([0-9]+)")[0]|tonumber],head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" then {name:"",app,state,run:null} else . end]|unique})'`;
 
-const read = `gh api graphql -f owner="\${1%/*}" -f name="\${1#*/}" -F number="$2" -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){body reviewThreads(first:100){nodes{isResolved isOutdated first:comments(first:1){nodes{url body author{login}}} last:comments(last:1){nodes{author{login}}}}}}}}' --jq '.data.repository.pullRequest|{body:(.body//""),threads:[.reviewThreads.nodes[]|{resolved:.isResolved,outdated:.isOutdated,author:(.first.nodes[0].author.login//""),last:(.last.nodes[0].author.login//""),url:(.first.nodes[0].url//""),body:((.first.nodes[0].body//"")[0:1500])}]}'`;
+const read = `gh api graphql -f owner="\${1%/*}" -f name="\${1#*/}" -F number="$2" -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){body reviewDecision reviewThreads(first:100){nodes{isResolved isOutdated first:comments(first:1){nodes{url body author{login}}} last:comments(last:1){nodes{author{login}}}}}}}}' --jq '.data.repository.pullRequest|{body:(.body//""),reviewDecision,threads:[.reviewThreads.nodes[]|{resolved:.isResolved,outdated:.isOutdated,author:(.first.nodes[0].author.login//""),last:(.last.nodes[0].author.login//""),url:(.first.nodes[0].url//""),body:((.first.nodes[0].body//"")[0:1500])}]}'`;
 
 // The files of the PR, and what its base changed since the PR left it.
 const files = `ours=$(gh api "repos/$1/pulls/$2/files?per_page=100" --jq '[.[].filename]') && theirs=$(gh api "repos/$1/compare/$3...$4" --jq '[.files[].filename]') && echo "{\\"ours\\":$ours,\\"theirs\\":$theirs}"`;
@@ -211,55 +185,20 @@ async function sameFiles(one: Pull, other: Pull) {
   } catch { return false; }
 }
 
-// The heads are merged on GitHub itself, so no clone is needed. It prints the numbers that fit together; a
-// repository that takes no merge commits gets none, because only they make GitHub close the members.
-const join = `# batch
-repo=$1 base=$2 branch=$3; shift 3
-[ "$(gh api "repos/$repo" --jq .allow_merge_commit)" = true ] || exit 0
-start=$(gh api "repos/$repo/git/ref/heads/$base" --jq .object.sha) && gh api "repos/$repo/git/refs" -f ref="refs/heads/$branch" -f sha="$start" --silent || exit 1
-for one in "$@"; do
-  gh api "repos/$repo/merges" -f base="$branch" -f head="\${one#*:}" -f commit_message="Merge #\${one%%:*}" --silent 2>/dev/null && echo "\${one%%:*}"
-done; true`;
-// The label asks for the repository's full checks: once for the whole batch. Where nobody knows it, it does nothing.
-const open = `# open
-number=$(gh api "repos/$1/pulls" -f base="$2" -f head="$3" -f title="$4" -f body="$5" --jq .number) || { gh api -X DELETE "repos/$1/git/refs/heads/$3" --silent; exit 1; }
-gh api "repos/$1/issues/$number/labels" -f "labels[]=full-ci" --silent || true`;
 // The failed jobs of the base: of every workflow its newest run there that came to an end.
 const baseRed = `# base
 gh api "repos/$1/actions/runs?branch=$2&event=push&status=completed&per_page=50" --jq '[.workflow_runs[]|select(.conclusion=="success" or .conclusion=="failure")]|group_by(.workflow_id)[]|max_by(.created_at)|select(.conclusion=="failure")|.id' |
 while read -r run; do gh api "repos/$1/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]|select(.conclusion=="failure")|.name'; done`;
 const update = `gh api -X PUT "repos/$1/pulls/$2/update-branch" -f expected_head_sha="$3" 2>&1 || true`;
-const cancel = `# cancel
-repo=$1; shift; for run in "$@"; do gh api -X POST "repos/$repo/actions/runs/$run/cancel" --silent 2>/dev/null; done; true`;
-// A member with a commit newer than the batch stays open; its branch goes only once GitHub calls it merged.
-const landed = `# landed
-repo=$1 base=$2 batch=$3; shift 3
-gh api -X DELETE "repos/$repo/git/refs/heads/$batch" --silent 2>/dev/null
-for one in "$@"; do
-  IFS=: read -r number branch above <<< "$one"
-  for wait in 1 2 3 4; do merged=$(gh api "repos/$repo/pulls/$number" --jq .merged); [ "$merged" = true ] && break; sleep 3; done
-  [ "$merged" = true ] || continue
-  moved=true; for other in \${above//,/ }; do gh api -X PATCH "repos/$repo/pulls/$other" -f base="$base" --silent || moved=false; done
-  [ $moved = true ] && gh api -X DELETE "repos/$repo/git/refs/heads/$branch" --silent 2>/dev/null
-done; true`;
-const close = `# close
-gh api -X PATCH "repos/$1/pulls/$2" -f state=closed --silent && gh api -X DELETE "repos/$1/git/refs/heads/$3" --silent`;
-
-// One PR for all that fit together; what it leaves out comes back.
-async function makeBatch(all: Pull[], branch: string): Promise<{ joined: Pull[]; left: Pull[] }> {
-  const { repo, base } = all[0];
-  const fit = (await shell(join, repo, base, branch, ...all.map(p => `${p.number}:${p.head}`))).split("\n").map(Number);
-  const joined = all.filter(p => fit.includes(p.number));
-  if (joined.length < 2) {
-    if (joined.length) await shell(`gh api -X DELETE "repos/$1/git/refs/heads/$2" --silent`, repo, branch);
-    return { joined: [], left: all };
-  }
-  await shell(open, repo, base, branch, `Batch of ${joined.length} PRs: ${joined.map(p => `#${p.number}`).join(" ")}`,
-    `Requested by the owner on 27.12.2026: finished PRs go through the checks together instead of queueing one by one. The workflow merge-green made this batch, merges it when it is green and splits it when it is red. Do not push here: change the PR itself.\n\n${joined.map(p => `- #${p.number} at ${p.head}`).join("\n")}`);
-  const runs = joined.flatMap(p => p.checks.filter(check => check.run && going.includes(check.state)).map(check => String(check.run)));
-  if (runs.length) await shell(cancel, repo, ...new Set(runs));
-  return { joined, left: all.filter(p => !joined.includes(p)) };
-}
+// Read the CI builder only from herder's integrated branch, never from a PR or checked repository.
+const integration = `set -e
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+gh api -H 'Accept: application/vnd.github.raw+json' 'repos/megamen32/agent-herder/contents/scripts/standing-integration.py?ref=main' > "$tmp/build.py"
+python3 "$tmp/build.py" "$@"`;
+const integrationMode = `result=$(gh api "repos/$1/actions/variables/INTEGRATION_CI" --jq .value 2>&1) ||
+  case "$result" in *"(HTTP 404)"*) exit 0;; *) echo "$result" >&2; exit 1;; esac
+printf '%s\n' "$result"`;
 
 // The merge names the head that was judged. PRs built on this branch move to its base before the branch goes.
 async function merge(p: Pull, all: Pull[]) {
@@ -290,7 +229,7 @@ export default async function main() {
   };
   const file = (id: string, fields: Record<string, unknown>) => herder("goal_set", { topic, me, id, state: "open", ...fields });
   let started = 0, everywhere: Item[] | null = null; // the big list is read only when a repair is due
-  const repair = async (p: Pull, why: string) => {
+  const repair = async (p: Pull, why: string, isolated = false) => {
     const other = taken(p, everywhere ??= (await herder("goal_list", { brief: false })).tasks);
     if (other) { (waiting["another item repairs it"] ??= []).push(keyOf(p)); return; }
     const key = keyOf(p), check = `${urlOf(p)} can be merged: no conflict, checks green, no unanswered P0/P1 remark. Or it is closed with a reason.`;
@@ -304,7 +243,9 @@ export default async function main() {
       });
       return;
     }
-    let step = repairStep(p, items, tries, reruns, time);
+    const isolatedKey = `${key}@isolated@${p.head}`;
+    if (isolated && reruns[isolatedKey]) return;
+    let step = repairStep(isolated ? { ...p, checks: [] } : p, items, tries, reruns, time);
     if (step === "rerun") {
       reruns[`${key}@${p.head}`] = time;
       const runs = [...new Set(failed(p).filter(one => one.run).map(one => String(one.run)))];
@@ -322,6 +263,7 @@ export default async function main() {
       }
       await file(itemOf(p), { text: repairText(p, why), check, size: "S", gain: "owner" });
       tries[key] = (tries[key] ?? 0) + 1;
+      if (isolated) reruns[isolatedKey] = time;
       return `repair: ${why.slice(0, 200)}`;
     });
   };
@@ -343,77 +285,61 @@ export default async function main() {
     return true;
   };
 
-  // Those of our PRs that nobody holds: their text and their reviews are read again before a batch takes or merges them.
-  const fit = async (all: Pull[]) => {
-    const good: Pull[] = [];
-    for (const p of all.filter(one => !withdrawn(one))) {
-      const text: { body: string; threads: Thread[] } = JSON.parse(await shell(read, p.repo, String(p.number)));
-      if (!banned(text.body) && !serious(text.threads).length) good.push(p);
-    }
-    return good;
-  };
-  const alone = async (p: Pull) => {
-    reruns[aloneKey(p)] = time;
-    const runs = [...new Set(failed(p).filter(check => check.run).map(check => String(check.run)))];
-    if (runs.length) await shell(rerun, p.repo, ...runs).catch(() => ""); // an hour later the red one is run again anyway
-  };
-  // The batch goes, its parts are built anew on the present base; whoever ends up single gets its own checks back.
-  const rebuild = async (batch: Pull, parts: Pull[][]) => {
-    await shell(close, batch.repo, String(batch.number), batch.branch);
-    const said: string[] = [];
-    for (const [n, part] of parts.entries()) {
-      const { joined, left } = part.length > 1 ? await makeBatch(part, `${batchBranch}${time}-${batch.number}-${n}`) : { joined: [], left: part };
-      if (joined.length) said.push(`together: ${joined.map(p => `#${p.number}`).join(" ")}`);
-      for (const p of left) { await alone(p); said.push(`alone: #${p.number}`); }
-    }
-    return said.join("; ");
-  };
-  const insideOf = (batch: Pull) => pulls.filter(p => p.repo === batch.repo && members(batch).includes(p.number));
-  const land = async (batch: Pull, said: string) => {
-    const inside = insideOf(batch);
-    // Somebody found the culprit and made it a draft: no second try and no halves.
-    const known = inside.some(withdrawn);
-    if (said === "red" && !known && !reruns[`${keyOf(batch)}@${batch.head}`]) {
-      reruns[`${keyOf(batch)}@${batch.head}`] = time;
-      await shell(rerun, batch.repo, ...new Set(failed(batch).filter(check => check.run).map(check => String(check.run))));
-      return "rerun";
-    }
-    const good = await fit(inside);
-    if (said === "ready" && good.length === members(batch).length) {
-      await press(batch, "merge");
-      await shell(landed, batch.repo, batch.base, batch.branch, ...inside.map(p => `${p.number}:${p.branch}:${aboveOf(p, pulls).join(",")}`));
-      return `merged ${inside.length} PRs`;
-    }
-    for (const p of inside.filter(one => !good.includes(one) && !one.draft)) await alone(p);
-    return rebuild(batch, said === "red" && !known ? halves(good) : [good].filter(part => part.length));
-  };
-
   for (const id of over(items, pulls)) await attempt(id, async () => {
     await herder("goal_set", { topic, me, id, state: "done", note: "The PR is merged or closed." });
     return "PR is gone";
   });
-  // One merge or update a repository in one look: the next PR is judged against the new base.
   const touched: string[] = [];
-  for (const all of batches(pulls, off, time, reruns)) await attempt(`${all[0].repo} batch`, async () => {
-    const good = await fit(all);
-    if (good.length < 2) return "too few without open remarks";
-    const { joined, left } = await makeBatch(good, `${batchBranch}${time}`);
-    if (joined.length) touched.push(all[0].repo); // one push to the base less while it runs
-    return joined.length ? `together: ${joined.map(p => `#${p.number}`).join(" ")}` : `nothing fits together: ${left.length}`;
-  });
+  const modes = new Map<string, string>();
+  const admitted = new Map<string, Pull[]>();
+  for (const repo of new Set(pulls.filter(p => !p.fork && owners.includes(p.author)).map(p => p.repo))) {
+    await attempt(`${repo} CI mode`, async () => {
+      const mode = (await shell(integrationMode, repo)).trim();
+      modes.set(repo, mode);
+      return mode || "legacy";
+    });
+  }
   for (const p of [...pulls].sort((a, b) => a.committedMs - b.committedMs)) {
-    const key = keyOf(p), said = look(p, pulls, off, time);
+    const key = keyOf(p), mode = modes.get(p.repo);
+    if (!p.fork && owners.includes(p.author) && mode === undefined) continue;
+    if (mode === "check" || mode === "merge") {
+      if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration"
+        || withdrawn(p) || (mode === "merge" && off.includes(p.repo))
+        || pulls.some(other => carries(other, p))) continue;
+      if (!admitted.has(p.repo)) admitted.set(p.repo, []);
+      const result = p.checks.find(c => c.name === "integration / batch" && c.app === "status");
+      if (result?.state === "FAILURE" || p.mergeable === "CONFLICTING") {
+        await repair(p, result?.state === "FAILURE"
+          ? "The integration batch isolated this head. Look at its integration / batch status and linked run."
+          : "It conflicts with main.", true);
+        continue;
+      }
+      if (!p.labels.includes("urgent-ci") && time - p.committedMs < settle) continue;
+      await attempt(key, async () => {
+        const text: { body: string; reviewDecision?: string; threads: Thread[] } = JSON.parse(await shell(read, p.repo, String(p.number)));
+        if (banned(text.body)) return "its description says do not merge";
+        const remarks = serious(text.threads);
+        if (remarks.length) {
+          if (time - Math.max(p.updatedMs, p.committedMs) >= quiet)
+            await repair(p, `Unanswered review remarks:\\n${remarks.map(thread => thread.url).join("\\n")}`);
+          return told[key] ?? "unanswered review remarks";
+        }
+        if (["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(text.reviewDecision ?? "")) return "a required review is not green";
+        admitted.get(p.repo)!.push(p);
+        (waiting["checks are running"] ??= []).push(key);
+        return "ready for integration";
+      });
+      continue;
+    }
+    const said = look(p, pulls, off, time);
     if (said === "red" && await spared(p, async () => {
-      if (members(p).length) return rebuild(p, [await fit(insideOf(p))].filter(part => part.length));
       await shell(update, p.repo, String(p.number), p.head);
       return `${p.base} is whole again: brought up to date`;
     })) continue;
-    if (members(p).length && ["conflict", "red"].includes(said)) { await attempt(key, () => land(p, said)); continue; }
     if (said === "conflict") { await repair(p, `It conflicts with ${p.base}.`); continue; }
     if (said === "red") { await repair(p, `Failed checks: ${failed(p).map(check => check.name).join(", ")}.`); continue; }
     if (said !== "ready" || touched.includes(p.repo)) { (waiting[said === "ready" ? "next look" : said] ??= []).push(key); continue; }
     if (seen[key] !== p.head) { (waiting["ready, one more look"] ??= []).push(key); continue; }
-    if (members(p).length) { touched.push(p.repo); await attempt(key, () => land(p, said)); continue; }
     await attempt(key, async () => {
       const text: { body: string; threads: Thread[] } = JSON.parse(await shell(read, p.repo, String(p.number)));
       if (banned(text.body)) return "its description says do not merge";
@@ -422,8 +348,7 @@ export default async function main() {
         if (time - Math.max(p.updatedMs, p.checkedMs) >= quiet) await repair(p, `Unanswered review remarks:\n${remarks.map(thread => thread.url).join("\n")}`);
         return told[key] ?? "unanswered review remarks";
       }
-      const batch = pulls.find(other => other.repo === p.repo && other.base === p.base && (members(other).length
-        || (other !== p && other.joins?.length && ["checks are running", "settling", "ready"].includes(look(other, pulls, off, time)))));
+      const batch = pulls.find(other => other.repo === p.repo && other.base === p.base && (other !== p && other.joins?.length && ["checks are running", "settling", "ready"].includes(look(other, pulls, off, time))));
       if (batch && await sameFiles(batch, p)) return `waits for the batch #${batch.number}, which changes the same files`;
       touched.push(p.repo);
       const beside = async () => {
@@ -445,6 +370,11 @@ export default async function main() {
       return requested(text.body) ? said : `${said}, its description does not say by whose request`;
     });
   }
+  for (const [repo, ready] of admitted) await attempt(`${repo} integration`, async () => {
+    const pin = (p: Pull) => [p.number, p.head];
+    const urgent = ready.filter(p => p.labels.includes("urgent-ci"));
+    return (await shell(integration, repo, JSON.stringify([ready.map(pin), urgent.map(pin)]))).trim();
+  });
   const present = pulls.map(keyOf), kept = (counts: Counts) => Object.fromEntries(Object.entries(counts).filter(([key]) => present.includes(key.split("@")[0])));
   await state.set("tries", kept(tries));
   await state.set("reruns", kept(reruns));

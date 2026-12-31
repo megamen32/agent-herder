@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Build/publish one joined CI tree per repository. The ref itself is the durable reservation.
+
+Run by merge-green, from the trusted default branch of agent-herder, not from a PR checkout.
+"""
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+WORKFLOW = "integration-ci.yml"
+CONTEXT = "integration / batch"
+MARKER = "Herder integration CI v1\n"
+LEDGER = "crates/herder/workflows/history.sha256"
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def split(group):
+    mid = (len(group) + 1) // 2
+    return [group[:mid], group[mid:]]
+
+
+def tick(github, mode, candidates, urgent):
+    """Apply one observation; a missing run after publication reserves the lane too."""
+    base, tip, batch = github.snapshot()
+    rest = []
+    certified = []
+    if batch:
+        run = github.receipt(tip)
+        if not run or run["status"] != "completed":
+            return "waiting for the run of " + tip
+        conclusion = run["conclusion"]
+        if conclusion not in ("failure", "success"):
+            return f"{tip}: {conclusion}; rerun the integration workflow, no member blamed"
+        group = batch["group"]
+        probe = batch["probe"]
+        if base == tip:  # Includes recovery after promotion succeeded before its response arrived.
+            certified, rest = group, batch["rest"]
+        elif base == batch["base"]:
+            if probe:
+                if conclusion != "success":
+                    return f"base {base} fails without any PR: {run['html_url']}"
+                if probe in candidates and github.eligible([probe]):
+                    github.status(probe, "failure", "Fails in isolation on a green base", batch.get("failure_url") or run["html_url"])
+                    candidates = [p for p in candidates if p != probe]
+                rest = batch["rest"]
+            elif all(p in candidates for p in group) and github.eligible(group):
+                rest = batch["rest"]
+                if conclusion == "failure":
+                    if len(group) == 1:
+                        github.publish(base, tip, [], rest, probe=group[0], failure_url=run["html_url"])
+                        return "checking the base before blaming #" + str(group[0][0])
+                    rest = split(group) + rest
+                else:
+                    for member in group:
+                        github.status(member, "success", "Passed on " + base, run["html_url"])
+                    certified = group
+                    if mode == "merge":
+                        github.status([0, tip], "success", "Passed on " + base, run["html_url"])
+                        if not github.promote(base, tip):
+                            return f"{tip} checked, not promoted: main moved, or its rules refused the update"
+                        base = tip
+
+    # A priority label goes first, including during bisection. Never skip unfinished halves.
+    # In check-only mode the certified heads still have open PRs.
+    candidates = [p for p in candidates if p not in certified
+                  and (mode != "check" or not github.certified(p, base))]
+    rest = [[p for p in part if p in candidates] for part in rest]
+    rest = [part for part in rest if part]
+    first = next((p for p in urgent if p in candidates), None)
+    if first:
+        group = [first]
+        rest = [[p for p in part if p != first] for part in rest]
+    elif rest:
+        group, *rest = rest
+    else:
+        group = candidates
+    if group and github.publish(base, tip, group, [part for part in rest if part], urgent=bool(first)):
+        return "published " + ", ".join(f"#{p[0]}" for p in group)
+    return "no ready changes fit"
+
+
+class CommandError(Exception):
+    pass
+
+
+def command(*args, cwd=None, okay=(0,)):
+    result = subprocess.run(args, cwd=cwd, text=True, capture_output=True)
+    if result.returncode not in okay:
+        raise CommandError(f"{args[0]} {args[1]}: {result.stderr.strip()[:400]}")
+    return result.returncode, result.stdout.strip()
+
+
+def met_checks(requirements, statuses, runs):
+    """Match both the context and its required source; a different app cannot satisfy a gate."""
+    for name, app in requirements:
+        legacy = app in (None, -1) and any(
+            row["context"] == name and row["state"] == "success" for row in statuses)
+        action = any(row["name"] == name and row["conclusion"] in ("success", "neutral", "skipped")
+                     and (app in (None, -1) or row["app"]["id"] == app) for row in runs)
+        if not (legacy or action):
+            return False
+    return True
+
+
+def queue_mode(repo):
+    try:
+        value = json.loads(command("gh", "api", f"repos/{repo}/actions/variables/INTEGRATION_CI")[1])["value"]
+    except CommandError as error:
+        if "(HTTP 404)" in str(error):
+            return "off"
+        raise
+    return value if value in ("merge", "check") else "off"
+
+
+class GitHub:
+    def __init__(self, repo, cwd):
+        self.repo, self.cwd = repo, cwd
+        self.git("init", "-q")
+        self.git("config", "user.name", "merge-green")
+        self.git("config", "user.email", "merge-green@users.noreply.github.com")
+        self.git("config", "credential.helper", "")
+        self.git("config", "--add", "credential.helper", "!gh auth git-credential")
+        self.git("config", "core.hooksPath", "/dev/null")
+        self.git("remote", "add", "origin", f"https://github.com/{repo}.git")
+        self.git("config", "remote.origin.promisor", "true")
+        self.git("config", "remote.origin.partialCloneFilter", "blob:none")
+
+    def git(self, *args, **kwargs):
+        return command("git", *args, cwd=self.cwd, **kwargs)
+
+    def api(self, path, *args):
+        return json.loads(command("gh", "api", f"repos/{self.repo}/{path}", *args)[1] or "null")
+
+    def refs(self, *names):
+        rows = self.git("ls-remote", "--heads", "origin", *(f"refs/heads/{n}" for n in names))[1]
+        return {ref.removeprefix("refs/heads/"): sha for sha, ref in map(str.split, rows.splitlines())}
+
+    def snapshot(self):
+        refs = self.refs("main", "integration")
+        self.git("fetch", "--quiet", "--no-tags", "--filter=blob:none", "origin", *refs.values())
+        base, tip = refs["main"], refs.get("integration", "")
+        if not tip:
+            return base, tip, None
+        message = self.git("log", "-1", "--format=%B", tip)[1]
+        if not message.startswith(MARKER):
+            if self.git("merge-base", "--is-ancestor", tip, base, okay=(0, 1))[0] == 0:
+                return base, tip, None
+            raise CommandError("integration has a foreign tip; leave it untouched and reconcile it first")
+        return base, tip, json.loads(message[len(MARKER):])
+
+    def receipt(self, tip):
+        runs = self.api(f"actions/workflows/{WORKFLOW}/runs?branch=integration&event=push&head_sha={tip}&per_page=10")
+        for run in runs["workflow_runs"]:
+            if (run["head_sha"] == tip and run["head_branch"] == "integration"
+                    and run["event"] == "push" and run["head_repository"]["full_name"] == self.repo):
+                return run
+        return None
+
+    def eligible(self, members):
+        for number, sha in members:
+            pr = self.api(f"pulls/{number}")
+            if (pr["state"] != "open" or pr["draft"] or pr["head"]["sha"] != sha
+                    or (pr["head"]["repo"] or {}).get("full_name") != self.repo or pr["base"]["ref"] != "main"
+                    or re.search(r"\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|не (сливать|вливать|мерж)",
+                                 pr["title"], re.I)
+                    or any(re.search(r"\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|\bhold\b|не (сливать|вливать|мерж)",
+                                     row["name"], re.I) for row in pr["labels"])
+                    or re.search(r"^[\s>*_#-]*(do not|don'?t) merge\b", pr["body"] or "", re.I | re.M)):
+                return False
+        return True
+
+    def latest_status(self, member):
+        _, sha = member
+        statuses = self.api(f"commits/{sha}/status?per_page=100")
+        return next((s for s in statuses["statuses"] if s["context"] == CONTEXT), {})
+
+    def certified(self, member, base):
+        status = self.latest_status(member)
+        return status.get("state") == "success" and status.get("description") == "Passed on " + base
+
+    def status(self, member, state, why, url=""):
+        _, sha = member
+        expected = {"state": state, "description": why, "target_url": url or None}
+        status = self.latest_status(member)
+        if all(status.get(k) == v for k, v in expected.items()):
+            return
+        args = ["-f", f"state={state}", "-f", f"context={CONTEXT}", "-f", f"description={why}"]
+        if url:
+            args += ["-f", f"target_url={url}"]
+        try:
+            self.api(f"statuses/{sha}", *args)
+        except CommandError:
+            status = self.latest_status(member)
+            if not all(status.get(k) == v for k, v in expected.items()):
+                raise
+
+    def push(self, sha, branch, expected):
+        ref = f"refs/heads/{branch}"
+        if self.refs(branch).get(branch, "") == sha:
+            return True
+        try:
+            self.git("push", "--quiet", f"--force-with-lease={ref}:{expected}", "origin", f"{sha}:{ref}")
+        except CommandError as error:
+            if self.refs(branch).get(branch, "") != sha:
+                print(str(error), file=sys.stderr)
+                return False
+        return True
+
+    def rules_allow_promotion(self, tip):
+        # The service actor might be an admin. Do not silently use its automatic bypass.
+        rules = self.api("rules/branches/main")
+        requirements = []
+        for rule in rules:
+            if rule["type"] == "required_status_checks":
+                requirements.extend((row["context"], row.get("integration_id"))
+                                    for row in rule["parameters"]["required_status_checks"])
+            elif rule["type"] not in ("creation", "deletion", "non_fast_forward"):
+                return False
+        if self.api("branches/main")["protected"]:
+            try:
+                classic = self.api("branches/main/protection")
+            except CommandError as error:
+                if "(HTTP 404)" not in str(error) or not rules:
+                    raise
+                classic = {}  # Only the active rulesets protect this branch.
+            if any(classic.get(key) for key in ("required_pull_request_reviews", "restrictions")):
+                return False
+            if (classic.get("required_conversation_resolution") or {}).get("enabled"):
+                return False
+            required = classic.get("required_status_checks") or {}
+            checks = required.get("checks") or [{"context": c} for c in required.get("contexts", [])]
+            requirements.extend((row["context"], row.get("app_id")) for row in checks)
+        if not requirements:
+            return True
+        statuses = self.api(f"commits/{tip}/status?per_page=100")["statuses"]
+        runs = self.api(f"commits/{tip}/check-runs?per_page=100")["check_runs"]
+        return met_checks(requirements, statuses, runs)
+
+    def promote(self, base, tip):
+        # The lease is a compare-and-swap, not permission to rewrite main.
+        if self.git("merge-base", "--is-ancestor", base, tip, okay=(0, 1))[0]:
+            raise CommandError(f"{tip} is not a fast-forward of {base}")
+        return (queue_mode(self.repo) == "merge" and self.rules_allow_promotion(tip)
+                and self.push(tip, "main", base))
+
+    def join(self, member):
+        number, sha = member
+        if not SHA.fullmatch(sha) or not isinstance(number, int) or number < 1:
+            raise CommandError("invalid pinned PR")
+        self.git("fetch", "--quiet", "--no-tags", "--filter=blob:none", "origin", f"refs/pull/{number}/head")
+        if self.git("rev-parse", "FETCH_HEAD")[1] != sha:
+            return False
+        if self.git("merge-base", "--is-ancestor", sha, "HEAD", okay=(0, 1))[0] == 0:
+            return False
+        if self.git("merge", "--quiet", "--no-ff", "--no-commit", sha, okay=(0, 1))[0]:
+            unresolved = self.git("diff", "--name-only", "--diff-filter=U")[1]
+            if not unresolved:
+                raise CommandError(f"Git failed for #{number} without any conflicting paths")
+            if unresolved != LEDGER or self.repo != "megamen32/agent-herder":
+                self.git("merge", "--abort")
+                self.status(member, "failure", "Conflict in joined tree")
+                return False
+            # The workflow source ledger is append-only, including rows introduced by this join.
+            rows = dict.fromkeys((self.git("show", f":2:{LEDGER}")[1] + "\n"
+                                  + self.git("show", f":3:{LEDGER}")[1]).splitlines())
+            with open(f"{self.cwd}/{LEDGER}", "w", encoding="utf-8") as file:
+                file.write("\n".join(rows) + "\n")
+            self.git("add", "--", LEDGER)
+        self.git("commit", "--quiet", "-m", f"Join #{number}")
+        return True
+
+    def record_workflows(self):
+        ledger = Path(self.cwd) / LEDGER
+        if not ledger.is_file() or self.repo != "megamen32/agent-herder":
+            return
+        before = ledger.read_text(encoding="utf-8")
+        rows = set(before.splitlines())
+        extra = []
+        for source in sorted(ledger.parent.glob("*.ts")):
+            row = f"{hashlib.sha256(source.read_bytes()).hexdigest()} {source.stem}"
+            if row not in rows:
+                extra.append(row)
+        if extra:
+            ledger.write_text(before + "\n".join(extra) + "\n", encoding="utf-8")
+            self.git("add", "--", LEDGER)
+
+    def publish(self, base, tip, group, rest, probe=None, urgent=False, failure_url=None):
+        self.git("checkout", "--quiet", "--detach", base)
+        joined = [member for member in group if self.join(member)]
+        if not joined and not probe:
+            # There may still be a sibling to check in this same look.
+            if rest:
+                return self.publish(base, tip, rest[0], rest[1:])
+            return False
+        self.record_workflows()
+        message = MARKER + json.dumps(dict(base=base, group=joined, rest=rest, probe=probe, urgent=urgent, failure_url=failure_url))
+        self.git("commit", "--quiet", "--allow-empty", "-m", message)
+        head = self.git("rev-parse", "HEAD")[1]
+        # Exactly one writer can replace the observed tip, even across overlapping workflow ticks.
+        if not self.push(head, "integration", tip):
+            return False
+        return True
+
+
+def main(args):
+    if args[0] == "mode":
+        print(queue_mode(args[1]))
+        return
+    repo, payload = args
+    mode = queue_mode(repo)
+    if mode == "off":
+        print("integration is disabled")
+        return
+    candidates, urgent = json.loads(payload)
+    with tempfile.TemporaryDirectory(prefix="herder-integration-") as cwd:
+        github = GitHub(repo, cwd)
+        if github.api(f"actions/workflows/{WORKFLOW}")["state"] != "active":
+            sys.exit(f"{WORKFLOW} is not active in {repo}; no ref changed")
+        print(tick(github, mode, candidates, urgent))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except CommandError as error:
+        sys.exit(str(error))

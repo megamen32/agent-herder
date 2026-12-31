@@ -1,0 +1,144 @@
+"""One fake GitHub for the CI dispatcher; never touches a real repository."""
+import importlib.util
+from pathlib import Path
+import unittest
+
+spec = importlib.util.spec_from_file_location(
+    "standing_integration", Path(__file__).parents[2] / "scripts/standing-integration.py")
+queue = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(queue)
+
+
+class FakeGitHub:
+    def __init__(self):
+        self.base = "base"
+        self.tip = ""
+        self.manifest = None
+        self.run = None
+        self.published = []
+        self.statuses = {}
+        self.merges = []
+        self.conflicts = set()
+
+    def snapshot(self):
+        return self.base, self.tip, self.manifest
+
+    def receipt(self, _tip):
+        return self.run
+
+    def certified(self, member, base):
+        return self.statuses.get(tuple(member)) == ('success', 'Passed on ' + base)
+
+    def eligible(self, _members):
+        return True
+
+    def status(self, member, state, why, url=""):
+        self.statuses[tuple(member)] = state, why
+        return True
+
+    def publish(self, base, tip, group, rest, probe=None, urgent=False, failure_url=None):
+        assert base == self.base and tip == self.tip
+        assert self.run is None or self.run["status"] == "completed"
+        group = [p for p in group if tuple(p) not in self.conflicts
+                 or not self.status(p, "failure", "Conflict in joined tree")]
+        if not group and not probe:
+            return False
+        self.tip = f"integration-{len(self.published) + 1}"
+        self.manifest = dict(base=base, group=group, rest=rest, probe=probe, urgent=urgent, failure_url=failure_url)
+        self.published.append(self.manifest)
+        self.run = None  # The ref is already reserved while GitHub indexes its push.
+        return True
+
+    def finish(self, conclusion):
+        self.run = dict(status="completed", conclusion=conclusion, html_url="fake-run")
+
+    def promote(self, base, tip):
+        assert base == self.base and tip == self.tip
+        self.merges.append(self.manifest["group"])
+        self.base = tip
+        return True
+
+
+def pulls(n):
+    return [[i, f"head-{i}"] for i in range(1, n + 1)]
+
+
+class StandingIntegrationTest(unittest.TestCase):
+    def tick(self, gh, members, urgent=(), mode="merge"):
+        admitted = [p for p in members if gh.statuses.get(tuple(p), ("",))[0] != "failure"]
+        queue.tick(gh, mode, admitted, list(urgent))
+
+    def test_40_pushes_wait_in_prs_and_become_one_next_run(self):
+        gh = FakeGitHub()
+        self.tick(gh, pulls(1))  # Earlier work owns the lane.
+        self.tick(gh, pulls(41))  # Push indexed late: still no duplicate.
+        self.assertEqual(len(gh.published), 1)
+        gh.run = {"status": "in_progress"}
+        for n in range(2, 42):  # Forty pushes inside a minute, arbitrary dispatcher ticks.
+            self.tick(gh, pulls(n))
+            self.assertEqual(len(gh.published), 1)
+        gh.finish("success")
+        self.tick(gh, pulls(41))
+        self.assertEqual(gh.published[1]["group"], pulls(41)[1:])
+        self.assertEqual(len(gh.published), 2)
+        self.tick(gh, pulls(41)[1:])
+        self.assertEqual(len(gh.published), 2)
+
+    def test_bisects_red_member_after_clean_base_and_lands_good_siblings(self):
+        gh = FakeGitHub()
+        members = pulls(5)
+        gh.conflicts.add(tuple(members[4]))
+        self.tick(gh, members)
+        for _ in range(12):
+            if gh.run is None:
+                gh.finish("failure" if members[1] in gh.manifest["group"] else "success")
+            remaining = [p for p in members if not any(p in merged for merged in gh.merges)]
+            self.tick(gh, remaining)
+        self.assertEqual(sorted(p[0] for group in gh.merges for p in group), [1, 3, 4])
+        self.assertEqual(gh.statuses[tuple(members[1])][0], "failure")
+        self.assertEqual(gh.statuses[tuple(members[4])][1], "Conflict in joined tree")
+        self.assertTrue(any(batch["probe"] == members[1] for batch in gh.published))
+
+    def test_urgent_is_one_next_batch_and_check_only_does_not_merge(self):
+        gh = FakeGitHub()
+        self.tick(gh, pulls(1), mode="check")
+        gh.finish("success")
+        self.tick(gh, pulls(4), urgent=pulls(4)[2:3], mode="check")
+        self.assertEqual(gh.manifest["group"], pulls(4)[2:3])
+        gh.finish("success")
+        # No retry of the same urgent SHA, nor of the already certified checked head alone.
+        self.tick(gh, pulls(4), urgent=pulls(4)[2:3], mode="check")
+        self.assertEqual(gh.manifest["group"], [pulls(4)[1], pulls(4)[3]])
+        self.assertEqual(gh.merges, [])
+
+    def test_changed_member_cannot_certify_or_merge_old_batch(self):
+        gh = FakeGitHub()
+        self.tick(gh, pulls(2))
+        gh.finish("success")
+        updated = [pulls(2)[0], [2, "new-head"]]
+        self.tick(gh, updated)
+        self.assertEqual(gh.merges, [])
+        self.assertEqual(gh.statuses, {})
+        self.assertEqual(gh.manifest["group"], updated)
+
+    def test_required_check_is_not_replaced_by_a_different_app(self):
+        status = {"context": "integration / batch", "state": "success"}
+        self.assertTrue(queue.met_checks([("integration / batch", None)], [status], []))
+        self.assertFalse(queue.met_checks([("integration / batch", 42)], [status], []))
+        action = {"name": "integration / batch", "conclusion": "success", "app": {"id": 42}}
+        self.assertTrue(queue.met_checks([("integration / batch", 42)], [status], [action]))
+
+    def test_red_base_blames_no_pr(self):
+        gh = FakeGitHub()
+        self.tick(gh, pulls(1))
+        gh.finish("failure")
+        self.tick(gh, pulls(1))
+        self.assertEqual(gh.manifest["group"], [])
+        gh.finish("failure")
+        self.tick(gh, pulls(1))
+        self.assertEqual(len(gh.published), 2)
+        self.assertEqual(gh.statuses, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

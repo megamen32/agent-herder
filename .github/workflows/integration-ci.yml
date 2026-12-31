@@ -1,0 +1,20 @@
+name: Standing integration CI
+on:
+  push:
+    branches: [integration]
+
+# One executing run and at most one pending run. Normal dispatch waits for the previous receipt.
+concurrency:
+  group: project-integration-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  fleet:
+    uses: ./.github/workflows/fleet-session.yml
+    with:
+      integration: true
