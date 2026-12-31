@@ -291,12 +291,13 @@ impl ApplicationPort for Mounted {
                         // never become an empty complete queue snapshot.
                         let source = self.inner.call(identity, Request::Resource(herder::mcp::catalog::Resource::Status { resource_ref: None })).await;
                         let (rows, complete) = wait_resources::project(source);
-                        if let Some(value) = answer.structured_content.as_mut() {
+                        if let Some(value) = answer.structured_content.as_mut().filter(|v| v.is_object()) {
                             value["waitResources"] = json!(rows);
                             value["waitResourcesComplete"] = json!(complete);
-                        }
-                        if let Some(value) = answer.structured_content.take() {
-                            return Some(CallToolResult::structured(value));
+                            value["waitResourcesScope"] = json!("authorized_resource_overview");
+                            if let Some(value) = answer.structured_content.take() {
+                                return Some(CallToolResult::structured(value));
+                            }
                         }
                     }
                     return Some(answer);
