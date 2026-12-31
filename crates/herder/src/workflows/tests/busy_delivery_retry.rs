@@ -19,7 +19,23 @@ impl ApplicationPort for BusyDelivery {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            let number = matches!(request, catalog::Request::Deliver(_))
+            if let catalog::Request::Deliver(catalog::Deliver::Receipt {
+                session_ref,
+                request_key,
+                reconcile,
+            }) = &request
+            {
+                assert_eq!(self.effect, "unknown");
+                assert!(reconcile);
+                let mut events = self.child.0.lock().unwrap();
+                assert_eq!(events[1]["key"].as_str(), Some(request_key.as_str()));
+                events.push(json!({"op":"receipt","ref":session_ref}));
+                return Some(CallToolResult::structured(json!({
+                    "state": "confirmed",
+                    "native_receipt": {"native_id": "fixture-turn"}
+                })));
+            }
+            let number = matches!(request, catalog::Request::Deliver(catalog::Deliver::Session { .. }))
                 .then(|| self.deliveries.fetch_add(1, Ordering::SeqCst));
             // The fake records the wire request even when this port refuses it.
             let result = self.child.call(identity, request).await;
@@ -169,9 +185,10 @@ async fn unknown_delivery_effect_is_not_retried() {
         .unwrap();
     let done = terminal_with_ticks(&application, &run.id).await;
 
+    assert_eq!(done.result, Some(json!({"outcome":"done"})), "{done:?}");
     let events = child.0.lock().unwrap();
-    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events.len(), 3, "{events:?}");
     assert_eq!(events[0]["op"], "create");
     assert_eq!(events[1]["op"], "deliver");
-    assert_ne!(done.result.as_ref().unwrap()["outcome"], "unsent", "{done:?}");
+    assert_eq!(events[2], json!({"op":"receipt","ref":"child-0"}));
 }

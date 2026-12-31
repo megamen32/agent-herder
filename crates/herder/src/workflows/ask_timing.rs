@@ -274,6 +274,7 @@ pub fn codex_ask_observation(
         _ => Ok(None),
     };
     AskObservation {
+        opencode_answer_model: None,
         native_question: None,
         activity: Some(digest(turn.to_string().as_bytes())),
         terminal_turn: matches!(
