@@ -1,11 +1,15 @@
 use super::*;
+use crate::application::coordination::{
+    channel::{GoalState, Task},
+    hand_out::{self, Answer, Ended},
+};
+use tokio::sync::Notify;
 
 struct BusyDelivery {
     child: Arc<RetryingChild>,
     deliveries: AtomicUsize,
     effect: &'static str,
-    always_busy: bool,
-    hold: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    hold_second_refusal: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl ApplicationPort for BusyDelivery {
@@ -15,16 +19,17 @@ impl ApplicationPort for BusyDelivery {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            let is_delivery = matches!(request, catalog::Request::Deliver(_));
-            let delivery_number =
-                is_delivery.then(|| self.deliveries.fetch_add(1, Ordering::SeqCst));
+            let number = matches!(request, catalog::Request::Deliver(_))
+                .then(|| self.deliveries.fetch_add(1, Ordering::SeqCst));
+            // The fake records the wire request even when this port refuses it.
             let result = self.child.call(identity, request).await;
-            let refused = delivery_number.is_some_and(|number| self.always_busy || number == 0);
-            if refused && let Some((entered, release)) = &self.hold {
+            if number == Some(1)
+                && let Some((entered, release)) = &self.hold_second_refusal
+            {
                 entered.notify_one();
                 release.notified().await;
             }
-            if refused {
+            if number == Some(0) || number == Some(1) && self.hold_second_refusal.is_some() {
                 Some(CallToolResult::structured_error(
                     json!({"code":"node_busy","effect":self.effect}),
                 ))
@@ -46,183 +51,127 @@ impl WorkflowCompletionReader for Completed {
     }
 }
 
-#[tokio::test]
-async fn a_delivery_refused_as_node_busy_is_retried_on_the_same_chat() {
-    let directory = tempfile::tempdir().unwrap();
+fn busy_host(
+    directory: &Path,
+    effect: &'static str,
+    hold_second_refusal: Option<(Arc<Notify>, Arc<Notify>)>,
+) -> (WorkflowApplication, Arc<RetryingChild>) {
     let child = Arc::new(RetryingChild::default());
-    let busy = Arc::new(BusyDelivery {
+    let mut application = retry_host(directory, &child, Arc::new(Completed));
+    Arc::get_mut(application.host.as_mut().unwrap())
+        .unwrap()
+        .deliver = Arc::new(BusyDelivery {
         child: child.clone(),
         deliveries: AtomicUsize::new(0),
-        effect: "none",
-        always_busy: false,
-        hold: None,
+        effect,
+        hold_second_refusal,
     });
-    let mut application = retry_host(directory.path(), &child, Arc::new(Completed));
-    Arc::get_mut(application.host.as_mut().unwrap())
-        .unwrap()
-        .create = busy.clone();
-    Arc::get_mut(application.host.as_mut().unwrap())
-        .unwrap()
-        .deliver = busy;
+    (application, child)
+}
 
-    let source = "async function main() {
-      try {
-        const answer = await ask('work', { route: [{ model: 'm', retries: 2, backoffMs: 1 }] });
-        return { outcome: answer === 'done' ? 'done' : 'not_done' };
-      } catch (error: any) {
-        return { outcome: error.unsent === true ? 'unsent' : 'lost', error: String(error) };
-      }
-    }";
-    compile_workflow(source).unwrap();
+const ASK: &str = "async function main() {
+  try {
+    const answer = await ask('work', { route: [
+      { model: 'm', retries: 2, backoffMs: 1 }, { model: 'fallback' }
+    ] });
+    return { outcome: answer === 'done' ? 'done' : 'not_done' };
+  } catch (error: any) {
+    return { outcome: error.unsent === true && error.busy === true ? 'unsent' : 'lost',
+             result: String(error) };
+  }
+}";
+
+#[tokio::test]
+async fn busy_delivery_retries_the_original_message_on_the_same_chat() {
+    let directory = tempfile::tempdir().unwrap();
+    let (application, child) = busy_host(directory.path(), "none", None);
     let run = application
-        .start_run("busy-delivery".into(), source.into(), Value::Null)
+        .start_run("busy-delivery".into(), ASK.into(), Value::Null)
         .unwrap();
     let done = terminal_with_ticks(&application, &run.id).await;
 
     assert_eq!(done.result, Some(json!({"outcome":"done"})), "{done:?}");
     let events = child.0.lock().unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["op"] == "create")
-            .count(),
-        1,
-        "one worker chat: {events:?}"
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["op"] == "deliver")
-            .count(),
-        2,
-        "the same chat receives the message twice: {events:?}"
-    );
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[0]["op"], "create");
+    for event in &events[1..] {
+        assert_eq!(event["op"], "deliver");
+        assert_eq!(event["ref"], "child-0");
+        assert_eq!(event["text"], "work");
+    }
 }
 
 #[tokio::test]
-async fn busy_past_the_window_returns_unsent_without_closing_the_item() {
+async fn repeated_busy_delivery_past_the_window_leaves_the_item_open() {
     let directory = tempfile::tempdir().unwrap();
-    let child = Arc::new(RetryingChild::default());
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let busy = Arc::new(BusyDelivery {
-        child: child.clone(),
-        deliveries: AtomicUsize::new(0),
-        effect: "none",
-        always_busy: true,
-        hold: Some((entered.clone(), release.clone())),
-    });
-    let mut application = retry_host(directory.path(), &child, Arc::new(Completed));
-    Arc::get_mut(application.host.as_mut().unwrap())
-        .unwrap()
-        .create = busy.clone();
-    Arc::get_mut(application.host.as_mut().unwrap())
-        .unwrap()
-        .deliver = busy;
-
-    let source = "async function main() {
-      try {
-        await ask('work', { route: [{ model: 'm', retries: 2, backoffMs: 1 }] });
-        return { outcome: 'done' };
-      } catch (error: any) {
-        return { outcome: error.unsent === true ? 'unsent' : 'lost', error: String(error) };
-      }
-    }";
-    compile_workflow(source).unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (application, child) = busy_host(
+        directory.path(),
+        "none",
+        Some((entered.clone(), release.clone())),
+    );
     let run = application
-        .start_run("busy-delivery-window".into(), source.into(), Value::Null)
+        .start_run("busy-delivery-window".into(), ASK.into(), Value::Null)
         .unwrap();
 
-    let entered_wait = entered.notified();
-    entered_wait.await;
+    // Expire the original window on the second refusal without sleeping five minutes.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let entered = entered.notified();
+        tokio::pin!(entered);
+        loop {
+            application.tick();
+            tokio::select! {
+                _ = &mut entered => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the same chat should reach the second delivery");
     application
         .jobs
         .update(&run.id, |job| {
-            job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["started_at"] = json!(1);
+            let result = job.result.as_mut().unwrap();
+            let key = result["pending"][0]["key"].as_str().unwrap().to_owned();
+            result["dispatch"][key]["started_at"] = json!(1);
         })
         .unwrap();
     release.notify_one();
 
     let done = terminal_with_ticks(&application, &run.id).await;
-    assert_eq!(
-        done.result.as_ref().unwrap()["outcome"],
-        "unsent",
-        "{done:?}"
-    );
-    assert_eq!(
-        done.state,
-        JobState::Completed,
-        "the workflow reports an open item: {done:?}"
-    );
+    assert_eq!(done.state, JobState::Completed, "{done:?}");
+    let answer: Answer = serde_json::from_value(done.result.unwrap()).unwrap();
+    assert_eq!(answer.outcome, Ended::Unsent);
+    let task = Task {
+        tries: 2, // A Lost outcome would block the item and return it to its author.
+        ..Task::default()
+    };
+    let change = hand_out::change(&task, &answer, 0);
+    assert_eq!(change.state, GoalState::Open);
+    assert_eq!(change.due, None);
+    assert_eq!(change.tries, None);
     let events = child.0.lock().unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["op"] == "create")
-            .count(),
-        1
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["op"] == "deliver")
-            .count(),
-        1
-    );
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[0]["op"], "create");
+    for event in &events[1..] {
+        assert_eq!(event["op"], "deliver");
+        assert_eq!(event["ref"], "child-0");
+    }
 }
 
 #[tokio::test]
 async fn unknown_delivery_effect_is_not_retried() {
     let directory = tempfile::tempdir().unwrap();
-    let child = Arc::new(RetryingChild::default());
-    let busy = Arc::new(BusyDelivery {
-        child: child.clone(),
-        deliveries: AtomicUsize::new(0),
-        effect: "unknown",
-        always_busy: false,
-        hold: None,
-    });
-    let mut application = retry_host(directory.path(), &child, Arc::new(Completed));
-    Arc::get_mut(application.host.as_mut().unwrap())
-        .unwrap()
-        .create = busy.clone();
-    Arc::get_mut(application.host.as_mut().unwrap())
-        .unwrap()
-        .deliver = busy;
-
-    let source = "async function main() {
-      try {
-        const answer = await ask('work', { route: [{ model: 'm', retries: 2, backoffMs: 1 }] });
-        return { outcome: answer === 'done' ? 'done' : 'not_done' };
-      } catch (error: any) {
-        return { outcome: error.unsent === true ? 'unsent' : 'lost', error: String(error) };
-      }
-    }";
-    compile_workflow(source).unwrap();
+    let (application, child) = busy_host(directory.path(), "unknown", None);
     let run = application
-        .start_run("unknown-delivery".into(), source.into(), Value::Null)
+        .start_run("unknown-delivery".into(), ASK.into(), Value::Null)
         .unwrap();
     let done = terminal_with_ticks(&application, &run.id).await;
 
     let events = child.0.lock().unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["op"] == "create")
-            .count(),
-        1
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["op"] == "deliver")
-            .count(),
-        1,
-        "an unknown effect is never sent twice: {events:?}"
-    );
-    assert_ne!(
-        done.result.as_ref().unwrap()["outcome"],
-        "unsent",
-        "{done:?}"
-    );
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["op"], "create");
+    assert_eq!(events[1]["op"], "deliver");
+    assert_ne!(done.result.as_ref().unwrap()["outcome"], "unsent", "{done:?}");
 }
