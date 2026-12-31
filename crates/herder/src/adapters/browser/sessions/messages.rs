@@ -59,7 +59,9 @@ impl Sessions {
                 if let Some(remote) = &draft.remote_id {
                     let read = self.messages_for_remote(config, remote, id, limit).await;
                     if let Ok(rows) = &read && !self.text_running(remote) {
-                        super::completed::router_tab::close_after_answer(config, &draft, rows).await;
+                        // Don't grow the RPC's future with the optional tab cleanup.
+                        Box::pin(super::completed::router_tab::close_after_answer(config, &draft, rows))
+                            .await;
                     }
                     return read;
                 }

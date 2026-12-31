@@ -38,7 +38,10 @@ async fn snapshot(config: &Config) -> Result<Vec<Slot>, RpcError> {
 /// The page probe of a close. A tab it keeps is not used by that: it may go as soon as what keeps it is over.
 pub(super) async fn look(config: &Config, memory: &TabMemory, slot: &Slot) -> Result<bool, RpcError> {
     use super::sessions::read_gap::{Asker, asked_by};
-    asked_by(Asker::Background, super::sessions::completed::evict::one(config, memory, slot)).await
+    // The eviction probe can read the message history. Don't move its state
+    // by value through the ask scope and into the callers' futures.
+    let probe = Box::pin(super::sessions::completed::evict::one(config, memory, slot));
+    asked_by(Asker::Background, probe).await
 }
 
 /// What the owner needs to decide when herder cannot free a slot itself.

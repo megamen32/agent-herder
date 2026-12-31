@@ -154,7 +154,10 @@ pub(in crate::adapters::browser) async fn one(
         if expected.as_deref().is_some_and(|answer| v["id"] == answer && v["role"] == "assistant") {
             return Ok((true, v));
         }
-        let last = page.messages(remote, "tab-capacity", 1).await.ok().map(|rows| super::final_answer(&rows).map(str::to_owned));
+        let last = Box::pin(page.messages(remote, "tab-capacity", 1))
+            .await
+            .ok()
+            .map(|rows| super::final_answer(&rows).map(str::to_owned));
         Ok((answered(expected.as_deref(), last.as_ref().map(|id| id.as_deref())), v))
     }
     .await;

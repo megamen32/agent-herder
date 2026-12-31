@@ -131,7 +131,8 @@ impl Dispatcher for Runner {
             }
         }
         if self.maintains_tabs() {
-            super::super::tab_room::sweep_idle_if_due(&self.config).await;
+            // Keep the sweep's page-probe state out of the server loop's future.
+            Box::pin(super::super::tab_room::sweep_idle_if_due(&self.config)).await;
         }
     }
     async fn finish(&mut self) -> io::Result<()> {
