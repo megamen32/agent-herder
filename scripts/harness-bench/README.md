@@ -42,6 +42,26 @@ The provider reported rate limiting, not a harness-policy refusal.
 Raw receipts are on server-100 in
 `~/herder-artifacts/harness-bench/fast-agent-runs-glm/`.
 
+### Follow-up: same task with bounded rate-limit backoff
+
+One sequential pair on `glm-max`, same model, task and judge. The relay
+paced upstream requests and retried explicit `1302` responses at 9 and
+19 seconds if no `Retry-After` was provided, with at most 22 upstream
+attempts per arm and a 210-second wall-clock cap. The relay honored a
+provider-specified `Retry-After` by passing it to the caller, not
+retrying earlier. Task `55328409b` was not run.
+
+| Task | Harness | Solved | Seconds | Observed provider prompt tokens | HTTP 429 (`1302`) |
+|---|---|---|---:|---:|---:|
+| `ed3cd9012` | FastAgent | No (timeout) | 210.2 | 109,298 (usage on 8 of 8 observed accepted calls) | 4 |
+| `ed3cd9012` | OpenCode | No (timeout) | 210.2 | 247,655 (usage on 10 of 11 observed accepted calls) | 3 |
+
+Z.AI accepted GLM 5.4 requests from FastAgent under its own name.
+Neither harness changed the workspace or passed the judge, so the lower
+observed token count does not establish a lower cost per solved task.
+Production routing stays on OpenCode. Raw receipts are in `paced-pair/`
+under the directory above.
+
 Four server-100 overlays are staged under
 `~/herder-artifacts/fast-agent/home/model-overlays/`: GLM 5.4 and 5.3 Flash
 on `glm-pro` and `glm-max`, all with code-mode profiles. The separate
