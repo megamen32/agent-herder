@@ -144,7 +144,7 @@ pub(crate) async fn pull(url: &str, gh: &Path) -> Result<Value, String> {
 /// The head check rollup for the hand-out follower, read with the `gh` of herder's own process. A text-command runner
 /// has no login of its own and reads on the host of its chat instead (`chatgpt::text_run::read_checks`); both ask `gh`
 /// for the same and read its answer the same way.
-async fn read_pull_head(url: &str, gh: &Path) -> Result<Value, String> {
+pub(crate) async fn read_pull_head(url: &str, gh: &Path) -> Result<Value, String> {
     if pull_url(url).as_deref() != Some(url) || url.contains("/pull/0")
         || url.split('/').nth(3).is_some_and(|owner| owner.contains(['.', '_']))
         || url.split('/').any(|part| matches!(part, "." | "..")) {
