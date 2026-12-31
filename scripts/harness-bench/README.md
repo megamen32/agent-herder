@@ -62,6 +62,25 @@ observed token count does not establish a lower cost per solved task.
 Production routing stays on OpenCode. Raw receipts are in `paced-pair/`
 under the directory above.
 
+### Follow-up: second task with the same backoff
+
+One sequential pair on `glm-max` for `e80d17fe0`, the other task from the
+initial comparison, with the same request cap and a 240-second wall-clock
+cap. Both arms received the same original Python judge. All observed
+accepted responses reported model `glm-5.4`.
+
+| Task | Harness | Solved | Seconds | Observed provider prompt tokens | HTTP 429 (`1302`) |
+|---|---|---|---:|---:|---:|
+| `e80d17fe0` | FastAgent | No (relay request cap) | 201.2 | 448,150 (usage on 21 of 21 observed accepted calls) | 1 |
+| `e80d17fe0` | OpenCode | No (timeout) | 240.5 | 626,670 (usage on 16 of 17 observed accepted calls) | 0 |
+
+Neither harness created the required script; the judge failed to import it
+in both arms. FastAgent's final HTTP 422 came from the local bench request
+cap, not Z.AI. The lower observed token count still does not show savings
+on a solved task or establish parity with the Astra result. Keep the
+existing OpenCode routes. Raw receipts are in `paced-second-task/` under
+the directory above.
+
 Four server-100 overlays are staged under
 `~/herder-artifacts/fast-agent/home/model-overlays/`: GLM 5.4 and 5.3 Flash
 on `glm-pro` and `glm-max`, all with code-mode profiles. The separate
