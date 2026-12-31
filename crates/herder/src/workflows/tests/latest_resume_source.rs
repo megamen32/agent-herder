@@ -32,7 +32,8 @@ async fn latest_identical_compiled_source_preserves_native_receipts() {
     let resumed = application.resume_run(&job.id, catalog::WorkflowResumeSource::Latest, &[]).await.unwrap();
     assert_ne!(resumed.state, JobState::Failed);
     let metadata = resumed.metadata.as_ref().unwrap();
-    assert_eq!(metadata["journal"], json!(journal));
+    assert!(metadata.get("journal").is_none());
+    assert_eq!(resumed.result.as_ref().unwrap()["journal"], json!(journal));
     assert!(metadata["events"].as_array().unwrap().iter().any(|event|
         event["kind"] == "resume" && event["kept"] == 2 && event["dropped"] == 0));
     if let Some(result) = resumed.result.as_ref().filter(|value| value.get("journal").is_some()) {

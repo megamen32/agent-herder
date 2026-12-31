@@ -41,8 +41,22 @@ impl ScopedAuthority {
         adapter: &dyn NativeActiveInventory,
         known: &BTreeSet<String>,
     ) -> ActiveSync {
-        let (Ok(ids), Ok(now)) = (adapter.active_ids(), utc_now()) else {
-            return ActiveSync::default();
+        let instance = &adapter.instance().instance_id;
+        let ids = match adapter.active_ids() {
+            Ok(ids) => ids,
+            Err(error) => {
+                crate::qlog!("registration inventory unavailable instance={instance}: {error:?}");
+                return ActiveSync::default();
+            }
+        };
+        let now = match utc_now() {
+            Ok(now) => now,
+            Err(error) => {
+                crate::qlog!(
+                    "registration inventory clock unavailable instance={instance}: {error:?}"
+                );
+                return ActiveSync::default();
+            }
         };
         let mut result = ActiveSync {
             active: BTreeSet::new(),
@@ -59,29 +73,38 @@ impl ScopedAuthority {
                 continue;
             }
             budget -= 1;
-            let Ok(hash) = digest(&id) else {
-                result.complete = false;
-                continue;
+            let hash = match digest(&id) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    crate::qlog!(
+                        "registration inventory key failed instance={instance}: {error:?}"
+                    );
+                    result.complete = false;
+                    continue;
+                }
             };
             let key = format!("native-active-v1:{hash}");
-            if self
-                .register_existing(
-                    identity,
-                    grants,
-                    adapter,
-                    RegistrationRequest {
-                        native_session_id: &id,
-                        workspace: None,
-                        request_key: &key,
-                        now: &now,
-                        wait: std::time::Duration::ZERO,
-                    },
-                )
-                .is_ok()
-            {
-                result.active.insert(id);
-            } else {
-                result.complete = false;
+            match self.register_existing(
+                identity,
+                grants,
+                adapter,
+                RegistrationRequest {
+                    native_session_id: &id,
+                    workspace: None,
+                    request_key: &key,
+                    now: &now,
+                    wait: std::time::Duration::ZERO,
+                },
+            ) {
+                Ok(_) => {
+                    result.active.insert(id);
+                }
+                Err(error) => {
+                    crate::qlog!(
+                        "registration inventory failed instance={instance} key={key}: {error:?}"
+                    );
+                    result.complete = false;
+                }
             }
         }
         result

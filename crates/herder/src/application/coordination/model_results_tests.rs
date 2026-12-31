@@ -162,7 +162,7 @@ fn the_last_try_of_an_item_in_a_run_counts_by_how_the_item_ended_there() {
 fn the_returned_value_of_a_finished_run_says_how_each_item_ended() {
     let finals = json!([
         {"id":"a","outcome":"done"}, {"id":"b","outcome":"not_done"}, {"id":"c","outcome":"lost"},
-        {"id":"d","outcome":"unsent"}, {"id":"e","outcome":"gone"}, {"id":"f","heldBy":"x"}
+        {"id":"d","outcome":"unsent"}, {"id":"e","outcome":"gone"}, {"id":"f","heldBy":"x"}, {"id":"g","outcome":"quota"}
     ]);
     for (finals, ended, item, expected) in [
         (Some(&finals), true, "a", End::Done),
@@ -171,6 +171,7 @@ fn the_returned_value_of_a_finished_run_says_how_each_item_ended() {
         (Some(&finals), true, "c", End::Cut),
         (Some(&finals), true, "d", End::Cut),
         (Some(&finals), true, "e", End::Cut),
+        (Some(&finals), true, "g", End::Cut),
         (Some(&finals), true, "f", End::Unknown),
         (Some(&finals), true, "z", End::Unknown),
         (Some(&finals), false, "a", End::Pending),
@@ -274,4 +275,13 @@ fn rows_become_a_table_of_models_and_sizes() {
     let cell = &super::model_results::table(&rows, &Default::default()).cells[0];
     assert_eq!(cell.percent, None, "no percentages below 20 tries");
     assert!(!cell.sparse);
+}
+
+#[test]
+fn a_red_pr_is_not_solved_and_only_the_first_try_counts_as_solved() {
+    let finals = json!([{"id": "a", "outcome": "done", "red": true}, {"id": "b", "outcome": "done"}]);
+    assert_eq!((end_of(Some(&finals), true, "a"), end_of(Some(&finals), true, "b")), (End::NotDone, End::Done));
+    let row = |outcome| super::model_results::Row { model: "m".into(), size: Size::S, outcome, minutes: None, sessions: vec![] };
+    let rows = [Outcome::First, Outcome::Repaired, Outcome::NotDone, Outcome::GivenOn, Outcome::Cut].map(row);
+    assert_eq!(super::model_results::tried(&rows), [(("m".to_owned(), Size::S), (1, 3))].into());
 }

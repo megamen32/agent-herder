@@ -1,7 +1,7 @@
 use super::*;
 
 fn message(id: &str, role: Role, text: &str) -> NormalizedMessage {
-    NormalizedMessage {
+    NormalizedMessage { question: None,
         id: id.into(),
         role,
         text: text.into(),

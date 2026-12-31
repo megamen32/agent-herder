@@ -89,7 +89,7 @@ fn only_small_fresh_regular_files_are_read() {
     std::fs::create_dir(dir.path().join("folder.json")).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(dir.path().join("good.json"), dir.path().join("link.json")).unwrap();
-    let outcomes: BTreeMap<String, Result<usize, &str>> = read(dir.path(), NOW)
+    let outcomes: BTreeMap<String, Result<usize, &str>> = read(dir.path(), NOW, &mut Default::default())
         .into_iter()
         .map(|(name, o)| (name, o.map(|(_, rows)| rows.len())))
         .collect();
@@ -102,5 +102,14 @@ fn only_small_fresh_regular_files_are_read() {
     #[cfg(unix)]
     assert_eq!(outcomes["link.json"], Err("unreadable_or_too_big"));
     assert!(!outcomes.contains_key("notes.txt"));
-    assert!(read(&dir.path().join("missing"), NOW).is_empty());
+    assert!(read(&dir.path().join("missing"), NOW, &mut Default::default()).is_empty());
+}
+
+#[test]
+fn the_mail_of_an_account_goes_to_the_names_and_not_into_the_row() {
+    let file = json!({"observed_ms": NOW, "provider": "codex", "accounts": [{"id": "pro100", "email": "me@mail.example", "plan_type": "prolite",
+        "windows": [{"window": "weekly", "used_percent": 4, "reset_at": NOW / 1000 + 9}]}]});
+    assert_eq!(mails(&file), [("codex:file-pro100".to_owned(), "me@mail.example".to_owned())].into());
+    let (_, rows) = accounts(&file, NOW).unwrap();
+    assert!(!json!(rows).to_string().contains('@'));
 }

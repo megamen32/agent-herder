@@ -4,7 +4,7 @@ mod groups;
 mod notices;
 use crate::mailbox::Owners;
 use api::{Bot, NO_TOPIC};
-use herder::application::{coordination::channel::OUTCOME_UNKNOWN, session_mirror::*};
+use herder::application::{coordination::{channel::OUTCOME_UNKNOWN, channel_store::ChannelStore}, session_mirror::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -91,6 +91,8 @@ struct Pending {
     message: Value,
     started: bool,
     #[serde(default)]
+    blocked: bool,
+    #[serde(default)]
     transcript: Option<String>,
     #[serde(default)]
     transcript_echoed: bool,
@@ -134,10 +136,7 @@ impl Store {
 }
 
 pub fn spawn(owners: Owners) {
-    let Some(root) = std::env::var_os("AGENT_HERDER_CHANNEL_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|h| h.join(".local/state/agent-herder/channels")))
-    else {
+    let Some(root) = ChannelStore::from_env().map(|store| store.root().to_owned()) else {
         return;
     };
     let owners = Arc::new(owners);
@@ -233,14 +232,13 @@ where
                 .sessions
                 .iter()
                 .map(|x| worker(&bot, &store, settings, x, &call));
-            tokio::select! {v=poll(&bot,&store,settings,&call)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
+            tokio::select! {v=poll(&bot,&store,settings)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
         };
         tokio::select! {new=watch=>active=new,_=work=>{herder::qlog!("telegram mirror: worker stopped");sleep(Duration::from_secs(5)).await;}}
     }
 }
 
-async fn poll<F,R>(bot: &Bot, store: &Store, s: &Settings, call:&F) -> io::Result<()>
-where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
+async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
     let mut username = None;
     loop {
         let offset = store.get().received;
@@ -273,7 +271,7 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
             };
             let mut pending = None;
             if !place.private {
-                pending = groups::handle(bot,store,s,call,u,&mut username).await?;
+                pending = groups::handle(bot,store,s,u,&mut username).await?;
             } else if allowed(place, m, s.owner, Access::Closed)
                 && m["message_id"].is_i64()
                 && m["forum_topic_created"].is_null()
@@ -286,6 +284,7 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
                         session: x.session_ref.clone(),
                         message: m.clone(),
                         started: false,
+                        blocked: false,
                         transcript: None,
                         transcript_echoed: false,
                     });
@@ -372,10 +371,11 @@ where
                     call("session_messages", json!({"session_ref":t.session_ref,"last":20})),
                 )
                 .await;
+                let read = matches!(page, Ok(Ok(_)));
                 if let Ok(Ok(v)) = page && let Some(native) = landed(t, &v["page"], body) {
                     return Ok(Some(native));
                 }
-                if !keep_looking(begun.elapsed()) {
+                if !keep_looking(begun.elapsed(), read) {
                     return Err(reason);
                 }
             }
@@ -414,7 +414,7 @@ where
     loop {
         let wake = store.wake.notified();
         if t.last.is_some()
-            && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key)
+            && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key && !p.blocked)
         {
             let mut p = p;
             let m = &p.message;
@@ -454,6 +454,7 @@ where
             let body = if t.place.private {message(&t,&enriched)} else {groups::body(&t,&enriched)};
             let body = if body.is_empty() {"📎".to_owned()} else {body};
             let outcome = hand_over(bot, store, &t, &p, &body, call).await;
+            let unknown = matches!(&outcome, Err(e) if e == OUTCOME_UNKNOWN);
             let notice = match outcome {
                 Ok(native) => {
                     t.record(Pair {
@@ -474,7 +475,12 @@ where
                 Err(e) => Some(format!("Не отправлено: сессия отклонила запрос ({e}).")),
             };
             store.save(|st| {
-                st.pending.retain(|item| item.id != p.id);
+                if unknown {
+                    if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                        item.blocked = true;
+                    }
+                }
+                st.pending.retain(|item| item.id != p.id || unknown);
                 st.offset = st.pending.first().map_or(st.received, |p| p.id);
                 if let Some(topic) = st.topics.iter_mut().find(|v| v.session_ref == *key && v.place == t.place) {
                     *topic = t.clone();
@@ -502,6 +508,7 @@ where
                     break;
                 };
                 let page = &v["page"];
+                crate::dot_questions::record(key, page);
                 let Some(rows) = changes(&t, page, s.letters, last == 100, before.as_ref()) else {
                     continue;
                 };

@@ -281,6 +281,13 @@ methods![
         ApplyExtension, ExtensionReceipt
     ),
     (
+        "applySkillSwitch",
+        "ahap_apply_skill_switch",
+        Optional,
+        Mutation,
+        ApplySkillSwitch, Vec<SkillSwitchResult>
+    ),
+    (
         "invalidateHistory",
         "ahap_invalidate_history",
         Optional,
