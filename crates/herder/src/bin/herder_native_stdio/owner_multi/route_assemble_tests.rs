@@ -278,6 +278,19 @@ fn shared_notes_lift_once_and_partial_notes_stay() {
             vec![json!({"instance_ref":"i","result":{}})],
         ),
         (
+            "shared lines between differing lists",
+            vec![
+                src(json!({"limitations":["Only the newest registered sessions were searched.","2 sessions of this span have no readable record left."]})),
+                src(json!({"limitations":["Only the newest registered sessions were searched.","5 sessions are being read right now: ask again in half a minute."]})),
+            ],
+            Some(json!(["Only the newest registered sessions were searched."])),
+            None,
+            vec![
+                json!({"instance_ref":"i","result":{"limitations":["2 sessions of this span have no readable record left."]}}),
+                json!({"instance_ref":"i","result":{"limitations":["5 sessions are being read right now: ask again in half a minute."]}}),
+            ],
+        ),
+        (
             "no notes",
             vec![src(json!({"count":1})), src(json!({"count":2}))],
             None,

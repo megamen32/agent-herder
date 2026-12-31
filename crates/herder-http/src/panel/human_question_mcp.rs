@@ -174,7 +174,15 @@ mod wire_tests {
         let oauth=Arc::new(crate::oauth::OAuthService::new(dir.path().join("oauth.json"),origin.clone(),url.clone()));
         let token=oauth.issue_local_token("agent-herder-owner").await.unwrap();
         let q=Questions::start(panel,oauth.clone());
-        let service=StreamableHttpService::new(move||Ok(crate::neighbour_tools::Fleet::new(server.clone(),("host","instance"),false,&[],Some(q.clone()))),
+        let fleet = Arc::new(crate::fleet_api::Fleet {
+            local_host: "host".into(),
+            profile: "instance".into(),
+            principal: "fixture".into(),
+            sender: None,
+            peers: vec![],
+            local_peers: None,
+        });
+        let service=StreamableHttpService::new(move||Ok(crate::neighbour_tools::Fleet::new(server.clone(),("host","instance"),false,&[],Some(q.clone()),fleet.clone())),
             Arc::new(LocalSessionManager::default()),StreamableHttpServerConfig::default().with_legacy_session_mode(false).with_json_response(true).with_allowed_hosts([addr.to_string()]));
         let protect=crate::access::prepare(crate::access::Config::OAuth{issuer:origin,resource:url.clone()},addr,false,oauth).unwrap();
         let app=protect(axum::Router::new().nest_service("/mcp",service));

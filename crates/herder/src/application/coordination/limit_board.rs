@@ -131,11 +131,13 @@ pub fn with_last_known(mut plans: Value, old: &Value, now: i64) -> Value {
     plans
 }
 
+fn raw_windows(row: &Value) -> Option<&Vec<Value>> {
+    row["windows"].as_array().filter(|w| !w.is_empty())
+        .or_else(|| row["pool"]["windows"].as_array())
+}
+
 fn windows(row: &Value, now: i64) -> Vec<Value> {
-    let list = row["windows"]
-        .as_array()
-        .filter(|w| !w.is_empty())
-        .or_else(|| row["pool"]["windows"].as_array());
+    let list = raw_windows(row);
     // The tightest reading of each kind: MiniMax reports one per model.
     let mut tightest = BTreeMap::<String, (f64, &Value)>::new();
     for w in list.into_iter().flatten() {
@@ -165,6 +167,157 @@ fn windows(row: &Value, now: i64) -> Vec<Value> {
         .collect();
     out.sort_by_key(|w| w["periodSeconds"].as_u64().unwrap_or(u64::MAX));
     out
+}
+
+fn plan_rows(plan: &Value) -> &[Value] {
+    plan["accounts"]
+        .as_array()
+        .filter(|rows| !rows.is_empty() && (!measured(plan) || rows.iter().any(measured)))
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(plan))
+}
+
+/// Only an actual, still open weekly bar supplies a remaining proportion.
+/// The displayed usedPercent is the source of the estimate, not the 5h bar.
+fn weekly_bar(bars: &[Value], now: i64) -> Option<(f64, i64)> {
+    let mut weekly = bars.iter().filter(|bar| {
+        bar["periodSeconds"].as_u64() == Some(crate::domain::limit_period::WEEK_SECONDS)
+    });
+    let bar = weekly.next()?;
+    if weekly.next().is_some() {
+        return None;
+    }
+    let used = bar["usedPercent"].as_f64()?;
+    let reset = bar["resetAt"].as_i64()?;
+    (used.is_finite() && (0.0..=100.0).contains(&used) && reset > now).then_some((used, reset))
+}
+
+// The display deliberately clamps and rounds percentages and selects a
+// tightest window by kind. For a token estimate require one unambiguous,
+// currently open raw weekly reading; model-specific duplicate windows do
+// not establish a single account-wide remaining percentage.
+fn raw_week(row: &Value, now: i64) -> Option<(f64, i64)> {
+    let mut weekly = raw_windows(row).into_iter().flatten().filter(|window| {
+        kind(window).as_deref() == Some("weekly")
+            || window_length(window) == Some(crate::domain::limit_period::WEEK_SECONDS)
+    });
+    let window = weekly.next()?;
+    if weekly.next().is_some() {
+        return None;
+    }
+    let used = window["used_percent"].as_f64()?;
+    let reset = window["reset_at"].as_i64()?;
+    if !used.is_finite() || !(0.0..=100.0).contains(&used) || reset <= now {
+        return None;
+    }
+    Some((if window["limit_reached"] == true { 100. } else { used }, reset))
+}
+
+/// Private snapshot provenance, taken from this read before last-known bars
+/// are restored. Only the exact row key and weekly reading are retained, not
+/// an account name, email or provider payload. Old caches lack this witness.
+pub fn read_weekly(plans: &Value, now: i64) -> Value {
+    let mut read = Vec::new();
+    for plan in plans.as_array().into_iter().flatten() {
+        let Some(provider) = plan["provider"].as_str().filter(|p| title(p).is_some()) else {
+            continue;
+        };
+        for row in plan_rows(plan) {
+            let id = row["backend_id"].as_str().unwrap_or(provider);
+            if id.is_empty() || row["error_class"].as_str().is_some_and(|s| !s.is_empty())
+                || row["refused"].as_str().is_some_and(|s| !s.is_empty()) {
+                continue;
+            }
+            if let Some((raw, raw_reset)) = raw_week(row, now)
+                && let Some((used, reset)) = weekly_bar(&windows(row, now), now)
+                && reset == raw_reset
+            {
+                read.push(json!({"provider":provider,"backendId":id,"usedPercent":used,
+                    "rawUsedPercent":raw,"resetAt":reset}));
+            }
+        }
+    }
+    json!(read)
+}
+
+fn same_read_week(read: &Value, provider: &str, id: &str, source: &Value, bars: &[Value], now: i64) -> Option<f64> {
+    let (used, reset) = weekly_bar(bars, now)?;
+    let (raw, raw_reset) = raw_week(source, now)?;
+    let mut matching = read.as_array().into_iter().flatten()
+        .filter(|row| row["provider"] == provider && row["backendId"] == id);
+    let row = matching.next()?;
+    (matching.next().is_none()
+        && raw_reset == reset
+        && row["usedPercent"].as_f64() == Some(used)
+        && row["rawUsedPercent"].as_f64() == Some(raw)
+        && row["resetAt"].as_i64() == Some(reset)).then_some(raw)
+}
+
+// The ordinary board may name a subscription by its matching renewal time.
+// A token estimate may use that derived ID only when the actual weekly bar
+// identifies precisely one known account, and the same one as the board.
+fn estimate_name_is_unique(known: Option<&str>, names: &[(String, i64)], bars: &[Value], now: i64) -> bool {
+    let Some(known) = known else { return true; };
+    let Some((_, reset)) = weekly_bar(bars, now) else { return false; };
+    let mut matching = names.iter().filter(|(name, end)| {
+        same_week(reset, std::iter::once((name.as_str(), *end))).is_some()
+    });
+    matching.next().is_some_and(|(name, _)| name == known) && matching.next().is_none()
+}
+
+fn round_two_significant(value: f64) -> Option<f64> {
+    if !value.is_finite() || value < 0. {
+        return None;
+    }
+    if value == 0. {
+        return Some(0.);
+    }
+    // One digit before and one after the decimal in scientific notation.
+    // Avoid a power-of-ten multiplication that can overflow or underflow.
+    format!("{value:.1e}").parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.)
+}
+
+/// The measured weekly estimate for one already identified subscription.
+/// Never infer a missing rate, join by display name, or merge model versions.
+fn weekly_tokens(sub: &Value, rates: &Value, now: i64, raw_used: f64) -> Option<Value> {
+    if sub["known"] != true {
+        return None;
+    }
+    let account = sub["accountId"].as_str().filter(|id| !id.is_empty())?;
+    let (shown, reset) = weekly_bar(sub["windows"].as_array()?, now)?;
+    if !raw_used.is_finite() || !(0.0..=100.0).contains(&raw_used)
+        || mark(raw_used, Some(reset), Some(crate::domain::limit_period::WEEK_SECONDS), now)["usedPercent"].as_f64() != Some(shown) {
+        return None;
+    }
+    let remaining = 100. - raw_used;
+    let mut matching = rates.as_array()?.iter().filter(|row| row["accountId"] == account);
+    let rate = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let models = rate["models"].as_array()?;
+    let mut counts = BTreeMap::new();
+    for model in models.iter().filter_map(|row| row["model"].as_str()) {
+        *counts.entry(model).or_insert(0usize) += 1;
+    }
+    let estimates: Vec<_> = models.iter().filter_map(|model| {
+        let name = model["model"].as_str().filter(|name| !name.is_empty())?;
+        if counts.get(name) != Some(&1)
+            || !matches!(model["level"].as_str(), Some("good" | "rough"))
+            || model["estimated"] != false {
+            return None;
+        }
+        let rate = model["tokensPerPercent"].as_f64().filter(|rate| rate.is_finite() && *rate > 0.)?;
+        let value = rate * remaining;
+        // A numeric zero means exhausted, not a positive estimate lost
+        // through floating-point underflow.
+        if remaining > 0. && value == 0. {
+            return None;
+        }
+        let tokens = round_two_significant(value)?;
+        Some(json!({"model":name,"tokens":tokens}))
+    }).collect();
+    (!estimates.is_empty()).then(|| json!(estimates))
 }
 
 fn closed(row: &Value) -> bool {
@@ -204,16 +357,24 @@ fn entries(
     own: &Names,
     now: i64,
 ) -> Vec<(Value, Account)> {
+    entries_with_rates(plans, limits, account_plans, names, own, now, None)
+}
+
+fn entries_with_rates(
+    plans: &Value,
+    limits: &Value,
+    account_plans: &BTreeMap<String, String>,
+    names: &[(String, i64)],
+    own: &Names,
+    now: i64,
+    estimates: Option<(&Value, &Value)>,
+) -> Vec<(Value, Account)> {
     let known = plan_names(limits);
     let mut out = Vec::new();
     for plan in plans.as_array().into_iter().flatten() {
         let provider = plan["provider"].as_str().unwrap_or_default();
         let Some(title) = title(provider) else { continue };
-        let rows = plan["accounts"]
-            .as_array()
-            .filter(|rows| !rows.is_empty() && (!measured(plan) || rows.iter().any(measured)))
-            .map(Vec::as_slice)
-            .unwrap_or(std::slice::from_ref(plan));
+        let rows = plan_rows(plan);
         for row in rows {
             let id = row["backend_id"].as_str().unwrap_or(provider);
             let bars = windows(row, now);
@@ -228,11 +389,20 @@ fn entries(
             if bars.is_empty() && name.is_none() && row["name"].is_null() && useless {
                 continue;
             }
-            let whose = identify(own, provider, row, known_name(provider, row, names));
+            let known_account = known_name(provider, row, names);
+            let whose = identify(own, provider, row, known_account);
             let mut entry = json!({"id":format!("{provider}-{}", out.len() + 1),"title":title,"accountId":whose.id,
                 "account":whose.name(),"plan":name,"known":!bars.is_empty(),"windows":bars});
             if bars.is_empty() {
                 entry["reason"] = json!(reason(row));
+            } else if let Some((rates, read)) = estimates {
+                if unavailable_reason(row).is_none()
+                    && estimate_name_is_unique(known_account, names, &bars, now)
+                    && let Some(raw) = same_read_week(read, provider, id, row, &bars, now)
+                    && let Some(left) = weekly_tokens(&entry, rates, now, raw)
+                {
+                    entry["left"] = left;
+                }
             }
             out.push((entry, whose));
         }
@@ -309,6 +479,24 @@ pub fn headline(subs: &[Value]) -> String {
 /// The answer of the page: every subscription and the line on top.
 pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], own: &Names, now: i64) -> Value {
     let subs: Vec<Value> = entries(plans, limits, account_plans, names, own, now).into_iter().map(|(entry, _)| entry).collect();
+    json!({"headline":headline(&subs),"subscriptions":subs})
+}
+
+/// Same public board, with optional estimates joined only to actual weekly
+/// read evidence. Duplicate resolved account IDs cannot choose a rate.
+pub fn board_with_rates(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>,
+    names: &[(String, i64)], own: &Names, now: i64, rates: &Value, read: &Value) -> Value {
+    let mut subs: Vec<Value> = entries_with_rates(plans, limits, account_plans, names, own, now,
+        Some((rates, read))).into_iter().map(|(entry, _)| entry).collect();
+    let mut counts = BTreeMap::new();
+    for account in subs.iter().filter_map(|sub| sub["accountId"].as_str()) {
+        *counts.entry(account.to_owned()).or_insert(0usize) += 1;
+    }
+    for sub in &mut subs {
+        if sub["accountId"].as_str().and_then(|id| counts.get(id)) != Some(&1) {
+            if let Some(row) = sub.as_object_mut() { row.remove("left"); }
+        }
+    }
     json!({"headline":headline(&subs),"subscriptions":subs})
 }
 

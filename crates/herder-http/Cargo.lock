@@ -942,6 +942,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml_edit",
+ "work-graph",
  "workflows-core",
 ]
 
@@ -3499,6 +3500,10 @@ dependencies = [
  "hybrid-array",
  "primefield",
 ]
+
+[[package]]
+name = "work-graph"
+version = "0.1.0"
 
 [[package]]
 name = "workflows-core"

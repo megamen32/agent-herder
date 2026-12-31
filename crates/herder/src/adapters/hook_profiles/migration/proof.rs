@@ -12,7 +12,7 @@ use tokio::{
 };
 
 const PLUGIN: &str = "agent-herder@agent-herder";
-const SCRIPT: &str = "scripts/agent-herder-hook.sh";
+const SCRIPT: &str = "scripts/hook.sh";
 const MANIFEST: &str = include_str!("../../../../../../plugins/agent-herder/hooks/hooks.json");
 
 pub async fn ready(profile: Profile) -> Result<(), Box<dyn std::error::Error>> {
@@ -59,17 +59,23 @@ pub async fn ready(profile: Profile) -> Result<(), Box<dyn std::error::Error>> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    let mut input = probe.stdin.take().ok_or("hook probe stdin unavailable")?;
-    input
-        .write_all(b"{\"agent_herder_hook_probe\":1}\n")
-        .await?;
-    drop(input);
+    let input = probe.stdin.take().ok_or("hook probe stdin unavailable")?;
+    offer(input, b"{\"agent_herder_hook_probe\":1}\n").await?;
     let output = tokio::time::timeout(Duration::from_secs(9), probe.wait_with_output()).await??;
     let reply: Value = serde_json::from_slice(&output.stdout)?;
     if !output.status.success() || reply["agent_herder_hook_protocol"] != 1 {
         return Err("Служба пастуха не отвечает новой версией хука; файл не изменён.".into());
     }
     Ok(())
+}
+
+/// Writes the probe and closes the input. The reply and the exit status judge
+/// the hook, so one that left without reading is not an error by itself.
+async fn offer(mut input: tokio::process::ChildStdin, line: &[u8]) -> io::Result<()> {
+    match input.write_all(line).await {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        written => written,
+    }
 }
 
 async fn codex_list() -> Result<Value, Box<dyn std::error::Error>> {
@@ -195,12 +201,20 @@ fn fs_value(path: PathBuf) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_hook_that_left_before_reading_does_not_fail_the_probe() {
+        let mut hook = Command::new("true").stdin(Stdio::piped()).spawn().unwrap();
+        let input = hook.stdin.take().unwrap();
+        hook.wait().await.unwrap();
+        offer(input, b"probe\n").await.unwrap();
+    }
+
     #[test]
     fn codex_requires_every_current_hook_trusted_and_unfiltered() {
         let hooks: Vec<_> = EVENTS.iter().map(|event| json!({
             "eventName":format!("{}{}",event[..1].to_ascii_lowercase(),&event[1..]),"pluginId":PLUGIN,
             "trustStatus":"trusted","enabled":true,"source":"plugin","handlerType":"command",
-            "sourcePath":"/local/plugin/hooks/hooks.json","command":"sh \"/local/plugin/scripts/agent-herder-hook.sh\"",
+            "sourcePath":"/local/plugin/hooks/hooks.json","command":"sh \"/local/plugin/scripts/hook.sh\"",
             "matcher":null,"async":false,
         })).collect();
         let mut proof = json!({"data":[{"hooks":hooks,"errors":[]}]});
