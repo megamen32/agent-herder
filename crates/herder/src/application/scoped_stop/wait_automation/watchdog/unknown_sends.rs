@@ -7,7 +7,7 @@ use super::*;
 use crate::auth::identity::PrincipalId;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// The client gets this long to reconcile its own send first.
 const GRACE_SECS: i64 = 30;
@@ -21,7 +21,10 @@ const PER_TICK: usize = 4;
 /// The `created_at` bounds, in the store's second-precision UTC format, of the
 /// sends to reconcile now.
 fn window(now_secs: i64) -> Option<(String, String)> {
-    Some((stamp(now_secs - WINDOW_SECS)?, stamp(now_secs - GRACE_SECS)?))
+    Some((
+        stamp(now_secs - WINDOW_SECS)?,
+        stamp(now_secs - GRACE_SECS)?,
+    ))
 }
 
 fn stamp(secs: i64) -> Option<String> {
@@ -36,15 +39,12 @@ fn only_sends_past_the_grace_and_inside_the_window_are_reconciled() {
     );
 }
 
-/// Use the partial index over only unsettled sends, keyed by principal and
-/// creation time. A late write or import can place timestamps out of rowid
-/// order, so the timestamp range itself must be the bound.
-const RECENT_UNKNOWN: &str = "SELECT i.task_id, i.target FROM intents i
+// Both the ready batch and the grace deadline use the partial index over
+// unsettled sends, keyed by principal and creation time.
+const UNKNOWN_SCOPE: &str = "FROM intents i
      CROSS JOIN session_bindings b ON b.session_ref=i.target
      WHERE i.principal=?1 AND b.node_ref=?2 AND b.instance_id=?3
-       AND i.state IN ('admitted','unknown') AND NOT ({RENAME_METADATA})
-       AND i.created_at>=?4 AND i.created_at<=?5
-     ORDER BY i.created_at DESC LIMIT 256";
+       AND i.state IN ('admitted','unknown') AND NOT ({RENAME_METADATA})";
 
 fn recent_unknown(
     connection: &rusqlite::Connection,
@@ -53,16 +53,60 @@ fn recent_unknown(
     oldest: &str,
     newest: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = connection.prepare(&RECENT_UNKNOWN.replace("{RENAME_METADATA}",crate::application::scoped_stop::session_rename::RENAME_METADATA))?;
+    let sql = format!(
+        "SELECT i.task_id, i.target {UNKNOWN_SCOPE}
+       AND i.created_at>=?4 AND i.created_at<=?5 ORDER BY i.created_at DESC LIMIT 256"
+    )
+    .replace(
+        "{RENAME_METADATA}",
+        crate::application::scoped_stop::session_rename::RENAME_METADATA,
+    );
+    let mut stmt = connection.prepare(&sql)?;
     stmt.query_map(
-        rusqlite::params![principal, instance.node.0, instance.instance_id, oldest, newest],
+        rusqlite::params![
+            principal,
+            instance.node.0,
+            instance.instance_id,
+            oldest,
+            newest
+        ],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .and_then(|rows| rows.collect())
 }
 
-/// Every owner asks this every two seconds: the answer must cost what the last
-/// ten minutes hold, not what the store has kept since it was created.
+/// A fresh unsettled send won't be in the ready batch yet. Schedule the end
+/// of its grace period even if no further writes arrive.
+fn next_grace(
+    connection: &rusqlite::Connection,
+    principal: &str,
+    instance: &InstanceRef,
+    newest_ready: &str,
+    now: &str,
+) -> rusqlite::Result<Option<u64>> {
+    let sql = format!(
+        "SELECT min(unixepoch(i.created_at))+{GRACE_SECS} {UNKNOWN_SCOPE}
+        AND i.created_at>?4 AND i.created_at<=?5"
+    )
+    .replace(
+        "{RENAME_METADATA}",
+        crate::application::scoped_stop::session_rename::RENAME_METADATA,
+    );
+    connection.query_row(
+        &sql,
+        rusqlite::params![
+            principal,
+            instance.node.0,
+            instance.instance_id,
+            newest_ready,
+            now
+        ],
+        |r| r.get(0),
+    )
+}
+
+// Both queries must cost what the last ten minutes hold, not what the
+// store has kept since it was created.
 #[test]
 fn the_search_for_unknown_sends_does_not_read_the_old_ones() {
     let db = crate::store::unfenced_schema();
@@ -84,42 +128,81 @@ fn the_search_for_unknown_sends_does_not_read_the_old_ones() {
          INSERT INTO intents SELECT id,id,principal,target,id,'',state,NULL,at,at,'' FROM sends;",
     )
     .unwrap();
-    let instance = InstanceRef { node: crate::domain::address::NodeRef("n".into()), instance_id: "i".into() };
+    let instance = InstanceRef {
+        node: crate::domain::address::NodeRef("n".into()),
+        instance_id: "i".into(),
+    };
     let (oldest, newest) = window(1_797_416_980).unwrap();
     let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = steps.clone();
-    db.progress_handler(1, Some(move || { seen.fetch_add(1, Ordering::Relaxed); false })).unwrap();
+    db.progress_handler(
+        1,
+        Some(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
     let rows = recent_unknown(&db, "p", &instance, &oldest, &newest).unwrap();
     assert_eq!(rows, [("e".into(), "s".into()), ("a".into(), "s".into())]);
+    assert_eq!(
+        next_grace(&db, "p", &instance, &newest, "2026-12-16T10:29:40Z").unwrap(),
+        Some(1_797_417_000)
+    );
     let steps = steps.load(Ordering::Relaxed);
-    assert!(steps < 1000, "the query took {steps} steps over the whole store");
+    assert!(
+        steps < 1000,
+        "the query took {steps} steps over the whole store"
+    );
 }
 
 /// Which tasks to start now: not reconciled in the last `RETRY`, at most
 /// `PER_TICK` of them. Skipping the ones just tried rotates through the whole
 /// window over successive ticks. Records the start time of each one chosen.
-fn due(tasks: Vec<String>, last: &mut HashMap<String, Instant>, now: Instant) -> Vec<String> {
+fn due(
+    tasks: impl IntoIterator<Item = String>,
+    last: &mut HashMap<String, Instant>,
+    now: Instant,
+) -> (Vec<String>, Option<Duration>) {
     last.retain(|_, at| now.duration_since(*at) < Duration::from_secs(WINDOW_SECS as u64));
-    let chosen: Vec<String> = tasks
-        .into_iter()
-        .filter(|task| last.get(task).is_none_or(|at| now.duration_since(*at) >= RETRY))
-        .take(PER_TICK)
-        .collect();
-    for task in &chosen {
-        last.insert(task.clone(), now);
+    let mut chosen = Vec::new();
+    let mut next = None::<Duration>;
+    for task in tasks {
+        let delay = match last
+            .get(&task)
+            .map(|&at| RETRY.saturating_sub(now.duration_since(at)))
+        {
+            Some(delay) if !delay.is_zero() => delay,
+            _ if chosen.len() < PER_TICK => {
+                last.insert(task.clone(), now);
+                chosen.push(task);
+                RETRY
+            }
+            // Let the next coordinator tick take the remaining ready tasks.
+            _ => Duration::ZERO,
+        };
+        next = Some(next.map_or(delay, |current| current.min(delay)));
     }
-    chosen
+    (chosen, next)
 }
 
 #[test]
 fn a_task_is_reconciled_again_only_after_the_retry_period() {
     let now = Instant::now();
     let mut last = HashMap::new();
-    assert_eq!(due(vec!["a".into()], &mut last, now), ["a"]);
-    assert!(due(vec!["a".into()], &mut last, now + RETRY / 2).is_empty());
-    assert_eq!(due(vec!["a".into()], &mut last, now + RETRY), ["a"]);
-    let many = (0..9).map(|i| i.to_string()).collect();
-    assert_eq!(due(many, &mut HashMap::new(), now).len(), PER_TICK);
+    assert_eq!(due([], &mut last, now), (vec![], None));
+    assert_eq!(
+        due(["a".into()], &mut last, now),
+        (vec!["a".into()], Some(RETRY))
+    );
+    assert_eq!(
+        due(["a".into()], &mut last, now + RETRY / 2),
+        (vec![], Some(RETRY / 2))
+    );
+    assert_eq!(due(["a".into()], &mut last, now + RETRY).0, ["a"]);
+    let (many, next) = due((0..9).map(|i| i.to_string()), &mut HashMap::new(), now);
+    assert_eq!(many.len(), PER_TICK);
+    assert_eq!(next, Some(Duration::ZERO));
 }
 
 fn started() -> &'static Mutex<HashMap<String, Instant>> {
@@ -128,70 +211,78 @@ fn started() -> &'static Mutex<HashMap<String, Instant>> {
 }
 
 impl WaitAutomationApplication {
-    pub(in super::super) fn reconcile_unknown_sends(&self, identity: &ConnectionIdentity) {
-        let Ok(principal) = self.source.principal(identity) else {
-            return;
-        };
-        let Some(now) = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_secs()).ok())
-        else {
-            return;
-        };
-        let Some((oldest, newest)) = window(now) else {
-            return;
-        };
+    pub(super) fn reconcile_unknown_sends(
+        &self,
+        identity: &ConnectionIdentity,
+        now: u64,
+    ) -> Result<Option<u64>> {
+        let principal = self.source.principal(identity)?;
+        let at = i64::try_from(now).map_err(|_| "invalid_time")?;
+        let (oldest, newest) = window(at).ok_or("invalid_time")?;
+        let upper = stamp(at).ok_or("invalid_time")?;
         let instance = &self.source.instance;
-        let Ok(rows) = self.unknown_sends(principal, instance, &oldest, &newest) else {
-            return;
+        let (rows, grace) = {
+            let writer = self
+                .authority
+                .read_snapshot()
+                .map_err(|_| "scope_unavailable")?;
+            let db = writer.connection();
+            let rows = recent_unknown(db, principal, instance, &oldest, &newest)
+                .map_err(|_| "store_unavailable")?;
+            let grace = next_grace(db, principal, instance, &newest, &upper);
+            (rows, grace)
         };
-        let tasks = {
+        let (tasks, retry) = {
             let mut last = started().lock().unwrap_or_else(|e| e.into_inner());
-            due(rows.iter().map(|(task, _)| task.clone()).collect(), &mut last, Instant::now())
+            due(
+                rows.iter().map(|(task, _)| task.clone()),
+                &mut last,
+                Instant::now(),
+            )
         };
         let principal = PrincipalId(principal.to_owned());
         for (task, target) in rows.into_iter().filter(|(task, _)| tasks.contains(task)) {
             let session = SessionRef(target);
             let grants: Vec<Grant> = [
-                self.policy.session_read_grant(&principal, instance, &session),
-                self.policy.session_write_grant(&principal, instance, &session),
+                self.policy
+                    .session_read_grant(&principal, instance, &session),
+                self.policy
+                    .session_write_grant(&principal, instance, &session),
             ]
             .into_iter()
             .filter_map(|grant| grant.ok().flatten())
             .collect();
-            let (reconciler, identity, policy) =
-                (self.reconciler.clone(), identity.clone(), self.policy.clone());
+            let (reconciler, identity, policy) = (
+                self.reconciler.clone(),
+                identity.clone(),
+                self.policy.clone(),
+            );
             // Receipt recovery polls the page; never hold the owner's tick on it.
             tokio::task::spawn_blocking(move || {
                 reconciler.reconcile(identity, grants, task, Some(policy))
             });
         }
-    }
-
-    fn unknown_sends(
-        &self,
-        principal: &str,
-        instance: &InstanceRef,
-        oldest: &str,
-        newest: &str,
-    ) -> Result<Vec<(String, String)>> {
-        let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
-        recent_unknown(writer.connection(), principal, instance, oldest, newest)
-            .map_err(|_| "store_unavailable")
+        let grace = grace.map_err(|_| "store_unavailable")?;
+        let retry = retry.map(|delay| now.saturating_add(delay.as_secs()));
+        Ok(grace.into_iter().chain(retry).min())
     }
 }
 
-
 #[test]
 fn only_delivery_unknowns_enter_watchdog_reconciliation() {
-    let db=crate::store::unfenced_schema();
+    let db = crate::store::unfenced_schema();
     db.execute_batch("INSERT INTO session_bindings VALUES('s','n','i','native');
        INSERT INTO intents VALUES('mcp-delivery-intent:spoof','spoof','p','s','panel-rename-v1:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee','sha256-dispatch-v1:spoof','unknown',NULL,'2026-12-16T10:20:00Z','2026-12-16T10:20:00Z','');").unwrap();
-    let id=format!("rename:{}","a".repeat(64));
+    let id = format!("rename:{}", "a".repeat(64));
     db.execute("INSERT INTO intents VALUES(?1,?2,'p','s','panel-rename-v1:11111111-2222-4333-8444-555555555555',?3,'unknown',NULL,'2026-12-16T10:21:00Z','2026-12-16T10:21:00Z','')",
         rusqlite::params![id,format!("task:{id}"),format!("rename-v1:{}","b".repeat(64))]).unwrap();
-    let instance=InstanceRef{node:crate::domain::address::NodeRef("n".into()),instance_id:"i".into()};
-    let (oldest,newest)=window(1_797_416_980).unwrap();
-    assert_eq!(recent_unknown(&db,"p",&instance,&oldest,&newest).unwrap(),[("spoof".into(),"s".into())]);
+    let instance = InstanceRef {
+        node: crate::domain::address::NodeRef("n".into()),
+        instance_id: "i".into(),
+    };
+    let (oldest, newest) = window(1_797_416_980).unwrap();
+    assert_eq!(
+        recent_unknown(&db, "p", &instance, &oldest, &newest).unwrap(),
+        [("spoof".into(), "s".into())]
+    );
 }

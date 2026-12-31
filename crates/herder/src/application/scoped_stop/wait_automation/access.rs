@@ -22,6 +22,7 @@ impl WaitAutomationApplication {
             workflow_jobs: None,
             external_runtime_available: false,
             watchdog: None,
+            watchdog_schedule: Default::default(),
         }
     }
     pub fn with_automatic_continuation(mut self, allowed: bool) -> Self {

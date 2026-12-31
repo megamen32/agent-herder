@@ -28,23 +28,25 @@ fn filesystem_hints_ignore_reads_but_accept_the_commit_marker_on_linux() {
     use notify::event::{AccessKind, AccessMode, ModifyKind};
     let db = Path::new("/authority/state.db");
     let open = EventKind::Access(AccessKind::Open(AccessMode::Read));
-    assert!(!touches(Topic::Callbacks, db, open, db));
+    assert!(!touches(Some(Topic::Callbacks), db, open, db));
     assert!(touches(
-        Topic::Callbacks,
+        Some(Topic::Callbacks),
         db,
         EventKind::Modify(ModifyKind::Any),
         &db.with_file_name("state.db-wal")
     ));
+    assert!(touches(None, db, EventKind::Modify(ModifyKind::Any), db));
+    assert!(!touches(None, db, open, db));
     #[cfg(target_os = "linux")]
     {
         assert!(touches(
-            Topic::Callbacks,
+            Some(Topic::Callbacks),
             db,
             open,
             &pulse::marker(db, Topic::Callbacks)
         ));
         assert!(!touches(
-            Topic::CodexCloud,
+            Some(Topic::CodexCloud),
             db,
             open,
             &pulse::marker(db, Topic::Callbacks)

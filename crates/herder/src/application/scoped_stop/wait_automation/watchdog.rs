@@ -29,6 +29,7 @@ mod handoff;
 mod idle;
 mod targets;
 mod tick;
+pub(super) mod schedule;
 mod unknown_sends;
 use advance::advance;
 use auto_continue::Turn;
@@ -92,6 +93,7 @@ impl WaitAutomationApplication {
         &self,
         identity: &ConnectionIdentity,
         w: &Watchdog,
+        next: &mut schedule::Next,
     ) -> Result<Vec<Target>> {
         let principal = self.source.principal(identity)?;
         let instance = &self.source.instance;
@@ -117,7 +119,11 @@ impl WaitAutomationApplication {
         let mut cursors = w.cursors.lock().map_err(|_| "scope_unavailable")?;
         let mut targets = Vec::new();
         for (queue, cursor) in queues.into_iter().zip(cursors.iter_mut()) {
+            let count = queue.len();
             let selected = batch(queue, cursor);
+            if count > selected.len() {
+                next.retry();
+            }
             if let Some(last) = selected.last() {
                 cursor.clone_from(last);
             }
@@ -135,6 +141,7 @@ impl WaitAutomationApplication {
         w: &Watchdog,
         target: &Target,
         log: &mut tick::TickLog,
+        next: &mut schedule::Next,
     ) -> Result<()> {
         let principal = self.source.principal(id)?;
         let session = SessionRef(target.session_ref.clone());
@@ -147,6 +154,7 @@ impl WaitAutomationApplication {
             hex(&Sha256::digest(json!(["stall", session.0]).to_string()))
         );
         let Some(_lock) = wake_lock(&self.authority, &lock)? else {
+            next.retry();
             return Ok(());
         };
         let (mut s, revision): (State, u64) = {

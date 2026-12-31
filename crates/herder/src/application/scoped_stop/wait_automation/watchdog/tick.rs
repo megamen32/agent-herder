@@ -113,8 +113,25 @@ impl TickLog {
 impl WaitAutomationApplication {
     pub(in super::super) async fn tick_with_watchdog(&self, identity: &ConnectionIdentity) {
         self.reconcile_registered(identity).await;
-        self.reconcile_unknown_sends(identity);
-        self.tick_handoffs(identity).await;
+        let started = schedule::now();
+        if !self.watchdog_schedule.begin(&self.authority.db, started) {
+            return;
+        }
+        let mut next = schedule::Next::new(started);
+        match self.reconcile_unknown_sends(identity, started) {
+            Ok(due) => next.include(due),
+            Err(_) => next.retry(),
+        }
+        self.tick_handoffs(identity, &mut next).await;
+        self.tick_stalls(identity, &mut next).await;
+        match self.next_watchdog_due(identity, started) {
+            Ok(due) => next.include(due),
+            Err(_) => next.retry(),
+        }
+        self.watchdog_schedule.finish(next);
+    }
+
+    async fn tick_stalls(&self, identity: &ConnectionIdentity, next: &mut schedule::Next) {
         let Some(w) = &self.watchdog else { return };
         let owner = &self.source.instance.instance_id;
         let candidates;
@@ -122,12 +139,13 @@ impl WaitAutomationApplication {
             // GenUI handoffs can be enabled independently of stall monitoring.
             Targets::Explicit(targets) if targets.is_empty() => return,
             Targets::Explicit(targets) => targets,
-            Targets::Auto => match self.registered_candidates(identity, w) {
+            Targets::Auto => match self.registered_candidates(identity, w, next) {
                 Ok(rows) => {
                     candidates = rows;
                     &candidates
                 }
                 Err(code) => {
+                    next.retry();
                     w.diagnostic(owner, Some(("discovery", code)));
                     return;
                 }
@@ -136,10 +154,14 @@ impl WaitAutomationApplication {
         let mut log = TickLog::default();
         let mut failure = None;
         for target in targets {
-            if let Err(code) = self.check_stall(identity, w, target, &mut log).await {
+            if let Err(code) = self.check_stall(identity, w, target, &mut log, next).await {
                 if let Some(scope) = target_failure(failure, code) {
                     failure = Some(scope);
+                    next.retry();
                 } else {
+                    if code == "store_unavailable" {
+                        next.retry();
+                    }
                     crate::application::log_queue::line(format!("stall watchdog: {code} owner={owner:?} stage=target"));
                 }
             }

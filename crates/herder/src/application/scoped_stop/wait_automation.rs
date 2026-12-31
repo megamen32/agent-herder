@@ -91,6 +91,7 @@ pub struct WaitAutomationApplication {
     workflow_jobs: Option<Arc<crate::application::automation_jobs::JobRegistry>>,
     external_runtime_available: bool,
     watchdog: Option<watchdog::Watchdog>,
+    watchdog_schedule: watchdog::schedule::Schedule,
 }
 #[path = "wait_evidence.rs"]
 mod wait_evidence;
