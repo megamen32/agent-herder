@@ -70,6 +70,12 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
             JobState::Completed,
         ),
         (
+            "account_not_allowed",
+            "[{ model: 'gpt-6.1-terra', retries: 2 }, { model: 'gpt-6.2-sol' }]",
+            vec!["gpt-6.1-terra", "gpt-6.2-sol"],
+            JobState::Completed,
+        ),
+        (
             "unsupported_model",
             "[{ model: 'gpt-6.1-terra' }, {}]",
             vec!["gpt-6.1-terra"],
