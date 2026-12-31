@@ -12,7 +12,8 @@ rollout waits for neither leg.
 
 The repository is public, and a fork may name our runner in its own workflow file.
 
-1. GitHub starts no workflow of an outside contributor before a maintainer approves it (repository setting).
+1. GitHub starts no workflow of an outside contributor before a maintainer approves it (repository setting under
+   Actions → General; it stays on). The next two hold without it.
 2. `macos.yml` sends a pull request to the Mac only when its head repository is this repository.
 3. `guard-job.sh` runs before the first step of every job on the Mac, from the runner's environment, not from that
    file. It ends the job of a fork, of another repository or of another event before any step of it has run.
