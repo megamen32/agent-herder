@@ -122,3 +122,30 @@ async fn callback_waits_reads_two_authorized_instances_and_never_uses_an_unscope
         assert!(!page.to_string().contains(secret));
     }
 }
+
+#[tokio::test]
+async fn callback_waits_preserve_distinct_authorized_sources_and_reject_malformed_counts() {
+    let edge = |waiter: &str, registered: Value, armed: Value| json!({
+        "waiter":waiter,"target":"child","queued":0,"in_flight":0,"registered":registered,"armed":armed
+    });
+    let good = edge("registered", json!(1), json!(0));
+    let armed = edge("armed", json!(0), json!(1));
+    let both = edge("both", json!(1), json!(1));
+    let mut invalid = edge("invalid", Value::Null, json!(0));
+    invalid["queued"] = json!(1);
+    let page = json!({"scope":"authorized_callback_waits","complete":true,"next_cursor":null,
+        "sessions":[{"session_ref":"child","callback_wait_graph":{"scope":"authorized_child_instance","complete":true,
+            "edges":[good.clone(), armed.clone(), both.clone(), good, invalid, edge("overflow",json!(257),json!(0)), edge("invalid-armed",json!(0),json!(2))]}}]});
+    let peer = Arc::new(Peer {host:"h".into(),instance:"i".into(),harness:"codex".into(),
+        call:Box::new(move |_, _| { let page = page.clone(); Box::pin(async move {Ok(page)}) })});
+    let result = super::fleet::callback_waits_from(vec![peer]).await;
+    assert_eq!(result["complete"], false);
+    let rows = result["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["callback_wait_graph"]["complete"], false);
+    assert_eq!(rows[0]["callback_wait_graph"]["edges"], json!([
+        {"waiter":"armed","target":"child","queued":0,"in_flight":0,"armed":1},
+        {"waiter":"both","target":"child","queued":0,"in_flight":0,"registered":1,"armed":1},
+        {"waiter":"registered","target":"child","queued":0,"in_flight":0,"registered":1}
+    ]));
+}

@@ -112,7 +112,7 @@ pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
         })).await
     })).await;
     let mut complete = !peers.is_empty();
-    let mut children = BTreeMap::<String, (bool, BTreeMap<String, (u64, u64)>)>::new();
+    let mut children = BTreeMap::<String, (bool, BTreeMap<String, (u64, u64, u64, u64)>)>::new();
     for (peer, read) in peers.iter().zip(reads) {
         let Ok(page) = read else { complete = false; continue };
         if !scoped_callback_page(&page, peer) {
@@ -140,29 +140,38 @@ pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
                     *child_complete = false;
                     continue;
                 };
-                let (Some(queued), Some(in_flight)) = (edge["queued"].as_u64(), edge["in_flight"].as_u64()) else {
+                let optional_count = |name| match edge.get(name) {
+                    Some(value) => value.as_u64(),
+                    None => Some(0), // older owners report delivery receipts only
+                };
+                let (Some(queued), Some(in_flight), Some(registered), Some(armed)) =
+                    (edge["queued"].as_u64(), edge["in_flight"].as_u64(), optional_count("registered"), optional_count("armed")) else {
                     *child_complete = false;
                     continue;
                 };
-                if edge["target"] != target || queued > 256 || in_flight > 256 || queued + in_flight == 0
-                    || queued + in_flight > 256 {
+                if edge["target"] != target || queued > 256 || in_flight > 256 || registered > 256 || armed > 1
+                    || queued + in_flight > 256 || queued + in_flight + registered + armed == 0 {
                     *child_complete = false;
                     continue;
                 }
+                let counts = (queued, in_flight, registered, armed);
                 if let Some(previous) = parents.get(waiter) {
-                    // Duplicate observations must not double count a callback.
-                    *child_complete &= *previous == (queued, in_flight);
+                    // Duplicate observations must not double count any wait source.
+                    *child_complete &= *previous == counts;
                 } else {
-                    parents.insert(waiter.into(), (queued, in_flight));
+                    parents.insert(waiter.into(), counts);
                 }
             }
             complete &= *child_complete;
         }
     }
     let sessions: Vec<_> = children.into_iter().filter_map(|(target, (child_complete, parents))| {
-        let edges: Vec<_> = parents.into_iter().map(|(waiter, (queued, in_flight))|
-            json!({"waiter":waiter,"target":target,"queued":queued,"in_flight":in_flight})
-        ).collect();
+        let edges: Vec<_> = parents.into_iter().map(|(waiter, (queued, in_flight, registered, armed))| {
+            let mut edge = json!({"waiter":waiter,"target":target,"queued":queued,"in_flight":in_flight});
+            if registered != 0 { edge["registered"] = json!(registered); }
+            if armed != 0 { edge["armed"] = json!(armed); }
+            edge
+        }).collect();
         (!edges.is_empty()).then(|| json!({"session_ref":target,
             "callback_wait_graph":{"scope":"authorized_child_instance","complete":child_complete,"edges":edges}}))
     }).collect();
