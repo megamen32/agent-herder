@@ -287,13 +287,14 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
 {"jsonrpc":"2.0","id":5,"method":"stopSession","params":{"id":"live"}}
 "#;
     let mut out = vec![];
-    stdio::serve(&profile, &input[..], &mut out, |c| port.invoke(c)).unwrap();
+    serve_connection(&port, &profile, &input[..], &mut out, Delivery::Poll).unwrap();
     let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter().collect::<Result<_, _>>().unwrap();
     assert_eq!(replies[0]["result"]["capabilities"]["methods"], json!(METHODS));
     assert_eq!(replies[2]["result"].as_array().unwrap().len(), 1);
     assert_eq!(replies[2]["result"][0]["title"], "goal");
     assert_eq!(replies[3]["result"]["cwd"], json!(root.canonicalize().unwrap()));
-    assert_eq!(replies[4]["error"]["code"], -32601);
+    assert_eq!(replies[4]["error"]["code"], FAILED.code);
+    assert_eq!(replies[4]["error"]["message"], FAILED.message);
 
     use std::io::{BufRead, Write};
     let listener = crate::test_ports::loopback_listener();
