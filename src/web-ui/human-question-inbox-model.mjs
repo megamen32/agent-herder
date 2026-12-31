@@ -68,3 +68,47 @@ export function silentSources(failed) {
   const names = (Array.isArray(failed) ? failed : []).map(name => plain[String(name).split(":")[0]] ?? "другие");
   return [...new Set(names)].join(", ");
 }
+
+/** One turn per exact session for ordinary messages; native forms keep their own IDs. */
+export function questionTurns(rows) {
+  const turns = new Map();
+  for (const q of rows) {
+    const s = q.session;
+    const chat = q.source === "human_request" && q.kind === "user" && q.read_only &&
+      q.reply_in_chat === true && s?.hostId && s.harness && s.nativeSessionId &&
+      typeof q.question === "string" && q.question.trim();
+    const id = chat ? JSON.stringify([s.hostId, s.harness, s.nativeSessionId]) : q.id;
+    if (!turns.has(id)) turns.set(id, {id, rows: [], ...(chat ? {session: s} : {})});
+    turns.get(id).rows.push(q);
+  }
+  return [...turns.values()];
+}
+
+/** Only answered questions, in card order. Quote every line; preserve answer line breaks. */
+export function ordinaryReply(rows, text) {
+  const answered = rows.filter(q => text[q.id]?.trim());
+  return {
+    ids: answered.map(q => q.id),
+    message: answered.map(q =>
+      questionText(q).trim().split(/\r\n?|\n/).map(line => '> ' + line).join('\n') + '\n' + text[q.id].trim()
+    ).join('\n\n'),
+  };
+}
+
+export function nativeReply(fields, {choices, text}) {
+  const values = (id, allow) => [...new Set([...(choices[id] ?? []), ...(allow && text[id]?.trim() ? [text[id].trim()] : [])])];
+  const visible = fields.filter(f => !f.when || f.when.every(c => {
+    const parent = fields.find(f => f.id === c.key);
+    return (!!parent && values(c.key, parent.allow_free_text).includes(c.value)) === (c.op === "eq");
+  }));
+  const answers = Object.fromEntries(visible.map(f => [f.id, values(f.id, f.allow_free_text)]).filter(([,v]) => v.length));
+  return {visible, answers, missing: visible.filter(f => !Object.hasOwn(answers, f.id))};
+}
+
+/** An unbound or missing receipt is never permission to send again. */
+export function messageReceipt(reply, id) {
+  if (reply?.inputId !== id) return "unknown";
+  if (reply.admitted === true) return "sent";
+  if (reply.error === "delivery rejected") return "failed";
+  return reply.pending === true || reply.ok === true ? "pending" : "unknown";
+}
