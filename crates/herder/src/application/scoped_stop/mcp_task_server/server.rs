@@ -107,6 +107,9 @@ impl ScopedTaskServer {
         super::super::codex_cloud::tick(self.authority.clone()).await;
     }
 
+    pub fn set_node_read_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
+        self.inner.set_node_read_slots(slots);
+    }
     pub fn set_node_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
         self.inner.set_node_slots(slots);
     }
