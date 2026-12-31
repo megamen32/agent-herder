@@ -29,16 +29,30 @@ class World:
 
     def __init__(self, root, site="chatgpt"):
         self.dir = private_dir(root / "world")
-        self.log = open(root / "world.err", "w")
+        self.err = root / "world.err"
+        self.log = open(self.err, "w")
         self.process = subprocess.Popen([shutil.which("node"), str(HERE / "world.mjs"), str(self.dir)],
                                         env={**os.environ, "BROWSER_ID": BROWSER_ID, "SITE": site},
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True)
-        self.ready = json.loads(self.process.stdout.readline())
+        self.ready = self.answer("ready", self.process.stdout.readline())
+
+    def gone(self, command):
+        """Why the world cannot answer: its exit and the last of its stderr (a dead world is not a JSON error)."""
+        return RuntimeError(f"the world process is gone, exit {self.process.poll()} "
+                            f"(asked {command}): {self.err.read_text()[-800:]}")
+
+    def answer(self, command, line):
+        if not line.strip():
+            raise self.gone(command)
+        return json.loads(line)
 
     def ask(self, command):
+        name = next(iter(command), "page")
+        if self.process.poll() is not None:
+            raise self.gone(name)
         self.process.stdin.write(json.dumps(command) + "\n")
         self.process.stdin.flush()
-        return json.loads(self.process.stdout.readline())
+        return self.answer(name, self.process.stdout.readline())
 
     def page(self, tab, js):
         return self.ask({"tab": tab, "js": js})

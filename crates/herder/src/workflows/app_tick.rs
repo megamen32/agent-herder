@@ -303,7 +303,8 @@ impl WorkflowApplication {
                             source,
                             &journal,
                             call,
-                            "workflow dispatch attempt limit reached",
+                            &["workflow dispatch attempt limit reached", dispatch["create_error"].as_str().unwrap_or_default()]
+                                .into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": "),
                             false,
                             None,
                         );

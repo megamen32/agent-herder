@@ -6,7 +6,33 @@ pub enum ItemState {
     Blocked,
     Failed,
     Active,
+    /// The item goes on, but nobody waits for this chat any more: a repair starts a new one.
+    Over,
     NotHandedOut,
+}
+
+/// What the item of a chat means for the chat itself. `over`: its ask has an answer or an
+/// error, or its run has ended. A blocked item may hold a question about this very chat.
+pub fn chat_state(item: Option<ItemState>, over: bool) -> ItemState {
+    match (item, over) {
+        (None, true) => ItemState::NotHandedOut,
+        (None, false) => ItemState::AwaitingAnswer,
+        (Some(ItemState::Active | ItemState::Failed), true) => ItemState::Over,
+        (Some(state), _) => state,
+    }
+}
+
+/// A chat that ended with an error rests as well as one that ended well.
+pub fn at_rest(status: &Value) -> bool {
+    matches!(status.as_str(), Some("idle" | "completed" | "failed" | "interrupted" | "aborted" | "stopped"))
+}
+
+/// A chat opened for one answer has nothing to wait for.
+const ONE_ANSWER_MINUTES: u64 = 5;
+
+/// How long a session of this kind stays quiet before it is archived; the setting is for the chats of handed-out items.
+pub fn wait_minutes(state: ItemState, after_minutes: u64) -> u64 {
+    if state == ItemState::NotHandedOut { after_minutes.min(ONE_ANSWER_MINUTES) } else { after_minutes }
 }
 
 /// Archive only a quiet, idle workflow-owned session after its configured grace period.
@@ -21,8 +47,8 @@ pub fn should_archive(
     after_minutes > 0
         && !busy
         && !owner_wrote_after_answer
-        && matches!(state, ItemState::Done | ItemState::Cancelled | ItemState::NotHandedOut)
-        && now_ms.saturating_sub(last_movement_ms) >= after_minutes.saturating_mul(60_000)
+        && matches!(state, ItemState::Done | ItemState::Cancelled | ItemState::Over | ItemState::NotHandedOut)
+        && now_ms.saturating_sub(last_movement_ms) >= wait_minutes(state, after_minutes).saturating_mul(60_000)
 }
 
 #[cfg(test)]
@@ -38,9 +64,15 @@ mod tests {
             (ItemState::Cancelled, 100_000, false, false, after, true),
             (ItemState::AwaitingAnswer, 100_000, false, false, after, false),
             (ItemState::NotHandedOut, 100_000, false, false, after, true),
+            (ItemState::NotHandedOut, 3_400_000, false, false, after, true),
+            (ItemState::NotHandedOut, 3_400_001, false, false, after, false),
+            (ItemState::NotHandedOut, 100_000, false, false, 0, false),
+            (ItemState::Done, 3_400_000, false, false, after, false),
             (ItemState::Blocked, 100_000, false, false, after, false),
             (ItemState::Failed, 100_000, false, false, after, false),
             (ItemState::Active, 100_000, false, false, after, false),
+            (ItemState::Over, 100_000, false, false, after, true),
+            (ItemState::Over, 3_400_000, false, false, after, false),
             (ItemState::Done, 3_650_001, false, false, after, false),
             (ItemState::Done, 100_000, true, false, after, false),
             (ItemState::Done, 100_000, false, true, after, false),
@@ -55,7 +87,36 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_nobody_waits_for_is_over_while_its_item_goes_on() {
+        use ItemState::*;
+        for (item, over, expected) in [
+            (Some(Active), true, Over),
+            (Some(Active), false, Active),
+            (Some(Failed), true, Over),
+            (Some(Failed), false, Failed),
+            (Some(Blocked), true, Blocked),
+            (Some(Done), false, Done),
+            (None, true, NotHandedOut),
+            (None, false, AwaitingAnswer),
+        ] {
+            assert_eq!(chat_state(item, over), expected, "{item:?} {over}");
+        }
+    }
+
+    /// Server-100, 29.12: chats whose turn failed (401 of an account) stayed for days.
+    #[test]
+    fn a_failed_chat_rests_and_a_working_or_unknown_one_does_not() {
+        for (status, expected) in [("idle", true), ("failed", true), ("completed", true), ("running", false), ("busy", false), ("unknown", false)] {
+            assert_eq!(at_rest(&serde_json::json!(status)), expected, "{status}");
+        }
+        assert!(!at_rest(&Value::Null));
+    }
+
+    #[test]
     fn a_repair_receipt_distinguishes_delivery_from_owner_input() {
+        let branch = "d: you decide the next step of this one branch of the shared list \"plan\"\nGrow";
+        assert_eq!(item(branch), Some(("plan", "d")));
+        assert!(super::super::child_title("hand-out", None, branch).contains("plan/d"));
         assert_eq!(
             item("one: you do this one item of the shared list \"plan\".\n\nwork"),
             Some(("plan", "one"))
@@ -76,10 +137,11 @@ use serde_json::Value;
 
 /// The first line produced by coordination::hand_out::prompt. Ownership is checked separately.
 pub fn item(prompt: &str) -> Option<(&str, &str)> {
-    let (id, topic) = prompt
-        .lines()
-        .next()?
-        .split_once(": you do this one item of the shared list \"")?;
+    let first = prompt.lines().next()?;
+    if let Some((id, topic)) = first.split_once(": you decide the next step of this one branch of the shared list \"") {
+        return Some((topic.strip_suffix('"')?, id));
+    }
+    let (id, topic) = first.split_once(": you do this one item of the shared list \"")?;
     Some((topic.strip_suffix("\".")?, id))
 }
 

@@ -28,6 +28,8 @@ mod files;
 pub(crate) use files::*;
 mod refs;
 pub use refs::*;
+mod place;
+use place::*;
 mod store_open;
 mod store_prepare;
 mod store_records;

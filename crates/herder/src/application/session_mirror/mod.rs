@@ -94,11 +94,15 @@ impl Topic {
 
 pub fn message(t: &Topic, m: &Value) -> String {
     let text = |v: &Value| {
-        v["text"]
-            .as_str()
-            .or(v["caption"].as_str())
-            .unwrap_or_default()
-            .to_owned()
+        let transcript = v["transcript"].as_str().unwrap_or_default();
+        let caption = v["caption"].as_str().unwrap_or_default();
+        if !caption.is_empty() && !transcript.is_empty() {
+            format!("{caption}\n{transcript}")
+        } else if !transcript.is_empty() {
+            transcript.to_owned()
+        } else {
+            v["text"].as_str().or((!caption.is_empty()).then_some(caption)).unwrap_or_default().to_owned()
+        }
     };
     let reply = &m["reply_to_message"];
     let body = text(m);
@@ -147,6 +151,26 @@ pub fn try_again(reason: &str, tries: u32) -> bool {
     tries < 6 && reason.split(':').next().is_some_and(|code| code.contains("busy"))
 }
 
+/// How long a message with an unknown outcome is looked for before the owner hears of it.
+/// A room that could not be read just now says nothing about the message, so it gets longer.
+pub fn keep_looking(elapsed: std::time::Duration, read: bool) -> bool {
+    elapsed.as_secs() < if read { 180 } else { 900 }
+}
+
+/// The row of a message whose receipt was lost: the first one after the cursor
+/// with the same words that no other Telegram message has claimed.
+pub fn landed(t: &Topic, page: &Value, body: &str) -> Option<String> {
+    let rows = page["messages"].as_array()?;
+    let last = t.last.as_deref()?;
+    let start = rows.iter().position(|r| r["id"] == last).map(|i| i + 1).or(last.is_empty().then_some(0))?;
+    rows[start..]
+        .iter()
+        .filter(|r| r["role"] == "user" && same_words(r["text"].as_str().unwrap_or_default(), body))
+        .filter_map(|r| r["id"].as_str())
+        .find(|id| !t.pairs.iter().any(|p| p.native.as_deref() == Some(*id)))
+        .map(str::to_owned)
+}
+
 /// None asks for a wider window. Empty bodies advance the cursor silently.
 /// `before` is the newest row of the look before this one.
 pub fn changes(
@@ -182,6 +206,11 @@ pub fn changes(
         };
         let text = row["text"].as_str().unwrap_or_default();
         let mut body = match row["role"].as_str() {
+            // An open question picker of a Dot is shown once, on the Questions page.
+            Some("assistant") if row["question"]["open"] == true => {
+                out.push((id.into(), String::new()));
+                continue;
+            }
             Some("assistant") => {
                 if !finished(page, row, at + 1 == rows.len(), before) {
                     break;

@@ -97,12 +97,16 @@ fn consume(c: &mut Cursor, v: &Value, start: i64) {
         if t < start || d == [0.; 5] {
             continue;
         }
+        let provider = if c.claude.worker && p["provider"] == "codex" { "codex" } else { "claude" };
         let sum = c
             .days
             .entry(day)
             .or_default()
-            .entry(format!("claude/{model}"))
+            .entry(format!("{provider}/{model}"))
             .or_default();
+        if c.claude.worker {
+            sum.calls += p["calls"].as_u64().unwrap_or_default();
+        }
         for (x, y) in sum.tokens.iter_mut().zip(d) {
             *x += y;
         }
@@ -148,7 +152,9 @@ pub(super) fn update(
             p.file_name()
                 .is_some_and(|n| n == ".claude" || n.to_string_lossy().starts_with(".claude-"))
         })
-        .chain(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
+        .chain(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+        .chain([home.join(".fast-agent")])
+        .chain(std::env::var_os("FAST_AGENT_HOME").map(PathBuf::from));
     for dir in dirs {
         projects(&dir.join("projects"), &mut paths, nodes);
         for path in files(&dir.join("herder-workers")) {
@@ -273,4 +279,17 @@ fn day_boundary_and_local_calls() {
     }
     assert_eq!(c.days[&day]["claude/m"].subagent_calls, 1);
     assert_eq!(c.days[&day]["claude/m"].tokens[1], 7.);
+}
+
+#[test]
+fn fast_agent_turns_are_independent_usage_records() {
+    let mut c = Cursor::default();
+    c.claude.worker = true;
+    for _ in 0..2 {
+        consume(&mut c, &json!({"type":"result","timestamp":"2026-12-28T00:00:00Z",
+            "provider":"codex","calls":2,"modelUsage":{"gpt-6.3-astra":{"inputTokens":7,"cacheReadInputTokens":3,"outputTokens":2}}}), 0);
+    }
+    let total = &c.days.values().next().unwrap()["codex/gpt-6.3-astra"];
+    assert_eq!(total.calls, 4);
+    assert_eq!(total.tokens, [14., 4., 6., 0.]);
 }

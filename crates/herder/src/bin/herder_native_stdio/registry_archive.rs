@@ -1,8 +1,8 @@
 //! Registry-level archive: a reversible hide of one registry row, with its reason.
-//! Decisions are pure. The owner keeps the markers in its own settings scope and
-//! never changes the remote chat.
+//! Decisions are pure. The owner keeps the markers in its own settings scope; an
+//! adapter that can archive the chat itself hears of it and does so in its own time.
 use super::{owner_policy::OwnerPolicy, owner_reads::read_store, registry_cleanup};
-use herder::{application::scoped_stop::ScopedAuthority, store::Writer};
+use herder::{adapters::ahap_opencode::AhapOpenCode, application::scoped_stop::ScopedAuthority, store::Writer};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -18,6 +18,33 @@ pub(super) fn marker(archived: bool, reason: &str) -> Value {
     json!({"archived":archived,"reason":reason})
 }
 
+/// The pauses before each try to tell the adapter: it answers at once, unless its
+/// runner has just been replaced.
+const TELL: [Duration; 3] = [Duration::ZERO, Duration::from_secs(5), Duration::from_secs(60)];
+
+/// Tells the adapter, behind the answer, that this row was hidden or shown again.
+pub(super) fn follow(adapter: std::sync::Arc<AhapOpenCode>, method: &'static str, id: &str) {
+    if !offers(&adapter.capabilities(), method) {
+        return;
+    }
+    let id = id.to_owned();
+    std::thread::spawn(move || {
+        let told = TELL.iter().any(|pause| {
+            std::thread::sleep(*pause);
+            adapter.raw_call(method, json!({"id":id})).is_ok()
+        });
+        if !told {
+            herder::application::log_queue::line(format!("registry archive: the adapter did not take {method}"));
+        }
+    });
+}
+
+fn offers(capabilities: &Value, method: &str) -> bool {
+    capabilities["methods"]
+        .as_array()
+        .is_some_and(|methods| methods.contains(&json!(method)))
+}
+
 fn scope(principal: &str) -> String {
     json!([SCOPE, principal]).to_string()
 }
@@ -31,18 +58,9 @@ pub(super) enum Route {
 }
 
 pub(super) fn route(capabilities: &Value, unarchive: bool) -> Route {
-    let native = |method: &str| {
-        capabilities["methods"]
-            .as_array()
-            .is_some_and(|methods| methods.contains(&json!(method)))
-    };
     if capabilities["registryArchive"] == true {
         Route::Registry
-    } else if native(if unarchive {
-        "unarchiveSession"
-    } else {
-        "archiveSession"
-    }) {
+    } else if offers(capabilities, if unarchive { "unarchiveSession" } else { "archiveSession" }) {
         Route::Native
     } else {
         Route::Unsupported

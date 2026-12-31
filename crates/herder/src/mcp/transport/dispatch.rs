@@ -1,5 +1,23 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestLane {
+    CoordinationRead,
+    AdapterRead,
+    Mutation,
+}
+
+/// Routing policy only; the request remains unchanged for application authorization.
+fn request_lane(request: &catalog::Dispatched) -> RequestLane {
+    match (&request.request, request.access) {
+        (catalog::Request::Coordination { .. }, catalog::Access::Read) => {
+            RequestLane::CoordinationRead
+        }
+        (_, catalog::Access::Read) => RequestLane::AdapterRead,
+        (_, catalog::Access::Mutate) => RequestLane::Mutation,
+    }
+}
+
 /// Only diagnostic labels: explicit wire names and admission policy are unchanged.
 fn internal_operation(request: &catalog::Request) -> &'static str {
     use catalog::{Deliver, Discover, Export, Request, Session, Sessions};
@@ -19,7 +37,7 @@ fn internal_operation(request: &catalog::Request) -> &'static str {
         Request::Export(_) => "session_export",
         Request::Discover(Discover::Projects { .. }) => "discover_projects",
         Request::Discover(Discover::Models { .. }) => "discover_models",
-        Request::Discover(Discover::ModelQuotas {}) => "discover_model_quotas",
+        Request::Discover(Discover::ModelQuotas { .. }) => "discover_model_quotas",
         Request::Discover(Discover::Nodes {}) => "discover_nodes",
         Request::Discover(Discover::Instances { .. }) => "discover_instances",
         Request::Discover(Discover::Extensions { .. }) => "discover_extensions",
@@ -121,6 +139,29 @@ impl NativeServer {
                 json!({"code":code,"effect":if read { "none" } else { "unknown" }}),
             ));
         }
+        if request_lane(&request) == RequestLane::CoordinationRead {
+            let Ok(permit) = isolation.coordination_reads.clone().try_acquire_owned() else {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":"coordination_read_busy","effect":"none"}),
+                ));
+            };
+            let application = application.clone();
+            let identity = self.identity.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                runtime.block_on(application.call(&identity, request.request))
+            });
+            return match tokio::time::timeout(Duration::from_secs(15), task).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Some(CallToolResult::structured_error(
+                    json!({"code":"coordination_read_unavailable","effect":"none"}),
+                )),
+                Err(_) => Some(CallToolResult::structured_error(
+                    json!({"code":"coordination_read_timeout","effect":"none"}),
+                )),
+            };
+        }
         if matches!(
             &request.request,
             catalog::Request::Session(catalog::Session::Resolve { .. })
@@ -172,6 +213,7 @@ impl NativeServer {
         let admission = CreateAdmission {
             isolation: isolation.clone(),
             node_slots: self.node_slots.clone(),
+            read_slots: self.node_read_slots.clone().filter(|_| read),
             label: AdmissionLabel {
                 owner: self.owner_label.clone(),
                 caller: match self.identity.caller() {
@@ -188,7 +230,7 @@ impl NativeServer {
         let queue_create = self.create_queue_app.is_some() && fresh_create;
         // Both admission paths now attach retries to the same reserved ticket.
         let slots = admission.try_acquire();
-        let (permit, node_permit) = match slots {
+        let (permit, node_permit, read_permit) = match slots {
             Ok(permits) => permits,
             Err(_) if queue_create => {
                 let Ok(preflight) = isolation.create_preflights.clone().try_acquire_owned() else {
@@ -266,6 +308,16 @@ impl NativeServer {
                         json!({"code":code,"effect":"none","retry_after_ms":250,"holders":holders}),
                     ));
                 }
+                if code == "node_busy" {
+                    return Some(CallToolResult::structured_error(
+                        json!({
+                            "code": code,
+                            "effect": "none",
+                            "retry_after_ms": 250,
+                            "message": "the target connection is busy; retry the same request after retry_after_ms",
+                        }),
+                    ));
+                }
                 return Some(CallToolResult::structured_error(
                     json!({"code":code,"effect":"none"}),
                 ));
@@ -275,7 +327,7 @@ impl NativeServer {
         let identity = self.identity.clone();
         let runtime = tokio::runtime::Handle::current();
         let mut active = ActiveRequest::new(
-            (permit, node_permit),
+            (permit, node_permit, read_permit),
             admission.label.clone(),
             isolation.clone(),
         );
@@ -364,6 +416,37 @@ mod admission_label_tests {
             if observation { request.request = request.request.into_owner_read(); }
             let reply = server.call_application_with_method(&app, request, explicit).await.unwrap();
             assert_eq!(reply.structured_content.unwrap()["method"], expected, "{tool}");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod request_lane_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_coordination_read_adapter_read_and_mutation_separately() {
+        let cases = [
+            (
+                catalog::dispatch("goal_list", json!({})).unwrap(),
+                RequestLane::CoordinationRead,
+            ),
+            (
+                catalog::dispatch("mailbox_read", json!({"topic":"fixture"})).unwrap(),
+                RequestLane::CoordinationRead,
+            ),
+            (
+                catalog::dispatch("discover_projects", json!({})).unwrap(),
+                RequestLane::AdapterRead,
+            ),
+            (
+                catalog::dispatch("goal_set", json!({"me":"fixture"})).unwrap(),
+                RequestLane::Mutation,
+            ),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(request_lane(&request), expected);
         }
     }
 }

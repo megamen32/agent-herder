@@ -268,6 +268,15 @@ pub(crate) fn build_owner(
         native_exec,
     )?;
     activate_workflows(&workflows);
+    if let Some(home) = &metadata_inventory_home {
+        super::metadata_registration::start(
+            home.clone(),
+            instance.clone(),
+            authority.clone(),
+            identity.clone(),
+            grants.clone(),
+        );
+    }
     let app = Arc::new(OwnerApp {
         models: super::super::owner_policy::models::Reader::new(
             super::super::owner_policy::models::Source::codex(catalog_process, timeout),
@@ -296,6 +305,7 @@ pub(crate) fn build_owner(
     // After the mount, so that `herder()` in a workflow reaches mail and goals too.
     let _ = workflows.attach_reads(app.clone());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_question_adapter(Some(herder::application::scoped_stop::mcp_task_server::QuestionAdapter::Codex))
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())
         .with_create_queue(create)

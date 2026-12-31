@@ -45,8 +45,8 @@ async fn full_profile_closes_herder_s_quiet_dot_tab_and_never_the_owner_s() {
     let mut config = config(home.path(), browser.clone());
     config.bezbrowser = Some(Arc::new(Full(browser.clone())));
     let fresh = || super::super::tab_open::open_now(&config, super::super::tab_choice::Intent::Fresh, &[]);
-    // Nobody's record names the Dot tab: it is the owner's, herder asks instead of closing it.
-    assert!(matches!(fresh().await, Err(RpcError::TabAsk)));
+    // Nobody's record names the Dot tab: it is the owner's and stays; none of these tabs is ours, so the create goes on.
+    assert!(fresh().await.is_ok());
     assert_eq!(browser.3.load(Ordering::SeqCst), 0, "a tab herder did not open was closed");
     // Herder opened it for the Dot session: quiet and empty, it goes to make room.
     super::super::tab_open::memory(&config).unwrap().remember_tab(&format!("conversation/{DOT}"), 7).unwrap();

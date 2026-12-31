@@ -42,6 +42,11 @@ mod route_decide_tests;
 mod route_effects;
 #[path = "owner_multi/route_listing.rs"]
 mod route_listing;
+#[path = "owner_multi/route_listing_decide.rs"]
+mod route_listing_decide;
+#[cfg(test)]
+#[path = "owner_multi/route_listing_decide_tests.rs"]
+mod route_listing_decide_tests;
 use route_assemble::{ambiguous_listing, self_binding_required};
 use route_decide::Branch;
 
@@ -69,7 +74,7 @@ impl MultiOwner {
         match route_decide::branch(request.name.as_ref(), &args, &views) {
             Branch::Call(index) => self.bindings[index].server.call_tool(request, ctx).await,
             Branch::Denied(code) => Ok(denied(code)),
-            Branch::ModelQuotas => self.model_quotas().await,
+            Branch::ModelQuotas => self.model_quotas(args).await,
             Branch::Watch => Ok(super::owner_watch::call(&self.bindings, request, ctx).await),
             Branch::AwaitWorkflow(run_id) => self.await_workflow(run_id, request, args, ctx).await,
             Branch::AwaitSession(session) | Branch::Register(session) => {
@@ -93,6 +98,7 @@ impl MultiOwner {
             Branch::SelfBindingRequired => Ok(self_binding_required()),
             Branch::AmbiguousListing(candidates) => Ok(ambiguous_listing(&views, &candidates)),
             Branch::Fanout(plan) => self.fanout(plan, &args, request, ctx).await,
+            Branch::SwitchAll(targets) => self.switch_all(targets, request, ctx).await,
         }
     }
 }

@@ -69,6 +69,15 @@ fn pct(v: &Value) -> Option<f64> {
 fn window(kind: &str, used: Option<f64>, reset: Option<i64>) -> Value {
     json!({"window":kind,"used_percent":used,"reset_at":reset})
 }
+/// Z.ai names a window's length as a unit (3 hours, 6 weeks) and a count.
+fn glm_window_seconds(row: &Value) -> Option<u64> {
+    let unit = match row["unit"].as_u64()? {
+        3 => 3600,
+        6 => 604_800,
+        _ => return None,
+    };
+    row["number"].as_u64()?.checked_mul(unit)
+}
 fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
     let mut result = unknown(provider);
     let data = body.get("data").unwrap_or(body);
@@ -156,6 +165,9 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
                     row["nextResetTime"].as_i64().map(|ms| ms / 1000),
                 );
                 observed["remaining"] = json!(remaining.into_iter().flatten().next());
+                if let Some(seconds) = glm_window_seconds(row) {
+                    observed["limit_window_seconds"] = json!(seconds);
+                }
                 for key in ["number", "currentValue", "usage"] {
                     if row[key].is_number() {
                         observed[key] = row[key].clone();
@@ -328,6 +340,14 @@ pub(crate) fn endpoint(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// The key herder itself reads a plan with: its own, else OpenCode's.
+pub(super) fn own_key(provider: &str) -> Option<String> {
+    match provider {
+        "glm" => crate::application::plan_credentials::herder_glm_key(),
+        _ => setting("MINIMAX_API_KEY").or_else(|| super::opencode_auth::read(provider, credential_file)),
+    }
+}
+
 pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Value {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -337,10 +357,7 @@ pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Va
         return unavailable(provider, "adapter_error");
     };
     let credentials = match provider {
-        "glm" => crate::application::plan_credentials::herder_glm_key().map(|t| (t, None)),
-        "minimax" => setting("MINIMAX_API_KEY")
-            .or_else(|| super::opencode_auth::read("minimax", credential_file))
-            .map(|t| (t, None)),
+        "glm" | "minimax" => own_key(provider).map(|t| (t, None)),
         "codex" => crate::application::plan_credentials::codex_cli_entry(home)
             .map(|e| (e.token.unwrap_or_default(), e.account)),
         _ => return unavailable(provider, "unsupported_provider"),
@@ -395,18 +412,10 @@ pub async fn read_plans(budget: Duration) -> Value {
     use crate::application::interface_quota::bounded_with;
     // Every reader runs in parallel under its own bounded budget, so a slow or
     // unreachable provider answers with a named reason instead of stalling.
-    // GLM and Codex read every account the local stores hold; MiniMax stays a
-    // single-key reading.
+    // Each reads every account the local stores hold.
     let one = |provider: &'static str| async move {
         bounded_with(budget, move || async move {
             Ok(super::plan_pool::read(provider, None).await)
-        })
-        .await
-        .unwrap_or_else(|reason| unavailable(provider, reason))
-    };
-    let minimax_one = |provider: &'static str| async move {
-        bounded_with(budget, move || async move {
-            Ok(read_provider(provider, None).await)
         })
         .await
         .unwrap_or_else(|reason| unavailable(provider, reason))
@@ -415,11 +424,14 @@ pub async fn read_plans(budget: Duration) -> Value {
     // router store adds nothing.
     let ((glm, glm_pool), (minimax, minimax_pool), codex, claude) = tokio::join!(
         async { tokio::join!(one("glm"), pool("glm", budget)) },
-        async { tokio::join!(minimax_one("minimax"), pool("minimax", budget)) },
+        async { tokio::join!(one("minimax"), pool("minimax", budget)) },
         one("codex"),
         pool("claude", budget),
     );
-    let joined = |direct: Value, pool: Option<Value>, provider: &str| {
+    let joined = |mut direct: Value, pool: Option<Value>, provider: &str| {
+        if let (Some(rows), Some(others)) = (direct["accounts"].as_array(), pool.as_ref().and_then(|p| p["accounts"].as_array())) {
+            direct["accounts"] = json!(crate::application::account_names::linked(rows, others));
+        }
         let mut row = crate::application::plan_accounts::merge(direct, pool);
         row["call_count_exhausted"] = json!(exhausted(provider, &row));
         row
@@ -477,6 +489,8 @@ async fn read_uncached() -> Value {
         openrouter["windows"] = pool["windows"].take();
     }
     let openrouter = super::omniroute_credits::merge(openrouter, or_live);
+    let mut providers = providers;
+    crate::domain::limit_period::annotate_plans(&mut providers, now / 1000);
     // `providers` keeps its published three-plan contract; the account-pool
     // facts and the dollar-balance provider are sibling fields.
     json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":providers,"opencodex":opencodex,"openrouter":openrouter,
@@ -544,6 +558,16 @@ mod tests {
         );
         assert_eq!(m["used_percent"], 46.);
         assert_eq!(m["limit_reached"], true);
+    }
+    #[test]
+    fn glm_windows_say_how_long_they_are() {
+        let body = json!({"data":{"limits":[
+            {"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":17},
+            {"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":43},
+            {"type":"TOKENS_LIMIT","percentage":1}]}});
+        let windows = normalize("glm", 200, &body, 0)["windows"].clone();
+        let seconds: Vec<_> = windows.as_array().unwrap().iter().map(|w| w["limit_window_seconds"].as_u64()).collect();
+        assert_eq!(seconds, [Some(18000), Some(604800), None]);
     }
     #[test]
     fn absent_or_stale_telemetry_cannot_establish_allowance() {

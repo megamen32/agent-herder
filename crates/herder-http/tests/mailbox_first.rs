@@ -37,7 +37,12 @@ impl Mail {
     /// One round with models that say this, in the order they are asked; an
     /// error is a model that does not answer, `None` one that never comes back.
     async fn round(&self, models: &[Said]) -> Vec<(String, String)> {
-        let list: Vec<Value> = (0..models.len()).map(|model| json!({"instance": model.to_string()})).collect();
+        let list = (0..models.len()).map(|model| json!({"instance": model.to_string()})).collect();
+        self.round_of(list, models).await
+    }
+
+    /// The same with the models as the setting names them.
+    async fn round_of(&self, list: Vec<Value>, models: &[Said]) -> Vec<(String, String)> {
         let first = json!({"first_answer": {"name": "cheap", "models": list, "folders": {"*": self.dir.path()}, "timeout_seconds": 1}});
         let first = Arc::new(parse(&first).unwrap().unwrap());
         let (says, prompts) = (models.to_vec(), self.prompts.clone());
@@ -180,6 +185,17 @@ async fn an_important_letter_wakes_when_the_model_says_so_or_nothing_clear() {
         assert_eq!(sent.len(), 1, "{said:?}: {sent:?}");
         assert_eq!(sent[0].0, "session:cold", "{said:?}");
     }
+}
+
+/// 29.12: with both ChatGPT accounts busy the small reserve kept back new work
+/// and "it is open again".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_small_reserve_model_keeps_no_letter_back() {
+    let mail = Mail::new();
+    mail.call("mailbox_post", important("the item is open again"));
+    let list = vec![json!({"instance":"0"}), json!({"url":"http://reserve","model":"1"})];
+    let sent = mail.round_of(list, &[Some(Err("node_busy")), Some(Ok("LATER: a status"))]).await;
+    assert_eq!((sent.len(), mail.prompts.lock().unwrap().len()), (1, 1), "{sent:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -44,6 +44,8 @@ pub(super) enum Case {
     Unproven,
     /// The page of a chat sent to a week ago is read at last (live 26.12: a test chat of 18.12 began to work again).
     Old,
+    /// A ChatGPT worker answered normally (live 29.12): the turn is done, nothing is continued.
+    ChatGptAnswered,
     /// No snapshot at all: the watchdog waits for a long enough run, then continues once with
     /// a warning instead of asking a person.
     Blind,

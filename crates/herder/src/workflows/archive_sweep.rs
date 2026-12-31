@@ -1,5 +1,5 @@
 //! Rebuild ownership from durable dispatches. Only a changed, quiet session needs a history check.
-use super::archive_policy::{ItemState, item, owner_wrote, should_archive};
+use super::archive_policy::{ItemState, at_rest, chat_state, item, owner_wrote, should_archive, wait_minutes};
 use super::*;
 use crate::application::coordination::{channel::GoalState, channel_store::ChannelStore, worker_models};
 
@@ -13,13 +13,15 @@ pub(super) struct Sweep {
 struct Cache {
     loaded: bool,
     children: BTreeMap<String, Child>,
+    /// Runs last seen at work. One that has left the live jobs is read once more for its end.
+    working: std::collections::BTreeSet<String>,
     checked: BTreeMap<String, (String, i64)>,
     activity: BTreeMap<String, (i64, bool)>,
 }
 
 struct Child {
     dispatch: Value,
-    answered: bool,
+    over: bool,
     key: String,
     item: Option<(String, String)>,
 }
@@ -70,8 +72,15 @@ impl Sweep {
                     }
                     cache.loaded = true;
                 } else {
+                    let mut ended = std::mem::take(&mut cache.working);
                     for job in reader.jobs.live()? {
+                        ended.remove(&job.id);
                         cache.record(&reader, &job);
+                    }
+                    for id in ended {
+                        if let Some(job) = reader.jobs.get(&id)? {
+                            cache.record(&reader, &job);
+                        }
                     }
                 }
                 if !cache.children.is_empty() {
@@ -91,10 +100,11 @@ impl Sweep {
 
 fn snapshot(job: &JobRecord) -> Option<&Value> {
     // A completed workflow's result is arbitrary guest output. Only engine snapshots own sessions.
-    let saved = if job.state.terminal() {
-        job.metadata.as_ref()
-    } else {
-        job.result.as_ref()
+    let live = || job.result.as_ref().filter(|result| result["dispatch"].is_object());
+    let saved = match job.state {
+        JobState::Interrupted => live().or(job.metadata.as_ref()),
+        _ if job.state.terminal() => job.metadata.as_ref(),
+        _ => live(),
     }?;
     saved["dispatch"].is_object().then_some(saved)
 }
@@ -108,6 +118,10 @@ impl Cache {
         let Some(rows) = saved["dispatch"].as_object() else {
             return;
         };
+        let ended = job.state.terminal();
+        if !ended {
+            self.working.insert(job.id.clone());
+        }
         for (key, d) in rows {
             let Some(session) = d["session_ref"].as_str() else {
                 continue;
@@ -123,8 +137,12 @@ impl Cache {
             {
                 continue;
             }
-            let answered =
-                serde_json::from_value::<JournalValue>(saved["journal"][key].clone()).is_ok_and(|v| v.is_ok());
+            let over = ended || saved["journal"].get(key).is_some_and(|said| !said.is_null());
+            let ask = format!("{}:{key}", job.id);
+            // The same ask went on in another chat, for example with the next model.
+            for (other, child) in &mut self.children {
+                child.over |= child.key == ask && other != session;
+            }
             let item = serde_json::from_value(d["hand_out_item"].clone())
                 .ok()
                 .or_else(|| self.children.get(session)?.item.clone());
@@ -148,9 +166,9 @@ impl Cache {
                 session.to_owned(),
                 Child {
                     dispatch,
-                    answered,
+                    over,
                     item,
-                    key: format!("{}:{key}", job.id),
+                    key: ask,
                 },
             );
         }
@@ -214,7 +232,7 @@ impl Cache {
                     let Some(session) = row["session_ref"].as_str() else {
                         continue;
                     };
-                    let Some(moved) = due_activity(row, now, minutes) else {
+                    let Some(moved) = due_activity(row, now, wait_minutes(ItemState::NotHandedOut, minutes)) else {
                         continue;
                     };
                     if !sessions.remove(session) {
@@ -245,7 +263,7 @@ impl Cache {
                     } else {
                         state_of(store, child, &mut topics)
                     };
-                    if !should_archive(state, moved, row["status"] != "idle", false, now, minutes) {
+                    if !should_archive(state, moved, !at_rest(&row["status"]), false, now, minutes) {
                         *skipped.entry("active").or_default() += 1;
                         continue;
                     }
@@ -255,7 +273,7 @@ impl Cache {
                         *skipped.entry("incomplete_history").or_default() += 1;
                         continue;
                     };
-                    if status["lastActivityAt"] != moved || status["status"] != "idle" {
+                    if status["lastActivityAt"] != moved || !at_rest(&status["status"]) {
                         *skipped.entry("status_changed").or_default() += 1;
                         continue;
                     }
@@ -269,7 +287,7 @@ impl Cache {
                             .filter(|m| m["role"] == "user")
                             .find_map(|m| m["text"].as_str()?.lines().find_map(item))
                             .map(|(t, i)| (t.to_owned(), i.to_owned()));
-                        if child.item.is_none() && !child.answered {
+                        if child.item.is_none() && !child.over {
                             *skipped.entry("unanswered").or_default() += 1;
                             continue;
                         }
@@ -348,27 +366,23 @@ mod tests {
 }
 
 fn state_of(store: &ChannelStore, child: &Child, topics: &mut Topics) -> ItemState {
-    let Some((topic, id)) = &child.item else {
-        return if child.answered {
-            ItemState::NotHandedOut
-        } else {
-            ItemState::AwaitingAnswer
-        };
-    };
-    let channel = topics
-        .entry(topic.clone())
-        .or_insert_with(|| store.topic_path(topic).and_then(|p| store.read(&p).ok()));
-    match channel
-        .as_ref()
-        .and_then(|c| c.tasks.get(&id.to_lowercase()))
-        .map(|task| task.goal.state)
-    {
-        Some(GoalState::Done) => ItemState::Done,
-        Some(GoalState::Cancelled) => ItemState::Cancelled,
-        Some(GoalState::Blocked) => ItemState::Blocked,
-        Some(_) => ItemState::Active,
-        None => ItemState::Failed,
-    }
+    let state = child.item.as_ref().map(|(topic, id)| {
+        let channel = topics
+            .entry(topic.clone())
+            .or_insert_with(|| store.topic_path(topic).and_then(|p| store.read(&p).ok()));
+        match channel
+            .as_ref()
+            .and_then(|c| c.tasks.get(&id.to_lowercase()))
+            .map(|task| task.goal.state)
+        {
+            Some(GoalState::Done) => ItemState::Done,
+            Some(GoalState::Cancelled) => ItemState::Cancelled,
+            Some(GoalState::Blocked) => ItemState::Blocked,
+            Some(_) => ItemState::Active,
+            None => ItemState::Failed,
+        }
+    });
+    chat_state(state, child.over)
 }
 
 // A confirmed delivery after an archive makes the session eligible again, even across restarts.

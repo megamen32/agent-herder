@@ -21,6 +21,31 @@ async fn workflow_quota_fallback_interrupts_before_changing_models() {
 }
 
 #[tokio::test]
+async fn workflow_long_quota_release_passes_the_reset_to_the_guest() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(RetryingChild::default());
+    let application = retry_host(
+        directory.path(),
+        &child,
+        Arc::new(RetryObservation {
+            events: child.clone(),
+            error: r#"usage limit reached {"reset_at_ms":4102444800000}"#,
+            terminal: true,
+        }),
+    );
+    let run = application
+        .start_run(
+            "long-quota".into(),
+            "async function main() { try { return await ask('work', { route: [{ model: 'sol' }], releaseLongQuota: true }); } catch (error) { return { resetsAt: (error as any).resetsAt }; } }".into(),
+            Value::Null,
+        )
+        .unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    assert_eq!(done.state, JobState::Completed, "{done:?}");
+    assert_eq!(done.result, Some(json!({"resetsAt": 4102444800000u64})));
+}
+
+#[tokio::test]
 async fn workflow_route_cwd_change_replaces_the_child() {
     let (done, events) = workflow_retry_case(
         "usage limit reached",
@@ -123,6 +148,7 @@ async fn the_last_allowed_attempt_is_not_failed_while_it_is_still_sending() {
         .jobs
         .update(&run.id, |job| job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["attempts"] = json!(5))
         .unwrap();
+    application.jobs.update(&run.id, |job| job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["create_error"] = json!("code: no room")).unwrap();
     let sending = format!("{}:0:agent.ask", run.id);
     application.inflight.lock().unwrap().insert(sending.clone(), run.id.clone());
     application.tick();
@@ -132,7 +158,7 @@ async fn the_last_allowed_attempt_is_not_failed_while_it_is_still_sending() {
     application.inflight.lock().unwrap().remove(&sending);
     let done = terminal_with_ticks(&application, &run.id).await;
     assert_eq!(done.state, JobState::Failed);
-    assert!(format!("{done:?}").contains("attempt limit reached"), "{done:?}");
+    assert!(format!("{done:?}").contains("attempt limit reached: code: no room"), "{done:?}");
     assert!(child.0.lock().unwrap().is_empty(), "no sixth attempt");
 }
 

@@ -50,6 +50,14 @@ fn named_step_callback_without_proven_body_is_diagnosed() {
     }
 }
 
+/// Type packages that happen to be installed beside TypeScript would widen the
+/// language here and not on another machine (#1883 was red only on GitHub).
+#[test]
+fn a_workflow_sees_only_its_own_language_wherever_it_compiles() {
+    let error = validate_source(r#"async function main() { return ["a"].at(-1); }"#).unwrap_err().to_string();
+    assert!(error.contains("'at' does not exist"), "{error}");
+}
+
 #[test]
 fn the_hand_out_workflow_compiles_and_asks_to_run_every_minute() {
     let source = include_str!("../../workflows/hand-out.ts");
@@ -66,6 +74,12 @@ fn the_ci_repair_workflow_compiles_and_looks_twice_an_hour() {
     assert_eq!(triggers[0].cron.as_deref(), Some("*/30 * * * *"));
 }
 #[test]
+fn the_bezbrowser_chat_workflow_compiles_and_starts_every_ten_minutes() {
+    let source = include_str!("../../workflows/bezbrowser-chat.ts");
+    compile_workflow(source).unwrap();
+    assert_eq!(workflow_triggers_from_source(source).unwrap()[0].cron.as_deref(), Some("*/10 * * * *"));
+}
+#[test]
 fn the_focus_group_workflow_compiles() {
     compile_workflow(include_str!("../../workflows/focus-group.ts")).unwrap();
 }
@@ -79,6 +93,33 @@ fn the_merge_green_workflow_compiles_and_looks_every_five_minutes() {
 }
 
 #[test]
+fn the_np_repair_workflow_compiles_and_asks_every_minute() {
+    let source = include_str!("../../workflows/np-repair.ts");
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers[0].cron.as_deref(), Some("* * * * *"));
+}
+
+#[test]
+fn the_worktree_sweep_workflow_compiles_and_looks_every_hour() {
+    let source = include_str!("../../workflows/worktree-sweep.ts");
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers[0].cron.as_deref(), Some("25 * * * *"));
+}
+
+#[test]
 fn the_nightly_live_path_workflow_compiles() {
     compile_workflow(include_str!("../../workflows/nightly-live-path.ts")).unwrap();
+}
+
+#[test]
+fn the_orphan_files_sweep_recipe_compiles_with_one_monthly_trigger() {
+    let recipe: serde_json::Value =
+        serde_json::from_str(include_str!("../../workflows/orphan-files-sweep.json")).unwrap();
+    let source = recipe["source"].as_str().unwrap();
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(triggers[0].cron.as_deref(), Some("35 4 1 * *"));
 }

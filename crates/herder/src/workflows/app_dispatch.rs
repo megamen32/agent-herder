@@ -31,12 +31,13 @@ impl WorkflowApplication {
                 return;
             }
         };
-        let reconcile_create = || {
+        let reconcile_create = |error: &str| {
             // Named create is durable and idempotent on this unchanged name and cwd.
             let _ = self.jobs.update(&id, |job| {
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
-                    result["dispatch"][&call.key]["create_check_at"] =
-                        json!(unix_ms().saturating_add(5_000));
+                    let dispatch = &mut result["dispatch"][&call.key];
+                    dispatch["create_check_at"] = json!(unix_ms().saturating_add(5_000));
+                    dispatch["create_error"] = json!(error);
                 }
             });
         };
@@ -176,8 +177,12 @@ impl WorkflowApplication {
                     }
                 }
                 let last = previous["last_assistant"].as_str().unwrap_or_default();
-                prompt.push_str("\n\nPrevious worker handoff. The previous worker may have left commits; check git log.\n");
-                prompt.push_str(last);
+                // A new session for a cut hand-out item: name the work it left so nobody starts over.
+                let work = match archive_policy::item(original) {
+                    Some((_, item)) => super::handoff::facts(std::path::Path::new(cwd), item).await,
+                    None => None,
+                };
+                prompt.push_str(&super::handoff::note(work.as_ref(), last, super::handoff::clean));
             }
         }
         let inherited = if reuse { previous } else { &Value::Null };
@@ -253,7 +258,7 @@ impl WorkflowApplication {
                     .await
                     .and_then(|result| result.structured_content)
                 else {
-                    reconcile_create();
+                    reconcile_create("the create task gave no result");
                     return;
                 };
                 content = resolved;
@@ -265,7 +270,7 @@ impl WorkflowApplication {
                 if create_effect_is_none(&content) {
                     unsent(&error);
                 } else {
-                    reconcile_create();
+                    reconcile_create(&error);
                 }
                 return;
             };
@@ -451,7 +456,7 @@ impl WorkflowApplication {
                 "deliver failed: {}",
                 result.structured_content.unwrap_or_default()
             );
-            if role_session && no_effect { unsent(&error); } else { fail(&error); }
+            if no_effect { unsent(&error); } else { fail(&error); }
             return;
         }
         let turn_id = native_delivery_id(&result);

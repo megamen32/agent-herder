@@ -1,39 +1,27 @@
-import { afterEach, expect, test, vi } from "vitest";
-import main, { advance, deadRunNote, parts } from "../crates/herder/workflows/hand-out.js";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import main, { isoTime, afterLook, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
+beforeEach(() => vi.stubGlobal("log", async () => {}));
 
 const pr = "https://github.com/team/project/pull/8";
 const done = { outcome: "done", result: "pushed", pr };
-const empty = { state: "OPEN", conflict: false, base: "main", checks: { passed: 0, failed: [], pending: [] } };
-const bad = { ...empty, checks: { ...empty.checks, failed: [{ name: "build", detailsUrl: "https://example.org/build" }] } };
-const good = { ...empty, checks: { ...empty.checks, passed: 1 } };
-const neutral = { ...empty, checks: { ...empty.checks, passed: 0, failed: [], pending: [] } };
-const failure = "build: https://example.org/build";
-const base = { deadlineMs: 5400000, delayMs: 300000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
+const minutes = 60000;
+const wait = { deadlineMs: 100 * minutes, delayMs: 5 * minutes, errors: 0 };
 test.each([
-  [{}, { kind: "woke", nowMs: 600000 }, { move: "read", next: base }],
-  [{}, { kind: "woke", nowMs: 5400000 }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: 90 minutes elapsed` }],
-  [{}, { kind: "read", error: "not found" }, { move: "sleep", next: { ...base, errors: 1, delayMs: 180000 } }],
-  [{ errors: 2 }, { kind: "read", error: "HTTP 403" }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: HTTP 403` }],
-  [{}, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
-  [{}, { kind: "read", pull: { ...bad, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
-  [{}, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
-  [{}, { kind: "read", pull: bad }, { move: "repair", note: failure, next: base }],
-  [{}, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
-  [{}, { kind: "read", pull: { ...good, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
-  [{}, { kind: "read", pull: { ...empty, conflict: null, base: "main" } }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
-  [{ repairs: 2 }, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nPR conflicts with main` }],
-  [{}, { kind: "read", pull: { ...neutral, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
-  [{}, { kind: "read", pull: neutral }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
-  [{}, { kind: "read", pull: { ...neutral, checks: { ...neutral.checks, passed: 1 } } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
-  [{ repairs: 2 }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
-  [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
-  [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 180000 } }],
-] as [Partial<typeof base>, any, any][])("what the follower decides %#", (over, seen, expected) => {
-  expect(advance({ ...base, ...over }, seen)).toEqual(expected);
+  [{}, { nowMs: 1, state: "MERGED" }, { note: "The PR is merged." }],
+  [{}, { nowMs: 1, state: "CLOSED" }, { note: "The PR was closed without a merge." }],
+  [{}, { nowMs: 1, state: "OPEN" }, { ...wait, delayMs: 10 * minutes }],
+  [{ delayMs: 10 * minutes, errors: 2 }, { nowMs: 1, state: "OPEN" }, { ...wait, delayMs: 15 * minutes }],
+  [{}, { nowMs: 1, error: "offline" }, { ...wait, errors: 1, delayMs: 10 * minutes }],
+  [{ errors: 2 }, { nowMs: 1, error: "HTTP 403" }, { note: "The PR could not be read, so nobody knows whether it is merged: HTTP 403" }],
+  [{}, { nowMs: wait.deadlineMs, state: "OPEN" }, { note: "The PR is not merged after three days: begin from its branch." }],
+  [{}, { nowMs: wait.deadlineMs, state: "MERGED" }, { note: "The PR is merged." }],
+] as [Partial<typeof wait>, any, any][])("how the wait for the merge goes on %#", (over, look, expected) => {
+  expect(afterLook({ ...wait, ...over }, look)).toEqual(expected);
 });
-async function follow(looks: unknown[], answers = [done]) {
+/** An item whose worker answers with a PR; `looks` are the states GitHub shows. */
+async function follow(looks: unknown[], awaited: boolean, answers: any[] = [done]) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
   const sleep = vi.fn(async (ms: number) => { time += ms; });
@@ -44,52 +32,48 @@ async function follow(looks: unknown[], answers = [done]) {
   });
   vi.stubGlobal("sleep", sleep);
   vi.stubGlobal("git", git);
-  const { sets, asked } = await run(["a"], answers);
-  return { answer: sets[1].answer, asked, sleep, git };
+  const { sets, asked } = await run(["a"], answers, undefined, [], {}, { awaited });
+  return { answer: sets[sets.length - 1].answer, asked, sleep, git, sets };
 }
 
-test("two looks use one worker and one pull read each", async () => {
-  const { answer, asked, git, sleep } = await follow([empty, good]);
+// Owner, 30.12: a worker is finished once its PR is pushed; what breaks later goes to a fresh one.
+test("a pushed PR ends the item at once, whatever its checks say", async () => {
+  const { answer, asked, git, sleep } = await follow([], false);
+  expect([asked.length, git.mock.calls.length, sleep.mock.calls.length]).toEqual([1, 0, 0]);
+  expect(answer).toEqual({ outcome: "done", result: `pushed\n${pr}`, again: 0 });
+});
+
+// PR 1955 was handed in with "tests are left to GitHub" and did not compile.
+const checks = (passed: number, failed: string[] = [], pending: string[] = []) =>
+  ({ state: "OPEN", checks: { passed, failed: failed.map(name => ({ name, detailsUrl: "https://x/1" })), pending } });
+test.each([
+  ["tests", [], 0, "done", ""],
+  ["no_code", [], 0, "done", ""],
+  ["nothing", [checks(0, [], ["fast"]), checks(2)], 1, "done", "marked ready"],
+  ["nothing", [checks(0, ["fast"]), checks(0, ["fast"])], 0, "broken", "fast: https://x/1"],
+  ["nothing", [checks(0), checks(0)], 0, "unchecked", "no answer"],
+])("a PR of which %s ran, %#", async (checked, looks, readied, outcome, note) => {
+  const exec = vi.fn(async () => ({ exitCode: 0, stderr: "", stdout: "" }));
+  vi.stubGlobal("exec", exec);
+  const { answer, asked, sets } = await follow([...looks], false, [{ ...done, checked }]);
+  expect([answer.outcome, exec.mock.calls.length, asked.length]).toEqual([outcome, readied, 1]);
+  expect(answer.result).toContain(note);
+  // While GitHub compiles, the item takes no place of the hand-out.
+  expect(sets.some(set => set.state === "open" && set.assignee === "" && set.due)).toBe(checked === "nothing");
+});
+
+test("an item that others wait for ends with the merge, without a model", async () => {
+  const open = { state: "OPEN" };
+  const { answer, asked, git, sleep } = await follow([open, new Error("offline"), open, { state: "MERGED" }], true);
   expect(asked).toHaveLength(1);
-  expect(sleep.mock.calls).toEqual([[300000], [180000]]);
-  expect(git).toHaveBeenCalledTimes(2);
   expect(git).toHaveBeenCalledWith({ op: "pull", url: pr });
-  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
+  expect(sleep.mock.calls.map(([ms]) => ms / minutes)).toEqual([5, 10, 15, 15]);
+  expect(answer).toEqual({ outcome: "done", result: `pushed\n${pr}\nThe PR is merged.`, again: 0 });
 });
 
-test("repair the same PR and follow the new head", async () => {
-  const { answer, asked } = await follow([bad, good], [done, done]);
-  expect(asked).toHaveLength(2);
-  for (const text of ["do a", pr, failure, "same branch"]) expect(asked[1].prompt).toContain(text);
-  expect(answer.result).toContain("all checks green");
-});
-
-test("repair a conflict and finish after the fake GitHub reports green", async () => {
-  const conflict = { ...neutral, conflict: true, base: "main" };
-  const green = { ...good, conflict: false, base: "main" };
-  const { answer, asked, git } = await follow([conflict, green], [done, done]);
-  expect(asked).toHaveLength(2);
-  expect(asked[1].prompt).toContain("The PR conflicts with main");
-  expect(git).toHaveBeenCalledTimes(2);
-  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
-});
-
-test("stop after two repairs", async () => {
-  const { answer, asked } = await follow(Array(3).fill(bad), [done, done, done]);
-  expect(asked).toHaveLength(3);
-  expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining(failure), again: 2 });
-});
-
-test("three consecutive read failures leave the item done", async () => {
-  const { answer, git } = await follow([new Error("offline"), empty, new Error("offline"), new Error("not found"), new Error("HTTP 403")]);
-  expect(git).toHaveBeenCalledTimes(5);
-  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("checks were not followed: HTTP 403") });
-});
-
-test("pending checks time out after 90 minutes", async () => {
-  const { answer, sleep } = await follow(Array(30).fill({ state: "OPEN", checks: { ...bad.checks, pending: ["lint"] } }));
-  expect(sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0)).toBe(5400000);
-  expect(answer.result).toContain("checks were not followed: 90 minutes");
+test("a PR nobody merges frees the waiting items after three days", async () => {
+  const { answer } = await follow(Array(400).fill({ state: "OPEN" }), true);
+  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("not merged after three days") });
 });
 
 test("without a PR the original answer passes straight through", async () => {
@@ -97,12 +81,42 @@ test("without a PR the original answer passes straight through", async () => {
   expect((await run(["a"], [answer])).sets[1].answer).toEqual({ ...answer, again: 0 });
 });
 
+test("an item goes up the steps from the same beginning until one solves it", async () => {
+  const place = (model: string) => ({ instance: "i", model });
+  const over = { route: ["low", "max", "big"].map(place), steps: [[place("low")], [place("max")]] };
+  const no = { outcome: "not_done", result: "stuck on X" }, yes = { outcome: "done", result: "ok" };
+  for (const [answers, models] of [
+    [[no, yes], ["low", "max"]],
+    [[no, no, yes], ["low", "max", "big"]],
+  ] as const) {
+    const { asked, sets } = await run(["a"], [...answers], undefined, [], {}, over);
+    expect(asked.map(a => a.route.map((p: any) => p.model).join())).toEqual(models);
+    expect(asked[0].prompt).toMatch(/^do a\n\nYou already run/);
+    expect(asked[1].prompt).toMatch(/Begin anew/);
+    expect(asked.some(a => a.prompt.includes("stuck on X"))).toBe(false);
+    expect(sets.at(-1).answer.outcome).toBe("done");
+  }
+});
+
+test.each([
+  ["MERGED", 0, 1, 0, "green"], ["OPEN", 3, 0, 0, "green"], ["OPEN", 3, 1, 1, "red"],
+  ["OPEN", 3, 0, 1, undefined], ["OPEN", 0, 0, 0, undefined], ["CLOSED", 0, 0, 0, "red"],
+] as const)("the checks of a %s PR with %i passed, %i failed, %i pending say %s", (state, passed, failed, pending, said) => {
+  const list = (n: number) => Array.from({ length: n }, () => ({ name: "x", detailsUrl: null }));
+  expect(verdict({ state, checks: { passed, failed: list(failed), pending: list(pending).map(c => c.name) } })).toBe(said);
+});
+
+test("a planner's refusal is recorded without an immediate retry", async () => {
+  const { asked, sets } = await run(["direction"], [{ outcome: "not_done", result: "missing reading" }], undefined, [], {}, { planner: true });
+  expect(asked).toHaveLength(1);
+  expect(sets[1].answer.outcome).toBe("not_done");
+});
 /** Runs the workflow on one topic; `answers` are what the models say, an Error is an ask that failed. */
-async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, holders: any[] = [], statuses: Record<string, any> = {}) {
+async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, holders: any[] = [], statuses: Record<string, any> = {}, over: Record<string, unknown> = {}) {
   const sets: any[] = [];
   const asked: any[] = [];
   const lists: any[] = [];
-  const start = ids.map((id) => ({ id, topic: "p", me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
+  const start = ids.map((id) => ({ id, planner: false, topic: "p", me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p", ...over }));
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     if (tool === "goal_list") { lists.push(args); return { start, held: holders }; }
@@ -115,7 +129,7 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
     return { heldBy: heldBy ?? null };
   });
   vi.stubGlobal("ask", async (prompt: string, options: any) => {
-    asked.push({ prompt, route: options.route });
+    asked.push({ prompt, route: options.route, releaseLongQuota: options.releaseLongQuota });
     const answer = answers.shift();
     if (answer instanceof Error) throw answer;
     return answer;
@@ -123,10 +137,13 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
   return { result: await main(), sets, asked, lists };
 }
 
-test("the saved workflow says that it follows checks itself", async () => {
-  const { lists } = await run(["a"], [{ outcome: "not_done", result: "x" }, { outcome: "done", result: "PR 8" }]);
-  expect(lists).toEqual([{ start: 100, followsChecks: true }]);
+test("a failed hand-out names what every tried place answered", () => {
+  const error = (tried?: string[]) => Object.assign(new Error("last"), { tried });
+  expect(failure(error())).toBe("Error: last");
+  expect(failure(error(["i/a: last"]))).toBe("Error: last");
+  expect(failure(error(["i/a: refused", "i/b: last"]))).toBe("Error: last\nPlaces tried:\n- i/a: refused\n- i/b: last");
 });
+
 test("next pass reopens only a failed hand-out run and records its error and PR", async () => {
   const held = [
     { topic: "p", id: "dead", me: "herder-hands-dead-run", run_id: "dead-run" },
@@ -166,13 +183,93 @@ test("an unknown holder status does not stop the pass or release that item", asy
 
 test("an item is taken, tried twice in its folder and answered", async () => {
   const { result, sets, asked } = await run(["a"], [{ outcome: "not_done", result: "tests fail" }, { outcome: "done", result: "PR 8" }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[1].prompt).toContain("tests fail");
   expect(sets).toEqual([
     { topic: "p", me: "herder-hands-1", id: "a", state: "active" },
     { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "PR 8", again: 1 } },
   ]);
+});
+
+test("an item that only waits is put off for hours, not tried again at once", async () => {
+  vi.stubGlobal("now", async () => Date.parse("2026-12-30T10:00:00Z"));
+  const { result, sets, asked } = await run(["a"], [{ outcome: "waits", result: "PR 8 waits for its checks" }]);
+  expect(result).toEqual([{ id: "a", outcome: "waits" }]);
+  expect(asked).toHaveLength(1);
+  expect(asked[0].prompt).toContain("outcome waits");
+  expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", state: "open", assignee: "",
+    due: "2026-12-30T16:00:00Z", note: "Waits, nothing to do until then: PR 8 waits for its checks" });
+});
+
+test("a GPT cyber_policy refusal moves the item at once to the places that are not GPT", async () => {
+  const route = [{ instance: "oc", model: "openai/luna" }, { instance: "codex-maha", model: "luna" }, { instance: "oc", model: "zai/glm" }];
+  const away = [{ instance: "oc", model: "zai/glm" }];
+  const refusal = new Error(`Codex turn reported an error: {"class":"cyber_policy","message":"flagged"}`);
+  const { sets, asked } = await run(["a"], [refusal, { outcome: "done", result: "fixed" }], undefined, [], {}, { route, away });
+  expect(asked.map(a => a.route.map((p: any) => p.model))).toEqual([["openai/luna", "luna", "zai/glm"], ["zai/glm"]]);
+  expect(asked[1].prompt).toContain("cyber_policy");
+  expect(sets[1].answer).toEqual({ outcome: "done", result: "fixed", again: 1, gptRefused: true });
+});
+
+test("the free router keeps security away from GPT and leaves plain work on GPT", async () => {
+  const starts = [
+    { id: "security", topic: "p", me: "herder-hands-1", prompt: "do security", route: [{ instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "security?", by: "Free" } },
+    { id: "plain", topic: "p", me: "herder-hands-2", prompt: "do plain", route: [{ instance: "gpt", model: "side/gpt" }, { instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "plain?", by: "Free" } },
+  ];
+  const asked: any[] = [];
+  const sets: any[] = [];
+  vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
+  vi.stubGlobal("herder", async (tool: string, args: any) => {
+    if (tool === "goal_list") return { start: starts, held: [] };
+    if (tool === "goal_set") {
+      sets.push(args);
+      return args.kindAnswer ? { heldBy: null, task: { kind: "security", route: args.id === "security" ? [starts[0].route[1]] : [starts[1].route[1], starts[1].route[0], starts[1].route[2]] } } : { heldBy: null };
+    }
+    throw new Error(`unexpected ${tool}`);
+  });
+  vi.stubGlobal("ask", async (prompt: string, options: any) => {
+    asked.push({ prompt, route: options.route });
+    return prompt === "security?" ? { kind: "security", reason: "access and keys" } : prompt === "plain?" ? { kind: "none", reason: "ordinary work" } : { outcome: "done", result: "fixed" };
+  });
+  await main();
+  const worker = asked.filter((call) => call.prompt !== "security?" && call.prompt !== "plain?");
+  // The start chose the account by its limits; the answer to the kind does not know them.
+  expect(worker.map((call) => call.route.map((place: any) => place.model))).toEqual([["glm"], ["side/gpt", "gpt", "glm"]]);
+  expect(sets.filter((set) => set.kindAnswer).map((set) => set.kindBy)).toEqual(["Free", "Free"]);
+});
+
+test("a silent free router fails open and a saved kind is judged only once", async () => {
+  const start = { id: "a", topic: "p", me: "herder-hands-1", prompt: "do a", route: [{ instance: "gpt", model: "gpt" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "judge", by: "Free" } };
+  let pass = 0;
+  let judgeCalls = 0;
+  const workerRoutes: any[] = [];
+  vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
+  vi.stubGlobal("herder", async (tool: string, args: any) => {
+    if (tool === "goal_list") return { start: [{ ...start, router: pass === 0 ? start.router : undefined }], held: [] };
+    if (tool === "goal_set") return { heldBy: null, task: { route: start.route } };
+    throw new Error(`unexpected ${tool}`);
+  });
+  vi.stubGlobal("ask", async (_prompt: string, options: any) => {
+    if (options.schema.required.includes("kind")) { judgeCalls += 1; throw new Error("free judge offline"); }
+    workerRoutes.push(options.route);
+    return { outcome: "done", result: "fixed" };
+  });
+  await main();
+  pass = 1;
+  await main();
+  expect(judgeCalls).toBe(1);
+  expect(workerRoutes).toHaveLength(2);
+  expect(workerRoutes[0][0].model).toBe("gpt");
+  expect(workerRoutes[1][0].model).toBe("gpt");
+});
+
+test("a refused item with no place but GPT waits and is not asked on GPT again", async () => {
+  const route = [{ instance: "oc", model: "openai/luna" }, { instance: "codex-maha", model: "luna" }];
+  const refusal = new Error("workflow ask failed: code cyber_policy");
+  const { sets, asked } = await run(["a"], [refusal, { outcome: "done", result: "must not be asked" }], undefined, [], {}, { route, away: [] });
+  expect(asked).toHaveLength(1);
+  expect(sets[1].answer).toMatchObject({ outcome: "refused", gptRefused: true, result: expect.stringContaining("cyber_policy") });
 });
 
 test("a worker that may still be running is not started again", async () => {
@@ -186,6 +283,42 @@ test("a start the node kept refusing as busy goes back to the list, a merely uns
   expect((await run(["a"], [busy])).sets[1].answer.outcome).toBe("unsent");
   const unreachable = Object.assign(new Error("workflow child instance is unreachable"), { unsent: true });
   expect((await run(["a"], [unreachable])).sets[1].answer.outcome).toBe("lost");
+});
+
+const until = Date.parse("2027-01-05T02:06:22.000Z");
+test.each([
+  [{ resetsAt: until }, [{ model: "opus" }, { members: ["dot"] }, { model: "glm" }], undefined, { outcome: "quota", result: "opus, glm", until }],
+  [{ resetsAt: until }, [{ members: ["dot"] }], undefined, { outcome: "quota", result: "the configured route", until }],
+  [{ resetsAt: until }, [{ model: "glm" }], { result: "half" }, { outcome: "quota", result: "glm. Work was begun: half", until }],
+  [{ resetsAt: until }, [{ model: "glm" }], done, { outcome: "quota", result: `glm. Work was begun: pushed Its PR is open, go on with it: ${pr}`, until }],
+  [{ resetsAt: "2027-01-05" }, [], undefined, undefined],
+  [{ resetsAt: 1.5 }, [], undefined, undefined],
+  [{ resetsAt: 2 ** 60 }, [], undefined, undefined],
+  [new Error("usage limit"), [], undefined, undefined],
+  [undefined, [], undefined, undefined],
+])("the quota answer for %j on %j after %j", (error, route, before, expected) => expect(quotaAnswer(error, route, before)).toEqual(expected));
+
+test("a long quota wait is an answer, so herder checks who holds the item", async () => {
+  const { result, sets } = await run(["a"], [Object.assign(new Error("quota"), { resetsAt: until })]);
+  expect(result).toEqual([{ id: "a", outcome: "quota" }]);
+  expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "quota", result: "glm", again: 0, until } });
+});
+
+// Any change of a branch counts as its planner's decision, so a planner waits for the reset inside its run.
+test.each([[false, true], [true, false]])("planner %s: a long quota wait gives the item back: %s", async (planner, releases) => {
+  const { asked } = await run(["a"], [{ outcome: "done", result: "ok" }], undefined, [], {}, { planner });
+  expect(asked[0].releaseLongQuota).toBe(releases);
+});
+
+test("a second try that meets the limit keeps the PR for the next worker", async () => {
+  const { answer } = await follow([], false, [{ ...done, outcome: "not_done" }, Object.assign(new Error("quota"), { resetsAt: until })]);
+  expect(answer).toMatchObject({ outcome: "quota", until, result: expect.stringContaining(pr) });
+});
+
+test("without the engine reset field a quota-looking error follows the normal lost path", async () => {
+  const { result, sets } = await run(["a"], [new Error("weekly usage limit")]);
+  expect(result).toEqual([{ id: "a", outcome: "lost" }]);
+  expect(sets[1].answer.outcome).toBe("lost");
 });
 
 test("an item somebody took meanwhile is left alone", async () => {
@@ -205,7 +338,7 @@ test.each([
 test.each([
   [[{ instance: "a" }, { instance: "b" }], [{ models: [{ instance: "a" }, { instance: "b" }] }]],
   [[{ members: ["d"] }, { instance: "a" }, { members: ["e"] }, { instance: "b" }],
-    [{ members: ["d"] }, { models: [{ instance: "a" }] }, { members: ["e"] }, { models: [{ instance: "b" }] }]],
+    [{ members: ["d"] }, { models: [{ instance: "a" }, { instance: "b" }] }]],
 ] as [any[], any[]][])("the route in parts %#", (route, expected) => {
   expect(parts(route)).toEqual(expected);
 });
@@ -245,13 +378,13 @@ test("a quiet Dot gets one reminder and the next look remembers it", async () =>
 
 test("a Dot takes the item by one letter and closes it", async () => {
   const { result, calls, asked } = await member([{ step: "wait" }, { step: "done", note: "checked" }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(asked).toEqual([]);
   const writes = calls.filter(([tool, args]) => tool === "goal_set" || tool === "mailbox_post").map(([tool, args]) => [tool, args]);
   expect(writes).toEqual([
     ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", state: "active" }],
     ["goal_set", { topic: "p", me: "pro100-dot", id: "a", state: "open", assignee: "pro100-dot" }],
-    ["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "important", text: "Fix it\n\nHow to answer", nonce: "herder-hands-1-a-0" }],
+    ["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "important", text: "Fix it\n\nHow to answer", nonce: "a-0" }],
     ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", state: "active", assignee: "herder-hands-1", note: "checked" }],
     ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "checked", again: 0 } }],
   ]);
@@ -262,21 +395,34 @@ test("a Dot takes the item by one letter and closes it", async () => {
 test("a silent Dot gives the item back and the model hears what it reported", async () => {
   const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 10 minutes.", late: "went on" }],
     [{ outcome: "done", result: "fixed" }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
   const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
-  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "herder-hands-1-a-0-late" }]]);
+  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "a-0-late" }]]);
 });
 
-test("a Dot's PR is followed and its first repair goes back to it", async () => {
-  vi.stubGlobal("git", async () => looks.shift());
-  const looks: any[] = [bad, good];
-  const { result, calls } = await member([{ step: "done", note: pr, pr }, { step: "done", note: `again ${pr}`, pr }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
-  const letters = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "important");
-  expect(letters).toHaveLength(2);
-  const hands = calls.filter(([tool, args]) => tool === "goal_list" && args.hand).map(([, args]) => args.hand);
-  expect(hands.at(-1)).toMatchObject({ members: ["pro100-dot"], prompt: expect.stringContaining(failure) });
+test("a Dot's pushed PR ends the item as well", async () => {
+  const { result, calls } = await member([{ step: "done", note: "ready", pr }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
+  expect(calls.at(-1)).toEqual(["goal_set", { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: `ready\n${pr}`, again: 0 } }]);
+});
+
+const maha = { instance: "fast", model: "gpt/maha" };
+const pro = { instance: "fast", model: "gpt/pro" };
+const dot = { members: ["dot"] };
+test.each([
+  ["the order of the start wins", [maha, pro], [pro, maha], [maha, pro]],
+  ["a place the kind refuses is gone", [maha, dot, pro], [pro, dot], [dot, pro]],
+  ["null fields equal missing ones", [dot], [{ instance: null, model: null, members: ["dot"] }], [dot]],
+  ["other members are another place", [dot], [{ members: ["other"] }], []],
+  ["a repeated place stays as often as the start has it", [maha, maha], [maha], [maha, maha]],
+  ["nothing in common", [maha], [pro], []],
+])("kept places: %s", (_name, route, judged, kept) => {
+  expect(keptPlaces(route, judged)).toEqual(kept);
+});
+
+test.each([0, 951_827_696_000, 1_798_761_599_000, 4_102_444_800_000])("isoTime writes what Date would, %s", ms => {
+  expect(isoTime(ms)).toBe(new Date(ms).toISOString().replace(".000Z", "Z"));
 });

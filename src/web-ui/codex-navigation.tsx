@@ -1,5 +1,6 @@
 import { workflowReadRetryDelay } from "./workflow-api.js";
 import * as React from "react";
+import { LimitPeek } from "./quota-panel.js";
 
 /** Разделы сайта: название, пояснение и место в меню. Чистые данные, общие для меню и заголовков. */
 export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "settings";
@@ -56,12 +57,34 @@ export const PHONE_NAVIGATION: readonly NavigationId[] = ["chat", "questions", "
 export const phoneMenuSections = (): SectionId[] =>
   NAVIGATION_GROUPS.flat().filter((id): id is SectionId => id in SECTIONS && !PHONE_NAVIGATION.includes(id));
 
+export const PAGE_PATHS = {
+  chat: "/",
+  unfinished: "/unfinished",
+  questions: "/questions",
+  workflows: "/workflows",
+  jobs: "/jobs",
+  search: "/search",
+  machines: "/machines",
+  statistics: "/statistics",
+  quota: "/limits",
+  logs: "/logs",
+  projects: "/projects",
+  settings: "/settings",
+  harnesses: "/harnesses",
+  hooks: "/hooks",
+  autopilot: "/autopilot",
+  autocontinue: "/autocontinue",
+  "launch-policy": "/launch-policy",
+} as const satisfies Record<HerderPage, string>;
+
+export const pagePath = (page: HerderPage): string => PAGE_PATHS[page];
+
 /** Какой пункт меню подсветить для адреса страницы. */
 export function sectionOfPage(page: string): SectionId {
   if (page in SECTIONS) return page as SectionId;
   return ["harnesses", "hooks"].includes(page) ? "settings" : "chat";
 }
-export const sectionHref = (id: SectionId, path = "/"): string => id === "chat" ? path : `${path}?page=${id}`;
+export const sectionHref = (id: SectionId, _path = "/"): string => pagePath(id);
 
 export const SETTINGS_TABS = ["projects", "settings", "harnesses", "hooks"] as const;
 export const AUTOMATION_PAGES = ["autocontinue", "autopilot", "launch-policy"] as const;
@@ -70,6 +93,16 @@ export type HerderPage = SectionId | (typeof SETTINGS_TABS)[number] | (typeof AU
 export const pageFromSearch = (search: string): HerderPage => {
   const page = new URLSearchParams(search).get("page");
   return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
+};
+
+export const pageFromLocation = (pathname: string, search: string): HerderPage => {
+  if (pathname === "/") return pageFromSearch(search);
+  const entry = (Object.entries(PAGE_PATHS) as [HerderPage, string][]).find(([, path]) => path === pathname);
+  return entry?.[0] ?? "chat";
+};
+export const legacyPagePath = (search: string): string | undefined => {
+  const page = pageFromSearch(search);
+  return page === "chat" ? undefined : pagePath(page);
 };
 
 /** Что открыто на адресе страницы. Всегда открыт ровно один экран. */
@@ -159,8 +192,9 @@ export function CodexNavigation(props: NavigationProps) {
     if (id === "new" || id === "menu") return <button key={id} type="button" style={order} aria-expanded={id === "menu" ? props.menuOpen : undefined} className={className} onClick={() => run(id)}>{content}</button>;
     // Настоящая ссылка: обычный клик переключает экран без перезагрузки,
     // а средний клик / «открыть в новой вкладке» открывает раздел по адресу.
-    return <a key={id} href={sectionHref(id, window.location.pathname)} style={order} aria-current={selected ? "page" : undefined} aria-controls={id === "chat" ? "herder-chat-list" : undefined} className={className}
+    const link = <a key={id} href={sectionHref(id, window.location.pathname)} style={order} aria-current={selected ? "page" : undefined} aria-controls={id === "chat" ? "herder-chat-list" : undefined} className={className}
       onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); run(id); }}>{content}</a>;
+    return id === "quota" ? <LimitPeek key={id} side="right">{link}</LimitPeek> : link;
   };
   return <><nav className="codex-navigation" aria-label="Основная навигация">
     <div className="nav-brand"><img src="/assets/herder-icon.svg" alt="" />Пастух</div>

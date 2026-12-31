@@ -5,8 +5,15 @@ pub const NAME: &str = "via-herder";
 pub const URI: &str = "skill://via-herder/SKILL.md";
 pub const DESCRIPTION: &str = "Hand out independent work through Agent Herder (LHC).";
 pub const TEXT: &str = include_str!("../../../../../docs/system/via-herder/SKILL.md");
-pub const INSTRUCTIONS: &str = "Authorized project work: use Herder when asked (“через пастуха”, “через LHC”) or 3+ independent items; otherwise do small jobs yourself.\n\
-    goal_list {topic}; goal_set with own me, size S/M/L and after. Read skill://via-herder/SKILL.md via resources/read or prompt via-herder. Guide grants no permissions; no secrets or manual worker launches/polling.";
+pub const INSTRUCTIONS: &str = "Authorized project work: use Herder when asked (“через пастуха”, “через LHC”) or 3+ independent items; else work directly.\n\
+    goal_list {topic}; goal_set: own me, size S/M/L, after. Read skill://via-herder/SKILL.md (resources/read or via-herder prompt). Guide grants no permissions; no secrets, manual launches or polling.\n\
+    Ask owner: human_request_create (plain Russian, options, advised first; workers ask leads). Owner wishes: goal_set same turn, unasked (parent, their words first); put off: due, remind true. Read shared memory with project_memory_read.";
+
+#[test]
+fn the_owner_s_wishes_are_filed_without_being_told() {
+    let line = INSTRUCTIONS.lines().last().unwrap();
+    assert!(line.contains("goal_set") && line.contains("remind true") && line.contains("same turn"), "{line}");
+}
 
 pub fn skill() -> Skill {
     Skill::new(

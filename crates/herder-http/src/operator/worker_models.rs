@@ -5,10 +5,14 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use herder::application::coordination::{
-    channel_store::ChannelStore,
-    worker_limits,
-    worker_models::{file, strength, WorkerModels},
+use herder::application::{
+    account_names,
+    coordination::{
+        channel_store::ChannelStore,
+        limit_board, worker_limits,
+        worker_models::{file, strength, WorkerModels},
+    },
+    limit_history,
 };
 use serde_json::{json, Value};
 
@@ -42,8 +46,15 @@ pub(super) fn routes(store: Store) -> Router {
     Router::new()
         .route("/api/settings/worker-models", get(read).put(write))
         .route("/api/settings/worker-models/limits", get(limits))
+        .route("/api/settings/worker-models/subscriptions", get(subscriptions))
         .route("/api/settings/worker-models/lessons", get(lessons))
         .with_state(store)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn unavailable() -> (StatusCode, Json<Value>) {
@@ -71,6 +82,7 @@ async fn limits(State(store): State<Store>) -> Answer {
     let strength = tokio::task::spawn_blocking(move || strength::read(&root, &draft))
         .await
         .unwrap_or_default();
+    let now = unix_now();
     let mut limits = json!({});
     for (name, model) in herder::application::coordination::worker_models::variants(&models) {
         if let Some(limit) = snapshot["limits"].get(&model) {
@@ -81,6 +93,7 @@ async fn limits(State(store): State<Store>) -> Answer {
             ) {
                 limit["remainingPercent"] = json!(left / weight);
             }
+            limit_board::with_account_marks(&mut limit, now);
             if let Some((alias, _)) = name.split_once('/') {
                 limits[format!("{alias}/")] = limit.clone();
             }
@@ -90,6 +103,24 @@ async fn limits(State(store): State<Store>) -> Answer {
     Ok(Json(
         json!({"limits":limits,"strength":strength,"checkedAt":snapshot["checkedAt"]}),
     ))
+}
+
+/// Every subscription with one bar per window for the page «Лимиты». Plans
+/// are read at most every 3 minutes: the cached snapshot serves in between.
+async fn subscriptions(State(store): State<Store>) -> Answer {
+    let store = store.ok_or_else(unavailable)?;
+    let (models, _) = file::read(&store);
+    let snapshot = worker_limits::snapshot(store.root(), &models).await;
+    let now = unix_now();
+    let state = store.root().parent().unwrap_or(store.root()).to_owned();
+    let (names, own) = tokio::task::spawn_blocking(move || (limit_history::account_names(&state), account_names::load(&state)))
+        .await
+        .unwrap_or_default();
+    let mut board = limit_board::board_with_rates(&snapshot["plans"], &snapshot["limits"],
+        &models.account_plans, &names, &own, now, &snapshot["modelRates"], &snapshot["readWeekly"]);
+    board["checkedAt"] = snapshot["checkedAt"].clone();
+    board["modelRates"] = limit_board::named_rates(snapshot["modelRates"].clone(), &board["subscriptions"]);
+    Ok(Json(board))
 }
 
 /// Every lesson with the items that were given it and those that were not.

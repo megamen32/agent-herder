@@ -1,4 +1,5 @@
 use super::*;
+mod tree_calls { include!("goal_tree_calls.rs"); }
 use crate::application::coordination::channel::fold;
 
 fn ctx(id: &str) -> Context {
@@ -182,7 +183,7 @@ fn mailbox_list_counts_members_without_their_ids() {
 #[test]
 fn schema_valid_nulls_are_accepted() {
     let args = json!({"topic":"t","me":"a","text":"x","to":null,"replyTo":null,"nonce":null});
-    assert!(decode::<PostArgs>(args).is_ok());
+    assert!(refusal::arguments::<PostArgs>(args).is_ok());
 }
 
 #[test]
@@ -201,7 +202,7 @@ fn the_sender_learns_who_will_be_woken() {
 /// A saturated disk holds one fsync for minutes (seen live: goal_set wrote its line in 3 s and answered after
 /// 106 s, with the topic locked). The line is readable at once, so the caller does not wait for the disk.
 #[test]
-fn a_letter_a_goal_and_a_record_do_not_wait_for_the_disk() {
+fn a_letter_and_a_goal_do_not_wait_for_the_disk() {
     use crate::application::coordination::channel_store::WAITED;
     let directory = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(directory.path());
@@ -213,12 +214,11 @@ fn a_letter_a_goal_and_a_record_do_not_wait_for_the_disk() {
     let calls = [
         ("mailbox_post", json!({"topic":"t","me":"a","text":"письмо"})),
         ("goal_set", json!({"topic":"t","me":"a","text":"цель"})),
-        ("project_memory_write", json!({"topic":"t","me":"a","kind":"fact","text":"факт","check":"true"})),
     ];
     for (name, args) in calls {
         assert_eq!(waited(name, args), 0, "{name}");
     }
-    assert_eq!(std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap().lines().count(), 3);
+    assert_eq!(std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap().lines().count(), 2);
     // The secret is made once, and every topic link is derived from it: it waits.
     let before = WAITED.get();
     store.link_secret("secret").unwrap();
@@ -285,6 +285,7 @@ fn reading_is_short_and_a_writer_learns_who_sleeps() {
     run("mailbox_join", json!({"topic":"t","me":"b","session":"https://claude.ai/duet/chan_01A?pane=tasks"}));
     let sent = say("a", "two", json!({"to":["b"]}));
     assert_eq!((sleepers(&sent).len(), &sent["wakes"]), (0, &json!(["b"])));
+    assert!(sent["wakesMeaning"].as_str().unwrap().contains("will try"));
 
     let first = read(json!({"topic":"t","me":"c"}));
     assert!(first["guide"].is_string() && first["members"].is_array());

@@ -4,7 +4,8 @@ This is fixture/source support only, not a deployed or jointly integrated subscr
 `wait({ kind: "mcpResource", target, uri })`, `resource.wait(target, uri)` and
 `bezbrowser.waitInbox(target, browserId)` return a disabled-wait error on the owner runtime.
 The real transport remains disconnected until the managed GPTAdmin route is verified (#210).
-The built-in `example.bezbrowser-inbox` has no registered trigger and is not enabled.
+The workflow `bezbrowser-chat`, which answers the side panel of BezBrowser, therefore uses the long call
+`browser_chat {"action":"wait"}` of BezBrowser instead.
 An optional source declaration is `export const on = { resource: { target: "server", uri: "scheme://resource" } }`;
 this records metadata only and does not dispatch runs.
 

@@ -42,6 +42,9 @@ impl BoundedNativeHandoff for Control {
     ) -> Result<herder::domain::turn_settings::TurnSettings, SubmitError> {
         self.create.native_control().current_settings(address)
     }
+    fn session_place(&self, address: &SessionAddress) -> herder::application::scoped_stop::SessionPlace {
+        self.create.native_control().session_place(address)
+    }
     fn codex_turn_settings(&self) -> bool {
         true
     }

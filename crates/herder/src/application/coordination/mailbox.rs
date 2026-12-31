@@ -20,6 +20,8 @@ use super::mailbox_view::{Ask, needs_introduction, read_line, read_view};
 use super::channel_store::ChannelStore;
 #[cfg(unix)]
 use super::offers::{ON_JOIN, ON_POST, free_work};
+#[cfg(unix)]
+use super::refusal::{self, Refusal};
 use crate::domain::unfinished::Listing;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -116,7 +118,7 @@ const MAY_WAIT: &str = "this letter wakes nobody: it comes with the reader's nex
 letter. Only if something the reader uses is broken, tag it important; only if your work stands still without the answer, tag it question";
 
 const MAY_BE_JUDGED: &str = "a free model first looks whether the reader has to see this now; if not, it comes with the reader's next letter or in a \
-few hours. If that is wrong, send it again as important with replyTo set to this letter: that wakes the reader";
+few hours. If that is wrong, send it again as important with replyTo set to this letter: herder will try to wake the reader";
 
 /// How to use the mailbox, for tool results and link pages alike.
 pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
@@ -138,6 +140,9 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
     text.push_str(&format!(
         ".\n- Tag every letter: {TAGS}. Only important, question and the answer to your question (replyTo) wake their reader; the rest comes with its next such letter, or in a few hours"
     ));
+    text.push_str(
+        ".\n- Answer: `mailbox_post` with `replyTo` the letter's number, or, after a notice, a line `Answer <topic>#<number>: …` as the last words of your turn (before a tool call they are lost)",
+    );
     text.push_str(
         ".\n- Few letters, each complete: waking a chat is what costs, not the length, so put the whole context into one letter. What can be undone (merge, rollout, restart) you do at once, without asking or announcing it. No agent can forbid another one something or make it wait: only the owner's quoted words or a taken resource (`resource_acquire`) count.\n- Letters wake you while you have work in hand: an open item or goal (`goal_set`) that moved within a day. Close it when you are done; what comes later goes to whoever leads the work",
     );
@@ -167,6 +172,7 @@ struct ReadArgs {
     topic: String,
     me: Option<String>,
     cursor: Option<u64>,
+    newest: Option<bool>,
     limit: Option<usize>,
     tags: Option<Vec<String>>,
     all: Option<bool>,
@@ -213,11 +219,7 @@ struct ShareArgs {
     topic: String,
 }
 
-fn decode<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, Code> {
-    serde_json::from_value(args).map_err(|_| "invalid_arguments")
-}
-
-/// Whom herder will notify about this letter. The others see it only when
+/// Whom herder will try to notify about this letter. The others see it only when
 /// they open the mailbox.
 fn woken_by<'a>(channel: &'a Channel, post: &Post) -> Vec<&'a str> {
     channel
@@ -262,6 +264,7 @@ pub fn post_outcome(
             let may_wait = wakes.iter().any(|id| can_wait(channel, id, &post));
             let mut sent = json!({
                 "wakes": &wakes,
+                "wakesMeaning": "wakes lists members herder will try to wake; delivery is not confirmed.",
                 "post": post_json(&post),
                 "duplicate": false,
             });
@@ -372,14 +375,19 @@ pub fn invite_key(store: &ChannelStore, ctx: &Context) -> Result<String, Code> {
 
 /// Runs one mailbox tool. A successful read, post or goal renews the caller's
 /// roles, best effort; a topic named by the call is the role's own topic.
+/// Only the code of a refusal: the caller inside herder has no use for its words.
 #[cfg(unix)]
 pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Result<Value, Code> {
-    call_with_jobs(store, name, args, ctx, None)
+    call_with_jobs(store, name, args, ctx, None).map_err(|refusal| refusal.code)
 }
 
+/// The same call for the MCP boundary, whose refusal says what was wrong with it.
 #[cfg(unix)]
 pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
-    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
+    if matches!(name, "project_memory_read" | "project_memory_write") {
+        return super::project_memory::call(name, args, ctx);
+    }
     let _ = mailbox_address::settle_topic(store, name, &mut args);
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
@@ -394,11 +402,11 @@ pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &C
 
 #[cfg(unix)]
 fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
-    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
     let ctx = &super::mailbox_marks::recognise(store, &mut args, ctx);
     match name {
         "mailbox_list" => {
-            let args: ListArgs = decode(args)?;
+            let args: ListArgs = refusal::arguments(args)?;
             let mut topics = Vec::new();
             for topic in store.topics().map_err(io)? {
                 let channel = store.read(&topic_path(store, &topic)?).map_err(io)?;
@@ -418,7 +426,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             Ok(json!({"topics": topics, "root": store.root(), "note": NOT_APPROVAL}))
         }
         "mailbox_read" => {
-            let args: ReadArgs = decode(args)?;
+            let args: ReadArgs = refusal::arguments(args)?;
             validate_topic(&args.topic)?;
             let me = args.me.as_deref().map(validate_member).transpose()?;
             let path = topic_path(store, &args.topic)?;
@@ -426,13 +434,14 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             if let Some(role) = args.unread_role {
                 return store.transact(&path, |channel| Outcome {
                     line: None, result: super::mailbox_view::role_preview(channel, &role, limit, ctx.now_ms),
-                }).map_err(io);
+                }).map_err(io).map_err(Refusal::from);
             }
             let names = args.tags.unwrap_or_default();
             let tags: Vec<Tag> = names.iter().filter_map(|name| Tag::parse(name)).collect();
             let ask = Ask {
                 me,
                 cursor: args.cursor,
+                newest: args.newest.unwrap_or(false),
                 limit,
                 tags: &tags,
                 all: args.all.unwrap_or(false),
@@ -474,7 +483,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             Ok(view)
         }
         "mailbox_post" => {
-            let args: PostArgs = decode(args)?;
+            let args: PostArgs = refusal::arguments(args)?;
             let path = topic_path(store, &args.topic)?;
             let _ = super::newcomers::introduce(store, &path, args.to.as_deref().unwrap_or_default(), &ctx.at);
             let mut sent = store
@@ -502,7 +511,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             Ok(sent)
         }
         "mailbox_join" => {
-            let args: JoinArgs = decode(args)?;
+            let args: JoinArgs = refusal::arguments(args)?;
             let path = topic_path(store, &args.topic)?;
             let extras = JoinExtras {
                 role: args.role.clone(),
@@ -537,15 +546,19 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                     if let Some(channel) = channel.as_ref().filter(|_| joined["role"]["status"] == "taken") {
                         joined["wake"] = wake_json(channel, &args.topic, &me);
                     }
+                    if let Some(lines) = channel.as_ref().and_then(|channel| super::goal_tree::tell_once(store, &args.topic, &me, channel)) {
+                        joined["tree"] = json!(lines);
+                    }
                     let work = channel.and_then(|channel| free_work(&channel, &args.topic, &me, ctx.now_ms, ON_JOIN));
                     if let Some(work) = work {
                         joined["freeWork"] = work;
                     }
                     joined
                 })
+                .map_err(Refusal::from)
         }
         "mailbox_share" => {
-            let args: ShareArgs = decode(args)?;
+            let args: ShareArgs = refusal::arguments(args)?;
             validate_topic(&args.topic)?;
             let key = topic_key(store, &args.topic, ctx)?;
             let link = topic_link(&ctx.public_base, &args.topic, &key);
@@ -559,8 +572,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             Ok(json!({"link": format!("{base}/mailbox/new?k={key}")}))
         }
         "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx, jobs),
-        "project_memory_read" | "project_memory_write" => super::project_memory::call(store, name, args, ctx),
-        _ => Err("unsupported"),
+        _ => Err("unsupported".into()),
     }
 }
 

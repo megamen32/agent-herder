@@ -3,7 +3,7 @@
 //! and `route_assemble` functions for the answer, and then performs the call.
 //! Branch order is decided in `route_decide::branch`, not here.
 use super::route_assemble::{
-    classify_wait_status, invalid_request, model_quotas_valid, owner_unavailable,
+    classify_wait_status, invalid_request, model_quotas_arguments, owner_unavailable,
     wait_status_answer, wait_status_arguments, wait_status_target,
 };
 use super::route_decide::{
@@ -12,6 +12,30 @@ use super::route_decide::{
 use super::*;
 
 impl MultiOwner {
+    pub(super) async fn switch_all(
+        &self,
+        targets: Vec<usize>,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let calls = targets.into_iter().map(|index| {
+            let binding = &self.bindings[index];
+            let instance_ref = binding.instance.instance_id.clone();
+            let harness = binding.harness.clone();
+            let call = binding.server.call_tool(request.clone(), ctx.clone());
+            async move { (instance_ref, harness, call.await) }
+        });
+        let instances = futures_util::future::join_all(calls)
+            .await
+            .into_iter()
+            .map(|(instance_ref, harness, result)| match result {
+                Ok(CallToolResponse::Complete(answer)) => answer.structured_content.unwrap_or_else(|| json!({"instance_ref":instance_ref,"harness":harness,"error":"invalid_answer"})),
+                Ok(_) | Err(_) => json!({"instance_ref":instance_ref,"harness":harness,"error":"source_unavailable"}),
+            })
+            .collect::<Vec<_>>();
+        Ok(CallToolResult::structured(json!({"instances":instances})).into())
+    }
+
     /// One pure view of every bound owner, built once per routed call.
     pub(super) fn views(&self) -> Vec<BindingView> {
         self.bindings
@@ -31,11 +55,27 @@ impl MultiOwner {
             .collect()
     }
 
-    pub(super) async fn model_quotas(&self) -> Result<CallToolResponse, ErrorData> {
-        if !model_quotas_valid() {
+    pub(super) async fn model_quotas(&self, args: Map<String, Value>) -> Result<CallToolResponse, ErrorData> {
+        let Some((account, since)) = model_quotas_arguments(args) else {
             return Ok(invalid_request());
+        };
+        if let Some(account) = account {
+            let answer = tokio::task::spawn_blocking(move || {
+                herder::application::account_use::answer(&account, since.as_deref())
+            })
+            .await
+            .unwrap_or_else(|_| json!({"error":"records_unavailable"}));
+            return Ok(CallToolResult::structured(answer).into());
         }
-        Ok(CallToolResult::structured(herder::application::model_quotas::read().await).into())
+        let (mut quotas, used) = tokio::join!(
+            herder::application::model_quotas::read(),
+            tokio::task::spawn_blocking(herder::application::account_use::week),
+        );
+        // ChatGPT keeps a tool list for days and drops arguments it does not know.
+        if let (Some(quotas), Ok(used @ Value::Object(_))) = (quotas.as_object_mut(), used) {
+            quotas.insert("accountUse".into(), used);
+        }
+        Ok(CallToolResult::structured(quotas).into())
     }
 
     /// Owner of a session by its exact grant. Missing or ambiguous is denied.

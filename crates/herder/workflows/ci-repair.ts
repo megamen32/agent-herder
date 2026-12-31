@@ -8,7 +8,7 @@ const topic = "ci-repair", me = "ci-repair";
 const minute = 60000, day = 1440 * minute;
 const quiet = 30 * minute; // whoever broke it may be repairing it already
 const perRun = 2;          // new repairs in one look
-const free = [{ instance: "chatgpt-pro100-srv", retries: 1 }, { instance: "chatgpt-maha-srv", retries: 1 }];
+const free = [{ instance: "chatgpt-pro100-srv", retries: 1 }];
 
 export type Run = {
   repo: string; branch: string; workflow: number; name: string; run: number; attempt: number;

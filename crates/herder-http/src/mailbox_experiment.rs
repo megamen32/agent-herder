@@ -44,6 +44,8 @@ pub struct Trial {
     pub settings: Arc<dyn Fn() -> Value + Send + Sync>,
     /// Reads the chat as it is now and so renews its stored observation.
     pub look: LimitRead,
+    /// The plain status, much cheaper than a look, for a chat without an observation.
+    pub status: LimitRead,
     pub create: Create,
 }
 
@@ -55,16 +57,18 @@ impl Waker {
 }
 
 pub(super) fn production(owners: Arc<Owners>, look: LimitRead) -> Trial {
+    let asked = owners.clone();
     Trial {
         look,
+        status: Arc::new(move |session| Box::pin(asked.clone().status(session, json!({})))),
         settings: Arc::new(|| mailbox_cold::settings().unwrap_or_default()),
         create: Arc::new(move |session, key, prompt| {
             let owners = owners.clone();
             Box::pin(async move {
-                let refused = json!({"outcome":"not_created"});
                 let args = json!({"parent":session,"request_key":key,
                     "prompt":prompt,"on_complete":"none"});
-                owners.create_child(args).await.unwrap_or(refused)
+                owners.create_child(args).await
+                    .unwrap_or_else(|why| json!({"outcome":"not_created","reason":why}))
             })
         }),
     }
@@ -153,7 +157,14 @@ impl Trial {
         row["status"] = json!("idle");
         row["status_authoritative"] = Value::Null;
         let mut price = live::estimate(&section, &row, now);
-        if price.action == HandOver {
+        // Without an observation the plain status tells whether the chat is cold at all.
+        let look = if row["meta"]["contextTokens"].is_null() {
+            let status = (self.status)(session.to_owned()).await.unwrap_or_default();
+            live::is_cold(&section, &status, now)
+        } else {
+            price.action == HandOver
+        };
+        if look {
             let seen = (self.look)(session.to_owned()).await;
             row = if seen.is_some() {
                 stored()
@@ -181,6 +192,8 @@ impl Trial {
         let letters = wake.letters.iter().map(|p| p.seq).collect::<Vec<_>>();
         let mut fresh = None;
         let mut result = "old";
+        // Why no chat came of it, for the journal line.
+        let mut why = None;
         if arm == Arm::Fresh {
             let details = wake.letters.iter().map(|p| json!({"number":p.seq,"id":p.id,"nonce":p.nonce,"from":p.from,"text":p.text})).collect::<Vec<_>>();
             let prompt = format!(
@@ -198,6 +211,9 @@ impl Trial {
                 .or_else(|| reply["session_ref"].as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            if fresh.is_none() {
+                why = reply["reason"].as_str().or_else(|| reply["code"].as_str()).map(str::to_owned);
+            }
             if let Some(id) = &fresh {
                 result = "created";
                 let _ = fs::write(&receipt, id);
@@ -213,10 +229,13 @@ impl Trial {
                 alert(store, due, &key);
             }
         }
-        let line =
+        let mut line =
             json!({"type":"handover","from":wake.member,"letters":letters,"arm":format!("{arm:?}"),
-            "old":price.old,"new":price.new,"session":fresh,"outcome":result,"atMs":now})
-            .to_string();
+            "old":price.old,"new":price.new,"session":fresh,"outcome":result,"atMs":now});
+        if let Some(why) = why {
+            line["why"] = json!(why);
+        }
+        let line = line.to_string();
         herder::qlog!("mailbox topic={} {line}", due.topic);
         if store
             .transact(&path, |_| Outcome {

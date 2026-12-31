@@ -27,7 +27,6 @@ import uuid
 from candidate_stand import fixture_path
 from opencode_receipt import summarize_native_messages, v22_fixture_verified
 
-
 ANSWER = "HERDER_TEST_MODEL_OK"
 RPC_TIMEOUT = 15
 TASK_TIMEOUT = 75
@@ -35,7 +34,6 @@ MCP_PROTOCOL_VERSION = "2026-07-28"
 # The installed official OpenCode v2.3.0 binary used by this live fixture.
 # The consumer refuses any other executable before creating a session.
 PINNED_NATIVE_OPENCODE_SHA256 = "2e0e4656521ca56e5ba16a00d48429958b8105b3fa6466710a4350e68759381f"
-
 
 def inline_client_meta():
     return {"io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
@@ -66,7 +64,7 @@ class RpcProcess:
             text=True, bufsize=1, env=env,
         )
         self.next_id = 0
-        self.buffer = ""
+        self.buffer = b""
 
     def request(self, method, params, timeout=RPC_TIMEOUT):
         if self.process.poll() is not None:
@@ -79,11 +77,11 @@ class RpcProcess:
         self.process.stdin.flush()
         deadline = time.monotonic() + timeout
         while True:
-            if "\n" in self.buffer:
-                line, self.buffer = self.buffer.split("\n", 1)
+            if b"\n" in self.buffer:
+                line, self.buffer = self.buffer.split(b"\n", 1)
                 if not line.strip():
                     continue
-                response = json.loads(line)
+                response = json.loads(line)  # whole lines only: a read may split a letter
                 if response.get("id") is None:  # progress/task notifications
                     continue
                 if response.get("id") != request_id:
@@ -98,7 +96,7 @@ class RpcProcess:
             if not chunk:
                 diagnostic = self.process.stderr.read(4096)
                 raise RuntimeError(f"native core closed stdout during {method}: {diagnostic[-2000:]}")
-            self.buffer += chunk.decode("utf-8")
+            self.buffer += chunk
 
     def preflight(self):
         return probe_native_tools(self)

@@ -1,9 +1,10 @@
 //! One independent loop per topic; the poller only writes the durable inbox.
 mod api;
 mod groups;
+mod notices;
 use crate::mailbox::Owners;
 use api::{Bot, NO_TOPIC};
-use herder::application::{coordination::channel::OUTCOME_UNKNOWN, session_mirror::*};
+use herder::application::{coordination::{channel::OUTCOME_UNKNOWN, channel_store::ChannelStore}, session_mirror::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +24,10 @@ struct Settings {
     poll_seconds: u64,
     letters: bool,
     sessions: Vec<Session>,
+    #[serde(default)]
+    notices: bool,
+    #[serde(default)]
+    notice_store: Option<PathBuf>,
 }
 fn load(root: &Path) -> io::Result<Option<(Settings, String)>> {
     let bytes = match fs::read(root.join("telegram-mirror.json")) {
@@ -48,6 +53,7 @@ fn load(root: &Path) -> io::Result<Option<(Settings, String)>> {
                 || !seen.insert(&x.session_ref)
         })
         || !s.token_file.is_absolute()
+        || (s.notices && s.notice_store.as_ref().is_none_or(|path| !path.is_absolute()))
         || fs::metadata(&s.token_file)?.permissions().mode() & 0o7777 != 0o600
     {
         return Err(invalid());
@@ -84,6 +90,12 @@ struct Pending {
     session: String,
     message: Value,
     started: bool,
+    #[serde(default)]
+    blocked: bool,
+    #[serde(default)]
+    transcript: Option<String>,
+    #[serde(default)]
+    transcript_echoed: bool,
 }
 struct Store {
     path: PathBuf,
@@ -124,10 +136,7 @@ impl Store {
 }
 
 pub fn spawn(owners: Owners) {
-    let Some(root) = std::env::var_os("AGENT_HERDER_CHANNEL_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|h| h.join(".local/state/agent-herder/channels")))
-    else {
+    let Some(root) = ChannelStore::from_env().map(|store| store.root().to_owned()) else {
         return;
     };
     let owners = Arc::new(owners);
@@ -187,7 +196,7 @@ where
             let Some((settings, token)) = &active else {
                 return std::future::pending().await;
             };
-            if settings.sessions.is_empty() {
+            if settings.sessions.is_empty() && !settings.notices {
                 return std::future::pending().await;
             }
             let path = root.join("telegram-mirror-state.json");
@@ -217,19 +226,19 @@ where
                     .timeout(Duration::from_secs(65))
                     .build()
                     .map_err(|_| io::ErrorKind::Other)?,
+                channels: root.clone(),
             };
             let jobs = settings
                 .sessions
                 .iter()
                 .map(|x| worker(&bot, &store, settings, x, &call));
-            tokio::select! {v=poll(&bot,&store,settings,&call)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
+            tokio::select! {v=poll(&bot,&store,settings)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
         };
         tokio::select! {new=watch=>active=new,_=work=>{herder::qlog!("telegram mirror: worker stopped");sleep(Duration::from_secs(5)).await;}}
     }
 }
 
-async fn poll<F,R>(bot: &Bot, store: &Store, s: &Settings, call:&F) -> io::Result<()>
-where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
+async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
     let mut username = None;
     loop {
         let offset = store.get().received;
@@ -250,6 +259,10 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
             if id < store.get().received {
                 continue;
             }
+            if s.notices && notices::handle_update(bot, s, u).await? {
+                store.save(|st| st.received = id + 1)?;
+                continue;
+            }
             let m = &u["message"];
             let place = Place {
                 chat: m["chat"]["id"].as_i64().unwrap_or_default(),
@@ -258,7 +271,7 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
             };
             let mut pending = None;
             if !place.private {
-                pending = groups::handle(bot,store,s,call,u,&mut username).await?;
+                pending = groups::handle(bot,store,s,u,&mut username).await?;
             } else if allowed(place, m, s.owner, Access::Closed)
                 && m["message_id"].is_i64()
                 && m["forum_topic_created"].is_null()
@@ -271,6 +284,9 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
                         session: x.session_ref.clone(),
                         message: m.clone(),
                         started: false,
+                        blocked: false,
+                        transcript: None,
+                        transcript_echoed: false,
                     });
                 } else {
                     let names = s
@@ -309,6 +325,67 @@ async fn open_topic(bot: &Bot, s: &Settings, x: &Session) -> Place {
     }
 }
 
+/// Gives one Telegram message to its session. A request key is never sent twice, so
+/// after an unknown outcome or a restart the same key asks again, and the room is read.
+async fn hand_over<F, R>(bot: &Bot, store: &Store, t: &Topic, p: &Pending, body: &str, call: &F) -> Result<Option<String>, String>
+where
+    F: Fn(&'static str, Value) -> R,
+    R: Future<Output = Result<Value, String>>,
+{
+    let unknown = || Err(OUTCOME_UNKNOWN.to_owned());
+    let id = p.message["message_id"].as_i64().unwrap_or_default();
+    if !p.started {
+        bot.react(t.place, id, "👀").await;
+    }
+    let files = match bot.files(&p.message).await {
+        Ok(files) => files,
+        Err(_) if p.started => return unknown(),
+        Err(reason) => return Err(reason.into()),
+    };
+    let args = json!({
+        "session_ref":t.session_ref,"mode":"queue",
+        "message":body,
+        "attachments":files,
+        "request_key":format!("telegram-{}-{}-{id}",store.get().bot,t.place.chat)
+    });
+    let saved = store.save(|st| {
+        if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+            item.started = true;
+        }
+    });
+    if saved.is_err() {
+        return unknown();
+    }
+    let begun = Instant::now();
+    let mut tries = 0;
+    loop {
+        let sent = timeout(Duration::from_secs(180), call("deliver_message", args.clone()))
+            .await
+            .unwrap_or_else(|_| Err(OUTCOME_UNKNOWN.to_owned()))
+            .and_then(|v| receipt(&v));
+        tries += 1;
+        match sent {
+            Err(reason) if reason == OUTCOME_UNKNOWN => {
+                let page = timeout(
+                    Duration::from_secs(30),
+                    call("session_messages", json!({"session_ref":t.session_ref,"last":20})),
+                )
+                .await;
+                let read = matches!(page, Ok(Ok(_)));
+                if let Ok(Ok(v)) = page && let Some(native) = landed(t, &v["page"], body) {
+                    return Ok(Some(native));
+                }
+                if !keep_looking(begun.elapsed(), read) {
+                    return Err(reason);
+                }
+            }
+            Err(reason) if try_again(&reason, tries) => {}
+            sent => return sent,
+        }
+        sleep(Duration::from_secs(5)).await;
+    }
+}
+
 async fn worker<F, R>(
     bot: &Bot,
     store: &Store,
@@ -337,57 +414,59 @@ where
     loop {
         let wake = store.wake.notified();
         if t.last.is_some()
-            && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key)
+            && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key && !p.blocked)
         {
+            let mut p = p;
             let m = &p.message;
             let id = m["message_id"].as_i64().unwrap();
-            let body = if t.place.private {message(&t,m)} else {groups::body(&t,m)};
-            let outcome = if p.started {
-                Err(OUTCOME_UNKNOWN.to_owned())
-            } else {
-                bot.react(t.place, id, "👀").await;
-                match bot.files(m).await {
-                    Err(reason) => Err(reason.into()),
-                    Ok(files) => {
-                        let args = json!({
-                            "session_ref":key,"mode":"queue",
-                            "message":if body.is_empty(){"📎"}else{&body},
-                            "attachments":files,
-                            "request_key":format!("telegram-{}-{}-{id}",store.get().bot,t.place.chat)
-                        });
-                        store.save(|st| {
-                            if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
-                                item.started = true;
-                            }
-                        })?;
-                        let mut tries = 0;
-                        loop {
-                            let sent = timeout(Duration::from_secs(180), call("deliver_message", args.clone()))
-                                .await
-                                .unwrap_or_else(|_| Err(OUTCOME_UNKNOWN.into()));
-                            tries += 1;
-                            match sent {
-                                Err(reason) if try_again(&reason, tries) => sleep(Duration::from_secs(5)).await,
-                                sent => break sent,
-                            }
-                        }
+            let mut enriched = m.clone();
+            if api::has_transcription_media(m) {
+                let text = match p.transcript.clone() {
+                    Some(text) => Ok(text),
+                    None => bot.media_text(m).await.and_then(|text| text.ok_or_else(|| "Не удалось получить текст записи: попробуйте отправить её ещё раз.".to_owned())),
+                };
+                let text = match text {
+                    Ok(text) => text,
+                    Err(reason) => {
+                        store.save(|st| st.pending.retain(|item| item.id != p.id))?;
+                        let _ = bot.reply(t.place, &reason, Some(id)).await;
+                        continue;
                     }
+                };
+                if p.transcript.is_none() {
+                    store.save(|st| {
+                        if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                            item.transcript = Some(text.clone());
+                        }
+                    })?;
+                    p.transcript = Some(text.clone());
                 }
-            };
-            let notice = match outcome.and_then(|v| receipt(&v)) {
+                enriched["transcript"] = json!(text);
+                if !p.transcript_echoed {
+                    store.save(|st| {
+                        if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                            item.transcript_echoed = true;
+                        }
+                    })?;
+                    let _ = bot.reply(t.place, &format!("Услышал: {text}"), Some(id)).await;
+                }
+            }
+            let body = if t.place.private {message(&t,&enriched)} else {groups::body(&t,&enriched)};
+            let body = if body.is_empty() {"📎".to_owned()} else {body};
+            let outcome = hand_over(bot, store, &t, &p, &body, call).await;
+            let unknown = matches!(&outcome, Err(e) if e == OUTCOME_UNKNOWN);
+            let notice = match outcome {
                 Ok(native) => {
                     t.record(Pair {
                         telegram: id,
-                        text: native.is_none().then_some(if body.is_empty() {
-                            "📎".into()
-                        } else {
-                            body
-                        }),
+                        text: native.is_none().then_some(body),
                         native,
                     });
                     None
                 }
                 Err(e) if e == OUTCOME_UNKNOWN => {
+                    // It may still show up in the room: then it is no news here.
+                    t.record(Pair { telegram: id, native: None, text: Some(body) });
                     Some("Неизвестно, доставлено ли сообщение. Повторять не буду.".to_string())
                 }
                 Err(e) if e.starts_with("Не отправлено") || e.starts_with("Этот тип") => {
@@ -396,14 +475,23 @@ where
                 Err(e) => Some(format!("Не отправлено: сессия отклонила запрос ({e}).")),
             };
             store.save(|st| {
-                st.pending.retain(|item| item.id != p.id);
+                if unknown {
+                    if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                        item.blocked = true;
+                    }
+                }
+                st.pending.retain(|item| item.id != p.id || unknown);
                 st.offset = st.pending.first().map_or(st.received, |p| p.id);
                 if let Some(topic) = st.topics.iter_mut().find(|v| v.session_ref == *key && v.place == t.place) {
                     *topic = t.clone();
                 }
             })?;
             if let Some(text) = notice {
-                let _ = bot.send(t.place, &text).await;
+                if api::has_transcription_media(m) {
+                    let _ = bot.reply(t.place, &text, Some(id)).await;
+                } else {
+                    let _ = bot.send(t.place, &text).await;
+                }
             } else {
                 bot.react(t.place, id, "👌").await;
             }
@@ -420,6 +508,7 @@ where
                     break;
                 };
                 let page = &v["page"];
+                crate::dot_questions::record(key, page);
                 let Some(rows) = changes(&t, page, s.letters, last == 100, before.as_ref()) else {
                     continue;
                 };

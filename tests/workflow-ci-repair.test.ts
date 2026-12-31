@@ -103,7 +103,7 @@ test("a first failure costs no model and files nothing", async () => {
 test("free ChatGPT reads the log, then a small item goes to the cheap models", async () => {
   const { sets, ask, saved } = world([run], { answer: () => ({ kind: "code", cause: "typo", fix: "rename" }) });
   await main();
-  expect(ask.mock.calls[0][1].route.map((step: any) => step.instance)).toEqual(["chatgpt-pro100-srv", "chatgpt-maha-srv"]);
+  expect(ask.mock.calls[0][1].route.map((step: any) => step.instance)).toEqual(["chatgpt-pro100-srv"]);
   expect(sets).toMatchObject([{ topic: "ci-repair", id: "ci-app-7-55.2", size: "S", text: expect.stringContaining("typo") }]);
   expect(saved.get("tries")).toEqual({ [prefix(run)]: [time] });
 });

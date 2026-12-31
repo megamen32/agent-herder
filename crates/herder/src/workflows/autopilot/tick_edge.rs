@@ -224,8 +224,9 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
 pub(super) fn selected(repository: &WorkflowRepository) -> Result<WorkflowDefinition, String> {
     let file = repository.read().map_err(|error| error.to_string())?;
     file.workflows
-        .into_iter()
+        .iter()
         .find(|item| item.name == WORKFLOW)
+        .cloned()
         .ok_or_else(|| format!("{WORKFLOW} is not registered"))
 }
 

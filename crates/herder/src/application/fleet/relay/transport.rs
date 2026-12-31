@@ -429,14 +429,7 @@ impl Relay {
                 row["status"].as_str(),
                 Some("queued" | "running" | "pending" | "waiting")
             ) {
-                let id = row["job_id"]
-                    .as_str()
-                    .or(row["id"].as_str())
-                    .ok_or("gptadmin_job_identity_missing")?;
-                let mut args = json!({"id":id,"detail":"full"});
-                if let Some(owner) = row["owner_target"].as_str() {
-                    args["owner_target"] = json!(owner);
-                }
+                let args = running::job_args(&row).ok_or("gptadmin_job_identity_missing")?;
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 row = self.facade("job", args).await?;
             }

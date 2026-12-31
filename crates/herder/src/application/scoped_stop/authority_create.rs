@@ -28,6 +28,7 @@ impl ScopedAuthority {
             generation,
             migration_epoch,
             caller_session: None,
+            account_limits: crate::application::coordination::channel_store::ChannelStore::from_env(),
         })
     }
 
@@ -169,8 +170,17 @@ impl ScopedAuthority {
             if !control.supports_child_create() || self.human_stop_held(identity, grants, &session, instance)? {
                 return Ok(CreateResult::DefinitelyNotSent {reason:"Parent unavailable or stopped".into()});
             }
-            Some(address.native_session_id)
+            Some(address)
         } else { None };
+        // A child runs where its parent does; the first message is checked at
+        // the handoff as well, with the model it names.
+        let refused = self.account_refusal(instance, options.model.as_deref(), || match &parent {
+            Some(parent) => control.parent_place(parent),
+            None => SessionPlace { folder: options.cwd.clone(), model: None },
+        });
+        if let Some(reason) = refused {
+            return Ok(CreateResult::DefinitelyNotSent { reason });
+        }
         let intent = NewCreateLineageIntent {
             intent_id: request.intent_id,
             task_id: request.task_id,
@@ -230,7 +240,7 @@ impl ScopedAuthority {
         drop(gate);
         let mut input = None;
         let created = if let Some(parent) = parent {
-            control.create_child(&parent, request.intent_id, specification.text).map(|receipt| {
+            control.create_child(&parent.native_session_id, request.intent_id, specification.text).map(|receipt| {
                 input = Some(receipt.native_id);
                 receipt.target
             })

@@ -139,12 +139,15 @@ export default async function main() {
   for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
     await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults, told) => {
       const start = Number(await now());
-      const result = parsed(await herder(name,args));
+      const select = name === 'goal_list' ? {tasks:[{
+        id:true, from:true, state:true, standing:true, at:true, note:true, due:true, needsOwner:true,
+      }]} as WorkflowReadSelection : {};
+      const result = parsed(await herder(name,args,{select}));
       const ms = metrics[name+'Ms'] = Number(await now()) - start;
       if (ms > 5000) faults[name] = `${name}: ${ms} ms (>5000)`;
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
-        const old = tasks!.filter(t => t.at <= iso(since));
+        const old = tasks!.filter(t => !['branch','decide','closed'].includes(t.standing) && t.at <= iso(since));
         waiting = old.filter(t => documentedWait(t,time));
         const stale = old.filter(t => !waiting.includes(t));
         metrics.stale = stale.length;
@@ -158,7 +161,10 @@ export default async function main() {
     const pending = (reason:string) => /partial: more records pending|не полностью|ещё не прочитан|расход предварительный/.test(reason);
     costLines = ['Job cost usage still partial after 20 reads; no outliers assessed.'];
     for (let read=0; read<20; read++) {
-      const report = parsed(await herder('session_list',{cost_days:7})).jobCosts;
+      const report = parsed(await herder('session_list',{cost_days:7},{select:{jobCosts:{
+        issues:true, weekCosts:true, jobs:[{missing:true}],
+        yesterday:[{root:true,title:true,apiUsd:true,models:true,missing:true}],
+      }}})).jobCosts;
       if (report?.issues?.some(pending) || [report?.jobs,report?.yesterday].some(rows =>
         rows?.some((job:any) => job.missing?.some(pending)))) continue;
       costLines = Array.isArray(report?.weekCosts)
@@ -174,29 +180,40 @@ export default async function main() {
   });
   const runs = async (args: any) => parsed(await herder('workflow_runs',{instance_ref:owner,...args})).runs;
   await probe('runs', 'herder workflow_runs', async (faults) => {
-    // The engine caps each list at 500; frequent successful runs would hide failures.
-    const recent = [];
+    const recent: any[] = [];
     for (const state of ['failed','running','queued']) {
-      for (const r of await runs({state,limit:500})) if (r.updated_at_ms >= since) recent.push(r);
+      const updated_until_ms = state === 'failed' ? undefined : time-3600000;
+      recent.push(...await runs({state,limit:500,view:'summary',updated_since_ms:since,updated_until_ms}));
     }
-    const failed = recent.filter((r:any) => r.state === 'failed');
-    const stuck = recent.filter((r:any) => ['running','queued'].includes(r.state) && r.updated_at_ms <= time-3600000);
+    const failed = recent.filter(r => r.state === 'failed');
+    const stuck = recent.filter(r => r.state === 'running' || r.state === 'queued');
     metrics.failed = failed.length;
     metrics.stuck = stuck.length;
-    const saved = new Set<string>(parsed(await herder('workflow_list',{instance_ref:owner})).workflows.map((w:any) => w.name));
+    const saved = new Set<string>(parsed(await herder('workflow_list',{instance_ref:owner},{select:{workflows:[{name:true}]}})).workflows.map((w:any) => w.name));
+    const nameOf = (r:any) => r.metadata.workflow_name ?? r.metadata.workflow;
+    const after = (r:any) => nameOf(r) === me ? r.updated_at_ms : r.created_at_ms;
+    const replacements = new Map<string,any[]>();
     for (const r of [...failed,...stuck]) {
-      const name = r.metadata.workflow_name ?? r.metadata.workflow;
+      const name = nameOf(r);
       if (name === 'nightly-live-path') continue;
-      const others = name === me && r.state === 'failed'
-        ? await runs({name,state:'completed',limit:1}) : await runs({name,limit:20});
-      if (superseded(r,name,others,saved)) continue;
+      if (r.state === 'failed' && !replacements.has(name)) {
+        const created_since_ms = 1 + Math.min(...failed.filter(x => nameOf(x) === name).map(after));
+        replacements.set(name, !saved.has(name) && name !== me && !name.startsWith('autopilot') ? [] :
+          await runs({name,limit:1,view:'summary',created_since_ms,newest_by_creation:true,...(name === me ? {state:'completed'} : {})}));
+      }
+      if (superseded(r,name,replacements.get(name) ?? [],saved)) continue;
       const kind = r.state === 'failed' ? 'failed' : 'stuck';
       faults[`${kind}-${name}`] = `${name}: ${kind}, run ${r.id}, inactive ${Math.floor((time-r.updated_at_ms)/60000)} min`;
     }
   });
   // Consume the saved nightly verdict; never start a chat or repeat its steps.
   await probe('nightly', 'herder workflow_runs nightly-live-path', async (faults) => {
-    const [last] = await runs({name:'nightly-live-path',limit:1});
+    // The cron night runs on one instance and manual trials on others: the newest pass of any of them counts.
+    const instances = parsed(await herder('discover_instances', {}, {select:{instances:[{instance_ref:true}]}})).instances ?? [];
+    const candidates: any[] = [];
+    for (const i of instances)
+      for (const r of await runs({instance_ref:i.instance_ref,name:'nightly-live-path',limit:1,view:'verdict',updated_since_ms:since}).catch(() => [])) candidates.push(r);
+    const [last] = candidates.sort((a,b) => b.updated_at_ms - a.updated_at_ms);
     const check = last?.result?.check;
     metrics.nightlyOK = Number(last?.updated_at_ms >= since && check?.kind === 'ok');
     if (!metrics.nightlyOK) faults.nightly = `nightly-live-path: 0 fresh passes; ${check?.step ?? last?.state ?? 'missing'} ${check?.code ?? ''}`;
@@ -225,7 +242,7 @@ export default async function main() {
         || discovered.some(h => typeof h?.host_id !== 'string' || !h.host_id))
       throw Error('incomplete discovery');
     const others = [...new Set<string>(discovered.map(h=>h.host_id))].filter(id=>!servers.includes(id));
-    const bad: Record<string,string> = {}, partial = new Set<string>();
+    const bad: Record<string,string> = {}, partial = new Set<string>(), bounded: Record<string,string> = {};
     const fail = (id:string,why:any) => { bad[id] = reason(why); };
     for (const id of servers) if (!discovered.some(h=>h.host_id === id)) fail(id,'missing discovery status');
     for (const h of discovered) {
@@ -253,7 +270,12 @@ export default async function main() {
           if (!rows.length) { fail(id,'missing host status'); continue; }
           const incomplete = rows.find((h:any)=>h.state === 'partial');
           if (incomplete) {
-            partial.add(id); fail(id,incomplete.error ?? 'partial search'); continue;
+            const why = reason(incomplete.error ?? 'partial search');
+            // A limit hit means the answer is already full: oversized bodies were skipped by
+            // policy, so nothing the probe asked for is missing. Deadline partials stay faults.
+            if (/hit limit/i.test(why)) bounded[id] = why;
+            else { partial.add(id); fail(id,why); }
+            continue;
           }
           const broken = rows.find((h:any)=>h.ok !== true || h.error || h.state === 'running');
           if (broken) fail(id,broken.error ?? broken.state ?? 'unknown host status');
@@ -268,6 +290,8 @@ export default async function main() {
     }
     metrics.meshPartial = partial.size;
     if (partial.size) notes.push(`GrepMesh out of time on ${[...partial].map(id=>`${id} (${bad[id]})`).join(', ')}`);
+    metrics.meshBounded = Object.keys(bounded).length;
+    if (metrics.meshBounded) notes.push(`GrepMesh found enough and skipped oversized bodies on ${Object.entries(bounded).map(([id,why])=>`${id} (${why})`).join(', ')}`);
     metrics.meshFailures = Object.keys(bad).length;
     if (metrics.meshFailures) faults.meshFailures = `meshFailures: ${Object.entries(bad).map(([id,why])=>`${id} (${why})`).join(', ')}`;
   });

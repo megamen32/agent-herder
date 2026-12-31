@@ -133,7 +133,9 @@ impl Bridge {
             Operation::Acquire(entry),
             now,
             |position| {
-                if position["status"] == "queued" {
+                if release_decide::queue_callback(position["status"] == "queued", false)
+                    == release_decide::QueueCallbackDecision::Wait
+                {
                     position["acquired"] = json!(false);
                     position["lease"] = Value::Null;
                     position["remainingSeconds"] = json!(0);
@@ -141,18 +143,20 @@ impl Bridge {
                 }
                 match self.acquire(mapping, &request) {
                     Ok(mut native) => {
-                        let granted = native["acquired"] == true;
-                        if granted {
+                        let decision =
+                            release_decide::queue_callback(false, native["acquired"] == true);
+                        if decision == release_decide::QueueCallbackDecision::Granted {
                             for key in ["status", "position", "ahead", "queue_id"] {
                                 native[key] = position[key].clone();
                             }
                         }
                         *position = native;
-                        granted
+                        decision == release_decide::QueueCallbackDecision::Granted
                     }
                     Err(e) => {
                         error = Some(e);
-                        false
+                        release_decide::queue_callback(false, false)
+                            == release_decide::QueueCallbackDecision::Granted
                     }
                 }
             },

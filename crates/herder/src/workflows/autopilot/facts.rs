@@ -2,6 +2,7 @@
 //! files its text names. The leader checks the claims against it. A fact that cannot be read is told as
 //! unknown and stops nothing.
 use super::{ChatRecord, tick::Effect};
+use crate::application::text_commands::checks::check_result;
 use crate::adapters::chatgpt::{Role, autopilot_commands::command_prefix, passive::ConversationSnapshot};
 use crate::application::coordination::channel::Goal;
 use crate::workflows::git::git;
@@ -62,11 +63,6 @@ pub fn named(text: &str) -> Named {
     }
 }
 
-/// Pure: the result of a check: a check run has a conclusion once completed; a commit status has only a state.
-fn check_result(check: &Value) -> Option<&str> {
-    check["conclusion"].as_str().filter(|text| !text.is_empty()).or(check["state"].as_str())
-}
-
 /// Pure: a check that has not finished yet: no conclusion and no final state.
 fn not_finished(check: &Value) -> bool {
     matches!(check_result(check), None | Some("PENDING" | "EXPECTED"))
@@ -98,7 +94,8 @@ fn pull_fact(url: &str, answer: &Value) -> Value {
         match check_result(check) {
             Some("SUCCESS") => passed += 1,
             Some("NEUTRAL" | "SKIPPED") => (),
-            None | Some("PENDING" | "EXPECTED") => pending.push(name),
+            // Whoever cancelled the run (a batch, a newer push) decides about it; it says nothing about the code.
+            None | Some("PENDING" | "EXPECTED" | "CANCELLED") => pending.push(name),
             Some(_) => failed.push(json!({"name": name, "detailsUrl": check["detailsUrl"].as_str().or(check["targetUrl"].as_str())})),
         }
     }
@@ -141,6 +138,11 @@ fn leader_fact(url: &str, result: Result<Value, String>) -> Value {
 }
 
 pub(crate) async fn pull(url: &str, gh: &Path) -> Result<Value, String> {
+    Ok(pull_fact(url, &read_pull_head(url, gh).await?))
+}
+
+/// The same head check rollup used by the hand-out follower and the text-command runner.
+pub(crate) async fn read_pull_head(url: &str, gh: &Path) -> Result<Value, String> {
     if pull_url(url).as_deref() != Some(url) || url.contains("/pull/0")
         || url.split('/').nth(3).is_some_and(|owner| owner.contains(['.', '_']))
         || url.split('/').any(|part| matches!(part, "." | "..")) {
@@ -162,7 +164,7 @@ pub(crate) async fn pull(url: &str, gh: &Path) -> Result<Value, String> {
     if !matches!(answer["state"].as_str(), Some("OPEN" | "MERGED" | "CLOSED")) {
         return Err("invalid gh response: missing or unsupported PR state".into());
     }
-    Ok(pull_fact(url, &answer))
+    Ok(answer)
 }
 
 /// The checkout the session was opened in. Agents may work in another one, so the folder is named.
@@ -268,10 +270,10 @@ fi
     fn checks_are_told_apart() {
         let answer = json!({"state": "OPEN", "isDraft": false, "headRefName": "f", "mergeable": "MERGEABLE", "statusCheckRollup": [
             {"name": "unit", "conclusion": "SUCCESS"}, {"name": "e2e", "conclusion": "FAILURE"},
-            {"name": "lint", "conclusion": "", "status": "IN_PROGRESS"}, {"context": "legacy", "state": "ERROR"}, {"name": "skip", "conclusion": "SKIPPED"},
+            {"name": "lint", "conclusion": "", "status": "IN_PROGRESS"}, {"name": "parked", "conclusion": "CANCELLED"}, {"context": "legacy", "state": "ERROR"}, {"name": "skip", "conclusion": "SKIPPED"},
         ]});
         let fact = pull_fact("u", &answer);
-        assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 1, "failed": ["e2e", "legacy"], "pending": ["lint"]}));
+        assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 1, "failed": ["e2e", "legacy"], "pending": ["lint", "parked"]}));
         assert_eq!(leader_fact("u", Err("offline".into())), json!({"url": "u", "state": "unknown"}));
     }
 
@@ -298,7 +300,7 @@ fi
         assert_eq!(fact["checks"], json!({"passed":1,"failed":[],"pending":[]}));
     }
     fn message(id: &str, role: Role, text: &str) -> crate::adapters::chatgpt::NormalizedMessage {
-        crate::adapters::chatgpt::NormalizedMessage {
+        crate::adapters::chatgpt::NormalizedMessage { question: None,
             id: id.into(), role, text: text.into(), attachments: vec![], create_time: None, model: None,
             phase: None, completion_status: None, end_turn: None, tools: None, effort: None,
         }

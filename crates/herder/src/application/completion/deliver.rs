@@ -2,8 +2,11 @@ use super::*;
 use std::collections::HashSet;
 use super::bundle::{Claim, plans};
 
+/// Every owner that could serve the parent refused it for good; the message
+/// names each owner and its reason.
+pub const CALLBACK_ROUTE_REFUSED: &str = "callback_route_refused";
 /// Errors no retry can cure in this process: there is nothing to send with.
-pub(super) const FINAL_CALLBACK_ERRORS: [&str; 1] = ["callback_parent_unknown"];
+pub(super) const FINAL_CALLBACK_ERRORS: [&str; 2] = ["callback_parent_unknown", CALLBACK_ROUTE_REFUSED];
 
 /// Two short gate sections per row: nothing holds the owner's gate while a
 /// parent is contacted.
@@ -180,11 +183,14 @@ pub(super) fn overdue_notice_items(
     now: u64,
     timeout: u64,
 ) -> Result<Vec<OutboxItem>, OutboxError> {
+    let Some(cutoff) = super::index::notice_cutoff(now, timeout) else {
+        return Ok(Vec::new());
+    };
     let mut statement = connection
-        .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
+        .prepare(super::index::OVERDUE_ROWS)
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let rows = statement
-        .query_map([SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+        .query_map([super::index::time_bound(cutoff)], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let mut overdue = Vec::new();
     for row in rows {
@@ -247,9 +253,13 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
         )
         .optional()
         .ok()?;
-    let record=match decode_record(key,&raw?) {
+    Some(status_value(key, &raw?))
+}
+
+fn status_value(key: &str, raw: &str) -> Value {
+    let record=match decode_record(key,raw) {
         Ok(record)=>record,
-        Err(reason)=>return Some(json!({"state":"unknown","finished":false,"last_error":reason,"reason":reason})),
+        Err(reason)=>return json!({"state":"unknown","finished":false,"last_error":reason,"reason":reason}),
     };
     let last = record.attempt_log.last();
     let state = if !record.finished && record.bundle_missing { "unknown" } else { callback_state(
@@ -285,7 +295,7 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
     if let Some(last) = record.attempt_log.last() {
         value["last_attempt"] = json!({"started_at": last.started_at, "finished_at": last.finished_at, "outcome": last.outcome, "error": last.error});
     }
-    Some(value)
+    value
 }
 
 /// Delivery records for a child whose session has already been authorized.
@@ -293,17 +303,15 @@ pub fn outbox_for_child(
     connection: &rusqlite::Connection,
     child: &str,
 ) -> rusqlite::Result<Vec<Value>> {
-    let mut statement = connection.prepare(
-        "SELECT setting_key FROM settings WHERE scope=?1 AND json_valid(value_json) AND json_extract(value_json, '$.item.child')=?2 ORDER BY updated_at DESC, setting_key",
-    )?;
-    let keys = statement.query_map(rusqlite::params![SCOPE, child], |row| {
-        row.get::<_, String>(0)
-    })?;
-    let mut result = Vec::new();
-    for key in keys {
-        if let Some(status) = outbox_status(connection, &key?) {
-            result.push(status);
-        }
-    }
-    Ok(result)
+    let mut statement = connection.prepare(super::index::CHILD_ROWS)?;
+    statement.query_map([child], |row| {
+        let key: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        Ok(status_value(&key, &raw))
+    })?.collect()
+}
+
+#[test]
+fn status_projection_keeps_invalid_record_evidence() {
+    assert_eq!(status_value("key", "{")["last_error"], "callback_record_invalid");
 }

@@ -7,9 +7,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default, Deserialize)]
@@ -41,25 +40,6 @@ pub(super) fn read(home: &Path, view: &str, f: &Filter) -> Result<Value> {
             "QUOTA_LENS_FAST_AGENT_HOME",
             ".fast-agent/sessions",
         )),
-        "timeline" | "forecast" => {
-            let rows = timeline(
-                &configured_path(
-                    home,
-                    "QUOTA_LENS_HISTORY",
-                    ".local/share/quota-lens/history.jsonl",
-                ),
-                if view == "forecast" {
-                    500
-                } else {
-                    f.limit(288)
-                },
-            )?;
-            Ok(if view == "forecast" {
-                forecast(&rows)
-            } else {
-                json!(rows)
-            })
-        }
         _ => Err("unknown_view"),
     }
 }
@@ -211,109 +191,4 @@ fn sessions(path: &Path) -> Result<Value> {
         out.push(json!({"id":format!("session-{}",&digest(id.as_bytes())[..20]),"created":date(v["created_at"].as_str().unwrap_or("")),"last_activity":date(v["last_activity"].as_str().unwrap_or("")),"first_user":"","messages":messages}));
     }
     Ok(json!(out))
-}
-fn timeline(path: &Path, limit: usize) -> Result<Vec<Value>> {
-    let mut file = File::open(path).map_err(|_| "history_unavailable")?;
-    let len = file.metadata().map_err(|_| "history_unavailable")?.len();
-    let start = len.saturating_sub(16 * 1024 * 1024);
-    file.seek(SeekFrom::Start(start))
-        .map_err(|_| "history_unavailable")?;
-    let mut bytes = Vec::new();
-    file.take(len - start)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "history_unavailable")?;
-    let mut lines = bytes.split(|b| *b == b'\n');
-    if start > 0 {
-        lines.next();
-    }
-    let mut rows = Vec::new();
-    for line in lines.rev().filter(|l| !l.is_empty()).take(limit) {
-        let Ok(v) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        let Some(mut ts) = v["ts"].as_f64().filter(|n| *n > 0.) else {
-            continue;
-        };
-        if ts > 1e12 {
-            ts = (ts / 1000.).floor();
-        }
-        let q = &v["quota"];
-        let mut quota = json!({});
-        for (key, alt) in [
-            ("primary", "primary_used"),
-            ("secondary", "secondary_used"),
-            ("reset_s", "primary_reset_s"),
-        ] {
-            if let Some(n) = q[key].as_f64().or_else(|| q[alt].as_f64()) {
-                quota[key] = json!(n);
-            }
-        }
-        if let Some(b) = q["limit_reached"].as_bool() {
-            quota["limit_reached"] = json!(b);
-        }
-        let deltas:Vec<_>=v["deltas"].as_array().into_iter().flatten().take(10).map(|d|{
-            let key=d["key"].as_str().unwrap_or("(internal)");
-            json!({"key":if key=="(internal)"{key.to_owned()}else{alias(key)},"model":label(d["model"].as_str().unwrap_or("")),"calls":d["calls"].as_u64(),"tokens":d["tokens"].as_u64()})
-        }).collect();
-        rows.push(json!({"ts":ts,"quota":quota,"deltas":deltas}));
-    }
-    rows.reverse();
-    if rows.is_empty() {
-        return Err("history_unavailable");
-    }
-    Ok(rows)
-}
-fn forecast(rows: &[Value]) -> Value {
-    let sigma = std::env::var("QUOTA_LENS_FORECAST_SIGMA_MIN")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|n| n.is_finite() && *n != 0.)
-        .unwrap_or(30.)
-        .max(5.);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64();
-    let mut clean: Vec<_> = rows
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r["ts"].as_f64()?,
-                r["quota"]["primary"].as_f64()?,
-                &r["quota"],
-            ))
-        })
-        .collect();
-    clean.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (mut pairs, mut weight, mut rate, mut secondary_weight, mut secondary_rate) =
-        (0, 0., 0., 0., 0.);
-    for pair in clean.windows(2) {
-        let ((a, p, q), (b, n, r)) = (pair[0], pair[1]);
-        let dt = (b - a) / 60.;
-        let delta = n - p;
-        if dt <= 0.5 || dt > 60. || delta <= 0.05 {
-            continue;
-        }
-        let age = ((now - b) / 60.).max(0.);
-        let w = (-0.5 * (age / sigma).powi(2)).exp();
-        pairs += 1;
-        weight += w;
-        rate += w * delta / dt;
-        if let (Some(first), Some(last)) = (q["secondary"].as_f64(), r["secondary"].as_f64())
-            && last - first > 0.05
-        {
-            secondary_weight += w;
-            secondary_rate += w * (last - first) / dt;
-        }
-    }
-    let Some(&(_, primary, q)) = clean.last().filter(|_| weight > 0.) else {
-        return json!({"available":false,"reason":"Недостаточно интервалов роста","pairs":pairs,"sigma_min":sigma});
-    };
-    rate /= weight;
-    if secondary_weight > 0. {
-        secondary_rate /= secondary_weight;
-    }
-    let secondary = q["secondary"].as_f64();
-    let exhausted = primary >= 99.5 || q["limit_reached"] == true;
-    json!({"available":true,"pairs":pairs,"sigma_min":sigma,"current_primary":primary,"rate_primary_per_min":(rate*10000.).round()/10000.,"exhausted":exhausted,"eta_primary_min":if exhausted{0.}else{((100.-primary)/rate).round()},"current_secondary":secondary,"rate_secondary_per_min":(secondary_rate*10000.).round()/10000.,"eta_secondary_min":secondary.filter(|_|secondary_rate>0.).map(|v|((100.-v)/secondary_rate).round()),"secondary_reset_s":q["reset_s"]})
 }

@@ -183,7 +183,7 @@ pub(super) async fn settle(config: &Config, params: &Value, chat: Option<&str>, 
         AfterRead::Judge(rows) => rows,
         // Dropped or cut events are looked at early on purpose; there the open-stream check of the page decides (reread).
         AfterRead::Reload if !lost && !calm_for_reload(&items, now) => return result,
-        AfterRead::Reload => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt) && shown(rows))).await {
+        AfterRead::Reload => match super::super::page::settling(super::super::sessions::reread::reread(config, chat, session, 6, |rows| has_prompt(rows, &prompt) && shown(rows))).await.shown() {
             Some(rows) => rows,
             None => return result,
         },

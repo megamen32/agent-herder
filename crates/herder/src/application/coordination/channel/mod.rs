@@ -12,18 +12,26 @@
 
 pub mod address;
 mod attend;
+pub mod blocked;
 mod decide;
 mod deferred;
 mod follow;
+mod gather;
 mod goal;
-mod memory;
+mod graph;
+mod known;
 mod model;
 mod owner_ask;
+mod owner_say;
 mod parse;
 mod plan;
+pub mod planner;
+mod remind;
 pub mod session;
 mod tag;
 mod task;
+mod measure;
+pub mod tree;
 mod trial;
 mod wake;
 
@@ -35,20 +43,22 @@ pub use decide::{
 };
 pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
 pub use follow::follow_hint;
+pub use gather::About;
+pub use known::{Way, taught, way};
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
-pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
 pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases, decide_role, find_project, renewal};
 pub use tag::{TAGS, Tag};
-pub use plan::{Gain, Size, chains, gains, plan_hint};
-pub use task::{Clock, Task, TaskLine, decide_task};
+pub use measure::Measure;
+pub use plan::{Gain, Size, chains, gains, plan_hint, waited_for};
+pub use task::{Clock, Task, TaskLine, decide_task, task_key};
 pub use trial::Trial;
 pub use owner_ask::{Choice, OwnerAsk, owner_hint};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 pub use wake::{
-    FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Waits, Wake, after_delivery, calls_for, can_wait, due_wakes, may_try, tell_unreachable, wakes_for,
+    FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Waits, Wake, after_delivery, calls_for, can_wait, due_wakes, failure_lines, may_try, tell_unreachable, wakes_for,
 };
 
 #[cfg(test)]

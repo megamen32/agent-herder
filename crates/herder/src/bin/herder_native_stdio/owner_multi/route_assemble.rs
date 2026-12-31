@@ -176,6 +176,11 @@ pub(super) fn lift_shared_notes(answer: &mut Value) {
             .collect();
         let Some(first) = carried.first().cloned() else { continue };
         if carried.len() != answering || carried.iter().any(|value| value != &first) {
+            // Differing limitation lists still repeat the general lines every
+            // answering source carries: say them once, keep each source's own counts.
+            if key == "limitations" && carried.len() == answering {
+                lift_shared_lines(answer, &carried);
+            }
             continue;
         }
         answer[key] = first;
@@ -183,6 +188,37 @@ pub(super) fn lift_shared_notes(answer: &mut Value) {
             for result in sources.iter_mut().filter_map(|source| source.get_mut("result")) {
                 if let Some(object) = result.as_object_mut() {
                     object.remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// The limitation lines every answering source carries are the general
+/// limitations: lift them to the top once and leave the source's own counts there.
+fn lift_shared_lines(answer: &mut Value, carried: &[Value]) {
+    let Some(lists) = carried.iter().map(Value::as_array).collect::<Option<Vec<_>>>() else {
+        return;
+    };
+    let Some(first) = lists.first() else { return };
+    let shared: Vec<Value> = first
+        .iter()
+        .filter(|line| lists.iter().all(|list| list.contains(line)))
+        .cloned()
+        .collect();
+    if shared.is_empty() {
+        return;
+    }
+    answer["limitations"] = json!(shared);
+    if let Some(sources) = answer["sources"].as_array_mut() {
+        for result in sources.iter_mut().filter_map(|source| source.get_mut("result")) {
+            let Some(lines) = result.get_mut("limitations").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            lines.retain(|line| !shared.contains(line));
+            if lines.is_empty() {
+                if let Some(object) = result.as_object_mut() {
+                    object.remove("limitations");
                 }
             }
         }
@@ -307,8 +343,13 @@ pub(super) fn wait_status_arguments(args: &Map<String, Value>) -> Value {
     routed
 }
 
-pub(super) fn model_quotas_valid() -> bool {
-    catalog::dispatch("discover_model_quotas", json!({})).is_ok()
+/// `account` and `since` of a quota question; `None` when it is malformed.
+pub(super) fn model_quotas_arguments(mut args: Map<String, Value>) -> Option<(Option<String>, Option<String>)> {
+    args.remove("action");
+    match catalog::dispatch("discover_model_quotas", Value::Object(args)).ok()?.request {
+        catalog::Request::Discover(catalog::Discover::ModelQuotas { account, since }) => Some((account, since)),
+        _ => None,
+    }
 }
 
 pub(super) fn invalid_request() -> CallToolResponse {

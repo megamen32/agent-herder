@@ -1,5 +1,6 @@
 //! Experimental request-authenticated HTTP transport. No authority or listener is
 //! configured here; the embedding owner must supply both over trusted channels.
+pub mod transcription;
 #[cfg(unix)]
 pub mod authority_channel;
 pub mod fleet_api;
@@ -9,8 +10,11 @@ pub mod lease_hold;
 pub mod mailbox;
 #[cfg(unix)]
 pub mod telegram_mirror;
+pub mod dot_questions;
 #[cfg(unix)]
 pub mod mailbox_first;
+#[cfg(unix)]
+pub mod next_steps;
 pub mod mailbox_limit;
 #[cfg(unix)]
 pub mod mailbox_said;
@@ -198,8 +202,10 @@ impl ServerHandler for HttpServer {
                 deprecated["removed_after"].as_str().unwrap_or("unknown")
             );
         }
-        let parsed = catalog::dispatch(&request.name, raw_input)
-            .map_err(|_| ErrorData::invalid_params("unknown tool or invalid arguments", None))?;
+        let parsed = catalog::dispatch(&request.name, raw_input).map_err(|error| {
+            let message = dispatch_error_message(&request.name, &error);
+            ErrorData::invalid_params(message, None)
+        })?;
         if matches!(
             &parsed.request,
             catalog::Request::Session(catalog::Session::Context { session_ref: None })
@@ -228,12 +234,9 @@ impl ServerHandler for HttpServer {
 
 fn deprecated_result(mut result: CallToolResult, deprecated: Option<Value>) -> CallToolResult {
     if let Some(deprecated) = deprecated
-        && let Some(value) = result
-            .structured_content
-            .as_mut()
-            .and_then(|value| value.as_object_mut())
+        && let Some(value) = result.structured_content.as_mut()
     {
-        value.insert("deprecated".into(), deprecated);
+        catalog::with_deprecation(value, &deprecated);
     }
     result
 }
@@ -243,6 +246,19 @@ fn require_identity(ctx: &RequestContext<RoleServer>) -> Result<&ConnectionIdent
         .and_then(|p| p.extensions.get::<VerifiedRequest>())
         .map(|v| &v.0)
         .ok_or_else(|| ErrorData::invalid_request("authenticated request context required", None))
+}
+
+fn dispatch_error_message(name: &str, error: &catalog::DispatchError) -> String {
+    match error {
+        catalog::DispatchError::UnknownTool => format!("unknown tool `{name}`"),
+        catalog::DispatchError::InvalidInput(error) => {
+            format!("invalid arguments for `{name}`: {error}")
+        }
+        catalog::DispatchError::InvalidArguments(message) => message.clone(),
+        catalog::DispatchError::UnclassifiedAction => {
+            format!("invalid arguments for `{name}`: action is missing or unsupported")
+        }
+    }
 }
 
 /// Compose a fresh server with one trusted authority and application. All HTTP
@@ -273,4 +289,35 @@ pub fn router(
             },
             authorize,
         ))
+}
+
+#[cfg(test)]
+mod dispatch_error_tests {
+    use super::dispatch_error_message;
+    use herder::mcp::catalog::DispatchError;
+
+    #[test]
+    fn dispatch_errors_name_the_tool_and_reason() {
+        let cases = [
+            (DispatchError::UnknownTool, "unknown tool `missing`"),
+            (
+                DispatchError::InvalidArguments("tool x does not accept action".into()),
+                "tool x does not accept action",
+            ),
+            (
+                DispatchError::UnclassifiedAction,
+                "invalid arguments for `missing`: action is missing or unsupported",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(dispatch_error_message("missing", &error), expected);
+        }
+    }
+
+    #[test]
+    fn serde_input_errors_keep_the_parser_reason() {
+        let error = serde_json::from_str::<u64>("\"text\"").unwrap_err();
+        let message = dispatch_error_message("job_get", &DispatchError::InvalidInput(error));
+        assert!(message.starts_with("invalid arguments for `job_get`: invalid type"));
+    }
 }
