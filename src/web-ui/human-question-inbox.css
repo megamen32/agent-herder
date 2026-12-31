@@ -21,7 +21,7 @@
   
 }
 
-/* One tap answers a single-choice question; each option is a large target. */
+/* Native choices remain large keyboard- and touch-friendly targets. */
 .question-taps { display:grid; grid-template-columns:repeat(auto-fill,minmax(12rem,1fr)); gap:.5rem; margin-top:.5rem; }
 .question-tap { justify-self:stretch; display:grid; gap:.15rem; min-height:44px; padding:.6rem .9rem; text-align:left;
   color:var(--text); background:var(--surface-2); border:1px solid var(--border); border-radius:10px; font:inherit; cursor:pointer; }
@@ -35,10 +35,6 @@
 .question-choice input { width:auto; margin:.2rem 0 0; }
 .question-words { display:grid; gap:.15rem; }
 .question-tap:has(input:checked) { border-color:var(--accent); background:var(--accent-soft); }
-/* The answer is on its way: the pressed option stays, the others step back. */
-.question-tap.question-picked { background:var(--status-done); color:var(--surface-1); border-color:var(--status-done); opacity:1; }
-.question-picked small { color:inherit; }
-.question-back { opacity:.4; }
 .question-error { margin:0; color:var(--status-error); }
 /* The question of the open chat, right above the message box. */
 .session-question { background:var(--surface-1); border:1px solid var(--border); border-radius:12px; padding:.75rem 1rem; margin-bottom:.5rem;
@@ -48,3 +44,12 @@
 .session-question .question-field legend { padding:0; }
 .session-question .question-taps { grid-template-columns:1fr; }
 @media (max-width:600px) { .question-taps { grid-template-columns:1fr; } .question-tap { min-height:48px; } }
+
+.question-nav { display:flex; flex-wrap:wrap; gap:.5rem; }
+.question-nav button { min-height:44px; }
+.question-field { margin:0; }
+.question-choice:focus-within { outline:2px solid var(--accent); outline-offset:2px; }
+@media (max-width:600px) {
+  .question-nav button { flex:1 1 auto; }
+  .session-question { max-height: min(60vh,32rem); }
+}

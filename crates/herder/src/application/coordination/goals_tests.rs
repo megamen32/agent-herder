@@ -181,10 +181,12 @@ fn follow_is_read_as_a_value_or_as_its_word() {
         (json!(""), Err("invalid_arguments")),
         (json!(1), Err("invalid_arguments")),
     ] {
-        let read = decode::<SetArgs>(json!({"me": "a", "follow": follow}));
-        assert_eq!(read.map(|args| args.follow), expected, "{follow}");
+        let read = refusal::arguments::<SetArgs>(json!({"me": "a", "follow": follow}))
+            .map(|args| args.follow)
+            .map_err(|refusal| refusal.code);
+        assert_eq!(read, expected, "{follow}");
     }
-    assert_eq!(decode::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
+    assert_eq!(refusal::arguments::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
 }
 
 #[cfg(unix)]

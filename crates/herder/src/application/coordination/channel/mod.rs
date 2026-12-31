@@ -12,12 +12,14 @@
 
 pub mod address;
 mod attend;
+pub mod blocked;
 mod decide;
 mod deferred;
 mod follow;
 mod gather;
 mod goal;
 pub(crate) mod personal;
+mod graph;
 mod known;
 mod model;
 mod owner_ask;
