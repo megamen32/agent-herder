@@ -95,10 +95,56 @@ files. Task `55328409b` was not run.
 
 All observed provider responses were HTTP 200 and reported `glm-5.4`.
 Neither harness changed the workspace or passed either test file.
-FastAgent used 32.8% more observed prompt tokens in this pair, including
-cached tokens; the incomplete totals are not usage per solved task. The
-three paced pairs do not support switching worker routes. Raw receipts
-are in `paced-0949/` under the directory above.
+FastAgent used 32.8% more observed prompt tokens in this pair. Both arms
+use the same provider fields: total input is `usage.prompt_tokens`, which
+already includes `usage.prompt_tokens_details.cached_tokens`. Cache reads
+are not added again. Subtracting them gives 64,576 observed uncached
+tokens for FastAgent vs 63,692 for OpenCode. Of the 130,804 extra prompt
+tokens, 129,920 were cached reads. FastAgent made more calls with measured
+usage (17 vs 11), despite averaging fewer prompt tokens per measured call.
+The FastAgent session history records actual `exec_sandbox` calls, mostly
+to read and search files: the overlay did not silently disable code mode.
+These incomplete totals are not usage per solved task.
+
+The saved receipts confirm that both arms timed out on `ed3cd9012`
+(210 s) and `0949a4e81` (240 s). On `e80d17fe0`, only OpenCode hit the
+wall-clock cap; FastAgent hit the local request cap first. None of the
+three pairs supports switching worker routes. Raw receipts are in
+`paced-0949/` under the directory above.
+
+### Follow-up: 30-minute wall-clock budget on two easy fixtures
+
+Two sequential pairs on `glm-max`, one run per harness per fixture, with
+order reversed on the second fixture. Same clean, isolated harness setup
+and original Python judges; no Rust builds or live notifications. The
+budget was 30 minutes per arm, with a separate cap of 40 upstream
+attempts per arm to limit plan usage. Task `55328409b` was not run.
+All 133 upstream requests returned HTTP 200 with GLM 5.4 and token usage.
+The table counts all calls, including OpenCode's auxiliary requests.
+
+| Task | Harness | Original judge | Harness end | Seconds | Calls | Prompt | Uncached |
+|---|---|---|---|---:|---:|---:|---:|
+| `ed3cd9012` | FastAgent | 16/16 | Local cap (422) | 548.2 | 40 | 1,524,134 | 92,518 |
+| `ed3cd9012` | OpenCode | 16/16 | Clean exit | 652.0 | 25 | 1,441,819 | 88,475 |
+| `e80d17fe0` | OpenCode | 4/4 | Clean exit | 500.2 | 28 | 1,441,783 | 89,271 |
+| `e80d17fe0` | FastAgent | 4/4 | Local cap (422) | 444.5 | 40 | 1,220,933 | 67,013 |
+
+Neither harness edited the judges. Request shapes and session histories
+confirm FastAgent advertised and executed `exec_sandbox` on both tasks.
+Both FastAgent patches passed, but both turns needed another call when
+the relay stopped them. The 422s were not Z.AI refusals. FastAgent used
+5.7% more prompt tokens on the first task and 4.8% fewer in aggregate
+**up to the cap** (2,745,067 vs 2,883,602; uncached 159,531 vs 177,746).
+These figures and the shorter times are not costs or times to clean
+completion. The same fixtures on Astra in FastAgent used 45,970–58,075
+prompt tokens per clean run. FastAgent did not reach that budget or
+complete its turns within this bench budget.
+
+**Decision:** keep OpenCode for both GLM worker places. Both harnesses
+produced passing patches, but only OpenCode ended both turns normally.
+The live checks for account attribution and item return on provider
+refusal were not run. Raw receipts, request shapes and judge logs are in
+`followup-30m/` under the directory above.
 
 Four server-100 overlays are staged under
 `~/herder-artifacts/fast-agent/home/model-overlays/`: GLM 5.4 and 5.3 Flash
@@ -107,12 +153,12 @@ on `glm-pro` and `glm-max`, all with code-mode profiles. The separate
 only the selected account's existing key file at launch. No production
 launcher, account mapping or worker route was changed.
 
-After a comparable successful run, use the candidate key wiring in the
-FastAgent worker, retain both OpenCode account routes, and add the matching
-FastAgent prefixes to `accountPlaces` so project account restrictions also
-apply there. Back up `worker-models.json`, then change only `instance` on
-the two GLM places to `fast-agent-local`, keeping model IDs and Herder's
-account choice. Roll back by restoring `instance: opencode-noticeplace-local`
-on both places. Live hand-out and closure on both accounts, quota
-attribution, and item return with the provider's refusal reason remain
-unverified.
+For a future cutover, use the candidate key wiring, keep the OpenCode
+routes, and register the FastAgent prefixes in `accountPlaces` so project
+account restrictions still apply. The existing `places` map has one
+`instance` per GLM model, not per account: hand-out expands that place to
+both accounts with the same instance. Editing `instance` would therefore
+switch both accounts, not just `glm-pro`. A `glm-pro`-only pilot needs an
+account-specific route without changing Herder's account selection. Back up
+`worker-models.json` before any cutover; the existing shared setting for
+each GLM model is `instance: opencode-noticeplace-local`.
