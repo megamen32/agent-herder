@@ -272,3 +272,24 @@ test("a confirmed ended or expired process wait is marked stale without inventin
   assert.equal(byId["opaque:owner"].after.length,4);
   assert.ok(!JSON.stringify(byId).includes("private"));
 });
+
+test("armed timer past its observed due is overdue, not completed or failed", () => {
+  const timer={kind:"timer",waiter:"opaque:owner"};
+  const graph=page.waitItems([], [], new Set(), now, [], [], [], [
+    {...timer,target_ref:"past",due_unix_ms:now-1},
+    {...timer,target_ref:"boundary",due_unix_ms:now},
+    {...timer,target_ref:"future",due_unix_ms:now+1},
+    {...timer,target_ref:"missing"}
+  ]);
+  const byId=Object.fromEntries(graph.map(i=>[i.id,i]));
+  assert.equal(byId.past.kind,"stuck");
+  assert.match(byId.past.said,/срок истёк/i);
+  assert.match(byId.past.said,/ожидание зарегистрировано/i);
+  assert.doesNotMatch(byId.past.said,/завершён|сбой|ошибка/i);
+  assert.equal(byId.boundary.kind,"later");
+  assert.equal(byId.future.kind,"later");
+  assert.ok(!byId.missing);
+  assert.equal(byId["opaque:owner"].kind,"open");
+  assert.equal(byId["opaque:owner"].after.length,3);
+  assert.equal(page.waitMap(graph,"").chains.length,1);
+});
