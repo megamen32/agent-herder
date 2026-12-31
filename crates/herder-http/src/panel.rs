@@ -243,6 +243,10 @@ async fn list(
     Ok(Json(session_filter::project(panel.listing().await, &filter)))
 }
 
+async fn resources(State(panel): State<Panel>) -> Result<Json<Value>, Error> {
+    Ok(Json(panel.call("resource_status", json!({})).await?))
+}
+
 /// The first configured source of `wanted`: each owner profile serves one
 /// harness, and the model catalog is per harness, not per default source.
 fn source_for_harness<'a>(mut harnesses: impl Iterator<Item = &'a str>, wanted: &str) -> Option<usize> {
@@ -496,6 +500,7 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
         .route("/api/fleet/chats", get(chats::list))
         .route("/api/sessions/rescan", post(chats::rescan))
         .route("/api/sessions", get(list))
+        .route("/api/resources", get(resources))
         .route("/api/job-costs", get(job_costs::read))
         .route("/api/session-reference/{reference}", get(reference::get))
         .route("/api/sessions/{harness}/{id}/details", get(details))
