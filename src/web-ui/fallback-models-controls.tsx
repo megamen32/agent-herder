@@ -19,10 +19,10 @@ export function moveFallbackModel(models: string[], index: number, offset: -1 | 
 
 export function fallbackModelIssue(model: string): string | undefined {
   const value = model.trim();
-  if (!value) return "Укажите полный OmniRoute ID: omniroute/модель или omniroute/провайдер/модель.";
+  if (!value) return "Укажите полный ID модели: провайдер/модель, например opencodex/gpt-6-luna.";
   if (value.length > 256 || /[\u0000-\u0020\u007f]/u.test(value)) return "Имя модели должно содержать не более 256 символов и не содержать пробелов.";
   if (!isRecoveryModelReference(value)) {
-    return "Укажите полный OmniRoute ID или поддерживаемый нативный ID вида провайдер/модель.";
+    return "Укажите поддерживаемый нативный ID вида провайдер/модель.";
   }
   return undefined;
 }
@@ -157,7 +157,7 @@ export function FallbackModelsControls({
 
   return <fieldset className="settings-group" disabled={disabled}>
     <legend>Запасные модели при сбое провайдера или исчерпании квоты</legend>
-    <p className="settings-help">Укажите полные ID в порядке попытки: рабочий OmniRoute или нативный провайдер/модель для выбранной среды. Список применяется только после подтверждённого отказа по квоте. Текущая модель и повторы будут пропущены.</p>
+    <p className="settings-help">Укажите полные ID в порядке попытки: нативный провайдер/модель для выбранной среды. Список применяется только после подтверждённого отказа по квоте. Текущая модель и повторы будут пропущены.</p>
     {FALLBACK_MODEL_HARNESSES.map((harness) => {
       const models = fallbackModels[harness] ?? [];
       return <section className="launch-runtime-option fallback-model-harness" key={harness} aria-label={`Запасные модели · ${LABELS[harness]}`}
@@ -175,7 +175,7 @@ export function FallbackModelsControls({
               <span className="fallback-model-position" aria-hidden="true">{index + 1}.</span>
               <label className="launch-policy-field" style={{ gridTemplateColumns: "minmax(0, 1fr)", gap: 0, minWidth: 0 }}>
                 <span className="sr-only">Запасная модель {index + 1} для {LABELS[harness]}</span>
-                <input type="text" maxLength={256} value={model} list={`${listId}-${harness}`} placeholder="omniroute/провайдер/модель"
+                <input type="text" maxLength={256} value={model} list={`${listId}-${harness}`} placeholder="провайдер/модель"
                   aria-label={`Запасная модель ${index + 1} для ${LABELS[harness]}`}
                   aria-invalid={Boolean(issue)} onChange={(event) => {
                     const next = [...models];

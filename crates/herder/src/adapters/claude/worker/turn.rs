@@ -295,21 +295,26 @@ pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut s
         atomic(&dir.join("session"),&running)
     });
     if observed.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        crate::process::durable_turn::finish(child)?;
     }
     observed
 }
 
-/// Wait for the end or a stop, then take the CLI's whole process group down.
+/// Wait for the end or a stop, then clean up before publishing the turn result.
 pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Path) -> io::Result<std::process::ExitStatus> {
-    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
-        thread::sleep(Duration::from_millis(50));
-    }
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    child.wait()
+    let observed = loop {
+        if stop.exists() {
+            break Ok(());
+        }
+        match crate::process::child_exited_without_reap(child.id()) {
+            Ok(false) => thread::sleep(Duration::from_millis(50)),
+            Ok(true) => break Ok(()),
+            Err(error) => break Err(error),
+        }
+    };
+    let status = crate::process::durable_turn::finish(child)?;
+    observed?;
+    Ok(status)
 }
 
 pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
@@ -402,7 +407,15 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let usage = dir.join("usage.jsonl");
     let prompt = prompt(row, fresh).to_owned();
     if let Some(owner) = owner {
-        return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
+        let outcome = owned::drive(&mut child, stdout, owner, prompt, &session, &usage, &stop);
+        // Only a CLI that exited on its own can supply a successful result.
+        let by_itself = crate::process::child_exited_without_reap(child.id()).unwrap_or(false);
+        let status = crate::process::durable_turn::finish(&mut child)?;
+        return outcome.map(|result| match result {
+            Outcome::Unknown | Outcome::Answer(_) if by_itself => ended(result, status),
+            Outcome::Answer(_) => Outcome::Unknown,
+            result => result,
+        });
     }
     let reader = thread::spawn(move || {
         let mut outcome = Outcome::Unknown;
@@ -580,7 +593,12 @@ pub(in crate::adapters::claude) fn verify_native_actor_fixture(channel:super::su
     let mut child=Command::new("python3").args(["-u","-c",&script]).process_group(0)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let stdout=child.stdout.take().unwrap();
-    assert_eq!(owned::drive(child,stdout,channel,"fixture prompt".into(),"fixture-session",
-        &dir.path().join("usage"),&dir.path().join("stop")).unwrap(),
-        Outcome::Answer("fixture answer".into()));
+    let result = owned::drive(&mut child,stdout,channel,"fixture prompt".into(),"fixture-session",
+        &dir.path().join("usage"),&dir.path().join("stop"));
+    // The test process is shared; do not make it the subreaper for this fixture.
+    let by_itself = crate::process::child_exited_without_reap(child.id()).unwrap();
+    let _ = child.kill();
+    let status = child.wait().unwrap();
+    assert!(by_itself);
+    assert_eq!(ended(result.unwrap(), status), Outcome::Answer("fixture answer".into()));
 }
