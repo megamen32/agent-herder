@@ -67,14 +67,23 @@ function callbackItems(rows, externalRows = []) {
   const external = new Map();
   for (const row of arr(externalRows).slice(0,200)) {
     if (!valid(row?.waiter) || !valid(row?.target_ref)) continue;
-    const timer = row.kind === "timer", workflow = row.kind === "workflow_run";
-    if (!timer && !workflow || timer && (!count(row.due_unix_ms) || row.due_unix_ms > 8640000000000000) || workflow && row.due_unix_ms !== undefined) continue;
+    const timer = row.kind === "timer", workflow = row.kind === "workflow_run", process = row.kind === "process";
+    const date = n => count(n) && n <= 8640000000000000;
+    const hasDeadline = row.deadline_unix_ms !== undefined, hasExpired = row.expired !== undefined;
+    if (!timer && !workflow && !process || timer && !date(row.due_unix_ms)
+        || !timer && row.due_unix_ms !== undefined
+        || process && (!["pending","running","ended","unknown"].includes(row.status)
+          || hasDeadline !== hasExpired || hasDeadline && (!date(row.deadline_unix_ms) || typeof row.expired !== "boolean"))) continue;
     const key = "external-wait/" + row.kind + "/" + encodeURIComponent(row.target_ref);
+    const processStatus = {pending:"процесс ожидает запуска",running:"процесс выполняется",ended:"процесс завершён",unknown:"состояние процесса не подтверждено"};
+    const stale = process && (row.status === "ended" || row.expired === true);
     if (!external.has(key)) external.set(key, {key,id:row.target_ref,topic:"",
-      title:timer ? "Таймер" : "Выполнение workflow",kind:timer ? "later" : "open",
-      said:"Ожидание зарегистрировано",note:timer ? "Срок (UTC): " + new Date(row.due_unix_ms).toISOString() : "",
+      title:timer ? "Таймер" : workflow ? "Выполнение workflow" : "Процесс",
+      kind:timer ? "later" : stale ? "stuck" : "open",
+      said:process ? [processStatus[row.status],row.expired && "срок истёк"].filter(Boolean).join("; ") : "Ожидание зарегистрировано",
+      note:timer ? "Срок (UTC): " + new Date(row.due_unix_ms).toISOString() : process && hasDeadline ? "Срок (UTC): " + new Date(row.deadline_unix_ms).toISOString() : "",
       who:"",still:"",question:"",until:"",after:[],heard:[]});
-    const waiter = node(row.waiter,row.waiter_label), status = timer ? "ожидает таймер" : "ожидает workflow";
+    const waiter = node(row.waiter,row.waiter_label), status = timer ? "ожидает таймер" : workflow ? "ожидает workflow" : "ожидает процесс";
     if (waiter.said === "callback") waiter.said = "";
     if (!waiter.said.includes(status)) waiter.said = [waiter.said,status].filter(Boolean).join("; ");
     if (!waiter.after.includes(key)) waiter.after.push(key);

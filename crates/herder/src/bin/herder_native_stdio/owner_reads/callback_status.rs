@@ -250,7 +250,10 @@ fn merge_wait_sources(mut page: Value, registered: Vec<Value>, registered_comple
     let limit = herder::application::scoped_stop::wait_automation::EXTERNAL_WAIT_LIMIT;
     if let Some(rows) = armed["external_waits"].as_array().filter(|_| armed["scope"] == "authorized_armed_session_waits") {
         complete &= rows.len() <= limit;
-        for row in rows.iter().take(limit) {complete &= external.insert(row);}
+        for row in rows.iter().take(limit) {
+            // The generic canonical wait source never has the stronger process grant.
+            complete &= matches!(row["kind"].as_str(),Some("timer"|"workflow_run")) && external.insert(row);
+        }
     } else {complete = false;}
     page["external_waits"] = json!(external.into_rows());
     let Some(sessions) = page["sessions"].as_array_mut() else {

@@ -191,23 +191,27 @@ async fn fleet_map_merges_only_typed_external_waits_from_exact_owner_scope() {
     }
     let timer=json!({"waiter":"owner","kind":"timer","target_ref":"same","due_unix_ms":123,"raw":"private timer"});
     let run=json!({"waiter":"owner","kind":"workflow_run","target_ref":"same","waiter_label":{"title":"Actual chat","preview":"private preview"}});
-    let direct=json!({"scope":"authorized_callback_waits","complete":true,"next_cursor":null,"sessions":[],
-        "external_waits":[timer.clone(),run.clone(),{"waiter":"owner","kind":"process","target_ref":"forbidden"}]});
+    let process=json!({"waiter":"owner","kind":"process","target_ref":"exec","status":"ended"});
+    let direct=json!({"scope":"authorized_callback_waits","complete":true,"process_waits_complete":true,"next_cursor":null,"sessions":[],
+        "external_waits":[timer.clone(),run.clone(),process.clone(),{"waiter":"owner","kind":"process","target_ref":"forbidden"}]});
     let mesh=herder::application::fleet::meshd::fanout::merge([("two",Ok(json!({
-        "scope":"authorized_callback_waits","complete":true,"next_cursor":null,"sessions":[],"external_waits":[timer,run]
+        "scope":"authorized_callback_waits","complete":true,"process_waits_complete":true,"next_cursor":null,"sessions":[],"external_waits":[timer,run,process]
     })))]);
     let wrong=herder::application::fleet::meshd::fanout::merge([("not-three",Ok(json!({
         "scope":"authorized_callback_waits","complete":true,"next_cursor":null,"sessions":[],
         "external_waits":[{"waiter":"wrong","kind":"workflow_run","target_ref":"foreign run"}]
     })))]);
     assert!(mesh["external_waits"].is_array() && mesh["sources"][0]["result"]["external_waits"].is_null());
-    let result=super::fleet::callback_waits_from(vec![peer("a","one",direct),peer("b","two",mesh),peer("c","three",wrong)]).await;
+    let old=json!({"scope":"authorized_callback_waits","complete":true,"next_cursor":null,"sessions":[],
+        "external_waits":[{"waiter":"owner","kind":"process","target_ref":"unproven process","status":"ended"}]});
+    let result=super::fleet::callback_waits_from(vec![peer("a","one",direct),peer("b","two",mesh),peer("c","three",wrong),peer("d","four",old)]).await;
     assert_eq!(result["sessions"],json!([]));
     assert_eq!(result["complete"],false);
     assert_eq!(result["external_waits"],json!([
+        {"waiter":"owner","kind":"process","target_ref":"exec","status":"ended","waiter_label":{"title":"Actual chat"}},
         {"waiter":"owner","kind":"timer","target_ref":"same","due_unix_ms":123,"waiter_label":{"title":"Actual chat"}},
         {"waiter":"owner","kind":"workflow_run","target_ref":"same","waiter_label":{"title":"Actual chat"}}]));
-    for forbidden in ["private","forbidden","foreign run"] {
+    for forbidden in ["private","forbidden","foreign run","unproven process"] {
         assert!(!result.to_string().contains(forbidden));
     }
 }

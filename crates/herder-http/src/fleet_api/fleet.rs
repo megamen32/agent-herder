@@ -151,10 +151,18 @@ pub(super) async fn callback_waits_from(peers: Vec<Arc<Peer>>) -> Value {
         complete &= page["complete"] == true && page["next_cursor"].is_null();
         // The mesh merge lifts arrays out of the verified one-source result,
         // exactly like sessions. The preceding scope check binds the owner.
+        // A pre-process owner may still prove timer/workflow waits but not coverage of processes.
+        let process_proof = if page["scope"] == "authorized_callback_waits" {
+            &page["process_waits_complete"]
+        } else {
+            &page["sources"][0]["result"]["process_waits_complete"]
+        };
+        // False still permits individually proven partial process rows from the configured app.
+        complete &= process_proof == true;
         if let Some(rows) = page["external_waits"].as_array() {
             complete &= rows.len() <= limit;
             for row in rows.iter().take(limit) {
-                if external.insert(row) {
+                if (row["kind"] != "process" || process_proof.is_boolean()) && external.insert(row) {
                     if let Some(waiter) = row["waiter"].as_str() {
                         record_wait_label(&mut labels,waiter,&row["waiter_label"]);
                     }
