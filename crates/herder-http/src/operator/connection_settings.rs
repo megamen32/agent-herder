@@ -167,7 +167,11 @@ async fn edge() -> (StatusCode, [(&'static str, &'static str); 2], Json<Value>) 
         Json(json!({"available":false,"error":"mcp_oauth_managed_at_edge"})),
     )
 }
-pub(super) fn routes(home: PathBuf, host: String) -> Router {
+pub(super) fn routes(
+    home: PathBuf,
+    host: String,
+    mcp_ingress: Option<crate::public_ingress::Connection>,
+) -> Router {
     Router::new()
         .route(
             "/api/settings/connections",
@@ -175,7 +179,27 @@ pub(super) fn routes(home: PathBuf, host: String) -> Router {
         )
         .route("/api/settings/connections/check", post(check))
         .route("/api/settings/connections/revoke", post(revoke))
-        .route("/api/mcp-connection", get(edge).post(edge))
+        .route(
+            "/api/mcp-connection",
+            get(move || {
+                let mcp_ingress = mcp_ingress.clone();
+                async move {
+                    let Some(connection) = mcp_ingress else {
+                        return edge().await;
+                    };
+                    (
+                        StatusCode::OK,
+                        [("cache-control", "no-store, private"), ("pragma", "no-cache")],
+                        Json(json!({
+                            "mode": "public_oauth",
+                            "url": connection.url,
+                            "provider": connection.provider,
+                        })),
+                    )
+                }
+            })
+            .post(edge),
+        )
         .with_state((home, host))
 }
 

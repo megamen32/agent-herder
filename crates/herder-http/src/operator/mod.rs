@@ -33,6 +33,7 @@ pub fn routes(
     harness: String,
     sso: Option<std::sync::Arc<crate::oauth::OAuthService>>,
     fleet: std::sync::Arc<crate::fleet_api::Fleet>,
+    mcp_ingress: Option<crate::public_ingress::Connection>,
 ) -> Router {
     let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")
         .filter(|value| !value.is_empty())
@@ -65,7 +66,7 @@ pub fn routes(
             ),
             sso.clone(),
         ))
-        .merge(connection_settings::routes(home.clone(), host.clone()))
+        .merge(connection_settings::routes(home.clone(), host.clone(), mcp_ingress))
         .merge(hooks::routes(home.clone(), host.clone()))
         .merge(jobs::routes(home.clone(), host.clone(), server.clone()))
         .merge(document::routes(home.clone(), host.clone()))

@@ -3,6 +3,14 @@ import React from "react";
 type ClientToken = { id: string; name: string; createdAt: string; revokedAt?: string | null; inputId?: string };
 type Connection = { url: string; tokens: ClientToken[]; enabled?: boolean };
 const endpoint = "/api/mcp-connection";
+const providerInfo = {
+  managed: "Наш ретранслятор / meshd: при сквозном TLS ключ хранится у вас, ретранслятор не читает запросы. Настройку TLS на ретрансляторе пастух не проверяет.",
+  frp: "Свой FRP: при сквозном TLS на вашем узле FRP видит только шифротекст. Проверьте, что на реле нет завершения TLS и запасного HTTP-маршрута.",
+  cloudflare: "Cloudflare завершает HTTPS у себя и может читать запросы и ответы MCP.",
+  ngrok: "ngrok завершает HTTPS у себя и может читать запросы и ответы MCP.",
+  existing: "Кто может читать запросы, зависит от того, где завершается HTTPS для вашего адреса.",
+} as const;
+type PublicAddress = { url: string; provider: keyof typeof providerInfo };
 const errorText = (code: unknown) => ({
   owner_required: "Для управления токенами войдите как владелец BezHarness.",
   managed_mcp_url_unavailable: "Публичный адрес MCP этого узла не настроен.",
@@ -17,12 +25,24 @@ const errorText = (code: unknown) => ({
 export type ConnectionRead =
   | { kind: "connection"; connection: Connection }
   | { kind: "edge" }
+  | { kind: "public"; address: PublicAddress }
   | { kind: "error"; message: string };
 
 /** What a read of the endpoint means. OAuth handled by the edge proxy is the
  * normal setup on the public address, not a failure: tokens are not issued here. */
 export function connectionRead(ok: boolean, body: unknown): ConnectionRead {
-  if (ok) return { kind: "connection", connection: body as Connection };
+  if (ok) {
+    const result = body as ({ mode?: unknown } & Partial<PublicAddress>) | null;
+    if (result?.mode === "public_oauth") {
+      const { url, provider } = result;
+      if (typeof url === "string" && url.startsWith("https://") &&
+          provider && Object.prototype.hasOwnProperty.call(providerInfo, provider)) {
+        return { kind: "public", address: { url, provider } };
+      }
+      return { kind: "error", message: errorText("managed_mcp_url_unavailable") };
+    }
+    return { kind: "connection", connection: body as Connection };
+  }
   const code = (body as { error?: unknown } | null)?.error;
   if (code === "mcp_oauth_managed_at_edge") return { kind: "edge" };
   return { kind: "error", message: errorText(code) };
@@ -38,6 +58,7 @@ export function McpConnectionSection(): React.ReactElement {
   const [notice, setNotice] = React.useState("");
   const [unknownIssue, setUnknownIssue] = React.useState(false);
   const [edge, setEdge] = React.useState(false);
+  const [publicAddress, setPublicAddress] = React.useState<PublicAddress>();
   const pending = React.useRef(false);
 
   const read = React.useCallback(async (signal?: AbortSignal) => {
@@ -46,7 +67,8 @@ export function McpConnectionSection(): React.ReactElement {
     const outcome = connectionRead(response.ok, body);
     if (outcome.kind === "error") throw new Error(outcome.message);
     setEdge(outcome.kind === "edge");
-    if (outcome.kind === "connection") setConnection(outcome.connection);
+    setConnection(outcome.kind === "connection" ? outcome.connection : undefined);
+    setPublicAddress(outcome.kind === "public" ? outcome.address : undefined);
   }, []);
   React.useEffect(() => {
     const controller = new AbortController();
@@ -98,9 +120,14 @@ export function McpConnectionSection(): React.ReactElement {
   };
   const config = issued && connection ? JSON.stringify({ mcpServers: { "agent-herder": { url: connection.url, headers: { Authorization: `Bearer ${issued.token}` } } } }, null, 2) : "";
 
-  const address = edge ? `${window.location.origin}/mcp` : connection?.url;
+  const address = publicAddress?.url ?? (edge ? `${window.location.origin}/mcp` : connection?.url);
+  const usesOAuth = edge || publicAddress;
   return <section className="card" aria-label="Подключение MCP">
-    <p>Вставьте адрес в настройки MCP вашего агента. {edge ? 'Агент откроет страницу входа владельца.' : 'Токен даёт права владельца на просмотр чатов и управление ими.'}</p>
+    <p>Вставьте адрес в настройки MCP вашего агента. {usesOAuth ? 'Агент откроет страницу входа владельца.' : 'Токен даёт права владельца на просмотр чатов и управление ими.'}</p>
+    {publicAddress && <>
+      <p>{providerInfo[publicAddress.provider]}</p>
+      <p>Адрес задан при запуске. Чтобы проверить, что он доступен извне, подключите его в MCP-клиенте.</p>
+    </>}
     {address && <div className="row-top">
       <label className="field"><span>Адрес MCP</span><input aria-label="Адрес MCP" readOnly value={address} /></label>
       <button className="btn" type="button" onClick={() => void copy(address, "Адрес MCP скопирован.")}>Скопировать адрес</button>
@@ -131,7 +158,7 @@ export function McpConnectionSection(): React.ReactElement {
     </>}
     {notice && <p role="status">{notice}</p>}
     {error && <p className="autopilot-error" role="alert">{error}</p>}
-    {!edge && <div className="herder-settings-actions"><button type="button" className="herder-settings-button" disabled={busy} onClick={async () => {
+    {!usesOAuth && <div className="herder-settings-actions"><button type="button" className="herder-settings-button" disabled={busy} onClick={async () => {
       if (pending.current) return;
       pending.current = true; setBusy(true); setError("");
       try { await read(); } catch (reason) { setError((reason as Error).message); }

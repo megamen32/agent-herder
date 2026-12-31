@@ -29,6 +29,8 @@ mod owner_list;
 mod preflight;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod production;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod public_ingress;
 use herder_http::fleet_api;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::mcp::catalog_watch::Closing;
@@ -150,6 +152,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     let (mut config, mut web, mut insecure) = (None, None, false);
     let mut profile_list = None;
     let mut public_origin = None;
+    let mut ingress_setting = None;
     let mut issue_token = None;
     while let Some(flag) = args.next() {
         if flag == "--insecure-no-auth" {
@@ -168,6 +171,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             "--auth-config" => config = Some(value),
             "--web-root" => web = Some(PathBuf::from(value)),
             "--public-origin" => public_origin = Some(value),
+            "--mcp-ingress" => {
+                if ingress_setting.replace(value).is_some() {
+                    return Err("--mcp-ingress given twice".into());
+                }
+            }
             "--issue-oauth-token" => issue_token = Some(PathBuf::from(value)),
             _ => return Err("unknown option".into()),
         }
@@ -233,6 +241,13 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             resource: format!("{origin}/mcp"),
         };
     }
+    let ingress = match ingress_setting {
+        Some(setting) if issue_token.is_none() => {
+            Some(public_ingress::Ingress::bind(&setting, address, &origin, &cfg).await?)
+        }
+        Some(_) => return Err("--mcp-ingress cannot be combined with --issue-oauth-token".into()),
+        None => None,
+    };
     let profiles = profile_paths
         .iter()
         .map(|path| local_owner::scoped_profile::open_http_owner(path))
@@ -274,7 +289,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             let handler = live.clone();
             return serve_http(
                 listener, address, origin, web, cfg, insecure, owner, Some(live),
-                move || handler.primary(), server, Arc::new(Vec::new), ownership, oauth,
+                move || handler.primary(), server, Arc::new(Vec::new), ownership, oauth, ingress,
             ).await;
         }
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
@@ -297,6 +312,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             no_readers,
             ownership,
             oauth.clone(),
+            ingress,
         )
         .await;
     }
@@ -323,6 +339,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         readers,
         ownership,
         oauth,
+        ingress,
     )
     .await
 }
@@ -379,6 +396,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     readers: preflight::Readers,
     ownership: &mut production::Ownership,
     oauth: Arc<oauth::OAuthService>,
+    ingress: Option<public_ingress::Ingress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
     let workflow_sso = matches!(auth_mode, "oauth" | "none").then(|| oauth.clone());
@@ -388,8 +406,11 @@ async fn serve_http<S: ServerHandler + 'static>(
         .ok_or("invalid origin")?
         .1
         .to_owned();
-    let middleware_host = host.clone();
-    let middleware_origin = origin.clone();
+    let (middleware_host, middleware_origin) = if ingress.is_some() {
+        (address.to_string(), format!("http://{address}"))
+    } else {
+        (host.clone(), origin.clone())
+    };
     let harness = owner.kind.clone();
     let node = owner.node.clone();
     let caller_node = node.clone();
@@ -451,6 +472,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             .with_allowed_hosts([host])
             .with_allowed_origins([origin.clone()]),
     );
+    let public_mcp = ingress.as_ref().map(|_| Router::new().route_service("/mcp", service.clone()));
     let mut routes = Router::new()
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
@@ -464,6 +486,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             harness,
             workflow_sso.clone(),
             fleet,
+            ingress.as_ref().map(|ingress| ingress.connection.clone()),
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,
@@ -586,6 +609,10 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     // Clients that watch the tool list keep a request open: it ends with the signal.
     let (close, closing) = tokio::sync::watch::channel(false);
+    let public = match (ingress, public_mcp) {
+        (Some(ingress), Some(mcp)) => Some(ingress.routes(mcp, oauth.clone(), Closing(closing.clone()))?),
+        _ => None,
+    };
     let app = protected
         .merge(oauth.routes())
         .merge(hooks::router(hooks::HookState {
@@ -622,8 +649,11 @@ async fn serve_http<S: ServerHandler + 'static>(
         herder_http::telegram_mirror::spawn(wake_owners.clone());
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
+    if let Some((listener, _)) = &public {
+        herder::qlog!("herder-http: MCP ingress at {}", listener.local_addr()?);
+    }
     herder::qlog!("herder-http: listening on {address}");
-    let result = drain.serve(listener, app, shutdown, production::dismiss_runners).await;
+    let result = drain.serve((listener, app), public, shutdown, production::dismiss_runners).await;
     ownership.drain = drain;
     result?;
     Ok(())

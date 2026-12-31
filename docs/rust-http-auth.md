@@ -56,6 +56,9 @@ The public RFC 9728 document is available at `/.well-known/oauth-protected-resou
 
 ## nginx
 
+For a dedicated loopback listener that publishes only MCP and its OAuth endpoints,
+see [using your own public MCP address](public-mcp-address.md).
+
 Terminate TLS on nginx. Set `--public-origin https://herder.example.org` and preserve that host on the upstream. BezHarness checks the configured Host and any browser Origin. Keep access tokens and cookies out of access logs. Serve static files only from a dedicated trusted build output directory.
 
 Forward-auth example inside the TLS server block. Configure the SSO subrequest URL and response header to match your IdP's actual contract. nginx overwrites the client-supplied identity. The SSO must return 2xx only for a verified session and return 401/403 on denial.
