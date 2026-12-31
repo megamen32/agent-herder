@@ -1,12 +1,18 @@
 import * as React from "react";
 import type { RequestDisk } from "./browse.js";
+import type { Marks } from "./review.js";
 import { MACHINES, type Machine } from "./model.js";
 
 type Scope = { host: Machine; path: string };
 type ScopeStatus = "complete" | "partial" | "unavailable";
+type CopyGroup = {
+  bytes_per_file: number;
+  can_plan?: boolean;
+  members: { host: Machine; paths: string[] }[];
+};
 export type CopyReport = {
   scopes: (Scope & { status: ScopeStatus })[];
-  groups: { bytes_per_file: number; members: { host: Machine; paths: string[] }[] }[];
+  groups: CopyGroup[];
 };
 
 const statusLabel: Record<ScopeStatus, string> = {
@@ -25,8 +31,31 @@ export function copyPaths(report: CopyReport | undefined, host: Machine) {
     .filter(member => member.host === host).flatMap(member => member.paths)));
 }
 
-export function DiskCopies({ host, path, request, onReport }: {
-  host: Machine; path: string; request: RequestDisk; onReport: (report: CopyReport | undefined) => void;
+function MarkCopies({ members, marks }: { members: CopyGroup["members"]; marks: Marks }) {
+  const paths = members.flatMap(member => member.paths);
+  const keeperId = React.useId();
+  const [keep, setKeep] = React.useState("");
+  const plan = { keep, remove: paths.filter(path => path !== keep) };
+  const problem = keep ? marks.copyProblem(plan) : undefined;
+  const alreadyMarked = keep && paths.every(marks.reserved);
+  return <div className="disk-copy-form">
+    <div className="field disk-picker">
+      <label htmlFor={keeperId}>Какой файл оставить</label>
+      <select id={keeperId} value={keep} disabled={marks.locked || !!alreadyMarked} onChange={event => setKeep(event.target.value)}>
+        <option value="">Выберите файл</option>
+        {paths.map(path => <option value={path} key={path}>{path}</option>)}
+      </select>
+    </div>
+    <button className="btn" type="button" disabled={marks.locked || !keep || !!problem}
+      onClick={() => marks.markCopies(plan)}>Отметить копии к удалению</button>
+    {alreadyMarked ? <p className="hint" role="status">Отмечено. Файлы не изменились.</p>
+      : problem && <p className="hint" role="status">{problem}</p>}
+  </div>;
+}
+
+export function DiskCopies({ host, path, request, marks, onReport }: {
+  host: Machine; path: string; request: RequestDisk; marks: Marks;
+  onReport: (report: CopyReport | undefined) => void;
 }) {
   const [comparisonHost, setComparisonHost] = React.useState(host);
   const [comparisonPath, setComparisonPath] = React.useState("");
@@ -102,7 +131,7 @@ export function DiskCopies({ host, path, request, onReport }: {
         <p className="hint">Освобождаемое место не подтверждено.</p>
         <p className="hint">На другом диске или машине может быть резервная копия.
           Сначала проверьте, где рабочая версия: выборка не показывает, какой файл сейчас используется или новее.</p>
-        <ul className="rows" aria-label="Группы равных файлов">{report.groups.map(({ bytes_per_file, members }) =>
+        <ul className="rows" aria-label="Группы равных файлов">{report.groups.map(({ bytes_per_file, can_plan, members }) =>
           <li key={JSON.stringify(members)} className="disk-candidate-path">
             <strong>Файлов: {members.length} · {bytes_per_file.toLocaleString("ru-RU")} байт каждый</strong>
             <ul className="disk-copy-members">{members.map(({ host, paths }) =>
@@ -111,6 +140,9 @@ export function DiskCopies({ host, path, request, onReport }: {
                 {paths.map(path => <div className="row-sub" key={path}>{path}</div>)}
                 {paths.length > 1 && <span className="hint">Жёсткие ссылки на один файл</span>}
               </li>)}</ul>
+            {can_plan && members.every(member => member.host === host && member.paths.length === 1)
+              ? <MarkCopies members={members} marks={marks} />
+              : <p className="hint">Группа только для сравнения: один диск и отсутствие жёстких ссылок не подтверждены.</p>}
           </li>)}
         </ul>
       </> : <p className="hint">{report.scopes.every(scope => scope.status === "unavailable")

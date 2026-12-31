@@ -1,13 +1,13 @@
 //! Bounded, opt-in content comparison delegated to GrepMesh, never a cleanup estimate.
-use super::{Error, MAC, SERVER, Source, error, local_path, snapshot::within_root};
+use super::{error, local_path, snapshot::within_root, Error, Source, MAC, SERVER};
 use axum::{
-    Json,
     extract::State,
-    http::{StatusCode, header},
+    http::{header, StatusCode},
     response::IntoResponse,
+    Json,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const PATH: &str = "/api/disks/copies";
@@ -31,6 +31,7 @@ struct File {
     size: u64,
     sha256: String,
     physical_file_id: Option<String>,
+    hard_link_count: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -68,11 +69,20 @@ struct CheckedScope {
 struct Member {
     host: String,
     paths: Vec<String>,
+    #[serde(skip)]
+    plan_device: Option<u64>,
+}
+
+#[derive(Default)]
+struct Observation {
+    aliases: BTreeSet<String>,
+    link_counts: BTreeSet<Option<u64>>,
 }
 
 #[derive(Serialize)]
 struct Group {
     bytes_per_file: u64,
+    can_plan: bool,
     members: Vec<Member>,
 }
 
@@ -140,10 +150,29 @@ fn checked_sample(scope: &Scope, sample: Option<Sample>) -> (Status, Vec<File>) 
     )
 }
 
+fn plan_device(id: &str, observed: &Observation) -> Option<u64> {
+    if observed.aliases.len() != 1 || observed.link_counts != BTreeSet::from([Some(1)]) {
+        return None;
+    }
+    // GrepMesh reports Unix metadata as dev:ino. Unknown identities stay read-only.
+    let (device, inode) = id.split_once(':')?;
+    inode.parse::<u64>().ok()?;
+    device.parse().ok()
+}
+
+fn can_plan(members: &[Member]) -> bool {
+    members.first().is_some_and(|first| {
+        first.plan_device.is_some()
+            && members
+                .iter()
+                .all(|member| member.host == first.host && member.plan_device == first.plan_device)
+    })
+}
+
 fn report(samples: Vec<(Scope, Option<Sample>)>) -> Report {
     // On overlapping scopes the same pathname or inode may be reported twice.
     // Merge aliases, but discard identities that changed between observations.
-    let mut identities = BTreeMap::<_, BTreeMap<_, BTreeSet<_>>>::new();
+    let mut identities = BTreeMap::<_, BTreeMap<_, Observation>>::new();
     let mut paths = BTreeMap::<_, BTreeSet<_>>::new();
     let mut scopes = Vec::new();
     for (scope, sample) in samples {
@@ -154,33 +183,37 @@ fn report(samples: Vec<(Scope, Option<Sample>)>) -> Report {
                 .entry((id.0.clone(), file.path.clone()))
                 .or_default()
                 .insert(id.1.clone());
-            identities
+            let observed = identities
                 .entry(id)
                 .or_default()
                 .entry((file.size, file.sha256))
-                .or_default()
-                .insert(file.path);
+                .or_default();
+            observed.aliases.insert(file.path);
+            observed.link_counts.insert(file.hard_link_count);
         }
         scopes.push(CheckedScope { scope, status });
     }
     let mut by_content = BTreeMap::<_, Vec<Member>>::new();
     let mut changed = false;
-    for ((host, _), observations) in identities {
+    for ((host, id), observations) in identities {
         if observations.len() != 1 {
             changed = true;
             continue;
         }
-        if let Some((content, aliases)) = observations.into_iter().next() {
-            if aliases
+        if let Some((content, observed)) = observations.into_iter().next() {
+            if observed
+                .aliases
                 .iter()
                 .any(|path| paths[&(host.clone(), path.clone())].len() != 1)
             {
                 changed = true;
                 continue;
             }
+            let plan_device = plan_device(&id, &observed);
             by_content.entry(content).or_default().push(Member {
                 host,
-                paths: aliases.into_iter().collect(),
+                paths: observed.aliases.into_iter().collect(),
+                plan_device,
             });
         }
     }
@@ -197,6 +230,7 @@ fn report(samples: Vec<(Scope, Option<Sample>)>) -> Report {
         .filter(|(_, members)| members.len() >= 2)
         .map(|((bytes_per_file, _), members)| Group {
             bytes_per_file,
+            can_plan: can_plan(&members),
             members,
         })
         .collect();

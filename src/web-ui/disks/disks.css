@@ -87,3 +87,6 @@ button.disk-block { cursor: pointer; }
 .disk-picker.disk-decision-picker { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .disk-review > .btn.main, .disk-review-history { margin-top: var(--space-2); }
 .disk-review-history summary { cursor: pointer; min-height: 44px; align-content: center; }
+.disk-copy-members + .disk-copy-form { margin-top: var(--space-2); }
+.disk-copy-form .disk-picker, .disk-copy-form select { min-width: 0; max-width: 100%; }
+.disk-copy-undo { flex-wrap: wrap; margin-block: var(--space-2); }

@@ -1,3 +1,4 @@
+import { addCopyPlan, blockedByCopies, copyPlanProblem, emptyDraft, reservedByCopies, undoCopyPlan } from "../src/web-ui/disks/copy-plan.js";
 import { applyReceipt, matchesReceipt, maxDecisions, updateDraft, type Batch } from "../src/web-ui/disks/review-model.js";
 import { expect, test } from "vitest";
 import {
@@ -103,4 +104,33 @@ test("uses a matching batch receipt and suppresses only kept proposals on that m
   expect(review.proposals.map(proposal => proposal.host + proposal.path)).toEqual(["server-100/work/b", "mac-mini/work/a"]);
   expect(review.batches).toEqual([batch]);
   expect(review.receipt).toEqual(batch);
+});
+
+test("plans duplicate decisions atomically and protects the kept file through parent paths", () => {
+  const unrelated = [{ path: "/workspace-other", action: "move" as const }];
+  const draft = { decisions: unrelated, copyPlans: [] };
+  const plan = { keep: "/workspace/a", remove: ["/workspace/b"] };
+  const next = addCopyPlan(draft, plan);
+  expect(next.decisions).toEqual([...unrelated,
+    { path: "/workspace/a", action: "keep" }, { path: "/workspace/b", action: "remove" }]);
+  expect(reservedByCopies(next, "/workspace/a")).toBe(true);
+  expect(blockedByCopies(next, "/workspace/a")).toBe(true);
+  expect(blockedByCopies(next, "/workspace", "remove")).toBe(true);
+  expect(blockedByCopies(next, "/workspace", "move")).toBe(true);
+  expect(blockedByCopies(next, "/workspace", "keep")).toBe(false);
+  expect(blockedByCopies(next, "/workspace-other", "remove")).toBe(false);
+  expect(addCopyPlan(next, plan)).toBe(next);
+  expect(undoCopyPlan(next, "/missing")).toBe(next);
+  expect(undoCopyPlan(next, plan.keep)).toEqual(draft);
+});
+
+test("rejects a duplicate plan with no survivor, a conflict, or too many marks", () => {
+  const plan = { keep: "/workspace/a", remove: ["/elsewhere/b"] };
+  const draft = { decisions: [{ path: "/workspace", action: "remove" as const }], copyPlans: [] };
+  expect(copyPlanProblem(emptyDraft, { ...plan, remove: [plan.keep] })).toMatch(/Выберите/);
+  expect(copyPlanProblem(emptyDraft, { ...plan, remove: [] })).toMatch(/Выберите/);
+  expect(copyPlanProblem(draft, plan)).toMatch(/Сначала отмените/);
+  expect(addCopyPlan(draft, plan)).toBe(draft);
+  expect(copyPlanProblem({ copyPlans: [], decisions: Array.from({ length: maxDecisions - 1 },
+    (_, i) => ({ path: "/unrelated/" + i, action: "keep" })) }, plan)).toMatch(/не поместится/);
 });

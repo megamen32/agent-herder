@@ -1,5 +1,5 @@
 use super::*;
-use axum::{Router, routing::post};
+use axum::{routing::post, Router};
 
 fn scope(host: &str, path: &str) -> Scope {
     Scope {
@@ -9,7 +9,7 @@ fn scope(host: &str, path: &str) -> Scope {
 }
 
 fn file(host: &str, path: &str, id: &str, digit: &str) -> Value {
-    json!({"host_id":host,"path":path,"size":128,"sha256":digit.repeat(64),"physical_file_id":id})
+    json!({"host_id":host,"path":path,"size":128,"sha256":digit.repeat(64),"physical_file_id":id,"hard_link_count":1})
 }
 
 fn sample(host: &str, files: Vec<Value>) -> Value {
@@ -60,7 +60,7 @@ fn same_host_aliases_are_one_file_and_different_hosts_are_distinct() {
     assert_eq!(data["scopes"][0]["status"], "partial");
     assert_eq!(
         data["groups"],
-        json!([{"bytes_per_file":128,"members":[
+        json!([{"bytes_per_file":128,"can_plan":false,"members":[
             {"host":"mac-mini","paths":["/a/backup"]},
             {"host":"server-100","paths":["/a/original","/a/sub/link"]}
         ]}])
@@ -99,6 +99,24 @@ fn repeated_or_changed_inodes_never_create_copies() {
     assert_eq!(data["groups"], json!([]));
     assert_eq!(data["scopes"][0]["status"], "partial");
     assert_eq!(data["scopes"][1]["status"], "partial");
+}
+
+#[test]
+fn bulk_plan_requires_single_links_and_one_known_filesystem() {
+    let a = file(SERVER, "/a/1", "1:2", "b");
+    let can_plan_with = |b: Value| {
+        let sample = serde_json::from_value(sample(SERVER, vec![a.clone(), b])).unwrap();
+        let data = serde_json::to_value(report(vec![(scope(SERVER, "/a"), Some(sample))])).unwrap();
+        data["groups"][0]["can_plan"].as_bool().unwrap()
+    };
+    assert!(can_plan_with(file(SERVER, "/a/2", "1:3", "b")));
+    assert!(!can_plan_with(file(SERVER, "/a/2", "2:3", "b")));
+    assert!(!can_plan_with(file(SERVER, "/a/2", "opaque", "b")));
+    let mut b = file(SERVER, "/a/2", "1:3", "b");
+    b["hard_link_count"] = json!(2); // The other name may be outside the scan.
+    assert!(!can_plan_with(b.clone()));
+    b["hard_link_count"] = Value::Null;
+    assert!(!can_plan_with(b));
 }
 
 #[tokio::test]
@@ -146,6 +164,7 @@ async fn api_compares_explicit_folders_and_keeps_good_results_when_peer_is_unava
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let report: Value = response.json().await.unwrap();
     assert_eq!(report["scopes"][1]["status"], "unavailable");
+    assert_eq!(report["groups"][0]["can_plan"], true);
     assert_eq!(
         report["groups"][0]["members"][1]["paths"],
         json!(["/fixture/b"])

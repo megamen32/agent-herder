@@ -20,7 +20,7 @@ const folders = {
   ], other_gib: 8 / 1024 },
 };
 
-test('disks: real navigation, list and map, and an unavailable host', async () => {
+test('disks: navigation, safe copy marks, and receipt recovery', async () => {
   const cacheDir = await mkdtemp(path.join(tmpdir(), 'disk-page-browser-'));
   let browser, server;
   try {
@@ -56,7 +56,9 @@ test('disks: real navigation, list and map, and an unavailable host', async () =
               assert.equal(batch.host, 'server-100');
               assert.match(batch.id, /^[0-9a-f-]{36}$/);
               assert.deepEqual(batch.decisions, [
-                { path: '/target', action: 'keep' }, { path: '/workspace', action: 'move' },
+                { path: '/workspace/film.mov', action: 'keep' },
+                { path: '/workspace/photos/film.mov', action: 'remove' },
+                { path: '/target', action: 'keep' }, { path: '/worktrees', action: 'move' },
                 { path: '/backup.tar', action: 'remove' },
               ]);
               // Commit succeeded but the browser got no receipt from the write.
@@ -77,10 +79,13 @@ test('disks: real navigation, list and map, and an unavailable host', async () =
             comparisons.push(scopes);
             return route.fulfill({ json: {
               scopes: scopes.map(scope => ({ ...scope, status: scope.host === 'mac-mini' ? 'unavailable' : 'complete' })),
-              groups: [{ bytes_per_file: 32 * 2 ** 20, members: [
+              groups: [{ bytes_per_file: 32 * 2 ** 20, can_plan: true, members: [
                 { host: 'server-100', paths: ['/workspace/film.mov'] },
                 { host: 'server-100', paths: ['/workspace/photos/film.mov'] },
-              ] }],
+              ] }, { bytes_per_file: 32 * 2 ** 20, can_plan: false, members: [
+                { host: 'server-100', paths: ['/workspace/camera.mov'] },
+                { host: 'server-100', paths: ['/workspace/photos/camera.mov'] },
+              ] }].slice(0, scopes.length === 2 ? 1 : 2),
             } });
           }
           if (url.pathname !== '/api/disks') return route.fulfill({ status: 404, json: { error: 'not_in_fixture' } });
@@ -135,7 +140,7 @@ test('disks: real navigation, list and map, and an unavailable host', async () =
         await copies.getByLabel('Машина для сравнения').selectOption('mac-mini');
         await copies.getByLabel('Папка для сравнения').fill('/Users/test/Movies');
         await copies.getByRole('button', { name: 'Найти копии' }).click();
-        await copies.getByText('/workspace/photos/film.mov', { exact: true }).waitFor();
+        await copies.locator('.disk-copy-members').getByText('/workspace/photos/film.mov', { exact: true }).waitFor();
         await copies.getByText('Недоступно', { exact: true }).waitFor();
         await copies.getByText('Освобождаемое место не подтверждено.').waitFor();
         await list.getByRole('button', { name: /film.mov.*Копия/ }).waitFor();
@@ -143,16 +148,43 @@ test('disks: real navigation, list and map, and an unavailable host', async () =
         assert.deepEqual(comparisons, [[
           { host: 'server-100', path: '/workspace' }, { host: 'mac-mini', path: '/Users/test/Movies' },
         ]]);
+        // Find local copies and choose the working file explicitly.
+        await copies.getByLabel('Папка для сравнения').fill('');
+        await copies.getByRole('button', { name: 'Найти копии' }).click();
+        await copies.getByText('/workspace/photos/camera.mov', { exact: true }).waitFor();
+        const markCopies = copies.getByRole('button', { name: 'Отметить копии к удалению' });
+        assert.equal(await markCopies.count(), 1, 'a possible backup does not get the bulk action');
+        assert.equal(await markCopies.isDisabled(), true, 'the owner must choose which copy to keep');
+        await copies.getByLabel('Какой файл оставить').selectOption('/workspace/film.mov');
+        await markCopies.click();
+        const copyDecisions = page.getByRole('region', { name: 'Решения по очистке' });
+        await copyDecisions.getByText('Отмечено: 2').waitFor();
+        const keepCopy = copyDecisions.getByLabel('Решение для film.mov').nth(0);
+        const removeCopy = copyDecisions.getByLabel('Решение для film.mov').nth(1);
+        assert.equal(await keepCopy.inputValue(), 'keep');
+        assert.equal(await keepCopy.isDisabled(), true);
+        assert.equal(await removeCopy.inputValue(), 'remove');
+        assert.deepEqual(writes, [], 'marking copies never writes');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        await list.getByRole('button', { name: /photos/ }).press('ArrowLeft');
+        await row.waitFor();
+        await row.click();
+        assert.equal(await page.getByLabel('Решение для workspace', { exact: true })
+          .locator('option[value="remove"]').isDisabled(), true, 'a parent cannot remove the kept file');
+        await copyDecisions.getByRole('button', { name: 'Отменить отметки копий' }).click();
+        await copyDecisions.getByText('Выберите файл или папку', { exact: false }).waitFor();
+        assert.equal(await page.getByLabel('Решение для workspace', { exact: true })
+          .locator('option[value="remove"]').isDisabled(), false);
+        await row.press('ArrowRight');
+        await list.getByRole('button', { name: /photos/ }).waitFor();
+        await copies.getByRole('button', { name: 'Найти копии' }).click();
+        await copies.getByLabel('Какой файл оставить').selectOption('/workspace/film.mov');
+        await markCopies.click();
         if (process.env.DISK_PICTURES) {
-          await copies.evaluate(element => element.scrollIntoView({ block: 'center' }));
+          await markCopies.evaluate(element => element.scrollIntoView({ block: 'center' }));
           await page.screenshot({ path: path.join(process.env.DISK_PICTURES, `${width}-copies-${theme}.png`) });
         }
         await list.getByRole('button', { name: /photos/ }).press('ArrowLeft');
-        await row.waitFor();
-        await page.getByLabel('Машина').selectOption('mac-mini');
-        await page.getByText('Снимок этой машины пока недоступен.').waitFor();
-        assert.equal(await list.count(), 0);
-        await page.getByLabel('Машина').selectOption('server-100');
         await row.waitFor();
         assert.ok(requests.some(r => r[2] === '/workspace'));
         assert.ok(requests.every(r => r[0] === 'GET'));
@@ -160,12 +192,12 @@ test('disks: real navigation, list and map, and an unavailable host', async () =
         await review.getByText(proposal.reason).waitFor();
         await review.getByText(proposal.advice).waitFor();
         await review.getByLabel('Решение для target').selectOption('keep');
-        await map.getByRole('button', { name: /workspace/ }).click();
-        await page.getByLabel('Решение для workspace', { exact: true }).selectOption('move');
+        await list.getByRole('button', { name: /worktrees/ }).click();
+        await page.getByLabel('Решение для worktrees', { exact: true }).selectOption('move');
         await list.getByRole('button', { name: /backup.tar/ }).click();
         await page.getByLabel('Решение для backup.tar', { exact: true }).selectOption('remove');
         const decisions = page.getByRole('region', { name: 'Решения по очистке' });
-        await decisions.getByText('Отмечено: 3').waitFor();
+        await decisions.getByText('Отмечено: 5').waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
         await decisions.getByText('Освобождаемое место пока не подтверждено.').waitFor();
         assert.deepEqual(writes, [], 'selecting an action never writes');
@@ -182,8 +214,12 @@ test('disks: real navigation, list and map, and an unavailable host', async () =
         await review.getByText('Нет новых предложений.').waitFor();
         await decisions.getByText('Последние сохранённые решения').click();
         await decisions.getByText(/Перенести.*не выполнено/).waitFor();
-        await decisions.getByText(/Удалить.*не выполнено/).waitFor();
+        await decisions.getByText('/workspace/photos/film.mov — Удалить — не выполнено', { exact: true }).waitFor();
+        await decisions.getByText('/workspace/film.mov — Оставлено', { exact: true }).waitFor();
         assert.equal(await review.getByText(proposal.reason).count(), 0);
+        await page.getByLabel('Машина').selectOption('mac-mini');
+        await page.getByText('Снимок этой машины пока недоступен.').waitFor();
+        assert.equal(await list.count(), 0);
         await page.close();
       }
     }

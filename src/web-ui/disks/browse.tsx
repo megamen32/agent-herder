@@ -167,6 +167,6 @@ export function DiskBrowser({ host, measured, groups, request, marks }: {
         if (matchMedia("(min-width: 801px)").matches) buttons.current.get(next)?.scrollIntoView({ block: "nearest" });
       }} />
     </div>}
-    {folder && <DiskCopies key={folder.path} host={host} path={folder.path} request={request} onReport={setCopyReport} />}
+    {folder && <DiskCopies key={folder.path} host={host} path={folder.path} request={request} marks={marks} onReport={setCopyReport} />}
   </>;
 }

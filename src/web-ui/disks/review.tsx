@@ -6,6 +6,10 @@ import {
   matchesReceipt, maxDecisions, updateDraft,
 } from "./review-model.js";
 
+import {
+  addCopyPlan, blockedByCopies, copyPlanProblem, emptyDraft, reservedByCopies, undoCopyPlan, type CopyPlan,
+} from "./copy-plan.js";
+
 const endpoint = "/api/disks/review";
 const requestTimeout = () => AbortSignal.timeout(10_000);
 
@@ -13,22 +17,31 @@ export type Marks = {
   draft: Decision[];
   locked: boolean;
   mark: (path: string, action?: Action) => void;
+  reserved: (path: string) => boolean;
+  blocks: (path: string, action: Action) => boolean;
+  copyProblem: (plan: CopyPlan) => string | undefined;
+  markCopies: (plan: CopyPlan) => void;
 };
 
 export function DecisionPicker({ path, marks }: { path: string; marks: Marks }) {
   const id = React.useId();
   const action = marks.draft.find(decision => decision.path === path)?.action;
+  const reserved = marks.reserved(path);
+  const blocked = marks.blocks(path, "remove");
+  const hint = reserved ? "Отметка из группы копий." : blocked ? "В папке есть отмеченные копии." : undefined;
   return <div className="field disk-picker disk-decision-picker">
     <label htmlFor={id}>Решение для {nameOf(path)}</label>
-    <select id={id} value={action ?? ""} disabled={marks.locked || (!action && marks.draft.length >= maxDecisions)}
+    <select id={id} value={action ?? ""} aria-describedby={hint ? id + "-hint" : undefined}
+      disabled={marks.locked || reserved || (!action && marks.draft.length >= maxDecisions)}
       onChange={event => {
         const value = event.target.value;
         if (!value) marks.mark(path);
         else if (value === "keep" || value === "remove" || value === "move") marks.mark(path, value);
       }}>
       <option value="">Не отмечено</option>
-      {Object.entries(decisionLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      {Object.entries(decisionLabels).map(([key, label]) => <option key={key} value={key} disabled={marks.blocks(path, key as Action)}>{label}</option>)}
     </select>
+    {hint && <span className="hint" id={id + "-hint"}>{hint}</span>}
   </div>;
 }
 
@@ -36,7 +49,8 @@ export function DiskReview({ host, request, browse }: {
   host: Machine; request: RequestDisk; browse: (marks: Marks) => React.ReactNode;
 }) {
   const [review, setReview] = React.useState<Review>();
-  const [draft, setDraft] = React.useState<Decision[]>([]);
+  const [selection, setSelection] = React.useState(emptyDraft);
+  const draft = selection.decisions;
   const [loadError, setLoadError] = React.useState<string>();
   const [saveError, setSaveError] = React.useState<string>();
   const [message, setMessage] = React.useState<string>();
@@ -58,20 +72,29 @@ export function DiskReview({ host, request, browse }: {
     return () => controller.abort();
   }, [attempt, query, request]);
 
+  const locked = !review || pending || !!unverified;
+
+  function editDraft(edit: (current: typeof selection) => typeof selection) {
+    if (busy.current || locked) return;
+    lastBatch.current = null;
+    setMessage(undefined);
+    setSaveError(undefined);
+    setSelection(edit);
+  }
+
   const marks: Marks = {
-    draft, locked: !review || pending || !!unverified,
-    mark(path, action) {
-      if (busy.current || unverified) return;
-      lastBatch.current = null;
-      setMessage(undefined);
-      setSaveError(undefined);
-      setDraft(items => updateDraft(items, path, action));
-    },
+    draft, locked,
+    reserved: path => reservedByCopies(selection, path),
+    blocks: (path, action) => blockedByCopies(selection, path, action),
+    copyProblem: plan => copyPlanProblem(selection, plan),
+    markCopies: plan => editDraft(current => addCopyPlan(current, plan)),
+    mark: (path, action) => editDraft(current => blockedByCopies(current, path, action) ? current
+      : { ...current, decisions: updateDraft(current.decisions, path, action) }),
   };
 
   function confirmed(batch: Batch) {
     setReview(previous => previous && applyReceipt(previous, batch));
-    setDraft([]);
+    setSelection(emptyDraft);
     lastBatch.current = null;
     setUnverified(undefined);
     setSaveError(undefined);
@@ -155,6 +178,11 @@ export function DiskReview({ host, request, browse }: {
         <p className="hint">Отмечено: {draft.length}{draft.length === maxDecisions && " (предел на одно сохранение)"}</p>
         <p className="hint">{draft.every(decision => decision.action === "keep")
           ? "Место не освободится." : "Освобождаемое место пока не подтверждено."}</p>
+        {selection.copyPlans.map(plan => <div className="row-top disk-copy-undo" key={plan.keep}>
+          <span className="disk-candidate-path">Останется: {plan.keep}</span>
+          <button className="btn" type="button" disabled={locked}
+            onClick={() => editDraft(current => undoCopyPlan(current, plan.keep))}>Отменить отметки копий</button>
+        </div>)}
         <ul className="rows">
           {draft.map(({ path }) => <li key={path}>
             <div className="row-sub disk-candidate-path">{path}</div>
