@@ -138,3 +138,16 @@ test("equivalent reorderings of visible tasks and references yield the same grap
   assert.ok(map.stuck.some(i => i.key === "t/missing"));
   assert.ok(!JSON.stringify(shapeOf(tasks)).includes("unlisted/opaque"));
 });
+
+test("the callback listing adds only pending scoped edges to the global map", () => {
+  const edge = (waiter, target, queued, in_flight) => ({ waiter, target, queued, in_flight });
+  const graph = (session_ref, edges, scope = "authorized_child_instance") => ({ session_ref, callback_wait_graph: {scope, complete: true, edges} });
+  const rows = [
+    graph("child", [edge("parent","child",1,1),edge("parent","child",1,0),edge("done","child",0,0),edge("wrong","other",1,0)]),
+    graph("foreign-child", [edge("foreign-parent","foreign-child",1,0)], "foreign"),
+  ];
+  const map = page.waitMap(page.waitItems([], [], new Set(), now, rows), "");
+  assert.equal(map.waiting, 1);
+  assert.deepEqual(shape(map.few), [[["child",0,1],["parent",1,0]]]);
+  assert.equal(map.few[0].boxes.find(b => names(b) === "child").to.length, 1);
+});
