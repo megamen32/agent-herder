@@ -148,6 +148,7 @@ async fn the_last_allowed_attempt_is_not_failed_while_it_is_still_sending() {
         .jobs
         .update(&run.id, |job| job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["attempts"] = json!(5))
         .unwrap();
+    application.jobs.update(&run.id, |job| job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["create_error"] = json!("code: no room")).unwrap();
     let sending = format!("{}:0:agent.ask", run.id);
     application.inflight.lock().unwrap().insert(sending.clone(), run.id.clone());
     application.tick();
@@ -157,7 +158,7 @@ async fn the_last_allowed_attempt_is_not_failed_while_it_is_still_sending() {
     application.inflight.lock().unwrap().remove(&sending);
     let done = terminal_with_ticks(&application, &run.id).await;
     assert_eq!(done.state, JobState::Failed);
-    assert!(format!("{done:?}").contains("attempt limit reached"), "{done:?}");
+    assert!(format!("{done:?}").contains("attempt limit reached: code: no room"), "{done:?}");
     assert!(child.0.lock().unwrap().is_empty(), "no sixth attempt");
 }
 

@@ -123,6 +123,7 @@ async fn timed_out_owner_read_keeps_capacity_and_mutations_keep_their_outcome() 
         waiters: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
         create_preflights: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
         registry_reads: Arc::new(Semaphore::new(2)),
+        coordination_reads: Arc::new(Semaphore::new(2)),
         workflow_saves: Arc::new(Semaphore::new(1)),
         workflow_controls: Arc::new(Semaphore::new(4)),
         stop_holds: Arc::new(Semaphore::new(1)),
@@ -168,6 +169,7 @@ async fn workflow_control_bypasses_occupied_session_slots() {
     let admission = CreateAdmission {
         isolation: server.isolation.clone().unwrap(),
         node_slots: None,
+        read_slots: None,
         label: AdmissionLabel {
             owner: None,
             caller: None,
@@ -418,6 +420,29 @@ async fn mutation_deadline_keeps_node_slot_until_worker_finishes() {
     assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
 }
 
+/// Live 30.12: three searches of 270 s and a few other reads held every slot of
+/// the node, and each delivery of a letter was refused with `node_busy`.
+#[tokio::test]
+async fn slow_reads_leave_a_node_slot_for_a_write() {
+    let app: Arc<dyn ApplicationPort> = Arc::new(SlowApplication { calls: AtomicUsize::new(0) });
+    let (node, reads) = (Arc::new(tokio::sync::Semaphore::new(2)), Arc::new(tokio::sync::Semaphore::new(1)));
+    let owner = || {
+        let mut owner = NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+        owner.set_node_slots(node.clone());
+        owner.set_node_read_slots(reads.clone());
+        Arc::get_mut(owner.isolation.as_mut().unwrap()).unwrap().read_timeout = Duration::from_millis(30);
+        owner
+    };
+    let read = || catalog::dispatch("discover_projects", json!({})).unwrap();
+    let code = |result: CallToolResult| result.structured_content.unwrap()["code"].clone();
+    // Both reads outlive their callers; the second must not take the last slot.
+    owner().call_application(&app, read()).await.unwrap();
+    assert_eq!(code(owner().call_application(&app, read()).await.unwrap()), "node_busy");
+    let write = catalog::dispatch("session_stop", json!({"session_ref":"fixture","request_key":"fixture"})).unwrap();
+    let written = owner().call_application(&app, write).await.unwrap();
+    assert_eq!(written.structured_content.unwrap()["completed"], true);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn shared_node_wakes_waiting_owner_without_permit_livelock() {
     let server = NativeServer::with_application(
@@ -432,6 +457,7 @@ async fn shared_node_wakes_waiting_owner_without_permit_livelock() {
     let admission = CreateAdmission {
         isolation: server.isolation.unwrap(),
         node_slots: Some(node),
+        read_slots: None,
         label: AdmissionLabel {
             owner: None,
             caller: None,
@@ -464,4 +490,74 @@ async fn shared_node_wakes_waiting_owner_without_permit_livelock() {
         .unwrap()
         .unwrap();
     release.notify_waiters();
+}
+
+
+struct SlowCoordinationRead;
+impl ApplicationPort for SlowCoordinationRead {
+    fn call<'a>(
+        &'a self,
+        _: &'a ConnectionIdentity,
+        request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            match request {
+                catalog::Request::Coordination {
+                    name: "goal_list", ..
+                } => std::thread::sleep(Duration::from_secs(5)),
+                catalog::Request::Discover(catalog::Discover::Projects { .. }) => {
+                    std::thread::sleep(Duration::from_millis(200))
+                }
+                _ => {}
+            }
+            Some(CallToolResult::structured(json!({"completed":true})))
+        })
+    }
+}
+
+#[tokio::test]
+async fn adapter_read_cooldown_does_not_refuse_coordination_reads() {
+    let app: Arc<dyn ApplicationPort> = Arc::new(SlowCoordinationRead);
+    let mut server =
+        NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+    Arc::get_mut(server.isolation.as_mut().unwrap())
+        .unwrap()
+        .read_timeout = Duration::from_millis(20);
+
+    let timed_out = server
+        .call_application(
+            &app,
+            catalog::dispatch("discover_projects", json!({})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        timed_out.structured_content.unwrap()["code"],
+        "owner_read_timeout"
+    );
+    let still_cooling = server
+        .call_application(
+            &app,
+            catalog::dispatch("discover_projects", json!({})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        still_cooling.structured_content.unwrap()["code"],
+        "owner_read_cooling_down"
+    );
+
+    let started = std::time::Instant::now();
+    for request in [
+        catalog::dispatch("goal_list", json!({})).unwrap(),
+        catalog::dispatch("mailbox_read", json!({"topic":"fixture","limit":10})).unwrap(),
+    ] {
+        let result = server.call_application(&app, request).await.unwrap();
+        assert_ne!(
+            result.structured_content.as_ref().and_then(|value| value["code"].as_str()),
+            Some("owner_read_cooling_down")
+        );
+        assert_eq!(result.is_error, Some(false));
+    }
+    assert!(started.elapsed() >= Duration::from_secs(5));
 }

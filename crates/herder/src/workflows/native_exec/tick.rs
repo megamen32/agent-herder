@@ -1,6 +1,10 @@
 use super::*;
 
 pub(super) fn exec_descriptors(job: &super::super::JobRecord) -> Vec<PreparedExec> {
+    exec_dispatch(job).into_values().collect()
+}
+
+pub(super) fn exec_dispatch(job: &super::super::JobRecord) -> BTreeMap<String, PreparedExec> {
     (if job.state.terminal() {
         job.metadata.as_ref()
     } else {
@@ -14,8 +18,12 @@ pub(super) fn exec_descriptors(job: &super::super::JobRecord) -> Vec<PreparedExe
     })
     .and_then(Value::as_object)
     .into_iter()
-    .flat_map(|dispatch| dispatch.values())
-    .filter_map(|dispatch| serde_json::from_value(dispatch["nativeExec"].clone()).ok())
+    .flatten()
+    .filter_map(|(key, dispatch)| {
+        serde_json::from_value(dispatch["nativeExec"].clone())
+            .ok()
+            .map(|descriptor| (key.clone(), descriptor))
+    })
     .collect()
 }
 

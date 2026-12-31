@@ -45,6 +45,26 @@ pub(crate) enum LostSupervisorDecision {
     FinishObservationLost(LostSupervisorEvidence),
 }
 
+/// True when the supervisor and all recorded process identities are gone. A snapshot is bounded and can miss descendants: this is only a
+/// retry signal for explicitly repeatable commands, never a stop receipt.
+pub(crate) fn lost_recorded_processes_gone(
+    record: &ExecutionRecord,
+    worker_lock_held: bool,
+    observe: impl Fn(&ProcessIdentity) -> ProcessObservation,
+) -> bool {
+    matches!(record.request, ExecutionRequest::Start(_))
+        && record.state == ExecutionState::Unknown
+        && record.receipt.is_none()
+        && !worker_lock_held
+        && record.worker.is_some()
+        && record
+            .worker
+            .iter()
+            .chain(record.process.iter())
+            .chain(record.observed_members.iter())
+            .all(|identity| observe(identity) == ProcessObservation::Gone)
+}
+
 pub(crate) fn lost_supervisor_decision(facts: LostSupervisorFacts) -> LostSupervisorDecision {
     if facts.request == LostSupervisorRequest::RemoteStart
         || !matches!(
