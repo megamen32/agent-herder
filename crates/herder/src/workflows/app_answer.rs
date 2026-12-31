@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "worker_closure_warning.rs"]
+mod worker_closure_warning;
+
 fn empty_plain_answer(dispatch: &Value, text: &str) -> bool {
     !dispatch["schema"].is_object() && text.trim().is_empty()
 }
@@ -211,6 +214,7 @@ impl WorkflowApplication {
                     .unwrap_or(Value::String(completion.text.clone()))
             }
         };
+        let value = worker_closure_warning::annotate(dispatch, value);
         let _ = self.jobs.update(id, |job| {
             if !poll_matches(job, &call.key, dispatch) {
                 return;

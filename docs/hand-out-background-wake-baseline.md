@@ -43,13 +43,27 @@ python3 scripts/report-hand-out-background-wakes.py \
   assistant response to the exact prompt from the outstanding shell jobs;
   validate the outcome before performing cleanup. Do not change what
   ordinary interactive chats report as busy.
-- Installed OpenCode advertises a job list and per-job cancellation with a
-  quiet option (no cancellation notice). Quiet cancellation of a running job
-  is not enough on its own: a job that finishes between observation and
-  cancellation can already have queued or delivered its completion. The
-  adapter must not advertise settlement until it can fence this race at the
-  native boundary, without discarding real letters or touching persistent
-  deployments. Fall back with a named capability warning in the item.
+- The server-100 OpenCode v2.6.7 `/openapi.json` exposes per-job quiet
+  cancellation and cancellation of *undelivered* inbox items, but no combined
+  settlement operation. The [v2.6.7 implementation][cancel] explicitly skips
+  quiet cancellation once the job is settling; the HTTP handler returns no
+  content even in that case. Listing the inbox to remove the notification
+  leaves another race: its delivery can win before the delete. A session
+  interrupt is not scoped to the shell notification and can also interrupt a
+  real follow-up. The [v2.7.0 API][api] still only offers per-job cancellation.
+- Until a native operation supports this guarantee, Herder accepts the answer
+  as before and adds an OpenCode capability warning to the item's structured
+  `done` or `waits` result. It does not claim that cleanup happened or change
+  interactive busy detection. Neither `quiet` cancellation nor `interrupt`
+  is advertised as settlement.
+- The missing operation should bind the exact worker input and final reply.
+  Its native fence must serialize with background shell-result admission, so
+  an already queued result cannot start a model request after success, while
+  an already admitted real letter can run. It must leave persistent work and
+  real inbox items alone and acknowledge only after the covered jobs stop.
+  Repeating settlement for the same reply must read back the same result. Only
+  then should the adapter declare support in AHAP; no capability by inference
+  from OpenCode version or the presence of the job-cancel endpoint.
 - The previous draft reaped local FastAgent/Claude CLI descendants. It
   does not control OpenCode's session jobs and cannot distinguish an
   intentionally surviving local service from an incidental watcher. Do not
@@ -62,6 +76,9 @@ python3 scripts/report-hand-out-background-wakes.py \
   completion that is already queued when the answer is accepted. Send a
   real follow-up only to prove it is still admitted; a failed check must
   open a fresh worker, not reuse the completed chat.
+
+[cancel]: https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/job.ts#L680-L706
+[api]: https://github.com/anomalyco/opencode/blob/v2.7.0/packages/protocol/src/groups/job.ts
 
 ## After rollout
 
