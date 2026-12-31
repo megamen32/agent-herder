@@ -275,6 +275,23 @@ mod tests {
     }
 
     #[test]
+    fn only_finished_states_may_be_in_the_history() {
+        for (state, expected) in [
+            (None, true),
+            (Some("completed"), true),
+            (Some("failed"), true),
+            (Some("cancelled"), true),
+            (Some("queued"), false),
+            (Some("running"), false),
+            (Some("waiting"), false),
+            (Some("interrupted"), false),
+            (Some("nonsense"), false),
+        ] {
+            assert_eq!(may_be_archived(state), expected, "{state:?}");
+        }
+    }
+
+    #[test]
     fn only_old_finished_archivable_jobs_are_cold() {
         let now = 2 * KEEP_MS;
         for (state, updated, archivable, expected) in [
