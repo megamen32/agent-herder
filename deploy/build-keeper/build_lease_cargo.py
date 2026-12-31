@@ -21,13 +21,25 @@ OUTPUT_ENV = {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_D
               "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"}
 
 
-def selected(name, command, args, env, platform):
+def eligible(name, command, args, env, platform):
     """Only opt in for commands that do not promise reusable/persistent outputs."""
-    return (env.get("BUILD_LEASE_CARGO_SCRATCH") if
-            platform == "linux" and name == "cargo" and command in DISPOSABLE
+    return (platform == "linux" and name == "cargo" and command in DISPOSABLE
             and not OUTPUT_ENV.intersection(env)
-            and not any(arg.split("=", 1)[0] in OUTPUT_OPTIONS or arg.startswith("-Z") for arg in args)
-            else None)
+            and not any(arg.split("=", 1)[0] in OUTPUT_OPTIONS or arg.startswith("-Z") for arg in args))
+
+
+def configured_root(folder, env):
+    """A local (not tracked) Git setting enrolls all worktrees of one checkout."""
+    key = "BUILD_LEASE_CARGO_SCRATCH"
+    if key in env:
+        return env[key]
+    try:
+        result = subprocess.run(["git", "config", "--local", "--get", "buildlease.cargoscratch"],
+                                cwd=folder, capture_output=True, timeout=2)
+        return os.fsdecode(result.stdout.removesuffix(b"\n")) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError) as exc:
+        warn(f"cannot read Git opt-in for disposable output: {exc}")
+        return None
 
 
 def cache_settings(root):

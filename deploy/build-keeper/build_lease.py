@@ -402,7 +402,9 @@ def main(name, args):
     compiled, code = build_of_run(name, tool, args), None
     me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what, "host": host}
     at = command(tool, args)
-    scratch = cargo_scratch.selected(name, args[at] if at is not None else None, own(args), env, sys.platform)
+    scratch = (cargo_scratch.configured_root(folder, env) if
+               cargo_scratch.eligible(name, args[at] if at is not None else None, own(args), env, sys.platform)
+               else None)
     if scratch:
         try:
             cargo_scratch.private_dir(Path(scratch), os.getuid())

@@ -15,27 +15,25 @@ HERE = Path(__file__).parent
 
 class Policy(unittest.TestCase):
     def test_explicit_and_persistent_commands_are_not_redirected(self):
-        opt_in = {"BUILD_LEASE_CARGO_SCRATCH": "/owned"}
         for name, cmd, args, env, host, expected in (
-            ("cargo", "check", [], opt_in, "linux", "/owned"),
-            ("cargo", "test", [], opt_in, "linux", "/owned"),
-            ("cargo", "clippy", [], opt_in, "linux", "/owned"),
-            ("cargo", "test", [], {}, "linux", None),
-            ("cargo", "test", [], opt_in, "darwin", None),
-            ("go", "test", [], opt_in, "linux", None),
-            ("cargo", "run", [], opt_in, "linux", None),
-            ("cargo", "build", [], opt_in, "linux", None),
-            ("cargo", "test", ["--no-run"], opt_in, "linux", None),
-            ("cargo", "test", ["--release"], opt_in, "linux", None),
-            ("cargo", "check", ["--profile=release"], opt_in, "linux", None),
-            ("cargo", "check", ["--target-dir", "/real"], opt_in, "linux", None),
-            ("cargo", "check", ["--config=build.target-dir='foo'"], opt_in, "linux", None),
-            ("cargo", "check", ["-Zunstable-options"], opt_in, "linux", None),
-            ("cargo", "test", [], {**opt_in, "CARGO_BUILD_BUILD_DIR": "/real"}, "linux", None),
-            ("cargo", "test", [], {**opt_in, "RUSTC_WRAPPER": "/real"}, "linux", None),
+            ("cargo", "check", [], {}, "linux", True),
+            ("cargo", "test", [], {}, "linux", True),
+            ("cargo", "clippy", [], {}, "linux", True),
+            ("cargo", "test", [], {}, "darwin", False),
+            ("go", "test", [], {}, "linux", False),
+            ("cargo", "run", [], {}, "linux", False),
+            ("cargo", "build", [], {}, "linux", False),
+            ("cargo", "test", ["--no-run"], {}, "linux", False),
+            ("cargo", "test", ["--release"], {}, "linux", False),
+            ("cargo", "check", ["--profile=release"], {}, "linux", False),
+            ("cargo", "check", ["--target-dir", "/real"], {}, "linux", False),
+            ("cargo", "check", ["--config=build.target-dir='foo'"], {}, "linux", False),
+            ("cargo", "check", ["-Zunstable-options"], {}, "linux", False),
+            ("cargo", "test", [], {"CARGO_BUILD_BUILD_DIR": "/real"}, "linux", False),
+            ("cargo", "test", [], {"RUSTC_WRAPPER": "/real"}, "linux", False),
         ):
             with self.subTest(name=name, cmd=cmd, args=args, env=env, host=host):
-                self.assertEqual(cargo.selected(name, cmd, args, env, host), expected)
+                self.assertEqual(cargo.eligible(name, cmd, args, env, host), expected)
 
     def test_stable_bounded_cache_and_distinct_cargo_paths(self):
         root = Path("/owned")
@@ -94,16 +92,20 @@ class BuildLeasePath(unittest.TestCase):
             fixture.write_text(f"#!{sys.executable}\n" + FIXTURE)
             fixture.chmod(0o700)
             (one / "lib.c").write_text("int lease_fixture(void) { return 1; }\n")
-            for args in (["init", "-q"], ["add", "lib.c"], ["-c", "user.name=Fixture",
+            for args in (["init", "-q"], ["config", "--local", "buildlease.cargoscratch", str(root)],
+                         ["add", "lib.c"], ["-c", "user.name=Fixture",
                          "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
                          "commit", "-qm", "fixture"], ["worktree", "add", "-q", "--detach", str(two)]):
                 subprocess.run(["git", *args], cwd=one, check=True, timeout=15)
 
             env = {key: value for key, value in os.environ.items()
-                   if key not in cargo.OUTPUT_ENV | {"BUILD_LEASE_HELD"} and not key.startswith("SCCACHE_")}
+                   if key not in cargo.OUTPUT_ENV | {"BUILD_LEASE_HELD", "BUILD_LEASE_CARGO_SCRATCH"}
+                   and not key.startswith("SCCACHE_")}
             env.update(PATH=f"{front}:{commands}:{env['PATH']}", BUILD_LEASE_BOOK=str(top / "book"),
                        BUILD_LEASE_IO="0", BUILD_LEASE_HERDER="/nowhere", BUILD_LEASE_MEMORY="1000",
-                       BUILD_LEASE_WAIT="5", BUILD_LEASE_CARGO_SCRATCH=str(root))
+                       BUILD_LEASE_WAIT="5")
+            self.assertIsNone(cargo.configured_root(top, env))
+            self.assertEqual(cargo.configured_root(two, {**env, "BUILD_LEASE_CARGO_SCRATCH": ""}), "")
             cache_env = {**env, **cargo.cache_settings(root)}
 
             def stats(*args):

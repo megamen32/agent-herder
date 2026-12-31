@@ -9,6 +9,14 @@ by the runner and mode `0700`. Use the same dedicated directory for all jobs
 of that runner, on the volume with measured capacity. Do not select an
 existing release, standby, worktree or general cache directory.
 
+To opt in all linked worktrees of a checkout without restarting the worker,
+set `git config --local buildlease.cargoscratch /absolute/private/root`
+once in that checkout. This setting stays on the server, not in Git history.
+It is read from the checkout where the command starts. An explicit
+`BUILD_LEASE_CARGO_SCRATCH` wins, including an empty value to opt out for
+one command. To undo enrollment, run
+`git config --local --unset buildlease.cargoscratch` in the same checkout.
+
 The ordinary `cargo check`, `cargo test` and `cargo clippy` commands in
 that job get fresh `target`, `build` and `tmp` paths under the build lease,
 with incremental compilation disabled. These paths are removed before a
@@ -41,7 +49,8 @@ To verify the lease without a Rust build, with `sccache` and `cc` on PATH:
 python3 -B -m unittest discover -s deploy/build-keeper -p 'test_build_lease_cargo.py' -v
 ```
 
-The fixture runs the ordinary PATH launcher from two Git worktrees. A
+The fixture enrolls a local checkout, then runs the ordinary PATH launcher
+from two of its Git worktrees without a per-job setting. A
 stand-in for Cargo writes both output directories and uses the real shared
 sccache to compile one tiny C file. It also keeps a detached child alive
 after the command leader exits and checks that the scratch directory is
