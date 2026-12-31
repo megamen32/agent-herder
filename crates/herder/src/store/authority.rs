@@ -111,7 +111,7 @@ struct Pool {
     path: PathBuf,
     file: Identity,
     maintenance: Mutex<Option<Connection>>,
-    _claim: std::fs::File,
+    _claim: Option<std::fs::File>,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -129,7 +129,7 @@ pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
     let (connection, pinned) = files::keeper(path, file)?;
     wal::monitor()?;
     pools.insert(path.into(), Arc::new(Pool {
-        path: path.into(), file, maintenance: Mutex::new(Some(connection)), _claim: claim,
+        path: path.into(), file, maintenance: Mutex::new(Some(connection)), _claim: Some(claim),
         state: Mutex::new(State { files: Some(pinned), ..State::default() }),
         ready: Condvar::new(),
     }));
@@ -624,7 +624,10 @@ fn opening_site_counts_only_real_opens() {
 #[test]
 fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
     let pool = Arc::new(Pool {
+        path: PathBuf::new(),
         file: (0, 0),
+        maintenance: Mutex::new(None),
+        _claim: None,
         state: Default::default(),
         ready: Condvar::new(),
     });
