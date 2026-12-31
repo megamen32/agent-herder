@@ -51,12 +51,12 @@ fn the_word_index_revision_alone_moves_the_witness() {
         owner_profile:PathBuf::from("/synthetic/owner.json"),principal:"fixture".into(),
         address:SessionAddress{instance:InstanceRef{node:crate::domain::address::NodeRef("node".into()),instance_id:"instance".into()},native_session_id:"native".into()},
         session_ref:SessionRef("registered".into())};
-    let first=corpus_witness(&record(""),"generation","messages:v2:complete:1").unwrap();
-    assert_eq!(first,corpus_witness(&record(""),"generation","messages:v2:complete:1").unwrap());
+    let first=corpus_witness(&record(""),"generation","messages:v3:complete:1").unwrap();
+    assert_eq!(first,corpus_witness(&record(""),"generation","messages:v3:complete:1").unwrap());
     assert_eq!(first.last_changed_ms,0);
-    assert_ne!(first,corpus_witness(&record(""),"generation","messages:v2:complete:2").unwrap());
-    assert_ne!(first,corpus_witness(&record("/synthetic/p"),"generation","messages:v2:complete:1").unwrap());
-    assert_ne!(first,corpus_witness(&record(""),"new-generation","messages:v2:complete:1").unwrap());
+    assert_ne!(first,corpus_witness(&record(""),"generation","messages:v3:complete:2").unwrap());
+    assert_ne!(first,corpus_witness(&record("/synthetic/p"),"generation","messages:v3:complete:1").unwrap());
+    assert_ne!(first,corpus_witness(&record(""),"new-generation","messages:v3:complete:1").unwrap());
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn discovery_and_fresh_fingerprint_share_exact_scoped_digest_inputs() {
     let original=corpus_witness(&base,"generation","revision").unwrap();
     for (i,(record,generation,revision)) in [(base.clone(),"generation","revision"),(other_owner,"generation","revision"),(other_registration,"generation","revision"),(other_project,"generation","revision"),(other_native,"generation","revision"),(base.clone(),"other-generation","revision"),(base,"generation","other-revision")].into_iter().enumerate() {
         let source_scope=record_source_scope(&record,generation);
-        let prior_digest=digest(&["rag-source-word-index-v2".into(),revision.into(),source_scope.clone(),record.project.to_str().unwrap().into()]);
+        let prior_digest=digest(&["rag-source-word-index-v3".into(),revision.into(),source_scope.clone(),record.project.to_str().unwrap().into()]);
         let expected=corpus_witness(&record,generation,revision).unwrap();
         assert_eq!(expected.digest,prior_digest);
         let observed=discovered(record,generation,revision,true).unwrap();

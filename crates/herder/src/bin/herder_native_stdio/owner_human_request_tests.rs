@@ -155,11 +155,15 @@ async fn a_chatgpt_question_with_options_is_answered_once_even_over_a_restart_an
     let stand = Stand::new();
     let pick = stand.ask("pick", "Какой\nцвет?", Kind::User, Some(vec!["Синий", "Красный"]), Some(false)).await;
     let secret = stand.ask("secret", "Пароль от стенда?", Kind::Secret, None, None).await;
+    let plain = stand.ask("plain", "Ещё один вопрос?", Kind::User, None, None).await;
     let rows = stand.list().await;
     let open = row(&rows, &pick).unwrap();
     assert_eq!((open["read_only"].clone(), open["options"][0]["label"].clone()), (json!(false), json!("Синий")), "{open}");
+    let legacy = row(&rows, &plain).unwrap();
+    assert!(legacy["read_only"] == true && legacy["reply_in_chat"] == true, "{legacy}");
     let hidden = row(&rows, &secret).unwrap();
-    assert!(hidden["read_only"] == true && hidden.get("question").is_none(), "{hidden}");
+    assert!(hidden["read_only"] == true && hidden.get("question").is_none()
+        && hidden.get("reply_in_chat").is_none(), "{hidden}");
     assert_eq!(stand.answer(&secret, &["x"]).await.err(), Some("protected_answer_channel"));
 
     // The chat is away: the answer is kept, not confirmed, and shown so.

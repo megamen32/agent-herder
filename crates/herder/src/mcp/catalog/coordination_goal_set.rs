@@ -26,6 +26,9 @@ pub(super) struct GoalSet {
     /// Changes the shared item with this id instead of your own goal. A new id
     /// with `text` files a new item; without an id, `state: open` files one.
     id: Option<String>,
+    /// Personal goal id returned by goal_set/goal_list (not a shared item id).
+    /// Omit for a new goal; include it to update or close that exact goal.
+    goal_id: Option<String>,
     /// Shared item: the part of the project it belongs to, e.g. `UserIO`.
     area: Option<String>,
     /// When filing a shared item, always supply a plain Russian title, one line, up to 80 characters, for the owner.
@@ -68,6 +71,9 @@ pub(super) struct GoalSet {
     /// owner notices the result. upkeep (the default): herder keeps working.
     /// tidy: only the code or its tests and texts look better, e.g. a file split.
     gain: Option<GoalGain>,
+    /// Shared item: true only when the owner says so, e.g. «это форсированная задача».
+    /// It begins at once, past the time mark of the limits; all else waits. false ends it.
+    urgent: Option<bool>,
     /// Shared item: id of the item it serves, in this topic; any depth. Empty string: none.
     parent: Option<String>,
     /// Shared item: goal (what the owner wants) or direction (a way there).

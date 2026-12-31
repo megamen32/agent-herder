@@ -179,7 +179,7 @@ pub fn router_prompt(models: &WorkerModels, task: &Task) -> Option<String> {
 
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
-pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, fitting: &[Lesson], slots: &mut Slots) -> Vec<Start> {
+pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, fitting: &[Lesson], slots: &mut Slots) -> Vec<Start> {
     use super::channel::{idle_plan, planner};
     let enabled = models.projects.get(topic).and_then(|p| p.planner).or(models.planner).unwrap_or(true);
     // An item given to a member of the mail counts as well, asked or taken.
@@ -231,11 +231,13 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             me: format!("{HANDS}{run}"),
             prompt: if let Some(review) = early { review.prompt(channel, topic, now_ms) }
                 else if planner { planner::prompt(channel, topic, task, now_ms) }
-                else { prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, fitting)) },
+                else { prompt(channel, topic, task, false, &lessons::advice(topic, task, fitting)) },
             route,
+            steps: vec![],
             away,
             router,
             folder,
+            awaited: super::channel::waited_for(channel, &task.id),
         })
     };
     let mut batch: Vec<_> = free.into_iter().filter_map(|(_, task, planner)| start(task, planner, &mut planning, None)).take(places).collect();

@@ -18,6 +18,8 @@ mod follow;
 mod gather;
 mod goal;
 pub(super) mod idle_plan;
+pub(crate) mod personal;
+mod graph;
 mod known;
 mod model;
 mod owner_ask;

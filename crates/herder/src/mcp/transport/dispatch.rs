@@ -1,10 +1,29 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestLane {
+    CoordinationRead,
+    AdapterRead,
+    Mutation,
+}
+
+/// Routing policy only; the request remains unchanged for application authorization.
+fn request_lane(request: &catalog::Dispatched) -> RequestLane {
+    match (&request.request, request.access) {
+        (catalog::Request::Coordination { .. }, catalog::Access::Read) => {
+            RequestLane::CoordinationRead
+        }
+        (_, catalog::Access::Read) => RequestLane::AdapterRead,
+        (_, catalog::Access::Mutate) => RequestLane::Mutation,
+    }
+}
+
 /// Only diagnostic labels: explicit wire names and admission policy are unchanged.
 fn internal_operation(request: &catalog::Request) -> &'static str {
     use catalog::{Deliver, Discover, Export, Request, Session, Sessions};
     match request {
         Request::Session(Session::Messages { .. }) => "session_messages",
+        Request::Session(Session::ObserveForArchive { .. }) => "session_archive_observation",
         Request::Session(Session::Recent { .. }) => "session_recent",
         Request::Session(Session::Context { .. }) => "session_context",
         Request::Session(Session::Search { .. }) => "session_search",
@@ -120,6 +139,29 @@ impl NativeServer {
             return Some(CallToolResult::structured_error(
                 json!({"code":code,"effect":if read { "none" } else { "unknown" }}),
             ));
+        }
+        if request_lane(&request) == RequestLane::CoordinationRead {
+            let Ok(permit) = isolation.coordination_reads.clone().try_acquire_owned() else {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":"coordination_read_busy","effect":"none"}),
+                ));
+            };
+            let application = application.clone();
+            let identity = self.identity.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                runtime.block_on(application.call(&identity, request.request))
+            });
+            return match tokio::time::timeout(Duration::from_secs(15), task).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Some(CallToolResult::structured_error(
+                    json!({"code":"coordination_read_unavailable","effect":"none"}),
+                )),
+                Err(_) => Some(CallToolResult::structured_error(
+                    json!({"code":"coordination_read_timeout","effect":"none"}),
+                )),
+            };
         }
         if matches!(
             &request.request,
@@ -375,6 +417,37 @@ mod admission_label_tests {
             if observation { request.request = request.request.into_owner_read(); }
             let reply = server.call_application_with_method(&app, request, explicit).await.unwrap();
             assert_eq!(reply.structured_content.unwrap()["method"], expected, "{tool}");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod request_lane_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_coordination_read_adapter_read_and_mutation_separately() {
+        let cases = [
+            (
+                catalog::dispatch("goal_list", json!({})).unwrap(),
+                RequestLane::CoordinationRead,
+            ),
+            (
+                catalog::dispatch("mailbox_read", json!({"topic":"fixture"})).unwrap(),
+                RequestLane::CoordinationRead,
+            ),
+            (
+                catalog::dispatch("discover_projects", json!({})).unwrap(),
+                RequestLane::AdapterRead,
+            ),
+            (
+                catalog::dispatch("goal_set", json!({"me":"fixture"})).unwrap(),
+                RequestLane::Mutation,
+            ),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(request_lane(&request), expected);
         }
     }
 }

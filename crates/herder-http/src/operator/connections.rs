@@ -3,14 +3,14 @@ mod runtime;
 mod scheduled;
 use super::adapter_listing;
 use axum::{
-    Json, Router,
     extract::{MatchedPath, Path, State},
     http::StatusCode,
     routing::{get, post},
+    Json, Router,
 };
 use herder::mcp::catalog;
 use herder_http::primary::Primary;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 type Error = (StatusCode, Json<Value>);
@@ -45,13 +45,13 @@ fn require_local(
     Ok(())
 }
 #[derive(Clone)]
-struct Owner {
-    host: String,
-    server: Primary,
-    runtime: PathBuf,
+pub(super) struct Owner {
+    pub(super) host: String,
+    pub(super) server: Primary,
+    pub(super) runtime: PathBuf,
 }
 impl Owner {
-    async fn discover(&self, tool: &str, args: Value) -> Result<Value, Error> {
+    pub(super) async fn discover(&self, tool: &str, args: Value) -> Result<Value, Error> {
         let req = catalog::dispatch(tool, args)
             .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_scope"))?;
         self.server
@@ -61,7 +61,7 @@ impl Owner {
             .and_then(|r| r.structured_content)
             .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "discovery_unavailable"))
     }
-    async fn instances(&self) -> Result<Vec<Value>, Error> {
+    pub(super) async fn instances(&self) -> Result<Vec<Value>, Error> {
         let value = self
             .discover("discover_instances", json!({"node_ref":self.host}))
             .await?;
@@ -96,7 +96,10 @@ async fn projects(
         .as_str()
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "missing_instance"))?;
     let v = owner
-        .discover("discover_instances", json!({"kind":"projects","instance_ref":id}))
+        .discover(
+            "discover_instances",
+            json!({"kind":"projects","instance_ref":id}),
+        )
         .await?;
     let rows = v["projects"]
         .as_array()
@@ -129,15 +132,22 @@ pub fn routes(home: PathBuf, host: String, server: Primary) -> Router {
 mod tests {
     use super::*;
     use herder::{
-        application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
+        application::scoped_stop::{mcp_task_server::ScopedTaskServer, ScopedAuthority},
         auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
         mcp::transport::{ApplicationFuture, ApplicationPort},
     };
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     struct NoIndexOwner(AtomicUsize);
     impl ApplicationPort for NoIndexOwner {
-        fn call<'a>(&'a self, _identity: &'a ConnectionIdentity, _request: catalog::Request) -> ApplicationFuture<'a> {
+        fn call<'a>(
+            &'a self,
+            _identity: &'a ConnectionIdentity,
+            _request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
             Box::pin(async move {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 None
