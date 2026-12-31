@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 
 /// Adds the place of an item in the tree to its JSON.
 pub fn annotate(channel: &Channel, task: &Task, now_ms: i64, value: &mut Value) {
+    if task.goal.state.open() && super::channel::retell::applies(task, tree::branch(channel, task)) {
+        value["canRetell"] = json!(true);
+    }
     let path: Vec<&str> = tree::path(channel, task).iter().map(|above| above.id.as_str()).collect();
     if !path.is_empty() {
         value["path"] = json!(path);

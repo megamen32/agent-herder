@@ -341,11 +341,11 @@ pub(crate) fn update(
                 }
                 None => "PR merged (rollout not configured)".into(),
             };
-            let owner = task.gain == Some(super::plan::Gain::Owner);
+            let needs_proof = super::delivery_review::requires_proof(task);
             let accepted = super::delivery_review::proved(task, Some(&wait), result);
             // Merge-only is not an implicit waiver for a runtime change.
             let accept_now = accepted
-                && (!owner
+                && (!needs_proof
                     || wait.live_revision.is_some()
                     || super::delivery_review::no_rollout(result));
             line.goal.note = Some(format!("{proof}: {}\n{result}", wait.url));
@@ -360,11 +360,11 @@ pub(crate) fn update(
                 String::new()
             });
             if !wait.start {
-                wait.stage = if owner && accept_now {
+                wait.stage = if needs_proof && accept_now {
                     Stage::Proved
                 } else if wait.live_revision.is_some() {
                     Stage::Live
-                } else if owner {
+                } else if needs_proof {
                     Stage::Acceptance
                 } else {
                     Stage::Merged

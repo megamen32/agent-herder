@@ -131,7 +131,10 @@ function plural(n, one, few, many) {
 }
 /* Рядом с вопросом владельцу стоит только русское пояснение: описания для исполнителей английские. */
 const about = r => [r.topic, /[а-яё]/i.test(r.what || "") ? r.what : /[а-яё]/i.test(r.title || "") ? "" : r.id, "ждёт " + r.age].filter(Boolean).join(" · ");
-const itemLabel = t => t.title ? { title: t.title, what: "" } : { what: firstLine(t.text) };
+const itemLabel = t => ({
+  ...(t.title ? { title: t.title, what: "" } : { what: firstLine(t.text) }),
+  ...(t.understanding || t.canRetell ? { understanding: t.understanding, canRetell: t.canRetell } : {}),
+});
 const blockedText = t => ({
   follower: "Разбирает агент, который следит за делом. С вас ничего не нужно.",
   planner: "Разбирает планировщик направления. С вас ничего не нужно.",
@@ -307,7 +310,7 @@ function plan(tasks, project) {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
     return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: rankOf(status), branch: !!(t.level || t.need || kids.length),
-      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler && !t.pullWait ? blockedText(t) : [t.deliveryJam, !t.pullWait && deliveryOf(t), firstLine(t.note)].filter(Boolean).join(" · "), pr: t.pullWait?.url || t.delivery?.url, kids };
+      limb: !!(t.level || t.need), understanding: t.understanding, canRetell: t.canRetell, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler && !t.pullWait ? blockedText(t) : [t.deliveryJam, !t.pullWait && deliveryOf(t), firstLine(t.note)].filter(Boolean).join(" · "), pr: t.pullWait?.url || t.delivery?.url, kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
@@ -361,7 +364,7 @@ const EVERY = 60000;
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const got = {}, bad = {};
-let home = false, waits = false, project = "", everywhere = [], stamp = 0, hosts = null;
+let home = false, waits = false, project = "", selected = "", everywhere = [], stamp = 0, hosts = null;
 
 /* Мост MCP Apps (io.modelcontextprotocol/ui, 2026-01-26): JSON-RPC с чатом через postMessage. */
 let nextId = 1;
@@ -383,7 +386,7 @@ const paint = context => {
   }
 };
 const HEARD = {
-  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); waits = p.arguments?.view === "waits"; if (!waits) chosenView = String(p.arguments?.view || chosenView); draw(); if (waits) refresh(); },
+  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); waits = p.arguments?.view === "waits"; selected = waits ? "" : String(p.arguments?.item || ""); if (!waits) chosenView = String(p.arguments?.view || chosenView); if (selected) detail(); else { draw(); if (waits) refresh(); } },
   "ui/notifications/host-context-changed": paint,
 };
 window.addEventListener("message", event => {
@@ -409,6 +412,7 @@ const call = async (name, args) => { const r = await ask("tools/call", { name, a
 const line = (r, right) => {
   const li = el("li"), top = el("div", "top");
   top.append(el("b", "", r.title || (r.plain ? r.what || "Дело без названия" : r.id || r.name)), el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
+  if (r.topic && r.id && (r.understanding || r.canRetell)) top.append(itemButton(r));
   li.append(top);
   if (r.what && !r.plain) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
   if (r.serves && !r.plain) li.append(el("p", "dim", "Для: " + r.serves));
@@ -476,6 +480,47 @@ const told = r => {
   return li;
 };
 /* «Сказать своё»: слово владельца ветке. Пастух записывает его как слова владельца и сразу зовёт решить. */
+const itemButton = n => {
+  const b = el("button", "", "Открыть"); b.type = "button";
+  b.setAttribute("aria-label", "Открыть: " + (n.title || n.id));
+  b.addEventListener("click", () => { project = n.topic; selected = n.id; tellHome(); detail(); });
+  return b;
+};
+const expected = (box, n) => {
+  const saved = n.understanding;
+  if (saved?.sentence) box.append(el("p", "what", "Когда готово: " + saved.sentence));
+  if (saved?.mismatch) box.append(el("p", "warn", "Расхождение: " + saved.mismatch));
+  if (!n.canRetell) return;
+  const form = el("form", "say"), input = el("input"), submit = el("button", "", "Сохранить"), status = el("p", "dim");
+  input.value = saved?.sentence || ""; input.required = true; input.maxLength = 400;
+  input.setAttribute("aria-label", "Ожидаемый результат"); status.setAttribute("role", "status");
+  form.append(input, submit, status); box.append(form);
+  form.onsubmit = async e => {
+    e.preventDefault(); submit.disabled = true;
+    try {
+      const { failed, data } = await call("goal_set", { topic: n.topic, id: n.id, me: "owner",
+        retell: { kind: "correct", revision: saved?.revision || 0, sentence: input.value.trim() } });
+      if (failed) throw new Error(data?.code === "retell_changed_read_again" ? "формулировка изменилась, откройте дело заново" : data?.message || data?.code || "отказ");
+      n.understanding = data.task?.understanding || saved; status.textContent = "Сохранено."; input.blur();
+      if (selected) detail(); else await refresh();
+    } catch (e) { status.textContent = "Не сохранено: " + e.message; submit.disabled = false; }
+  };
+};
+async function detail() {
+  const id = selected, topic = project;
+  if (!id) return;
+  const box = el("section"), back = el("button", "", "К плану");
+  back.onclick = () => { selected = ""; tellHome(); draw(); refresh(); }; box.append(back);
+  try {
+    const { failed, data } = await call("goal_list", { topic, id });
+    if (failed || !data?.item) throw new Error(data?.message || data?.code || "дело не найдено");
+    const n = data.item; box.append(el("h2", "", titleOf(n)), el("p", "what", n.text));
+    expected(box, n); if (n.note) box.append(el("p", "dim", n.note));
+  } catch (e) { box.append(el("p", "warn", "Не удалось открыть: " + e.message)); }
+  if (selected === id && project === topic && !$("board").querySelector("input:focus")) {
+    $("head").textContent = "Дело плана: " + topic; $("board").replaceChildren(box); $("done").hidden = true;
+  }
+}
 const sayForms = new Map();
 const sayTo = n => {
   if (sayForms.has(n.key)) return sayForms.get(n.key);
@@ -536,7 +581,7 @@ const knot = (n, cls, onOpen = () => {}) => {
     rest.forEach(kind => dots.append(mark(kind, " rest"))); box.append(dots);
   }
   [n.status[0].toUpperCase() + n.status.slice(1) + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => more.append(el("p", "what", text)));
-  more.append(sayTo(n)); box.append(more);
+  expected(more, n); more.append(itemButton(n), sayTo(n)); box.append(more);
   toggles(face, n.key, open => { more.hidden = !open; box.classList.toggle("open", open); onOpen(open); });
   return box;
 };
@@ -544,9 +589,10 @@ const SHOWN = 6;
 const twigs = (key, kids) => {
   const ul = el("ul", "twigs"), rest = [];
   kids.forEach((k, i) => {
-    const li = el("li"), face = el("button", "leaf"), note = el("p", "what", k.status + (k.note ? ". " + k.note : ""));
+    const li = el("li"), face = el("button", "leaf"), note = el("div", "what", k.status + (k.note ? ". " + k.note : ""));
     face.append(mark(k.kind), el("span", "", k.title), el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : ["later", "pull"].includes(k.kind) ? "wait-label dim" : "sr", k.status));
     if (k.pr) note.append(" · ", link(k.pr));
+    expected(note, k); note.append(itemButton(k));
     toggles(face, k.key, open => { note.hidden = !open; });
     li.append(face, note); if (k.kids.length) li.append(twigs(k.key, k.kids));
     if (i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
@@ -577,7 +623,7 @@ const viewsOf = () => {
   });
   return box;
 };
-const tellHome = () => { if (home) notify("herder/plan", { topic: project, view: chosenView, waits }); };
+const tellHome = () => { if (home) notify("herder/plan", { topic: project, view: chosenView, waits, item: selected }); };
 window.matchMedia("(min-width:760px)").addEventListener("change", () => draw());
 const planned = (box, nodes) => arr(nodes).forEach((n, i) => {
   const part = el("section", "plan"), legend = el("div", "legend"), top = el("div", "top");
@@ -595,7 +641,7 @@ const folded = (box, title, rows, draw) => {
 };
 function draw() {
   /* Пока владелец пишет ответ, доска стоит: иначе поле потеряет курсор. */
-  if (!got.tasks || ($("board").contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
+  if (selected || !got.tasks || ($("board").contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
   const v = settle(view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project), picks);
   document.querySelectorAll("#modes button").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.mode === "waits") === waits)));
   $("done").hidden = waits;
@@ -650,7 +696,7 @@ function drawMap(box, v) {
   $("board").querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
   fresh();
 }
-function mode(on) { waits = on; tellHome(); draw(); if (on) refresh(); }
+function mode(on) { selected = ""; waits = on; tellHome(); draw(); if (on) refresh(); }
 $("modes").addEventListener("click", e => { const b = e.target.closest("button"); if (b) mode(b.dataset.mode === "waits"); });
 async function read(name, tool, input, take) {
   try {
@@ -681,6 +727,7 @@ async function runs(state, limit, more = {}) {
 let busy = false, again;
 async function refresh() {
   if (busy || document.hidden) return;
+  if (selected) { await detail(); return; }
   busy = true;
   const list = async () => {
     await read("tasks", "goal_list", { brief: false }, "tasks");
@@ -703,7 +750,7 @@ async function refresh() {
   /* Отказ пастуха длится секунды: спрашиваем снова раньше, чем через минуту. */
   if (Object.values(bad)[0]) { clearTimeout(again); again = setTimeout(refresh, 15000); }
 }
-$("project").addEventListener("change", e => { project = e.target.value; tellHome(); draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
+$("project").addEventListener("change", e => { selected = ""; project = e.target.value; tellHome(); draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
 $("showDone").addEventListener("click", async () => {
   const button = $("showDone"), midnight = new Date().setHours(0, 0, 0, 0), rows = [], missed = [];
   button.disabled = true;

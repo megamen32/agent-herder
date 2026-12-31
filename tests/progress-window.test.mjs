@@ -92,6 +92,15 @@ const tree = new Function(`${pure};return{plan,statusOf,measureText,countsText,t
 const node = (id, more) => task(id, { standing: "branch", need: "moving", ...more });
 const strip = n => [n.id, n.status, n.kids.map(strip)].filter((x, i) => i < 2 || x.length);
 
+test("the plan keeps the same acceptance sentence for goals, directions and items", () => {
+  const withSentence = (id, more) => task(id, { understanding: { sentence: id + " shows three", revision: 1 }, canRetell: true, ...more });
+  const [goal] = tree.plan([withSentence("g", { level: "goal" }), withSentence("d", { level: "direction", parent: "g" }),
+    withSentence("i", { parent: "d", size: "M" })], "t");
+  const [direction] = goal.kids, [item] = direction.kids;
+  assert.deepEqual([goal, direction, item].map(n => [n.canRetell, n.understanding.sentence]),
+    [[true, "g shows three"], [true, "d shows three"], [true, "i shows three"]]);
+});
+
 test("a topic without branches has no plan", () => {
   assert.equal(tree.plan([task("a", { size: "S" }), task("b")], "t"), null);
   assert.equal(tree.plan([], ""), null);

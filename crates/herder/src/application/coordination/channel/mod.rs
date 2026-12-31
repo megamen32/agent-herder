@@ -30,6 +30,7 @@ pub mod planner;
 pub(crate) mod pull_wait;
 mod recovery;
 mod remind;
+pub(crate) mod retell;
 pub mod session;
 mod tag;
 mod task;

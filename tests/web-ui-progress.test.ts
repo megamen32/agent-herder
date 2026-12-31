@@ -34,6 +34,12 @@ describe("the progress board inside herder", () => {
     expect(planAddress("https://h/unfinished#x", "vpn-panel")).toBe("https://h/unfinished?plan=vpn-panel#x");
     expect(planAddress("https://h/unfinished?plan=a", "")).toBe("https://h/unfinished");
   });
+  it("deep-links to a single item and clears it when returning to the plan", () => {
+    expect(step("herder/plan", { topic: "p", item: "one/two" })).toMatchObject({ item: "one/two" });
+    const detail = planAddress("https://h/unfinished", "p", false, "one/two");
+    expect(detail).toBe("https://h/unfinished?plan=p&item=one%2Ftwo");
+    expect(planAddress(detail, "p")).toBe("https://h/unfinished?plan=p");
+  });
   it("says when a sign-in is needed", () => {
     expect(failureText(401)).toContain("вход владельца");
     expect(failureText(502)).toBe("ошибка 502");

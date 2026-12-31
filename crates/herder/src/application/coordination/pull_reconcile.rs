@@ -208,7 +208,7 @@ async fn review_one(store: ChannelStore, mut item: Item, ask: ReviewWords) -> io
             match delivery_review::prompt(&item.task) {
                 Some(prompt) => ask(prompt)
                     .await
-                    .map_or(Review::Unavailable, |text| delivery_review::read(&text)),
+                    .map_or(Review::Unavailable, |text| delivery_review::read(&item.task, &text)),
                 None => Review::Unavailable,
             }
         }

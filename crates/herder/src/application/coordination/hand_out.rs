@@ -65,6 +65,8 @@ pub struct Start {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub router: Option<RouterStart>,
     pub folder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retell: Option<super::channel::retell::Step>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -272,6 +274,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             away,
             router,
             folder,
+            retell: super::channel::retell::step(topic, task, super::channel::tree::branch(channel, task)),
         }))
     };
     // An urgent item begins above the number of the project as well.

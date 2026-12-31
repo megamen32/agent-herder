@@ -57,6 +57,10 @@ pub struct TaskLine {
     /// The owner's own word to a branch; see owner_say.rs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<String>,
+    #[serde(skip)]
+    pub(crate) retell: Option<super::retell::Edit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) understanding: Option<super::retell::Understanding>,
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
@@ -140,6 +144,8 @@ pub struct Task {
     /// The owner's own word to a branch, until somebody decides on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) understanding: Option<super::retell::Understanding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     #[serde(skip)]
@@ -252,6 +258,13 @@ fn given(value: &Option<String>) -> Option<&str> {
 
 /// The item after a line, or `None` when there is nothing to change.
 pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
+    if let Some((task, saved)) = current.zip(line.understanding.as_ref()) {
+        return Some(Task {
+            understanding: Some(saved.clone()),
+            delivery_review: line.delivery_review.or_else(|| task.delivery_review.clone()),
+            ..task.clone()
+        });
+    }
     let from = line.goal.from.clone();
     let asked = line.goal.state;
     let freed = asked == Some(GoalState::Open) && !super::super::hand_out::is_hands(&from);
@@ -337,6 +350,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         tries,
         deferred_by,
         pull_wait,
+        understanding: current.and_then(|t| t.understanding.clone()),
         delivery_review: line.delivery_review.or_else(|| current.and_then(|t| t.delivery_review.clone())),
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
@@ -478,6 +492,17 @@ pub fn decide_task(
     line.id = line.id.trim().into();
     check_task_line(&line)?;
     let current = channel.tasks.get(&task_key(&line.id));
+    if let Some(edit) = &line.retell {
+        let task = current.ok_or("task_not_found")?;
+        let (task, line) = match super::retell::decide(channel, topic, task, &line, edit, clock)? {
+            Some((saved, next, letter)) => {
+                let row = render_entry(&Entry::Task(saved));
+                (next, Some(letter.map_or_else(|| row.clone(), |letter| format!("{letter}\n{row}"))))
+            }
+            None => (task.clone(), None),
+        };
+        return Ok(TaskDecision { task, held_by: None, asked: None, released: vec![], told: vec![], line });
+    }
     let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.

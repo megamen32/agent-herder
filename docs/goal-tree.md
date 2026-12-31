@@ -41,6 +41,42 @@ The progress board shows a section «План» above «Сейчас в рабо
 
 The same board has a second face, «Кто кого ждёт» (`/unfinished?view=waits`, in a chat `progress_show` with `view: "waits"`): a map over all projects of what waits for what. What holds stands left with the number of items that hang on it, what waits stands to the right. An item waits through `after`; through `until` in words when its holder follows an open item; and through GitHub, when it has a named PR wait (or merge-green last saw its PR in checks). Items that wait for the same and hold the same are one pile, a wait already said through another item is not drawn twice, a circle is cut and marked, and finished items disappear with the next reading. Free items are not on it. A call that changes only an item's `title` keeps the time of its last movement, so «без новостей … ч» stays true.
 
+## Retell before starting, compare when delivered
+
+The hand-out claims the node, then runs a separate, bounded retelling turn on
+the selected worker route before giving it the work. For a goal, direction or
+item it asks for one Russian sentence: what the person does on the actual
+path, what they see and, where meaningful, the target number. A size S leaf
+without quoted owner words, and unsized routine leaves without such words,
+skip this path. The sentence and its revision and save time are stored as
+`understanding`, separately from the decision/proof note. Retelling does not
+move the plan's clock or change who holds the item.
+
+With a quote, the same workflow asks the free judge once, with no paid
+fallback or schema retry. A concrete discrepancy is shown on the node and
+mailed to its author before the work turn. No approval is needed; an
+unavailable worker or judge is logged and work continues. On the board,
+«Открыть» opens the node at `/unfinished?plan=<topic>&item=<id>`. The owner can
+correct the sentence there or in the plan. A correction is revision-checked,
+replaces any stale warning and is mailed to the member/lead and the worker's
+item-specific mailbox address. Workers bind that address and read the
+current sentence before edits and again before committing or reporting.
+
+Use the existing delivery proof, including an `Observed:` line with the
+actual address, action and visible result. The existing independent delivery
+reader sees only the owner quote, sentence and observations for this
+comparison, not the implementation. A negative finding must quote the
+observed evidence that shows the break. An unavailable comparison is marked
+as unverified, not as proof of a match.
+
+For live acceptance after deployment, use ten successive M/L items on an
+isolated test plan. Read `understanding.savedAt` from the board/item detail
+before the first commit and compare hand-out-to-first-commit times with
+equivalent runs without retelling. Seed one deliberately wrong sentence,
+read its warning and author letter before work starts, then correct it on
+the board and read the corrected sentence in the worker's session. Record
+both times and the worker receipt; fixture results are not live evidence.
+
 ## Put-off work
 
 Put off means open, with a reason in `note` and what brings it back: a date (`due`), another item (`after`), or a condition in words (`until`, one short sentence, for example "when there are more limits"; an empty string clears it).

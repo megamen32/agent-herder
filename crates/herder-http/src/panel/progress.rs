@@ -1,7 +1,7 @@
 //! `/api/progress`: the tool calls of the progress board for the signed-in owner. The board is
 //! the same page that chats open with `progress_show`, so its calls go through the same MCP
-//! service. Reading is a GET; it can change only the owner's answer to a question or the
-//! owner's own word to a branch of the plan, both written as `me: "owner"`.
+//! service. Reading is a GET; only an owner answer, owner word to a branch,
+//! or correction to a retelling can be written as `me: "owner"`.
 use super::{Error, error, workflow_owner};
 use axum::{
     Json, Router,
@@ -37,6 +37,14 @@ struct Answer {
     choice: Option<Value>,
     #[serde(default)]
     say: Option<String>,
+    #[serde(default)]
+    retell: Option<Correction>,
+}
+
+#[derive(Deserialize)]
+struct Correction {
+    revision: u64,
+    sentence: String,
 }
 
 /// The tool call of a read, if the board may make it.
@@ -46,11 +54,12 @@ fn read_call(read: &Read) -> Option<(String, Value)> {
     (known && arguments.is_object()).then(|| (read.tool.clone(), arguments))
 }
 
-/// Exactly one of the two; anything else the page sends is dropped.
+/// Only one owner action; a page cannot file work or impersonate a worker.
 fn answer_call(answer: Answer) -> Option<(String, Value)> {
-    let said = match (answer.choice, answer.say) {
-        (Some(choice), None) => ("choice", choice),
-        (None, Some(say)) => ("say", Value::String(say)),
+    let said = match (answer.choice, answer.say, answer.retell) {
+        (Some(choice), None, None) => ("choice", choice),
+        (None, Some(say), None) => ("say", Value::String(say)),
+        (None, None, Some(r)) => ("retell", json!({"kind":"correct","revision":r.revision,"sentence":r.sentence})),
         _ => return None,
     };
     Some(("goal_set".into(), json!({"topic":answer.topic,"me":"owner","id":answer.id,said.0:said.1})))
@@ -127,6 +136,11 @@ mod tests {
             Some(json!({"topic":"t","me":"owner","id":"g","say":"Важнее"}))
         );
         assert_eq!(answer(json!({"topic":"t","id":"g"})), None);
+        assert_eq!(
+            answer(json!({"topic":"t","id":"g","me":"x","retell":{"kind":"propose","revision":1,"sentence":"Видит три строки"}})),
+            Some(json!({"topic":"t","id":"g","me":"owner","retell":{"kind":"correct","revision":1,"sentence":"Видит три строки"}}))
+        );
+        assert_eq!(answer(json!({"topic":"t","id":"g","say":"a","retell":{"revision":0,"sentence":"b"}})), None);
         assert_eq!(answer(json!({"topic":"t","id":"g","say":"a","choice":{"answer":"b"}})), None);
     }
 
