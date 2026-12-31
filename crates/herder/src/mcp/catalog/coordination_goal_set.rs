@@ -26,6 +26,9 @@ pub(super) struct GoalSet {
     /// Changes the shared item with this id instead of your own goal. A new id
     /// with `text` files a new item; without an id, `state: open` files one.
     id: Option<String>,
+    /// Personal goal id returned by goal_set/goal_list (not a shared item id).
+    /// Omit for a new goal; include it to update or close that exact goal.
+    goal_id: Option<String>,
     /// Shared item: the part of the project it belongs to, e.g. `UserIO`.
     area: Option<String>,
     /// When filing a shared item, always supply a plain Russian title, one line, up to 80 characters, for the owner.
