@@ -101,6 +101,7 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
         "listSessions",
         "getSession",
         "getSessionMessages",
+        "getArchiveObservation",
         "getRecoveryBoundary",
         "createSession",
         "sendMessage",
@@ -125,7 +126,7 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
             "archiveSession" => bezbrowser && matches!(provider, Provider::Zai | Provider::ChatGpt),
             // Only ChatGPT keeps a journal of its sends to answer it from.
             "getMessageAdmission" => provider == Provider::ChatGpt,
-            "unarchiveSession" | "watchdogObserve" | "sessionHandoff" | "clickHandoff" | "listExtensions" | "applyExtension" => {
+            "unarchiveSession" | "watchdogObserve" | "getArchiveObservation" | "sessionHandoff" | "clickHandoff" | "listExtensions" | "applyExtension" => {
                 bezbrowser && provider == Provider::ChatGpt
             }
             _ => true,
@@ -157,7 +158,9 @@ fn archive_follows_the_transport_and_the_provider() {
 fn watchdog_observation_is_only_advertised_on_chatgpt_bezbrowser() {
     for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
         for bez in [false, true] {
-            assert_eq!(available(provider, bez).contains(&"watchdogObserve"), bez && provider == Provider::ChatGpt);
+            let methods = available(provider, bez);
+            assert_eq!(methods.contains(&"watchdogObserve"), bez && provider == Provider::ChatGpt);
+            assert_eq!(methods.contains(&"getArchiveObservation"), bez && provider == Provider::ChatGpt);
         }
     }
 }

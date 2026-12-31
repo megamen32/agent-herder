@@ -34,6 +34,7 @@ use std::{
 };
 
 mod deepseek;
+mod opencode_model_quota;
 mod remote_opencode; mod ask_accepted; mod busy_retry;
 pub mod native_exec; mod guest; pub use guest::run_step; use guest::{key_scheme, run_step_interruptible}; #[cfg(test)] use guest::run_step_with_ask_keys; #[cfg(test)] use guest::PRELUDE; mod schedule; mod cron_host; use schedule::*; mod provider_error; mod retry; mod timers; use provider_error::{AskError, classify, session_is_gone, quota_reset_ms, has_status}; use retry::{retry_at, retry_decision, RetryDecision}; use timers::timer_deadlines; mod state; mod state_store; use state::apply_state_write; mod graph; pub use graph::{definition_graph, execution_graph}; mod blocks; mod block_store; pub use block_store::BlockRepository; pub use blocks::{compose_source, github_wait_ci, resource_wait, bezbrowser_wait_inbox}; use blocks::{validate_fragment, block_declaration}; mod facade; mod compiler; pub use compiler::{validate_source, compile_workflow}; use facade::FACADE_DTS; #[cfg(test)] use compiler::{typescript_module, TYPESCRIPT_DRIVER};
 pub mod native_policy; mod definition; mod builtins; mod trigger_bridge; pub use definition::{WorkflowDefinition, WorkflowRevision, WorkflowAutomation, BlockDefinition}; use definition::validate_definition; #[cfg(test)] use definition::release_source_hash; use builtins::{BUILTIN_PREFIX, builtin_workflows}; use trigger_bridge::{source_export_object, workflow_triggers_from_source};
@@ -43,12 +44,13 @@ use native_exec::NativeExec;
 use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "linux")]
 mod coderabbit;
-mod dispatch; mod dispatch_decide; mod cut_call; pub mod fleet_route; pub(crate) mod autopilot; mod immediate_host; use immediate_host::*; use workflows_core::receipts::*; use workflows_core::journal::{journal_has_unconfirmed_effect, unconfirmed_external_effect}; mod journal; mod resume; pub use journal::{JournalValue, JournalSettlement}; use journal::{sequence_journal, stamp_journal}; pub use resume::resume_journal; use resume::native_resume_journal;
+mod dispatch; mod dispatch_decide; mod cut_call; mod goal_set_cut; pub mod fleet_route; pub(crate) mod autopilot; mod immediate_host; use immediate_host::*; use workflows_core::receipts::*; use workflows_core::journal::{journal_has_unconfirmed_effect, unconfirmed_external_effect}; mod journal; mod resume; pub use journal::{JournalValue, JournalSettlement}; use journal::{sequence_journal, stamp_journal}; pub use resume::resume_journal; use resume::native_resume_journal;
 
 mod webhook;
 pub use webhook::*;
 mod core_types;
 pub use core_types::*;
+mod read_selection;
 mod read_error;
 pub use read_error::*;
 mod callbacks;
@@ -82,6 +84,7 @@ use git::*;
 mod git_branches;
 use git_branches::*;
 mod run_view;
+mod run_query;
 use run_view::*;
 mod port;
 mod kinds_view;

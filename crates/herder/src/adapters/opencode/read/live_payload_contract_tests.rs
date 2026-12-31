@@ -68,3 +68,19 @@ fn legacy_parentid_payload_is_passed_through_verbatim() {
     let envelope = serde_json::to_value(&projected).unwrap();
     assert_eq!(envelope[0]["parent_id"], "msg_28168a995001C1dJQGYJ2i8j8h");
 }
+
+#[test]
+fn recorded_switch_uses_the_assistant_model_not_the_session_selection() {
+    let payload: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/opencode-runner/model-switched.json"
+    )).unwrap();
+    let audit = &payload["data"][1];
+    assert_eq!(audit["type"], "model-switched");
+    assert_eq!(audit["previous"]["id"], "deepseek-v4.1-flash-free");
+    let wire = parse_message_list(payload, "ses_d380b43c9ffeo5WDU3xBXL5Tc5").unwrap();
+    let messages: Vec<_> = wire.data.into_iter().filter_map(project_message).collect();
+    assert_eq!(messages.len(), 2, "the switch is not an answer");
+    assert_eq!(messages[1].phase, Some("stop"));
+    let page = serde_json::to_value(messages).unwrap();
+    assert_eq!(page[1]["model"], "zai-coding-plan/glm-5.3-flash");
+}

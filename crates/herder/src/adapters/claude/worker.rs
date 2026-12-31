@@ -68,7 +68,8 @@ fn valid_id(id: &str) -> bool {
         })
 }
 fn read(dir: &Path) -> io::Result<Value> {
-    Ok(serde_json::from_reader(File::open(dir.join("session"))?)?)
+    // Whole file at once: serde_json reads an unbuffered File byte by byte.
+    Ok(serde_json::from_slice(&fs::read(dir.join("session"))?)?)
 }
 fn atomic(path: &Path, value: &Value) -> io::Result<()> {
     let tmp = path.with_extension(uuid()?);
@@ -178,6 +179,7 @@ fn run_detached(driver:&Driver,dir:&Path,id:&str,mode:&str,question_owner:Option
         if !row["questionOwner"].is_null(){return Err(io::ErrorKind::PermissionDenied.into());}
         None
     };
+    crate::process::durable_turn::initialize()?;
     turn::run(driver.execute, dir, mode, owner)
 }
 
@@ -698,3 +700,6 @@ async fn verified_private_ahap_owns_actual_worker_and_native_answer(){
     assert!(client.owned_claude_question_answer(&owner,&address,&question,answers.clone()).unwrap());
     assert!(client.owned_claude_question_answer(&owner,&address,&question,answers).is_err());
 }
+#[cfg(all(test, target_os = "linux"))]
+#[path = "worker/read_tests.rs"]
+mod read_tests;
