@@ -319,3 +319,47 @@ test("a row title stops before English instructions and keeps the full text in d
   const value = "значение " + "я".repeat(60) + " хвост".repeat(9);
   assert.equal(drawn.gauge({ now: value }).now, value);
 });
+
+// Execute the actual card renderers with a tiny DOM surface. The RPC/choice
+// boundary is inert: these tests exercise visible text, not owner actions.
+function renderedCards() {
+  const document = { createElement: tag => ({
+    tag, textContent: "", children: [],
+    append(...children) { this.children.push(...children); },
+  }) };
+  const make = html.match(/^const el = .*;$/m)[0];
+  const line = html.slice(html.indexOf("\nconst line = (r, right) =>"), html.indexOf("\nconst link = url =>"));
+  const decide = html.slice(html.indexOf("\nconst decide = r =>"), html.indexOf("\nconst told = r =>"));
+  return new Function("document", "about", `${make};const forms=new Map(), choices=()=>{};${line}${decide};return{line,decide}`)(document, page.about);
+}
+const visible = node => [node.textContent, ...node.children.flatMap(visible)].filter(Boolean);
+
+test("rendered titled ordinary and blocked cards show the task ID by the project", () => {
+  const render = renderedCards();
+  const titled = task("ordinary-id", { title: "Обычное дело", text: "private worker text", size: "S" });
+  const blocked = task("blocked-id", { title: "Застряло дело", text: "private worker text", state: "blocked",
+    note: "internal error", blockedHandler: { kind: "coordinator", name: "internal-session-id" } });
+  const seen = page.view([titled, blocked], [], [], [], now, "t");
+  assert.deepEqual(visible(render.line(seen.queue[0], "t").children[0]), ["Обычное дело", "t · ordinary-id"]);
+  assert.deepEqual(visible(render.line(seen.stuck[0], "t · 30 мин")), ["Застряло дело", "t · 30 мин · blocked-id"]);
+});
+
+test("rendered titled owner question retains its ID without showing worker text", () => {
+  const render = renderedCards();
+  const question = { text: "Продолжать?", options: ["Да", "Нет"] };
+  const titled = task("decision-id", { title: "Выбор владельца", text: "private worker text", state: "blocked",
+    note: "internal error", needsOwner: true, blockedHandler: { kind: "owner", name: "internal-session-id" }, question });
+  const row = page.view([titled], [], [], [], now, "t").asks[0];
+  assert.deepEqual(visible(render.decide(row)), ["Выбор владельца", "t · decision-id · ждёт " + row.age, "Продолжать?"]);
+});
+
+test("rendered untitled task leads with its title and keeps instructions in details", () => {
+  const render = renderedCards();
+  const [ordinary] = page.view([task("legacy-id", { size: "S", text: "Короткий заголовок\nOld worker text" })], [], [], [], now, "t").queue;
+  const card = render.line(ordinary, "t");
+  assert.deepEqual(visible(card.children[0]), ["Короткий заголовок", "t"]);
+  assert.equal(card.children[1].tag, "details");
+  assert.deepEqual(visible(card.children[1]), ["Подробнее", "Короткий заголовок\nOld worker text"]);
+  const question = { id: "legacy-question", topic: "t", what: "Old worker text", age: "1 ч", question: "Продолжать?", options: ["Да", "Нет"] };
+  assert.deepEqual(visible(render.decide(question)), ["Продолжать?", "t · legacy-question · ждёт 1 ч"]);
+});
