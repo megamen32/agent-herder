@@ -13,6 +13,7 @@ pub(in super::super) async fn native_opencode_registered_list(
     reader: OpenCodeSessionReader,
     refresh: impl FnOnce(BTreeSet<String>) -> tokio::task::JoinHandle<ActiveSync>,
 ) -> Option<CallToolResult> {
+    if let Some(result) = callback_status::scope_list(identity, policy, &policy.instance, request) { return Some(result); }
     let catalog::Request::Sessions(catalog::Sessions::List {
         project_ref,
         node_ref,

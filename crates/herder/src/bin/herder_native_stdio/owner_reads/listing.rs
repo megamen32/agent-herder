@@ -366,6 +366,7 @@ pub(in super::super) fn codex_registered_list(
     policy: &OwnerPolicy,
     reader: &std::sync::Mutex<herder::adapters::codex::read::CodexReader>,
 ) -> Option<CallToolResult> {
+    if let Some(result) = callback_status::scope_list(identity, policy, &policy.instance, request) { return Some(result); }
     let catalog::Request::Sessions(catalog::Sessions::List {
         project_ref,
         node_ref,

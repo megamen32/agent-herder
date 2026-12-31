@@ -298,6 +298,17 @@ fn status_value(key: &str, raw: &str) -> Value {
     value
 }
 
+/// Bounded unsettled receipt scan. The caller must authorize both endpoints
+/// before projecting any rows outside the owner read facade.
+pub fn pending_callback_rows(connection: &rusqlite::Connection, limit: u32) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = connection.prepare(super::index::WAIT_ROWS)?;
+    statement.query_map([limit], |row| {
+        let key: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        Ok(status_value(&key, &raw))
+    })?.collect()
+}
+
 /// Delivery records for a child whose session has already been authorized.
 pub fn outbox_for_child(
     connection: &rusqlite::Connection,

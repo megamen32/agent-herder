@@ -370,4 +370,17 @@ fn callback_wait_graph_uses_persisted_authorized_receipts() {
     assert_eq!(status("empty", "native-empty")["callback_wait_graph"], json!({
         "scope":"authorized_child_instance","complete":true,"edges":[]
     }));
+    // The global map asks the owner read facade once, without native
+    // inventory/status probes. Settled-only and unregistered endpoints are
+    // not returned; the response carries no callback payload.
+    let listing = payload(f.invoke(catalog::dispatch("session_list", json!({
+        "scope":"callback_waits"
+    })).unwrap().request, |_, _| panic!("callback listing must not call native harness")));
+    assert_eq!(listing["sessions"], json!([
+        {"session_ref":"child","callback_wait_graph":child["callback_wait_graph"]},
+        {"session_ref":"parent","callback_wait_graph":{"scope":"authorized_child_instance",
+            "complete":true,"edges":[{"waiter":"child","target":"parent","queued":1,"in_flight":0}]}}
+    ]));
+    assert_eq!(listing["complete"], false);
+    assert!(!listing.to_string().contains("foreign"));
 }

@@ -9,6 +9,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
     native: &impl Fn(&str, Value) -> Result<Value, E>,
 ) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
+    if let Some(result) = callback_status::scope_list(identity, policy, instance, request) { return Some(result); }
     if let Some(result) = indexed_call(identity, request, policy, instance) {
         return Some(result);
     }

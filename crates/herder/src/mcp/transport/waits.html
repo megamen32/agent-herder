@@ -34,7 +34,27 @@ const inChecks = (t, going) => { const { full, short } = pullsOf(t); return goin
 /* Что сейчас проверяет GitHub, знает последний проход merge-green. */
 const goingOf = runs => { const last = arr(runs).filter(r => r.result).sort((a, b) => b.updated_at_ms - a.updated_at_ms)[0]?.result; return arr(last?.going || last?.waiting?.["checks are running"]); };
 const CHECKS = "github/checks";
-function waitItems(tasks, going, lost, now) {
+/* Rows are the owner's scoped callback listing, not raw delivery receipts. */
+function callbackItems(rows) {
+  const nodes = new Map(), valid = s => typeof s === "string" && s.length > 0 && s.length <= 4096 && !/[\x00-\x1f\x7f]/.test(s);
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const node = ref => {
+    if (!nodes.has(ref)) nodes.set(ref, { key: "callback-session/" + encodeURIComponent(ref), id: ref, topic: "", title: "Сессия " + ref, note: "", who: "", kind: "open", said: "callback", still: "", question: "", until: "", after: [], heard: [] });
+    return nodes.get(ref);
+  };
+  for (const row of arr(rows)) {
+    const target = row?.session_ref, graph = row?.callback_wait_graph;
+    if (!valid(target) || graph?.scope !== "authorized_child_instance") continue;
+    for (const e of arr(graph.edges)) {
+      if (e?.target !== target || !valid(e.waiter) || e.waiter === target || !count(e.queued) || !count(e.in_flight) || !(e.queued || e.in_flight)) continue;
+      const child = node(target), waiter = node(e.waiter);
+      waiter.said = "ожидает callback";
+      if (!waiter.after.includes(child.key)) waiter.after.push(child.key);
+    }
+  }
+  return [...nodes.values()];
+}
+function waitItems(tasks, going, lost, now, callbackRows = []) {
   const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
   const short = text => { const s = text.split(/(?<=[^\d\s]{2})[.:;]\s/)[0]; return s.length > 80 ? s.slice(0, 79).trimEnd() + "…" : s; };
   const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
@@ -57,7 +77,7 @@ function waitItems(tasks, going, lost, now) {
     items.push({ key: CHECKS, id: "", topic: "", title: "Очередь проверок GitHub", note: "", who: "", kind: "active", said: "На проверке: " + plural(going.length, "изменение", "изменения", "изменений"), still: "", question: "", until: "", after: [], heard: [] });
     for (const i of items) if (held.includes(i.key)) i.after.push(CHECKS);
   }
-  return items;
+  return [...items, ...callbackItems(callbackRows)];
 }
 /* Связки: кто держит слева, кто ждёт правее; круг разрывается и помечается. */
 function waitGraph(items) {

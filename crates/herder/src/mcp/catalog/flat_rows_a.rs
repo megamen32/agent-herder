@@ -40,7 +40,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "session_list",
         tool: "sessions",
         action: Some("list"),
-        description: "List registered sessions. Set cost_days to 1 or 7 for jobCosts on the first page. Your children: pass parent = your own native session ID (a claude.ai thread: its session_… ID); each row then carries activity (state, ageSeconds, doing) and the result a children summary of the returned page (follow next_cursor for more).",
+        description: "List registered sessions. scope=callback_waits returns a bounded owner-authorized pending callback graph without reading harness status; check complete. Set cost_days to 1 or 7 for jobCosts on the first page. Your children: pass parent = your own native session ID (a claude.ai thread: its session_… ID); each row then carries activity (state, ageSeconds, doing) and the result a children summary of the returned page (follow next_cursor for more).",
         read_only: true,
     },
     Flat {

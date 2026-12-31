@@ -46,6 +46,11 @@ pub(super) const OVERDUE_ROWS: &str = concat!(
     "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ",
     notifiable!(), "=1 AND ", created_at!(), "<=?1 ORDER BY +setting_key"
 );
+// The ready partial index also contains unsettled deliveries, irrespective of due time.
+pub(super) const WAIT_ROWS: &str = concat!(
+    "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ",
+    unfinished!(), "=1 ORDER BY ", ready_at!(), " LIMIT ?1"
+);
 pub(super) const CHILD_ROWS: &str = concat!(
     "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ", child!(),
     "=?1 ORDER BY updated_at DESC, setting_key"

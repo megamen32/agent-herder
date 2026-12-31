@@ -607,8 +607,9 @@ function fresh() {
 /* «Кто кого ждёт» рисует waits.html; места карточек считаются, когда они уже на странице. */
 function drawMap(box, v) {
   const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
-  const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now()), project);
+  const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks), project);
   $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
+  if (got.callbacksComplete !== true) $("head").textContent += " · callback: неполные данные";
   const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
   const slid = [...$("board").querySelectorAll(".map")].map(x => x.scrollLeft);
   document.querySelector("main").classList.add("wide");
@@ -625,6 +626,18 @@ async function read(name, tool, input, take) {
     got[name] = arr(data?.[take]); delete bad[name];
     if (tool === "goal_list") everywhere = arr(data.topics);
   } catch (e) { bad[name] = e.message; }
+}
+/* Replace the snapshot even on a refusal: never display old waits as live. */
+async function readCallbacks() {
+  try {
+    const { failed, data } = await call("session_list", {scope: "callback_waits"});
+    if (failed || !Array.isArray(data?.sessions)) throw new Error("callback: недоступно");
+    got.callbacks = data.sessions;
+    got.callbacksComplete = data.complete === true && !data.next_cursor;
+  } catch {
+    got.callbacks = [];
+    got.callbacksComplete = false;
+  }
 }
 async function findHosts() {
   try {
@@ -657,7 +670,10 @@ async function refresh() {
     delete bad.runs;
     if (!hosts) await findHosts();
     await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
-    if (waits) await runs("merges", 1, { name: "merge-green", state: "completed" });
+    if (waits) {
+      await runs("merges", 1, { name: "merge-green", state: "completed" });
+      await readCallbacks();
+    }
   };
   const show = () => {
     const why = Object.values(bad)[0] || "";
