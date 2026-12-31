@@ -74,9 +74,15 @@ workspace, then run:
 ```sh
 AHAP_MCP_LIVE_OPENCODE_URL=http://127.0.0.1:PORT \
 AHAP_MCP_LIVE_OPENCODE_MODEL=provider/model \
+AHAP_MCP_LIVE_OPENCODE_PASSWORD=… \
 cargo test --locked --manifest-path crates/herder/Cargo.toml \
   --test ahap_opencode_lifecycle mcp_stdio_live_opencode -- --ignored --nocapture
 ```
+
+A real `opencode serve` always requires its password and generates one when
+none is set: start it with an `OPENCODE_SERVER_PASSWORD` of your choice and
+pass the same value as `AHAP_MCP_LIVE_OPENCODE_PASSWORD`, which the test
+forwards to the adapter. Omit it only for a server without authentication.
 
 Save both terminal events and the interrupt acknowledgement; the test does
 not accept an idle row, timeout, or stop receipt alone as turn-end evidence.

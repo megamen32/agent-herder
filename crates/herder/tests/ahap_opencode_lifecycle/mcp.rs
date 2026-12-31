@@ -273,7 +273,13 @@ fn mcp_stdio_live_opencode() {
     let parsed = reqwest::Url::parse(&url).unwrap();
     assert_eq!(parsed.scheme(), "http");
     assert!(matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")) && parsed.port().is_some());
-    let config = config(tmp.path(), &url);
+    let mut config = config(tmp.path(), &url);
+    // A real `opencode serve` always requires its password; the fixture has none.
+    if let Ok(password) = std::env::var("AHAP_MCP_LIVE_OPENCODE_PASSWORD") {
+        config
+            .env
+            .push(("OPENCODE_SERVER_PASSWORD".into(), password));
+    }
     ordinary_client(&config);
     let client = AhapClient::open(config).unwrap();
     client.call("subscribeEvents", json!({})).unwrap();
