@@ -62,12 +62,11 @@ fn changed_ms(task: &Task) -> Option<i64> {
 }
 
 /// When the planner looks again at an item put off `until` a condition: on
-/// its date when that was set after its last change, else a week after that
-/// change. `None`: it has no condition.
+/// its date. Only legacy items without a date fall back to a week after the
+/// last change. `None`: it has no condition.
 pub fn look_at(task: &Task) -> Option<i64> {
     task.until.as_deref().map(str::trim).filter(|until| !until.is_empty())?;
-    let changed = changed_ms(task).unwrap_or_default();
-    Some(due_ms(task).filter(|due| *due > changed).unwrap_or(changed + LOOK_AGAIN_MS))
+    Some(due_ms(task).unwrap_or_else(|| changed_ms(task).unwrap_or_default() + LOOK_AGAIN_MS))
 }
 
 /// Put off, by a date or a condition, and its time has not come.

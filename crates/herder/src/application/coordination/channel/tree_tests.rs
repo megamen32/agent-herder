@@ -139,9 +139,9 @@ fn a_condition_with_a_date_comes_up_on_that_date() {
     let x = &c.tasks["x"];
     assert_eq!(standing(&c, x, parse_due("2026-01-03").unwrap() - 1), Standing::Later);
     assert_eq!(standing(&c, x, parse_due("2026-01-03").unwrap()), Standing::Decide);
-    // A date older than the last change does not bring it back at once.
+    // Editing the item does not postpone the review past its explicit date.
     let redone = fold(&(put_off_until(",\"due\":\"2026-01-03\"") + r#"{"type":"task","id":"x","from":"p","note":"not yet","at":"2026-01-04"}"#));
-    assert_eq!(standing(&redone, &redone.tasks["x"], parse_due("2026-01-05").unwrap()), Standing::Later);
+    assert_eq!(standing(&redone, &redone.tasks["x"], parse_due("2026-01-05").unwrap()), Standing::Decide);
 }
 
 #[test]

@@ -47,7 +47,8 @@ pub(super) struct GoalSet {
     say: Option<String>,
     /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
     /// that time herder asks you first; without an answer within an hour any
-    /// agent of the project may take it. Empty string: no time.
+    /// agent of the project may take it. Required and in the future when using
+    /// `until` or `remind: true`. Empty string: clear the date if neither applies.
     due: Option<String>,
     /// Shared item: ids to close first. Until then nobody is asked to do it;
     /// then its assignee gets a letter with their results. Name only items
@@ -55,11 +56,11 @@ pub(super) struct GoalSet {
     after: Option<Vec<String>>,
     /// Shared item put off until a condition in words that no clock can see,
     /// e.g. `when there are more limits`; give the reason in note. The planner
-    /// of its branch looks at it again on due; without due that is a week
-    /// later. Empty string: no condition.
+    /// of its branch looks at it again on `due`, which you must also set.
+    /// Empty string: no condition.
     until: Option<String>,
-    /// Shared item: true when the owner puts it off. On due (default: a week
-    /// later) herder asks the owner: do it now, put it off again or drop it.
+    /// Shared item: true when the owner puts it off. Set `due` in the same call.
+    /// On that date herder asks the owner: do it now, put it off again or drop it.
     remind: Option<bool>,
     /// Shared item: S routine, M clear but real work, L hard or unclear.
     /// Join jobs of a few minutes into one item: every worker pays for its start.

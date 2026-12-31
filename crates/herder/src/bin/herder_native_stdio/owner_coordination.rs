@@ -56,7 +56,11 @@ impl MailHome {
 }
 
 fn refused(code: &str) -> CallToolResult {
-    CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
+    let mut error = json!({"code":code,"effect":"none"});
+    if code == "due_required" {
+        error["hint"] = json!("Set due to a future date (YYYY-MM-DD) or an RFC 3339 timestamp with a time zone.");
+    }
+    CallToolResult::structured_error(error)
 }
 
 impl OwnerCoordination {

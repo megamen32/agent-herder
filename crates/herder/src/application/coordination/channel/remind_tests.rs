@@ -31,30 +31,42 @@ fn round(file: &mut String, at: &str) -> usize {
 }
 
 #[test]
-fn work_put_off_without_a_day_gets_one() {
-    let week = Some("2027-01-06T07:00:00Z");
-    let own = |due: &str| Some(due.to_owned());
-    for (name, line, due) in [
-        ("words only", TaskLine { until: own("more limits"), ..by("a") }, week),
-        ("the owner's, no day", TaskLine { remind: Some(true), ..by("a") }, week),
-        ("a day that has passed", TaskLine { remind: Some(true), due: own("2026-12-01"), ..by("a") }, week),
-        ("a day of its own", TaskLine { until: own("x"), due: own("2027-02-01"), ..by("a") }, Some("2027-02-01")),
-        ("not put off", by("a"), None),
+fn explicit_deferral_needs_a_future_date_in_the_same_change() {
+    let own = |value: &str| Some(value.to_owned());
+    let channel = fold("");
+    let clock = Clock { now_ms: ms(NOON), at: NOON, new_id: NOON };
+    for line in [
+        TaskLine { until: own("more limits"), ..by("a") },
+        TaskLine { remind: Some(true), ..by("a") },
+        TaskLine { remind: Some(true), due: own("2026-12-01"), ..by("a") },
+        TaskLine { until: own("more limits"), due: own(" "), ..by("a") },
     ] {
-        let task = change(&mut String::new(), put_off(line), NOON).task;
-        assert_eq!(task.due.as_deref(), due, "{name}");
+        assert_eq!(decide_task(&channel, "p", put_off(line), &clock).unwrap_err(), "due_required");
+    }
+    for (line, due) in [
+        (TaskLine { until: own("more limits"), due: own("2027-02-01"), ..by("a") }, Some("2027-02-01")),
+        (by("a"), None),
+    ] {
+        assert_eq!(change(&mut String::new(), put_off(line), NOON).task.due.as_deref(), due);
     }
 }
 
 #[test]
-fn a_day_is_kept_by_a_title_and_renewed_by_the_next_look() {
+fn editing_the_note_does_not_move_the_date_and_clearing_it_requires_clearing_the_condition() {
     let mut file = String::new();
-    change(&mut file, put_off(TaskLine { until: Some("more limits".into()), ..by("a") }), NOON);
-    let later = "2027-01-07T08:00:00Z";
-    assert_eq!(change(&mut file, TaskLine { title: Some("Имя".into()), ..by("a") }, later).task.due.as_deref(), Some("2027-01-06T07:00:00Z"));
-    let mut line = by("a");
-    line.goal.note = Some("still short".into());
-    assert_eq!(change(&mut file, line, later).task.due.as_deref(), Some("2027-01-14T07:00:00Z"));
+    let due = "2027-01-06";
+    change(&mut file, put_off(TaskLine { until: Some("more limits".into()), due: Some(due.into()), ..by("a") }), NOON);
+    let at = "2027-01-07T08:00:00Z";
+    let mut note = by("a");
+    note.goal.note = Some("still short".into());
+    let task = change(&mut file, note, at).task;
+    assert_eq!(task.due.as_deref(), Some(due));
+    assert_eq!(standing(&fold(&file), &task, ms(at)), Standing::Decide);
+    let clear = TaskLine { due: Some(String::new()), ..by("a") };
+    let clock = Clock { now_ms: ms(at), at, new_id: at };
+    assert_eq!(decide_task(&fold(&file), "p", clear.clone(), &clock).unwrap_err(), "due_required");
+    let clear = TaskLine { until: Some(String::new()), ..clear };
+    assert_eq!(change(&mut file, clear, at).task.due, None);
 }
 
 fn reminded() -> String {

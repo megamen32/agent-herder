@@ -321,6 +321,34 @@ async fn put_off_work_returns_to_its_author_and_then_to_a_newcomer() {
     assert!(letter["freeWork"].is_null(), "taken work is offered to nobody: {letter}");
 }
 
+#[test]
+fn goal_set_needs_a_review_date_and_goal_list_keeps_it_until_the_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let mut context = Context::now("mcp:test".into()).unwrap();
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
+    context.at = "2026-12-31T12:00:00Z".into();
+    context.now_ms = at(&context.at);
+    let call = |context: &Context, name: &str, mut args: serde_json::Value| {
+        args["topic"] = "herder".into();
+        mailbox::call(&store, name, args, context)
+    };
+    let mut item = serde_json::json!({
+        "me": "author", "id": "deferred", "state": "open", "text": "Write the report",
+        "until": "the numbers arrive", "note": "The data is not ready"
+    });
+    let list = |context: &Context| call(context, "goal_list", serde_json::json!({})).unwrap()["tasks"].clone();
+    assert_eq!(call(&context, "goal_set", item.clone()), Err("due_required"));
+    assert_eq!(list(&context), serde_json::json!([]), "a rejected edit wrote nothing");
+    item["due"] = serde_json::json!("2027-01-01");
+    assert_eq!(call(&context, "goal_set", item).unwrap()["task"]["due"], "2027-01-01");
+    assert_eq!(list(&context)[0]["due"], "2027-01-01");
+    assert_eq!(list(&context)[0]["standing"], "later");
+    context.at = "2027-01-01T00:00:00Z".into();
+    context.now_ms = at(&context.at);
+    assert_eq!(list(&context)[0]["standing"], "decide");
+}
+
 /// A plan is items that name what goes before them: whoever waits is woken
 /// once, when the work can really start.
 #[tokio::test(flavor = "multi_thread")]

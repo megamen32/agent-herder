@@ -455,9 +455,9 @@ pub fn decide_task(
     } else {
         follow::as_follower(current, line)
     };
-    line = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;
+    super::remind::check_due(current, &line, clock.now_ms)?;
     let unchanged = |held_by: Option<&str>| {
         current.map(|task| TaskDecision {
             task: task.clone(),

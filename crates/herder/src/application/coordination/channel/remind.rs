@@ -8,7 +8,7 @@ use super::owner_ask::OwnerAsk;
 use super::task::{Task, TaskLine, start_of};
 use chrono::DateTime;
 
-/// How long work is put off when nobody named a day.
+/// How long the owner's «Напомнить через неделю» puts work off.
 const PUT_OFF_DAYS: i64 = 7;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub(super) const NOW: &str = "Делаем сейчас";
@@ -26,20 +26,16 @@ pub(super) fn come(task: &Task, now_ms: i64) -> bool {
     task.remind && task.goal.state == GoalState::Open && !waits_for_time(task, now_ms)
 }
 
-/// The line with a day when it puts work off without one that is still ahead.
-pub(super) fn dated(current: Option<&Task>, line: TaskLine, now_ms: i64) -> TaskLine {
-    let state = line.goal.state.or(current.map(|task| task.goal.state)).unwrap_or(GoalState::Open);
-    let words = line.until.as_deref().or(current.and_then(|task| task.until.as_deref()));
+/// An explicit deferral needs a new review date; ordinary edits leave it alone.
+pub(super) fn check_due(current: Option<&Task>, line: &TaskLine, now_ms: i64) -> Result<(), &'static str> {
+    let until = line.until.as_deref().or(current.and_then(|task| task.until.as_deref()));
     let remind = line.remind.unwrap_or(current.is_some_and(|task| task.remind));
-    let off = remind || words.is_some_and(|words| !words.trim().is_empty());
-    let says = line.until.is_some() || line.due.is_some() || line.remind.is_some() || line.goal.state.is_some() || line.goal.note.is_some();
-    let asks = line.needs_owner.or(current.map(|task| task.needs_owner)).unwrap_or_default();
-    let due = line.due.as_deref().or(current.and_then(|task| task.due.as_deref()));
-    if state != GoalState::Open || !off || !says || asks || due.and_then(parse_due).is_some_and(|due| due > now_ms) {
-        return line;
+    let defers = line.remind == Some(true) || line.until.as_deref().is_some_and(|words| !words.trim().is_empty());
+    let reschedules = line.due.is_some() && (remind || until.is_some_and(|words| !words.trim().is_empty()));
+    if (defers || reschedules) && !line.due.as_deref().and_then(parse_due).is_some_and(|due| due > now_ms) {
+        return Err("due_required");
     }
-    let assignee = line.assignee.or_else(|| line.goal.state.map(|_| String::new()));
-    TaskLine { due: Some(day_after(now_ms, PUT_OFF_DAYS)), assignee, ..line }
+    Ok(())
 }
 
 /// The question that brings it back to the owner.
