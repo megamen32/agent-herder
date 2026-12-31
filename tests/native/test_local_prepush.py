@@ -31,11 +31,12 @@ class LocalPrepushTest(unittest.TestCase):
                   "rules": [{"paths": ["src/*"], "argv": [sys.executable, "check.py", "src"]}]}
         (self.repo / ".herder-prepush.json").write_text(json.dumps(config))
         (self.repo / "check.py").write_text(
-            "import os,sys,pathlib\n"
+            "import os,sys,pathlib,subprocess\n"
             "with open(os.environ['FAKE_LOG'],'a') as f: f.write('check '+sys.argv[1]+'\\n')\n"
             "mode=os.environ['CHECK_MODE']\n"
             "if mode=='dirty': pathlib.Path('src/item').write_text('unexpected')\n"
-            "sys.exit({'pass':0,'fail':1,'unavailable':125,'dirty':0}[mode])\n")
+            "if mode=='move': subprocess.run(['git','commit','--allow-empty','-qm','moved'],check=True)\n"
+            "sys.exit({'pass':0,'fail':1,'unavailable':125,'dirty':0,'move':0,'unknown':124}[mode])\n")
         (self.repo / "src").mkdir()
         (self.repo / "src/item").write_text("before")
         self.git("add", ".")
@@ -90,6 +91,49 @@ with open(os.environ['FAKE_LOG'],'a') as f: f.write('gh '+' '.join(sys.argv[1:])
         self.assertIn("state=error", calls[2])
         self.assertIn("NOT_CHECKED", calls[2])
         self.assertNotIn("state=success", calls[2])
+
+    def replace_base_config(self, config):
+        (self.repo / ".herder-prepush.json").write_text(json.dumps(config))
+        self.git("add", ".herder-prepush.json")
+        self.git("commit", "-qm", "trusted config")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        (self.repo / "src/item").write_text(self.git("rev-parse", "HEAD"))
+        self.git("add", ".")
+        self.git("commit", "-qm", "new change")
+        self.sha = self.git("rev-parse", "HEAD").strip()
+
+    def test_missing_toolchain_and_no_space_are_not_checked(self):
+        for config in ({"default":["unlikely-missing-toolchain-prepush-fixture"]},
+                       {"default":[sys.executable, "check.py", "default"],
+                        "min_free_bytes":2**80}):
+            with self.subTest(config=config):
+                self.replace_base_config(config)
+                if self.log.exists():
+                    self.log.unlink()
+                code, calls = self.run_cli()
+                self.assertEqual(code, 0)
+                self.assertEqual(calls[0], f"push origin {self.sha}:refs/heads/work/test")
+                self.assertIn("state=error", calls[1])
+                self.assertIn("NOT_CHECKED", calls[1])
+
+    def test_pr_cannot_replace_default_branch_check_configuration(self):
+        (self.repo / ".herder-prepush.json").write_text(
+            json.dumps({"default":["unlikely-missing-toolchain-prepush-fixture"]}))
+        self.git("add", ".herder-prepush.json")
+        self.git("commit", "-qm", "untrusted config")
+        self.sha = self.git("rev-parse", "HEAD").strip()
+        code, calls = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertEqual(calls[:2], ["check default", "check src"])
+        self.assertIn("state=success", calls[-1])
+
+    def test_different_clean_commit_and_unknown_result_never_push(self):
+        for mode in ("unknown", "move"):
+            if self.log.exists():
+                self.log.unlink()
+            code, calls = self.run_cli(mode)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(calls, ["check src"])
 
     def test_check_changed_tree_never_pushes(self):
         code, calls = self.run_cli("dirty")
