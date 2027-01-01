@@ -92,12 +92,12 @@ fn trimming_mesh_metadata_keeps_only_the_scoped_callback_proof() {
             "next_cursor": null,
             "unused_metadata": "x".repeat(super::super::wire::LIMIT),
         });
-        let result = bounded(
-            "session_list",
-            vec![("a", Position::default(), Ok(page))],
-        ).unwrap();
+        let result = bounded("session_list", vec![("a", Position::default(), Ok(page))]).unwrap();
         assert_eq!(result["sessions"], json!([{"session_ref":"child"}]));
-        assert_eq!(result["external_waits"], json!([{"waiter":"parent","kind":"timer"}]));
+        assert_eq!(
+            result["external_waits"],
+            json!([{"waiter":"parent","kind":"timer"}])
+        );
         assert_eq!(result["sources"][0]["instance_ref"], "a");
         assert_eq!(result["sources"][0]["ok"], true);
         let mut expected = json!({"scope":"authorized_callback_waits"});
@@ -107,10 +107,16 @@ fn trimming_mesh_metadata_keeps_only_the_scoped_callback_proof() {
         assert_eq!(result["sources"][0]["result"], expected);
         assert!(super::super::wire::success_bytes(&result).len() <= super::super::wire::LIMIT);
     }
-    let ordinary = bounded("session_list", vec![("a", Position::default(),
-        Ok(json!({"scope":"all","complete":true,"sessions":[1],
-            "unused_metadata":"x".repeat(super::super::wire::LIMIT)})))])
-        .unwrap();
+    let ordinary = bounded(
+        "session_list",
+        vec![(
+            "a",
+            Position::default(),
+            Ok(json!({"scope":"all","complete":true,"sessions":[1],
+            "unused_metadata":"x".repeat(super::super::wire::LIMIT)})),
+        )],
+    )
+    .unwrap();
     assert!(ordinary["sources"][0].get("result").is_none());
 }
 
