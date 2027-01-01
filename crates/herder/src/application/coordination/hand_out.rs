@@ -21,6 +21,9 @@ pub(super) use accounts::{Refused, RouteContext, Slots};
 #[cfg(unix)]
 pub(super) use routing_preview::load_scores;
 
+mod pr;
+pub(super) use pr::{ASK_PR, pr_ask};
+
 /// Every start has its own id, so a second run cannot take over an item.
 const HANDS: &str = "herder-hands-";
 /// The one writer of the letters about refused sign-ins, so that a letter repeated by the next run is written once.
@@ -60,6 +63,9 @@ pub struct Start {
     pub id: String,
     pub me: String,
     pub prompt: String,
+    /// Version of the instructions in `prompt`, not of notes or other item state.
+    #[serde(rename = "briefRevision")]
+    pub brief_revision: String,
     pub route: Vec<Place>,
     /// The first places of the route in groups, one model and effort each: tried one by one from
     /// the same beginning until one solves the item.
@@ -102,10 +108,11 @@ pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
     }).collect()
 }
 
-/// The steps first, then the usual names that are no step.
-pub(super) fn every_name(steps: &[String], usual: Vec<String>) -> Vec<String> {
-    let rest = usual.into_iter().filter(|name| !steps.contains(name));
-    steps.iter().cloned().chain(rest).collect()
+/// Head members take the item first, then the allowed ladder steps and the other names.
+pub(super) fn every_name(models: &WorkerModels, steps: &[String], usual: Vec<String>) -> Vec<String> {
+    let head = usual.iter().take_while(|name| models.places.get(*name).is_some_and(|place| !place.members.is_empty())).count();
+    let (members, rest) = usual.split_at(head);
+    members.iter().chain(steps).chain(rest.iter().filter(|name| !steps.contains(name))).cloned().collect()
 }
 
 /// The places a folder takes: it may lie in another project as well, whose accounts count too.
@@ -185,11 +192,7 @@ pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size)
 /// The models and efforts an item goes through one after the other, from the ladder; an urgent
 /// item and a planner go straight to the usual lists.
 pub(super) fn steps(models: &WorkerModels, topic: &str, task: &Task) -> Vec<String> {
-    let Some((ladder, size)) = models.ladder.as_ref().zip(task.size).filter(|_| !task.urgent) else { return vec![] };
-    let gpt = |name: &str| models.places.get(name).is_some_and(|place| worker_models::gpt(models, place));
-    ladder::climb(models, ladder, size, |name| {
-        worker_models::takes_kind(models, topic, task.kind.as_deref(), name) && !(task.without_gpt && gpt(name))
-    })
+    ladder::steps_for(models, topic, task, true)
 }
 
 /// The free classifier's answer is deliberately tiny: one configured kind and
@@ -244,7 +247,9 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let size = if planner { Size::L } else { task.size? };
         let names = names(models, topic, task, size);
         let steps = if planner { vec![] } else { steps(models, topic, task) };
-        let names = every_name(&steps, names);
+        let listed_steps = if planner { vec![] } else { ladder::steps_for(models, topic, task, false) };
+        let refusal_names = (steps != listed_steps).then(|| every_name(models, &listed_steps, names.clone()));
+        let names = every_name(models, &steps, names);
         let mut candidates = worker_models::project_route(models, topic, &names);
         if planner { candidates.retain(|place| place.members.is_empty()); }
         if candidates.is_empty() { return None; }
@@ -262,7 +267,10 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if full && !by_member { return None; }
         slots.take(first);
         planning |= planner;
-        let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
+        // New measurement places are not destinations for a policy-refusal retry.
+        let refusal_route = refusal_names.map(|names| worker_models::project_route(models, topic, &names));
+        let away = refusal_route.as_deref().unwrap_or(&route).iter()
+            .filter(|place| !worker_models::gpt(models, place) && route.contains(place)).cloned().collect();
         let router = if !planner && task.kind.is_none() {
             let prompt = router_prompt(models, task);
             let configured = models.router.as_ref();
@@ -278,6 +286,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
             prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, &lessons::advice(topic, task, fitting)) },
+            brief_revision: brief_revision(&task.goal.text, task.goal.check.as_deref()),
             route,
             steps,
             away,
@@ -295,6 +304,20 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if !by_member { room = room.saturating_sub(1); }
         Some(started)
     }).collect()
+}
+
+/// The text and check are the only parts whose edits invalidate a worker answer.
+pub(crate) fn brief_revision(text: &str, check: Option<&str>) -> String {
+    let brief = serde_json::json!([text, check.unwrap_or_default()]);
+    workflows_core::digest::digest(brief.to_string().as_bytes())
+}
+
+#[test]
+fn the_brief_version_covers_both_instructions() {
+    let original = brief_revision("work", Some("check"));
+    assert_ne!(original, brief_revision("changed work", Some("check")));
+    assert_ne!(original, brief_revision("work", Some("changed check")));
+    assert_eq!(brief_revision("work", None), brief_revision("work", Some("")));
 }
 
 /// Parts of every worker's prompt that a member of the mail is told otherwise.
@@ -528,47 +551,7 @@ mod tests {
         assert_eq!(json!(start.route), json!([{"instance":"fa","model":"pool/luna"}]));
     }
 
-    #[test]
-    fn an_item_climbs_the_ladder_before_the_usual_places_unless_it_is_urgent() {
-        let models: WorkerModels = serde_json::from_value(json!({
-            "sizes": {"S": ["Big"]}, "projects": {"p": {"folder": "/srv/p"}},
-            "places": {"Low": {"instance": "i", "model": "low"}, "Max": {"instance": "i", "model": "max"}, "Big": {"instance": "i", "model": "big"}},
-            "ladder": {"measure": true, "models": [["Low", "Max"]]}
-        })).unwrap();
-        let place = |model: &str| json!({"instance": "i", "model": model});
-        for (more, route, steps) in [
-            ("", vec!["low", "max", "big"], vec![vec!["low"], vec!["max"]]),
-            (r#","urgent":true"#, vec!["big"], vec![]),
-        ] {
-            let file = item("a", &format!(r#","size":"S"{more}"#));
-            let start = &startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut Slots::default())[0];
-            assert_eq!(json!(start.route), json!(route.into_iter().map(place).collect::<Vec<_>>()), "{more}");
-            let steps: Vec<Vec<_>> = steps.into_iter().map(|step| step.into_iter().map(place).collect()).collect();
-            assert_eq!(json!(start.steps), json!(steps), "{more}");
-        }
-    }
-
-    #[test]
-    fn opening_ladder_step_reserves_its_own_account_not_the_rating_winner() {
-        let models = serde_json::from_value(json!({
-            "sizes":{"S":["Big"]}, "byMark":false, "projects":{"p":{"folder":"/srv/p"}},
-            "accountParallel":{"low":1},
-            "places":{"Low":{"instance":"i","model":"low"},"Big":{"instance":"i","model":"big"}},
-            "ladder":{"measure":true,"models":[["Low"]]}
-        })).unwrap();
-        let mut slots = Slots::new(&models, json!({
-            "low":{"remainingPercent":80,"accounts":{"low":{}}}, "big":{"remainingPercent":80}
-        }), 0);
-        slots.scores = worker_models::levels::Scores::from_snapshot(
-            [("Low".into(), 9_000), ("Big".into(), 10_000)].into(), vec![],
-        );
-        let file = item("a", r#","size":"S""#) + &item("b", r#","size":"S""#);
-        let started = startable(configured, &fold(&file), "p", &models, 2, 0, "r1", &[], &mut slots);
-        assert_eq!(started.len(), 2);
-        assert_eq!(started[0].route[0].model.as_deref(), Some("big"));
-        assert_eq!(started[0].steps[0][0].model.as_deref(), Some("low"));
-        assert!(started[1].steps.is_empty());
-    }
+    mod ladder_tests { include!("hand_out_ladder_tests.rs"); }
 
     #[test]
     fn an_urgent_item_goes_first_and_above_the_number_of_the_project() {

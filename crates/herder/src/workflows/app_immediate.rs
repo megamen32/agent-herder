@@ -141,9 +141,20 @@ impl WorkflowApplication {
                 let Some(arguments) = call.args["args"].as_object() else {
                     return Err("herder args must be an object".to_owned());
                 };
+                // The owner's words that let a letter through a mail border are not a script's to give.
+                if matches!(tool, "mailbox_post" | "goal_set") && arguments.contains_key("ownerSaid") {
+                    return Err(format!("herder() refused {tool}: the owner's words are not a script's to give"));
+                }
                 let mut input = Value::Object(arguments.clone());
+                #[cfg(unix)]
+                if memory_tidy::handles(tool) {
+                    return self.memory_tidy(run_id, tool, input).await;
+                }
                 if tool == "goal_list" && input["start"].is_number() {
                     input["runId"] = Value::String(run_id.to_owned());
+                }
+                if tool == "goal_set" && input["answer"].is_object() {
+                    self.guard_hand_out_answer(run_id, &mut input);
                 }
                 let deprecated = catalog::legacy_deprecation(tool, &input);
                 let dispatched = match catalog::dispatch(tool, input) {

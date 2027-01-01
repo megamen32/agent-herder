@@ -2,6 +2,7 @@ use super::{Place, Task, WorkerModels};
 use crate::workflows::JournalValue;
 use super::pace::Pace;
 use crate::application::coordination::{channel::Size, worker_models::{allowed, levels, pick}};
+use crate::application::coordination::quota_targets::Targets;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +12,6 @@ pub(in crate::application::coordination) struct Slots {
     pub(in crate::application::coordination) scores: levels::Scores,
     left: BTreeMap<String, usize>,
     refused: Vec<Refused>,
-    by_mark: bool,
     /// Running reservations also affect quota ranking when the mark is not an admission gate.
     pace: Option<Pace>,
     /// Topic and key of the items whose worker has answered: only the checks of the PR are awaited.
@@ -181,7 +181,12 @@ fn keys<'a>(limits: &'a Value, model: Option<&str>) -> impl Iterator<Item = &'a 
 }
 
 impl Slots {
-    pub(super) fn new(models: &WorkerModels, limits: Value, now: i64) -> Self {
+    #[cfg(test)]
+    fn new(models: &WorkerModels, limits: Value, now: i64) -> Self {
+        Self::with_targets(models, limits, now, &Targets::default())
+    }
+
+    pub(super) fn with_targets(models: &WorkerModels, limits: Value, now: i64, targets: &Targets) -> Self {
         let left = models
             .account_parallel
             .iter()
@@ -190,8 +195,9 @@ impl Slots {
         let reservation = limits.as_object().into_iter().flatten().any(|(_, limit)| {
             limit["remainingPercent"].is_number() && limit["accounts"].is_object()
         });
-        let pace = (models.by_mark || reservation).then(|| Pace::new(models, &limits, now));
-        Self { limits, scores: levels::Scores::default(), left, refused: Vec::new(), by_mark: models.by_mark, pace, answered: BTreeSet::new(), now, member_room: 0 }
+        let paced = Pace::with_targets(models, &limits, now, targets);
+        let pace = (models.by_mark || reservation || paced.has_targets()).then_some(paced);
+        Self { limits, scores: levels::Scores::default(), left, refused: Vec::new(), pace, answered: BTreeSet::new(), now, member_room: 0 }
     }
 
     /// Reads which places refused the sign-in lately; `fitting` passes them over.
@@ -236,11 +242,12 @@ impl Slots {
     pub(in crate::application::coordination) fn read(
         models: &WorkerModels,
         limits: Value,
+        targets: &Targets,
         store: &super::super::channel_store::ChannelStore,
         jobs: Option<&crate::application::automation_jobs::JobRegistry>,
         now: i64,
     ) -> std::io::Result<Self> {
-        let mut slots = Self::new(models, limits, now / 1000);
+        let mut slots = Self::with_targets(models, limits, now / 1000, targets);
         let Some(jobs) = jobs else {
             return Ok(slots);
         };
@@ -304,7 +311,7 @@ impl Slots {
 
     fn by_pace(&self, place: &Place) -> bool {
         let model = place.model.as_deref().unwrap_or(&place.instance);
-        !self.by_mark || !place.members.is_empty() || self.pace.as_ref()
+        !place.members.is_empty() || self.pace.as_ref()
             .is_none_or(|pace| pace.begins(model, keys(&self.limits, Some(model))))
     }
 
@@ -493,6 +500,22 @@ mod tests {
     }
 
     #[test]
+    fn a_target_holds_ordinary_items_without_holding_forced_items() {
+        use crate::application::coordination::quota_targets::Change;
+        let model = "opencodex/luna";
+        let weeks = json!([{"provider":"codex","backendId":"maha","usedPercent":70,"resetAt":345600}]);
+        let targets = Targets::default().edited(Change::Set {
+            provider: "codex".into(), account: Some("maha".into()),
+            date: "1970-01-03T00:00:00Z".into(), left: 35.,
+        }, &weeks, 0).unwrap();
+        let limits = json!({model: {"weekLeft":30,"weekSize":1,"weekReset":345600,
+            "accounts":{"maha":{"weekLeft":30,"weekReset":345600}}}});
+        let slots = Slots::with_targets(&WorkerModels::default(), limits, 86400, &targets);
+        assert!(slots.fitting(places(&[model]), false).is_none());
+        assert_eq!(slots.fitting(places(&[model]), true), Some(places(&[model])));
+    }
+
+    #[test]
     fn an_answered_ask_is_told_from_one_still_at_work() {
         let ok = json!({"ok": true, "value": {"outcome": "done"}});
         let failed = json!({"ok": false, "error": "quota"});
@@ -578,4 +601,5 @@ mod tests {
         };
         names.iter().map(place).collect()
     }
+
 }

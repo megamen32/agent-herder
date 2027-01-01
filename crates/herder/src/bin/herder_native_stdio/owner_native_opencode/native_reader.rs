@@ -319,7 +319,7 @@ pub(super) fn opencode_failure(error: &serde_json::Value) -> String {
 }
 
 impl WorkflowCompletionReader for NativeReader {
-    fn harness(&self) -> &'static str {
+    fn harness(&self) -> &str {
         "opencode"
     }
 
@@ -358,29 +358,10 @@ impl WorkflowCompletionReader for NativeReader {
             native_session_id: native_session_id.into(),
         };
         let stamp = self.observation_revision(native_session_id);
-        let prompt = turn_id.map(herder::workflows::opencode_prompt_id);
-        let turn_id = prompt.as_deref();
-        let (messages, has_job, question) = thread_block_on(async {
-            let has_job = self.reader.has_job(native_session_id).await;
-            let messages = self.reader.workflow_messages_through(&target, turn_id).await;
-            // Do not inspect forms of unrelated, completed or unbound turns.
-            let question = if let (Ok(page), Some(turn)) = (&messages, turn_id) {
-                let active: Vec<_> = page.messages.iter().filter(|row| row.role == "assistant"
-                    && row.running_tool && row.parent_id.as_deref() == Some(turn)).collect();
-                match active.as_slice() {
-                    [row] => self.reader.pending_workflow_question(&target, &row.id).await,
-                    _ => None,
-                }
-            } else { None };
-            (messages, has_job, question)
-        });
-        if let Ok(page) = &messages {
+        let evidence = thread_block_on(self.reader.read_workflow_evidence(&target, turn_id));
+        if let Ok(page) = &evidence.messages {
             self.observe_messages(stamp.as_ref(), &page.messages);
         }
-        let mut observed = opencode_observation(messages, turn_id, last_message_id, has_job);
-        if !observed.terminal_turn && observed.read_error.is_none() {
-            observed.native_question = question;
-        }
-        observed
+        evidence.observation(last_message_id)
     }
 }

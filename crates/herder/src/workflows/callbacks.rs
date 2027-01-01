@@ -1,13 +1,22 @@
 use super::*;
 
 pub trait WorkflowCompletionReader: Send + Sync {
-    fn harness(&self) -> &'static str {
+    fn harness(&self) -> &str {
         manifest::DEFAULT
     }
 
     /// Locally configured effort for a fresh child, when the adapter knows it.
     fn configured_effort(&self, _model: &str) -> Option<String> {
         None
+    }
+
+    fn model_at_create(&self) -> bool {
+        manifest::caps(self.harness()).model_at_create
+    }
+
+    /// Legacy native admission requires the native port, not a harness name from AHAP.
+    fn local_native_workflow_turns(&self, selected: Option<&str>) -> bool {
+        super::effort::native_dispatch(selected, false)
     }
 
     fn observe(

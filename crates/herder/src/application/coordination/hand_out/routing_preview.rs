@@ -7,6 +7,7 @@ use crate::application::{
     coordination::{
         channel::Size,
         channel_store::ChannelStore,
+        quota_targets::Targets,
         model_results_read, worker_limits,
         worker_models::{for_item, levels},
     },
@@ -57,7 +58,8 @@ pub fn previews(
     now: i64,
 ) -> BTreeMap<String, BTreeMap<Size, levels::Plan>> {
     let models = worker_limits::with_limits(models, &limits, now);
-    let mut slots = Slots::new(&models, limits, now);
+    let targets = Targets::read(root).unwrap_or_default();
+    let mut slots = Slots::with_targets(&models, limits, now, &targets);
     slots.scores = scores(
         read_ratings(root, &models),
         model_results_read::cached_quality(root),

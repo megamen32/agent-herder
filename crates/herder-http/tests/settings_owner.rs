@@ -132,7 +132,7 @@ async fn mounted_owner_settings() {
     assert!(root.path().join(".local/state/agent-herder/channels/worker-models.json").is_file());
 
     let cached = root.path().join(".local/state/agent-herder/channels/worker-limits.json");
-    std::fs::write(&cached, json!({"checkedAt":"fixture","limits":{"opencodex/astra":{
+    std::fs::write(&cached, json!({"checkedAt":"fixture","quotaWeeks":[],"limits":{"opencodex/astra":{
         "remainingPercent":82,"window":"weekly","itemPercent":0.17}}}).to_string()).unwrap();
     // Rows of the Arena agent rating as the price file on disk has them.
     std::fs::write(root.path().join(".local/state/agent-herder/channels/worker-prices.json"), json!({"models":{
@@ -150,8 +150,14 @@ async fn mounted_owner_settings() {
 
     let topics = root.path().join(".local/state/agent-herder/channels/topics");
     std::fs::create_dir_all(&topics).unwrap();
+    // Lesson definitions now live in the shared Markdown memory. Keep a
+    // different legacy value in the journal to prove it is not the source.
+    let memory = root.path().join("memory/common");
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("network.md"),
+        "---\nname: network\nkind: lesson\nsource: five builds\n---\n\nlook first\n").unwrap();
     std::fs::write(topics.join("lessons.jsonl"), concat!(
-        r#"{"type":"memory","from":"a","id":"network","kind":"lesson","text":"look first","source":"five builds"}"#, "\n",
+        r#"{"type":"memory","from":"a","id":"network","kind":"lesson","text":"stale legacy lesson","source":"legacy journal"}"#, "\n",
         r#"{"type":"task","id":"i","from":"a","text":"t","state":"done","trial":{"with":["lessons/network"],"again":1,"workedMs":120000,"finished":true}}"#, "\n",
     )).unwrap();
     let lessons = client.get(format!("{endpoint}/lessons")).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
