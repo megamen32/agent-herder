@@ -6,14 +6,19 @@ The agent only says `cargo test`. A light command passes at once. A heavy one st
 as soon as what it needs is free, beside others: how much memory and how many cores
 it needs is learned from its earlier runs in this project. No room: it waits, small
 ones may overtake it for a while; no room in time: CI builds it, where the project has
-CI. While the disk is overloaded, or an operator holds builds with a reason in the file
-`quiet` beside the book, none begins. No build has a limit of its own: only when the
+CI. A busy or unknown output disk limits admission to one build at a time.
+An operator can hold all builds with a reason in the file `quiet` beside the book. No build has a limit of its own: only when the
 server itself runs out of memory
 the youngest build is paused, and if that does not help ended and put back into the
 queue. Herder's list of shared resources (`resource_status`) shows what runs. Whatever
 fails in here is said and the command runs.
 """
 import contextlib, ctypes, fcntl, json, os, re, signal, subprocess, sys, time
+
+from pathlib import Path
+
+import build_lease_cargo as cargo_scratch
+import build_lease_disk as io_disk
 
 SCRIPT = re.compile(r"^(build|test|check|typecheck|e2e|bench|coverage)([:.-]|$)")
 NODE = {"gb": 3, "cores": 4, "words": {"test", "t", "tst", "build"}, "script": True}
@@ -33,7 +38,7 @@ HELD = "BUILD_LEASE_HELD"
 WITH_CI, WITHOUT_CI = 600, 3600  # seconds until "no room in time"
 OVERTAKEN = 300  # so long others may start before one that waits
 RESERVE = 0.12  # share of memory and cores that stays with K3s, databases and the system
-DISK, DISK_CALM = 20, 10  # % of the time in which everything waits for the disk: no new build, and builds again
+DISK_UTIL, DISK_LATENCY = 80, 20  # % busy and ms per I/O: wait beside existing builds
 SHORT, CALM, STALL = 0.04, 0.08, 20  # free share of memory from which the server is short, until it is calm again; or % of time all wait for memory
 PATIENT = 30  # seconds a paused build waits for the server to recover before it is ended
 RUNS = 10  # so many earlier runs are remembered
@@ -118,21 +123,27 @@ def fits(need, room):
     return need["gb"] <= room["gb"] and need["cores"] <= room["cores"]
 
 
-def disk_busy(stalls, before):
-    """Whether the disk holds everybody up; once so, until it is clearly calm. `stalls`: % of the last 10 s and 60 s."""
-    return max(stalls) >= DISK_CALM if before else stalls[1] >= DISK
+def hold(readings, quiet, running=0):
+    """The operator can stop admissions; I/O alone must never keep the running set empty."""
+    if quiet or not running:
+        return quiet
+    if not readings or None in readings:
+        return "build output disk load is unknown; allowing one build at a time"
+    if any(util >= DISK_UTIL and (latency is None or latency >= DISK_LATENCY)
+           for util, latency in readings):
+        return "a build output disk is overloaded"
+    return None
 
 
-def hold(disk, quiet):
-    """Why no build may begin now, whatever its size, or None. What runs goes on."""
-    return quiet or ("the disk of this machine is overloaded" if disk else None)
-
-
-def step(me, waiting, room, now, patience, held=None):
+def step(me, waiting, room, now, patience, held=None, running=0, legacy_disk=False):
     """"run", "wait" or "late" for `me` in `waiting` (oldest first)."""
     waited = now - me["since"]
-    before = [one for one in waiting if (one["since"], one["pid"]) < (me["since"], me["pid"])]
-    held_back = any(now - one["since"] >= OVERTAKEN or fits(one, room) for one in before)
+    # An unrelated disk must not block a healthy build through queue ordering.
+    before = [one for one in waiting if (one["since"], one["pid"]) < (me["since"], me["pid"])
+              and (not running or not one.get("disk_wait"))
+              # Wrappers already waiting at install time still use the old global hold.
+              and not (legacy_disk and "disk_wait" not in one)]
+    held_back = any(fits(one, room) or (running and now - one["since"] >= OVERTAKEN) for one in before)
     if fits(me, room) and not held_back and not held:
         return "run"
     return "late" if waited >= patience else "wait"
@@ -198,18 +209,6 @@ def real(name):
     sys.exit(f"build lease: no {name} in PATH")
 
 
-def enabled():
-    """The herder setting is read at command time, so turning it off is immediate."""
-    path = os.environ.get("BUILD_LEASE_SETTINGS") or os.path.expanduser("~/.config/agent-herder/herder.env")
-    try:
-        with open(path) as stream:
-            values = [line.split("=", 1)[1].strip().strip('"').strip("'")
-                      for line in stream if "=" in line and line.split("=", 1)[0].strip() == "BUILD_LEASE_ENABLED"]
-    except OSError:
-        return True
-    return not values or values[-1].lower() not in {"0", "false", "no", "off"}
-
-
 def repository(folder):
     """(the folder of the repository, text of a worktree's .git file or None, has CI)"""
     at = folder
@@ -260,19 +259,38 @@ def born(pid):
         return None
 
 
-def wait(book, me, patience, ci):
+def announce(action, me, host):
+    """Shows the build in herder's list of shared resources. Only for the eye: nothing depends on it."""
+    herder = os.environ.get("BUILD_LEASE_HERDER") or os.path.expanduser("~/agents-projects/.fleet-candidate/current/herder-http")
+    body = {"resource": f"build:{host}/{me['place']}", "action": action, "session": f"build-{host}-{me['pid']}", "ttl": 180, "now": int(time.time()),
+            "id": f"build-{me['pid']}", "announce": False, "info": {"purpose": me["what"], "host": host, "pid": me["pid"]}}
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([herder, "--named-lease"], input=json.dumps(body), text=True, capture_output=True, timeout=5)
+
+
+def wait(book, me, patience, ci, devices):
     """True when the build may start; it is then in the book as running."""
     said = None
+    before = io_disk.sample(devices or ())
+    if before:
+        time.sleep(0.25)  # First counter interval, outside the queue lock.
     while True:
+        after = io_disk.sample(devices or ())
+        readings = [(0, 0)] if devices is None else [
+            io_disk.load(before.get(dev), after.get(dev)) for dev in devices
+        ]
+        before = after
         with book.open() as b:
             free, total, _ = server()
             space = room(free, total, os.cpu_count(), b["running"])
             now = time.time()
             still = quiet(os.path.join(os.path.dirname(book.path), "quiet"))
-            b["disk"] = disk_busy(disk(), b.get("disk"))
-            held = hold(b["disk"], still)
+            running = len(b["running"])
+            held = hold(readings, still, running)
+            me["disk_wait"] = bool(held and not still)
             # With CI there is no point in waiting for an operator.
-            move = step(me, b["waiting"], space, now, 0 if still and ci else patience, held)
+            move = step(me, b["waiting"], space, now, 0 if still and ci else patience,
+                        held, running, legacy_disk=b.get("disk", False))
             b["waiting"] = [one for one in b["waiting"] if one["pid"] != me["pid"]] + ([me] if move == "wait" else [])
             if move == "run":
                 me["place"] = place({one["place"] for one in b["running"]})
@@ -314,15 +332,6 @@ def signal_all(folder, sig):
                 os.kill(int(pid), sig)
 
 
-def disk():
-    """% of the last 10 s and 60 s in which everything waited for the disk"""
-    try:
-        with open("/proc/pressure/io") as f:
-            return [setting("IO", 1) * float(share) for share in re.search(r"full avg10=([\d.]+) avg60=([\d.]+)", f.read()).groups()]
-    except (OSError, AttributeError):
-        return [0, 0]
-
-
 def quiet(path):
     """The reason in the file by which an operator holds all new builds, or None. Whoever holds renews the file:
     one left behind counts for half an hour."""
@@ -345,11 +354,12 @@ def server():
     return free * setting("MEMORY", 1), total, stall
 
 
-def run(argv, env, book, me):
+def run(argv, env, book, me, host):
     """(exit code or None when it gave way to the server, what it took or None)"""
     own_group = subprocess.run(grouped(["true"]), env=env, capture_output=True).returncode == 0
     child, started = subprocess.Popen(grouped(argv) if own_group else argv, env=env, preexec_fn=end_with_parent), time.monotonic()
-    told, most, last, folder, mine = started, 0, None, None, group("self")
+    announce("acquire", me, host)
+    told, shown, most, last, folder, mine = started, started, 0, None, None, group("self")
     lacks, since, paused, ended = False, None, False, False
     while True:
         try:
@@ -368,9 +378,8 @@ def run(argv, env, book, me):
             told = now
             with book.open() as b:
                 for one in b["running"]:
-                    if one["pid"] == me["pid"] and last is not None:
+                    if one["pid"] == me["pid"]:
                         one["used"] = most
-                        one["used_cores"] = round(last["cpu"] / max(1, now - started), 1)
                 youngest = max(b["running"], key=lambda one: one["started"], default=me)["pid"] == me["pid"]
             since = (since or now) if lacks and youngest else None
             move = relief(lacks, youngest, now - since if since else 0, last["gb"] if last else 0) if apart else "go"
@@ -381,13 +390,16 @@ def run(argv, env, book, me):
                 paused = move == "pause"
                 signal_all(folder, signal.SIGSTOP if paused else signal.SIGCONT)
                 say("the server is out of memory, this build pauses" if paused else "the build goes on")
+        if now - shown >= 60:
+            shown = now
+            announce("renew", me, host)
     took = {"gb": round(most, 2), "cores": round(last["cpu"] / max(1, time.monotonic() - started), 1)} if last else None
     return None if ended else code if code >= 0 else 128 - code, took
 
 
 def main(name, args):
     tool, program = TOOLS[name], real(name)
-    if os.environ.get(HELD) or not enabled() or not heavy(tool, args):
+    if os.environ.get(HELD) or not heavy(tool, args):
         os.execv(program, [program, *args])
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
@@ -397,19 +409,42 @@ def main(name, args):
     env = {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "CARGO_BUILD_JOBS": "8", "GOMAXPROCS": "8", **os.environ, HELD: "1"}
     compiled, code = build_of_run(name, tool, args), None
     me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what, "host": host}
+    at = command(tool, args)
+    scratch = (cargo_scratch.configured_root(folder, env) if
+               cargo_scratch.eligible(name, args[at] if at is not None else None, own(args), env, sys.platform)
+               else None)
+    if scratch:
+        try:
+            cargo_scratch.private_dir(Path(scratch), os.getuid())
+        except (OSError, ValueError) as exc:
+            say(f"using regular Cargo paths; disposable output is unavailable: {exc}")
+            scratch = None
+    build = [program, *(compiled or args)]
+    if scratch:
+        build = [sys.executable, cargo_scratch.__file__, scratch, *build]
     try:
+        devices = None if setting("IO", 1) == 0 else {
+            io_disk.device(path) for path in io_disk.outputs(name, program, compiled or args, os.getcwd(), env)
+        }
         while code is None:
             with book.open() as b:
                 me.update(need(b["learned"], what, tool, os.cpu_count()))
-            if not wait(book, me, setting("WAIT", WITH_CI if ci else WITHOUT_CI), ci):
+            if not wait(book, me, setting("WAIT", WITH_CI if ci else WITHOUT_CI), ci, devices):
                 say("no room on this machine in time. " + (
                     "Commit, push your branch, leave its PR a draft, say that nothing was compiled, and go on with your work."
                     if ci else "This project has no CI: do other work and run the same command again later."))
                 return 75
-            code, took = run([program, *(compiled or args)], env, book, me)
+            build_env = env
+            if scratch:
+                try:
+                    build_env = cargo_scratch.cache_env(Path(scratch), env)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    say(f"shared sccache unavailable; still using disposable output: {exc}")
+            code, took = run(build, build_env, book, me, host)
             with book.open() as b:
                 b["running"] = [one for one in b["running"] if one["pid"] != me["pid"]]
                 b["learned"] = learn(b["learned"], what, took) if took else b["learned"]
+            announce("release", me, host)
             if code is None:
                 say("ended for lack of memory on the server, not a fault of the build; it is in the queue again")
     except KeyboardInterrupt:

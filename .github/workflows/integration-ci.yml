@@ -1,0 +1,34 @@
+name: Standing integration CI
+on:
+  push:
+    branches: [integration]
+
+# One executing run and at most one pending run. Normal dispatch waits for the previous receipt.
+concurrency:
+  group: project-integration-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  statuses: read
+
+jobs:
+  fleet:
+    uses: ./.github/workflows/fleet-session.yml
+    with:
+      integration: true
+
+  required-browser-receipt:
+    # A reusable workflow prefixes its jobs with "fleet / ...", which cannot
+    # satisfy the existing required GitHub Actions context on main.
+    name: Browser fixture and ChatGPT recovery
+    needs: fleet
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm the integration workflow passed
+        env:
+          FLEET_RESULT: ${{ needs.fleet.result }}
+        run: test "$FLEET_RESULT" = success

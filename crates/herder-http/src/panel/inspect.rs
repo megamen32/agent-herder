@@ -8,6 +8,7 @@ use axum::{http::header, response::IntoResponse};
 
 mod dirs;
 mod facts;
+mod file_editor;
 mod page;
 mod verdict;
 
@@ -27,6 +28,7 @@ pub(super) fn routes() -> Router<Panel> {
 struct HostQuery {
     #[serde(alias = "runtimeHostId")]
     host_id: Option<String>,
+    file: Option<String>,
 }
 
 /// What the session pages read: the session, its transcript, its children.
@@ -137,8 +139,18 @@ async fn inspect(
     Path((harness, id)): Path<(String, String)>,
     Query(query): Query<HostQuery>,
 ) -> Result<Json<Value>, Error> {
+    let local_host = panel.host.clone();
     let loaded = load(panel, &harness, query.host_id.as_deref(), &id).await?;
-    let worktree = worktree_files(loaded.session["cwd"].as_str().unwrap_or("")).await;
+    if let Some(file) = query.file.as_deref() {
+        let mut answer = file_editor::inspect(&loaded.session, &loaded.messages, loaded.complete, &local_host, file).await;
+        answer["identity"] = json!({"sessionId":loaded.session["id"],"harness":loaded.session["harness"],"hostId":loaded.session["hostId"]});
+        return Ok(Json(answer));
+    }
+    let worktree = if loaded.session["hostId"].as_str() == Some(local_host.as_str()) {
+        worktree_files(loaded.session["cwd"].as_str().unwrap_or("")).await
+    } else {
+        Vec::new()
+    };
     Ok(Json(facts::inspect_facts(
         &loaded.session,
         &loaded.messages,
@@ -208,3 +220,6 @@ mod tests {
         assert_eq!(query.host_id.as_deref(), Some("h1"));
     }
 }
+
+#[cfg(test)]
+mod file_editor_http_tests;

@@ -37,10 +37,20 @@ class HarnessBench(unittest.TestCase):
         self.assertEqual(bench.command("opencode-clean", "m", Path("/w"), "t", Path("/l"))[0], "opencode")
         with self.assertRaises(ValueError): bench.command("other", "m", Path("/w"), "t", Path("/l"))
 
+    def test_passing_judge_is_not_clean_harness_completion(self):
+        base = dict(harness="fastagent", model="glm-fixture", seconds=10, passed=True)
+        rows = [dict(base, ended="exit", code=0), dict(base, ended="exit", code=1),
+                dict(base, ended="timeout", code=None), dict(base, ended="cap", code=1), dict(base),
+                dict(base, ended="exit", code=0, passed=False)]
+        report = bench.summary(rows).splitlines()
+        self.assertEqual(report[0].split()[-5:], ["clean", "timeout", "cap", "nonzero", "unknown"])
+        self.assertEqual(report[1].split()[2], "5/6")
+        self.assertEqual(report[1].split()[-5:], ["1/6", "1", "1", "1", "1"])
+
     def test_summary_counts_a_run_without_usage_only_as_a_result(self):
         base = dict(harness="fastagent", model="m", seconds=10)
         rows = [dict(base, passed=True, prompt=100, cached=80, output=4, calls=2), dict(base, passed=False)]
-        self.assertEqual(bench.summary(rows).splitlines()[1].split(), ["fastagent", "m", "1/2", "10", "100", "20", "4", "2.0"])
+        self.assertEqual(bench.summary(rows).splitlines()[1].split(), ["fastagent", "m", "1/2", "10", "100", "20", "4", "2.0", "0/2", "0", "0", "0", "2"])
 
 
 if __name__ == "__main__": unittest.main()
