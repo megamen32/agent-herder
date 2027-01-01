@@ -68,6 +68,8 @@ pub mod error_code {
 
 dto!(Empty {;});
 dto!(Id {id:String;});
+dto!(ObserveTurn {id:String;turn_id:String,last_message_id:String});
+dto!(ObserveTurnResult {session_id:String,observation:crate::workflows::AskObservation;turn_id:String});
 dto!(Model {model:String;});
 dto!(FindNamed {name:String,cwd:String;});
 dto!(ListSessions {;options:ListSessionsOptions});
@@ -402,7 +404,7 @@ dto!(ListExtensions {;options:ListExtensionsOptions});
 dto!(ListExtensionsOptions {;kind:ExtensionKind,cwd:String});
 // Never headers, environment, command arguments or a full URL: `target` is a program name or an origin.
 dto!(Extension {kind:ExtensionKind,name:String,scope:ExtensionScope,status:String;
-    error:String,transport:String,target:String,source:String,description:String});
+    error:String,transport:String,target:String,source:String,description:String,project:String});
 dto!(ApplyExtension {options:ExtensionChange;});
 choices!(ExtensionOutcome, "snake_case", Working, NeedsLogin, NotConnected, Disabled, Removed, NotConfirmed);
 // What the harness itself shows after the change; `changed:false` means it was already so.

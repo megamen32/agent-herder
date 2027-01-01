@@ -58,7 +58,7 @@ async fn malformed_message_attachments_are_explicitly_refused_without_delivery()
         listener.local_addr().unwrap()
     );
     let server = tokio::spawn(async move {
-        axum::serve(listener, routes(panel, None, false, false))
+        axum::serve(listener, routes(panel, None, false, false, false))
             .await
             .unwrap()
     });
@@ -460,7 +460,7 @@ async fn a_chat_that_declares_its_attachments_is_believed_while_its_machine_is_s
     panel.host = "fixture-host".into();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, routes(panel, None, false, false)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, routes(panel, None, false, false, false)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for (id, allowed) in [(ORDINARY_CHAT, true), (DOT_CHAT, false)] {
         let url = format!("{base}/api/sessions/chatgpt/{id}/details?hostId=fixture-host");

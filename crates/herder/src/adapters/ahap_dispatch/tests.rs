@@ -203,3 +203,38 @@ fn watchdog_queue_needs_runtime_support() {
         assert_eq!(init["capabilities"]["nativeAutomaticContinuation"].as_str(), enabled.then_some("synthetic-queue-v1"));
     }
 }
+
+#[test]
+fn turn_observation_must_echo_the_exact_scope() {
+    let profile = Profile::new("example", &["observeTurn"]).unwrap();
+    let schema = by_name("observeTurn").unwrap().result_schema();
+    let observation = serde_json::to_value(crate::workflows::AskObservation::default()).unwrap();
+    for (selector, reply_turn, session, ok) in [
+        (Some("turn"), Some("turn"), "session", true),
+        (Some("turn"), Some("other"), "session", false),
+        (Some("turn"), None, "session", false),
+        (Some("turn"), Some("turn"), "other", false),
+        (None, None, "session", true),
+        (None, Some("turn"), "session", false),
+    ] {
+        let mut params = json!({"id":"session"});
+        if let Some(turn) = selector {
+            params["turnId"] = json!(turn);
+        }
+        let call = profile.call("observeTurn", params).unwrap();
+        let mut reply = json!({"sessionId":session,"observation":observation});
+        if let Some(turn) = reply_turn {
+            reply["turnId"] = json!(turn);
+        }
+        assert!(jsonschema::is_valid(&schema, &reply), "{reply}");
+        assert_eq!(call.finish(Ok(reply)).is_ok(), ok);
+    }
+    for args in [
+        json!({"id":"session","turnId":""}),
+        json!({"id":"session","turnId":null}),
+        json!({"id":"session","lastMessageId":42}),
+        json!({"id":"session","intent":"send"}),
+    ] {
+        assert!(profile.call("observeTurn", args).is_err());
+    }
+}

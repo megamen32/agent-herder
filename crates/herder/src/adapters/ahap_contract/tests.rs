@@ -60,6 +60,11 @@ fn schemas_cover_both_sides_and_reject_bad_payloads() {
             json!({"id":"s","permissionId":"p","response":"yes"}),
         ),
         (
+            "observeTurn",
+            json!({"id":"s","turnId":"t","lastMessageId":"a"}),
+            json!({"id":"s","turnId":42}),
+        ),
+        (
             "getCodexHistoryPage",
             json!({"id":"s","limit":1}),
             json!({"id":"s"}),

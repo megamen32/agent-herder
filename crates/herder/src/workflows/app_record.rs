@@ -185,6 +185,7 @@ impl WorkflowApplication {
             for key in [
                 "github",
                 "named_generations",
+                "hand_out_answers",
                 "worktree_identity",
                 "repair_worker",
                 "stable_ask_keys",

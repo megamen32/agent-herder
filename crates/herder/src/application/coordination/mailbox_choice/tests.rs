@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::json;
 
+fn schedule() -> Value {
+    json!({"prices":{"opus-5-6":{"write":8,"read":0.2}}})
+}
+
 #[test]
 fn journal_prices_activity_before_delivery() {
     let start = 10_000_000;
@@ -15,7 +19,7 @@ fn journal_prices_activity_before_delivery() {
     ] {
         let status = json!({"status":state,"model":"opus-5-6","lastActivityAt":activity,
             "meta":{"turnTimes":times,"contextTokens":300000,"cutChars":2900}});
-        let line = journal("topic", "member", &status, start);
+        let line = journal_at("topic", "member", &status, start, &schedule(), &Value::Null);
         assert!(line.contains(&format!("choice={expected} new=0.376 ")), "{line}");
         assert!(line.ends_with(&format!("idle_minutes={minutes}")), "{line}");
     }
@@ -23,7 +27,7 @@ fn journal_prices_activity_before_delivery() {
 
 #[test]
 fn cold_and_strictly_cheaper() {
-    let rates = prices(&json!({}), "x-opus-5-6");
+    let rates = prices(&schedule(), &Value::Null, "x-opus-5-6");
     for (context, idle, price, expected) in [
         (Some(300000), Some(3600000), rates, HandOver),
         (Some(300000), Some(3599999), rates, Wake),
@@ -37,7 +41,7 @@ fn cold_and_strictly_cheaper() {
     let warm = choice(Some(300000), Some(1), Some(3600000), 2900, rates, base(&json!({})));
     assert_eq!((warm.old, warm.new), (Some(0.06), Some(0.376)));
     assert_eq!(
-        prices(&json!({"prices":{"x":{"read":1,"write":2}}}), "X"),
+        prices(&json!({"prices":{"x":{"read":1,"write":2}}}), &Value::Null, "X"),
         Some((2., 1.))
     );
 }
@@ -81,4 +85,13 @@ fn a_cut_keeps_the_owner_and_the_newest_words_that_fit() {
     assert!(!wants_more(&text));
     let summary = cut(&[user("This session is being continued from before".into())]);
     assert!(!wants_more(&summary), "older events are already summed up");
+}
+
+
+#[test]
+fn account_price_catalog_is_used_when_no_rate_is_configured() {
+    let catalog = json!({"models":{"anthropic/claude-opus-5":{"models_dev":{"model":{"cost":
+        {"input":4,"output":20,"cache_write":7,"cache_read":0.4}}}}}});
+    assert_eq!(prices(&Value::Null, &catalog, "claude-opus-5"), Some((7., 0.4)));
+    assert_eq!(prices(&Value::Null, &catalog, "unknown"), None);
 }
