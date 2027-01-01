@@ -302,6 +302,23 @@ fn status_value(key: &str, raw: &str) -> Value {
     value
 }
 
+/// Bounded scope-prefiltered unsettled receipt scan. Binding rows alone are
+/// not authority: authorize both endpoints before projecting any receipt.
+pub fn pending_callback_rows(
+    connection: &rusqlite::Connection, principal: &str, node: &str, instance: &str,
+    generation: &str, limit: u32,
+) -> rusqlite::Result<(Vec<Value>, bool)> {
+    let mut statement = connection.prepare(super::index::WAIT_ROWS)?;
+    let rows = statement.query_map(rusqlite::params![principal, node, instance, generation, limit], |row| {
+        let key: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        Ok(status_value(&key, &raw))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let incomplete: bool = connection.query_row(super::index::WAIT_INCOMPLETE,
+        rusqlite::params![principal, node, instance, generation], |r| r.get(0))?;
+    Ok((rows, !incomplete))
+}
+
 /// Delivery records for a child whose session has already been authorized.
 pub fn outbox_for_child(
     connection: &rusqlite::Connection,

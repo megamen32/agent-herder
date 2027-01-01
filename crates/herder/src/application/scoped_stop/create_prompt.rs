@@ -36,6 +36,28 @@ pub trait FreshSessionGrantPolicy {
     ) -> Result<Option<Grant>, ()> {
         Ok(None)
     }
+
+    /// Read projections may already hold a validated authority read transaction.
+    /// Policies backed by that same store should not acquire a nested reader.
+    fn session_read_grant_in_snapshot(
+        &self,
+        principal: &PrincipalId,
+        instance: &InstanceRef,
+        session: &SessionRef,
+        _snapshot: &rusqlite::Connection,
+    ) -> Result<Option<Grant>, ()> {
+        self.session_read_grant(principal, instance, session)
+    }
+
+    fn session_write_grant_in_snapshot(
+        &self,
+        principal: &PrincipalId,
+        instance: &InstanceRef,
+        session: &SessionRef,
+        _snapshot: &rusqlite::Connection,
+    ) -> Result<Option<Grant>, ()> {
+        self.session_write_grant(principal, instance, session)
+    }
 }
 /// Use existing server policy grants without deriving new authorization.
 pub struct NoAdditionalGrant;

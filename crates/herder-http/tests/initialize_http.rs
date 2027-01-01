@@ -174,6 +174,10 @@ async fn hand_out_guide_is_discoverable_and_readable_over_http() {
             let plan = command("Plan command");
             let direction = command("Direction command");
             let work = command("Work command");
+            for example in [&plan, &direction, &work] {
+                assert_eq!(example["gain"], "owner");
+            }
+            assert!(served.contains("Only use `gain: owner` for work the owner requested."));
             assert_eq!(plan["level"], "goal");
             assert_eq!(plan["lead"], plan["me"]);
             assert!(plan.get("size").is_none());

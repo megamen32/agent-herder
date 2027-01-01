@@ -397,10 +397,12 @@ fn a_second_chat_of_the_account_starts_while_the_first_runs() {
 }
 
 /// 25.12, chat 6b2df375: the task began on the command line and went on below it. The herder read the chat and
-/// started nothing, without a word. The whole text is the task, and the summarizer reads it once.
+/// started nothing, without a word. The whole text is the task, with one original history row and a
+/// separate verbatim authority field for the summarizer.
 #[test]
 fn a_task_of_several_lines_that_begins_on_the_command_line_starts_the_run() {
-    let (store, world) = started_with("/autopilot Task: keep the creator session.\n\nSteps:\n1. a red test");
+    let task = "Task: keep the creator session.\nDo NOT run cargo or Rust builds here.\n\nSteps:\n1. a red test";
+    let (store, world) = started_with(&format!("/autopilot {task}"));
     tick(&store, &world, &Cell::new(0), 1_000);
     assert_eq!(world.log.borrow().as_slice(), ["enqueue:Summarizer"]);
     let stored = store.stored.borrow();
@@ -408,7 +410,13 @@ fn a_task_of_several_lines_that_begins_on_the_command_line_starts_the_run() {
         Effect::AskSummarizer { prompt, .. } => Some(prompt.clone()),
         _ => None,
     }).expect("the summarizer is asked");
-    for line in ["Task: keep the creator session.", "1. a red test"] {
-        assert_eq!(asked.matches(line).count(), 1, "{line:?} in {asked}");
-    }
+    let (_, payload) = asked.rsplit_once('\n').expect("the summarizer receives JSON data");
+    let data: Value = serde_json::from_str(payload).expect("valid summarizer data");
+    assert_eq!(data["original_task"], json!(task), "the separate authority keeps the full task");
+    let history = data["history"].as_array().expect("original history");
+    let original_rows: Vec<_> = history.iter().filter(|row| row["id"] == COMMAND_ID).collect();
+    assert_eq!(original_rows.len(), 1, "the owner command appears once in history");
+    assert_eq!(original_rows[0]["role"], "user");
+    assert_eq!(original_rows[0]["text"], json!(task));
+    assert_eq!(history.iter().filter(|row| row["text"] == task).count(), 1, "no duplicate task row");
 }

@@ -8,7 +8,10 @@ use crate::{
         ahap_contract::{ExtensionOutcome, ExtensionReceipt, ListExtensionsOptions},
         chatgpt::{
             ChatGptReader,
-            extensions::{self as decide, AppPage, Existing, Listing, Place, Plugin, Submitted},
+            extensions::{
+                self as decide, AppPage, ConnectEffect, Existing, Listing, Place, Plugin,
+                SavedConnection, Submitted,
+            },
         },
     },
     domain::{
@@ -183,6 +186,17 @@ async fn apply(
             delete(page, plugin, touched).await?;
             return Ok(decide::receipt(ExtensionOutcome::Removed, true));
         }
+        ExtensionAction::Enable => {
+            let plugin = decide::saved_app(found).map_err(Stop::Said)?;
+            let shown = app_page(page, plugin, false).await?;
+            return match decide::saved_connection(&shown) {
+                SavedConnection::Report(outcome) => Ok(decide::receipt(outcome, false)),
+                SavedConnection::Connect => {
+                    connect(page, config, target, change, ConnectEffect::Saved(plugin), touched)
+                        .await
+                }
+            };
+        }
         ExtensionAction::Add => decide::server_url(change).map_err(Stop::Said)?,
         _ => return Err(Stop::Said("action_unsupported")),
     };
@@ -194,7 +208,9 @@ async fn apply(
                 let outcome = if decide::connected(&shown) == Some(true) { ExtensionOutcome::Working } else { ExtensionOutcome::NotConfirmed };
                 return Ok(decide::receipt(outcome, false));
             }
-            Existing::Same => return connect(page, config, target, change, false, touched).await,
+            Existing::Same => {
+                return connect(page, config, target, change, ConnectEffect::Existing, touched).await;
+            }
             Existing::Replace => {
                 delete(page, plugin, touched).await?;
                 replaced = true;
@@ -210,7 +226,9 @@ async fn apply(
         outcome = submit(page, "NONE", touched).await?;
     }
     match outcome {
-        Submitted::Created { connect: true } => connect(page, config, target, change, true, touched).await,
+        Submitted::Created { connect: true } => {
+            connect(page, config, target, change, ConnectEffect::Created, touched).await
+        }
         Submitted::Created { connect: false } => Ok(decide::receipt(ExtensionOutcome::NotConfirmed, true)),
         // After `force` the former app is gone, though the new one was refused.
         Submitted::Refused(text) => Ok(ExtensionReceipt { error: Some(text), ..decide::receipt(ExtensionOutcome::NotConnected, replaced) }),
@@ -234,7 +252,7 @@ async fn connect(
     config: &Config,
     target: &str,
     change: &ExtensionChange,
-    changed: bool,
+    effect: ConnectEffect<'_>,
     touched: &mut bool,
 ) -> Result<ExtensionReceipt, Stop> {
     // The page of an app opens the same question that the form ends with; the answer to it is given once.
@@ -248,13 +266,15 @@ async fn connect(
         match decide::place(href.as_str().unwrap_or_default()) {
             Place::Between => away = true,
             // Seen twice: a server that knows the browser sends it straight back.
-            Place::Login(url) if login.as_ref() == Some(&url) => return Ok(decide::login_receipt(changed, url, browser, target)),
+            Place::Login(url) if login.as_ref() == Some(&url) => {
+                return Ok(decide::login_receipt(effect.changed(false), url, browser, target));
+            }
             Place::Login(url) => (login, away) = (Some(url), true),
             Place::ChatGpt if away && login.is_some() => break,
             Place::ChatGpt => {
                 let shown = step(page, "extLinked", json!({})).await?;
                 if shown["answer"]["ok"] == true {
-                    return Ok(decide::receipt(ExtensionOutcome::Working, changed));
+                    return Ok(decide::receipt(ExtensionOutcome::Working, effect.changed(submitted)));
                 }
                 if !submitted && shown["connect"] == true {
                     submitted = press(page, "extConnect", json!({}), touched).await?["submitted"] == true;
@@ -264,16 +284,18 @@ async fn connect(
     }
     go(page, decide::PLUGINS).await?;
     let listing = listing(page).await?;
-    let Some(plugin) = decide::named(&listing, &change.name).map_err(Stop::Said)? else {
-        return Ok(decide::receipt(ExtensionOutcome::NotConfirmed, changed));
+    let found = decide::named(&listing, &change.name).map_err(Stop::Said)?;
+    let Some(plugin) = found.filter(|plugin| effect.accepts(plugin)) else {
+        return Ok(decide::receipt(ExtensionOutcome::NotConfirmed, effect.changed(false)));
     };
     let shown = app_page(page, plugin, false).await?;
+    let connected = decide::connected(&shown);
     Ok(decide::receipt(
-        match decide::connected(&shown) {
+        match connected {
             Some(true) => ExtensionOutcome::Working,
             Some(false) => ExtensionOutcome::NotConnected,
             None => ExtensionOutcome::NotConfirmed,
         },
-        changed,
+        effect.changed(submitted && connected == Some(true)),
     ))
 }
