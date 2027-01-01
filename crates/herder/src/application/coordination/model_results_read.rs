@@ -97,9 +97,14 @@ struct Event {
 fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<Sized> {
     let Some(path) = store.topic_path(topic) else { return Vec::new() };
     let Ok(file) = fs::File::open(path) else { return Vec::new() };
+    size_events(topic, items, BufReader::new(file).lines().map_while(Result::ok))
+}
+
+/// Fold serialized task events (including partial updates) without reading files.
+fn size_events(topic: &str, items: &BTreeSet<String>, lines: impl IntoIterator<Item = String>) -> Vec<Sized> {
     let mut out = Vec::new();
     let mut last = BTreeMap::<String, (Option<Size>, super::model_figures::Kind)>::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    for line in lines {
         if !line.contains("\"size\"") && !line.contains("\"kind\"") {
             continue;
         }
@@ -195,4 +200,58 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         "finishedMediumUsd": medium,
         "issues": issues,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{channel::{Entry, GoalLine, TaskLine, render_entry}, model_figures::Kind};
+
+    fn task(at: u32, id: &str, size: Option<Size>, kind: Option<&str>) -> String {
+        render_entry(&Entry::Task(TaskLine {
+            id: id.into(),
+            size,
+            kind: kind.map(str::to_owned),
+            goal: GoalLine {
+                from: "fixture".into(),
+                at: Some(format!("2027-01-01T00:00:{at:02}Z")),
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+    }
+
+    fn case() -> (Vec<String>, BTreeSet<String>, Vec<Sized>) {
+        let lines = vec![
+            task(1, "A", Some(Size::S), Some("coding")),
+            task(2, "different", Some(Size::L), Some("research")),
+            "{not json}".into(),
+            task(3, "A", None, Some("review")),
+            task(4, "A", Some(Size::M), None),
+            task(5, "A", None, None),
+        ];
+        let base = chrono::DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z").unwrap().timestamp_millis() as u64;
+        let expected = [(1, Size::S, Kind::Coding), (3, Size::S, Kind::Review), (4, Size::M, Kind::Review)]
+            .into_iter().map(|(seconds, size, kind)| Sized {
+                topic: "fixture".into(), item: "a".into(), at_ms: base + seconds * 1000, size, kind
+            }).collect();
+        (lines, ["a".to_owned()].into(), expected)
+    }
+
+    #[test]
+    fn model_figures_partial_task_events_preserve_size_and_kind() {
+        let (lines, ids, expected) = case();
+        assert_eq!(size_events("fixture", &ids, lines), expected);
+    }
+
+    #[test]
+    fn model_figures_reader_uses_canonical_task_events() {
+        let (lines, ids, expected) = case();
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let path = store.topic_path("fixture").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, lines.join("\n") + "\n").unwrap();
+        assert_eq!(sizes_of(&store, "fixture", &ids), expected);
+    }
 }

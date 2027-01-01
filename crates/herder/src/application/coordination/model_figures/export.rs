@@ -85,6 +85,7 @@ pub(in crate::application::coordination) fn previews(
     logical_id: impl Fn(&str) -> String,
 ) -> Vec<Preview> {
     let usage = stats(report);
+    let from_ms = report["fromUtc"].as_u64().and_then(|seconds| seconds.checked_mul(1000));
     let mut groups = BTreeMap::<(String, String), BTreeMap<Group, Totals>>::new();
     for row in rows.iter().filter(|r| r.outcome != Outcome::Cut) {
         let id = logical_id(&row.model);
@@ -106,7 +107,9 @@ pub(in crate::application::coordination) fn previews(
             totals.seconds.0 += seconds.round() as u64;
             totals.seconds.1 += 1;
         }
-        if row.has_all_sessions && !row.sessions.is_empty() {
+        if from_ms.is_some_and(|from| row.started_ms >= from)
+            && row.has_all_sessions && !row.sessions.is_empty()
+        {
             let sample = |id: &String| usage.get(id.as_str()).copied().unwrap_or_default();
             if let Some(n) = row
                 .sessions
@@ -179,6 +182,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn model_figures_full_usage_window_is_required() {
+        let row = Row {
+            model: "opencodex/gpt-6-luna-max".into(),
+            size: Size::M,
+            kind: Kind::Other,
+            outcome: Outcome::First,
+            minutes: Some(1.),
+            sessions: vec!["in-window".into()],
+            started_ms: 1_000,
+            has_all_sessions: true,
+        };
+        let report = json!({"fromUtc": 1, "jobs":[{"branches":[
+            {"session":"in-window","percentOfWeek":0.5,"models":{"m":{"tokens":[100]}}},
+            {"session":"partial","percentOfWeek":0.1,"models":{"m":{"tokens":[10]}}}
+        ]}]});
+        let mut rows = vec![row.clone(); 5];
+        rows.extend(vec![Row {
+            started_ms: 999, sessions: vec!["partial".into()], ..row.clone()
+        }; 5]);
+        let sample = |rows: &[Row], report: &Value| {
+            let previews = previews(rows, report, &json!({}), "2027-01-01", "test-1234", str::to_owned);
+            serde_json::to_value(&previews[0]).unwrap()["file"]["sources"][0]["rows"][0].clone()
+        };
+        let full = sample(&rows, &report);
+        assert_eq!(full["samples"], 10);
+        assert_eq!(full["seconds"], 60);
+        assert_eq!(full["tokens"], 100);
+        assert_eq!(full["limit_share"], 0.5);
+        let old = sample(&rows[5..], &report);
+        assert_eq!(old["samples"], 5);
+        assert_eq!(old["tokens"], Value::Null);
+        assert_eq!(old["limit_share"], Value::Null);
+        let mut unknown = report;
+        unknown.as_object_mut().unwrap().remove("fromUtc");
+        let unknown = sample(&rows, &unknown);
+        assert_eq!(unknown["tokens"], Value::Null);
+        assert_eq!(unknown["limit_share"], Value::Null);
+    }
+
+    #[test]
     fn local_fixture_exports_only_public_aggregates_and_passes_the_repository_validator() {
         let row = Row {
             model: "opencodex/gpt-6-luna-max".into(),
@@ -198,7 +241,7 @@ mod tests {
             };
             5
         ]);
-        let report = json!({"jobs":[{"title":"private project","branches":[
+        let report = json!({"fromUtc": 0, "jobs":[{"title":"private project","branches":[
             {"session":"private-session","percentOfWeek":0.5,"models":{"m":{"tokens":[10,20,30,40]}}}
         ]}]});
         let previews = previews(
