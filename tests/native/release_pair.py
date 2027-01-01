@@ -87,6 +87,7 @@ class Node:
         seed = json.loads(subprocess.check_output([self.bins / "ahap-owner-bootstrap", protected], timeout=15))
         runner = self.root / "herder_zcode_ahap"
         shutil.copy2(peer.bins / runner.name, runner)
+        runner.chmod(0o700)
         owner = {"kind": "zcode", "principal": OWNER, "node": self.root.name,
                  "instance": self.root.name, "executable": str(runner), "code_home": str(self.root),
                  "cwd": str(self.root), "ahap_env": {"AHAP_ZCODE_TRANSPORT": "official-server", "AHAP_ZCODE_CWD": str(self.root)},
@@ -102,6 +103,7 @@ class Node:
                "AGENT_HERDER_MESHD_SOCKET": str(self.root / "mesh"),
                "AGENT_HERDER_MESHD_SERVICE_SOCKET": str(self.socket),
                "AGENT_HERDER_MESHD_ALLOWED_PEERS": peer.key}
+        (self.root / "leases").mkdir(mode=0o700)
         log = stack.enter_context((self.root / "log").open("w"))
         self.process = subprocess.Popen([self.bins / "herder-http", "--listen", f"127.0.0.1:{self.port}",
                                          "--trusted-owner-profile", config], cwd=self.root, env=env, stderr=log)

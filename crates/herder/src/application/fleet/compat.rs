@@ -26,7 +26,7 @@ pub fn mcp_metadata(protocol: &str) -> Value {
 }
 
 pub fn describe_instances(reply: &mut Value) {
-    if let Some(rows) = reply["instances"].as_array_mut() {
+    if let Some(rows) = reply.get_mut("instances").and_then(Value::as_array_mut) {
         for row in rows.iter_mut().filter(|row| row.is_object()) {
             row[FIELD] = advertisement();
         }

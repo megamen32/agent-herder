@@ -1,6 +1,6 @@
-# External Adapter Protocol (AHAP) — v0.1
+# External Adapter Protocol (AHAP) — v0.2
 
-**Status:** v0.1; support negotiated per instance.
+**Status:** v0.2; support negotiated per instance. The v0.1 envelope remains readable.
 **Goal:** let any harness adapter of agent-herder be implemented in any
 language that can speak JSON-RPC 2.0 over stdio (Go, Rust, Python, C, …).
 
@@ -166,6 +166,24 @@ Other capability fields are optional:
 MCP lists the union after `ahap_list_adapters`, then checks the selected
 `instance_id` for each call. That field is stripped before dispatch. Advertised
 `init` runs lazily before first use. Reconnect requires a fresh handshake.
+
+## Version negotiation
+
+AHAP uses its own `major.minor`, not the Herder build number or the MCP
+transport date. A minor only adds fields or capabilities. A major is required
+to remove an existing field or change its interpretation. The caller must not
+use an optional method/feature that the selected adapter did not advertise.
+
+- Stdio keeps the original `ahapVersion: "0.1"` in the initialize request so
+  released adapters can read it. Both endpoints advertise `protocolVersion`,
+  `buildVersion`, and `capabilities` in the handshake; an absent version means
+  the legacy 0.1 peer. Treat capabilities that were not declared as absent.
+- MCP carries AHAP negotiation under `capabilities.experimental["agent-herder/ahap"]`
+  in initialize (separate from MCP's own `protocolVersion`). The existing
+  `ahap_list_adapters` result shows each adapter's version and capabilities.
+- Equal majors connect regardless of minor. Incompatible majors return a plain
+  update instruction: `-32002` means update the Herder/client, `-32003` means
+  update the adapter/bridge. The mismatch affects only that connection.
 
 ## Portable DTO schemas
 

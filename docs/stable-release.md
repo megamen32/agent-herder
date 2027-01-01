@@ -2,7 +2,9 @@
 
 The owner's decision of 31.12.2026: a dev build that passed the full CI and has worked on server-100 for two hours of
 real work becomes a stable version `vX.Y.Z` without a model or a manual tag. Exactly the commit that ran is tagged;
-commits that landed meanwhile go into the next version.
+commits that landed meanwhile go into the next version. The stable tag takes its number from the running
+`X.Y.Z-dev.N+g<commit>`, not from a new version calculation at publication. If the number is already released,
+bump the product version on main; the unnumbered or stale candidate does not hold rollouts.
 
 ## What counts as worked
 
@@ -40,7 +42,7 @@ Copy the script and save the workflow recipe once:
 ```sh
 install -Dm755 scripts/stable_release.py ~/.local/lib/stable-release/stable_release.py
 install -Dm644 scripts/stable_release_scan.py scripts/release_channel.py scripts/release_reliability.py \
-  ~/.local/lib/stable-release/
+  scripts/herder_version.py ~/.local/lib/stable-release/
 # pass deploy/workflows/stable-release.json to workflow_save on opencode-noticeplace-local
 ```
 

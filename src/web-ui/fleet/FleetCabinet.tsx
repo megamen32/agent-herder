@@ -111,7 +111,7 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
    return <li key={host.hostId}><button type="button" className="fleet-machine" aria-pressed={hostId===host.hostId} disabled={!loaded} onClick={()=>pick(hostId===host.hostId?'':host.hostId)}>
     <span className="row-top"><strong>{machineName(host)}</strong><span className={`state ${loaded?machineTone(host):''}`}>{loaded?machineStatus(host):'Проверяю…'}</span></span>
     <span className="row-sub">{loaded&&host.state!=='ready'?machineReason(host):machineCountsLabel(counts)}</span>
-    {loaded&&host.herder&&<span className="row-sub">{fleetVersionLabel(host.herder)}</span>}
+    {loaded&&<span className="row-sub">{fleetVersionLabel(host.herder??{})}</span>}
    </button></li>;})}</ul>
   {loaded&&<section className="fleet-chats" aria-label="Последние чаты">
    <div className="fleet-chats-head"><h2 className="section-title">{selected?`Чаты: ${machineName(selected)}`:'Последние чаты'}</h2>

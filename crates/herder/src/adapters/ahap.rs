@@ -499,7 +499,9 @@ impl AhapClient {
             &config.harness,
         )
         .map_err(|cause| {
-            if let AhapError::NotSubmitted(message) = &cause {
+            if let AhapError::NotSubmitted(message) = &cause
+                && negotiation::is_refusal_message(message)
+            {
                 crate::qlog!("[agent-herder] AHAP {}: {message}", config.instance_id);
             }
             AhapError::Initialization { phase: "initialize", cause: Box::new(cause) }

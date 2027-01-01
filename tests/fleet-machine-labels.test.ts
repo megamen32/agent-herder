@@ -1,6 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import {machineName,machineStatus,machineReason} from '../src/web-ui/fleet/machine-labels.js';
-import {machineChatCounts,sessionWhen,machineCountsLabel,machineTone,chatTitle} from '../src/web-ui/fleet/FleetCabinet.js';
+import {machineChatCounts,sessionWhen,machineCountsLabel,machineTone,chatTitle,fleetVersionLabel} from '../src/web-ui/fleet/FleetCabinet.js';
 import type {FleetHost} from '../src/mesh/fleet-contract.js';
 const host=(patch:Partial<FleetHost>={}):FleetHost=>({hostId:'MacBook-Pro-User.local',label:'MacBook-Pro-User.local',state:'unavailable',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[],...patch});
 // Fast unit expected <1s/max3s: agent outage must not claim the computer is off or expose raw diagnostic payloads.
@@ -47,6 +47,13 @@ describe('machine cabinet summaries',()=>{
   expect(chatTitle('New session - 2026-12-25T19:57:18.727Z')).toBe('Без названия');
   expect(chatTitle(' ')).toBe('Без названия');
   expect(chatTitle('New session handling')).toBe('New session handling');
+ });
+ it('shows the build, negotiated protocol and which machine to update',()=>{
+  expect(fleetVersionLabel({version:'0.3.0-dev.42+g0123456789ab',protocolVersion:'1.1',compatibility:'compatible'}))
+   .toBe('0.3.0-dev.42+g0123456789ab · протокол 1.1 · Совместимо');
+  expect(fleetVersionLabel({compatibility:'update_peer'})).toContain('обновите этот узел');
+  expect(fleetVersionLabel({compatibility:'update_local'})).toContain('на этой машине');
+  expect(fleetVersionLabel({compatibility:'legacy'})).toContain('версия не сообщена');
  });
  it('formats recent chat time without exposing an ISO timestamp',()=>{
   expect(sessionWhen('2026-12-29T08:00:00Z',Date.parse('2026-12-29T08:05:00Z'))).toBe('5 мин. назад');

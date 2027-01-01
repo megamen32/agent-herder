@@ -31,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_channel  # noqa: E402
 import release_reliability as rr  # noqa: E402
-from herder_version import Commit, notes_from, patch_error, promotion_tag  # noqa: E402
+from herder_version import Commit, notes_from, patch_error, promotion_tag, resolve_pr_titles  # noqa: E402
 from stable_release_scan import (  # noqa: E402, F401
     ALLOWED_HOME_NAMES, SECRET_PATTERNS, changes, fetch_ci_bundle, fetch_dev_bundle,
     scan_notes, scan_public_package,
@@ -218,7 +218,8 @@ def probe_health(port):
         response = connection.getresponse()
         body = response.read(1024)
         report = json.loads(body.decode() or "{}")
-        return response.status == 200 and report.get("ok") is True, report.get("version")
+        version = report.get("version")
+        return response.status == 200 and report.get("ok") is True, version if isinstance(version, str) else None
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
         return False, None
     finally:
@@ -535,7 +536,8 @@ def patch_changes(args, base, tag, sha):
     for row in rows:
         subject, _, body = row["commit"]["message"].partition("\n")
         commits[row["sha"]] = Commit(row["sha"], tuple(p["sha"] for p in row["parents"]), subject, body)
-    return patch_error(tag, base, notes_from(commits, sha), diff.get("status") == "ahead")
+    notes = resolve_pr_titles(notes_from(commits, sha), args.repo)
+    return patch_error(tag, base, notes, diff.get("status") == "ahead")
 
 
 def tick(args, journal_path=None):
@@ -612,7 +614,7 @@ def tick(args, journal_path=None):
             if verdict == "release":
                 try:
                     patch_problem = patch_changes(args, latest_stable, tag, sha)
-                except (RuntimeError, ValueError, KeyError) as error:
+                except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
                     patch_problem = f"Cannot verify the patch range: {error}"
                 existing = tag_sha(args, tag) if patch_problem is None else None
                 if patch_problem:

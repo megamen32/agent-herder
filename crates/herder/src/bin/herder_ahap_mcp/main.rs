@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let config = core::parse_config(&std::fs::read_to_string(config_path)?)?;
     let mut clients: HashMap<String, AhapClient> = HashMap::new();
+    let mut incompatible = None;
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         let line = line?;
@@ -48,9 +49,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let method = request["method"].as_str().unwrap_or("");
         let response = match method {
             "initialize" => {
-                core::initialize(&request["params"])
+                let response = core::initialize(&request["params"]);
+                incompatible = response.get("error").cloned();
+                response
             }
             "ping" => json!({"result":{}}),
+            _ if incompatible.is_some() => json!({"error":incompatible}),
             "tools/list" => {
                 let methods: Vec<String> = clients
                     .values()
@@ -149,7 +153,8 @@ fn error_text(error: &AhapError) -> String {
             "OutcomeUnknown: operation may have happened; verify before retrying".into()
         }
         AhapError::Initialization { cause, .. } => match cause.as_ref() {
-            AhapError::NotSubmitted(message) => message.clone(),
+            AhapError::NotSubmitted(message)
+                if herder::adapters::ahap_contract::negotiation::is_refusal_message(message) => message.clone(),
             _ => "adapter initialization failed".into(),
         },
         other => format!("AHAP error: {other:?}"),

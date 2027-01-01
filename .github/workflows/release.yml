@@ -22,6 +22,9 @@ concurrency:
 
 jobs:
   check:
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -43,6 +46,7 @@ jobs:
           python3 scripts/check_replaced_code.py --expiry-only --version "$VERSION"
       - name: Generate the release notes and reject a patch with non-repairs
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.check.outputs.version }}
           BASE: ${{ steps.check.outputs.notes_base }}
           PREVIOUS_STABLE: ${{ steps.check.outputs.previous_stable }}
@@ -50,8 +54,11 @@ jobs:
           set -o pipefail
           number="$(python3 scripts/herder_version.py build --tag "$TAG")"
           python3 scripts/herder_version.py notes --base "$BASE" --version "$number" \
-            --previous-stable "$PREVIOUS_STABLE" --repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" |
-            python3 scripts/release_channel.py notes > notes.md
+            --previous-stable "$PREVIOUS_STABLE" --github-repository "$GITHUB_REPOSITORY" \
+            --repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" | python3 scripts/release_channel.py notes > notes.md
+          if [[ -z "$PREVIOUS_STABLE" && "$TAG" != *-rc.* ]]; then
+            PYTHONPATH=scripts python3 -B -c 'from pathlib import Path; from stable_release_scan import scan_notes; hits = scan_notes(Path("notes.md").read_text()); raise SystemExit(f"First stable notes need a privacy review: {hits}" if hits else 0)'
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: numbered-release-notes
@@ -111,7 +118,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
           PRERELEASE: ${{ needs.check.outputs.prerelease }}
-        run: |\n          # The figures from real runs are added after the rollout, by the same script on the server.
+        run: |
+          # The figures from real runs are added after the rollout, by the same script on the server.
           printf '\n' >> notes.md
           python3 scripts/release_reliability.py unmeasured "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> notes.md
           gh release create "$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \

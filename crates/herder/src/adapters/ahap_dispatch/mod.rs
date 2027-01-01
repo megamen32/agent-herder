@@ -180,17 +180,9 @@ impl<'a> Profile<'a> {
                 Err(PARAMS)
             }
             "initialize" => {
-                use crate::compatibility::Compatibility::{UpdateLocal, UpdateRemote};
-                let code = match negotiation::compatible(params["protocolVersion"].as_str()) {
-                    UpdateLocal => Some(negotiation::UPDATE_ADAPTER),
-                    UpdateRemote => Some(negotiation::UPDATE_CLIENT),
-                    _ => None,
-                };
-                if let Some(code) = code {
-                    Err(fault(code, negotiation::refusal(code).expect("known version refusal")))
-                } else {
-                    Ok(Action::Initialized(self.initialize_result()))
-                }
+                negotiation::check_client(params["protocolVersion"].as_str())
+                    .map_err(|(code, message)| fault(code, message))?;
+                Ok(Action::Initialized(self.initialize_result()))
             }
             _ if phase == Phase::New => Err(INVALID),
             "shutdown" if params == json!({}) => Ok(Action::Shutdown),

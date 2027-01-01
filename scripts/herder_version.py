@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compute the version of a build and render the PRs that actually landed in it."""
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import json
 import re
 import subprocess
 import sys
@@ -86,6 +87,9 @@ def notes_from(commits, head):
         visited.add(sha)
         commit = commits[sha]
         subject, body, pr = commit.subject, commit.body, ""
+        if subject.startswith("Herder integration CI v1 "):
+            pending.extend(commit.parents)
+            continue
         if match := PR_MERGE.fullmatch(subject):
             if match[2].rsplit("/", 1)[-1] == "integration":
                 pending.extend(commit.parents)
@@ -106,6 +110,35 @@ def notes_from(commits, head):
             notes.append(Note(sha, subject, pr, bool(re.search(r"^BREAKING CHANGE:", body, re.M))))
             prs.add(pr)
     return notes
+
+
+def apply_pr_titles(notes, titles):
+    # Keep the BREAKING CHANGE marker from the merged history.
+    return [replace(note, title=titles[note.pr]) if note.pr in titles else note for note in notes]
+
+
+def resolve_pr_titles(notes, repo):
+    # Read-only GitHub edge; keep the git title if a PR has no visible title.
+    prs = sorted({n.pr for n in notes if n.pr}, key=int)
+    titles = {}
+    owner, name = repo.split("/", 1)
+    for i in range(0, len(prs), 30):
+        batch = prs[i:i + 30]
+        fields = " ".join(f"pr{n}:pullRequest(number:{int(n)}){{title}}" for n in batch)
+        query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){" + fields + "}}"
+        result = subprocess.run(["gh", "api", "graphql", "-f", f"query={query}",
+                                 "-f", f"owner={owner}", "-f", f"name={name}"],
+                                capture_output=True, text=True, timeout=30)
+        try:
+            rows = json.loads(result.stdout).get("data", {}).get("repository") or {}
+        except (ValueError, AttributeError):
+            rows = {}
+        for n in batch:
+            if title := (rows.get(f"pr{n}") or {}).get("title"):
+                titles[n] = title
+        if any(n not in titles for n in batch):
+            print("Warning: some PR titles were unavailable; using the merged git history for them.", file=sys.stderr)
+    return apply_pr_titles(notes, titles)
 
 
 def section(note):
@@ -162,6 +195,7 @@ def main():
     notes.add_argument("--base", default="")
     notes.add_argument("--previous-stable", default="")
     notes.add_argument("--version", required=True)
+    notes.add_argument("--github-repository", help="resolve the merged PR titles via GitHub")
     notes.add_argument("--repo", default="https://github.com/megamen32/agent-herder")
     args = parser.parse_args()
     head = git("rev-parse", "--verify", f"{args.head}^{{commit}}")
@@ -178,6 +212,11 @@ def main():
             parser.error(f"{args.base} is not an ancestor of {head}")
         log = git("log", "--format=%H%x1f%P%x1f%s%x1f%b%x00", f"{args.base}..{head}" if args.base else head)
         changes = notes_from(read_log(log), head)
+        if args.github_repository:
+            try:
+                changes = resolve_pr_titles(changes, args.github_repository)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                print(f"Warning: using titles in git history ({type(error).__name__}).", file=sys.stderr)
         if args.previous_stable and args.base != args.previous_stable:
             parser.error("a numbered release must list the whole range from the previous stable release")
         if error := patch_error("v" + args.version.removeprefix("v"), args.previous_stable, changes, True):

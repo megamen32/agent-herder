@@ -7,7 +7,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from compatibility_contract import incompatibilities
 from herder_version import (
-    Commit, Note, build_version, core_version, notes_from, patch_error, promotion_tag, read_log, render, section,
+    Commit, Note, apply_pr_titles, build_version, core_version, notes_from, patch_error, promotion_tag,
+    read_log, render, section,
 )
 from release_channel import last_numbered
 
@@ -41,7 +42,8 @@ class Versions(unittest.TestCase):
 class Notes(unittest.TestCase):
     def test_integration_has_the_merged_prs_not_an_integration_heading(self):
         rows = [
-            Commit("after", ("batch", "fix"), "Merge pull request #7 from repo/fix", "\nFix the door\n"),
+            Commit("after", ("marker", "fix"), "Merge pull request #7 from repo/fix", "\nFix the door\n"),
+            Commit("marker", ("batch",), "Herder integration CI v1 {group:[]}"),
             Commit("batch", ("base", "join"), "Merge pull request #6 from repo/integration"),
             Commit("join", ("previous", "breaking"), "Join #5"),
             Commit("previous", ("base",), "feat: add fleet card (#4)"),
@@ -55,6 +57,9 @@ class Notes(unittest.TestCase):
         self.assertIn("### Repairs\n\n- Fix the door ([#7](https://example.test/repo/pull/7))", text)
         self.assertNotIn("/pull/6", text)
         self.assertNotIn("replace wrong key", text)
+        named = apply_pr_titles(notes, {"4": "Set up the fleet versions", "5": "Change the wire"})
+        self.assertEqual(next(note.title for note in named if note.pr == "4"), "Set up the fleet versions")
+        self.assertEqual(section(next(note for note in named if note.pr == "5")), "Breaking")
 
     def test_patch_contains_only_repairs_and_is_based_on_previous_release(self):
         repair = Note(SHA, "Fix the adapter", "42")

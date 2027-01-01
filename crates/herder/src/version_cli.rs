@@ -1,7 +1,7 @@
 //! A version probe must exit before config, stores, or a child process are opened.
 use std::ffi::OsStr;
 
-fn requested(mut args: impl Iterator<Item = impl AsRef<OsStr>>) -> bool {
+fn requested<T: AsRef<OsStr>>(mut args: impl Iterator<Item = T>) -> bool {
     args.next().is_some_and(|arg| arg.as_ref() == "--version") && args.next().is_none()
 }
 
