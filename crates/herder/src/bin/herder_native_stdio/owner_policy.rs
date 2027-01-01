@@ -443,6 +443,28 @@ mod tests {
         assert!(value.get("error").is_none());
     }
 
+    #[test]
+    fn busy_listing_store_refuses_read_with_distinct_safe_diagnostic() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("policy.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        writer.execute_batch("CREATE TABLE intents(principal TEXT,target TEXT,state TEXT,payload_hash TEXT,native_receipt TEXT,request_key TEXT); BEGIN EXCLUSIVE;").unwrap();
+        let (_, instance, _) = setup();
+        let policy = policy(&instance, "opencode");
+        let identity = owner();
+        let code = policy.list_grants(&reader, &identity, &instance).err()
+            .expect("locked policy store cannot grant reads");
+        let reply = super::super::owner_reads::error(code);
+        assert_eq!(reply.is_error, Some(true));
+        let value = reply.structured_content.unwrap();
+        assert_eq!(value["code"], serde_json::json!("policy_unavailable"));
+        assert_eq!(value["effect"], serde_json::json!("none"));
+        assert_eq!(value["error"], serde_json::json!("sqlite_busy"));
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
     pub(super) fn policy(instance: &InstanceRef, harness: &str) -> OwnerPolicy {
         OwnerPolicy {
             principal: herder::auth::identity::PrincipalId("owner".into()),
