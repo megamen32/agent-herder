@@ -1,0 +1,9 @@
+[Unit]
+Description=Offer SSH Mac workers for Agent Herder checks
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/mac-ci/broker.env
+ExecStart=/usr/bin/python3 %h/.local/lib/mac-ci/watch.py
+TimeoutStartSec=125min
+Nice=10

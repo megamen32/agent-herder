@@ -147,6 +147,11 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
     if herder::adapters::hook_profiles::cli::handle(&raw_args).await? {
         return Ok(());
     }
+    if raw_args.len() == 2 && raw_args[1] == "--skill-review-step" {
+        let input = serde_json::from_reader(std::io::stdin().lock())?;
+        println!("{}", herder::adapters::skill_review::workflow_step(input)?);
+        return Ok(());
+    }
     if let [_, flag, days] = raw_args.as_slice()
         && flag == "--skill-review"
     {
@@ -544,7 +549,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         // shell; API, MCP and unknown paths keep their existing routes/404s.
         for path in [
             "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines", "/disks",
-            "/statistics", "/limits", "/logs", "/projects", "/settings", "/harnesses",
+            "/statistics", "/limits", "/logs", "/projects", "/skills", "/settings", "/harnesses",
             "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
         ] {
             routes = routes.route_service(path, ServeFile::new(index.clone()));
