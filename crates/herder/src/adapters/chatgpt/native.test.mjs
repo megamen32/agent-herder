@@ -1,4 +1,4 @@
-import {fillSelectors as fillFrom} from '../../../../../integrations/chrome/agent-herder/build.mjs'; import {baselineCases} from './first-baseline.test.mjs';
+import {fillSelectors as fillFrom} from '../../../../../integrations/chrome/agent-herder/build.mjs'; import {baselineCases} from './first-baseline.test.mjs'; import {activityCases} from './native-activity.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises'; import {readFileSync} from 'node:fs';
@@ -61,7 +61,7 @@ async function fixture(t, id = null) {
   return {page, call, guardInput};
 }
 
-baselineCases(fixture);
+baselineCases(fixture); activityCases(fixture);
 // Block the first picker wait; advance subsequent attempts as microtasks.
 async function holdPickerWait(page) {
   await page.evaluate(() => {

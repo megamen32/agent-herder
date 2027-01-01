@@ -54,8 +54,6 @@ def forced(pr):
     if not any(row.get('name')=='full-ci' for row in pr.get('labels',())):
         return False
     head = pr.get('head') or {}
-    if head.get('ref','').startswith('merge-batch/'):
-        return False
     # Match the hand-built batch marker from merge-green on same-repo branches.
     # A fork cannot opt out by editing its PR body.
     head_repo = (head.get('repo') or {}).get('full_name')
@@ -65,7 +63,8 @@ def forced(pr):
 
 
 def archive_for(event, payload):
-    return event != 'pull_request' or forced(payload.get('pull_request',{}))
+    return ((event != 'pull_request' and payload.get('ref') != 'refs/heads/integration')
+            or forced(payload.get('pull_request',{})))
 
 
 def targets_for(event,ref,payload,*,intel=False):
@@ -117,6 +116,8 @@ def plan(event, ref, payload, *, cwd=None):
             if forced(pr):
                 return FULL,targets_for(event,ref,payload)
             base, head = pr['base']['sha'], pr['head']['sha']
+        elif event == 'push' and ref == 'refs/heads/integration':
+            base, head = 'origin/main', 'HEAD'
         elif event == 'push':
             base, head = payload['before'], payload['after']
         else:

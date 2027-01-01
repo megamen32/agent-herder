@@ -27,11 +27,11 @@ pub(super) fn project(row: &mut Value) {
     if !row["asked_at"].is_string() && row["created_at"].is_string() {
         row["asked_at"] = row["created_at"].clone();
     }
-    if !row["title"].is_string() {
-        row["title"] = row["session"]["nativeSessionId"]
+    if row["title"].as_str().is_none_or(|title| title.trim().is_empty()) {
+        row["title"] = Value::from(row["session"]["title"]
             .as_str()
-            .or_else(|| row["run_id"].as_str())
-            .map_or_else(|| row["source"].clone(), Value::from);
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(if row["source"] == "workflow" { "Процесс" } else { "Вопрос агента" }));
     }
     if !row["fields"].is_array() {
         row["fields"] = if row["kind"] == "secret" {
@@ -239,6 +239,19 @@ pub(crate) async fn answer(
         Ok(true) => Ok("answered"),
         Err(e) if e.0 == StatusCode::BAD_REQUEST => Err(e),
         _ => Ok("unconfirmed"),
+    }
+}
+
+#[test]
+fn question_titles_do_not_fall_back_to_routing_ids() {
+    for (mut row, title) in [
+        (json!({"source":"workflow","run_id":"internal-run"}), "Процесс"),
+        (json!({"source":"human_request","session":{"nativeSessionId":"internal-session"}}), "Вопрос агента"),
+        (json!({"title":" ","session":{"title":"Сверка отчёта"}}), "Сверка отчёта"),
+        (json!({"title":"Заголовок вопроса","session":{"title":"Чат"}}), "Заголовок вопроса"),
+    ] {
+        project(&mut row);
+        assert_eq!(row["title"], title);
     }
 }
 

@@ -22,7 +22,6 @@ pub(crate) struct OwnerApp {
     pub(crate) waits: Arc<WaitAutomationApplication>,
     pub(crate) process: Option<Arc<ProcessAutomationApplication>>,
     pub(crate) autopilot: Option<Arc<SessionAutopilot>>,
-    pub(crate) workflows: Arc<WorkflowApplication>,
 }
 impl OwnerApp {
     /// Codex keeps MCP servers and skills only in its files: `CODEX_HOME` and the project's.
@@ -107,61 +106,6 @@ impl ApplicationPort for OwnerApp {
                     };
                 }
                 return self.waits.call(identity, automation).await;
-            }
-            if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::Workflow) {
-                return self.workflows.call(identity, request).await;
-            }
-            if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::Jobs) {
-                if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal)
-                {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":"unauthorized","effect":"none"}),
-                    ));
-                }
-                let path = JobRegistry::owner_path(
-                    &self.policy.db,
-                    &self.policy.principal.0,
-                    &self.instance.node.0,
-                    &self.instance.instance_id,
-                );
-                let list_limit = match &request {
-                    catalog::Request::JobList(input) => Some(herder::application::automation_jobs::listed(input.limit)),
-                    _ => None,
-                };
-                let workflow_response = self
-                    .workflows
-                    .call_jobs(identity, request.clone())
-                    .await?;
-                let workflow_value = workflow_response.structured_content.as_ref();
-                if !matches!(&request, catalog::Request::JobList(_)) {
-                    // A miss alone permits routing to the legacy owner registry.
-                    // Denial, corruption and an actual workflow stay authoritative.
-                    if !workflow_value.is_some_and(|value| value["code"] == "job_not_found") {
-                        return Some(workflow_response);
-                    }
-                } else if workflow_response.is_error == Some(true) {
-                    return Some(workflow_response);
-                }
-                return match JobRegistry::open(path) {
-                    Ok(jobs) => {
-                        let response = jobs.call(identity, request).await?;
-                        if let Some(limit) = list_limit
-                            && response.is_error != Some(true)
-                            && let (Some(owner), Some(workflows)) =
-                                (response.structured_content.as_ref(), workflow_value)
-                        {
-                            return Some(rmcp::model::CallToolResult::structured(
-                                serde_json::json!({
-                                    "jobs": combined_job_list(&owner["jobs"], &workflows["jobs"], limit)
-                                }),
-                            ));
-                        }
-                        Some(response)
-                    }
-                    Err(_) => Some(rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":"job_store_unavailable","effect":"none"}),
-                    )),
-                };
             }
             if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::Archive)
                 && let catalog::Request::Session(
@@ -250,12 +194,12 @@ impl ApplicationPort for OwnerApp {
                 &request,
                 &self.policy,
                 &self.workspace,
-                |address| {
+                |address, budget| {
                     let thread = self
                         .interrupt
                         .create
                         .native_control()
-                        .read_snapshot_thread(address)?;
+                        .read_search_thread(address, budget)?;
                     let path = Path::new(
                         thread["path"]
                             .as_str()
@@ -269,11 +213,11 @@ impl ApplicationPort for OwnerApp {
                     .map_err(|_| ReadError("rollout unavailable".into()))?;
                     Ok((bytes, "jsonl"))
                 },
-                |address| {
+                |address, budget| {
                     self.interrupt
                         .create
                         .native_control()
-                        .read_snapshot_thread(address)
+                        .read_search_thread(address, budget)
                 },
             ) {
                 return Some(result);
@@ -286,7 +230,7 @@ impl ApplicationPort for OwnerApp {
                 &self.policy,
                 &self.messages,
             ) {
-                return Some(result);
+                return Some(process_wait_map(result, identity, self.process.as_deref()));
             }
             if matches!(routing::specialized(routing::SpecializedStage::Inventory, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
                 && let catalog::Request::Sessions(catalog::Sessions::Inventory {
