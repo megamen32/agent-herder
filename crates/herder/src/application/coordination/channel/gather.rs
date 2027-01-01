@@ -52,29 +52,36 @@ pub fn carried<'a>(channel: &Channel, letters: Vec<&'a Post>) -> Vec<&'a Post> {
     let item = |post: &Post| post.about.as_ref().filter(|_| gathers(post)).map(|about| (task_key(&about.item), about.open));
     let newest: BTreeMap<String, u64> = letters.iter().filter_map(|post| Some((item(post)?.0, post.seq))).collect();
     let runs = |key: &str| channel.tasks.get(key).is_some_and(|task| task.goal.state == GoalState::Active);
-    let late: Vec<(String, u64)> = channel
+    let late: Vec<_> = channel
         .posts
         .iter()
-        .filter_map(|post| Some((task_key(&hand_out_member::went_on(post)?), post.seq)))
+        .filter_map(|post| Some((task_key(&hand_out_member::went_on(post)?), post)))
         .collect();
-    let offers = |post: &Post| item(post).or_else(|| hand_out_member::offered_item(post).map(|id| (task_key(&id), true)));
-    // An offer is stale when its item runs again, or a later note says it went on.
-    let stale: BTreeSet<String> = letters
-        .iter()
-        .filter_map(|post| {
-            let (key, open) = offers(post)?;
-            (open && (runs(&key) || late.iter().any(|(item, at)| item == &key && *at > post.seq))).then_some(key)
-        })
-        .collect();
+    let mut stale_offers = BTreeSet::new();
+    let mut paired_notes = BTreeSet::new();
+    for post in &letters {
+        let Some(id) = hand_out_member::offered_item(post) else { continue; };
+        let key = task_key(&id);
+        // A hand-out note is addressed to the worker whose offer went on.
+        // Match this particular offer, not every offer of the same item.
+        let note = late.iter().find(|(item, note)| {
+            item == &key && note.seq > post.seq && !post.to.is_empty() && note.to == post.to
+        });
+        if runs(&key) || note.is_some() {
+            stale_offers.insert(post.seq);
+            if let Some((_, note)) = note {
+                paired_notes.insert(note.seq);
+            }
+        }
+    }
     letters
         .into_iter()
         .filter(|post| {
-            // The note of a left-out offer says nothing the reader needs.
-            if let Some(item) = hand_out_member::went_on(post) {
-                return !stale.contains(&task_key(&item));
+            if stale_offers.contains(&post.seq) || paired_notes.contains(&post.seq) {
+                return false;
             }
-            match offers(post) {
-                Some((key, open)) => newest.get(&key).is_none_or(|seq| *seq == post.seq) && !(open && stale.contains(&key)),
+            match item(post) {
+                Some((key, open)) => newest.get(&key) == Some(&post.seq) && !(open && runs(&key)),
                 None => true,
             }
         })

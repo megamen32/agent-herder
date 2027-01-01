@@ -69,7 +69,7 @@ fn the_letter_asks_first_and_says_how_to_answer_right_after() {
 #[test]
 fn an_offer_names_its_item_and_a_note_tells_what_went_on() {
     let post = |line: &str| fold(line).posts.into_iter().next().unwrap();
-    let letter = post(r#"{"from":"herder-hands-1","text":"Fix\n\nHow to answer: when you start, goal_set {\"topic\":\"plan\",\"me\":\"b\",\"id\":\"dot-hand-out\",\"state\":\"active\"}. When you end.\"}"#);
+    let letter = post(r#"{"from":"herder-hands-1","text":"Fix\n\nHow to answer: when you start, goal_set {\"topic\":\"plan\",\"me\":\"b\",\"id\":\"dot-hand-out\",\"state\":\"active\"}. When you end."}"#);
     assert_eq!(offered_item(&letter).as_deref(), Some("dot-hand-out"));
     let note = post(r#"{"from":"herder-hands-1","text":"The item dot-hand-out went on to another worker; you need not answer it.","tag":"log"}"#);
     assert_eq!(went_on(&note).as_deref(), Some("dot-hand-out"));
