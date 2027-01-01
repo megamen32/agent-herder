@@ -14,6 +14,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import http_process_pair as pair
+import workflow_compiler
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 
 
@@ -50,6 +51,9 @@ def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int, *,
         "binary_sha256": binary_sha256,
         "port": port,
     }
+    compiler = binary.parent / "typescript"
+    if compiler.exists():
+        manifest["workflow_compiler"] = workflow_compiler.inventory(compiler)
     optional = (process_worker, process_config, process_source_sha)
     prepared = None
     if any(value is not None for value in optional) or owner_profiles:
@@ -94,6 +98,8 @@ def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int, *,
         observed = CHECK["observe_path"](str(path))
         pair.pinned_file(str(path), expected, {str(path): observed}, os.geteuid(), executable=bool(mode & 0o111))
     stage(staged, binary_sha256, source=binary)
+    if "workflow_compiler" in manifest:
+        workflow_compiler.stage_compiler(compiler, candidate, manifest["workflow_compiler"])
     if prepared is not None:
         runtime = manifest["process_runtime"]
         stage(Path(runtime["worker"]), runtime["worker_sha256"], source=prepared[0])

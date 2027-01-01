@@ -2,6 +2,17 @@
 use crate::mcp::catalog::FLAT;
 use serde_json::{json, Value};
 
+/// The `discover_projects` answer when no project can be observed: one
+/// sentence of cause and the call that helps instead. Every path that cannot
+/// read projects answers with this shape, never with a bare refusal alone.
+pub const PROJECTS_HELP: &str =
+    "discover_instances shows whether the instance is connected; sessions list still answers from registered sessions.";
+
+pub fn projects_unavailable(reason: &str) -> Value {
+    json!({"projects": [], "complete": false, "scope": "authorized_registered_sessions",
+        "reason": reason, "help": PROJECTS_HELP})
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Route<'a> {
     Primary,
@@ -209,7 +220,22 @@ pub fn bounded(tool: &str, mut replies: Vec<Reply<'_>>) -> Result<Value, &'stati
         if let Some(sources) = result["sources"].as_array_mut() {
             for source in sources {
                 if let Some(fields) = source.as_object_mut() {
-                    fields.remove("result");
+                    let metadata = fields.remove("result");
+                    // The callback collector binds its rows to this named
+                    // owner's explicit scope. Preserve that tiny proof when
+                    // optional metadata exceeds the wire limit, never invent
+                    // a scope or a process-coverage assertion.
+                    if tool == "session_list"
+                        && let Some(data) = metadata
+                        && data["scope"] == "authorized_callback_waits"
+                    {
+                        let mut proof = json!({"scope":"authorized_callback_waits"});
+                        if data["process_waits_complete"].is_boolean() {
+                            proof["process_waits_complete"] =
+                                data["process_waits_complete"].clone();
+                        }
+                        fields.insert("result".into(), proof);
+                    }
                 }
             }
         }

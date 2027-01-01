@@ -35,6 +35,15 @@ The planner gets the path up to the goal, the measure, what closed since the las
 
 Its answer becomes the note of the branch, which stays open unless the planner closed it, put it off or asked the owner. That note is the decision, so the same state never starts a second planner.
 
+If a decision depends on who last changed a file, use the relevant checkout and set `file` to the exact path relative to the current directory:
+
+```sh
+git --literal-pathspecs log -1 --follow --format='%H %an %aI' -- "$file"
+git --no-optional-locks --literal-pathspecs status --porcelain -- "$file"
+```
+
+The first command gives the last matching commit in the current branch's available history, its recorded author and author date. No result means there is no commit evidence in that checkout. If status shows local changes, report the commit separately from those changes. Name a session as the local editor only if its log records a successful edit of that file in that checkout; a GrepMesh hit can help find the event, but a mention or timestamp is not an edit. Without the event, say the local editor is unknown. Use the evidence to decide whether the condition holds, without changing the file.
+
 ## On the board
 
 The progress board shows a section «План» above «Сейчас в работе» when the project has a branch: the goal, its directions folded, inside them items and subitems. It is drawn as a tree: the goal, a card for each direction with a bar for how far its measure has come from start to target, and one mark per item (ждёт вас, застряло, в работе, в очереди, отложено, готово); the words come on a press. Two views, remembered: directions in a row under the goal (wide screens) or in a column (phones). `/unfinished?plan=<topic>` opens the plan of one project; `goal_set` and the brief `goal_list` answer this link as `plan`, and the agent gives it to the owner. Each branch says its title, its measure as «было → сейчас → цель», one status (движется, решается следующий шаг, ждёт вас, отложено до …, цель достигнута), «в работе, в очереди, готово» and the last decision. Never a percentage of closed items. «Сказать своё» passes the owner's word to a branch: `goal_set` with `say`, accepted only with `me: "owner"` and only on a branch. The branch then needs a decision at once, and its lead gets the words marked as the owner's.
@@ -46,6 +55,8 @@ The same board has a second face, «Кто кого ждёт» (`/unfinished?vie
 Put off means open, with a reason in `note` and what brings it back: a date (`due`), another item (`after`), or a condition in words (`until`, one short sentence, for example "when there are more limits"; an empty string clears it).
 
 Put-off work always has a date, so that nothing is put off for ever: `until` or `remind` without a `due` that is still ahead gets one a week later, at 10:00 in Moscow (`remind.rs`). The answer of `goal_set` and the board show it («отложено до …»), and `due` changes it.
+
+If `goal_set` sets the date for you, its `hint` tells you the date and how to override it with `due`. The date is visible in the shared list.
 
 **What the owner put off** (`remind: true`) comes back to the owner. On its day herder writes the question «Вы откладывали: … Что делаем?» on the item, once; from then on it is an ordinary question of the board, and nobody starts the item meanwhile. «Делаем сейчас» frees it for the hand-out, «Напомнить через неделю» moves the date, «Больше не нужно» cancels it. Words of the owner's own go to whoever filed it, and until those are acted on the owner is asked again the next day. Whoever starts the item ends the reminder.
 
@@ -63,7 +74,7 @@ The server instructions say in one line that what the owner wants or puts off go
 
 ## Wishes
 
-The tree replaces the files `WISHES.md` (owner, 30.12.2026). What the files did better is kept as a rule for the item: the first line of `text` is the owner's own words with the date and, where there is one, the link to the message; `gain: owner` is only for what the owner asked for. An agent's own idea begins with «Предложение агента <name>» and is never shown as the owner's wish. A standing requirement ("always do it so") is not work: it goes into the project's `AGENTS.md`.
+The shared goal tree is the only list of wishes (owner, 30.12.2026). File a wish in the same turn with `goal_set` in the project topic under the direction it serves. Start `text` with the owner's own words and include the date and a link to the message when available. Set `gain: owner` only for what the owner asked for. Begin an agent proposal with «Предложение агента <name>». When putting work off, set a `due` date; if the owner put it off, set `remind: true` as well. A standing requirement goes into the project's `AGENTS.md`, not the work queue.
 
 ## Above the projects
 

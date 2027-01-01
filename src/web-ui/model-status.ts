@@ -39,8 +39,8 @@ export function hasRestrictedProviderToken(modelId: string): boolean {
  * guard itself is never touched by either of them.
  */
 export const RESTRICTED_PROJECT_ROOTS: readonly string[] = [
-  "/home/roomhacker/PycharmProjects/TelegramAuto",
-  "/home/roomhacker/PycharmProjects/video_watching",
+  "/PycharmProjects/TelegramAuto",
+  "/PycharmProjects/video_watching",
 ];
 
 /**
@@ -78,7 +78,7 @@ export function isRestrictedProjectPath(project: string): boolean {
   const target = normalizeProjectPath(project).replace(/\\/gu, "/").replace(/\/+$/u, "").toLocaleLowerCase("en-US");
   return RESTRICTED_PROJECT_ROOTS.some((root) => {
     const canonicalRoot = normalizeProjectPath(root).replace(/\\/gu, "/").replace(/\/+$/u, "").toLocaleLowerCase("en-US");
-    return target === canonicalRoot || target.startsWith(`${canonicalRoot}/`);
+    return target === canonicalRoot || target.endsWith(canonicalRoot) || target.includes(`${canonicalRoot}/`);
   });
 }
 

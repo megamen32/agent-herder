@@ -73,6 +73,8 @@ pub mod error_code {
 
 dto!(Empty {;});
 dto!(Id {id:String;});
+dto!(ObserveTurn {id:String;turn_id:String,last_message_id:String});
+dto!(ObserveTurnResult {session_id:String,observation:crate::workflows::AskObservation;turn_id:String});
 dto!(Model {model:String;});
 dto!(FindNamed {name:String,cwd:String;});
 dto!(ListSessions {;options:ListSessionsOptions});
@@ -356,6 +358,9 @@ dto!(SessionMessageView {id:String,role:Role,parts:Vec<SessionMessagePart>;model
     native_message_id:String,native_input_type:InputType,source_command_id:String,session_id:String,
     turn_id:String,phase:String,completion_status:String,end_turn:bool,native_parent_message_id:String,
     input_id:String,timestamp:String,text:String});
+dto!(ArchiveIndexObservation {id:String,metadata:Object;});
+dto!(ArchiveObservation {messages:Vec<SessionMessageView>,
+    #[serde(rename="index_observations")] index_observations:Vec<ArchiveIndexObservation>;});
 choices!(HistorySource, "kebab-case", NativeDb);
 dto!(SessionMessageHistoryPage {session_id:String,source:HistorySource,messages:Vec<SessionMessageView>,complete:bool;});
 dto!(NativeMessageLinkage {;latest_user_id:String,final_assistant_id:String,final_assistant_native_parent_message_id:String});
@@ -404,7 +409,7 @@ dto!(ListExtensions {;options:ListExtensionsOptions});
 dto!(ListExtensionsOptions {;kind:ExtensionKind,cwd:String});
 // Never headers, environment, command arguments or a full URL: `target` is a program name or an origin.
 dto!(Extension {kind:ExtensionKind,name:String,scope:ExtensionScope,status:String;
-    error:String,transport:String,target:String,source:String,description:String});
+    error:String,transport:String,target:String,source:String,description:String,project:String});
 dto!(ApplyExtension {options:ExtensionChange;});
 choices!(ExtensionOutcome, "snake_case", Working, NeedsLogin, NotConnected, Disabled, Removed, NotConfirmed);
 // What the harness itself shows after the change; `changed:false` means it was already so.

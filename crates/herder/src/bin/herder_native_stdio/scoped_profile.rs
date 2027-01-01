@@ -30,6 +30,7 @@ pub use protected_read::read_trusted_text;
 // includes this file does not use every re-export.
 #[allow(unused_imports)]
 pub use launch::{open_http_owner,open_read_owner};
+pub(crate) use opened_owner::AdapterStartup;
 pub use opened_owner::OpenedOwner;
 #[allow(unused_imports)]
 pub use types::FleetPeerProfile;

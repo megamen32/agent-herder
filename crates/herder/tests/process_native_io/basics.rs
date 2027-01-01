@@ -238,10 +238,14 @@ fn review_native_terminal_receipt_recovery_retries_private_input_cleanup() {
     f.store
         .try_cancel_unlaunched(&record.execution_ref)
         .unwrap();
-    fs::write(directory.join("input.json"), input).unwrap();
+    fs::write(directory.join("input.json"), &input).unwrap();
+    let read_only = f.store.status_read_only(&record.execution_ref).unwrap();
+    assert!(read_only.record.receipt.unwrap().tree_complete);
+    assert_eq!(fs::read(directory.join("input.json")).unwrap(), input,
+        "an observational projection must not run terminal retention cleanup");
     let snapshot = f.store.status(&record.execution_ref).unwrap();
     assert!(snapshot.record.receipt.unwrap().tree_complete);
-    assert!(!directory.join("input.json").exists());
+    assert!(!directory.join("input.json").exists(), "ordinary status still recovers cleanup");
 }
 
 #[test]
