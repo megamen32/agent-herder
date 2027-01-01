@@ -1,8 +1,73 @@
 use super::*;
-use crate::application::coordination::{
-    channel::fold,
-    model_results::{dispatches, WorkReceipt},
+use crate::application::{
+    automation_jobs::JobState,
+    coordination::{
+        channel::fold,
+        model_results::{dispatches, WorkReceipt},
+    },
 };
+
+#[test]
+fn pr_waits_uses_the_latest_merge_green_report_in_either_format() {
+    let job = |id: &str, workflow: &str, updated_at_ms, result: Option<Value>| JobRecord {
+        id: id.into(),
+        kind: "workflow".into(),
+        request_key: id.into(),
+        state: if result.is_some() {
+            JobState::Completed
+        } else {
+            JobState::Running
+        },
+        created_at_ms: 0,
+        updated_at_ms,
+        owner_session_id: None,
+        progress: 0,
+        status_message: None,
+        result,
+        metadata: Some(json!({"workflow_name": workflow})),
+        error: None,
+    };
+    let expected_pr = "https://github.com/owner/p/pull/42";
+    for (report, expected) in [
+        (
+            json!({"going": ["owner/p#42", "not a PR", 42]}),
+            Some(expected_pr),
+        ),
+        (
+            json!({"waiting": {"checks are running": ["owner/p#42"]}}),
+            Some(expected_pr),
+        ),
+        (
+            json!({"going": [], "waiting": {"checks are running": ["owner/p#99"]}}),
+            None,
+        ),
+        (json!({"waiting": {}}), None),
+    ] {
+        let jobs = [
+            job("latest-report", "merge-green", 20, Some(report)),
+            job("pending", "merge-green", 30, None),
+            job(
+                "unrelated",
+                "another-workflow",
+                40,
+                Some(json!({"going": ["owner/p#99"]})),
+            ),
+            job(
+                "old",
+                "merge-green",
+                10,
+                Some(json!({"going": ["owner/p#1"]})),
+            ),
+        ];
+        assert_eq!(
+            pr_waits(jobs.iter()),
+            expected
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>(),
+        );
+    }
+}
 
 fn ask(id: &str, session_ref: &str, role: WorkRole) -> Dispatch {
     Dispatch {
