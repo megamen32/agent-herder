@@ -68,6 +68,17 @@ remains unconfirmed. The checkpoint code in cad7d1f3e explains why failures
 recurred: it reopened the database by name, independently of the pooled
 writer's already-open WAL.
 
+[The deployed owner refresh](https://github.com/megamen32/agent-herder/blob/cad7d1f3efe7ec57035d433db66ec731964b9a04/crates/herder/src/bin/herder_native_stdio/owner_refresh/run.rs)
+could also revalidate a profile in the serving process. The old validator
+closed a raw descriptor on the authority's main inode. On POSIX that releases
+the process's SQLite locks on that inode, so an independent legacy connection
+can obtain the exclusive lock for last-close checkpoint and unlink the WAL
+while the serving process still has it open. An isolated SQLite/strace
+reproduction is recorded in [PR #2303](https://github.com/megamen32/agent-herder/pull/2303).
+Profile validation now checks metadata and opens the database only through
+read-only SQLite. The reproduction is evidence of a deletion mechanism, not
+of which process ran it during the incident.
+
 ## PostgreSQL cutover
 
 Move when multiple hosts must write, or queue timeouts persist after long writer
