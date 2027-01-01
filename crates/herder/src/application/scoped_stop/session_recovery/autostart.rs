@@ -1,5 +1,26 @@
 //! Autostart settings and quota policy file readers.
 use super::*;
+use crate::domain::recovery::RecoveryWindow;
+
+/// Shared by discovery and both handoff checks for this live recovery owner.
+#[derive(Default)]
+pub(super) struct AgeGate(Mutex<RecoveryWindow>);
+
+impl AgeGate {
+    pub(super) fn observe(
+        &self,
+        settings: &Autostart,
+        now_ms: Option<u64>,
+    ) -> Option<RecoveryWindow> {
+        if !settings.supported() {
+            return None;
+        }
+        let now_ms = now_ms?;
+        let mut window = self.0.lock().ok()?;
+        *window = window.observe(settings.recover_within_minutes, now_ms);
+        Some(*window)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,8 +74,12 @@ struct QuotaOverride {
 }
 
 impl Autostart {
+    fn supported(&self) -> bool {
+        (1..=8).contains(&self.version)
+    }
+
     pub(super) fn enabled(&self, harness: &str, id: &str) -> bool {
-        if !(1..=8).contains(&self.version) {
+        if !self.supported() {
             return false;
         }
         let newest = |rows: &[AutostartOverride], session| {
@@ -105,10 +130,10 @@ impl Autostart {
         harness: &str,
         id: &str,
         boundary: &RecoveryBoundary,
-        now_ms: Option<u64>,
+        window: Option<RecoveryWindow>,
     ) -> bool {
         self.enabled(harness, id)
-            && now_ms.is_some_and(|now| boundary.worked_within(self.recover_within_minutes, now))
+            && window.is_some_and(|window| window.admits(boundary))
             && boundary
                 .ancestors
                 .iter()
@@ -165,6 +190,7 @@ pub(super) fn quota_policy(profile: &RecoveryProfile, harness: &str) -> QuotaPol
 fn chatgpt_boundaries_obey_the_configured_age_limit() {
     let settings: Autostart = serde_json::from_value(serde_json::json!({"version":8,"enabled":true,"recoverWithinMinutes":60,"sessions":[]})).unwrap();
     let now = 10 * 60 * 60_000u64;
+    let window = RecoveryWindow::default().observe(60, now);
     for (age, expected) in [(60 * 60_000, true), (60 * 60_000 + 1, false)] {
         let started = now - age;
         let boundary = RecoveryBoundary {
@@ -172,6 +198,6 @@ fn chatgpt_boundaries_obey_the_configured_age_limit() {
             provider:"chatgpt".into(), model:None, started_at_ms:started,
             last_work_at_ms:Some(started), failure:RecoveryFailure::Retryable, ancestors:vec![],
         };
-        assert_eq!(settings.admits("chatgpt","chatgpt::fixture",&boundary,Some(now)),expected);
+        assert_eq!(settings.admits("chatgpt","chatgpt::fixture",&boundary,Some(window)),expected);
     }
 }

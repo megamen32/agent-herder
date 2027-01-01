@@ -10,7 +10,7 @@ pub(super) mod observed_quota;
 mod tests;
 pub use profile::{RecoveryProfile, RecoveryRunner};
 pub(super) use profile::route_id;
-use autostart::{Autostart, quota_policy};
+use autostart::{AgeGate, Autostart, quota_policy};
 use handoff::{RecoveryHandoff, recovery_key};
 use profile::select_route;
 use super::{
@@ -94,6 +94,7 @@ pub struct SessionRecovery {
     profile: RecoveryProfile,
     discovery: RecoveryDiscovery,
     scan: Arc<Mutex<Scan>>,
+    age_gate: Arc<AgeGate>,
 }
 
 #[derive(Default)]
