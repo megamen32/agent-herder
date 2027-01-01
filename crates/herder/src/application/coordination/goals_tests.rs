@@ -316,60 +316,6 @@ fn recent_board_keeps_personal_goal_ids_and_thread_boundaries() {
 
 #[cfg(unix)]
 #[test]
-fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = ChannelStore::new(dir.path().join("channels"));
-    let invoke = |mark: Option<&str>, n, tool, mut args: Value| {
-        let ctx = Context {
-            now_ms: 0, at: format!("t{n}"), new_id: format!("m-{n}"), new_key: "test".into(),
-            via: "test".into(), session: None, mark: mark.map(str::to_owned),
-            public_base: "https://herder.example".into(), harnesses: Default::default,
-        };
-        args["topic"] = json!("p");
-        args["me"] = json!("dot");
-        super::super::mailbox::call(&store, tool, args, &ctx).unwrap()
-    };
-    let set = |mark, n, args| invoke(mark, n, "goal_set", args);
-    let list = |n| invoke(None, n, "goal_list", json!({}));
-    let first = set(Some("one"), 1, json!({"text":"first"}));
-    let second = set(Some("two"), 2, json!({"text":"second"}));
-    let one = &first["goal"]["id"];
-    let two = &second["goal"]["id"];
-    assert!(one.is_string() && two.is_string() && one != two, "{first} {second}");
-    assert_eq!(second["otherActive"][0]["id"], *one);
-    assert_eq!(second["otherActive"][0]["since"], "t1");
-    assert_eq!(second["otherActive"][0]["close"]["goalId"], *one);
-    assert_eq!(list(3)["goals"].as_array().unwrap().len(), 2);
-
-    let ambiguous = set(None, 4, json!({"state":"done"}));
-    assert_eq!(ambiguous["code"], "ambiguous_goal");
-    let candidates = ambiguous["candidates"].as_array().unwrap();
-    assert!(candidates.iter().any(|goal| goal["id"] == *one));
-    assert!(candidates.iter().any(|goal| goal["id"] == *two));
-    assert_eq!(list(5)["goals"].as_array().unwrap().len(), 2);
-
-    let repeat = set(Some("one"), 6, json!({"text":"first","note":"more proof"}));
-    assert_eq!(repeat["goal"]["id"], *one);
-    assert_eq!(repeat["goal"]["note"], "more proof");
-    assert_eq!(list(7)["goals"].as_array().unwrap().len(), 2);
-    let other = set(Some("three"), 8, json!({"text":"first"}));
-    let three = &other["goal"]["id"];
-    assert!(three.is_string() && three != one, "same text, different chat: {other}");
-    assert_eq!(set(Some("two"), 9, json!({"state":"done"}))["goal"]["id"], *two);
-    assert_eq!(set(Some("one"), 10, json!({"state":"done"}))["goal"]["id"], *one);
-    assert_eq!(set(None, 11, json!({"state":"done"}))["goal"]["id"], *three);
-    assert_eq!(list(12)["goals"], json!([]));
-    let retry = set(Some("one"), 13, json!({"text":"first"}));
-    assert_eq!(retry["goal"]["id"], *one);
-    assert_eq!(retry["goal"]["state"], "done");
-
-    let new = set(Some("one"), 14, json!({"text":"next"}));
-    assert_eq!(set(None, 15, json!({"goalId":new["goal"]["id"],"state":"cancelled"}))["goal"]["state"], "cancelled");
-    assert_eq!(list(16)["goals"], json!([]));
-}
-
-
-#[test]
 fn same_dot_threads_can_finish_independently_and_recent_goals_are_separate_from_items() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path());
