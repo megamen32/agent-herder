@@ -307,7 +307,7 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
             change.state = GoalState::Open;
             change.assignee = Some(String::new());
             change.due = Some(String::new());
-        } else if missing_pr || !delivery_review::proved(task, accepting, &answer.result) {
+        } else if missing_pr || !delivery_review::proved(super::channel::tree::gain(channel, task), accepting, &answer.result) {
             // A code report without a PR, or an unproved live report, is not done.
             let why = if missing_pr {
                 "No PR was reported: find the existing branch and open its PR, or report no repository changes with checked: no_code."

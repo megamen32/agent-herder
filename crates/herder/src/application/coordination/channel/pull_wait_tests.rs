@@ -138,7 +138,7 @@ fn merge_event_clears_a_future_date_and_makes_the_item_startable() {
         .held_by
         .is_some());
     let wait = current(t).unwrap();
-    let edit = update(t, wait, Reading::Waiting(Stage::Merge), None).unwrap();
+    let edit = update(&c, t, wait, Reading::Waiting(Stage::Merge), None).unwrap();
     let data = decide_task(&c, "agent-herder", edit, &clock)
         .unwrap()
         .line
@@ -149,9 +149,9 @@ fn merge_event_clears_a_future_date_and_makes_the_item_startable() {
     assert_eq!(t.deferred_by.as_deref(), Some("planner"));
     let wait = current(t).unwrap();
     assert_eq!(wait.stage, Stage::Merge);
-    assert!(update(t, wait.clone(), Reading::Waiting(Stage::Merge), None).is_none());
+    assert!(update(&c, t, wait.clone(), Reading::Waiting(Stage::Merge), None).is_none());
     for read in [Reading::Merged, Reading::Repair("PR checks failed")] {
-        let edit = update(t, wait.clone(), read, None).unwrap();
+        let edit = update(&c, t, wait.clone(), read, None).unwrap();
         let data = decide_task(&c, "agent-herder", edit, &clock)
             .unwrap()
             .line
@@ -185,7 +185,7 @@ fn a_delivered_pr_stays_open_until_merge_and_returns_to_work_if_it_goes_red() {
         (Reading::Merged, GoalState::Done),
         (Reading::Repair("PR checks failed"), GoalState::Open),
     ] {
-        let edit = update(t, wait.clone(), read, None).unwrap();
+        let edit = update(&c, t, wait.clone(), read, None).unwrap();
         assert_eq!(edit.goal.state, Some(expected));
         assert!(edit.goal.note.unwrap().contains("worker proof"));
     }
@@ -256,7 +256,7 @@ fn december_replay_keeps_pushed_items_written_and_the_harness_change_unproved() 
         missing_state.as_object_mut().unwrap().remove("state");
         assert!(reading(&missing_state, false, &wait).is_none(), "{id}: missing state must not imply delivery");
         let reading = reading(&facts, false, &wait).unwrap_or_else(|| panic!("{id}: open replay facts rejected"));
-        let edit = update(task, wait, reading, None).unwrap();
+        let edit = update(&c, task, wait, reading, None).unwrap();
         let t = super::super::task::next_task(Some(task), edit).unwrap();
         assert_eq!(t.goal.state, GoalState::Open, "{id}");
         assert!(
@@ -275,7 +275,7 @@ fn december_replay_keeps_pushed_items_written_and_the_harness_change_unproved() 
     let task = &c.tasks["harness"];
     let mut wait = delivery("https://github.com/megamen32/agent-herder/pull/2100").unwrap();
     wait.live_revision = Some("a".repeat(40));
-    let live = update(task, wait, Reading::Merged, None).unwrap();
+    let live = update(&c, task, wait, Reading::Merged, None).unwrap();
     assert_eq!(live.goal.state, Some(GoalState::Open));
     assert_eq!(live.pull_wait.unwrap().stage, Stage::Live);
 }
@@ -286,9 +286,41 @@ fn ready_userio_revision_without_real_path_acceptance_is_live_not_proved() {
     let task = &c.tasks["userio"];
     let mut wait = delivery("https://github.com/megamen32/universal-userio/pull/42").unwrap();
     wait.live_revision = Some("b".repeat(40));
-    let live = update(task, wait.clone(), reading(&serde_json::json!({"state":"MERGED"}), true, &wait).unwrap(), None).unwrap();
+    let live = update(&c, task, wait.clone(), reading(&serde_json::json!({"state":"MERGED"}), true, &wait).unwrap(), None).unwrap();
     assert_eq!(live.goal.state, Some(GoalState::Open));
     let live_wait = live.pull_wait.unwrap();
     assert_eq!(live_wait.stage, Stage::Live);
-    assert!(!super::super::delivery_review::proved(task, Some(&live_wait), "Deployment ready"));
+    assert!(!super::super::delivery_review::proved(super::super::tree::gain(&c, task), Some(&live_wait), "Deployment ready"));
+}
+
+#[test]
+fn a_reminder_or_unrelated_clause_is_not_an_automatic_pr_dependency() {
+    let c = fold(&json!({"type":"task","id":"a","text":"do","from":"owner","due":"2027-01-06","remind":true,"until":format!("{PR} is merged")}).to_string());
+    assert!(current(&c.tasks["a"]).is_none());
+    assert!(dependency(&format!("{PR} is merged and credentials are issued")).is_none());
+    assert!(dependency(&format!("{PR} is merged and rolled out on server-100")).is_some());
+}
+
+#[test]
+fn reopening_a_done_item_does_not_inherit_the_previous_delivered_pr() {
+    let one = json!({"type":"task","id":"a","from":"coord","text":"do","state":"done",
+        "pullWait":{"url":PR,"stage":"live","start":false,"rollout":true,"liveRevision":"aaa"},
+        "deliveryReview":{"status":"checked","covered":"old","missing":""}});
+    let two = json!({"type":"task","id":"a","from":"coord","state":"open","note":"repair the result"});
+    let c = fold(&format!("{one}\n{two}"));
+    let task = &c.tasks["a"];
+    assert!(task.pull_wait.is_none());
+    assert!(task.delivery_review.is_none());
+}
+
+#[test]
+fn editing_the_acceptance_criterion_requires_a_fresh_real_path_check() {
+    let one = json!({"type":"task","id":"a","from":"coord","text":"do","state":"open",
+        "gain":"owner","check":"old criterion","note":"Live check passed on aaa: old test",
+        "pullWait":{"url":PR,"stage":"verify","start":false,"rollout":true,"liveRevision":"aaa"}});
+    let two = json!({"type":"task","id":"a","from":"owner","check":"new criterion"});
+    let c = fold(&format!("{one}\n{two}"));
+    let task = &c.tasks["a"];
+    assert_eq!(task.pull_wait.as_ref().unwrap().stage, Stage::Live);
+    assert!(!task.goal.note.as_deref().unwrap_or("").contains("Live check passed on aaa:"));
 }

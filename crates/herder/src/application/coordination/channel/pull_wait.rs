@@ -1,7 +1,7 @@
 //! Pull request waits are distinct from blocked work. GitHub readings and
 //! rollout evidence arrive as data; only the mailbox owner applies changes.
 
-use super::{GoalLine, GoalState, Task, TaskLine};
+use super::{Channel, GoalLine, GoalState, Task, TaskLine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -124,6 +124,8 @@ pub(crate) fn reported(topic: &str, note: &str) -> Option<PullWait> {
 pub(crate) fn historical(topic: &str, task: &Task, now_ms: i64) -> Option<PullWait> {
     if task.pull_wait.is_some()
         || task.needs_owner
+        || task.remind
+        || task.until.as_deref().is_some_and(|until| dependency(until).is_none())
         || !matches!(
             task.goal.state,
             GoalState::Done | GoalState::Open | GoalState::Blocked
@@ -154,37 +156,31 @@ fn one_pull(text: &str) -> Option<String> {
 }
 
 fn dependency(until: &str) -> Option<PullWait> {
-    let words = until.to_lowercase();
-    let rollout = [
-        "rolled out",
-        "rollout",
-        "deployed",
-        "is live",
-        "выклад",
-        "выкачен",
-    ]
-    .iter()
-    .any(|w| words.contains(*w));
-    if !rollout
-        && !["merge", "слиян", "влит"]
-            .iter()
-            .any(|w| words.contains(*w))
-    {
-        return None;
-    }
-    // Older notes about the server-100 Herder release also use a local PR number.
-    let url = one_pull(until).or_else(|| {
-        if until.contains("https://") || !rollout || !words.contains("server-100") {
-            return None;
-        }
-        let digits: String = words
-            .split_once("pr #")?
-            .1
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        (digits.parse::<u64>().ok()? > 0).then(|| format!("{HERDER_REPO}{digits}"))
-    })?;
+    let words = until.trim().trim_end_matches('.').to_ascii_lowercase();
+    // An until condition may also require credentials, approval, or a second
+    // action. Only a complete, unambiguous PR-only expression is ours to clear;
+    // all other expressions remain with the ordinary planner.
+    let (url, suffix) = if let Some(url) = one_pull(until) {
+        let prefix = words.strip_prefix("pr ").unwrap_or(&words);
+        let lower_url = url.to_ascii_lowercase();
+        let suffix = prefix.strip_prefix(lower_url.as_str())?.trim();
+        (url, suffix)
+    } else {
+        let tail = words.strip_prefix("the release with pr #")?;
+        let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+        if digits.parse::<u64>().ok()? == 0 { return None; }
+        let suffix = tail.strip_prefix(digits.as_str()).trim();
+        if suffix != "is live on server-100" { return None; }
+        (format!("{HERDER_REPO}{digits}"), suffix)
+    };
+    let rollout = match suffix {
+        "merged" | "is merged" | "влит" | "слит" => false,
+        "merged and rolled out" | "is merged and rolled out"
+        | "merged and rolled out on server-100" | "is merged and rolled out on server-100"
+        | "is deployed" | "deployed" | "is live" | "is live on server-100"
+        | "выложен" | "выкачен" | "слит и выложен" => true,
+        _ => return None,
+    };
     Some(PullWait::new(url, true, rollout))
 }
 
@@ -218,10 +214,15 @@ pub(crate) fn repair_wait(task: &Task) -> Option<&PullWait> {
 }
 
 pub(crate) fn current(task: &Task) -> Option<PullWait> {
-    if !matches!(task.goal.state, GoalState::Open | GoalState::Blocked) || task.needs_owner {
+    if !matches!(task.goal.state, GoalState::Open | GoalState::Blocked) || task.needs_owner || task.remind {
         return None;
     }
     if let Some(wait) = &task.pull_wait {
+        if let Some(until) = &task.until
+            && (!wait.start || !dependency(until).is_some_and(|d| d.url == wait.url && d.rollout == wait.rollout))
+        {
+            return None;
+        }
         if crate::workflows::autopilot::pull_url(&wait.url).as_ref() == Some(&wait.url) {
             return (!matches!(
                 wait.stage,
@@ -232,9 +233,6 @@ pub(crate) fn current(task: &Task) -> Option<PullWait> {
     }
     if let Some(until) = &task.until {
         return dependency(until);
-    }
-    if task.remind {
-        return None;
     }
     let note = task.goal.note.as_deref()?;
     // Read back items written by older hand-out runs. Don't treat PR links in
@@ -301,6 +299,7 @@ pub(crate) fn reading(pull: &Value, rolled_out: bool, wait: &PullWait) -> Option
 /// A resolved wait changes the item and releases it through the ordinary
 /// task decision, with the original proof and the PR address intact.
 pub(crate) fn update(
+    channel: &Channel,
     task: &Task,
     mut wait: PullWait,
     reading: Reading,
@@ -316,6 +315,7 @@ pub(crate) fn update(
         },
         ..TaskLine::default()
     };
+    let start = wait.start;
     match reading {
         Reading::Waiting(stage)
             if task.pull_wait.as_ref() == Some(&wait) && stage == wait.stage =>
@@ -341,8 +341,9 @@ pub(crate) fn update(
                 }
                 None => "PR merged (rollout not configured)".into(),
             };
-            let owner = task.gain == Some(super::plan::Gain::Owner);
-            let accepted = super::delivery_review::proved(task, Some(&wait), result);
+            let gain = super::tree::gain(channel, task);
+            let owner = gain == super::plan::Gain::Owner;
+            let accepted = super::delivery_review::proved(gain, Some(&wait), result);
             // Merge-only is not an implicit waiver for a runtime change.
             let accept_now = accepted
                 && (!owner
@@ -399,7 +400,9 @@ pub(crate) fn update(
     }
     line.due = Some(String::new());
     line.remind = Some(false);
-    line.until = Some(String::new());
+    if start {
+        line.until = Some(String::new());
+    }
     Some(line)
 }
 

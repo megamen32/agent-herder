@@ -459,3 +459,33 @@ test("an unavailable owner scope review distinguishes delivered evidence from mi
   assert.match(seen.stuck[0].why, /охват просьбы владельца не проверен/);
   assert.match(seen.stuck[0].why, /проверено на рабочем пути/);
 });
+
+test("delivery verification is independently visible and filterable", () => {
+  const pr = "https://github.com/o/r/pull/42";
+  const fixtures = [task("checking", { size: "S", standing: "pull",
+    delivery: { url: pr, stage: "verify" }, pullWait: { url: pr, stage: "verify" } })];
+  const rows = page.view(fixtures, [], [], [], now, "t");
+  assert.equal(rows.queue[0].kind, "pull");
+  assert.match(page.headline(rows), /ждёт доставки/);
+  assert.equal(drawn.filterRows(rows, new Set(["open"])).queue.length, 1);
+  assert.equal(drawn.filterRows(rows, new Set(["pull"])).queue.length, 0);
+});
+
+test("unsized delivery keeps the PR and stage beside its assigned verifier", () => {
+  const pr = "https://github.com/o/r/pull/42";
+  const rows = page.view([task("manual", { assignee: "coordinator",
+    delivery: { url: pr, stage: "live" } })], [], [], [], now, "t");
+  assert.match(rows.rest[0].why, /выложено · нужна проверка/);
+  assert.equal(rows.rest[0].pr, pr);
+});
+
+test("every persisted delivery filter has an actual toggle", () => {
+  const source = html.slice(html.indexOf("const filtersOf = counts"), html.indexOf('$("filters").addEventListener("click"'));
+  const buttons = [];
+  const bar = { replaceChildren(...children) { buttons.push(...children); }, querySelector() {} };
+  const button = () => ({ dataset: {}, setAttribute() {}, append() {} });
+  const filters = new Function("$", "document", "el", "mark", "WORDS", "hidden",
+    source + ";return filtersOf")( () => bar, {}, button, () => "", {}, drawn.readHidden('["pull"]'));
+  filters({ pull: 1 });
+  assert(buttons.some(b => b.dataset.state === "pull"));
+});

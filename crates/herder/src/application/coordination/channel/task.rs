@@ -64,6 +64,8 @@ pub struct TaskLine {
     pub(crate) pull_wait: Option<super::pull_wait::PullWait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) delivery_review: Option<super::delivery_review::Review>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) review_words: Option<String>,
     /// The items to close first; an empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<String>>,
@@ -152,6 +154,8 @@ pub struct Task {
     pub deferred_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) delivery_review: Option<super::delivery_review::Review>,
+    #[serde(skip)]
+    pub(crate) review_words: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
     /// A condition in words; its branch's planner looks at it again.
@@ -274,13 +278,16 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let due = line.due.clone().or_else(|| current.and_then(|t| t.due.clone()));
     let until = line.until.clone().or_else(|| current.and_then(|t| t.until.clone()));
     let deferred_by = super::deferred::author(current, &line, due.as_deref(), until.as_deref());
-    let pull_wait = line.pull_wait.clone().or_else(|| {
-        let t = current?;
+    let reopened = current.is_some_and(|t| !t.goal.state.open() && asked.is_some_and(GoalState::open));
+    let check_changed = current.is_some_and(|t| line.goal.check.as_ref().is_some_and(|check| (!check.trim().is_empty()).then_some(check.as_str()) != t.goal.check.as_deref()));
+    let scope_changed = check_changed || text_changed;
+    let mut pull_wait = line.pull_wait.clone().or_else(|| {
+        let t = current.filter(|_| !reopened)?;
         (line.goal.state.is_none_or(|s| s == t.goal.state) && line.until.is_none()
             || t.pull_wait.as_ref().is_some_and(super::pull_wait::kept_during_work) && asked != Some(GoalState::Cancelled))
             .then(|| t.pull_wait.clone()).flatten()
     });
-    let goal = match current {
+    let mut goal = match current {
         None => next_goal(
             None,
             GoalLine {
@@ -302,6 +309,23 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
             goal
         }
     };
+    // A previous acceptance receipt belongs to the old criterion; retain the
+    // PR identity and actual revision, but require a new check on that path.
+    if scope_changed && line.pull_wait.is_none()
+        && let Some(wait) = &mut pull_wait
+        && matches!(wait.stage, super::pull_wait::Stage::Verify | super::pull_wait::Stage::Proved)
+    {
+        wait.stage = if wait.live_revision.is_some() {
+            super::pull_wait::Stage::Live
+        } else {
+            super::pull_wait::Stage::Acceptance
+        };
+        goal.note = goal.note.map(|note| note.lines().filter(|l| {
+            let l = l.trim();
+            !l.starts_with("Live check passed on ") && !l.starts_with("Check passed on delivered path:")
+                && !l.starts_with("Delivery proved")
+        }).collect::<Vec<_>>().join("\n"));
+    }
     let holder = current.and_then(|task| task.assignee.as_deref());
     let assignee = match (&line.assignee, asked) {
         (Some(_), _) => given(&line.assignee),
@@ -355,7 +379,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         tries,
         deferred_by,
         pull_wait,
-        delivery_review: line.delivery_review.or_else(|| current.and_then(|t| t.delivery_review.clone())),
+        delivery_review: line.delivery_review.or_else(|| current.filter(|_| !reopened && !scope_changed).and_then(|t| t.delivery_review.clone())),
+        review_words: line.review_words.or_else(|| current.filter(|_| !reopened && !scope_changed).and_then(|t| t.review_words.clone())),
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),

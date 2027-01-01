@@ -333,7 +333,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
         Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and a branch whose name contains `{}` for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.", task.id)),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
         Some(PR_PART.into()),
-        super::channel::delivery_review::worker_instruction(task),
+        super::channel::delivery_review::worker_instruction(channel, task),
         Some(ANSWER_PART.into()),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n")

@@ -58,6 +58,4 @@ BezHarness показывает модель, разрешённые проек�
 
 A worker is finished once its PR is pushed and tested as far as the machine lets it. `example.hand-out` hands the result back without waiting for merge. The item releases its worker slot and [waits for the PR](../goal-tree.md), while `merge-green` handles the merge. A failed check or conflict puts the item back in the queue with its existing PR.
 
-A worker is finished once its PR is pushed and tested as far as the machine lets it: `example.hand-out` closes the item at once, and `merge-green` lands the PR and gives what breaks later to a fresh worker. An item that others wait for (`after`) stays open until its PR is merged; the workflow looks at the PR every 5 to 15 minutes without a model. After three days, three failed reads in a row or a closed PR it lets the waiting items go and says so in the note.
-
 Когда OpenCode сам подменяет модель в ходе раздачи, Herder сохраняет уже полученный ответ, не отправляя то же поручение заново. В запуске \`model_answers\` показывает запрошенную и фактическую модели; стоимость берётся из вызовов фактической модели. Следующие поручения обходят исчерпанное место по обычному списку. Через 15 минут Herder пропускает туда одно новое поручение: место вернётся в обычный маршрут, когда ответит сама запрошенная модель.

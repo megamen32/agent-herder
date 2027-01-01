@@ -40,7 +40,7 @@ pub(super) fn candidates(topic: &str, path: &Path, channel: &Channel, now_ms: i6
                     pull_wait::current(task)
                         .or_else(|| {
                             (task.goal.state == super::channel::GoalState::Open
-                                && !task.needs_owner)
+                                && !task.needs_owner && !task.remind)
                                 .then(|| pull_wait::repair_wait(task).cloned())
                                 .flatten()
                         })
@@ -90,6 +90,14 @@ async fn observe(
     (url, fact.map(|p| (p, revision)))
 }
 
+/// A subscription is not part of the observed delivery or scope question.
+fn same_observation(current: &Task, observed: &Task) -> bool {
+    if current == observed { return true; }
+    let mut observed = observed.clone();
+    observed.followers.clone_from(&current.followers);
+    *current == observed
+}
+
 fn edit(
     store: &ChannelStore,
     item: &Item,
@@ -105,7 +113,7 @@ fn edit(
         let changed = channel
             .tasks
             .get(&task_key(&item.task.id))
-            .filter(|task| **task == item.task && !super::channel::tree::cancelled(channel, task))
+            .filter(|task| same_observation(task, &item.task) && !super::channel::tree::cancelled(channel, task))
             .and_then(|task| decide(channel, task, &clock))
             .and_then(|mut line| {
                 line.goal.at = Some(ctx.at.clone());
@@ -165,7 +173,7 @@ async fn pull_round(store: ChannelStore, items: Vec<Item>) -> io::Result<()> {
                     .then(|| recovery_recipient(channel, &item.topic, task, clock.now_ms));
                 let mut wait = wait.clone();
                 wait.live_revision = live.clone();
-                pull_wait::update(task, wait, reading, recovery)
+                pull_wait::update(channel, task, wait, reading, recovery)
             }) {
                 crate::qlog!("PR wait: could not settle {}/{}: {error}", item.topic, item.task.id);
             }
@@ -241,11 +249,11 @@ async fn finish_review(store: ChannelStore, item: Item, review: Review) -> io::R
                 if !delivery_review::pending(task)
                     || !task.goal.state.open()
                     || super::channel::tree::cancelled(channel, task)
-                    || *task != item.task
+                    || !same_observation(task, &item.task)
                 {
                     return None;
                 }
-                let (mut line, child) = delivery_review::resolved(task, review.clone());
+                let (mut line, child) = delivery_review::resolved(channel, task, review.clone());
                 line.goal.at = Some(ctx.at.clone());
                 let parent = decide_task(channel, &item.topic, line, &clock).ok()?.line?;
                 let child = match child.filter(|c| !channel.tasks.contains_key(&task_key(&c.id))) {
@@ -288,15 +296,25 @@ pub async fn round(store: ChannelStore, items: Vec<Item>, ask: ReviewWords) -> i
     let (pulls, reviews): (Vec<_>, Vec<_>) =
         items.into_iter().partition(|item| item.wait.is_some());
     let review = async {
-        stream::iter(reviews.into_iter().take(2))
-            .map(|item| review_one(store.clone(), item, ask.clone()))
-            .buffer_unordered(2)
-            .for_each(|result| async {
-                if let Err(error) = result {
-                    crate::qlog!("Delivery review: {error}");
+        // Preserve the usual two-review budget. Failed writes must not take
+        // both slots forever; advance within this pass until two reviews were
+        // settled or this snapshot is exhausted. Never cancel an in-flight ask.
+        let mut reviews = reviews.into_iter();
+        let mut settled = 0;
+        while settled < 2 {
+            let batch: Vec<_> = reviews.by_ref().take(2 - settled).collect();
+            if batch.is_empty() { break; }
+            let results = stream::iter(batch)
+                .map(|item| review_one(store.clone(), item, ask.clone()))
+                .buffer_unordered(2)
+                .collect::<Vec<_>>().await;
+            for result in results {
+                match result {
+                    Ok(()) => settled += 1,
+                    Err(error) => crate::qlog!("Delivery review: {error}"),
                 }
-            })
-            .await;
+            }
+        }
     };
     let (pull, ()) = tokio::join!(pull_round(store.clone(), pulls), review);
     pull
@@ -327,5 +345,44 @@ mod tests {
             requests(&items),
             BTreeMap::from([(format!("{}42", pull_wait::HERDER_REPO), true)])
         );
+    }
+}
+
+#[cfg(test)]
+mod review_receipt_tests {
+    use super::*;
+    use super::super::channel::fold;
+
+    const QUEUED: &str = r#"{"type":"task","id":"a","from":"coord","text":"Owner: «Do this»","gain":"owner","state":"open","note":"worker report","deliveryReview":{"status":"queued"}}"#;
+
+    #[test]
+    fn subscription_change_does_not_invalidate_a_received_verdict() {
+        let c = fold(QUEUED);
+        let item = &c.tasks["a"];
+        let mut subscribed = item.clone();
+        subscribed.followers.push("observer".into());
+        assert!(same_observation(&subscribed, item));
+        subscribed.goal.check = Some("new criterion".into());
+        assert!(!same_observation(&subscribed, item));
+    }
+
+    #[tokio::test]
+    async fn two_unwritable_topic_files_do_not_starve_a_third_review() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(root.path());
+        let bad1 = root.path().join("bad1");
+        let bad2 = root.path().join("bad2");
+        std::fs::create_dir(&bad1).unwrap();
+        std::fs::create_dir(&bad2).unwrap();
+        let good = root.path().join("good.jsonl");
+        std::fs::write(&good, QUEUED).unwrap();
+        let c = fold(QUEUED);
+        let items = [bad1, bad2, good.clone()].into_iter().map(|path| Item {
+            topic:"test".into(), path, task:c.tasks["a"].clone(), wait:None,
+        }).collect();
+        round(store.clone(), items, std::sync::Arc::new(|_| Box::pin(async {
+            Some(r#"{"covered":"all","missing":""}"#.into())
+        }))).await.unwrap();
+        assert_eq!(store.read(&good).unwrap().tasks["a"].goal.state, super::super::channel::GoalState::Done);
     }
 }

@@ -28,6 +28,9 @@ pub(crate) fn pending(task: &Task) -> bool {
 /// Use provenance, not `gain`: most upkeep and many owner-gain items aren't
 /// quotes. The historical coordinator format carries a timestamp/message id.
 fn words(task: &Task) -> Option<&str> {
+    if let Some(snapshot) = &task.review_words {
+        return Some(snapshot);
+    }
     if let Some(said) = &task.owner_said {
         return Some(said);
     }
@@ -53,8 +56,8 @@ fn evidence<'a>(note: &'a str, prefix: &str) -> Option<&'a str> {
     })
 }
 
-pub(crate) fn proved(task: &Task, wait: Option<&super::pull_wait::PullWait>, note: &str) -> bool {
-    if task.gain != Some(Gain::Owner) {
+pub(crate) fn proved(gain: Gain, wait: Option<&super::pull_wait::PullWait>, note: &str) -> bool {
+    if gain != Gain::Owner {
         return true;
     }
     if let Some(revision) = wait.and_then(|w| w.live_revision.as_deref()) {
@@ -73,9 +76,12 @@ pub(crate) fn gate(
     if line.goal.state != Some(GoalState::Done) || line.delivery_review.is_some() {
         return Ok(());
     }
-    let Some(task) = current.filter(|task| task.goal.state.open()) else {
+    if current.is_some_and(|task| !task.goal.state.open()) {
         return Ok(());
-    };
+    }
+    let resulting = super::task::next_task(current, line.clone()).ok_or("task_not_found")?;
+    let task = current.unwrap_or(&resulting);
+    let gain = super::tree::gain(channel, &resulting);
     let note = line.goal.note.as_deref().unwrap_or_default();
     if line.pull_wait.is_none()
         && !task
@@ -92,9 +98,9 @@ pub(crate) fn gate(
         return Ok(());
     }
     let wait = line.pull_wait.as_ref().or(task.pull_wait.as_ref());
-    if task.gain == Some(Gain::Owner) {
+    if gain == Gain::Owner {
         if wait.is_some_and(|w| !matches!(w.stage, Stage::Live | Stage::Acceptance | Stage::Proved))
-            || !proved(task, wait, note)
+            || !proved(gain, wait, note)
         {
             return Err("live_delivery_proof_required");
         }
@@ -121,7 +127,9 @@ pub(crate) fn gate(
             line.goal.note = Some(proof);
         }
     }
-    if words(task).is_some() && !super::tree::cancelled(channel, task) {
+    if let Some(quote) = words(task)
+        && !super::tree::cancelled(channel, task) {
+        line.review_words = Some(quote.to_owned());
         line.goal.state = Some(GoalState::Open);
         line.assignee = Some(String::new());
         line.due = Some(String::new());
@@ -131,11 +139,11 @@ pub(crate) fn gate(
     Ok(())
 }
 
-pub(crate) fn worker_instruction(task: &Task) -> Option<String> {
+pub(crate) fn worker_instruction(channel: &Channel, task: &Task) -> Option<String> {
     if let Some(wait) = super::pull_wait::repair_wait(task) {
         return Some(format!("This is delivery repair. Use the existing PR {} and its branch; do not make a duplicate. Return the same PR address when repaired.", wait.url));
     }
-    if task.gain != Some(Gain::Owner) {
+    if super::tree::gain(channel, task) != Gain::Owner {
         return Some("For a PR that needs no rollout, include a line `No rollout: <why>` in your result. If the project has its own runtime revision reader and rollout is needed, say `Rollout required: <path>`.".into());
     }
     if let Some(wait) = &task.pull_wait
@@ -186,9 +194,9 @@ pub(crate) fn read(answer: &str) -> Review {
 
 /// Stable child id for this exact review. It is written before the parent
 /// changes; after a partial append the same id is found, not filed again.
-pub(crate) fn resolved(task: &Task, review: Review) -> (TaskLine, Option<TaskLine>) {
+pub(crate) fn resolved(channel: &Channel, task: &Task, review: Review) -> (TaskLine, Option<TaskLine>) {
     let child = match &review {
-        Review::Checked { missing, .. } if !missing.is_empty() => {
+        Review::Checked { covered, missing } if !missing.is_empty() => {
             let hash = super::line_id(&format!(
                 "{}|{}|{missing}",
                 task.id,
@@ -204,14 +212,13 @@ pub(crate) fn resolved(task: &Task, review: Review) -> (TaskLine, Option<TaskLin
                 urgent: Some(task.urgent),
                 goal: GoalLine {
                     from: "herder".into(),
+                    // This is the model's derived missing requirement, not a
+                    // fresh quote from the owner. Do not review already-covered
+                    // words again as if they were part of the child's scope.
                     text: Some(format!(
-                        "Uncovered owner request from {}:\n{}\n\nComplete and verify: {missing}",
-                        task.id,
-                        words(task)
-                            .unwrap_or_default()
-                            .chars()
-                            .take(3500)
-                            .collect::<String>()
+                        "Uncovered owner request from {}:\nComplete and verify: {}\nPreviously covered (not in scope): {}",
+                        task.id, missing.split_whitespace().collect::<Vec<_>>().join(" "),
+                        covered.split_whitespace().collect::<Vec<_>>().join(" ")
                     )),
                     check: Some(format!("The delivered path demonstrates: {missing}")),
                     ..GoalLine::default()
@@ -233,13 +240,14 @@ pub(crate) fn resolved(task: &Task, review: Review) -> (TaskLine, Option<TaskLin
     // The real-path check and request coverage are separate. An owner item
     // without a usable comparison remains blocked for a person to resolve;
     // Unavailable is not pending and does not repeat the free-model turn.
-    let unavailable_owner = task.gain == Some(Gain::Owner) && matches!(&review, Review::Unavailable);
+    let unavailable_owner = super::tree::gain(channel, task) == Gain::Owner && matches!(&review, Review::Unavailable);
     (
         TaskLine {
             id: task.id.clone(),
             assignee: Some(String::new()),
             after,
             delivery_review: Some(review),
+            pull_wait: task.pull_wait.clone(),
             goal: GoalLine {
                 from: "herder".into(),
                 via: Some("delivery-review".into()),
@@ -274,28 +282,75 @@ mod tests {
         assert!(prompt(task).unwrap().contains("no mandatory Codex"));
         assert!(prompt(&channel.tasks["b"]).is_none());
         let verdict = read(r#"{"covered":"Buttons","missing":"Install without Codex"}"#);
-        let (edit, child) = resolved(task, verdict.clone());
+        let (edit, child) = resolved(&channel, task, verdict.clone());
         let child = child.unwrap();
         assert_eq!(edit.goal.state, Some(GoalState::Open));
         assert_eq!(edit.after, Some(vec![child.id.clone()]));
-        assert_eq!(resolved(task, verdict).1.unwrap().id, child.id);
+        let followup = super::super::task::next_task(None, child.clone()).unwrap();
+        assert!(followup.goal.text.contains("Previously covered (not in scope): Buttons"));
+        assert!(prompt(&followup).is_none());
+
+        assert_eq!(resolved(&channel, task, verdict).1.unwrap().id, child.id);
         assert!(matches!(
             read(r#"{"covered":"","missing":""}"#),
             Review::Unavailable
         ));
-        let (unavailable, child) = resolved(task, Review::Unavailable);
+        let (unavailable, child) = resolved(&channel, task, Review::Unavailable);
         assert_eq!(unavailable.goal.state, Some(GoalState::Blocked));
         assert!(child.is_none());
         let blocked = super::super::task::next_task(Some(task), unavailable).unwrap();
         assert!(!pending(&blocked), "an unavailable review is not retried automatically");
         let mut ordinary = task.clone();
         ordinary.gain = Some(Gain::Upkeep);
-        assert_eq!(resolved(&ordinary, Review::Unavailable).0.goal.state, Some(GoalState::Done));
-        assert!(!proved(task, None, "Tests passed"));
+        assert_eq!(resolved(&channel, &ordinary, Review::Unavailable).0.goal.state, Some(GoalState::Done));
+        assert!(!proved(super::super::tree::gain(&channel, task), None, "Tests passed"));
         assert!(proved(
-            task,
+            super::super::tree::gain(&channel, task),
             None,
             "No rollout: report only\nCheck passed on delivered path: read report"
         ));
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::super::{decide_task, fold, Clock};
+    use super::*;
+
+    #[test]
+    fn closing_inherited_or_new_owner_gain_requires_live_proof() {
+        let c = fold(r#"{"type":"task","id":"root","from":"owner","text":"parent","gain":"owner"}
+{"type":"task","id":"child","from":"coord","text":"child","parent":"root"}
+{"type":"task","id":"ordinary","from":"coord","text":"ordinary","gain":"upkeep"}"#);
+        let clock = Clock { now_ms: 0, at: "2026-12-31T12:00:00Z", new_id: "proof" };
+        for (id, gain, text) in [("child", None, None), ("ordinary", Some(Gain::Owner), None), ("fresh", Some(Gain::Owner), Some("new item".into()))] {
+            let close = TaskLine {
+                id: id.into(), gain,
+                goal: GoalLine { from: "coord".into(), text, state: Some(GoalState::Done), note: Some("Tests passed".into()), ..GoalLine::default() },
+                ..TaskLine::default()
+            };
+            assert!(matches!(decide_task(&c, "agent-herder", close, &clock), Err("live_delivery_proof_required")));
+        }
+    }
+
+    #[test]
+    fn completed_scope_review_preserves_the_terminal_merge_observation() {
+        let c = fold(r#"{"type":"task","id":"a","from":"coord","text":"Owner: «Do this»","gain":"upkeep","state":"open","note":"worker report","pullWait":{"url":"https://github.com/o/r/pull/42","stage":"merged","start":false,"rollout":false},"deliveryReview":{"status":"asked"}}"#);
+        let task = &c.tasks["a"];
+        let (line, _) = resolved(&c, task, Review::Checked {covered: "done".into(), missing: "".into()});
+        let closed = super::super::task::next_task(Some(task), line).unwrap();
+        assert_eq!(closed.pull_wait.unwrap().stage, super::super::pull_wait::Stage::Merged);
+    }
+
+    #[test]
+    fn queue_preserves_owner_words_consumed_by_the_result_note() {
+        let c = fold(r#"{"type":"task","id":"a","from":"coord","text":"Ordinary title","gain":"owner","ownerSaid":"The owner's full request"}"#);
+        let clock = Clock { now_ms: 0, at: "2026-12-31T12:00:00Z", new_id: "proof" };
+        let close = TaskLine { id: "a".into(), goal: GoalLine { from: "coord".into(),
+            state: Some(GoalState::Done), note: Some("No rollout: report only\nCheck passed on delivered path: read report".into()),
+            ..GoalLine::default() }, ..TaskLine::default() };
+        let task = decide_task(&c, "agent-herder", close, &clock).unwrap().task;
+        assert!(task.owner_said.is_none());
+        assert!(prompt(&task).unwrap().contains("The owner's full request"));
     }
 }

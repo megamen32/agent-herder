@@ -230,7 +230,7 @@ let hidden = new Set();
 try { hidden = readHidden(localStorage.getItem("progress-hidden-states")); } catch { /* рамка без хранилища */ }
 const filtersOf = counts => {
   const bar = $("filters"), focused = document.activeElement?.dataset.state;
-  bar.replaceChildren(...["active", "open", "later", "done", "stuck", "ask"].map(kind => {
+  bar.replaceChildren(...["active", "open", "later", "pull", "done", "stuck", "ask"].map(kind => {
     const b = el("button", "legend-count"); b.type = "button"; b.dataset.state = kind;
     b.setAttribute("aria-pressed", String(!hidden.has(kind)));
     b.append(mark(kind), WORDS[kind] + " " + counts[kind]);

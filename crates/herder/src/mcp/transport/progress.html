@@ -189,7 +189,7 @@ function view(tasks, waiting, running, failed, now, project) {
       out.rest.push({ ...row(t), why: "исполнителя нет" });
     } else if (!dealt && t.state !== "blocked") {
       const who = t.assignee, why = t.standing === "later" ? later(t) : !who ? "исполнителя нет" : t.state === "active" ? "делает " + who : "предложено " + who;
-      if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
+      if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why: [deliveryOf(t), why].filter(Boolean).join(" · "), ...(t.delivery?.url ? { pr: t.delivery.url } : {}) });
     } else if (active && !t.needsOwner) {
       const ask = held && asks.get(t.topic + "/" + t.id);
       const fresh = now - Date.parse(t.at) < 5 * 60000;
@@ -238,7 +238,7 @@ const deliveryOf = t => {
 };
 const JAM_STATUS = "ждёт разгрузки очереди PR";
 const REVIEW_STATUS = "сверяем с просьбой владельца";
-const isPull = status => status.split(" · ").some(part => Object.values(PULL_STATUS).includes(part) || part === REVIEW_STATUS);
+const isPull = status => status.split(" · ").some(part => Object.values(PULL_STATUS).includes(part) || part === REVIEW_STATUS || part === "сверяем рабочую версию");
 function statusOf(t) {
   if (reviewingDelivery(t)) return [deliveryOf(t), REVIEW_STATUS].filter(Boolean).join(" · ");
   if (t.pullWait && !t.needsOwner) {
