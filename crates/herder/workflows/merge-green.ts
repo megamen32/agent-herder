@@ -24,6 +24,7 @@ export type Pull = {
   repo: string; number: number; title: string; labels: string[]; author: string; fork: boolean; draft: boolean;
   head: string; branch: string; base: string; mergeable: string; merge: string; rollup: string | null;
   committedMs: number; updatedMs: number; checkedMs: number; checks: Check[];
+  batchHeads?: Record<string, string>; // pinned members of a legacy merge-green batch
   joins?: number[]; // the line "Joins: #1, #2" of its description: PRs that somebody put together by hand
 };
 export type Thread = { resolved: boolean; outdated: boolean; author: string; last: string; url: string; body: string };
@@ -49,22 +50,31 @@ const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].jo
 const carries = (other: Pull, p: Pull) => other.repo === p.repo && other.number !== p.number
   && owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number);
 
-// Only the existing legacy workflow can rerun individual heads. In integration
-// mode the standing lane owns the work; do not synthesize checks or start a
-// single runner. A draft can replay only its proven one-machine short job.
-export function cancelledReruns(p: Pull, all: Pull[], off: string[], reruns: Counts, time: number): number[] {
-  if (off.includes(p.repo) || !owners.includes(p.author) || p.fork || withdrawn({ ...p, draft: false })
-    || p.branch.startsWith("ci-repair/") || p.branch === "integration" || legacyBatch(p)
-    || all.some(other => carries(other, p) || other.repo === p.repo && other.number !== p.number
-      && ((legacyBatch(other) && !other.joins?.length) || other.branch === p.base))
-    || p.committedMs < time - old || p.mergeable !== "MERGEABLE"
-    || !cut(p) || p.checks.some(check => going.includes(check.state))
-    || Object.hasOwn(reruns, `${keyOf(p)}@${p.head}`)) return [];
-  const stopped = failed(p).filter(check => check.app === "github-actions" && Number.isSafeInteger(check.run) && check.run! > 0);
-  if (!p.draft) return [...new Set(stopped.map(check => check.run!))];
-  if (p.repo !== "megamen32/agent-herder" || p.labels.includes("full-ci")) return [];
-  const short = stopped.find(check => check.name === "Rust affected crates (fast, draft)");
-  return short ? [short.run!] : [];
+const recoveryRepo = "megamen32/agent-herder", recoveryStatus = "PR short CI / recovery";
+type Pin = [number, string];
+type CheckRecovery = "short" | number[] | "leave";
+
+// A reservation is for this exact head, not the PR number or the batch's branch.
+export function checkRecovery(p: Pull, all: Pull[], batch: Pin[], off: string[], reruns: Counts, time: number): CheckRecovery {
+  if (off.includes(p.repo) || p.fork || p.branch === "integration" || legacyBatch(p)
+    || Object.hasOwn(reruns, `${keyOf(p)}@${p.head}`)
+    || batch.some(([number, head]) => number === p.number && head === p.head)
+    || all.some(other => other.repo === p.repo && other.number !== p.number && owners.includes(other.author) && !other.fork
+      && (legacyBatch(other) && other.batchHeads?.[p.number] === p.head
+        || (!Object.keys(other.batchHeads ?? {}).length && carries(other, p))))) return "leave";
+  const checks = p.checks.filter(c => c.app === "github-actions"
+    || (c.app === "status" && ["integration / batch", recoveryStatus].includes(c.name)));
+  if (checks.some(c => c.name === recoveryStatus || c.name === "integration / batch" && c.state === "SUCCESS")
+    || checks.some(c => c.state !== "CANCELLED" && c.state !== "SUCCESS")
+    || checks.some(c => c.state === "SUCCESS") && !checks.some(c => c.state === "CANCELLED")) return "leave";
+  // Wait briefly for a just-pushed head's checks and for first admission into the standing lane.
+  if (p.repo === recoveryRepo)
+    return checks.length || time - p.committedMs >= 30 * minute ? "short" : "leave";
+  // Other repositories retain their own CI definitions. Never replay a draft as a full workflow.
+  if (p.draft || !owners.includes(p.author)) return "leave";
+  const runs = [...new Set(checks.filter(c => c.app === "github-actions" && Number.isSafeInteger(c.run) && c.run! > 0)
+    .map(c => c.run!))];
+  return runs.length ? runs : "leave";
 }
 
 // Pure: what the list alone says about one PR. "ready" still has to be read for reviews.
@@ -172,7 +182,7 @@ export const requested = (body: string) => /requested|по чьей просьб
 // One page at a time: herder cuts the output of a process at 64 KiB, and GitHub gives up after 10 seconds. The first line names the next page.
 const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String){search(query:"is:pr is:open ${owners.map(owner => `user:${owner}`).join(" ")} archived:false",type:ISSUE,first:25,after:$after){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{
 number title body isDraft mergeable mergeStateStatus isCrossRepository updatedAt headRefName headRefOid baseRefName author{login} repository{nameWithOwner} labels(first:20){nodes{name}}
-commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,joins:[(.body//"")|scan("(?im)^Joins:.*")|scan("#([0-9]+)")[0]|tonumber],head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" then {name:"",app,state,run:null} else . end]|unique})'`;
+commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,batchHeads:([(.body//"")|scan("(?m)^- #([0-9]+) at ([a-f0-9]{40})$")|{key:.[0],value:.[1]}]|from_entries),labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,joins:[(.body//"")|scan("(?im)^Joins:.*")|scan("#([0-9]+)")[0]|tonumber],head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" and .app=="github-actions" then {name:"",app,state,run:null} else . end]|unique})'`;
 
 const read = `gh api graphql -f owner="\${1%/*}" -f name="\${1#*/}" -F number="$2" -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){body reviewDecision reviewThreads(first:100){nodes{isResolved isOutdated first:comments(first:1){nodes{url body author{login}}} last:comments(last:1){nodes{author{login}}}}}}}}' --jq '.data.repository.pullRequest|{body:(.body//""),reviewDecision,threads:[.reviewThreads.nodes[]|{resolved:.isResolved,outdated:.isOutdated,author:(.first.nodes[0].author.login//""),last:(.last.nodes[0].author.login//""),url:(.first.nodes[0].url//""),body:((.first.nodes[0].body//"")[0:1500])}]}'`;
 
@@ -180,22 +190,32 @@ const read = `gh api graphql -f owner="\${1%/*}" -f name="\${1#*/}" -F number="$
 const files = `ours=$(gh api "repos/$1/pulls/$2/files?per_page=100" --jq '[.[].filename]') && theirs=$(gh api "repos/$1/compare/$3...$4" --jq '[.files[].filename]') && echo "{\\"ours\\":$ours,\\"theirs\\":$theirs}"`;
 
 const rerun = `repo=$1; shift; for run in "$@"; do gh run rerun "$run" -R "$repo" --failed || exit 1; done`;
-// The observed check is attached to the latest PR commit. Reconfirm the
-// still-open head/draft and completed cancelled run before replay, never
-// dispatch a new workflow or change the PR's readiness.
-const rerunCancelled = `set -e
-repo=$1 pr=$2 head=$3 draft=$4; shift 4
-actual=$(gh api "repos/$repo/pulls/$pr" --jq '[.state,.head.sha,.draft]|@tsv')
-[ "$actual" = "$(printf 'open\t%s\t%s' "$head" "$draft")" ] || exit 1
+// Read the actual standing reservation after the dispatcher has run, not merely its candidates.
+const batchPins = `set -e
+if ! row=$(gh api "repos/$1/branches/integration" --jq '.commit.commit.message' 2>&1); then
+  case "$row" in *"(HTTP 404)"*) echo '[]'; exit 0 ;; *) echo "$row" >&2; exit 1 ;; esac
+fi
+printf '%s\\n' "$row" | jq -Rs 'if startswith("Herder integration CI v1\\n") then
+  (split("\\n")[1:]|join("\\n")|fromjson|.group + (.rest|add // []) + (if .probe then [.probe] else [] end))
+  else [] end'`;
+const currentHead = `gh api "repos/$1/pulls/$2" --jq '[.state,.head.sha,.draft,.head.repo.full_name]|@tsv'`;
+const restartShort = `set -o pipefail
+if gh workflow run pr-short-recovery.yml -R "$1" --ref main -f pr="$2" -f head="$3"; then exit 0; fi
+receipt=$(gh run list -R "$1" --workflow pr-short-recovery.yml --event workflow_dispatch --branch main \
+  --limit 100 --json displayTitle,url | jq -r --arg name "Short CI recovery #$2 at $3" '.[]|select(.displayTitle == $name)|.url')
+if [ -n "$receipt" ]; then printf '%s\\n' "$receipt"; else echo 'No GitHub dispatch receipt; inspect Actions before retrying' >&2; exit 1; fi`;
+const restartCancelled = `repo=$1; shift
+failed=0
 for run in "$@"; do
-  actual=$(gh api "repos/$repo/actions/runs/$run" --jq '[.head_sha,.status,.conclusion]|@tsv')
-  [ "$actual" = "$(printf '%s\tcompleted\tcancelled' "$head")" ] || exit 1
-  if [ "$draft" = true ]; then
-    actual=$(gh api "repos/$repo/actions/runs/$run" --jq '[.path,.event]|@tsv')
-    [ "$actual" = "$(printf '.github/workflows/fleet-session.yml\tpull_request')" ] || exit 1
+  if gh run rerun "$run" -R "$repo" --failed; then continue; fi
+  if ! status=$(gh api "repos/$repo/actions/runs/$run" --jq '.status + ":" + (.conclusion // "")') ||
+    [ "$status" = "completed:cancelled" ]; then
+    echo "No restart receipt for run $run; inspect Actions before retrying" >&2
+    failed=1
   fi
-  gh run rerun "$run" -R "$repo" --failed || exit 1
-done`;
+done
+exit "$failed"`;
+const cancelledRun = `gh api "repos/$1/actions/runs/$2" --jq '[.head_sha,.status,.conclusion]|@tsv'`;
 
 async function shell(script: string, ...args: string[]) {
   // exec starts without HOME, and gh keeps its sign-in there.
@@ -365,20 +385,8 @@ export default async function main() {
       });
       continue;
     }
-    // A pure cancelled legacy check is a transport event, not something a
-    // repair model should fix. Reserve before the effect, including an
-    // uncertain response: a later tick must not repeat this head.
-    if (cut(p) && p.mergeable !== "CONFLICTING" && !p.checks.some(check => going.includes(check.state))) {
-      const runs = cancelledReruns(p, pulls, off, reruns, time);
-      if (runs.length) await attempt(key, async () => {
-        reruns[`${key}@${p.head}`] = time;
-        await state.set("reruns", { ...reruns });
-        await shell(rerunCancelled, p.repo, String(p.number), p.head, String(p.draft), ...runs.map(String));
-        return "rerun cancelled check";
-      });
-      else (waiting[look(p, pulls, off, time)] ??= []).push(key);
-      continue;
-    }
+    // Cancellation alone is a CI transport event, not a model repair.
+    if (cut(p)) continue;
     const said = look(p, pulls, off, time);
     if (said === "red" && await spared(p, async () => {
       await shell(update, p.repo, String(p.number), p.head);
@@ -423,6 +431,35 @@ export default async function main() {
     const urgent = ready.filter(p => p.labels.includes("urgent-ci"));
     return (await shell(integration, repo, JSON.stringify([ready.map(pin), urgent.map(pin)]))).trim();
   });
+  const pinsByRepo = new Map<string, Pin[]>();
+  for (const p of pulls) {
+    const key = keyOf(p), mark = `${key}@${p.head}`, mode = modes.get(p.repo);
+    if (!p.fork && owners.includes(p.author) && mode === undefined) continue;
+    if (checkRecovery(p, pulls, [], off, reruns, time) === "leave") continue;
+    await attempt(`${key} check recovery`, async () => {
+      if ((mode === "check" || mode === "merge") && !pinsByRepo.has(p.repo))
+        pinsByRepo.set(p.repo, JSON.parse(await shell(batchPins, p.repo)));
+      const plan = checkRecovery(p, pulls, pinsByRepo.get(p.repo) ?? [], off, reruns, time);
+      if (plan === "leave") return "covered by integration";
+      if ((await shell(currentHead, p.repo, String(p.number))).trim() !== `open\t${p.head}\t${p.draft}\t${p.repo}`)
+        return "PR changed; read its new state on the next tick";
+      const runs: string[] = [];
+      if (plan !== "short") for (const run of plan) {
+        const receipt = (await shell(cancelledRun, p.repo, String(run))).trim();
+        if (receipt === `${p.head}\tcompleted\tcancelled`) runs.push(String(run));
+      }
+      if (plan !== "short" && !runs.length) return "the cancelled runs are no longer current";
+      if (plan === "short")
+        await shell(`gh api "repos/$1/actions/workflows/pr-short-recovery.yml" --silent`, p.repo);
+      // Persist the one attempt before sending. No blind retries after loss of a receipt.
+      reruns[mark] = time;
+      await state.set("reruns", { ...reruns });
+      const receipt = plan === "short"
+        ? await shell(restartShort, p.repo, String(p.number), p.head)
+        : await shell(restartCancelled, p.repo, ...runs);
+      return receipt.trim() || "requested check restart";
+    });
+  }
   const present = pulls.map(keyOf), kept = (counts: Counts) => Object.fromEntries(Object.entries(counts).filter(([key]) => present.includes(key.split("@")[0])));
   await state.set("tries", kept(tries));
   await state.set("reruns", kept(reruns));

@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { apart, banned, inherited, keyOf, look, on, over, readyNow, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
+import main, { apart, banned, checkRecovery, inherited, keyOf, look, on, over, readyNow, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -87,7 +87,7 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, mode = "", touches = {} as { [number: string]: string[] }, baseRed = [] as string[], requireReserved = false } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, mode = "", touches = {} as { [number: string]: string[] }, baseRed = [] as string[], requireReserved = false, pins = [] as [number, string][] } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [], searchScripts: string[] = [];
   if (seen) saved.set("seen", Object.fromEntries(pulls.map(p => [keyOf(p), p.head]))); // the look before found them ready too
@@ -113,7 +113,18 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     if (script.includes("# base\n")) return done(baseRed.join("\n"));
     if (script.includes("/compare/")) return files ? done(JSON.stringify(files)) : done("", 1);
     if (script.includes("standing-integration.py") && argv[4] === "mode") return done(mode);
-    const verb = ["standing-integration.py", "/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
+    if (script.includes("branches/integration")) return done(JSON.stringify(pins));
+    if (script.includes(".head.repo.full_name]|@tsv")) {
+      const p = pulls.find(row => row.repo === argv[4] && row.number === Number(argv[5]))!;
+      return done(["open", p.head, p.draft, p.repo].join("\t"));
+    }
+    if (script.includes(".head_sha,.status,.conclusion")) {
+      const p = pulls.find(row => row.repo === argv[4] && row.checks.some(c => c.run === Number(argv[5])))!;
+      return done([p.head, "completed", "cancelled"].join("\t"));
+    }
+    if (script.includes("actions/workflows/pr-short-recovery.yml")) return done("");
+
+    const verb = ["standing-integration.py", "/merge", "update-branch", "gh run rerun", "gh workflow run", "refs/heads"].find(part => script.includes(part))!;
     if (requireReserved && verb === "gh run rerun") expect(saved.get("reruns")?.["megamen32/App#9@abc"]).toBe(time);
     calls.push([verb, ...argv.slice(4)]);
     if (verb === refuse) return done("", 1);
@@ -373,7 +384,7 @@ test('legacy cancelled newest head restarts once without handing a repair to a m
   const list = [{ ...pull, checks: [{ ...red, state: "CANCELLED" }] }];
   const { calls, sets, saved } = world(list);
   await main();
-  expect(calls).toEqual([["gh run rerun", "megamen32/App", "9", "abc", "false", "5"]]);
+  expect(calls).toEqual([["gh run rerun", "megamen32/App", "5"]]);
   expect(saved.get("reruns")).toEqual({ "megamen32/App#9@abc": time });
   await main();
   expect(calls).toHaveLength(1);
@@ -389,25 +400,38 @@ test('a cancelled PR in an open batch or standing integration is not rerun alone
   const batch = world([cancelled, joined]);
   await main();
   expect(batch.calls).toEqual([]);
-  const integration = world([cancelled], { mode: "merge" });
+  const integration = world([cancelled], { mode: "merge", pins: [[9, "abc"]] });
   await main();
   expect(integration.calls.every(call => call[0] !== "gh run rerun")).toBe(true);
 });
 
-test('legacy draft only restarts its actual cancelled short Rust lane, not readiness or full CI', async () => {
-  const draft = { ...pull, repo: "megamen32/agent-herder", draft: true,
-    checks: [{ ...red, name: "Rust affected crates (fast, draft)", state: "CANCELLED" }] };
-  const worldDraft = world([draft]);
+const recoveryDraft: Pull = { ...pull, repo: "megamen32/agent-herder", draft: true,
+  checks: [{ ...red, name: "Rust affected crates (fast, draft)", state: "CANCELLED" }] };
+
+test.each([
+  ["cancelled outside any batch", recoveryDraft, [], [], {}, "short"],
+  ["in an open standing batch", recoveryDraft, [], [[9, "abc"]], {}, "leave"],
+  ["standing batch has the previous head", recoveryDraft, [], [[9, "older"]], {}, "short"],
+  ["legacy batch pins this head", recoveryDraft, [{ ...recoveryDraft, number: 10, branch: "merge-batch/test", batchHeads: { 9: "abc" } }], [], {}, "leave"],
+  ["already restarted this head", recoveryDraft, [], [], { "megamen32/agent-herder#9@abc": time }, "leave"],
+  ["already restarted another head", recoveryDraft, [], [], { "megamen32/agent-herder#9@previous": time }, "short"],
+  ["no checks", { ...recoveryDraft, checks: [] }, [], [], {}, "short"],
+  ["a queued check", { ...recoveryDraft, checks: [{ ...green, state: "QUEUED" }] }, [], [], {}, "leave"],
+  ["a completed failure", { ...recoveryDraft, checks: [red] }, [], [], {}, "leave"],
+  ["a completed success", { ...recoveryDraft, checks: [green] }, [], [], {}, "leave"],
+  ["our check already reported", { ...recoveryDraft, checks: [{ ...green, app: "status", name: "PR short CI / recovery" }] },
+    [], [], {}, "leave"],
+  ["a different repo cannot replay full CI for a draft", { ...recoveryDraft, repo: "megamen32/Other" }, [], [], {}, "leave"],
+] as [string, Pull, Pull[], [number, string][], Record<string, number>, string][])("check recovery: %s", (_, pr, open, pins, runs, want) => {
+  expect(checkRecovery(pr, open, pins, [], runs, time)).toBe(want);
+});
+
+test("an unbatched draft gets only the short dispatch, even in integration mode and with full-ci set", async () => {
+  const { calls, sets } = world([{ ...recoveryDraft, labels: ["full-ci"] }], { mode: "merge" });
   await main();
   await main();
-  expect(worldDraft.calls).toEqual([["gh run rerun", "megamen32/agent-herder", "9", "abc", "true", "5"]]);
-  expect(worldDraft.sets).toEqual([]);
-  for (const p of [{ ...draft, checks: [{ ...red, name: "Rust core tests", state: "CANCELLED" }] },
-    { ...draft, labels: ["full-ci"] }, { ...draft, repo: "megamen32/Other" }]) {
-    const blocked = world([p]);
-    await main();
-    expect(blocked.calls).toEqual([]);
-  }
+  expect(calls).toEqual([["gh workflow run", recoveryDraft.repo, "9", "abc"]]);
+  expect(sets).toEqual([]);
 });
 
 test('an uncertain cancellation replay is reserved once per head before the provider call', async () => {
