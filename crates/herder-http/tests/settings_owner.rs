@@ -326,7 +326,18 @@ async fn hook_switch_persists() {
 
     event();
     let first = read(&origin).await;
-    assert_eq!(first["parts"].as_array().unwrap().len(), 6);
+    for id in [
+        "hidden-keys",
+        "turn-end",
+        "account-rule",
+        "loop-guard",
+        "memory-brief",
+    ] {
+        let view = part_view(&first, id);
+        for field in ["title", "description"] {
+            assert!(view[field].as_str().is_some_and(|s| !s.trim().is_empty()));
+        }
+    }
     assert_eq!(part_view(&first, "test-a")["enabled"], true);
     assert!(part_view(&first, "test-a")["lastRun"]["at"].is_string());
     assert!(part_view(&first, "test-b")["lastRun"]["at"].is_string());
