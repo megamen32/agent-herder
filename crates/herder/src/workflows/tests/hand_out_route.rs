@@ -231,6 +231,69 @@ fn the_last_quota_model_holds_a_long_reset_but_waits_for_a_short_one() {
     }
 }
 
+#[test]
+fn quota_due_requires_every_allowed_place_and_uses_the_earliest_reset() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let early = 4_102_444_800_000u64;
+    let late = early + 86_400_000;
+    let model = |name| json!({"instance": "i", "model": name});
+    for (first, filtered, expected) in [
+        ("busy", false, None),
+        ("busy", true, None),
+        ("refused", false, None),
+        ("quota", false, Some(early)),
+        ("known", true, Some(early)),
+        ("free", false, None),
+    ] {
+        let first_model = if first == "free" { "deepseek-v4.1-flash-free" } else { "gpt-6.2" };
+        let route = json!([model(first_model), model("glm")]);
+        let start = json!({
+            "topic": "plan", "id": "one", "me": "herder-hands-job", "folder": "/", "prompt": "work",
+            "allowedRoute": route,
+            "route": if filtered { json!([model("glm")]) } else { route.clone() },
+            "knownQuota": if first == "known" { json!([{"place":model(first_model), "until":early}]) } else { json!([]) }
+        });
+        let mut journal = Journal::new();
+        let mut answer = Value::Null;
+        let mut asked = vec![];
+        for _ in 0..12 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let value = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) => {
+                        let name = call.args["model"].as_str().unwrap();
+                        asked.push(name.to_owned());
+                        let resets = if name == "glm" { Some(late) } else { (first == "quota").then_some(early) };
+                        let failure = json!({
+                            "action": "fallback", "error": if resets.is_some() { "quota exhausted" } else { first },
+                            "unsent": resets.is_none(), "busy": first == "busy" && name != "glm", "resetsAt": resets
+                        });
+                        journal.insert(call.key, JournalValue::Err {
+                            ok: false, error: format!("workflow_ask:{failure}"), issued_rev: 0, rev: 0
+                        });
+                        continue;
+                    }
+                    ("clock.now", _) | ("now", _) => json!(early - 600_000),
+                    (_, Some("goal_list")) => json!({"start":[start]}),
+                    (_, Some("goal_set")) => {
+                        if let Some(told) = call.args["args"].get("answer") { answer = told.clone(); }
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                journal.insert(call.key, JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 });
+            }
+        }
+        assert_eq!(answer["until"].as_u64(), expected, "{first}, {filtered}: {answer}");
+        assert_eq!(answer["outcome"], if expected.is_some() { "quota" } else { "unsent" }, "{first}: {answer}");
+        assert_eq!(asked.len(), if filtered { 1 } else { 2 }, "{first}: {asked:?}");
+    }
+}
+
 /// The fixture of two Dot runs, both recorded by the export. The review reads every fresh export
 /// once; a fault that repeats is listed with its sources, a fault seen once is only counted.
 #[test]
