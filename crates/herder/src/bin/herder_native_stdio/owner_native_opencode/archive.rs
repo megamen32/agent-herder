@@ -17,8 +17,10 @@ impl OwnerApp {
         let connection = self.interrupt.control.connection().clone();
         let (identity, instance) = (identity.clone(), self.instance.clone());
         let (session, key) = (SessionRef(session_ref.to_owned()), request_key.to_owned());
+        let admission = herder::mcp::transport::retain_admission();
         let result = tokio::task::spawn_blocking(move || {
-            authority.set_archived(&identity, &grants, &session, &instance, &key, archived, |id| {
+            let _admission = admission;
+            authority.set_session_visibility(&identity, &grants, &session, &instance, &key, archived, |id| {
                 let target = SessionAddress {
                     instance: instance.clone(),
                     native_session_id: id.to_owned(),

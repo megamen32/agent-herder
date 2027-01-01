@@ -7,7 +7,7 @@
 
 use super::control::{InterruptOutcome, OpenCodeSessionControl};
 use crate::{
-    application::scoped_stop::{BoundedNativeInterrupt, InterruptAttempt},
+    application::scoped_stop::{BoundedNativeInterrupt, InterruptAttempt, NativeSessionStop},
     domain::address::SessionAddress,
 };
 use serde_json::Value;
@@ -62,7 +62,48 @@ fn run_isolated<T>(future: impl Future<Output = T>) -> Option<T> {
         .map(|runtime| runtime.block_on(future))
 }
 
+fn session_interrupt_status(active: Option<bool>, interrupted: Option<InterruptOutcome>) -> &'static str {
+    match (active, interrupted) {
+        (Some(false), _) => "not_needed_idle",
+        (_, Some(InterruptOutcome::Interrupted)) => "acknowledged",
+        (_, Some(InterruptOutcome::DefinitelyNotSent { .. })) => "not_sent",
+        _ => "required_or_reconcile",
+    }
+}
+
 impl BoundedNativeInterrupt for OpenCodeSessionControl {
+    fn supports_session_stop(&self) -> bool {
+        self.connection().api().has_quiet_jobs
+    }
+
+    fn stop_native_session(&self, target: &SessionAddress) -> NativeSessionStop {
+        let connection = self.connection();
+        let reply = std::thread::scope(|scope| {
+            scope.spawn(|| run_isolated(async {
+                let background_commands = super::background::cancel_quietly(connection, target).await;
+                let reader = super::read::OpenCodeSessionReader::new(connection.clone());
+                let (active, interrupted) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let active = reader.active_ids().await.ok()
+                        .map(|ids| ids.contains(&target.native_session_id));
+                    let interrupted = if active == Some(true) {
+                        Some(self.interrupt_session(target, "herder-stop-interrupt").await)
+                    } else {
+                        None
+                    };
+                    (active, interrupted)
+                }).await.unwrap_or_default();
+                NativeSessionStop {
+                    background_commands,
+                    native_interrupt: session_interrupt_status(active, interrupted),
+                }
+            })).join()
+        });
+        reply.ok().flatten().unwrap_or(NativeSessionStop {
+            background_commands: crate::application::scoped_stop::BackgroundCommands::Unconfirmed,
+            native_interrupt: "required_or_reconcile",
+        })
+    }
+
     fn interrupt_exact(&self, target: &SessionAddress, native_turn_id: &str) -> InterruptAttempt {
         let joined = std::thread::scope(|scope| {
             scope
@@ -77,6 +118,16 @@ impl BoundedNativeInterrupt for OpenCodeSessionControl {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn idle_must_be_observed_and_interrupt_must_be_confirmed() {
+        assert_eq!(session_interrupt_status(Some(false), None), "not_needed_idle");
+        assert_eq!(session_interrupt_status(None, None), "required_or_reconcile");
+        assert_eq!(session_interrupt_status(Some(true), Some(InterruptOutcome::Interrupted)), "acknowledged");
+        assert_eq!(session_interrupt_status(Some(true), Some(InterruptOutcome::DefinitelyNotSent {
+            reason: "refused".into(),
+        })), "not_sent");
+    }
 
     #[test]
     fn reply_confirms_only_an_explicit_interrupted_true() {

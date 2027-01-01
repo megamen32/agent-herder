@@ -25,6 +25,9 @@ fn archive_outcome(
         if let Some(reason) = receipt.get("reason") {
             value["reason"] = reason.clone();
         }
+        if let Some(background) = receipt.get("background_commands") {
+            value["background_commands"] = background.clone();
+        }
         return ("confirmed", value);
     }
     let failed = receipt["ok"] == false;
@@ -43,9 +46,10 @@ fn archive_outcome(
 /// Pure: does a person's stop refuse this change? Archiving starts no work, so
 /// a stopped session can be put away (live 29.12: stopped test sessions could
 /// not be cleaned up); the stop itself stays and still holds off automatic
-/// continuing. Bringing a session back out stays refused while it is stopped.
-fn stop_refuses(held: bool, archived: bool) -> bool {
-    held && !archived
+/// continuing. An adapter may explicitly declare a restore that only changes
+/// visibility, not sends, wakeups or the hold itself.
+fn stop_refuses(held: bool, archived: bool, restore_is_only_visibility: bool) -> bool {
+    held && !archived && !restore_is_only_visibility
 }
 
 impl ScopedAuthority {
@@ -92,6 +96,22 @@ impl ScopedAuthority {
         )
     }
 
+    /// The caller attests that restoring visibility admits no work and leaves
+    /// the automation hold intact.
+    pub fn set_session_visibility(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        request_key: &str,
+        archived: bool,
+        native: impl FnOnce(&str) -> Result<Value, ()>,
+    ) -> Result<Value, GateError> {
+        self.set_archived_inner(identity, grants, session, instance, request_key, archived, true,
+            |_, id| native(id))
+    }
+
     /// `effect` runs once under the authority gate with its open writer: either
     /// the adapter's native call or a reversible write into the herder registry.
     pub fn set_archived_with(
@@ -110,6 +130,20 @@ impl ScopedAuthority {
         {
             return Ok(json!({"code":"invalid_request","effect":"none"}));
         }
+        self.set_archived_inner(identity, grants, session, instance, request_key, archived, false, effect)
+    }
+
+    fn set_archived_inner(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        request_key: &str,
+        archived: bool,
+        restore_is_only_visibility: bool,
+        effect: impl FnOnce(&mut crate::store::Writer, &str) -> Result<Value, ()>,
+    ) -> Result<Value, GateError> {
         let Caller::Principal(principal) = identity.caller() else {
             return Err(GateError::Invalid);
         };
@@ -152,7 +186,7 @@ impl ScopedAuthority {
             }
             return Ok(result.and_then(|r|serde_json::from_str(&r).ok()).unwrap_or_else(||json!({"session_ref":session.0,"code":"archive_outcome_unknown","effect":"unknown"})));
         }
-        if stop_refuses(scope_held(writer.connection(), &binding)?, archived) {
+        if stop_refuses(scope_held(writer.connection(), &binding)?, archived, restore_is_only_visibility) {
             return Ok(json!({"code":"human_stop","effect":"none"}));
         }
         let prepared = writer
@@ -200,7 +234,8 @@ mod tests {
     #[test]
     fn table_a_stop_refuses_only_bringing_a_session_back() {
         for (held, archived, refused) in [(false, true, false), (false, false, false), (true, true, false), (true, false, true)] {
-            assert_eq!(super::stop_refuses(held, archived), refused, "held={held} archived={archived}");
+            assert_eq!(super::stop_refuses(held, archived, false), refused, "held={held} archived={archived}");
+            assert!(!super::stop_refuses(held, archived, true));
         }
     }
 }

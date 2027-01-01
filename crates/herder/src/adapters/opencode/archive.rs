@@ -1,5 +1,5 @@
 //! Archive and restore one OpenCode session through its own API.
-use super::{connection::OpenCodeConnection, create::valid_native_session_id};
+use super::{background::cancel_quietly, connection::OpenCodeConnection, create::valid_native_session_id};
 use crate::domain::address::SessionAddress;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -45,7 +45,11 @@ pub async fn set_archived(
         .send()
         .await
         .map_err(|_| ())?;
-    receipt(id, response.status().is_success())
+    let mut result = receipt(id, response.status().is_success())?;
+    if archived {
+        result["background_commands"] = json!(cancel_quietly(connection, target).await);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

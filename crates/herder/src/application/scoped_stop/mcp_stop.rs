@@ -4,6 +4,7 @@
 //! metadata as identity. Native interruption is reported only from the exact
 //! Rust owner port and its durable receipt binding.
 mod browser_input;
+mod native_session;
 pub(super) use browser_input::latest_input;
 pub(super) mod stall;
 #[cfg(test)]
@@ -26,8 +27,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 use std::sync::Arc;
 
-/// Compatibility stop application. Native interruption is opt-in because the
-/// OpenCode compatibility owner has no Rust interrupt port.
+/// Scoped stop application. Native interruption is opt-in for each owner.
 pub struct ScopedStopApplication<C = NoNativeInterrupt> {
     authority: ScopedAuthority,
     instance: InstanceRef,
@@ -151,6 +151,31 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                         json!({"code":"scope_unavailable","effect":"none"}),
                     )),
                 }
+            }
+            if let StopControl::Turn(control) = &self.control
+                && expected_delivery_key.is_none()
+                && !crate::mcp::transport::hold_only_stop()
+                && control.supports_session_stop()
+            {
+                let admission = crate::mcp::transport::retain_admission();
+                let (authority, grants, instance) =
+                    (self.authority.clone(), self.grants.clone(), self.instance.clone());
+                let (identity, control) = (identity.clone(), control.clone());
+                return Some(match tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
+                    authority.stop_native_session(
+                        &identity, &grants, &session, &instance, &request_key, &now, control.as_ref(),
+                    )
+                }).await {
+                    Ok(Ok(value)) if value.get("code").is_none() => CallToolResult::structured(value),
+                    Ok(Ok(value)) => CallToolResult::structured_error(value),
+                    Ok(Err(GateError::Invalid)) => CallToolResult::structured_error(
+                        json!({"code":"scope_unavailable","effect":"none"}),
+                    ),
+                    _ => CallToolResult::structured_error(
+                        json!({"code":"stop_unavailable","effect":"unknown"}),
+                    ),
+                });
             }
             let stop_exact = |browser: Option<&dyn BrowserInputInterrupt>| {
                 self.authority.stop_exact_session(
@@ -433,10 +458,7 @@ impl ScopedAuthority {
         if now.is_empty() {
             return Err(GateError::Invalid);
         }
-        let scope = format!("session:{}", session.0);
-        tx.execute("INSERT INTO humanstop_holds(scope_ref,reason,created_at,released_at) VALUES (?1,'mcp_stop',?2,NULL) ON CONFLICT(scope_ref) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,released_at=NULL",params![scope,now]).map_err(|_|GateError::Store)?;
-        super::process_automation::cancel_for_stop(&tx, &scope, now)?;
-        super::wait_automation::cancel_for_stop(&tx, &scope, now)?;
+        write_session_hold(&tx, session, now)?;
         if let Some((control, request_key)) = browser {
             let Caller::Principal(principal) = identity.caller() else {
                 return Err(GateError::Invalid);
@@ -470,6 +492,16 @@ impl ScopedAuthority {
             InterruptDisposition::HeldBeforeHandoff
         })
     }
+}
+
+fn write_session_hold(tx: &rusqlite::Transaction<'_>, session: &SessionRef, now: &str) -> Result<(), GateError> {
+    let scope = format!("session:{}", session.0);
+    tx.execute("INSERT INTO humanstop_holds(scope_ref,reason,created_at,released_at)
+                VALUES (?1,'mcp_stop',?2,NULL)
+                ON CONFLICT(scope_ref) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,released_at=NULL",
+                params![scope,now]).map_err(|_| GateError::Store)?;
+    super::process_automation::cancel_for_stop(tx, &scope, now)?;
+    super::wait_automation::cancel_for_stop(tx, &scope, now)
 }
 
 #[test]
