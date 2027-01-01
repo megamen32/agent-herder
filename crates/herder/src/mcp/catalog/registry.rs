@@ -47,6 +47,8 @@ actions!(Discover {
     Projects { instance_ref: Option<String> },
     Extensions {
         instance_ref: String,
+        /// Read only the hook installation and approval inventory for the configured profile.
+        hook_inventory: Option<bool>,
         /// Only MCP servers or only skills; both when omitted.
         kind: Option<ExtensionKind>,
         /// Absolute project directory on the instance's host; omitted: what is attached globally.
