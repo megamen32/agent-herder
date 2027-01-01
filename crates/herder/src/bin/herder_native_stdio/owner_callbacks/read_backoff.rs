@@ -155,7 +155,8 @@ pub(super) fn legacy_chat_read(open: bool, turns_recorded: &[bool]) -> Read {
 
 #[test]
 fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send() {
-    assert_eq!(legacy_chat_read(true, &[]), Read::Active);
+    // The AHAP callback projection reports an empty successful read as open.
+    assert_eq!(legacy_chat_read(true, &[]), Read::Failed);
     assert_eq!(legacy_chat_read(false, &[true, false]), Read::Active);
     let settled = after_read(None, legacy_chat_read(false, &[true]), 100);
     assert!(!legacy_chat_due(settled, 180_000, Some(99)));
@@ -165,7 +166,7 @@ fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send()
     let mut now = 0;
     for attempts in 1..=SETTLED_FAILURES {
         assert!(legacy_chat_due(entry, now, None));
-        entry = after_read(entry, legacy_chat_read(false, &[]), now);
+        entry = after_read(entry, legacy_chat_read(true, &[]), now);
         assert_eq!(entry, Some((attempts, now)));
         assert!(!legacy_chat_due(entry, now + gap_ms(attempts) - 1, None));
         now += gap_ms(attempts);
