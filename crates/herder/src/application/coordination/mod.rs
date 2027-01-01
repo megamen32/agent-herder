@@ -67,6 +67,9 @@ pub(crate) mod memory_tidy;
 pub mod memory_import;
 pub mod memory_record;
 pub mod model_results;
+mod shared_figures;
+#[cfg(unix)]
+mod shared_figures_io;
 #[cfg(unix)]
 pub mod model_results_read;
 #[cfg(test)]

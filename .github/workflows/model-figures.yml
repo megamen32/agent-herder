@@ -1,0 +1,31 @@
+name: Shared model figures
+on:
+  pull_request:
+    paths:
+      - 'crates/herder/model-figures/**'
+      - 'crates/herder/build.rs'
+      - 'crates/herder/src/application/coordination/shared_figures*.rs'
+      - '.github/workflows/model-figures.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/herder/model-figures/**'
+      - 'crates/herder/build.rs'
+      - 'crates/herder/src/application/coordination/shared_figures*.rs'
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/herder -> ../../target-rust-core
+          shared-key: rust-core-tests
+          save-if: false
+      - name: Validate every contribution and the shared estimator
+        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --lib application::coordination::shared_figures

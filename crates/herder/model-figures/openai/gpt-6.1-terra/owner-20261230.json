@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "provider": "openai",
+  "model": "gpt-6.1-terra",
+  "source": "owner-20261230",
+  "date": null,
+  "herderVersion": null,
+  "rows": [
+    {
+      "effort": "low",
+      "size": "S",
+      "kind": "all",
+      "samples": 6,
+      "solved": 6,
+      "failed": 0,
+      "seconds": null,
+      "tokens": null,
+      "limitShare": null
+    },
+    {
+      "effort": "low",
+      "size": "M",
+      "kind": "all",
+      "samples": 16,
+      "solved": 13,
+      "failed": 3,
+      "seconds": null,
+      "tokens": null,
+      "limitShare": null
+    },
+    {
+      "effort": "high",
+      "size": "M",
+      "kind": "all",
+      "samples": 8,
+      "solved": 6,
+      "failed": 2,
+      "seconds": null,
+      "tokens": null,
+      "limitShare": null
+    }
+  ]
+}

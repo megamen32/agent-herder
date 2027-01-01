@@ -37,8 +37,14 @@ fn count(models: &WorkerModels, name: &str, size: Size) -> Count {
     let Some(model) = models.places.get(name).and_then(|place| place.model.as_deref()) else { return Count::default() };
     let ids = pick::every(models, model);
     let known = models.ladder.as_ref().and_then(|ladder| ladder.known.get(name));
+    let shared = [Size::S, Size::M, Size::L].into_iter().filter_map(|at| {
+        let local = known.is_some_and(|known| known.contains_key(&at))
+            || ids.iter().any(|id| models.tried.contains_key(&(id.clone(), at)));
+        (!local).then(|| models.shipped.get(&(name.to_owned(), at))).flatten().map(|found| (at, Some(found)))
+    });
     ids.iter().flat_map(|id| [Size::S, Size::M, Size::L].map(|at| (at, models.tried.get(&(id.clone(), at)))))
         .chain(known.into_iter().flatten().map(|(at, found)| (*at, Some(found))))
+        .chain(shared)
         .filter_map(|(at, found)| Some((at, found?)))
         .fold(Count::default(), |sum, (at, (solved, failed))| Count {
             // Solved at a larger size speaks for this one, failed at a smaller one against it.
@@ -175,6 +181,34 @@ mod tests {
             ("GPT Terra max".into(), [(Size::M, (1, 0))].into()),
         ].into();
         assert_eq!(steps(&models, "p", task), ["GPT Terra high", "GPT Terra max"]);
+    }
+
+    #[test]
+    fn bundled_fills_missing_cells_but_user_results_and_settings_win() {
+        let mut models: WorkerModels = serde_json::from_value(json!({
+            "places":{"A":{"instance":"i","model":"p/model"}},
+            "ladder":{"measure":false,"models":[["A"]]}
+        })).unwrap();
+        models.shipped.insert(("A".into(), Size::M), (8, 2));
+        assert_eq!(count(&models, "A", Size::M), Count { solved: 8., failed: 2. });
+        models.tried.insert(("p/model".into(), Size::M), (0, 5));
+        assert_eq!(count(&models, "A", Size::M), Count { solved: 0., failed: 5. });
+        models.tried.clear();
+        models.ladder.as_mut().unwrap().known.insert("A".into(), [(Size::M, (1, 4))].into());
+        assert_eq!(count(&models, "A", Size::M), Count { solved: 1., failed: 4. });
+    }
+
+    #[test]
+    fn measured_ladder_uses_the_bundled_result_before_there_is_a_history() {
+        let mut models: WorkerModels = serde_json::from_value(json!({
+            "places":{"A":{"instance":"i","model":"p/m-low"},"B":{"instance":"i","model":"p/m-high"}},
+            "ladder":{"measure":false,"models":[["A","B"]]}
+        })).unwrap();
+        models.shipped.insert(("B".into(), Size::M), (8, 2));
+        let route = |models: &WorkerModels| climb(models, models.ladder.as_ref().unwrap(), Size::M, |_| true);
+        assert_eq!(route(&models), ["B"]);
+        models.tried.insert(("p/m-low".into(), Size::M), (8, 0));
+        assert_eq!(route(&models), ["A", "B"]);
     }
 
     #[test]

@@ -95,6 +95,9 @@ pub struct WorkerModels {
     /// What the models did so far, in the working copy of a start only.
     #[serde(skip)]
     pub tried: BTreeMap<(String, Size), (u32, u32)>,
+    /// Bundled defaults for this start, keyed by local place, never written to settings.
+    #[serde(skip)]
+    pub shipped: BTreeMap<(String, Size), (u32, u32)>,
     /// Where the subscription of each model id stands, in the working copy of
     /// `ranked` only.
     #[serde(skip)]
@@ -214,7 +217,11 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), by_mark: true, parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), coding_rating_overrides: BTreeMap::new(), router: None, ladder: None, tried: BTreeMap::new(), standings: BTreeMap::new() }
+        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), by_mark: true, parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), coding_rating_overrides: BTreeMap::new(), router: None, ladder: Some(Ladder { measure: false, models: vec![
+            vec!["GPT Luna low".into(), "GPT Luna".into(), "GPT Luna high".into(), "GPT Luna xhigh".into(), "GPT Luna max".into()],
+            vec!["GPT Terra".into(), "GPT Terra medium".into(), "GPT Terra high".into(), "GPT Terra xhigh".into(), "GPT Terra max".into()],
+            vec!["GPT Sol low".into(), "GPT Sol medium".into(), "GPT Sol".into(), "GPT Sol xhigh".into(), "GPT Sol max".into()],
+        ], known: BTreeMap::new() }), tried: BTreeMap::new(), shipped: BTreeMap::new(), standings: BTreeMap::new() }
     }
 }
 
@@ -300,7 +307,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         known: ladder.known,
         models: ladder.models.into_iter().map(names).filter(|efforts| !efforts.is_empty()).collect(),
     }).filter(|ladder| !ladder.models.is_empty());
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), by_mark: models.by_mark, parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), coding_rating_overrides: models.coding_rating_overrides, router, ladder, tried: BTreeMap::new(), standings: BTreeMap::new() }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), by_mark: models.by_mark, parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), coding_rating_overrides: models.coding_rating_overrides, router, ladder, tried: BTreeMap::new(), shipped: BTreeMap::new(), standings: BTreeMap::new() }
 }
 
 /// Whether a place runs on a GPT account: one that a `gpt/...` account names,

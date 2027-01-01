@@ -151,7 +151,7 @@ fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized
 }
 
 /// The table of results per model, with what could not be read.
-pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
+pub fn read(store: &ChannelStore, jobs: &JobRegistry, now_ms: i64) -> Value {
     let (mut asks, sizes, mut issues) = inputs(store, jobs);
     let sessions: Vec<String> = asks.iter().filter(|ask| ask.said != Said::Waiting)
         .filter_map(|ask| ask.session.clone()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -175,7 +175,12 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
             finished_medium_costs(&rows, from_ms, &prices, &price)
         })
         .unwrap_or_default();
+    let date = chrono::DateTime::from_timestamp_millis(now_ms).map(|d| d.date_naive().to_string());
+    let prices = crate::adapters::worker_usage::load(&store.root().join("worker-prices.json"));
+    let models = super::worker_models::file::read(store).0;
+    let exports = if issues.is_empty() { super::shared_figures_io::for_export(&rows, &models, &prices, date) } else { Vec::new() };
     json!({
+        "exports": exports,
         "cells": table_with_costs(&rows, &price).cells,
         "finishedMediumUsd": medium,
         "issues": issues,
