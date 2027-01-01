@@ -21,7 +21,6 @@ fn scan(file: &str, places: usize, models: &WorkerModels) -> Vec<Start> {
         places,
         NOW,
         "r1",
-        false,
         &[],
         &mut Slots::default(),
     )
@@ -222,7 +221,6 @@ fn tries_the_next_direction_if_the_first_has_no_folder() {
         5,
         NOW,
         "r1",
-        false,
         &[],
         &mut Slots::default(),
     );

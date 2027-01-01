@@ -1,24 +1,23 @@
 //! Compose one fresh native create and a separately deduplicated prompt delivery.
 use crate::{
     application::{
-        reconcile::DurableDispatch,
         scoped_stop::{
-            BoundedFreshRootCreate, BoundedNativeHandoff, GateError, ScopeGenerationIssuer,
-            ScopedAuthority, create_recovery::RecoveredCreate,
+            create_recovery::RecoveredCreate, BoundedFreshRootCreate, BoundedNativeHandoff,
+            GateError, ScopeGenerationIssuer, ScopedAuthority,
         },
-        target::{CreateRequest, CreateResult, DeliverRequest, SessionRefIssuer, deliver_scoped},
+        target::{deliver_scoped, CreateRequest, DeliverRequest, SessionRefIssuer},
     },
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource},
     domain::{
-        adapter::{
-            BrowserSendDiagnostic, NativeReceipt, NativeSessionReader, SendCommand, SendMode,
-            SendPayload,
-        },
+        adapter::{NativeReceipt, NativeSessionReader, SendCommand, SendMode, SendPayload},
         address::{InstanceRef, SessionRef},
     },
-    error::{Diagnostic, Effect, Retry, stored_browser_send_diagnostic},
+    error::{stored_browser_send_diagnostic, Diagnostic, Effect, Retry},
 };
 use sha2::{Digest, Sha256};
+mod decide;
+mod outcome;
+pub use outcome::CreatePromptOutcome;
 /// A separately trusted policy may issue only an exact session write grant.
 /// Create lineage alone is never an authorization grant.
 pub trait FreshSessionGrantPolicy {
@@ -36,6 +35,28 @@ pub trait FreshSessionGrantPolicy {
         _session: &SessionRef,
     ) -> Result<Option<Grant>, ()> {
         Ok(None)
+    }
+
+    /// Read projections may already hold a validated authority read transaction.
+    /// Policies backed by that same store should not acquire a nested reader.
+    fn session_read_grant_in_snapshot(
+        &self,
+        principal: &PrincipalId,
+        instance: &InstanceRef,
+        session: &SessionRef,
+        _snapshot: &rusqlite::Connection,
+    ) -> Result<Option<Grant>, ()> {
+        self.session_read_grant(principal, instance, session)
+    }
+
+    fn session_write_grant_in_snapshot(
+        &self,
+        principal: &PrincipalId,
+        instance: &InstanceRef,
+        session: &SessionRef,
+        _snapshot: &rusqlite::Connection,
+    ) -> Result<Option<Grant>, ()> {
+        self.session_write_grant(principal, instance, session)
     }
 }
 /// Use existing server policy grants without deriving new authorization.
@@ -67,52 +88,6 @@ fn grant_diagnostic(code: &'static str) -> Diagnostic {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CreatePromptOutcome {
-    CreateUnknown,
-    /// `reason` is the adapter's caller-facing reason. A repeated request reads it back from
-    /// the durable rejection.
-    CreateDefinitelyNotSent {
-        reason: Option<String>,
-    },
-    CreatePending,
-    CreateQueued,
-    CreateQueueFailed {
-        code: &'static str,
-        effect: &'static str,
-        reason: Option<serde_json::Value>,
-    },
-    Conflict,
-    BindingQuestion {
-        session: SessionRef,
-        question: serde_json::Value,
-    },
-    /// Create succeeded; delivery may have happened or may be blocked.
-    DeliveryUnknownOrBlocked {
-        session: SessionRef,
-    },
-    DeliveryTurnFailed { session: SessionRef, diagnostic: serde_json::Value },
-    DeliveryBrowserOutcomeUnknown {
-        session: SessionRef,
-        diagnostic: BrowserSendDiagnostic,
-    },
-    DeliveryDefinitelyNotSent {
-        session: SessionRef,
-        reason: Option<String>,
-    },
-    DeliveryNotSent {
-        session: SessionRef,
-        diagnostic: Diagnostic,
-    },
-    StoppedBeforeHandoff {
-        session: SessionRef,
-    },
-    Admitted {
-        session: SessionRef,
-        receipt: NativeReceipt,
-        recovered: bool,
-    },
-}
 pub(super) fn delivery_identifiers(
     principal: &PrincipalId,
     instance: &InstanceRef,
@@ -247,7 +222,7 @@ where
     let request = request.into_payload_request();
     let payload = request.specification;
     let delivery_mode = creator.initial_delivery_mode();
-    if !matches!(delivery_mode, SendMode::Start | SendMode::Queue) {
+    if !decide::valid_initial_delivery_mode(delivery_mode) {
         return Err(GateError::Invalid);
     }
     let (delivery_key, intent_id, task_id) =
@@ -262,22 +237,32 @@ where
         payload,
         options,
     )?;
-    let replay = matches!(recovered, RecoveredCreate::Created { .. });
-    let session = match recovered {
-        RecoveredCreate::Created { session, .. } => session,
-        RecoveredCreate::DefinitelyNotSent { diagnostic, .. } => {
-            return Ok(super::create_recovery::not_sent_outcome(diagnostic.as_deref()));
+    let replay = decide::is_replay(&recovered);
+    let session = match decide::recovered_create(recovered) {
+        decide::RecoveryDecision::Created(session) => session,
+        decide::RecoveryDecision::DefinitelyNotSent(diagnostic) => {
+            return Ok(super::create_recovery::not_sent_outcome(
+                diagnostic.as_deref(),
+            ));
         }
-        RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
-        RecoveredCreate::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
-        RecoveredCreate::Conflict => return Ok(CreatePromptOutcome::Conflict),
-        RecoveredCreate::Missing => {
+        decide::RecoveryDecision::Pending => return Ok(CreatePromptOutcome::CreatePending),
+        decide::RecoveryDecision::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
+        decide::RecoveryDecision::Conflict => return Ok(CreatePromptOutcome::Conflict),
+        decide::RecoveryDecision::Missing => {
             delivery.check_attachment_support(payload)?;
             let mut parent_grants = grants.to_vec();
             if let Some(parent) = &options.parent {
                 let parent = SessionRef(parent.clone());
-                parent_grants.extend(policy.session_write_grant(&principal.id, instance, &parent).map_err(|_| GateError::Invalid)?);
-                parent_grants.extend(policy.session_read_grant(&principal.id, instance, &parent).map_err(|_| GateError::Invalid)?);
+                parent_grants.extend(
+                    policy
+                        .session_write_grant(&principal.id, instance, &parent)
+                        .map_err(|_| GateError::Invalid)?,
+                );
+                parent_grants.extend(
+                    policy
+                        .session_read_grant(&principal.id, instance, &parent)
+                        .map_err(|_| GateError::Invalid)?,
+                );
             }
             let create = match authority.create_bound_root(
                 identity,
@@ -291,8 +276,8 @@ where
                 Err(GateError::IdempotencyConflict) => return Ok(CreatePromptOutcome::Conflict),
                 result => result?,
             };
-            match create {
-                CreateResult::Created(session) => {
+            match decide::native_create(create) {
+                decide::NativeCreateDecision::Created(session) => {
                     let caller = authority.caller_session().cloned();
                     let _ = authority.record_attribution(
                         &session.0,
@@ -303,29 +288,40 @@ where
                     );
                     session
                 }
-                CreateResult::DefinitelyNotSent { reason } => {
+                decide::NativeCreateDecision::DefinitelyNotSent(reason) => {
                     return Ok(CreatePromptOutcome::CreateDefinitelyNotSent {
                         reason: Some(reason),
                     });
                 }
-                CreateResult::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
-                CreateResult::Existing => match authority.recover_create_with_options(
-                    identity,
-                    grants,
-                    instance,
-                    request.request_key,
-                    payload,
-                    options,
-                )? {
-                    RecoveredCreate::Created { session, .. } => session,
-                    RecoveredCreate::DefinitelyNotSent { diagnostic, .. } => {
-                        return Ok(super::create_recovery::not_sent_outcome(diagnostic.as_deref()));
-                    }
-                    RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
-                    RecoveredCreate::Conflict => return Ok(CreatePromptOutcome::Conflict),
-                    RecoveredCreate::Unknown | RecoveredCreate::Missing => {
-                        return Ok(CreatePromptOutcome::CreateUnknown);
-                    }
+                decide::NativeCreateDecision::Unknown => {
+                    return Ok(CreatePromptOutcome::CreateUnknown)
+                }
+                decide::NativeCreateDecision::Existing => match authority
+                    .recover_create_with_options(
+                        identity,
+                        grants,
+                        instance,
+                        request.request_key,
+                        payload,
+                        options,
+                    )? {
+                    recovered => match decide::recovered_create(recovered) {
+                        decide::RecoveryDecision::Created(session) => session,
+                        decide::RecoveryDecision::DefinitelyNotSent(diagnostic) => {
+                            return Ok(super::create_recovery::not_sent_outcome(
+                                diagnostic.as_deref(),
+                            ));
+                        }
+                        decide::RecoveryDecision::Pending => {
+                            return Ok(CreatePromptOutcome::CreatePending)
+                        }
+                        decide::RecoveryDecision::Conflict => {
+                            return Ok(CreatePromptOutcome::Conflict)
+                        }
+                        decide::RecoveryDecision::Unknown | decide::RecoveryDecision::Missing => {
+                            return Ok(CreatePromptOutcome::CreateUnknown);
+                        }
+                    },
                 },
             }
         }
@@ -333,55 +329,72 @@ where
     let new_grant = policy.session_write_grant(&principal.id, instance, &session);
     let mut effective_grants = grants.to_vec();
     if let Ok(Some(grant)) = &new_grant
-        && grant.principal == principal.id
-        && grant.action == Action::Write
-        && grant.resource == PrivateResource::Session(session.clone())
+        && decide::exact_session_write_grant(grant, &principal.id, &session)
     {
         effective_grants.push(grant.clone());
     }
-    if new_grant.is_err()
-        || identity
+    let identity_authorized = new_grant.is_ok()
+        && identity
             .authorize(
                 &effective_grants,
                 &PrivateResource::Session(session.clone()),
                 Action::Write,
             )
-            .is_err()
-    {
+            .is_ok();
+    if decide::session_write_authorization_failed(new_grant.is_ok(), identity_authorized) {
         // A prior attempt under the same key may already have reached native;
         // never turn that uncertainty into a fresh no-effect claim.
         let exists = (|| -> Result<bool, GateError> {
             let writer = authority.read_snapshot()?;
             writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3)",rusqlite::params![principal.id.0,session.0,delivery_key],|r|r.get(0)).map_err(|_|GateError::Store)
         })();
-        return Ok(if matches!(exists, Ok(false)) {
-            CreatePromptOutcome::DeliveryNotSent {
-                session,
-                diagnostic: grant_diagnostic(if new_grant.is_err() {
-                    "session_policy_unavailable"
-                } else {
-                    "session_write_grant_required"
-                }),
-            }
-        } else {
-            CreatePromptOutcome::DeliveryUnknownOrBlocked { session }
-        });
+        return Ok(
+            match decide::authorization_failure(new_grant.is_err(), exists.map_err(|_| ())) {
+                Some(decide::AuthorizationFailure::PolicyUnavailable) => {
+                    CreatePromptOutcome::DeliveryNotSent {
+                        session,
+                        diagnostic: grant_diagnostic("session_policy_unavailable"),
+                    }
+                }
+                Some(decide::AuthorizationFailure::GrantRequired) => {
+                    CreatePromptOutcome::DeliveryNotSent {
+                        session,
+                        diagnostic: grant_diagnostic("session_write_grant_required"),
+                    }
+                }
+                None => CreatePromptOutcome::DeliveryUnknownOrBlocked { session },
+            },
+        );
     }
     // A child is opened by the first prompt itself. Recover that receipt even on
     // the first call so a crash cannot turn the prompt into another delivery.
-    if options.parent.is_some() {
-        return match authority.recover_create_with_options(identity, grants, instance, request.request_key, payload, options)? {
-            RecoveredCreate::Created {native_input:Some(native_id), address, ..} => Ok(CreatePromptOutcome::Admitted {
-                session, receipt:NativeReceipt {target:address, native_id}, recovered:replay,
-            }),
-            _ => Ok(CreatePromptOutcome::CreateUnknown),
+    if decide::child_prompt_path(options.parent.is_some()) {
+        return match decide::child_recovery(authority.recover_create_with_options(
+            identity,
+            grants,
+            instance,
+            request.request_key,
+            payload,
+            options,
+        )?) {
+            decide::ChildRecoveryDecision::Admitted { native_id, address } => {
+                Ok(CreatePromptOutcome::Admitted {
+                    session,
+                    receipt: NativeReceipt {
+                        target: address,
+                        native_id,
+                    },
+                    recovered: replay,
+                })
+            }
+            decide::ChildRecoveryDecision::Unknown => Ok(CreatePromptOutcome::CreateUnknown),
         };
     }
     // A repeated composite request must recover its exact durable delivery
     // receipt, not submit again or erase known admission into UNKNOWN.
     let previous = (|| -> Result<Option<CreatePromptOutcome>, GateError> {
         use crate::application::reconcile::{
-            ReceiptBinding, StoredReceipt, dispatch_payload_binding, load_native_receipt,
+            dispatch_payload_binding, load_native_receipt, ReceiptBinding, StoredReceipt,
         };
         use crate::domain::adapter::DispatchPlan;
         use rusqlite::OptionalExtension;
@@ -407,54 +420,59 @@ where
         // A pinned owner may report Start for first-input admission and Queue
         // after the session exists. Both identify the same already-receipted
         // first prompt; never turn that capability drift into a second send.
-        let mode_drift_match = [SendMode::Start, SendMode::Queue].into_iter().any(|mode| {
+        let mode_drift_match = decide::first_prompt_mode_drift_matches(
             dispatch_payload_binding(
                 &DispatchPlan {
                     target: address.clone(),
-                    mode,
+                    mode: SendMode::Start,
                     expected_turn: None,
                 },
                 payload,
-            ) == hash
-        });
-        if hash != expected
-            && !(matches!(state.as_str(), "admitted" | "confirmed")
-                && raw_receipt.is_some()
-                && mode_drift_match)
-        {
+            ) == hash,
+            dispatch_payload_binding(
+                &DispatchPlan {
+                    target: address.clone(),
+                    mode: SendMode::Queue,
+                    expected_turn: None,
+                },
+                payload,
+            ) == hash,
+        );
+        if decide::payload_binding_conflicts(
+            hash == expected,
+            decide::mode_drift_is_compatible(&state, raw_receipt.is_some(), mode_drift_match),
+        ) {
             return Ok(Some(CreatePromptOutcome::Conflict));
         }
-        if state == "rejected" && raw_receipt.is_none() {
+        if decide::rejected_state_has_no_receipt(&state, raw_receipt.is_some()) {
             let value = raw_diagnostic
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
                 .unwrap_or(serde_json::Value::Null);
-            let raw_no_send = value["native_submit"] == "definitely_not_sent";
-            let projected = task_status == "completed"
-                && value["isError"] == true
-                && value["structuredContent"]["effect"] == "none"
-                && value["structuredContent"]["retry"] == "forbidden";
-            if (raw_no_send && value["outcome"] == "stopped_before_handoff")
-                || (projected && value["structuredContent"]["code"] == "human_stop_active")
-            {
-                return Ok(Some(CreatePromptOutcome::StoppedBeforeHandoff {
-                    session: session.clone(),
-                }));
-            }
-            if (raw_no_send && value["outcome"] == "rejected")
-                || (projected && value["structuredContent"]["code"] == "adapter_refused")
-            {
-                return Ok(Some(CreatePromptOutcome::DeliveryDefinitelyNotSent {
-                    session: session.clone(),
-                    reason: crate::error::recovered_delivery_reason(&value),
-                }));
+            match decide::rejected_delivery(task_status == "completed", &value) {
+                decide::RejectedDelivery::StoppedBeforeHandoff => {
+                    return Ok(Some(CreatePromptOutcome::StoppedBeforeHandoff {
+                        session: session.clone(),
+                    }));
+                }
+                decide::RejectedDelivery::DefinitelyNotSent => {
+                    return Ok(Some(CreatePromptOutcome::DeliveryDefinitelyNotSent {
+                        session: session.clone(),
+                        reason: crate::error::recovered_delivery_reason(&value),
+                    }));
+                }
+                decide::RejectedDelivery::Other => {}
             }
         }
-        if state == "confirmed" && task_status == "completed"
-            && let Some(diagnostic) = super::turn_failed::stored(raw_diagnostic.as_deref()) {
-            return Ok(Some(CreatePromptOutcome::DeliveryTurnFailed {session:session.clone(),diagnostic}));
+        if decide::completed_turn_failure(&state, task_status == "completed")
+            && let Some(diagnostic) = super::turn_failed::stored(raw_diagnostic.as_deref())
+        {
+            return Ok(Some(CreatePromptOutcome::DeliveryTurnFailed {
+                session: session.clone(),
+                diagnostic,
+            }));
         }
-        if matches!(state.as_str(), "admitted" | "confirmed") {
+        if decide::previous_state(&state) == decide::PreviousState::AdmittedOrConfirmed {
             let binding = ReceiptBinding {
                 intent_id: &prior_intent,
                 principal: &principal.id.0,
@@ -472,8 +490,7 @@ where
                 }));
             }
         }
-        if state == "unknown"
-            && raw_receipt.is_none()
+        if decide::browser_unknown_without_receipt(&state, raw_receipt.is_some())
             && let Some(diagnostic) = stored_browser_send_diagnostic(
                 raw_diagnostic.as_deref(),
                 task_status == "completed",
@@ -489,18 +506,17 @@ where
         }))
     })();
     let ask = |outcome: CreatePromptOutcome| {
-        use crate::application::human_request::{Scope, Store, binding_question};
+        use crate::application::human_request::{binding_question, Scope, Store};
         let try_question = || {
-            let session = match &outcome {
-                CreatePromptOutcome::DeliveryBrowserOutcomeUnknown { session, .. }
-                | CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => session,
-                _ => return None,
-            };
+            let session = decide::binding_question_session(&outcome)?;
             let (address, generation) = authority
                 .resolve_session(identity, &effective_grants, session, instance)
                 .ok()?;
             let candidate = reader.chatgpt_binding(&address, &delivery_key, None)?;
-            if !crate::application::human_request::binding_needs_owner(&candidate) {
+            if !decide::needs_binding_question(
+                true,
+                crate::application::human_request::binding_needs_owner(&candidate),
+            ) {
                 return None;
             }
             let scope = Scope {
@@ -554,41 +570,5 @@ where
         },
     )
     .await;
-    Ok(ask(match result {
-        Ok(DurableDispatch::Admitted(receipt)) => CreatePromptOutcome::Admitted {
-            session,
-            receipt,
-            recovered: false,
-        },
-        Ok(DurableDispatch::TurnFailed {receipt,reason}) => CreatePromptOutcome::DeliveryTurnFailed {
-            session, diagnostic:super::turn_failed::diagnostic(&reason,receipt.as_ref().map(|r|r.native_id.as_str())),
-        },
-        Ok(DurableDispatch::DefinitelyNotSent(reason)) => {
-            CreatePromptOutcome::DeliveryDefinitelyNotSent { session, reason }
-        }
-        Err(crate::application::target::TargetError::AttachmentsUnsupported(reason)) => {
-            CreatePromptOutcome::DeliveryNotSent {
-                session,
-                diagnostic: Diagnostic::attachments_unsupported(reason),
-            }
-        }
-        Err(crate::application::target::TargetError::InvalidAttachments(reason)) => {
-            CreatePromptOutcome::DeliveryNotSent {
-                session,
-                diagnostic: Diagnostic::invalid_attachments(reason),
-            }
-        }
-        Ok(DurableDispatch::StoppedBeforeHandoff) => {
-            CreatePromptOutcome::StoppedBeforeHandoff { session }
-        }
-        Ok(DurableDispatch::BrowserOutcomeUnknown(diagnostic)) => {
-            CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
-                session,
-                diagnostic,
-            }
-        }
-        Ok(DurableDispatch::Unknown | DurableDispatch::NotClaimed) | Err(_) => {
-            CreatePromptOutcome::DeliveryUnknownOrBlocked { session }
-        }
-    }))
+    Ok(ask(decide::dispatch_outcome(session, result)))
 }

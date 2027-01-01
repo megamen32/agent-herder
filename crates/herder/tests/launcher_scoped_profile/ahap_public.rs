@@ -1,12 +1,12 @@
 use super::*;
 
 #[test]
-fn trusted_owner_claude_status_uses_session_without_raw_transcript() {
+fn trusted_owner_w122_claude_status_uses_session_without_raw_transcript() {
     owner_ahap_public_flow("claude");
 }
 
 #[test]
-fn trusted_owner_opencode_ahap_create_start_task_and_read() {
+fn trusted_owner_w122_opencode_ahap_create_start_task_and_read() {
     owner_ahap_public_flow("opencode");
 }
 
@@ -96,6 +96,7 @@ for line in sys.stdin:
     let profile = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"kind":kind,"principal":"owner","node":"node","instance":"opencode-fixture","executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":script,"ahap_base_url":if kind=="opencode" {Some("http://127.0.0.1:3456")} else {None},"code_home":f.root,"cwd":f.root}});
     fs::write(&f.profile, profile.to_string()).unwrap();
     let mut child = Command::new(&binary)
+        .env("XDG_RUNTIME_DIR", &f.root)
         .arg("--trusted-owner-profile")
         .arg(&f.profile)
         .stdin(Stdio::piped())
@@ -286,10 +287,22 @@ for line in sys.stdin:
         "{conflict}"
     );
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+    let keys = [
+        "sk-V8mT1xRb7Lw5NcJ2hYp9Gd4SfUe6AaOiKqWt",
+        "ghp_V8mT1xRb7Lw5NcJ2hYp9Gd4SfUe6AaOiKqWt",
+    ];
+    let check_secrets = matches!(kind, "codex" | "claude" | "opencode");
+    let original = format!("W122: {}", keys.join(" "));
+    if check_secrets {
+        let path = f.root.join("events.json");
+        let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        rows.push(serde_json::json!({"id":"w122-fixture-msg","role":"assistant","text":original}));
+        fs::write(path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    }
     let exported = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"_meta":meta,"name":"session_export","arguments":{"session_ref":session,"format":"native"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"_meta":meta,"name":"session_export","arguments":{"session_ref":session,"format":"native","inline":check_secrets}}}),
     );
     assert_eq!(
         exported["result"]["structuredContent"]["complete"], true,
@@ -301,6 +314,14 @@ for line in sys.stdin:
             "1",
             "ordinary session_export must call getRawTranscript: {exported}"
         );
+    }
+    if check_secrets {
+        let read = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":304,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":session}}}),
+        );
+        assert_w122(&f, kind, &keys, &original, &read, &exported);
     }
     let searched = call(
         &mut input,
@@ -430,6 +451,50 @@ for line in sys.stdin:
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "111");
     drop(input);
     let _ = reopened.wait();
+}
+
+fn assert_w122(
+    f: &Fixture,
+    kind: &str,
+    keys: &[&str],
+    original: &str,
+    read: &serde_json::Value,
+    exported: &serde_json::Value,
+) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use herder::application::found_keys_hook::{Kept, before};
+
+    let export = &exported["result"]["structuredContent"];
+    let bytes = STANDARD.decode(export["bytes_base64"].as_str().unwrap()).unwrap();
+    let archive_path = export["handle"]["path"].as_str().unwrap();
+    assert_eq!(fs::read(archive_path).unwrap(), bytes, "{kind}: archived and inline snapshots differ");
+    let read = &read["result"]["structuredContent"]["page"]["messages"];
+    let archive: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for payload in [read.to_string(), exported.to_string(), String::from_utf8(bytes).unwrap()] {
+        assert!(keys.iter().all(|key| !payload.contains(*key)), "{kind}: literal key leaked");
+    }
+    let fixture_text = |rows: &serde_json::Value| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "w122-fixture-msg")
+            .unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let marked = fixture_text(read);
+    assert_eq!(marked, fixture_text(&archive), "{kind}: read and export disagree");
+    let fields = marked.strip_prefix("W122: ").unwrap().split_whitespace().collect::<Vec<_>>();
+    assert_eq!(fields.len(), 2, "{kind}: expected two marks");
+    assert!(fields[0].starts_with("<secret:found-api-key-"));
+    assert!(fields[1].starts_with("<secret:found-github-token-"));
+    let kept: Vec<Kept> = serde_json::from_slice(
+        &fs::read(f.root.join("agent-herder-found-keys.json")).unwrap(),
+    ).unwrap();
+    let filled = before(&serde_json::json!({"tool_input":{"command":marked}}), &kept);
+    assert_eq!(filled["hookSpecificOutput"]["updatedInput"]["command"], original);
+    println!("{kind}: read and decoded export: 0/2 literal keys, 2/2 identical marks; command: 2/2 restored");
 }
 
 #[test]

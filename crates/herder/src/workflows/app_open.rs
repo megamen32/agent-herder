@@ -73,7 +73,10 @@ impl WorkflowApplication {
 
     /// Owner start: saved copies of the workflow files follow this release. Lines to print.
     pub fn sync_release_workflows_at_startup(&self) -> Vec<String> {
-        self.workflows.sync_release_workflows()
+        let mut lines = self.workflows.sync_release_workflows();
+        #[cfg(unix)]
+        lines.extend(memory_tidy::install(self));
+        lines
     }
 
     pub fn with_host(mut self, host: WorkflowHost) -> Self {
