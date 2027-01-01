@@ -117,29 +117,24 @@ pub fn merge(base: &Tree, ours: &Tree, theirs: &Tree) -> Result<Tree, &'static s
 
 pub fn index_line(file: &str, text: &str) -> String {
     let mut lines = text.lines();
-    let mut name = None;
-    let mut description = None;
-    if lines.next() == Some("---") {
-        for line in lines.take_while(|line| *line != "---") {
-            if let Some(value) = line.strip_prefix("name:") {
-                name = Some(value);
-            }
-            if let Some(value) = line.strip_prefix("description:") {
-                description = Some(value);
-            }
-        }
-    }
-    let flatten = |s: &str| {
-        s.trim()
-            .trim_matches(['\'', '"'])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
+    let header = (lines.next() == Some("---"))
+        .then(|| lines.by_ref().map_while(|line| (line != "---").then_some(line)).collect::<Vec<_>>());
+    let header = header.unwrap_or_default();
+    let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(&header.join("\n"));
+    let field = |key| match &parsed {
+        Ok(fields) => fields
+            .get(key)
+            .or_else(|| fields.get("metadata")?.as_mapping()?.get(key))
+            .and_then(serde_yaml_ng::Value::as_str),
+        // Preserve the best effort for handwritten headers like `description: A: B`.
+        Err(_) => header.iter().filter_map(|line| line.split_once(':')).rev()
+            .find_map(|(name, value)| (name == key).then(|| value.trim().trim_matches(['\'', '"']))),
     };
-    let title = flatten(name.unwrap_or(file))
+    let flatten = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = flatten(field("name").unwrap_or(file))
         .replace('\\', "\\\\")
         .replace(']', "\\]");
-    let desc = flatten(description.unwrap_or_default());
+    let desc = flatten(field("description").unwrap_or_default());
     format!("- [{title}]({file}): {desc}\n")
 }
 
@@ -217,6 +212,18 @@ mod tests {
             "- [A\\]](a.md): B: C\n"
         );
         assert_eq!(index_line("a.md", "name: ignored"), "- [a.md](a.md): \n");
+    }
+
+    #[test]
+    fn index_reads_nested_metadata_and_prefers_top_level_fields() {
+        assert_eq!(
+            index_line("a.md", "---\nmetadata: {name: Nested, description: 'A: B'}\n---\n"),
+            "- [Nested](a.md): A: B\n"
+        );
+        assert_eq!(
+            index_line("a.md", "---\nname: Top\nmetadata:\n  name: Nested\n  description: >\n    A\n    B\n---\n"),
+            "- [Top](a.md): A B\n"
+        );
     }
 
     #[test]

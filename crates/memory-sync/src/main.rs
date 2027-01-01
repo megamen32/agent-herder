@@ -119,12 +119,23 @@ fn report(root: &Path, result: &io::Result<()>) {
     }
 }
 
-fn serve(home: &Path, mode: Mode) -> io::Result<()> {
-    let root = home.join("memory").canonicalize()?;
+fn memory_root(home: Option<&Path>, configured: Option<OsString>) -> Option<PathBuf> {
+    configured
+        .map(PathBuf::from)
+        .or_else(|| home.map(|path| path.join("memory")))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+fn serve(configured_root: &Path, home: Option<&Path>, mode: Mode) -> io::Result<()> {
     // Check the configured path before resolving it, so it cannot be a replica symlink.
-    private_checkout(&home.join("memory"))?;
-    let hub = home.join(".local/share/herder-memory.git");
+    private_checkout(configured_root)?;
+    let root = configured_root.canonicalize()?;
+    let hub;
+
     let destination = if mode == Mode::Central {
+        hub = home
+            .ok_or_else(|| io::Error::other("home for the central hub is not configured"))?
+            .join(".local/share/herder-memory.git");
         Destination::PrivateLocal(&hub)
     } else {
         Destination::Origin
@@ -154,9 +165,10 @@ fn main() -> ExitCode {
     let result = mode(&args)
         .ok_or_else(|| io::Error::other("usage: herder-memory-sync once | watch [--central]"))
         .and_then(|mode| {
-            let home =
-                std::env::home_dir().ok_or_else(|| io::Error::other("home is not configured"))?;
-            serve(&home, mode)
+            let home = std::env::home_dir();
+            let root = memory_root(home.as_deref(), std::env::var_os("AGENT_HERDER_MEMORY_DIR"))
+                .ok_or_else(|| io::Error::other("shared memory path is not configured"))?;
+            serve(&root, home.as_deref(), mode)
         });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -177,6 +189,18 @@ mod tests {
         assert!(mode(&["watch".into()]) == Some(Mode::Watch));
         assert!(mode(&["once".into()]) == Some(Mode::Once));
         assert!(mode(&["watch".into(), "--url".into()]).is_none());
+    }
+
+    #[test]
+    fn uses_the_same_memory_root_as_herder() {
+        let home = Path::new("home");
+        assert_eq!(memory_root(Some(home), None), Some(home.join("memory")));
+        assert_eq!(
+            memory_root(None, Some("replica".into())),
+            Some(PathBuf::from("replica"))
+        );
+        assert!(memory_root(Some(home), Some(OsString::new())).is_none());
+        assert!(memory_root(None, None).is_none());
     }
 
     #[test]
