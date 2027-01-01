@@ -106,6 +106,7 @@ def main(mode, binary, bootstrap):
 
         item = "hide-chats-per-connection"
         create(item)
+        before = shown(item)
         edit = dict(topic="universal-userio", me="coordinator", id=item, due="", assignee="assignee-dot")
         result = call("goal_set", cwd=str(projects["universal-userio"]), **edit)
         after = shown(item)
@@ -113,7 +114,7 @@ def main(mode, binary, bootstrap):
         report("goal_set persisted fields", fields(after))
         if mode == "main":
             held("goal_set false refusal", result)
-            assert after.get("due") == due and not after.get("assignee"), after
+            assert fields(after) == fields(before), after
         else:
             report("goal_set accepted", fields(result.get("task", result)))
             assert result.get("changed") and after.get("assignee") == "assignee-dot" and not after.get("due"), result
@@ -129,11 +130,12 @@ def main(mode, binary, bootstrap):
 
         item = "restricted-scope-control"
         create(item)
+        before = shown(item)
         edit.update(id=item, cwd=str(projects["restricted"]))
         blocked = call("goal_set", **edit)
         held("goal_set actual ban", blocked)
         after = shown(item)
-        assert after.get("due") == due and not after.get("assignee"), after
+        assert fields(after) == fields(before), after
         allowed = call("goal_set", ownerSaid="Synthetic owner confirms", **edit)
         after = shown(item)
         report("goal_set ownerSaid accepted", fields(after))
