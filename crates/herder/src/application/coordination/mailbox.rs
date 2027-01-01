@@ -257,7 +257,13 @@ fn post_outcome_for(
         text: &args.text,
         kind: Kind::Message,
         tag: args.tag.as_deref().and_then(Tag::parse),
-        to: args.to.iter().flatten().map(|to| local_to(channel, &args.topic, to)).collect(),
+        to: args.to.iter().flatten().map(|to| {
+            if audience.is_some_and(|readers| readers.iter().any(|reader| to.rsplit_once('@').is_some_and(|(member, _)| member == reader))) {
+                to.clone()
+            } else {
+                local_to(channel, &args.topic, to)
+            }
+        }).collect(),
         reply_to: args.reply_to,
         paths: vec![],
         ttl_ms: None,

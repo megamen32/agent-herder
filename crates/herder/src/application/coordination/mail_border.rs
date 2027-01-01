@@ -11,7 +11,7 @@
 use super::{
     channel::{
         Channel,
-        address::{find_project, holder_of, parse_address},
+        address::{AddressKind, find_project, holder_of, parse_address, role_of},
         fold, topic_for_workspace,
     },
     channel_store::ChannelStore,
@@ -169,7 +169,7 @@ pub fn audience(topic: &str, projects: &[(&str, &Project)], readers: &[Facts]) -
 pub fn works_in(channel: &Channel, me: &str) -> bool {
     !me.is_empty()
         && (channel.goals.values().any(|goal| goal.from == me && goal.state.open())
-            || channel.addresses.values().any(|address| address.holder.as_deref() == Some(me))
+            || channel.addresses.values().any(|address| address.kind == AddressKind::Role && address.holder.as_deref() == Some(me))
             || channel.tasks.values().any(|task| {
                 task.goal.state.open() && (task.goal.from == me || task.assignee.as_deref() == Some(me))
             }))
@@ -273,6 +273,7 @@ struct Named {
     unknown_readers: Vec<(Facts, Vec<&'static str>)>,
     /// A screened broadcast reaches the readers it was judged against.
     readers: Vec<String>,
+    unresolved: Vec<String>,
 }
 
 /// Whom a call reaches, with the name it used and what the sender's projects
@@ -325,7 +326,21 @@ fn named(
         return Ok(named);
     }
     for to in args["to"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        named.recipients.push(one(Some(to.to_owned()), to, found(store, &channel, models, projects, &mut all, &topic, to, jobs)?));
+        let facts = found(store, &channel, models, projects, &mut all, &topic, to, jobs)?;
+        let mut route = to.to_owned();
+        if !projects.is_empty() {
+            if let Some((facts, _)) = &facts {
+                route = if let Some((_, project)) = parse_address(to) {
+                    let target = find_project(&all, &project).ok_or_else(|| io::Error::other("recipient topic disappeared"))?;
+                    if target == topic { facts.member.clone() } else { format!("{}@{target}", facts.member) }
+                } else {
+                    facts.member.clone()
+                };
+            } else if parse_address(to).is_some() || role_of(&channel, to).is_some() {
+                named.unresolved.push(to.to_owned());
+            }
+        }
+        named.recipients.push(one(Some(route), to, facts));
     }
     // A letter with neither addresses nor a reply lies open to everyone else in the topic.
     if !addressed {
@@ -350,6 +365,7 @@ pub struct Border {
     none: bool,
     audience: Option<Vec<String>>,
     unknown_sender: bool,
+    unresolved: Vec<String>,
     /// Herder's letters are written by the call itself, so nothing else of it changed either.
     item: bool,
 }
@@ -373,6 +389,10 @@ impl Border {
 
     /// The answer when nothing goes out.
     pub fn warning(&self) -> Value {
+        if !self.unresolved.is_empty() {
+            return json!({"sent": false, "code": "recipient_unresolved", "effect": "none",
+                "unresolved": self.unresolved, "message": "No concrete recipient holds the screened address. Resolve and screen the current recipient before sending."});
+        }
         json!({"sent": false, "code": CODE, "effect": "none", "refused": self.rows(), "message": self.message(),
             "pass": {"ownerSaid": "<what the owner said, in quotes, after you asked them>"}})
     }
@@ -456,7 +476,12 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context, jo
     }
     let mut border = Border { item: name == "goal_set", unknown_sender, ..Border::default() };
     let (mut kept, mut allowed) = (Vec::new(), 0);
-    let Named { recipients, unknown_readers, readers } = named(store, &models, &projects, name, args, ctx, jobs)?;
+    let Named { recipients, unknown_readers, readers, unresolved } = named(store, &models, &projects, name, args, ctx, jobs)?;
+    if !unresolved.is_empty() {
+        border.none = true;
+        border.unresolved = unresolved;
+        return Ok(Some(border));
+    }
     // No outgoing mail from this goal change.
     if border.item && recipients.is_empty() {
         return Ok(None);
@@ -471,6 +496,10 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context, jo
     }
     if name == "mailbox_post" && !projects.is_empty() {
         border.audience = Some(approved_audience(&recipients, readers, said.is_some()));
+        if args["to"].as_array().is_some_and(|list| !list.is_empty()) {
+            args["to"] = json!(recipients.iter().filter(|(_, _, verdict)| said.is_some() || *verdict == Verdict::Allowed)
+                .filter_map(|(to, _, _)| to.as_ref()).collect::<Vec<_>>());
+        }
     }
     // If any plausible project would hold a recipient, still ask for consent,
     // but report only the missing sender context, not a candidate's ban.

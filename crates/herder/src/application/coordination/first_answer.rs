@@ -154,20 +154,23 @@ pub fn askable(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) ->
         channel.posts.iter().find(answers).is_some_and(by_herder)
     };
     let urgent: Vec<&&Post> = letters.iter().filter(|post| !can_wait(post)).collect();
-    let plain = urgent.iter().all(|post| post.tag == Some(Tag::Question) && post.to.len() <= 1 && !again(post));
+    let plain = urgent.iter().all(|post| post.audience.is_none() && post.tag == Some(Tag::Question) && post.to.len() <= 1 && !again(post));
     if plain { urgent.iter().map(|post| post.seq).collect() } else { Vec::new() }
 }
 
 /// Everything the model is told about one question. `facts` are lines that
 /// herder found for it (`first_facts`), the most telling first.
 pub fn prompt(channel: &Channel, topic: &str, member: &str, question: &Post, facts: &Facts, memory: &[super::memory_record::Memory]) -> String {
+    // Screened mail is not approved for this separate model, even if it
+    // is approved for the human-named reader.
+    if question.audience.is_some() { return "PASS".into(); }
     let about = channel.members.get(member).and_then(|member| member.about.as_deref()).unwrap_or("unknown");
     let notes: Vec<String> =
         memory.iter().take(NOTES).map(|note| format!("- {}", short(&note.text, NOTE_CHARS))).collect();
     let earlier: Vec<&Post> = channel
         .posts
         .iter()
-        .filter(|post| post.seq < question.seq && [&question.from, member].contains(&post.from.as_str()))
+        .filter(|post| post.audience.is_none() && post.seq < question.seq && [&question.from, member].contains(&post.from.as_str()))
         .collect();
     let earlier: Vec<String> = earlier[earlier.len().saturating_sub(EARLIER)..]
         .iter()
@@ -185,9 +188,10 @@ The question, #{} from {}:\n  {}\n",
         question.from,
         short(&question.text, QUESTION_CHARS),
     );
+    let said = if channel.posts.iter().any(|post| post.audience.is_some()) { &[][..] } else { facts.said.as_slice() };
     let sections = [
         ("What it worked on last", facts.items.as_slice()),
-        ("What was said in its chat", &facts.said),
+        ("What was said in its chat", said),
         ("Earlier letters of the two", &earlier),
         ("Project notes", &notes),
         ("Lines of the code", &facts.code),
@@ -247,6 +251,9 @@ pub fn send(
     text: &str,
     ctx: &Context,
 ) -> std::io::Result<()> {
+    if question.audience.is_some() {
+        return Err(std::io::Error::other("screened question must go to its approved reader"));
+    }
     let signed = format!(
         "{text}\n\n({} answered from the notes, the code and what {member} said before, without waking {member}. If this is wrong or not enough, ask again \
 with replyTo set to this letter and to:[\"{member}\"]: that goes to {member}.)",
@@ -268,7 +275,7 @@ with replyTo set to this letter and to:[\"{member}\"]: that goes to {member}.)",
             via: Some(VIA),
             verified: false,
         };
-        super::channel::decide_post(channel, input, ctx.now_ms, &ctx.at, &ctx.new_id)
+        super::channel::decide_post_for(channel, input, Some(std::slice::from_ref(&question.from)), ctx.now_ms, &ctx.at, &ctx.new_id)
     };
     store
         .transact(&path, |channel| match input(channel) {

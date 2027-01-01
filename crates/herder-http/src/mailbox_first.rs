@@ -88,6 +88,7 @@ async fn all_can_wait(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer
     let judges = letter_judge::judges(&config.models);
     let limit = Duration::from_secs(config.timeout_seconds);
     for letter in letters {
+        if letter.audience.is_some() { return false; }
         let text = letter_judge::prompt(&channel, member, letter);
         let left = letter_judge::PATIENCE.saturating_sub(started.elapsed());
         let (by, said) = tokio::time::timeout(left, ask_any(&judges, limit, &text, edges)).await.unwrap_or(("nobody", Err("no answer in time".into())));
@@ -113,6 +114,7 @@ async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, edg
     let memory = tokio::task::spawn_blocking(move || herder::application::coordination::memory_files::records(&topic))
         .await.unwrap_or_default();
     for question in open_questions(&channel, &due.wake) {
+        if question.audience.is_some() { return false; }
         let facts = facts(store, due, first, question, edges).await;
         let text = prompt(&channel, &due.topic, member, question, &facts, &memory);
         let (by, said) = ask_any(&models, limit, &text, edges).await;

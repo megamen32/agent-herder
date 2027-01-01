@@ -212,6 +212,16 @@ pub fn forwards(source: &str, channel: &Channel, topics: &[(String, Channel)], n
     for post in &channel.posts {
         let mut by_target: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for to in &post.to {
+            // A screened cross-topic delivery names the exact member and
+            // actual topic, never a role whose holder might change later.
+            if let Some((member, target)) = to.rsplit_once('@')
+                && post.audience.as_ref().is_some_and(|audience| audience.iter().any(|name| name == member))
+            {
+                if topics.iter().any(|(topic, _)| topic == target) {
+                    by_target.entry(target.to_owned()).or_default().insert(member.to_owned());
+                }
+                continue;
+            }
             let Some((role, project)) = parse_address(to) else {
                 continue;
             };

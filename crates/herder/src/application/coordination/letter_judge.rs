@@ -49,7 +49,7 @@ pub fn judged(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) -> 
         channel.posts.iter().any(|known| question(&known))
     };
     let plain = |post: &Post| {
-        post.tag == Some(Tag::Important)
+        post.audience.is_none() && post.tag == Some(Tag::Important)
             && !HERDER.contains(&post.from.as_str())
             && !asks_for_work(post)
             && !answers(post)
@@ -60,8 +60,9 @@ pub fn judged(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) -> 
 }
 
 pub fn prompt(channel: &Channel, member: &str, letter: &Post) -> String {
+    if letter.audience.is_some() { return "NOW".into(); }
     let about = channel.members.get(member).and_then(|member| member.about.as_deref()).unwrap_or("an agent");
-    let earlier = channel.posts.iter().find(|post| Some(post.seq) == letter.reply_to);
+    let earlier = channel.posts.iter().find(|post| post.audience.is_none() && Some(post.seq) == letter.reply_to);
     let earlier = earlier.map_or(String::new(), |post| {
         format!("\nIt answers this letter from {}:\n  {}\n", post.from, short(&post.text, EARLIER_CHARS))
     });
