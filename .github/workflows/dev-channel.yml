@@ -67,7 +67,6 @@ jobs:
           subject-path: out/*
       - name: Publish
         if: steps.decide.outputs.publish == 'true'
-        if: steps.decide.outputs.publish == 'true'
         env:
           PREVIOUS: ${{ steps.decide.outputs.previous }}
         run: |
