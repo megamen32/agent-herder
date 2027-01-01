@@ -1,5 +1,6 @@
 //! `herder-rollout`: installs a green main on this machine, checks it and can take it back.
 mod edge;
+mod owner_storage;
 mod plan;
 mod steps;
 mod ui;

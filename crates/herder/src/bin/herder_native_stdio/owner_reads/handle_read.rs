@@ -8,7 +8,24 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
     workspace: &std::path::Path,
     native: &impl Fn(&str, Value) -> Result<Value, E>,
 ) -> Option<CallToolResult> {
+    handle_with_search_metadata(
+        identity, caller_session, request, policy, instance, workspace, native,
+        &|corpus| observe(corpus, native).map(|rows| SearchMetadata { rows, complete: true }),
+    )
+}
+
+pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
+    identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+    workspace: &std::path::Path,
+    native: &impl Fn(&str, Value) -> Result<Value, E>,
+    search_metadata: &impl Fn(&Corpus) -> ReadResult<SearchMetadata>,
+) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
+    if let Some(result) = callback_status::scope_list(identity, policy, instance, request) { return Some(result); }
     if let Some(result) = indexed_call(identity, request, policy, instance) {
         return Some(result);
     }
@@ -47,7 +64,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let id = address.native_session_id;
             let row = native("getSession", json!({"id":id,"options":{"includeLimit":true}})).map_err(|_| "source_unavailable")?;
             if row["id"] != id { return Err("owner_profile_mismatch"); }
-            Ok(callback_status::observe(policy, &canonical.0, json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"],
+            Ok(callback_status::observe(identity, policy, instance, &canonical.0, json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"],
                 "model":row["model"],"lastActivityAt":row["lastActivity"],"status_authoritative":row["status_authoritative"],
                 "meta":{"contextTokens":row["meta"]["contextTokens"],"cutChars":row["meta"]["cutChars"],
                     "turnTimes":row["meta"]["turnTimes"]}})))
@@ -77,7 +94,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 let id = &address.native_session_id;
                 let read = native("watchdogObserve", json!({"id":id,"statusOnly":true})).map_err(Into::into);
                 let seen = owner_status::snapshot(&policy.harness, &instance.instance_id, id, read);
-                return Ok(callback_status::observe(policy, &canonical.0, seen));
+                return Ok(callback_status::observe(identity, policy, instance, &canonical.0, seen));
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
             let mut raw = match native("getRawTranscript", json!({"id":address.native_session_id})).map_err(Into::into) {
@@ -87,7 +104,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     let id = &address.native_session_id;
                     let read = native("getSession", json!({"id":id})).map_err(Into::into);
                     let seen = owner_status::session_snapshot(&policy.harness, &instance.instance_id, id, read);
-                    return Ok(callback_status::observe(policy, &canonical.0, seen));
+                    return Ok(callback_status::observe(identity, policy, instance, &canonical.0, seen));
                 }
                 Err(_) => return Err("source_unavailable"),
             };
@@ -114,7 +131,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 options,
             )?;
             if options.observation_only {
-                return Ok(callback_status::observe(policy, &canonical.0, exported));
+                return Ok(callback_status::observe(identity, policy, instance, &canonical.0, exported));
             }
             exported["indexing"] = export_indexing_result(ingest(
                 identity,
@@ -200,7 +217,9 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     "page":{"messages":messages,"ended_message_ids":ended,"next_cursor":null,
                     "complete":false,"limitations":limitations}});
             if let Some(wait) = waiting { result["wait"] = wait; }
-            Ok(result)
+            Ok(herder::application::found_keys_hook::with_redactor(|redact| {
+                herder::application::found_keys::map_strings(&result, redact)
+            }))
         }
         Request::Session(Session::Context { session_ref }) => {
             let (session, address, native_reference) = match session_ref {
@@ -301,7 +320,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             };
             if let Some(input) = rag && let Some(window) = herder::search::history::Window::parse(input.from.as_deref(), input.to.as_deref())? {
                 let store = dated::local_store(&super::super::owner_enroll::profiles::profile(&policy.harness), dated::from_environment);
-                return dated::answer(identity, policy, instance, input, window, store, native);
+                return dated::answer(identity, policy, instance, input, window, store, native, search_metadata);
             }
             let started = std::time::Instant::now();
             if !valid_search_query(query) {
@@ -317,11 +336,12 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 return Err("search_index_unavailable");
             }
             checkpoint()?;
-            let observed = if project_ref.is_some() || rag.is_none() {
-                observe(&corpus, native)?
-            } else {
-                BTreeMap::new()
-            };
+            let SearchMetadata { rows: observed, complete: metadata_complete } =
+                if project_ref.is_some() || rag.is_none() {
+                    search_metadata(&corpus)?
+                } else {
+                    SearchMetadata { rows: BTreeMap::new(), complete: true }
+                };
             checkpoint()?;
             let db = read_store(policy)?;
             let allowed_rows: Vec<_> = corpus
@@ -423,7 +443,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 }
             }
             drop(grants);
-            let fresh_complete = search_snapshot_complete(
+            let fresh_complete = metadata_complete && search_snapshot_complete(
                 corpus.truncated,
                 failures.is_empty(),
                 refreshed,
@@ -516,22 +536,32 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 let total = hits.len();
                 let (offset, end, next) =
                     search_page_decision(cursor.map(String::as_str), &snapshot, total)?;
+                let mut limitations = vec!["At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial."];
+                if !metadata_complete || allowed_metadata.iter().any(Option::is_none) {
+                    limitations.push(SEARCH_METADATA_LIMITATION);
+                }
                 return Ok(
                     json!({"hits":&hits[offset..end],"total_hits":total,"coverage":page.coverage,
                     "complete":page.coverage==index::SearchCoverage::Complete && next.is_none(),
                     "has_more":next.is_some(),"next_cursor":next,"source":"existing_session_search_index",
                     "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
                     "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
-                    "limitations":["At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial."]}),
+                    "limitations":limitations}),
                 );
+            }
+            let mut limitations = vec![
+                "At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial.",
+                "Only the first 50 matches are returned; snapshot-bound pagination is not available.",
+            ];
+            if !metadata_complete {
+                limitations.push(SEARCH_METADATA_LIMITATION);
             }
             let mut result = json!({"hits":hits,"total_hits":page.total_hits,"coverage":page.coverage,
                 "complete":page.coverage==index::SearchCoverage::Complete && page.next_offset.is_none(),
                 "has_more":page.next_offset.is_some(),"next_cursor":null,"source":"existing_session_search_index",
                 "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
                 "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
-                "limitations":["At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial.",
-                    "Only the first 50 matches are returned; snapshot-bound pagination is not available."]});
+                "limitations":limitations});
             if let Some(stages) = stages {
                 let bindings = allowed_rows
                     .iter()
@@ -563,7 +593,17 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 return Err("invalid_instance");
             }
             let corpus = registered_corpus(identity, policy, instance)?;
-            let observed = observe(&corpus, native)?;
+            // A native source that cannot be read still answers with its cause
+            // and the call that helps, never with a bare refusal (2026-12-27 wish).
+            let observed = match observe(&corpus, native) {
+                Ok(observed) => observed,
+                Err("source_unavailable") => {
+                    return Ok(herder::application::fleet::meshd::fanout::projects_unavailable(
+                        "No project is shown because the instance's native session list is unreachable right now.",
+                    ));
+                }
+                Err(code) => return Err(code),
+            };
             let paths = project_paths(observed.values().filter_map(project));
             let inventory = if paths.is_empty() { None } else { native("listProjects", json!({})).ok() };
             Ok(projects_response(&paths, inventory.as_ref()))

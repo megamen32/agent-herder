@@ -32,6 +32,32 @@ impl From<ChatGptReadError> for RpcError {
     }
 }
 
+/// A read's failure names who stopped it. Keep the generic conversion for
+/// create/send preflight, where an unavailable page means no send was made.
+fn chatgpt_read_error(error: ChatGptReadError) -> RpcError {
+    match error {
+        ChatGptReadError::ProviderStatus(429) => RpcError::RateLimited(None),
+        ChatGptReadError::RateLimited(ms) => RpcError::RateLimited(Some(ms)),
+        ChatGptReadError::Cdp(crate::adapters::cdp::CdpError::RateLimited { retry_after_ms }) => {
+            RpcError::Paused("local_read_pause", retry_after_ms)
+        }
+        other => RpcError::from(other),
+    }
+}
+
+#[test]
+fn the_read_error_keeps_the_source_and_the_reported_delay() {
+    use crate::adapters::cdp::CdpError;
+    for (error, expected) in [
+        (ChatGptReadError::ProviderStatus(429), RpcError::RateLimited(None)),
+        (ChatGptReadError::RateLimited(9000), RpcError::RateLimited(Some(9000))),
+        (ChatGptReadError::Cdp(CdpError::RateLimited { retry_after_ms: 7250 }), RpcError::Paused("local_read_pause", 7250)),
+        (ChatGptReadError::ProviderStatus(404), RpcError::Missing),
+    ] {
+        assert_eq!(chatgpt_read_error(error), expected);
+    }
+}
+
 impl From<ZaiReadError> for RpcError {
     fn from(value: ZaiReadError) -> Self {
         match value {
@@ -350,7 +376,7 @@ impl Page {
 
     pub(super) async fn list(&mut self, limit: usize) -> Result<Vec<String>, RpcError> {
         match self {
-            Self::ChatGpt(page) => Ok(page.list_native_ids(limit).await?),
+            Self::ChatGpt(page) => page.list_native_ids(limit).await.map_err(chatgpt_read_error),
             Self::DeepSeek(page) => Ok(page.list_native_ids(limit).await?),
             Self::Zai(page) => Ok(page.list_native_ids(limit).await?),
         }
@@ -369,7 +395,7 @@ impl Page {
 
     pub(super) async fn activity(&mut self, id: &str) -> Result<BrowserActivity, RpcError> {
         match self {
-            Self::ChatGpt(page) => Ok(page.session_activity(id).await?),
+            Self::ChatGpt(page) => page.session_activity(id).await.map_err(chatgpt_read_error),
             Self::DeepSeek(page) => Ok(page.session_activity(id).await?),
             Self::Zai(page) => Ok(page.session_activity(id).await?),
         }
@@ -418,14 +444,8 @@ impl Page {
     pub(super) async fn messages_except(&mut self, remote: &str, session: &str, limit: usize, roots: &[String]) -> Result<Value, RpcError> {
         let rows = match self {
             Self::ChatGpt(page) => {
-                let rows = page.read_conversation_limited(remote, limit, roots).await.map_err(|error| match error {
-                    ChatGptReadError::ProviderStatus(429) => RpcError::RateLimited(None),
-                    ChatGptReadError::RateLimited(ms) => RpcError::RateLimited(Some(ms)),
-                    ChatGptReadError::Cdp(crate::adapters::cdp::CdpError::RateLimited { retry_after_ms }) => {
-                        RpcError::RateLimited(Some(retry_after_ms))
-                    }
-                    other => RpcError::from(other),
-                })?;
+                let rows = page.read_conversation_limited(remote, limit, roots).await
+                    .map_err(chatgpt_read_error)?;
                 chatgpt_values(rows, session, limit)
             }
             Self::DeepSeek(page) => {
