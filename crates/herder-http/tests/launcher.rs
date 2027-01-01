@@ -111,3 +111,5 @@ fn oauth_lock_challenge_registration_identity_and_panel_scope() {
 fn https_origin_explicit_mode_none_keeps_the_oauth_door_off() {
     scenario("https-origin")
 }
+
+mod authority_wal;
