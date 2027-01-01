@@ -64,39 +64,59 @@ fn detect_delivery_and_dependency_without_taking_over_other_conditions() {
 
 #[test]
 fn a_worker_pause_with_a_closed_pr_expires_on_its_retry_date() {
-    let input = json!({
-        "type":"task", "id":"a", "text":"retry", "from":"planner", "state":"open",
-        "size":"S", "due":"2027-01-06", "note":format!("Waits, nothing to do until then: {PR}")
-    })
-    .to_string();
-    let c = fold(&input);
-    let task = &c.tasks["a"];
-    let wait = current(task, NOW).unwrap();
-    let read = reading(&json!({"state":"CLOSED"}), false, &wait).unwrap();
-    assert_eq!(read, Reading::Waiting(Stage::Repair));
-    let clock = Clock {
-        now_ms: NOW,
-        at: AT,
-        new_id: "stage",
-    };
-    let stage = update(task, wait, read, None, clock.at).unwrap();
-    let line = decide_task(&c, "agent-herder", stage, &clock)
-        .unwrap()
-        .line
-        .unwrap();
-    let c = fold(&format!("{input}\n{line}"));
-    let task = &c.tasks["a"];
-    let due = super::super::parse_due("2027-01-06").unwrap();
-    assert_eq!(standing(&c, task, due - 1), Standing::Pull);
-    assert_eq!(standing(&c, task, due), Standing::Free);
-    assert!(current(task, due).is_none());
+    // An ordinary dated pause asks its filer first unless explicitly released.
+    // The PR wait must expire in both cases without overriding that rule.
+    for (released, expected) in [(true, Standing::Free), (false, Standing::Asked)] {
+        let mut input = json!({
+            "type":"task", "id":"a", "text":"retry", "from":"planner", "state":"open",
+            "size":"S", "due":"2027-01-06", "note":format!("Waits, nothing to do until then: {PR}")
+        });
+        if released {
+            input["assignee"] = json!("");
+        }
+        let input = input.to_string();
+        let c = fold(&input);
+        let task = &c.tasks["a"];
+        let wait = current(task, NOW).unwrap();
+        let read = reading(&json!({"state":"CLOSED"}), false, &wait).unwrap();
+        assert_eq!(read, Reading::Waiting(Stage::Repair));
+        let clock = Clock {
+            now_ms: NOW,
+            at: AT,
+            new_id: "stage",
+        };
+        let stage = update(task, wait, read, None, clock.at).unwrap();
+        let line = decide_task(&c, "agent-herder", stage, &clock)
+            .unwrap()
+            .line
+            .unwrap();
+        let c = fold(&format!("{input}\n{line}"));
+        let task = &c.tasks["a"];
+        let due = super::super::parse_due("2027-01-06").unwrap();
+        assert_eq!(standing(&c, task, due - 1), Standing::Pull);
+        assert_eq!(standing(&c, task, due), expected);
+        assert!(current(task, due).is_none());
+        assert_eq!(
+            standing(&c, task, due + super::super::deferred::ANSWER_MS),
+            Standing::Free
+        );
+    }
 }
 
 #[test]
 fn an_owner_word_suspends_a_branch_pull_wait_for_a_decision() {
     use super::super::tree::{self, Need};
-    let branch = r#"{"type":"task","id":"p","text":"plan","from":"planner","level":"direction","until":"https://github.com/o/r/pull/42 is merged"}"#;
-    let c = fold(branch);
+    let legacy = json!({"type":"task","id":"p","text":"plan","from":"planner","level":"direction",
+        "until":"https://github.com/o/r/pull/42 is merged"});
+    // A legacy condition with no recorded time is already due for a review,
+    // never an offer to start the dependent work.
+    let c = fold(&legacy.to_string());
+    assert_eq!(standing(&c, &c.tasks["p"], NOW), Standing::Decide);
+    let mut branch = legacy;
+    branch["at"] = json!(AT);
+    branch["due"] = json!("2027-01-06");
+    let branch = branch.to_string();
+    let c = fold(&branch);
     let clock = Clock {
         now_ms: NOW,
         at: AT,
