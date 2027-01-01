@@ -6,6 +6,16 @@
 
 `opencode` is OpenCode as our workers have it. `opencode-clean` has no MCP servers, plugins, skills or global rules of the machine, so it shows what the harness itself costs.
 
+The report core is the dependency-free Rust tool in `report/`. The Python entry point runs it with Cargo, so Rust and Cargo must be available to print the final summary.
+
+The summary separates original-test passes from **clean** successful runs
+(passing judge and an explicitly recorded zero exit), and counts timeouts,
+explicit request caps, nonzero exits and unknown endings separately. A cap
+is labelled only when the receipt says so, not inferred from a nonzero
+exit. Older rows without termination evidence are unknown, not clean.
+Token and time means still include the observed data for all runs; they
+are not estimates of cost to a clean completion.
+
 ## 2026-12-29, Astra, low effort, six tasks twice, server-100
 
 Means per run. `prompt` includes cached tokens.

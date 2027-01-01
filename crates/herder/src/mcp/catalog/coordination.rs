@@ -281,6 +281,10 @@ pub(super) struct MailboxPost {
     tag: Option<String>,
     /// Any random string; the same nonce from the same id writes once.
     nonce: Option<String>,
+    /// Your working folder: it names the project whose mail border judges the letter.
+    cwd: Option<String>,
+    /// The owner's word, in quotes, that lets a held letter go.
+    owner_said: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
