@@ -70,13 +70,7 @@ fn stats(report: &Value) -> BTreeMap<&str, (Option<u64>, Option<f64>)> {
 /// sufficient evidence that the name is safe to export.
 fn public_model<'a>(catalog: &Value, id: &'a str) -> Option<(&'a str, &'a str, Effort)> {
     let (provider, model, effort) = model_parts(id)?;
-    let vendor = match provider {
-        "opencodex" | "codex" => "openai",
-        "claude" => "anthropic",
-        "zai-coding-plan" => "zhipuai",
-        "minimax-coding-plan" => "minimax",
-        other => other,
-    };
+    let vendor = crate::adapters::worker_usage::catalog_provider(provider);
     (SHIPPED
         .iter()
         .any(|file| file.provider == provider && file.model_version == model)
@@ -274,6 +268,31 @@ mod tests {
             assert_eq!(row["tokens"], Value::Null);
             assert_eq!(row["limit_share"], Value::Null);
         }
+    }
+
+    #[test]
+    fn model_figures_exports_public_catalog_models_through_adapter_namespaces_only() {
+        let catalog = json!({"models":{
+            "openai/synthetic-model-v1":{"models_dev":{"model":{}}},
+            "anthropic/synthetic-model-v1":{"models_dev":{"model":{}}},
+            "z-ai/synthetic-model-v1":{"models_dev":{"model":{}}}
+        }});
+        let row = Row {
+            model: String::new(), size: Size::M, kind: Kind::Other,
+            outcome: Outcome::First, minutes: Some(1.), sessions: vec![],
+            started_ms: 0, has_all_sessions: false, known_effort: true,
+        };
+        let rows: Vec<Row> = ["ocx", "claude-code", "zhipuai-coding-plan", "private-alias"]
+            .into_iter().flat_map(|provider| vec![Row {
+                model: format!("{provider}/synthetic-model-v1#high"), ..row.clone()
+            }; 5]).collect();
+        let files = previews(&rows, &json!({}), &catalog, "2027-01-01", "test-1234", str::to_owned);
+        let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, [
+            "claude-code--synthetic-model-v1.json",
+            "ocx--synthetic-model-v1.json",
+            "zhipuai-coding-plan--synthetic-model-v1.json",
+        ]);
     }
 
     #[test]
