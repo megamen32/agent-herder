@@ -7,7 +7,7 @@ use super::{actions::labels, Panel};
 use herder::application::{
     owner_notices::{
         finished::{owner_session_finished, Extra, Finished},
-        model::{Kind, Settings, State},
+        model::{Kind, Notice, Settings, State},
         ring::{question_ring, Ring},
         store::Store,
     },
@@ -24,6 +24,7 @@ use std::{
 
 pub(crate) mod routes;
 pub(crate) mod views;
+mod waits;
 
 pub(crate) const SETTINGS_FILE: &str = "owner-notices-settings.json";
 pub(crate) const NOTICES_FILE: &str = "owner-notices.json";
@@ -136,13 +137,13 @@ impl Notices {
     /// rows (with the owner's choices applied), `first_seen` the first sighting
     /// of a question id (`Some(0)`: it waited before anyone listened, it only
     /// stands on the page; `None`: not decided yet, look again).
-    pub fn look(
+    fn look_snapshots(
         &self,
         inbox: &Value,
         sessions: &[Value],
         first_seen: &dyn Fn(&str) -> Option<i64>,
         now: i64,
-    ) {
+    ) -> Vec<(Notice, Option<Extra>)> {
         let settings = self.settings();
         let failed: BTreeSet<String> = inbox["failed_sources"]
             .as_array()
@@ -192,21 +193,58 @@ impl Notices {
             origins.remove(&id);
         }
         let asking: Vec<String> = pending.iter().map(|q| views::question_token(q)).collect();
-        let mut extras = lock(&self.extras);
+        let extras = lock(&self.extras);
+        let mut candidates = Vec::new();
         for view in views::session_views(sessions, &asking) {
             if silenced.contains(&view.session) {
                 continue;
             }
-            let extra = extras.get(&view.session).cloned();
+            let extra = extras.get(&view.session);
             if let Finished::Notice(notice) =
-                owner_session_finished(&view, &settings, self.started_at, extra.as_ref(), now)
+                owner_session_finished(&view, &settings, self.started_at, extra, now)
+                && store.notice(&notice.id).is_none()
             {
-                if store.publish(notice).unwrap_or(false) {
-                    extras.remove(&view.session);
-                }
+                candidates.push((notice, extra.cloned()));
             }
         }
         let _ = store.prune(now);
+        candidates
+    }
+
+    fn publish_finished(&self, candidates: Vec<(Notice, Option<Extra>)>, blocked: &BTreeSet<String>) {
+        let mut store = lock(&self.store);
+        let mut extras = lock(&self.extras);
+        for (notice, extra) in candidates {
+            if blocked.contains(&notice.id) || store.data().silenced.contains(&notice.session) {
+                continue;
+            }
+            let session = notice.session.clone();
+            if store.publish(notice).unwrap_or(false) && extras.get(&session) == extra.as_ref() {
+                extras.remove(&session);
+            }
+        }
+    }
+
+    pub(crate) async fn look(
+        &self,
+        panel: &Panel,
+        inbox: &Value,
+        sessions: &[Value],
+        first_seen: &(dyn Fn(&str) -> Option<i64> + Sync),
+        now: i64,
+    ) {
+        let candidates = self.look_snapshots(inbox, sessions, first_seen, now);
+        let targets = candidates.iter().map(|(n, _)| (n.id.clone(), n.session.clone())).collect();
+        let waiting = waits::blocked(panel.clone(), targets).await;
+        self.publish_finished(candidates, &waiting);
+    }
+
+    #[cfg(test)]
+    fn look_without_waits(
+        &self, inbox: &Value, sessions: &[Value], first_seen: &dyn Fn(&str) -> Option<i64>, now: i64,
+    ) {
+        let candidates = self.look_snapshots(inbox, sessions, first_seen, now);
+        self.publish_finished(candidates, &BTreeSet::new());
     }
 }
 
@@ -259,7 +297,7 @@ pub(crate) async fn look_only(panel: &Panel, notices: &Notices) {
         .unwrap_or_default()
         .as_secs() as i64;
     let rows = notices.rows(panel, &inbox, now).await;
-    notices.look(&inbox, &rows, &|_| Some(now), now);
+    notices.look(panel, &inbox, &rows, &|_| Some(now), now).await;
     notices.complete_texts(panel).await;
 }
 
@@ -288,12 +326,12 @@ mod tests {
         let sessions = vec![session("p", "idle", "owner", "2026-12-29T07:00:00Z"), session("a", "idle", "agent", "2026-12-29T07:00:00Z")];
         let seen = |_: &str| Some(T);
         // The owner's question rings at once; the session's end waits for quiet.
-        notices.look(&inbox(&[question("q-owner", "p")]), &sessions, &seen, T + 10);
+        notices.look_without_waits(&inbox(&[question("q-owner", "p")]), &sessions, &seen, T + 10);
         let data = lock(&notices.store).data().clone();
         assert_eq!(data.notices.len(), 1);
         assert_eq!(data.notices[0].ring_at, Some(T));
         // Answered: gone from a source that answered. Then quiet for 3 minutes.
-        notices.look(&inbox(&[]), &sessions, &seen, T + 200);
+        notices.look_without_waits(&inbox(&[]), &sessions, &seen, T + 200);
         let data = lock(&notices.store).data().clone();
         assert_eq!(data.notices[0].state, State::Answered);
         let ends: Vec<_> = data.notices.iter().filter(|n| n.kind == Kind::Finished).collect();
@@ -302,7 +340,7 @@ mod tests {
         drop(notices);
         // A restart repeats nothing.
         let notices = open();
-        notices.look(&inbox(&[]), &sessions, &seen, T + 400);
+        notices.look_without_waits(&inbox(&[]), &sessions, &seen, T + 400);
         assert_eq!(lock(&notices.store).data().notices.len(), 2);
     }
 
@@ -324,10 +362,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let notices = Notices::open(dir.path().to_path_buf(), 0).unwrap();
         notices.save_settings(&Settings { questions: false, ..Settings::default() }).unwrap();
-        notices.look(&inbox(&[question("q1", "zz")]), &[], &|_| Some(T), T);
+        notices.look_without_waits(&inbox(&[question("q1", "zz")]), &[], &|_| Some(T), T);
         assert_eq!(lock(&notices.store).data().notices[0].ring_at, None, "questions off: stands on the page");
         let failed = json!({"questions":[],"failed_sources":["codex:h:i"]});
-        notices.look(&failed, &[], &|_| Some(T), T + 20);
+        notices.look_without_waits(&failed, &[], &|_| Some(T), T + 20);
         assert_eq!(lock(&notices.store).data().notices[0].state, State::Open);
         fs::write(dir.path().join(SETTINGS_FILE), "{broken").unwrap();
         assert_eq!(notices.settings(), Settings::default());

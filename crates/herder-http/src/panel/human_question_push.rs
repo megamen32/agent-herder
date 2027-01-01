@@ -417,7 +417,7 @@ impl Push {
         if let Some(n)=owner{
             let seen=self.store.lock().ok().and_then(|store|store.seen(&self.owner).ok()).unwrap_or_default();
             let sessions=n.rows(panel,&value,now()).await;
-            n.look(&value,&sessions,&|id|seen.get(id).copied(),now());
+            n.look(panel,&value,&sessions,&|id|seen.get(id).copied(),now()).await;
             n.complete_texts(panel).await;
             let inbox:std::collections::BTreeMap<String,Value>=notices.into_iter().collect();
             channel::deliver(self,n,&subs,&inbox,now()).await;

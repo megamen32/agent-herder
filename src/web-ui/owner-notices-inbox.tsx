@@ -22,6 +22,7 @@ const head = (n: Notice) => [n.project, when(n.at)].filter(Boolean).join(" · ")
 export function OwnerNoticesInbox({request}: {request: Request}) {
   const [page, setPage] = React.useState<Page | null>(null);
   const [said, setSaid] = React.useState<Record<string, string>>({});
+  const [sending, setSending] = React.useState<Record<string, boolean>>({});
   const selected = new URLSearchParams(window.location.search).get("notice");
   const refresh = React.useCallback(async () => {
     try {
@@ -45,12 +46,14 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
     await refresh();
   };
   const choose = async (n: Notice, index: number) => {
+    setSending(s => ({...s, [n.id]: true}));
     setSaid(s => ({...s, [n.id]: "Отправляю…"}));
     try {
       const r = await post("/api/owner-notices/choose", {id: n.id, index});
-      setSaid(s => ({...s, [n.id]: r.status === "answered" ? "Отправлено в сессию." : r.status === "already_closed" ? "Уже отвечено." : "Не подтвердилось, проверьте сессию."}));
-    } catch { setSaid(s => ({...s, [n.id]: "Не подтвердилось, проверьте сессию перед повтором."})); }
+      setSaid(s => ({...s, [n.id]: r.status === "answered" ? "Отправлено в сессию." : r.status === "already_closed" ? "Уже отвечено." : "Доставка пока не подтверждена."}));
+    } catch { setSaid(s => ({...s, [n.id]: "Доставка пока не подтверждена."})); }
     await refresh();
+    setSending(s => ({...s, [n.id]: false}));
   };
   if (!page) return null;
   const unknown = page.questions.filter(n => n.whose === "unknown" && n.target);
@@ -61,8 +64,8 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
     <p className="question-text">{n.text}</p>
     <SessionLink link={n.sessionLink}/>
     {buttons && n.options.length > 0 && <div className="question-taps">{n.options.map((o, i) =>
-      <button type="button" key={i} className="question-tap" disabled={n.chosen != null} onClick={() => void choose(n, i)}>
-        <span>{o.label}</span><small>{o.text}</small></button>)}</div>}
+      <button type="button" key={i} className="question-tap" disabled={sending[n.id] || n.state !== "open" || (n.chosen != null && n.chosen !== i)} onClick={() => void choose(n, i)}>
+        <span>{n.state === "open" && n.chosen === i ? `Проверить доставку: ${o.label}` : o.label}</span><small>{o.text}</small></button>)}</div>}
     {n.chosen != null && <p role="status">Выбрано: {n.options[n.chosen]?.label}</p>}
     {said[n.id] && <p role="status">{said[n.id]}</p>}
   </article>;
