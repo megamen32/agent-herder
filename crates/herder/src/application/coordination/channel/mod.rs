@@ -22,6 +22,7 @@ pub(crate) mod personal;
 mod graph;
 mod known;
 mod model;
+pub mod main_notice;
 mod owner_ask;
 mod owner_say;
 mod parse;

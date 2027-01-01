@@ -281,6 +281,20 @@ fn transaction(
                 return noop();
             }
             lines.extend(role.lines.iter().map(|line| stamp(line, reason)));
+            if channel
+                .addresses
+                .get(COORDINATOR)
+                .and_then(|role| role.holder.as_deref())
+                != Some(member.as_str())
+            {
+                lines.push(render_entry(&Entry::MainNotice(
+                    super::channel::main_notice::Event::Create {
+                        id: new_id.into(),
+                        member: member.clone(),
+                        session: session.clone(),
+                    },
+                )));
+            }
             Outcome {
                 line: Some(lines.join("\n")),
                 result: decision,

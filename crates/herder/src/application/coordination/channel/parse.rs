@@ -70,6 +70,7 @@ pub fn parse_line(line: &str) -> Parsed {
         Entry::PersonalGoal(line) => personal::valid(line),
         Entry::Task(task) => check_task_line(task).is_ok(),
         Entry::Address(line) => valid_line(line),
+        Entry::MainNotice(event) => event.valid(),
         Entry::Share { .. } => true,
     };
     if valid {
@@ -245,6 +246,7 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             slot.via = slot.via.take().or(member.via);
         }
         Entry::Address(line) => fold_address(channel, line),
+        Entry::MainNotice(event) => super::main_notice::fold(channel,event),
         Entry::Read { from, up_to, .. } => {
             fold_read(channel, &from, up_to.min(channel.last_seq));
             let seen = channel.read.entry(from).or_default();

@@ -234,6 +234,9 @@ pub fn fold_address(channel: &mut Channel, line: AddressLine) {
     }
     let slot = channel.addresses.entry(normal_name(&line.name)).or_default();
     let same = slot.holder.is_some() && slot.holder == line.holder;
+    if normal_name(&line.name) == COORDINATOR && !same {
+        channel.main_notice = None;
+    }
     if line.kind == AddressKind::Role && line.holder.is_none()
         && slot.holder.as_deref() == Some(line.from.as_str())
     {

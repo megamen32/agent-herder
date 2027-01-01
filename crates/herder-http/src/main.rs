@@ -456,7 +456,11 @@ async fn serve_http<S: ServerHandler + 'static>(
         local_peers: Some({ let readers = readers.clone(); Arc::new(move || preflight::cabinet_peers(readers())) }),
     });
     #[cfg(unix)]
-    let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone());
+    let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone())
+        .with_started_by_labels(Arc::new(|mut rows| Box::pin(async move {
+            panel::owner_notices::apply_started_by_choices(&mut rows).await;
+            rows
+        })));
     let sources = preflight::live_sources(
         live.clone().map(preflight::live_readers).unwrap_or_else(|| readers.clone()),
         panel::Source::new(&fleet.profile, &node, &harness, server.now()),

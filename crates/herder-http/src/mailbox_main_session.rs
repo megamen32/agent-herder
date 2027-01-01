@@ -187,7 +187,11 @@ async fn read(owner: &Owner, tool: &str, args: Value) -> Option<Value> {
         .filter(|_| result.is_error != Some(true))
 }
 
-async fn list(owner: Owner, local_node: String) -> (Owner, Vec<SessionRow>) {
+async fn list(
+    owner: Owner,
+    local_node: String,
+    labels: StartedByLabels,
+) -> (Owner, Vec<SessionRow>) {
     let args = json!({"instance_ref":owner.instance.instance_id,"node_ref":owner.instance.node.0,"archived":false});
     let Some(mut page) = read(&owner, "session_list", args).await else {
         return (owner, vec![]);
@@ -203,7 +207,8 @@ async fn list(owner: Owner, local_node: String) -> (Owner, Vec<SessionRow>) {
                 row["harness"] = Value::Null;
             }
         }
-        crate::panel::owner_notices::apply_started_by_choices(rows).await;
+        let projected = labels(std::mem::take(rows)).await;
+        *rows = projected;
     }
     let dot = matches!(owner.harness.as_str(), "chatgpt-dot" | "dot");
     let rows = page_rows(
@@ -246,11 +251,14 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
         .into_iter()
         .filter(|owner| owner.server.same_principal_as(&primary))
         .collect();
+    let Some(labels) = owners.started_by_labels.clone() else {
+        return;
+    };
     let local_node = &owners.own.0;
     let sources: Vec<_> = stream::iter(
         owner_list
             .into_iter()
-            .map(|owner| list(owner, local_node.clone())),
+            .map(|owner| list(owner, local_node.clone(), labels.clone())),
     )
     .buffer_unordered(4)
     .collect()
