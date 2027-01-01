@@ -348,7 +348,7 @@ fn recorded_chatgpt_answers_drive_three_steps_to_done_with_one_callback() {
     assert_eq!(asks, ["enqueue:Summarizer", "enqueue:Leader", "enqueue:Leader", "enqueue:Leader"]);
     let deliveries: Vec<&String> = log.iter().filter(|line| line.starts_with("deliver:")).collect();
     assert_eq!(deliveries.len(), 2, "log: {log:?}");
-    let first = prompts::correction_text(true, "Выполни только шаг 2: назови три реки. Не переходи к шагу 3.");
+    let first = prompts::correction_text_with_task(true, "Выполни только шаг 2: назови три реки. Не переходи к шагу 3.", COMMAND.split_once('\n').map(|(_, task)| task));
     assert_eq!(deliveries[0], &format!("deliver:{}:{first}", delivery_key(&key, "r1")));
     assert!(deliveries[1].contains("продолжай"), "log: {log:?}");
     assert_eq!(
@@ -369,6 +369,19 @@ fn recorded_chatgpt_answers_drive_three_steps_to_done_with_one_callback() {
     assert_eq!(world.log.borrow().len(), before, "a tick after the end sends nothing");
 }
 
+#[test]
+fn forbidden_original_task_is_carried_into_the_leader_correction() {
+    let prohibition = "Do NOT run cargo or Rust builds here.";
+    let task = format!("{}\n{prohibition}\n{}", "Context before the restriction. ".repeat(110), "Context after the restriction. ".repeat(110));
+    let (store, world) = started_with(&format!("/autopilot\n{task}"));
+    let rounds = Cell::new(0);
+    for now in [1_000, 2_000, 3_000] {
+        tick(&store, &world, &rounds, now);
+    }
+    let deliveries: Vec<_> = world.log.borrow().iter().filter(|line| line.starts_with("deliver:")).cloned().collect();
+    assert!(deliveries.iter().any(|line| line.contains(prohibition) && line.contains(crate::adapters::chatgpt::autopilot_review::TASK_CONSTRAINTS_RULE)), "{deliveries:?}");
+}
+
 /// Two chats of one ChatGPT account: the second starts while the first still runs (23.12: it waited for it).
 #[test]
 fn a_second_chat_of_the_account_starts_while_the_first_runs() {
@@ -384,10 +397,12 @@ fn a_second_chat_of_the_account_starts_while_the_first_runs() {
 }
 
 /// 25.12, chat 6b2df375: the task began on the command line and went on below it. The herder read the chat and
-/// started nothing, without a word. The whole text is the task, and the summarizer reads it once.
+/// started nothing, without a word. The whole text is the task, with one original history row and a
+/// separate verbatim authority field for the summarizer.
 #[test]
 fn a_task_of_several_lines_that_begins_on_the_command_line_starts_the_run() {
-    let (store, world) = started_with("/autopilot Task: keep the creator session.\n\nSteps:\n1. a red test");
+    let task = "Task: keep the creator session.\nDo NOT run cargo or Rust builds here.\n\nSteps:\n1. a red test";
+    let (store, world) = started_with(&format!("/autopilot {task}"));
     tick(&store, &world, &Cell::new(0), 1_000);
     assert_eq!(world.log.borrow().as_slice(), ["enqueue:Summarizer"]);
     let stored = store.stored.borrow();
@@ -395,7 +410,13 @@ fn a_task_of_several_lines_that_begins_on_the_command_line_starts_the_run() {
         Effect::AskSummarizer { prompt, .. } => Some(prompt.clone()),
         _ => None,
     }).expect("the summarizer is asked");
-    for line in ["Task: keep the creator session.", "1. a red test"] {
-        assert_eq!(asked.matches(line).count(), 1, "{line:?} in {asked}");
-    }
+    let (_, payload) = asked.rsplit_once('\n').expect("the summarizer receives JSON data");
+    let data: Value = serde_json::from_str(payload).expect("valid summarizer data");
+    assert_eq!(data["original_task"], json!(task), "the separate authority keeps the full task");
+    let history = data["history"].as_array().expect("original history");
+    let original_rows: Vec<_> = history.iter().filter(|row| row["id"] == COMMAND_ID).collect();
+    assert_eq!(original_rows.len(), 1, "the owner command appears once in history");
+    assert_eq!(original_rows[0]["role"], "user");
+    assert_eq!(original_rows[0]["text"], json!(task));
+    assert_eq!(history.iter().filter(|row| row["text"] == task).count(), 1, "no duplicate task row");
 }

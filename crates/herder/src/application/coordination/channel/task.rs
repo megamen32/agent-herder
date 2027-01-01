@@ -185,6 +185,9 @@ pub struct Task {
     /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
     pub without_gpt: bool,
+    /// The last member who returned this item; hand-out skips it for the next route.
+    #[serde(skip)]
+    pub returned_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "kindBy")]
@@ -307,11 +310,25 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         }
     };
     let holder = current.and_then(|task| task.assignee.as_deref());
+    let assigned = given(&line.assignee);
+    let due = given(&line.due);
+    // Keep the member who returned the item across a temporary hand-out claim. It
+    // is not a new member accepting the item.
+    let hands = super::super::hand_out::is_hands;
+    let returned_by = if freed && holder == Some(from.as_str()) && assigned.is_none() && due.is_none() {
+        Some(from.clone())
+    } else if assigned.is_some_and(|to| !hands(to))
+        || (!hands(&from) && (asked == Some(GoalState::Active) || due.is_some()))
+    {
+        None
+    } else {
+        current.and_then(|task| task.returned_by.clone())
+    };
     let assignee = match (&line.assignee, asked) {
-        (Some(_), _) => given(&line.assignee),
+        (Some(_), _) => assigned,
         (None, Some(GoalState::Active)) => Some(from.as_str()),
         // Who puts work off knows it best and is asked first when it is due.
-        (None, Some(GoalState::Open)) => given(&line.due)
+        (None, Some(GoalState::Open)) => due
             .filter(|_| line.due_by != Some(super::DueBy::AgentAdvisory))
             .map(|_| from.as_str()),
         (None, Some(_)) => holder.or(Some(from.as_str())),
@@ -384,6 +401,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         }).flatten(),
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
+        returned_by,
         kind: new_kind,
         kind_by: new_kind_by,
         kind_reason: new_kind_reason,
