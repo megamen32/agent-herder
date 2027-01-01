@@ -152,6 +152,7 @@ fn watchdog_interrupt_obeys_fences_and_is_idempotent() {
                 kind: Default::default(),
                 question: "Need a decision".into(),
                 incident_ref: None,
+                choices: Default::default(),
             },
         )
         .unwrap();

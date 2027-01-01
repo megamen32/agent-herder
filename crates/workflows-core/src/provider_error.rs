@@ -15,23 +15,37 @@ pub enum AskError {
 /// The words a harness puts before the failure that ended its turn.
 const TURN_FAILURE: &str = "turn reported an error:";
 
-/// The words the workflow runtime puts before a thrown error.
-const THROWN: &str = "Error: ";
-/// A diagnostic safe to forward: never embed raw provider credential errors.
+/// Canonical error for a typed, definitely rejected authentication attempt.
 pub const SIGN_IN_REFUSAL: &str = r#"{"kind":"auth","message":"Provider sign-in refused"}"#;
+/// A skipped route is not a new refusal and cannot renew its pause.
+pub const SIGN_IN_PAUSED: &str = r#"{"kind":"auth_paused","message":"Provider sign-in is paused"}"#;
 
-/// A typed adapter/catalog fault; a bare HTTP status or free text is not enough.
 pub fn declared_sign_in_refusal(failure: &Value) -> bool {
-    failure["cause"] == "auth" || failure["kind"] == "auth" || failure["code"] == "auth"
+    (failure["cause"] == "auth" || failure["kind"] == "auth" || failure["code"] == "auth")
+        && (failure["effect"].is_null() || failure["effect"] == "none")
 }
 
-/// Pure: whether the adapter reports a sign-in fault, not a worker quoting one.
+fn error_payload(error: &str) -> Option<Value> {
+    let payload = error.trim().strip_prefix("Error: ").unwrap_or(error.trim());
+    serde_json::from_str::<Value>(payload.trim()).ok()
+}
+
+/// A terminal harness failure or the exact typed adapter error—not free text,
+/// a quoted HTTP status, or a delivery with uncertain effect.
 pub fn sign_in_refused(error: &str) -> bool {
-    let payload = error.trim().strip_prefix(THROWN).unwrap_or(error.trim());
-    let payload = payload.split_once(TURN_FAILURE).map_or(payload, |(_, failure)| failure);
-    serde_json::from_str::<Value>(payload.trim())
-        .ok()
-        .is_some_and(|failure| declared_sign_in_refusal(&failure))
+    if let Some((_, failure)) = error.split_once(TURN_FAILURE) {
+        return serde_json::from_str::<Value>(failure.trim()).is_ok_and(|failure| failure["cause"] == "auth");
+    }
+    error_payload(error).is_some_and(|failure| declared_sign_in_refusal(&failure))
+}
+
+pub fn sign_in_paused(error: &str) -> bool {
+    error_payload(error).is_some_and(|failure| failure["kind"] == "auth_paused"
+        && failure["message"] == "Provider sign-in is paused")
+}
+
+pub fn sign_in_unavailable(error: &str) -> bool {
+    sign_in_refused(error) || sign_in_paused(error)
 }
 
 pub fn has_status(error: &str, status: &str) -> bool {
@@ -59,7 +73,7 @@ pub fn cyber_policy(error: &str) -> bool {
 }
 
 pub fn classify(error: &str) -> AskError {
-    if sign_in_refused(error) {
+    if sign_in_unavailable(error) {
         return AskError::SignIn;
     }
     let error = error.to_ascii_lowercase();
@@ -183,14 +197,25 @@ pub fn quota_reset_ms(error: &str) -> Option<u64> {
         .and_then(reset)
         .or_else(|| {
             let (_, after) = error.split_once("reset")?;
-            after.split_whitespace().find_map(|part| {
-                let timestamp =
-                    part.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '"' | '\''));
+            // Quotes, brackets and braces of the message around it are no part of a time.
+            let parts: Vec<_> = after
+                .split_whitespace()
+                .map(|part| part.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+                .collect();
+            parts.iter().enumerate().find_map(|(index, timestamp)| {
                 chrono::DateTime::parse_from_rfc3339(timestamp)
-                    .ok()?
-                    .timestamp_millis()
-                    .try_into()
                     .ok()
+                    .and_then(|at| at.timestamp_millis().try_into().ok())
+                    .or_else(|| {
+                        let time = parts.get(index + 1)?;
+                        chrono::NaiveDateTime::parse_from_str(
+                            &format!("{timestamp} {time}"),
+                            "%Y-%m-%d %H:%M:%S",
+                        )
+                        .ok()
+                        // Provider errors omit the zone; their reset clock is UTC.
+                        .and_then(|at| at.and_utc().timestamp_millis().try_into().ok())
+                    })
             })
         })
 }
@@ -207,24 +232,23 @@ mod tests {
         for (error, expected) in [("reset_at: absent", None), (r#"{\"resetAt\":1700000000}"#, None)] {
             assert_eq!(quota_reset_ms(error), expected);
         }
+        for tail in ["", ".", "]", "]\"}", r#"\"}"#] {
+            let error = format!("[Weekly Limit Exhausted. Your limit will reset at 2026-10-24 02:06:22{tail}");
+            assert_eq!(quota_reset_ms(&error), Some(1_792_807_582_000), "{error}");
+        }
     }
 
     #[test]
-    fn only_a_work_ended_by_a_refused_sign_in_is_a_sign_in_refusal() {
+    fn only_a_turn_ended_by_a_refused_sign_in_is_a_sign_in_refusal() {
         for (error, expected) in [
             (r#"OpenCode turn reported an error: {"cause":"auth","class":null,"httpStatus":401,"message":"x"}"#, AskError::SignIn),
             (r#"turn reported an error: {"cause":"auth","httpStatus":403}"#, AskError::SignIn),
-            // The ask died at once: the adapter's auth refusal, thrown to the workflow.
-            (r#"Error: {"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#, AskError::SignIn),
-            (r#"Error: {"cause":"auth","class":null,"httpStatus":401,"message":"x"}"#, AskError::SignIn),
-            (r#"{"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#, AskError::SignIn),
             (r#"turn reported an error: {"cause":"other","class":"provider.free-limit","httpStatus":429}"#, AskError::Transient),
             (r#"turn reported an error: {"cause":"other","httpStatus":400,"message":"invalid_request"}"#, AskError::Permanent),
             (r#"turn reported an error: {"cause":"other","httpStatus":503}"#, AskError::Transient),
             (r#"turn reported an error: not json, cause auth"#, AskError::Permanent),
             ("unauthorized 401", AskError::Permanent),
             (r#"failure {"cause":"auth"}"#, AskError::Permanent),
-            (r#"Error: {"kind":"quota","message":"the day is over"}"#, AskError::Permanent),
         ] {
             assert_eq!(classify(error), expected, "{error}");
         }
@@ -242,6 +266,26 @@ mod tests {
     fn missing_session_markers_are_case_insensitive() {
         for (message, expected) in [("THREAD NOT FOUND", true), ("Thread Is Archived", true), ("thread archived", true), ("Session Not Found", true), ("network timeout", false)] {
             assert_eq!(session_is_gone(message), expected, "{message}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_auth_tests {
+    use super::*;
+    #[test]
+    fn only_typed_terminal_or_proven_unsent_auth_errors_are_sign_in_failures() {
+        for error in [
+            r#"Error: {"kind":"auth","message":"sign-in refused: 401"}"#,
+            r#"{"code":"auth","effect":"none","message":"401"}"#,
+            r#"turn reported an error: {"cause":"auth","httpStatus":403}"#,
+        ] {
+            assert_eq!(classify(error), AskError::SignIn, "{error}");
+        }
+        for error in ["The user quoted HTTP 401", "401", "401 invalid request",
+            r#"{"kind":"auth","effect":"unknown","message":"401"}"#,
+            r#"{"code":"auth","effect":"accepted","message":"401"}"#] {
+            assert_ne!(classify(error), AskError::SignIn, "{error}");
         }
     }
 }

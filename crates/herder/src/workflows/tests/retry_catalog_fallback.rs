@@ -23,9 +23,7 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
                     };
                     if first {
                         return Some(CallToolResult::structured_error(
-                            json!({"code":self.code,"effect":"none","message":if self.code == "auth" {
-                                "worker start refused: 401"
-                            } else { "catalog unavailable" }}),
+                            json!({"code":self.code,"effect":"none","message":if self.code == "auth" { "worker start refused: 401" } else { "catalog unavailable" }}),
                         ));
                     }
                 }
@@ -73,6 +71,12 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
         ),
         (
             "unsupported_model",
+            "[{ model: 'gpt-6.1-terra', retries: 2 }, { model: 'gpt-6.2-sol' }]",
+            vec!["gpt-6.1-terra", "gpt-6.2-sol"],
+            JobState::Completed,
+        ),
+        (
+            "account_not_allowed",
             "[{ model: 'gpt-6.1-terra', retries: 2 }, { model: 'gpt-6.2-sol' }]",
             vec!["gpt-6.1-terra", "gpt-6.2-sol"],
             JobState::Completed,
@@ -139,14 +143,13 @@ async fn workflow_refused_place_goes_on_to_the_next_model() {
             route,
             true,
         ),
-        // The ask died at once with the adapter's auth refusal: the new place never started.
         (
-            r#"Error: {"kind":"auth","message":"auth: the CLI sign-in refused: 401"}"#,
+            r#"Error: {"kind":"auth","message":"worker start refused: 401"}"#,
             route,
             true,
         ),
         (
-            r#"{"kind":"auth","message":"auth: the CLI sign-in refused: 403"}"#,
+            r#"{"kind":"auth","message":"worker start refused: 403"}"#,
             route,
             true,
         ),

@@ -10,7 +10,7 @@ mod inbox;
 mod inventory;
 
 use super::{
-    owner_launch::open_workflow_host, owner_opencode::BoundOwner, owner_policy::OwnerPolicy,
+    owner_opencode::BoundOwner, owner_policy::OwnerPolicy,
     scoped_profile::OpenedOwner,
 };
 use herder::{
@@ -62,10 +62,13 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::{
-        AskObservation, WorkflowApplication, WorkflowCompletion, WorkflowCompletionReader,
-        take_unseen_completion, workflow_read_error,
+        runtime_mount::{LegacyJobs, WorkflowPorts, WorkflowStore},
+        take_unseen_completion, workflow_read_error, AskObservation, WorkflowCompletion,
+        WorkflowCompletionReader,
     },
 };
+#[cfg(test)]
+use herder::adapters::opencode::read::opencode_observation;
 use serde_json::json;
 use std::{
     future::Future,
@@ -106,6 +109,50 @@ pub async fn build(
     let (binding, activate) = prepare(opened, registry).await?;
     activate();
     Ok(binding)
+}
+
+/// The kind of a failed native start, when the failure came from the OpenCode connection.
+pub(super) fn start_failure(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<herder::adapters::opencode::start_retry::StartFailure> {
+    error
+        .downcast_ref::<herder::adapters::opencode::connection::OpenCodeConnectionError>()
+        .map(herder::adapters::opencode::start_retry::classify)
+}
+
+/// `build`, tried again for a short bounded time while the server cannot be reached. Herder's
+/// start waits at most `STARTUP_BUDGET` for this owner; after that it comes up unavailable and
+/// the background retry takes over.
+pub async fn build_with_startup_retry(
+    opened: OpenedOwner,
+    registry: Arc<DependencyRegistry>,
+) -> Result<BoundOwner, Box<dyn std::error::Error>> {
+    use herder::adapters::opencode::start_retry::startup_pause;
+    let started = std::time::Instant::now();
+    let mut failures = 0u32;
+    loop {
+        let remaining =
+            herder::adapters::opencode::start_retry::remaining_budget(started.elapsed());
+        if remaining.is_zero() {
+            return Err(Box::new(
+                herder::adapters::opencode::connection::OpenCodeConnectionError::Transport,
+            ));
+        }
+        let error = match tokio::time::timeout(remaining, build(opened.clone(), registry.clone())).await {
+            Ok(Ok(binding)) => return Ok(binding),
+            Ok(Err(error)) => error,
+            Err(_) => Box::new(
+                herder::adapters::opencode::connection::OpenCodeConnectionError::Transport,
+            ),
+        };
+        failures = failures.saturating_add(1);
+        let pause = start_failure(error.as_ref())
+            .and_then(|failure| startup_pause(failure, failures, started.elapsed()));
+        match pause {
+            Some(pause) => tokio::time::sleep(pause).await,
+            None => return Err(error),
+        }
+    }
 }
 
 pub(super) async fn prepare(
@@ -244,7 +291,8 @@ pub(super) async fn prepare(
     ).with_local_projects(herder::adapters::openchamber_project::local(opened.owner.ahap_base_url.as_deref())));
     let profile = opened.owner.opencode_recovery;
     let handoff = profile.as_ref().and_then(|p| p.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
+    let workflow_store = WorkflowStore::open(&policy.db)?;
+    let workflow_jobs = workflow_store.jobs();
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -271,22 +319,28 @@ pub(super) async fn prepare(
         )) as Arc<dyn AutomationTick>
     });
     let messages = Arc::new(Mutex::new((*reader).clone()));
-    let workflows = open_workflow_host(
-        (&policy.db, workflow_jobs.clone(), false),
+    let workflows = workflow_store.bind(
         identity.clone(),
-        (create.clone(), deliver.clone()),
-        Arc::new(ScopedCreateResolver::new(
-            identity.clone(),
-            grants.clone(),
-            authority.clone(),
-            Some(policy.clone()),
-            Some(reconciler.clone()),
-        )),
-        reader.clone(),
-        &instance.instance_id,
+        &instance,
         &opened.owner.cwd,
+        WorkflowPorts {
+            create: create.clone(),
+            create_resolver: Arc::new(ScopedCreateResolver::new(
+                identity.clone(),
+                grants.clone(),
+                authority.clone(),
+                Some(policy.clone()),
+                Some(reconciler.clone()),
+            )),
+            deliver: deliver.clone(),
+            reader: reader.clone(),
+        },
+        LegacyJobs {
+            resume_untagged: false,
+            include_owner_registry: false,
+        },
         native_exec,
-    )?;
+    );
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
             super::owner_policy::models::Source::OpenCode(control.control.connection().clone()),
@@ -302,15 +356,9 @@ pub(super) async fn prepare(
         deliver,
         interrupt: control.clone(),
         waits: waits.clone(),
-        workflows: workflows.clone(),
     });
     let app = super::owner_coordination::mount(app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session());
-    // After the mount, so that `herder()` in a workflow reaches mail and goals too.
-    let reads = app.clone();
-    let activate = move || {
-        let _ = workflows.attach_reads(reads);
-        super::owner_launch::activate_workflows(&workflows);
-    };
+    let (app, activate) = workflows.mount(app);
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_forms(OpenCodeSessionReader::new(control.control.connection().clone()))
         .with_request_limit(opened.owner.request_limit)

@@ -1,0 +1,90 @@
+name: Project CI (shared)
+
+# Short then full once on integration; forks and rollback keep short PR checks.
+# Main repeats nothing that passed on the same files.
+# How to take it into a repository: docs/project-ci.md.
+on:
+  workflow_call:
+    inputs:
+      short:
+        description: 'Commands of a few minutes to compile and run unit tests'
+        type: string
+        required: true
+      full:
+        description: 'Commands that prove a version may be installed; the short ones run before them'
+        type: string
+        default: ''
+      runner:
+        description: 'JSON: "ubuntu-latest" with its quotes, or ["self-hosted","linux"]'
+        type: string
+        default: '"ubuntu-latest"'
+      node:
+        type: string
+        default: ''
+      python:
+        type: string
+        default: ''
+      minutes:
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Project checks
+    # A draft takes no machine, and a stranger's pull request never runs on the owner's own one.
+    if: >-
+      !github.event.pull_request.draft &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository ||
+      vars.INTEGRATION_CI == 'off') && (!contains(inputs.runner, 'self-hosted') ||
+      github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: ${{ inputs.minutes }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Short or full
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          full=true tested=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$LABELLED" != true ]; then full=false; fi
+          # A mark counts only from a run of this repository itself: a fork could name its files at will.
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" != refs/heads/integration ]; then
+            tested=$(curl -fsS --max-time 30 -H "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-full-$tree" |
+              python3 -c 'import json,sys; print(str(any(not a["expired"] and a["workflow_run"]["head_repository_id"] == a["workflow_run"]["repository_id"] for a in json.load(sys.stdin)["artifacts"])).lower())') || tested=false
+          fi
+          printf '%s\n' "tree=$tree" "full=$full" "tested=$tested" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        if: inputs.node != '' && steps.plan.outputs.tested != 'true'
+        with:
+          node-version: ${{ inputs.node }}
+      - uses: actions/setup-python@v5
+        if: inputs.python != '' && steps.plan.outputs.tested != 'true'
+        with:
+          python-version: ${{ inputs.python }}
+      - name: Short checks
+        if: steps.plan.outputs.tested != 'true'
+        run: ${{ inputs.short }}
+      - name: Full checks
+        if: inputs.full != '' && steps.plan.outputs.full == 'true' && steps.plan.outputs.tested != 'true'
+        run: ${{ inputs.full }}
+      - name: Remember which files passed
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/integration') && steps.plan.outputs.full == 'true'
+        run: echo "${{ steps.plan.outputs.tree }}" > "$RUNNER_TEMP/tested-tree"
+      - uses: actions/upload-artifact@v4
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/integration') && steps.plan.outputs.full == 'true'
+        with:
+          name: tested-full-${{ steps.plan.outputs.tree }}
+          path: ${{ runner.temp }}/tested-tree
+          retention-days: 3

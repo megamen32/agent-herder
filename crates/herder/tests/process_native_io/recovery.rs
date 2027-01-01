@@ -97,3 +97,46 @@ fn native_io_completed_output_missing_or_short_requires_reconciliation() {
         );
     }
 }
+
+fn until(f: &Fixture, reference: &str, ready: impl Fn(&ExecutionSnapshot) -> bool) -> ExecutionSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = f.store.status(reference).unwrap();
+        if ready(&snapshot) {
+            return snapshot;
+        }
+        assert!(Instant::now() < deadline, "{snapshot:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Every restart of herder kills the supervisors of the commands that run. Their
+/// outcome stays unknown for good, but a dead command may not hold a place for good:
+/// after eight such restarts no workflow could start a program any more (29.12).
+#[test]
+fn native_io_a_dead_supervisor_gives_its_place_back_once_its_processes_are_gone() {
+    let f = Fixture::new();
+    let limits = ExecutionLimits { per_scope: 1, per_principal: 1, total: 1 };
+    let lost = f.start(f.request("lost", vec!["/bin/sleep", "600"], "", 64));
+    let running = until(&f, &lost, |s| {
+        s.record.state == herder::process::ExecutionState::Running && s.record.process.is_some()
+    });
+    let kill = |process: &herder::process::ProcessIdentity| {
+        assert_eq!(unsafe { libc::kill(process.pid as i32, libc::SIGKILL) }, 0)
+    };
+    let next = || f.store.prepare_start_limited(f.request("next", vec!["/bin/true"], "", 64), limits);
+
+    kill(running.record.worker.as_ref().unwrap());
+    until(&f, &lost, |s| !s.worker_lock_held);
+    // The command itself still runs: its place stays taken.
+    assert_eq!(next().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+
+    kill(running.record.process.as_ref().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while next().is_err() {
+        assert!(Instant::now() < deadline, "the dead command still holds its place");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Free is only the place: the outcome is still unknown and nothing runs again.
+    assert!(f.store.status(&lost).unwrap().record.receipt.is_none());
+}

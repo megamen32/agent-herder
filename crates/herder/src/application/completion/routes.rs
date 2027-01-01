@@ -211,7 +211,7 @@ pub fn callback_descriptor(
             .ok()
             .flatten()
             .flatten()
-            .filter(|turn| !turn.is_empty())
+            .and_then(|receipt| crate::adapters::ahap_opencode::completion_event_id(&receipt))
     });
     // The key names the stored notification in either state, so the caller
     // can read what happened to it.
@@ -237,10 +237,10 @@ pub(super) fn ready_records(
     now: u64,
 ) -> Result<Vec<Record>, OutboxError> {
     let mut statement = connection
-        .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
+        .prepare(super::index::READY_ROWS)
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let rows = statement
-        .query_map([SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+        .query_map([super::index::time_bound(now)], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let mut pending = Vec::new();
     for row in rows {
@@ -253,4 +253,37 @@ pub(super) fn ready_records(
         }
     }
     Ok(pending)
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn create_callback_descriptor_names_the_native_outbox_event() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE settings(scope TEXT, setting_key TEXT, value_json TEXT);
+             CREATE TABLE intents(task_id TEXT, state TEXT, native_receipt TEXT);",
+        ).unwrap();
+        let parent = json!({"created_by_session":{
+            "hostId":"fixture-host","harness":"chatgpt","nativeSessionId":"chatgpt::parent"
+        }});
+        connection.execute("INSERT INTO settings VALUES (?1,'created_by',?2)",
+            rusqlite::params![json!(["attribution","child"]).to_string(), parent.to_string()]).unwrap();
+        connection.execute("INSERT INTO intents VALUES ('create-prompt-task:t','admitted',NULL)", []).unwrap();
+        for (receipt, native) in [
+            ("legacy-input", Some("legacy-input")),
+            (r#"ahap-receipt:v1:{"kind":"message","native_id":"exact-input"}"#, Some("exact-input")),
+            (r#"ahap-receipt:v1:{"kind":"turn","native_id":"exact-turn"}"#, Some("exact-turn")),
+            ("ahap-receipt:v1:invalid", None),
+        ] {
+            connection.execute("UPDATE intents SET native_receipt=?1",
+                [json!({"native_id":receipt}).to_string()]).unwrap();
+            let descriptor = callback_descriptor(&connection, "child", Some("create-prompt-task:t")).unwrap();
+            assert_eq!(descriptor["parent"]["nativeSessionId"], "chatgpt::parent");
+            assert_eq!(descriptor.get("key").and_then(Value::as_str),
+                native.map(|id| outbox_key("child", id)).as_deref(), "{descriptor}");
+        }
+    }
 }

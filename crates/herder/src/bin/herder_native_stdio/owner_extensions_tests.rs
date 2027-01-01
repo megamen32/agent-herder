@@ -126,6 +126,37 @@ async fn a_change_is_refused_with_the_reason_and_what_it_was_about() {
     assert_eq!((&value["name"], &value["instance_ref"]), (&json!("docs"), &json!("one")));
 }
 
+#[tokio::test]
+async fn only_a_declared_enable_takes_the_name_the_account_shows() {
+    let identity = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal { id: PrincipalId("local-owner".into()) }),
+        None,
+    );
+    use herder::adapters::ahap_dispatch::local_extensions;
+
+    let mut ids = local_extensions("chatgpt");
+    ids["extensions"]["mcp"].as_object_mut().unwrap().remove("enableByDisplayName");
+    let display = local_extensions("chatgpt");
+    // `source_unavailable`: past the name rule, stopped only because the test owner has no adapter.
+    for (caps, change, name, code) in [
+        (&display, "enable", "Документы команды", "source_unavailable"),
+        (&display, "enable", "Docs v2", "source_unavailable"),
+        (&display, "add", "Docs v2", "invalid_name"),
+        (&ids, "enable", "Docs v2", "invalid_name"),
+    ] {
+        let arguments =
+            json!({"action":"set_extension","instance_ref":"one","change":change,"kind":"mcp","name":name});
+        let request = Request::Discover(serde_json::from_value(arguments).unwrap());
+        let value = call(&identity, &request, &policy(), caps, Source::None)
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let row = if value["results"].is_array() { &value["results"][0] } else { &value };
+        assert_eq!(row["code"], code, "{change} {name}");
+    }
+}
+
 #[test]
 fn a_request_becomes_one_change_of_the_contract() {
     use herder::adapters::ahap_contract::by_name;
@@ -149,4 +180,36 @@ fn only_proof_says_that_nothing_changed() {
     ] {
         assert_eq!(adapter_refusal(error), Refusal { code: code.into(), effect });
     }
+}
+
+
+#[test]
+fn batches_require_names_and_keep_each_name_once() {
+    let extra = ["other".to_owned(), "plug:one".to_owned(), "other".to_owned()];
+    assert_eq!(
+        switch_names(Some("plug:one"), Some(&extra), ExtensionAction::Disable),
+        Ok(vec!["plug:one", "other"]),
+    );
+    assert_eq!(switch_names(None, Some(&extra), ExtensionAction::Add), Err("invalid_names"));
+    assert_eq!(switch_names(None, None, ExtensionAction::Enable), Err("names_required"));
+    let max: Vec<_> = (0..256).map(|name| format!("name-{name}")).collect();
+    assert_eq!(switch_names(None, Some(&max), ExtensionAction::Enable).unwrap().len(), 256);
+    assert_eq!(switch_names(Some("extra"), Some(&max), ExtensionAction::Enable), Err("too_many_names"));
+}
+
+#[test]
+fn targets_match_kind_and_name_and_are_independent_of_copies() {
+    let changes = changes(&Request::Discover(serde_json::from_value(json!({
+        "action":"set_extension","kind":"skill","change":"disable","names":["one","two"]
+    })).unwrap())).unwrap().unwrap();
+    let rows = json!([
+        {"kind":"skill","name":"one","scope":"global"},
+        {"kind":"skill","name":"one","scope":"project"},
+        {"kind":"mcp","name":"two"},
+    ]);
+    assert_eq!(present_names(&changes, &rows), vec![&changes[0]]);
+    let reply = json!([{"name":"one","receipt":{"changed":false}},{"name":"two","code":"not_present"}]);
+    let results = skill_switch_results(&changes, &reply);
+    assert_eq!(results[0], Ok(json!({"changed":false})));
+    assert_eq!(results[1], Err(Refusal::nothing_changed("not_present")));
 }

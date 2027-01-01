@@ -22,7 +22,7 @@ pub enum Said {
 }
 
 /// How the item ended in the run of an ask: hand-out goes on after a worker
-/// says done (it follows the checks of the PR and asks for repairs), so the
+/// answers (a second try, the next model, the wait for a merge), so the
 /// worker's word is not the end. A finished hand-out run returns
 /// `[{id, outcome}]`, one entry per item it worked on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ pub enum Said {
 pub enum End {
     Done,
     NotDone,
-    /// `lost`, `unsent` or `gone`: not the model's failure.
+    /// `lost`, `unsent`, `gone` or `quota`: not the model's failure.
     Cut,
     /// The run still goes on.
     Pending,
@@ -52,9 +52,11 @@ pub fn end_of(finals: Option<&Value>, ended: bool, item: &str) -> End {
         .flatten()
         .find(|entry| entry["id"].as_str().is_some_and(|id| id.trim().to_lowercase() == item));
     match entry.and_then(|entry| entry["outcome"].as_str()) {
+        // The checks of its PR failed, whatever the worker said.
+        Some("done") if entry.is_some_and(|entry| entry["red"] == true) => End::NotDone,
         Some("done") => End::Done,
         Some("not_done") => End::NotDone,
-        Some("lost" | "unsent" | "gone") => End::Cut,
+        Some("lost" | "unsent" | "unchecked" | "broken" | "gone" | "quota") => End::Cut,
         _ => End::Unknown,
     }
 }
@@ -66,6 +68,8 @@ pub struct Dispatch {
     pub topic: String,
     pub item: String,
     pub model: String,
+    #[serde(default)]
+    pub actual_model: Option<String>,
     pub at_ms: u64,
     pub answered_ms: Option<u64>,
     pub session: Option<String>,
@@ -104,6 +108,8 @@ pub struct Row {
     pub outcome: Outcome,
     pub minutes: Option<f64>,
     pub sessions: Vec<String>,
+    pub started_ms: u64,
+    pub has_all_sessions: bool,
 }
 
 const CUT_WORDS: [&str; 12] = [
@@ -147,6 +153,7 @@ pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool)
             topic: topic.into(),
             item: id.into(),
             model: model.into(),
+            actual_model: d["actual_model"].as_str().map(str::to_owned),
             at_ms,
             answered_ms: d["last_activity_at"].as_u64().filter(|_| answered),
             // The cost reader knows chats by the id of their harness.
@@ -156,6 +163,10 @@ pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool)
         });
     }
     out
+}
+
+fn answering_model(ask: &Dispatch) -> &str {
+    ask.actual_model.as_deref().unwrap_or(&ask.model)
 }
 
 /// A cut ask ends its try; so does the end of a run that saved how the item ended there.
@@ -191,7 +202,7 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
         for d in list {
             let Some(size) = size_at(sizes, d.at_ms) else { continue };
             match tries.last_mut() {
-                Some((s, asks)) if *s == size && asks[0].model == d.model && !ends_try(asks.last().unwrap(), d) => asks.push(d),
+                Some((s, asks)) if *s == size && answering_model(asks[0]) == answering_model(d) && !ends_try(asks.last().unwrap(), d) => asks.push(d),
                 _ => tries.push((size, vec![d])),
             }
         }
@@ -219,11 +230,13 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
             };
             let sessions: BTreeSet<_> = asks.iter().filter_map(|d| d.session.clone()).collect();
             rows.push(Row {
-                model: asks[0].model.clone(),
+                model: answering_model(asks[0]).to_owned(),
                 size,
                 outcome,
                 minutes: last.answered_ms.map(|end| end.saturating_sub(asks[0].at_ms) as f64 / 60_000.),
                 sessions: sessions.into_iter().collect(),
+                started_ms: asks[0].at_ms,
+                has_all_sessions: asks.iter().all(|ask| ask.session.is_some()),
             });
         }
     }
@@ -286,6 +299,45 @@ pub struct Table {
 pub const SPARSE_BELOW: u32 = 5;
 pub const PERCENT_FROM: u32 = 20;
 
+/// Solved at the first try, and not solved so, per model and size; a cut try says nothing.
+pub fn tried(rows: &[Row]) -> BTreeMap<(String, Size), (u32, u32)> {
+    let mut found = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.outcome != Outcome::Cut) {
+        let (solved, failed): &mut (u32, u32) = found.entry((row.model.clone(), row.size)).or_default();
+        *if row.outcome == Outcome::First { solved } else { failed } += 1;
+    }
+    found
+}
+
+/// Median API cost of successfully finished size M items, from the same
+/// observations as the model results table. An attempt must fit inside the
+/// usage report's time window and every chat needs a known cost.
+pub(super) fn finished_medium_costs(
+    rows: &[Row],
+    from_ms: u64,
+    prices: &Value,
+    cost: impl Fn(&str, &str) -> Option<f64>,
+) -> BTreeMap<String, f64> {
+    let mut by_model = BTreeMap::<_, Vec<_>>::new();
+    for row in rows.iter().filter(|r| r.size == Size::M && matches!(r.outcome, Outcome::First | Outcome::Repaired)) {
+        if row.started_ms < from_ms || !row.has_all_sessions || row.sessions.is_empty() {
+            continue;
+        }
+        let Some(usd) = row.sessions.iter().map(|session| cost(session, &row.model)).sum::<Option<f64>>() else { continue };
+        if !usd.is_finite() || usd <= 0. {
+            continue;
+        }
+        // Use the same versioned model ID as the measured token rates.
+        if let Some(id) = crate::adapters::worker_usage::model_id(prices, &row.model) {
+            by_model.entry(id.to_owned()).or_default().push(usd);
+        }
+    }
+    by_model.into_iter()
+        .filter(|(_, prices)| prices.len() >= 5)
+        .filter_map(|(model, prices)| Some((model, median(prices)?)))
+        .collect()
+}
+
 fn median(mut values: Vec<f64>) -> Option<f64> {
     values.sort_by(f64::total_cmp);
     let n = values.len();
@@ -297,7 +349,12 @@ fn share(part: u32, of: u32) -> u32 {
 }
 
 /// Rows to the table: one cell per model and size, by model and then S, M, L.
+#[cfg(test)]
 pub fn table(rows: &[Row], costs: &BTreeMap<String, f64>) -> Table {
+    table_with_costs(rows, |session, _| costs.get(session).copied())
+}
+
+pub(super) fn table_with_costs(rows: &[Row], cost: impl Fn(&str, &str) -> Option<f64>) -> Table {
     let mut groups = BTreeMap::<(&str, Size), Vec<&Row>>::new();
     for row in rows {
         groups.entry((row.model.as_str(), row.size)).or_default().push(row);
@@ -312,7 +369,7 @@ pub fn table(rows: &[Row], costs: &BTreeMap<String, f64>) -> Table {
                 (count(Outcome::First), count(Outcome::Repaired), count(Outcome::GivenOn), count(Outcome::NotDone));
             let usd = counted.iter().filter_map(|r| {
                 (!r.sessions.is_empty())
-                    .then(|| r.sessions.iter().map(|s| costs.get(s)).sum::<Option<f64>>())
+                    .then(|| r.sessions.iter().map(|s| cost(s, model)).sum::<Option<f64>>())
                     .flatten()
             });
             Cell {

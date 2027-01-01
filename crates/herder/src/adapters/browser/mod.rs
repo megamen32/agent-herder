@@ -10,6 +10,7 @@ pub use refusal::Refusal;
 #[cfg(unix)]
 pub(in crate::adapters::browser) mod dead_targets;
 #[cfg(unix)]
+mod blank_tabs;
 pub(in crate::adapters::browser) mod idle_tabs;
 #[cfg(unix)]
 mod tab_capacity;

@@ -12,6 +12,30 @@ use super::route_decide::{
 use super::*;
 
 impl MultiOwner {
+    pub(super) async fn switch_all(
+        &self,
+        targets: Vec<usize>,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let calls = targets.into_iter().map(|index| {
+            let binding = &self.bindings[index];
+            let instance_ref = binding.instance.instance_id.clone();
+            let harness = binding.harness.clone();
+            let call = binding.server.call_tool(request.clone(), ctx.clone());
+            async move { (instance_ref, harness, call.await) }
+        });
+        let instances = futures_util::future::join_all(calls)
+            .await
+            .into_iter()
+            .map(|(instance_ref, harness, result)| match result {
+                Ok(CallToolResponse::Complete(answer)) => answer.structured_content.unwrap_or_else(|| json!({"instance_ref":instance_ref,"harness":harness,"error":"invalid_answer"})),
+                Ok(_) | Err(_) => json!({"instance_ref":instance_ref,"harness":harness,"error":"source_unavailable"}),
+            })
+            .collect::<Vec<_>>();
+        Ok(CallToolResult::structured(json!({"instances":instances})).into())
+    }
+
     /// One pure view of every bound owner, built once per routed call.
     pub(super) fn views(&self) -> Vec<BindingView> {
         self.bindings

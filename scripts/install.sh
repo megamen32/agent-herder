@@ -6,12 +6,16 @@
 #   install.sh --channel stable  follow released versions (the default)
 #   install.sh                   update on the channel chosen earlier
 #   install.sh --rollback        go back to the version installed before this one
-#   install.sh --start-local     install/update and run a private local cabinet (foreground)
+#   install.sh --start-local     install/update and run the local cabinet (foreground)
+#   install.sh --autostart       install/update and run it as a user service
 #
+# --start-local works without any harness; install only the provider CLI or AHAP adapter you use.
 # It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
-# and the links `current` and `previous`; optional --start-local uses a separate persistent owner
+# and the links `current` and `previous`. On build-enabled Linux hosts it also synchronizes
+# managed build wrappers in the user's bin folders. Optional --start-local uses a separate persistent owner
 # directory. It never starts, stops or restarts any existing service.
 set -eu
+umask 077
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
@@ -34,6 +38,19 @@ point() {
     fi
 }
 
+sync_build_lease() {
+    [ "$system" = Linux-x86_64 ] || return 0
+    keeper=$home/current/build-keeper/install.sh
+    if [ -f "$keeper" ]; then
+        if ! bash "$keeper" deploy "$(cat "$home/current/SOURCE_SHA")"; then
+            echo "install.sh: warning: build lease was not synchronized" >&2
+        fi
+    elif [ -f "$HOME/.local/share/agent-herder/build-lease/active/install.sh" ]; then
+        bash "$HOME/.local/share/agent-herder/build-lease/active/install.sh" remove ||
+            echo "install.sh: warning: build lease wrappers were not removed" >&2
+    fi
+}
+
 main() {
     base=${AGENT_HERDER_RELEASES_URL:-https://github.com/megamen32/agent-herder/releases}
     home=${AGENT_HERDER_HOME:-$HOME/.local/share/agent-herder}
@@ -47,11 +64,13 @@ main() {
     channel=
     rollback=
     start_local=
+    autostart=
     while [ $# -gt 0 ]; do
         case "$1" in
             --channel) [ $# -ge 2 ] || fail "--channel needs stable or dev"; channel=$2; shift 2 ;;
             --rollback) rollback=1; shift ;;
             --start-local) start_local=1; shift ;;
+            --autostart) autostart=1; shift ;;
             *) fail "unknown option '$1'" ;;
         esac
     done
@@ -64,8 +83,16 @@ main() {
         [ -L "$home/previous" ] || fail "no previous version to go back to"
         now=$(readlink "$home/current")
         back=$(readlink "$home/previous")
+        # A retained symlink is not a retained release. Refuse a cleaned or
+        # incomplete previous version before changing either link.
+        case "$back" in releases/*) version=${back#releases/} ;; *) fail "invalid previous version; installed version is unchanged" ;; esac
+        case "$version" in ''|.*|*[!A-Za-z0-9._-]*) fail "invalid previous version; installed version is unchanged" ;; esac
+        [ -d "$home/$back" ] && [ -f "$home/$back/VERSION" ] &&
+            [ "$(cat "$home/$back/VERSION")" = "$version" ] ||
+            fail "previous version is missing or incomplete; installed version is unchanged"
         point current "$back"
         point previous "$now"
+        sync_build_lease
         echo "Agent Herder: back to ${back#releases/}. Restart herder-http to use it."
         return
     fi
@@ -96,6 +123,19 @@ main() {
         curl -fsSL --retry 3 -o "$tmp/$file" "$url/$file" ||
             fail "cannot download $url/$file; the installed version is unchanged"
     done
+    if [ -n "$mac_target" ]; then
+        # The checksum must bind this source-qualified archive, not another
+        # downloaded file (for example the channel's SOURCE_SHA marker).
+        python3 -c '
+import os, re, sys
+with open(sys.argv[1], "rb") as stream:
+    payload = stream.read(513)
+parts = payload.split()
+sys.exit(0 if len(payload) <= 512 and len(parts) == 2
+    and re.fullmatch(rb"[0-9a-f]{64}", parts[0])
+    and parts[1] == os.fsencode(sys.argv[2]) else 1)
+' "$tmp/$bundle.sha256" "$bundle" || fail "checksum does not name the expected macOS archive; installed version is unchanged"
+    fi
     if command -v sha256sum >/dev/null; then
         (cd "$tmp" && sha256sum -c --quiet "$bundle.sha256") || fail "checksum mismatch; the installed version is unchanged"
     else
@@ -128,6 +168,12 @@ main() {
         point current "releases/$version"
         echo "Agent Herder $version ($channel) is in $home/current."
         [ -z "$now" ] || echo "It replaced ${now#releases/}; restart herder-http to use it, or run install.sh --rollback."
+    fi
+    sync_build_lease
+    if [ -n "$autostart" ]; then
+        [ -f "$home/current/platform_service.py" ] || fail "this release predates --autostart; install the current release first"
+        command -v python3 >/dev/null || fail "python3 is required for --autostart"
+        python3 "$home/current/platform_service.py" install "$home"
     fi
     if [ -n "$start_local" ]; then
         [ -f "$home/current/start-local.py" ] || fail "this release predates --start-local; binaries are installed, see README.md"

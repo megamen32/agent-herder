@@ -17,6 +17,7 @@ import {
   type SettingsView,
 } from "./settings-client.js";
 import { StopControl } from "./stop-control.js";
+import { OwnerNoticesSection } from "./owner-notices-section.js";
 import { HooksSection } from "../hooks-section.js";
 import { HooksRuntimeSwitch } from "../hooks-runtime-switch.js";
 import { ConnectionsSection } from "./connections-section.js";
@@ -86,6 +87,9 @@ export function projectRoutes(policy: unknown): Array<{ project: string; profile
     return { project, ...(profileId ? { profileId } : {}) };
   });
 }
+
+const buildLeaseWarning = (view: SettingsView): string | undefined =>
+  (view as SettingsView & { buildLeaseWarning?: string }).buildLeaseWarning;
 
 export function SettingsScreen({
   tab,
@@ -197,9 +201,9 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
     // and the answer of the nodes is the confirmation of the delivery. The
     // panel never says "применено" on its own.
     const common = touchesCommonSettings(view, ids);
-    setNotice(common
+    setNotice(buildLeaseWarning(result.view) ?? (common
       ? "Записано. Доставка общих настроек на узлы — в блоке «Общие настройки флота»."
-      : "Записано.");
+      : "Записано."));
     if (common) setDelivery((value) => value + 1);
     await reload();
   };
@@ -249,7 +253,7 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
       return;
     }
     setView(result.view);
-    setNotice(`Откат выполнен: ${record.key}`);
+    setNotice(buildLeaseWarning(result.view) ?? `Откат выполнен: ${record.key}`);
     await reload();
   };
 
@@ -298,7 +302,17 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
                     </details>
                   </td>
                   <td>
-                    {secret ? (
+                    {key === "BUILD_LEASE_ENABLED" ? (
+                      <label className="herder-settings-switch">
+                        <input
+                          type="checkbox"
+                          checked={!["0", "off", "no", "false"].includes((drafts[key] ?? recordValue(record)).trim().toLowerCase())}
+                          onChange={(event) => setDrafts((previous) => ({ ...previous, [key]: event.target.checked ? "1" : "0" }))}
+                          aria-label={`${record.humanName}: включено`}
+                        />
+                        {!["0", "off", "no", "false"].includes((drafts[key] ?? recordValue(record)).trim().toLowerCase()) ? "включено" : "выключено"}
+                      </label>
+                    ) : secret ? (
                       <span className="herder-settings-secret">
                         {record.desired.fingerprint ? `задан · ${record.desired.fingerprint}` : "не задан"}
                       </span>
@@ -443,6 +457,8 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
       <StopControl />
 
       <CommonSettingsSection delivery={delivery} />
+
+      <OwnerNoticesSection />
 
       <FleetConfirmation />
 

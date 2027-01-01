@@ -25,6 +25,7 @@ pub(super) fn failed(prompt: &OpenCodeMessage) -> OpenCodeMessage {
     OpenCodeMessage {
         id: format!("{}_no_answer", prompt.id),
         parent_id: Some(prompt.id.clone()),
+        model: None,
         role: "assistant".into(),
         text: String::new(),
         // Later than its prompt, so that it is the last message of the history.
@@ -51,7 +52,7 @@ mod tests {
 
     fn blank() -> OpenCodeMessage {
         OpenCodeMessage {
-            id: "msg_1".into(), parent_id: None, role: "user".into(), text: "hi".into(), created: 5.0, completed: None,
+            id: "msg_1".into(), parent_id: None, model: None, role: "user".into(), text: "hi".into(), created: 5.0, completed: None,
             partial: None, phase: None, running_tool: false, activity: 5.0, error: None,
         }
     }

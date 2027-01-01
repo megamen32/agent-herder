@@ -23,12 +23,37 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
 }
 
 fn morning_with_archive(at: i64, tasks: &Value, refused: bool, archive: &Value) -> (Value, Value, String) {
+    morning_using_reads(at, tasks, refused, archive, None)
+}
+
+fn morning_using_reads(
+    at: i64,
+    tasks: &Value,
+    refused: bool,
+    archive: &Value,
+    store: Option<(&WorkflowApplication, &Path, &str)>,
+) -> (Value, Value, String) {
     let source = compile_workflow(include_str!("../../../workflows/daily-check.ts")).unwrap();
     let (mut journal, mut letter, mut saved) = (Journal::new(), Value::Null, String::new());
-    for _ in 0..90 {
+    let mut cost_reads = 0;
+    for _ in 0..150 {
         let calls = match run_step(&source, &journal, &json!({})) {
-            StepResult::Completed(value) => return (value, letter, saved),
-            StepResult::Suspended(calls) => calls,
+            StepResult::Completed(value) => {
+                if let Some((app, database, id)) = store {
+                    let (_, metadata) = app.snapshot(id, &source, &journal, &[], &Value::Null, None, None);
+                    assert!(app.record(id, JobState::Completed, None, Some(value.clone()), metadata));
+                    check_size(database, id);
+                }
+                return (value, letter, saved);
+            }
+            StepResult::Suspended(calls) => {
+                if let Some((app, database, id)) = store {
+                    let (result, metadata) = app.snapshot(id, &source, &journal, &[], &Value::Null, Some((&calls, None)), None);
+                    assert!(app.record(id, JobState::Running, None, Some(result), metadata));
+                    check_size(database, id);
+                }
+                calls
+            }
             other => panic!("{other:?}"),
         };
         for call in calls {
@@ -80,44 +105,103 @@ fn morning_with_archive(at: i64, tasks: &Value, refused: bool, archive: &Value) 
                 }
                 ("herder", Some("session_list")) if call.args["args"]["cost_days"].is_number() => {
                     assert_eq!(call.args["args"]["cost_days"], 7);
-                    json!({"jobCosts":{"weekCosts":[1,2,12],"yesterday":[{"title":"buttons","apiUsd":12,"models":{"opus":{"calls":40,"apiUsd":10,"averageOutputTokens":100},"minimax":{"calls":20,"apiUsd":2}}}]}})
+                    cost_reads += 1;
+                    let jobs = if store.is_some() {
+                        json!([{"missing": if cost_reads < 11 { vec!["partial: more records pending"] } else { vec![] },
+                                "unused": "c".repeat(150_000)}])
+                    } else { json!([]) };
+                    json!({"jobCosts":{"jobs":jobs,"weekCosts":[1,2,12],"yesterday":[{"title":"buttons","apiUsd":12,"models":{"opus":{"calls":40,"apiUsd":10,"averageOutputTokens":100},"minimax":{"calls":20,"apiUsd":2}}}]}})
                 }
                 ("herder", Some("workflow_list")) => json!({"workflows": [{"name": "daily-check"}, {"name": "hand-out"}]}),
-                // The nightly cron runs away from home: home holds an old trial, codex-local the fresh pass.
                 ("herder", Some("discover_instances")) => json!({"instances": [
                     {"instance_ref": "opencode-noticeplace-local"}, {"instance_ref": "codex-local"}]}),
-                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "nightly-live-path" => json!({"runs": [
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "nightly-live-path" => {
+                    assert_eq!(call.args["args"]["view"], "verdict");
+                    assert_eq!(call.args["args"]["updated_since_ms"], at - DAY);
                     if call.args["args"]["instance_ref"] == "codex-local" {
-                        json!({"state": "completed", "updated_at_ms": at, "result": {"check": {"kind": "ok"}}})
-                    } else {
-                        json!({"state": "completed", "updated_at_ms": at - 2 * DAY, "result": {"check": {"kind": "ok"}}})
-                    }]}),
+                        json!({"runs":[{"state":"completed","updated_at_ms":at,"result":{"check":{"kind":"ok"}}}]})
+                    } else { json!({"runs":[]}) }
+                }
                 ("herder", Some("search_sessions")) if refused => {
                     journal.insert(call.key.clone(), JournalValue::Err { ok: false, error: "refused: source_unavailable".into(), rev: 0, issued_rev: 0 });
                     continue;
                 }
-                ("herder", Some("goal_list")) => json!({"tasks": tasks}),
-                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "daily-check" => {
-                    assert_eq!(call.args["args"]["state"], "completed");
+                ("herder", Some("goal_list")) => {
+                    assert_eq!(call.args["args"]["all"], true);
+                    json!({"tasks": tasks})
+                }
+                // The last completed memory tidy run is read in full for its projects, not as a replacement lookup.
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "memory-tidy-daily" => {
+                    let query = &call.args["args"];
+                    assert_eq!(query["state"], "completed");
+                    assert_eq!(query["limit"], 1);
                     json!({"runs": []})
                 }
-                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "hand-out" => json!({"runs": [failed("job-3", "hand-out", at)]}),
-                ("herder", Some("workflow_runs")) if call.args["args"]["state"] == "failed" && refused => json!({"runs":
-                    [failed("job-1", "daily-check", at), failed("job-2", "gone-one-off", at), failed("job-3", "hand-out", at)]}),
-                ("herder", Some("workflow_runs")) if call.args["args"]["name"].is_string() =>
-                    json!({"runs": [{"state": "completed", "updated_at_ms": at, "metadata": {}, "result": {"check": {"kind": "ok"}}}]}),
-                ("herder", Some("workflow_runs")) => json!({"runs": []}),
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"].is_string() => {
+                    let query = &call.args["args"];
+                    assert_eq!(query["view"], "summary");
+                    assert_eq!(query["limit"], 1);
+                    assert_eq!(query["newest_by_creation"], true);
+                    if query["name"] == "daily-check" {
+                        assert_eq!(query["state"], "completed");
+                        assert_eq!(query["created_since_ms"], at - 120_000 + 1);
+                    } else {
+                        assert_eq!(query["name"], "hand-out", "one-offs need no replacement lookup");
+                        assert_eq!(query["created_since_ms"], at - 180_000 + 1);
+                    }
+                    json!({"runs": []})
+                }
+                ("herder", Some("workflow_runs")) => {
+                    let query = &call.args["args"];
+                    assert_eq!(query["view"], "summary");
+                    assert_eq!(query["updated_since_ms"], at - DAY);
+                    if query["state"] == "failed" && refused {
+                        json!({"runs":[failed("job-1", "daily-check", at), failed("job-2", "gone-one-off", at),
+                             failed("job-3", "hand-out", at), failed("job-4", "hand-out", at)]})
+                    } else {
+                        if query["state"] != "failed" {
+                            assert_eq!(query["updated_until_ms"], at - 3_600_000);
+                        }
+                        json!({"runs":[]})
+                    }
+                }
                 ("herder", Some("mailbox_post")) => {
                     letter = call.args["args"].clone();
                     json!({})
                 }
+                ("herder", _) if store.is_some() && call.args.get("select").is_some() =>
+                    json!({"unused": "s".repeat(150_000)}),
                 ("herder", _) => json!({}),
                 other => panic!("{other:?}: {}", call.args),
+            };
+            let value = match call.args.get("select") {
+                Some(select) => crate::workflows::read_selection::select_result(value, select),
+                None => value,
             };
             add(&mut journal, &call.key, value);
         }
     }
     panic!("the morning never ended");
+}
+
+fn check_size(database: &Path, id: &str) -> usize {
+    let bytes = super::journal_store::persisted_run(database, id).len();
+    assert!(bytes < 1_000_000, "daily-check run file: {bytes} bytes");
+    bytes
+}
+
+#[test]
+fn daily_check_run_file_stays_under_one_megabyte_with_large_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("owner.db");
+    let app = WorkflowApplication::open(&database).unwrap();
+    let job = app.jobs.start("workflow", "daily-check:record-size", None).unwrap();
+    let tasks = json!([{"id":"test","state":"done","text":"z".repeat(600_000)}]);
+    let archive = json!({"host_id": "archive", "ok": true, "state": "ok"});
+    let (result, _, _) = morning_using_reads(1_798_437_600_000, &tasks, true, &archive, Some((&app, &database, &job.id)));
+    assert_eq!(result["metrics"]["failed"], 4);
+    let bytes = check_size(&database, &job.id);
+    eprintln!("daily-check run file: {bytes} bytes");
 }
 
 #[test]
@@ -142,11 +226,17 @@ fn a_good_morning_runs_in_the_engine_and_is_filed_under_its_moscow_day() {
 fn an_item_is_stale_after_a_day_without_a_change() {
     let at = 1_798_437_600_000;
     let (result, ..) = morning(at, &json!([
-        {"id": "old", "from": "a", "state": "open", "at": iso(at - DAY)},
+        {"id": "old", "from": "a", "state": "open", "standing": "free", "at": iso(at - DAY), "after": ["closed"]},
         {"id": "fresh", "from": "a", "state": "open", "at": iso(at - DAY + 1)},
         {"id": "closed", "from": "a", "state": "done", "at": iso(at - 9 * DAY)},
+        {"id": "waiting-for-input", "from": "a", "state": "open", "standing": "after", "at": iso(at - 2 * DAY)},
+        {"id": "scheduled", "from": "a", "state": "open", "standing": "later", "at": iso(at - 2 * DAY)},
+        {"id": "just-released", "from": "a", "state": "open", "standing": "free", "at": iso(at - 2 * DAY), "after": [" CLOSED-NOW "]},
+        {"id": "closed-now", "from": "a", "state": "cancelled", "at": iso(at - DAY + 1)},
+        {"id": "stale-active", "from": "a", "state": "active", "standing": "free", "at": iso(at - DAY), "after": ["closed-now"]},
     ]), false);
-    assert_eq!(result["faults"], json!({"stale": "1 unchanged for 24h: old"}), "{result}");
+    assert_eq!(result["metrics"]["stale"], 2, "{result}");
+    assert_eq!(result["faults"], json!({"stale": "2 unchanged for 24h: old, stale-active"}), "{result}");
 }
 
 // Letter 285 of 28.12.2026 made repair work of a wait, of a failure that a newer run had replaced and of a one-off.

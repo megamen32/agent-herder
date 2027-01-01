@@ -85,13 +85,55 @@ pub fn refusal(models: &WorkerModels, paths: &[PathBuf], instance: &str, model: 
         })
 }
 
-/// Whether any project could refuse a session of this instance. If not, nobody
-/// has to ask the adapter where the session works.
-pub fn concerns(models: &WorkerModels, instance: &str) -> bool {
-    models.account_places.iter()
-        .filter(|(_, places)| places.iter().any(|place| begins(place, instance)))
-        .map(|(account, _)| service(account))
-        .any(|service| models.projects.values().any(|project| project.only_accounts.iter().chain(&project.except_accounts).any(|name| self::service(name) == service)))
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartRefusal {
+    Known(Refusal),
+    Unknown { project: String },
+}
+
+impl StartRefusal {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Known(refusal) => refusal.text(),
+            Self::Unknown { project } => format!(
+                "account_not_allowed: project {project} restricts accounts; this session's account could not be determined. Select an instance or model configured for an allowed account."
+            ),
+        }
+    }
+}
+
+/// Routes may still propose a place before its default is known. The actual
+/// start (and any later send) must prove the account if the project has a rule.
+pub fn start_refusal(
+    models: &WorkerModels,
+    paths: &[PathBuf],
+    instance: &str,
+    model: Option<&str>,
+) -> Option<StartRefusal> {
+    if account(models, instance, model).is_some() {
+        return refusal(models, paths, instance, model).map(StartRefusal::Known);
+    }
+    owners(models, paths).into_iter().next().map(|project| StartRefusal::Unknown { project })
+}
+
+/// Pick the first catalog model that both names an account and satisfies every
+/// project rule on this path. The catalog belongs to the already authorized
+/// instance; an account on some other instance is not a usable alternative.
+pub fn allowed_create_model<'a>(
+    models: &WorkerModels,
+    paths: &[PathBuf],
+    instance: &str,
+    catalog: &'a [String],
+) -> Option<&'a str> {
+    catalog.iter().map(String::as_str).find(|model| {
+        account(models, instance, Some(model)).is_some()
+            && refusal(models, paths, instance, Some(model)).is_none()
+    })
+}
+
+/// Whether we need to ask the adapter for a session's folder at all.
+pub fn has_rules(models: &WorkerModels) -> bool {
+    models.projects.values().any(|project| !project.only_accounts.is_empty() || !project.except_accounts.is_empty())
 }
 
 /// Whether the project takes this place of the hand-out.
@@ -99,6 +141,15 @@ pub fn takes(models: &WorkerModels, topic: &str, instance: &str, model: Option<&
     account(models, instance, model).is_none_or(|account| {
         models.projects.iter().filter(|(name, project)| called(name, project, topic)).all(|(_, project)| permits(project, &account))
     })
+}
+
+/// All projects with a rule that these paths belong to (`refusal`).
+pub fn owners(models: &WorkerModels, paths: &[PathBuf]) -> Vec<String> {
+    models.projects.iter()
+        .filter(|(_, project)| !project.only_accounts.is_empty() || !project.except_accounts.is_empty())
+        .filter(|(topic, project)| paths.iter().any(|path| holds(topic, project, path)))
+        .map(|(topic, _)| topic.clone())
+        .collect()
 }
 
 /// Whether the project refuses this model id on an instance that serves its provider.
@@ -189,12 +240,32 @@ mod tests {
     }
 
     #[test]
-    fn only_an_instance_that_can_be_refused_is_looked_up() {
+    fn a_part_belongs_to_the_project_with_the_rule() {
         let set = models();
-        for (instance, expected) in [("codex", true), ("oc", true), ("claude-code", false), ("unknown", false)] {
-            assert_eq!(concerns(&set, instance), expected, "{instance}");
+        for (path, expected) in [("/w/film_tools", vec!["video_watching"]), ("/srv/films/x", vec!["video_watching"]), ("/srv/free", vec![]), ("/w", vec![])] {
+            assert_eq!(owners(&set, &[path.into()]), expected, "{path}");
         }
-        assert!(!concerns(&WorkerModels::default(), "codex"));
+    }
+
+    #[test]
+    fn only_settings_with_account_rules_need_a_folder_lookup() {
+        assert!(has_rules(&models()));
+        assert!(!has_rules(&WorkerModels::default()));
+    }
+
+    #[test]
+    fn starts_require_an_account_only_in_a_project_with_a_rule() {
+        let set = models();
+        let paths = ["/w/video_watching".into()];
+        assert_eq!(start_refusal(&set, &paths, "unmapped", None),
+            Some(StartRefusal::Unknown { project: "video_watching".into() }));
+        assert!(matches!(start_refusal(&set, &paths, "codex", None), Some(StartRefusal::Known(_))));
+        assert_eq!(start_refusal(&set, &paths, "claude-code", Some("opus")), None);
+        assert_eq!(start_refusal(&set, &["/w/free".into()], "unmapped", None), None);
+        assert!(matches!(start_refusal(&set, &["/w/no-maha".into()], "unmapped", None), Some(StartRefusal::Unknown { .. })));
+        let catalog = ["unmapped/gpt".into(), "pool/maha/gpt".into(), "pool/gpt".into()];
+        assert_eq!(allowed_create_model(&set, &paths, "oc", &catalog), Some("pool/gpt"));
+        assert_eq!(allowed_create_model(&set, &paths, "unmapped", &catalog), None);
     }
 
     #[test]
