@@ -25,18 +25,31 @@ def split(group):
     return [group[:mid], group[mid:]]
 
 
+def awaits_rerun(conclusion, base, built_on, tip):
+    """A run without a verdict keeps the lane only while main has not moved past its batch."""
+    return conclusion not in ("failure", "success") and base in (built_on, tip)
+
+
+def orphaned(batch, base, candidates, age):
+    """A published batch with no run at all is dropped once it is old and no longer what would be published."""
+    members = batch["group"] + ([batch["probe"]] if batch["probe"] else [])
+    return age > GRACE_SECONDS and (base != batch["base"] or any(p not in candidates for p in members))
+
+
 def tick(github, mode, candidates, urgent):
     """Apply one observation; a missing run after publication reserves the lane too."""
     base, tip, batch = github.snapshot()
     rest = []
     certified = []
+    run = github.receipt(tip) if batch else None
+    if batch and not run and orphaned(batch, base, candidates, github.age(tip)):
+        batch = None
     if batch:
-        run = github.receipt(tip)
         if not run or run["status"] != "completed":
             return "waiting for the run of " + tip
         # A workflow GitHub refuses to start is broken by what was joined, like any red check.
         conclusion = "failure" if run["conclusion"] == "startup_failure" else run["conclusion"]
-        if conclusion not in ("failure", "success"):
+        if awaits_rerun(conclusion, base, batch["base"], tip):
             return f"{tip}: {conclusion}; rerun the integration workflow, no member blamed"
         group = batch["group"]
         probe = batch["probe"]
@@ -67,6 +80,8 @@ def tick(github, mode, candidates, urgent):
                         if not github.promote(base, tip):
                             return f"{tip} checked, not promoted: main moved, or its rules refused the update"
                         base = tip
+            elif conclusion == "failure":  # A member changed: keep narrowing down the others.
+                rest = split([p for p in group if p in candidates]) + batch["rest"]
 
     # A priority label goes first, including during bisection. Never skip unfinished halves.
     # In check-only mode the certified heads still have open PRs.
@@ -164,6 +179,9 @@ class GitHub:
         owner = self.repo.split("/", 1)[0]
         if self.api(f"pulls?state=open&head={owner}:integration&per_page=1"):
             raise CommandError("integration is the head of an open PR; leave it untouched")
+
+    def age(self, sha):
+        return head_age(self, sha)
 
     def snapshot(self):
         self.ensure_integration_unreserved()
