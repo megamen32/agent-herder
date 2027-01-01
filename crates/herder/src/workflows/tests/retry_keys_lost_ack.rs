@@ -623,3 +623,6 @@ async fn ask_recovers_unique_post_baseline_wire_prompt_without_resending() {
 
 #[path = "ask_uncertain_negative.rs"]
 mod ask_uncertain_negative;
+
+#[path = "late_worker_receipt.rs"]
+mod late_worker_receipt;
