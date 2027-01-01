@@ -143,9 +143,10 @@ Reloading the page read the on state back. Helper-only registration left the
 cabinet `current` and `previous` links untouched. No production timer or
 browser profile was used.
 
-The production `own-links-watch` invocation was not stopped. Its current
-process still has the old `/tmp` command line; the loaded unit points the
-next start at the durable location. The Rust HTTP boundary test is for GitHub
-Checks, not server-100. Live acceptance is still open: after the guarded
-rollout and registration, repeat the off/on read-back on the authorized
-machines page and record the next watcher PID and its durable command line.
+The follow-up operator report in #1969 recorded a reversible
+`own-links-watch` cutover to durable files, keeping the old files for rollback.
+That production receipt is historical; the current process was not checked
+or changed by this source-only reconciliation. Live acceptance remains
+separate: after the guarded rollout and registration, repeat the off/on
+read-back on the authorized machines page and record the watcher PID and
+its durable command line.
