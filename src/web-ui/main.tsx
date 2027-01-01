@@ -643,7 +643,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
       return;
     }
     void loadDetails(linkedLocalKey,true,linkedResolution?.kind==='pending');
-  }, [linkedLocalKey, loadDetails, selectionRevision]); useSessionReference(activeKey, selectionRevision, api, selectSession, setDetailsError);
+  }, [linkedLocalKey, loadDetails, selectionRevision, directory.scope]); useSessionReference(activeKey, selectionRevision, api, selectSession, setDetailsError);
   React.useEffect(() => {
     let sessionTimer = 0;
     let jobTimer = 0;
