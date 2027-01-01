@@ -112,7 +112,7 @@ fn owner_message_rank_and_override_require_real_new_owner_text() {
         NOW + TERM_MS,
         NOW - 10
     ));
-    let candidates_for = |rows| candidates(rows, &topics(live.clone()), NOW);
+    let candidates_for = |rows: &[SessionRow]| candidates(rows, &topics(live.clone()), NOW);
     assert_eq!(
         decide(&live, &candidates_for(&[a.clone(), b.clone()]), NOW),
         Decision::Keep

@@ -132,6 +132,7 @@ impl Owners {
 /// Starts waking through `deliver_message` of each session's owner.
 pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let owners = Arc::new(owners);
+    super::main_session_sweep::spawn(store.clone(), owners.clone());
     crate::lease_hold::spawn(store.clone(), owners.clone());
     crate::mailbox_said::spawn(store.clone(), owners.clone());
     let observed = owners.clone();

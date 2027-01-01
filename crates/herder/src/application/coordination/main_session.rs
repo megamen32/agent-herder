@@ -319,3 +319,50 @@ pub fn apply(
 #[cfg(test)]
 #[path = "main_session_tests.rs"]
 mod tests;
+
+/// Explicit opt-in; a missing or malformed setting cannot enable role effects.
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    on: bool,
+    off: Vec<String>,
+}
+impl Settings {
+    pub fn from_document(document: &Value) -> Self {
+        let section = &document["mail"]["main_session"];
+        if section["on"] != true {
+            return Self::default();
+        }
+        let off = match &section["off"] {
+            Value::Null => vec![],
+            Value::Array(values) => {
+                let Some(off) = values
+                    .iter()
+                    .map(|value| value.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Self::default();
+                };
+                off
+            }
+            _ => return Self::default(),
+        };
+        Self { on: true, off }
+    }
+    pub fn active(&self) -> bool {
+        self.on
+    }
+    pub fn enabled(&self, topic: &str) -> bool {
+        self.on && !self.off.iter().any(|name| name == topic)
+    }
+    /// Read the existing settings document every round; never write it.
+    pub fn load() -> Self {
+        let Some(path) = crate::workflows::autopilot::settings::document_path() else {
+            return Self::default();
+        };
+        crate::workflows::autopilot::settings::read_section(&path, "mail")
+            .ok()
+            .map_or_else(Self::default, |mail| {
+                Self::from_document(&serde_json::json!({"mail":mail}))
+            })
+    }
+}

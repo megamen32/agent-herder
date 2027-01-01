@@ -46,6 +46,15 @@ impl ScopedTaskServer {
         self.inner.same_application(&other.inner)
     }
 
+    /// Both scopes must come from the same authenticated principal. A node
+    /// credential, an unknown caller, or declared request metadata cannot
+    /// authorize cross-instance automatic role assignment.
+    pub fn same_principal_as(&self, other: &Self) -> bool {
+        use crate::auth::identity::Caller;
+        matches!((self.identity.caller(), other.identity.caller()),
+            (Caller::Principal(a), Caller::Principal(b)) if a.id == b.id && !a.id.0.is_empty())
+    }
+
     /// Creation keys live in the registry, not in the native chat transcript.
     pub fn first_answer_chat(&self, session: &str) -> rusqlite::Result<bool> {
         rusqlite::Connection::open_with_flags(&self.authority.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
