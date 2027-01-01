@@ -311,6 +311,38 @@ mod tests{
     }
 
     #[test]
+    fn crash_loop_failure_is_not_an_unavailable_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let guard = lock(root.path()).unwrap();
+        guard.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let row = json!({
+            "info":{"id":"fixture","status":"running",
+                "nativeLastTurn":{"turnId":"turn","status":"running"}},
+            "turn":"turn","process":null,"questionOwner":null,
+            "deadSince":now-SETTLE_MS-1000,"messages":[]
+        });
+        let reason = "FastAgent was interrupted and could not restart the worker";
+        // An unavailable helper launch is eligible for the restart diagnostic.
+        atomic(&root.path().join("session"), &row).unwrap();
+        let unavailable = reconcile_with(Some(reason), root.path(), &guard, None, None,
+            || Err(io::Error::from(io::ErrorKind::NotFound))).unwrap();
+        assert_eq!(unavailable["info"]["status"], "failed");
+        assert_eq!(unavailable["info"]["failure"], reason);
+        // An exhausted no-progress crash loop must keep the ordinary failure.
+        // No process may be launched, and the task must not be re-released.
+        let mut exhausted = row;
+        exhausted["resumedAt"] = json!(now-SETTLE_MS-2000);
+        exhausted["resumedFrames"] = json!(0);
+        exhausted["resumedDeaths"] = json!(AT_ONCE_LIMIT-1);
+        atomic(&root.path().join("session"), &exhausted).unwrap();
+        let failed = reconcile_with(Some(reason), root.path(), &guard, None, None,
+            || panic!("crash loop must not relaunch")).unwrap();
+        assert_eq!(failed["info"]["status"], "failed");
+        assert!(failed["info"]["failure"].is_null(), "{failed}");
+    }
+
+    #[test]
     fn owned_recovery_does_not_fallback_without_exact_fresh_authority(){
         let root=tempfile::tempdir().unwrap();
         let id=uuid().unwrap();let turn=uuid().unwrap();
