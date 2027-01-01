@@ -1,5 +1,6 @@
 use super::*;
 use super::run_query::RunListOptions;
+use crate::application::automation_jobs::{Listed, may_be_archived};
 
 impl WorkflowApplication {
     pub(super) fn list_runs(
@@ -41,6 +42,8 @@ impl WorkflowApplication {
                 if options.newest_by_creation { Newest::Created } else { Newest::Updated },
                 limit.unwrap_or(100).min(500) as usize,
                 |created, updated| options.includes(created, updated),
+                may_be_archived(state),
+                Listed { workflow, state },
                 wanted,
             )
             .map_err(|_| "workflow_store_unavailable")?;

@@ -41,13 +41,14 @@ def jobs_of_a_draft(text: str) -> list[str]:
     return [name for name, found in conditions.items() if not found or not any(part in found[1] for part in never)]
 
 
-def test_a_draft_takes_one_machine_until_it_is_ready():
+def test_a_draft_only_classifies_and_runs_the_fast_rust_lane():
     # 30.12: a PR that had never been compiled waited in a queue of over an hour and took places from the others.
     assert jobs_of_a_draft("on:\njobs:\n  a:\n    runs-on: x\n  b:\n    needs: a\n") == ["a"]
     texts = {path.name: path.read_text() for path in WORKFLOWS.glob("*.yml")}
     on_pr = {name: text for name, text in texts.items() if re.search(r"^  pull_request:\n    types:", text, re.M)}
     assert len(on_pr) == 5
-    assert {name: jobs_of_a_draft(text) for name, text in on_pr.items() if jobs_of_a_draft(text)} == {"fleet-session.yml": ["rust-fast"]}
-    # Its matrix has one part for a draft: compile and unit tests of the changed crates.
+    assert {name: jobs_of_a_draft(text) for name, text in on_pr.items() if jobs_of_a_draft(text)} == {"fleet-session.yml": ["scope"]}
+    # The fast lane depends on classification and uses one runner for a draft.
+    assert "needs: scope" in on_pr["fleet-session.yml"].split("  rust-fast:\n", 1)[1].split("    runs-on:", 1)[0]
     assert """&& '["draft"]' ||""" in on_pr["fleet-session.yml"]
     assert [name for name, text in on_pr.items() if "ready_for_review" not in text] == []
