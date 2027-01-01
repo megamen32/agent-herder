@@ -137,7 +137,7 @@ async fn pull_round(store: ChannelStore, items: Vec<Item>) -> io::Result<()> {
         .map(|repo| {
             let containers = &containers;
             async move {
-                revision::revision(&repo, containers, crate::VERSION)
+                revision::revision(&repo, containers)
                     .await
                     .map(|live| (repo, live))
             }

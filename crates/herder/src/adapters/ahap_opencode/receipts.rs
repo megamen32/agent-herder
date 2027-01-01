@@ -110,6 +110,26 @@ impl ReceiptReference {
         Ok(reference)
     }
 }
+/// Native completion-event key for a typed AHAP receipt (or an older raw id).
+pub(crate) fn completion_event_id(receipt: &str) -> Option<String> {
+    match ReceiptReference::decode(receipt).ok()? {
+        ReceiptReference::Message(id) | ReceiptReference::Turn(id) => Some(id),
+    }
+}
+
+#[test]
+fn completion_event_id_preserves_native_ids_including_a_literal_prefix() {
+    let literal = "ahap-receipt:v1:provider-native";
+    for (raw, expected) in [
+        ("raw-input".into(), Some("raw-input")),
+        (ReceiptReference::Message(literal.into()).encode(), Some(literal)),
+        (ReceiptReference::Turn("turn".into()).encode(), Some("turn")),
+        ("ahap-receipt:v1:malformed".into(), None),
+    ] {
+        assert_eq!(completion_event_id(&raw).as_deref(), expected);
+    }
+}
+
 /// Admission proof belongs to this exact invocation. Optional legacy fields may
 /// be absent for ordinary sends, never contradict the local target/key/harness.
 pub(super) fn turn_failure(error: AhapError, target: &SessionAddress, key: &RequestKey, harness: &str, recovery: Option<&RecoveryInput>) -> SubmitError {

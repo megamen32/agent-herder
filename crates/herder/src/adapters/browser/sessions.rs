@@ -23,6 +23,8 @@ mod activity;
 mod lifecycle;
 pub(super) use lifecycle::CloseProgress;
 mod messages;
+mod dot_export;
+pub(super) use dot_export::dot_room_id;
 mod send;
 mod tool_pages;
 mod text_blank;

@@ -354,3 +354,5 @@ mod chatgpt_chain_tests;
 pub(crate) use facts::{pull, pull_url};
 
 pub use bezbrowser::{InstanceSource, publish_running_source};
+#[cfg(unix)]
+pub(super) use bezbrowser::sources_from_process;

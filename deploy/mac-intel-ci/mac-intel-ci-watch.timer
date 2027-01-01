@@ -1,0 +1,9 @@
+[Unit]
+Description=Every two minutes: is our Intel Mac runner there for the Mac checks of agent-herder
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+
+[Install]
+WantedBy=timers.target

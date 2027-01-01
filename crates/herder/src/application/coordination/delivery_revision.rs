@@ -46,27 +46,23 @@ fn running_label(output: &str) -> Option<String> {
     sha(value).then(|| value.to_owned())
 }
 
+fn runtime_revision(manifest: &[u8]) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_slice(manifest).ok()?;
+    manifest["source_sha"].as_str().filter(|value| sha(value)).map(str::to_owned)
+}
+
 pub(super) async fn revision(
     repo: &str,
     containers: &BTreeMap<String, String>,
-    version: &str,
 ) -> Option<String> {
     if repo == "megamen32/agent-herder" {
         // Use the manifest next to the executable of this process, not the
         // mutable install selector or the last deployed receipt.
-        let executable = std::env::current_exe().ok();
-        let manifest = executable
-            .as_deref()
-            .and_then(|path| path.parent())
-            .map(|dir| dir.join("rust-runtime.json"));
-        if let Some(manifest) = manifest
-            && let Ok(bytes) = tokio::fs::read(manifest).await
-            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(source) = value["source_sha"].as_str().filter(|value| sha(value))
-        {
-            return Some(source.into());
-        }
-        return Some(version.into());
+        let executable = std::env::current_exe().ok()?;
+        let manifest = executable.parent()?.join("rust-runtime.json");
+        // Without the manifest this installation has no observed revision.
+        // The package version is not evidence of what source is running.
+        return runtime_revision(&tokio::fs::read(manifest).await.ok()?);
     }
     let name = containers.get(repo).map(String::as_str).or_else(|| {
         (repo == "megamen32/universal-userio").then_some("userio-airlock-standalone-move-userio-1")
@@ -98,6 +94,18 @@ pub(super) async fn revision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_version_does_not_identify_running_source() {
+        let live = "a".repeat(40);
+        assert_eq!(
+            runtime_revision(format!(r#"{{"source_sha":"{live}","version":1}}"#).as_bytes()),
+            Some(live)
+        );
+        for missing in [b"{}".as_slice(), br#"{"version":"0.1.0"}"#, br#"{"source_sha":"0.1.0"}"#, b""] {
+            assert_eq!(runtime_revision(missing), None);
+        }
+    }
     #[test]
     fn only_a_running_image_counts_and_comparison_is_in_the_same_repo() {
         let live = "a".repeat(40);

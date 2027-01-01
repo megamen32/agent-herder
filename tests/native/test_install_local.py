@@ -22,17 +22,12 @@ start_local = importlib.util.module_from_spec(_start_local_spec)
 _start_local_spec.loader.exec_module(start_local)
 
 
-@unittest.skipUnless(sys.platform=='linux' and os.uname().machine=='x86_64','Linux package')
-class LocalInstall(unittest.TestCase):
-    def test_install_start_health_and_preserve_profile(self):
-        # Put the disposable authority below the caller's real private HOME,
-        # since actual bootstrap correctly rejects /tmp ancestors.
-        with tempfile.TemporaryDirectory(prefix='herder-install-fixture-',dir=Path.home()) as tmp:
-            root=Path(tmp)
-            home=root/"install $literal 'quote'"; binary=root/'bin'; web=root/'web'; out=root/'out'
-            for folder in (binary,web,out):folder.mkdir()
-            (web/'index.html').write_text('fixture')
-            (binary/'ahap-owner-bootstrap').write_text("""#!/usr/bin/env python3
+def _fixture(root):
+    """Fake release channel below root: stub bootstrap, HTTP server, codex."""
+    home=root/"install $literal 'quote'"; binary=root/'bin'; web=root/'web'; out=root/'out'
+    for folder in (binary,web,out):folder.mkdir()
+    (web/'index.html').write_text('fixture')
+    (binary/'ahap-owner-bootstrap').write_text("""#!/usr/bin/env python3
 import json,pathlib,sys
 authority=pathlib.Path(sys.argv[1])/'authority';authority.mkdir()
 for name in ('state.db','gate'): (authority/name).write_text('retained fixture')
@@ -40,7 +35,7 @@ seed={'database':str(authority/'state.db'),'gate':str(authority/'gate'),'generat
 (authority/'seed.json').write_text(json.dumps(seed))
 print(json.dumps(seed))
 """)
-            (binary/'herder-http').write_text("""#!/usr/bin/env python3
+    (binary/'herder-http').write_text("""#!/usr/bin/env python3
 import http.server,json,os,pathlib,sys
 args=sys.argv; addr=args[args.index('--listen')+1]
 pathlib.Path(os.environ['AGENT_HERDER_MESHD_SERVICE_SOCKET']).write_text(json.dumps({key:os.environ.get(key) for key in ('CODEX_HOME','AGENT_HERDER_MESHD_SOCKET','AGENT_HERDER_MESHD_SERVICE_SOCKET','AGENT_HERDER_MESHD_ALLOWED_PEERS','AGENT_HERDER_MAIL_HOME')}))
@@ -53,9 +48,20 @@ server=http.server.HTTPServer(('127.0.0.1',int(addr.split(':')[1])),Handler)
 print('herder-http: listening on '+addr,flush=True)
 server.serve_forever()
 """)
-            fixture=root/'fixture-codex';fixture.write_text('#!/bin/sh\nexit 0\n');fixture.chmod(0o700)
-            release.pack(binary,web,'dev-fixture','a'*40,out)
-            target=root/'releases/download/dev';target.parent.mkdir(parents=True);target.symlink_to(out)
+    fixture=root/'fixture-codex';fixture.write_text('#!/bin/sh\nexit 0\n');fixture.chmod(0o700)
+    release.pack(binary,web,'dev-fixture','a'*40,out)
+    target=root/'releases/download/dev';target.parent.mkdir(parents=True);target.symlink_to(out)
+    return home,binary,web,target
+
+
+@unittest.skipUnless(sys.platform=='linux' and os.uname().machine=='x86_64','Linux package')
+class LocalInstall(unittest.TestCase):
+    def test_install_start_health_and_preserve_profile(self):
+        # Put the disposable authority below the caller's real private HOME,
+        # since actual bootstrap correctly rejects /tmp ancestors.
+        with tempfile.TemporaryDirectory(prefix='herder-install-fixture-',dir=Path.home()) as tmp:
+            root=Path(tmp)
+            home,binary,web,target=_fixture(root)
             sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close()
             receipt=root/'herder-env.json'
             env={**os.environ,'AGENT_HERDER_HOME':str(home),'AGENT_HERDER_RELEASES_URL':f'file://{root}/releases',
@@ -63,7 +69,7 @@ server.serve_forever()
                  'AGENT_HERDER_MESHD_SERVICE_SOCKET':str(receipt),
                  'AGENT_HERDER_MESHD_ALLOWED_PEERS':'a'*64,
                  'AGENT_HERDER_MAIL_HOME':'b'*64,
-                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(fixture)}
+                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(root/'fixture-codex')}
             cmd=['sh',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local']
             snapshots=[]
             for iteration in range(2):
@@ -124,6 +130,63 @@ server.serve_forever()
                 self.assertNotIn('Healthy local cabinet:',blocked.stdout)
                 self.assertEqual(other.getsockname()[1],port)
 
+    def test_install_start_survives_umask_0002(self):
+        # A fresh Ubuntu user runs with umask 0002 (user-private group). The
+        # installer used to leave every directory it creates group-writable
+        # (775), and start-local refused the whole trust chain, so the README
+        # command never reached a healthy cabinet without a manual chmod.
+        with tempfile.TemporaryDirectory(prefix='herder-install-umask-',dir=Path.home()) as tmp:
+            root=Path(tmp)
+            home,_,_,_=_fixture(root)
+            sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close()
+            env={**os.environ,'AGENT_HERDER_HOME':str(home),'AGENT_HERDER_RELEASES_URL':f'file://{root}/releases',
+                 'AGENT_HERDER_MESHD_SOCKET':'/tmp/mesh.sock',
+                 'AGENT_HERDER_MESHD_SERVICE_SOCKET':str(root/'herder-env.json'),
+                 'AGENT_HERDER_MESHD_ALLOWED_PEERS':'a'*64,
+                 'AGENT_HERDER_MAIL_HOME':'b'*64,
+                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(root/'fixture-codex')}
+            cmd=['sh','-c','umask 0002; exec "$0" "$@"',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local']
+            def start():
+                proc=subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+                lines=[];deadline=time.monotonic()+15
+                try:
+                    while time.monotonic()<deadline:
+                        if select.select([proc.stdout],[],[],.2)[0]:
+                            line=proc.stdout.readline()
+                            if not line:break
+                            lines.append(line)
+                            if 'Healthy local cabinet:' in line:break
+                        if proc.poll() is not None:break
+                finally:
+                    proc.terminate()
+                    try:proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:proc.kill();proc.communicate()
+                return ''.join(lines)
+            fresh=start()
+            self.assertIn('Healthy local cabinet:',fresh)
+            # Whatever the caller's umask, the installer leaves no group write.
+            self.assertEqual(os.stat(home).st_mode & 0o022,0)
+            self.assertEqual(os.stat(home/'releases').st_mode & 0o022,0)
+            # A home left 775 by an older install still starts: start-local
+            # tightens its own directories and says so. That covers the
+            # directories of the binaries it executes, not home alone.
+            release_dir=(home/'current').resolve()
+            chain=(home,home/'releases',release_dir)
+            for folder in chain:os.chmod(folder,0o775)
+            old=start()
+            self.assertIn('Healthy local cabinet:',old)
+            for folder in chain:
+                self.assertIn(f'Removed group write from {folder}.',old)
+                self.assertEqual(os.stat(folder).st_mode & 0o020,0)
+            # A world-writable chain directory is still refused, naming the
+            # exact fix (a foreign-owned one fails the same way with g-w).
+            for folder in (home/'releases',home):
+                os.chmod(folder,0o777)
+                refused=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=30)
+                self.assertNotEqual(refused.returncode,0)
+                self.assertNotIn('Healthy local cabinet:',refused.stdout+refused.stderr)
+                self.assertIn(f'chmod go-w {shlex.quote(str(folder))}',refused.stdout+refused.stderr)
+                os.chmod(folder,0o755)
 
     def test_harness_selection_is_independent_for_each_provider(self):
         fake = Path('/bin/true').resolve()
