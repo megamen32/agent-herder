@@ -386,7 +386,7 @@ test.each([
 });
 
 /** A route of one Dot, then a model; `looks` are what herder says of the item given to the Dot. */
-async function member(looks: any[], answers: any[] = [], over: Record<string, any> = {}, available = true, failMissReceipt = false) {
+async function member(looks: any[], answers: any[] = [], over: Record<string, any> = {}, available = true, run: "cron" | { takeMs?: number; lookMs?: number } = { lookMs: 1000 }, failMissReceipt = false) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("sleep", async (ms: number) => { time += ms; });
@@ -415,9 +415,18 @@ async function member(looks: any[], answers: any[] = [], over: Record<string, an
     asked.push({ prompt, route: options.route });
     return answers.shift();
   });
-  const result = await main({ lookMs: 1000 });
+  const result = await (run === "cron" ? main() : main(run));
   return { result, calls, asked };
 }
+
+test.each([
+  ["cron", 30 * minutes],
+  [{ takeMs: 10 * minutes }, 10 * minutes],
+] as const)("the member watch receives the intended take window: %s", async (run, takeMs) => {
+  const { calls } = await member([{ step: "done", note: "checked" }], [], {}, true, run);
+  const watch = calls.find(([tool, args]) => tool === "goal_list" && args.watch)[1].watch;
+  expect(watch.takeMs).toBe(takeMs);
+});
 
 test("a quiet Dot gets one reminder and the next look remembers it", async () => {
   const text = "Finish a.\nAnswer done or blocked with what stops you.";
@@ -453,7 +462,7 @@ const missed = { step: "miss", note: "pro100-dot did not take it within 10 minut
 
 test("a silent Dot gives the item back without counting an extra try before the model", async () => {
   const { result, calls, asked } = await member([missed],
-    [{ outcome: "done", result: "fixed" }]);
+    [{ outcome: "done", result: "fixed" }], memberOnly, true, { takeMs: 10 * minutes });
   expect(result).toEqual([{ id: "a", outcome: "done", dotActionExports: ["dot-actions-p-a-pro100-dot-1"] }]);
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
@@ -463,10 +472,22 @@ test("a silent Dot gives the item back without counting an extra try before the 
   expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", replyTo: 4, nonce: "dot-miss-4" }]]);
 });
 
+test("the default take window is 30 minutes and a miss does not count as a run", async () => {
+  const missAtDefault = { step: "miss", note: "pro100-dot did not take it within 30 minutes.", late: "went on" };
+  const { result, calls, asked } = await member([missAtDefault], [{ outcome: "done", result: "fixed" }]);
+  expect(result).toEqual([{ id: "a", outcome: "done", dotActionExports: ["dot-actions-p-a-pro100-dot-1"] }]);
+  expect(asked).toHaveLength(1);
+  expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
+  expect(asked[0].prompt).toContain("pro100-dot did not take it within 30 minutes.");
+  expect(calls.find(([tool, args]) => tool === "goal_set" && args.answer)?.[1].answer.again).toBe(0);
+  const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
+  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", replyTo: 4, nonce: "dot-miss-4" }]]);
+});
+
 test("a failed miss receipt does not strand the item with the Dot", async () => {
   const warn = vi.fn(async (_message: string) => {});
   vi.stubGlobal("log", warn);
-  const { result, calls, asked } = await member([missed], [], memberOnly, true, true);
+  const { result, calls, asked } = await member([missed], [], memberOnly, true, { takeMs: 10 * minutes }, true);
   expect(result[0].outcome).toBe("unsent");
   expect(asked).toEqual([]);
   const receipt = calls.findIndex(([tool, args]) => tool === "mailbox_post" && args.nonce === "dot-miss-4");
