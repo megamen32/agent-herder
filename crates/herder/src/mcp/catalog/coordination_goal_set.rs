@@ -68,4 +68,6 @@ pub(super) struct GoalSet {
     follow: Option<bool>,
     /// Worker's result from goal_list start; closes, escalates or returns the item.
     answer: Option<GoalAnswer>,
+    /// With `answer`: the item revision answered.
+    answer_revision: Option<String>,
 }

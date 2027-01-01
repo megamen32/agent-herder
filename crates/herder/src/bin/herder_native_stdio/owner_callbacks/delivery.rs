@@ -127,46 +127,34 @@ pub(super) fn callback_retry_admission(
     }
 }
 
-pub(super) fn deliver_pending(bindings: &[std::sync::Arc<BoundOwner>], runtime: &tokio::runtime::Handle) -> usize {
-    let mut authorities = HashSet::new();
-    let mut sent = 0usize;
-    for owner in bindings
-        .iter()
-        .filter(|b| b.adapter_available)
-        .filter(|b| authorities.insert(&b.policy.db))
-    {
-        let Ok(authority) = ScopedAuthority::new(
-            owner.policy.db.clone(),
-            owner.policy.gate.clone(),
-            owner.policy.generation.clone(),
-        ) else {
-            continue;
-        };
-        sent += completion::deliver_due_if(
-            &authority,
-            now,
-            |item, connection| {
-                use CallbackRetryAdmission::{Allow, Deny, ReadHolds};
-                let kind = item.payload["kind"].as_str();
-                match callback_retry_admission(kind, None) {
-                    Allow => true,
-                    Deny => false,
-                    ReadHolds => {
-                        let scope = format!("session:{}", item.parent.0);
-                        let hold_clear: Result<bool, ()> = connection
-                            .query_row(
-                                "SELECT NOT (EXISTS(SELECT 1 FROM humanstop_holds WHERE released_at IS NULL AND scope_ref IN ('global', ?1)) OR EXISTS(SELECT 1 FROM holds WHERE released_at IS NULL AND session_ref IN ('global', ?2)))",
-                                rusqlite::params![scope, item.parent.0],
-                                |row| row.get(0),
-                            )
-                            .map_err(|_| ());
-                        callback_retry_admission(kind, Some(hold_clear)) == Allow
-                    }
+pub(super) fn deliver_pending(
+    authority: &ScopedAuthority,
+    bindings: &[std::sync::Arc<BoundOwner>],
+    runtime: &tokio::runtime::Handle,
+) {
+    completion::deliver_due_if(
+        authority,
+        now,
+        |item, connection| {
+            use CallbackRetryAdmission::{Allow, Deny, ReadHolds};
+            let kind = item.payload["kind"].as_str();
+            match callback_retry_admission(kind, None) {
+                Allow => true,
+                Deny => false,
+                ReadHolds => {
+                    let scope = format!("session:{}", item.parent.0);
+                    let hold_clear: Result<bool, ()> = connection
+                        .query_row(
+                            "SELECT NOT (EXISTS(SELECT 1 FROM humanstop_holds WHERE released_at IS NULL AND scope_ref IN ('global', ?1)) OR EXISTS(SELECT 1 FROM holds WHERE released_at IS NULL AND session_ref IN ('global', ?2)))",
+                            rusqlite::params![scope, item.parent.0],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| ());
+                    callback_retry_admission(kind, Some(hold_clear)) == Allow
                 }
-            },
-            |item| send_callback(bindings, item, runtime),
-            |line| herder::application::log_queue::line(format!("{line}")),
-        );
-    }
-    sent
+            }
+        },
+        |item| send_callback(bindings, item, runtime),
+        |line| herder::application::log_queue::line(format!("{line}")),
+    );
 }

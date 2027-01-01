@@ -78,7 +78,15 @@ async fn all_can_wait(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer
     let member = due.wake.member.as_str();
     let Some(Ok(channel)) = store.topic_path(&due.topic).map(|path| store.read(&path)) else { return false };
     let started = std::time::Instant::now();
-    let (judges, limit) = (letter_judge::judges(&first.models), Duration::from_secs(first.timeout_seconds));
+    let config = first_answer::judge().unwrap_or_else(|| first_answer::Judge {
+        enabled: true,
+        models: first.models.clone(),
+        timeout_seconds: first.timeout_seconds,
+        hold_seconds: 6 * 3600,
+    });
+    if !config.enabled { return false; }
+    let judges = letter_judge::judges(&config.models);
+    let limit = Duration::from_secs(config.timeout_seconds);
     for letter in letters {
         let text = letter_judge::prompt(&channel, member, letter);
         let left = letter_judge::PATIENCE.saturating_sub(started.elapsed());

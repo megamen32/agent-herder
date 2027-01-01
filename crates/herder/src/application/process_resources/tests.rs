@@ -54,7 +54,9 @@ impl Fixture {
         .unwrap();
     }
     fn app(&self) -> ProcessResourceApplication {
-        ProcessResourceApplication::new(self.config.clone()).unwrap()
+        let mut app = ProcessResourceApplication::new(self.config.clone()).unwrap();
+        app.build_book = self.root.join("book.json");
+        app
     }
     async fn call(&self, who: &str, resource: Resource) -> CallToolResult {
         self.app()
@@ -598,4 +600,39 @@ async fn an_unreadable_lease_directory_is_not_shown_as_free_resources() {
     let answer = f.app().overview(&file, 1);
     assert_eq!(answer["resources"][0]["resource_ref"], "build-slot");
     assert!(answer["warnings"][0].as_str().unwrap().starts_with("who holds what: unreadable"), "{answer}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn resource_status_includes_running_and_waiting_builds_from_the_book() {
+    let f = Fixture::new();
+    f.initialize();
+    f.register().await;
+    let pid = std::process::id();
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    // Same on-disk value as build_lease.py's born(pid).
+    let born = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap();
+    let book = json!({
+        "running": [
+            {"pid": pid, "born": born, "host": "server-100", "place": 1, "what": "cargo test", "since": 100, "started": 105, "gb": 8, "used": 3.5, "cores": 4, "used_cores": 2},
+            {"pid": pid, "born": "wrong-start", "host": "server-100", "place": 2, "what": "dead"}
+        ],
+        "waiting": [{"pid": pid, "born": born, "host": "server-100", "place": 1, "what": "cargo check", "since": 110, "gb": 4, "cores": 2}],
+        "learned": {"cargo check": [{"gb": 3, "cores": 2}]}
+    }).to_string();
+    let path = f.root.join("book.json");
+    fs::write(&path, &book).unwrap();
+    let answer = value(f.call("alice", Resource::Status { resource_ref: None }).await);
+    let rows = answer["resources"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{answer}");
+    assert_eq!(rows[0]["resource_ref"], "build-slot");
+    assert_eq!(rows[1]["status"], "running");
+    assert_eq!(rows[1]["since"], 105);
+    assert_eq!(rows[1]["memory"], json!({"expected_gb": 8, "taken_gb": 3.5}));
+    assert_eq!(rows[1]["cores"], json!({"expected": 4, "taken": 2.0}));
+    assert_eq!(rows[2]["status"], "waiting");
+    assert_eq!(rows[2]["resource_ref"], format!("build:server-100/waiting-{pid}"));
+    assert_eq!(rows[2]["since"], 110);
+    assert_eq!(rows[2]["waiting"], format!("build-server-100-{pid}"));
+    assert_eq!(fs::read_to_string(path).unwrap(), book);
 }
