@@ -5,7 +5,7 @@ use super::{
 };
 use jsonc_parser::{ast::Value as Ast, parse_to_ast};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SkillPermissions(Vec<(String, bool)>);
 
 impl SkillPermissions {

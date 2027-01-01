@@ -24,9 +24,10 @@ impl Refused {
     }
 }
 
-/// Pure: the chat a plain read names; `None` for a read this must not shortcut (a recovery of an input needs the real path).
+/// Pure: the chat a plain read names. Both recovery and confirmation of an
+/// exact input must consult their own source, not a past plain read refusal.
 pub(super) fn chat_of(params: &Value) -> Option<&str> {
-    if params.get("recoverInputId").is_some() { return None; }
+    if params.get("recoverInputId").is_some() || params.get("confirmMessageId").is_some() { return None; }
     ["sessionId", "id", "session"].iter().find_map(|key| params[*key].as_str())
 }
 
@@ -74,6 +75,7 @@ mod tests {
     fn only_a_plain_read_is_shortcut() {
         assert_eq!(chat_of(&json!({"id": "chatgpt::abc"})), Some("chatgpt::abc"));
         assert_eq!(chat_of(&json!({"id": "x", "recoverInputId": "k"})), None);
+        assert_eq!(chat_of(&json!({"id": "x", "confirmMessageId": "m"})), None);
         assert_eq!(chat_of(&json!({})), None);
     }
 }

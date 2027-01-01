@@ -86,9 +86,10 @@ pub(super) struct GoalSet {
     /// false ends that. No item yet: pass a clear id, text (what will be true),
     /// and in assignee whoever is doing it; that one is told how to tell you.
     follow: Option<bool>,
-    /// Shared item started from `goal_list {start}`: what the worker answered.
-    /// herder closes it, gives it to stronger models or returns it to its author.
+    /// The worker's answer to a `goal_list {start}` item: herder closes, escalates or returns it.
     answer: Option<GoalAnswer>,
+    /// With `answer`: the item revision answered.
+    answer_revision: Option<String>,
     /// Internal hand-out recovery: exact observed active claim revision.
     /// A mismatch refuses the ordinary state-open mutation.
     recover_revision: Option<String>,

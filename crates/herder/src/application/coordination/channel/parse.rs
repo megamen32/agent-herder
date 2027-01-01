@@ -201,11 +201,10 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             question.closed = answer.close;
         }
         Entry::Goal(line) => {
-            let from = line.from.clone();
-            let Some(goal) = personal::legacy(channel.goals.get(&from), line) else {
+            let Some((key, goal)) = personal::by_hand(&channel.goals, line) else {
                 return false;
             };
-            record_goal(channel, from, goal);
+            record_goal(channel, key, goal);
         }
         Entry::PersonalGoal(line) => {
             let key = personal::key(&line.id);

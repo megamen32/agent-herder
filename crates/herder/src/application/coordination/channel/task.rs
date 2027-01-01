@@ -126,6 +126,10 @@ pub struct Task {
     pub area: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// A mailed hand-out is reserved even before its recipient confirms it.
+    /// Rebuilt from the transfer lines, not from the recipient's name.
+    #[serde(skip)]
+    pub(crate) member_reservation: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_owner: bool,
     /// What the owner is asked.
@@ -279,15 +283,28 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
             goal
         }
     };
-    let holder = current.and_then(|task| task.assignee.clone());
+    let holder = current.and_then(|task| task.assignee.as_deref());
     let assignee = match (&line.assignee, asked) {
-        (Some(_), _) => given(&line.assignee).map(Into::into),
-        (None, Some(GoalState::Active)) => Some(from),
+        (Some(_), _) => given(&line.assignee),
+        (None, Some(GoalState::Active)) => Some(from.as_str()),
         // Who puts work off knows it best and is asked first when it is due.
-        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from),
-        (None, Some(_)) => holder.or(Some(from)),
+        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from.as_str()),
+        (None, Some(_)) => holder.or(Some(from.as_str())),
         (None, None) => holder,
     };
+    // The hand-out transfers an active hands item with an open, explicit
+    // self-assignment in the recipient's name (so no automatic letter fires).
+    let member_reservation = assignee.is_some_and(|to| {
+        current.is_some_and(|task| {
+            (task.assignee.as_deref() == Some(to) && task.member_reservation)
+                || (asked == Some(GoalState::Open)
+                    && line.assignee.is_some()
+                    && to == from.as_str()
+                    && task.goal.state == GoalState::Active
+                    && task.assignee.as_deref().is_some_and(super::super::hand_out::is_hands)
+                    && !super::super::hand_out::is_hands(to))
+        })
+    });
     let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
     let kept = |new: &Option<String>, old: Option<String>| match new {
         Some(_) => given(new).map(Into::into),
@@ -314,7 +331,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         level: kept(&line.level, current.and_then(|task| task.level.clone())),
         lead: kept(&line.lead, current.and_then(|task| task.lead.clone())),
         measure: super::measure::next_measure(current, line.measure),
-        assignee,
+        assignee: assignee.map(Into::into),
+        member_reservation,
         tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
@@ -369,9 +387,10 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
     // it was taken back from neither closes nor changes it.
     let says = line.goal.state.is_some() || line.goal.note.is_some();
     let hands = |holder: &str| super::super::hand_out::is_hands(holder) && says && line.assignee.is_none();
+    let reserved = task.member_reservation && says && line.assignee.is_none();
     task.assignee
         .as_deref()
-        .filter(|holder| working && (taking || hands(holder)) && *holder != line.goal.from)
+        .filter(|holder| (reserved || (working && (taking || hands(holder)))) && *holder != line.goal.from)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -427,14 +446,15 @@ fn letter(topic: &str, task: &Task, to: &str) -> String {
     )
 }
 
-/// Asks whoever filed the item to check that it is really done.
+/// Tells whoever filed the item that it closed: id, the result with the PR,
+/// and the one way back. It assigns no checking task.
 fn check_letter(topic: &str, task: &Task, by: &str) -> String {
     let said = |name: &str, text: &Option<String>| {
         let text = text.as_ref().map(|text| start_of(text));
         text.map_or(String::new(), |text| format!("\n{name}: {text}"))
     };
     format!(
-        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nThis is a claim: check it yourself. When it holds, nothing is needed. When it does not: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
+        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nThis is a claim: check it yourself. When the result does not hold: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
         id = task.id,
         text = start_of(&task.goal.text),
         proof = said("Proof given", &task.goal.note),

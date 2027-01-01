@@ -75,7 +75,7 @@ impl Checkout {
     }
 }
 
-pub(super) fn project(cwd: &Path) -> Option<String> {
+pub(crate) fn project(cwd: &Path) -> Option<String> {
     Checkout::resolve(cwd).ok().map(|checkout| checkout.project)
 }
 

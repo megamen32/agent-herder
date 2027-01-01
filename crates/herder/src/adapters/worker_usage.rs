@@ -3,15 +3,17 @@ pub(crate) mod codex;
 pub mod jobs;
 mod routes;
 use super::quota_providers::model_plan;
+use crate::application::read_cache::{self, Memo, sqlite_files};
 use crate::application::router_quota::{backend_id, path};
-pub(crate) use routes::{Routes, tier};
+pub(crate) use routes::{Routes, catalog_provider, tier};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 pub(crate) type Tokens = [f64; 4];
@@ -205,6 +207,7 @@ pub(crate) fn usage(root: &Path, provider: &str, resets: &[i64]) -> Vec<Usage> {
     all
 }
 
+#[derive(Clone, PartialEq)]
 struct ConnectionPlan {
     provider: String,
     id: String,
@@ -212,26 +215,39 @@ struct ConnectionPlan {
     fallback: Option<String>,
 }
 
+fn connections_memo() -> &'static Memo<Vec<ConnectionPlan>> {
+    static MEMO: OnceLock<Memo<Vec<ConnectionPlan>>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("omniroute connections"))
+}
+
 fn connections() -> Option<Vec<ConnectionPlan>> {
-    let db = Connection::open_with_flags(
-        path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")?,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
-    let mut stmt=db.prepare("SELECT provider,id,coalesce(nullif(access_token,''),api_key,''),
-        CASE WHEN json_valid(provider_specific_data) THEN json_extract(provider_specific_data,'$.workspacePlanType') END
-        FROM provider_connections WHERE is_active=1 AND provider IN ('codex','glm','minimax','claude') LIMIT 64").ok()?;
-    stmt.query_map([], |r| {
-        Ok(ConnectionPlan {
-            provider: r.get(0)?,
-            id: r.get(1)?,
-            key_id: backend_id("key", &r.get::<_, String>(2)?),
-            fallback: r.get(3)?,
-        })
-    })
-    .ok()?
-    .collect::<Result<Vec<_>, _>>()
-    .ok()
+    let file = path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")?;
+    connections_memo()
+        .get(
+            "connections",
+            &sqlite_files(&file),
+            read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400),
+            Instant::now(),
+            || {
+                let db = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|_| ())?;
+                let mut stmt=db.prepare("SELECT provider,id,coalesce(nullif(access_token,''),api_key,''),
+                    CASE WHEN json_valid(provider_specific_data) THEN json_extract(provider_specific_data,'$.workspacePlanType') END
+                    FROM provider_connections WHERE is_active=1 AND provider IN ('codex','glm','minimax','claude') LIMIT 64").map_err(|_| ())?;
+                stmt.query_map([], |r| {
+                    Ok(ConnectionPlan {
+                        provider: r.get(0)?,
+                        id: r.get(1)?,
+                        key_id: backend_id("key", &r.get::<_, String>(2)?),
+                        fallback: r.get(3)?,
+                    })
+                })
+                .map_err(|_| ())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ())
+            },
+        )
+        .ok()
 }
 
 fn router_client() -> Option<(reqwest::Client, u16, String)> {
