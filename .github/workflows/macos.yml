@@ -58,8 +58,9 @@ jobs:
         include: ${{ fromJSON(needs.select.outputs.targets) }}
     # The M1 only takes native arm64. Rosetta is available, but cross-build plus
     # translated tests do not satisfy the existing native packaging contract.
-    # GitHub keeps Intel when no native Intel Mac is available, all fork PRs,
-    # archive builds and non-PR runs. Neither leg gates the Linux rollout.
+    # GitHub keeps launchd process supervision, Intel when no native Intel Mac
+    # is available, all fork PRs, archive builds and non-PR runs.
+    # Neither leg gates the Linux rollout.
     uses: ./.github/workflows/macos-leg.yml
     with:
       os: ${{ matrix.os }}

@@ -31,7 +31,9 @@ jobs:
       !inputs.macos_archive &&
       ((inputs.macos_target == 'aarch64-apple-darwin' && vars.MAC_ARM64_SSH_RUNNER == '1') ||
        (inputs.macos_target == 'x86_64-apple-darwin' && vars.MAC_X64_SSH_RUNNER == '1'))
-    name: Mac request ${{ inputs.macos_target }} ${{ github.event.pull_request.number }} ${{ github.sha }} ${{ inputs.native_herder }} ${{ inputs.native_watch }}
+    # Keep launchd bootstrap tests out of the personal Mac's build sandbox.
+    # The first boolean in the broker's existing request format is native_herder.
+    name: Mac request ${{ inputs.macos_target }} ${{ github.event.pull_request.number }} ${{ github.sha }} false ${{ inputs.native_watch }}
     runs-on: ubuntu-latest
     timeout-minutes: 130
     outputs:
@@ -80,3 +82,23 @@ jobs:
       macos_archive: ${{ inputs.macos_archive }}
       native_herder: ${{ inputs.native_herder }}
       native_watch: ${{ inputs.native_watch }}
+
+  hosted-supervision:
+    needs: request
+    # The hosted fallback above already runs this suite if a Mac did not take the check.
+    if: ${{ needs.request.result == 'success' && needs.request.outputs.handled == 'true' && inputs.native_herder }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: ${{ inputs.macos_target == 'x86_64-apple-darwin' && 120 || 60 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify launchd process supervision
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          TARGET: ${{ inputs.macos_target }}
+          PROFILE: dev
+          NATIVE_HERDER: 'true'
+          NATIVE_WATCH: 'false'
+        run: bash scripts/macos-native-check.sh test

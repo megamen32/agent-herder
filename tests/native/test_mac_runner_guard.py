@@ -91,6 +91,10 @@ bash() { echo "$2"; [ "$2" != "$failing_phase" ]; }
         self.assertIn("head.repo.id == github.event.repository.id", workflow)
         self.assertNotIn("self-hosted", workflow)
         self.assertIn("needs.request.outputs.handled != 'true'", workflow)
+        self.assertIn("${{ github.sha }} false ${{ inputs.native_watch }}", workflow)
+        self.assertIn("needs.request.result == 'success' && "
+                      "needs.request.outputs.handled == 'true' && inputs.native_herder", workflow)
+        self.assertIn("NATIVE_HERDER: 'true'", workflow)
         for variable in watch.TARGETS.values():
             self.assertIn(f"vars.{variable}", workflow)
         routing = (ROOT / ".github/workflows/routing.yml").read_text()

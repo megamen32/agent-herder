@@ -6,7 +6,8 @@ scripts with an `x64` setting. The 8 GB Mac Mini is not a build worker.
 
 | Check | Where it runs |
 | --- | --- |
-| Ordinary same-repository arm64 PR | M1 if free and reachable, otherwise GitHub `macos-15` |
+| Ordinary same-repository arm64 PR | Native package check and load-watch tests (when selected): M1 if free and reachable, otherwise GitHub `macos-15` |
+| Herder process supervision (`launchd` bootstrap) | GitHub, including when a personal Mac handles the rest of the leg |
 | Ordinary same-repository x86_64 PR | GitHub `macos-15-intel` until a native Intel Mac is configured |
 | Fork, archive (`full-ci` when it builds an archive), push, release, schedule, manual workflow | GitHub |
 
@@ -37,8 +38,14 @@ existing Xcode CLI tools, Node 22 and the pinned Rust installation. No sudo,
 GUI, sleep assertion, VPN or network setting change. The 12 GiB work image
 requires at least 32 GiB free before starting; the worker drops the image
 after completion or before the next start. If the image fills, it falls back.
-The worker runs the native package check and selected native tests using the
-same script as GitHub; the existing portable Linux CI remains separate.
+The worker runs the native package check and selected load-watch tests using
+the same script as GitHub; the existing portable Linux CI remains separate.
+The process-supervision suite bootstraps jobs through the user's launchd.
+On the M1, launchd refused admission in
+[run 53051603523](https://github.com/megamen32/agent-herder/actions/runs/53051603523).
+Rather than change the laptop's launchd environment or start jobs outside the
+build sandbox, keep that suite on GitHub against the same merge SHA. If the
+Mac is unavailable, the ordinary hosted job runs the entire leg.
 
 ## Install / disable
 
@@ -79,7 +86,9 @@ does not rerun it on GitHub.
 1. Use a real same-repository PR affecting macOS without an archive request.
    Record the exact SHA, Mac name, public run URL and elapsed time from
    `journalctl --user -u mac-ci-watch.service`. Compare against queue and
-   execution time separately for a similar GitHub run. Baseline:
+   execution time separately for a similar GitHub run. When supervision is
+   selected, record its hosted time separately and also record the elapsed
+   time for the complete arm64 leg. Full hosted baseline:
    [run 52909303016](https://github.com/megamen32/agent-herder/actions/runs/52909303016),
    51m49s arm64 execution.
 2. Pause the idle M1 and check that the next eligible PR runs on `macos-15`.
