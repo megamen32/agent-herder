@@ -10,13 +10,14 @@ on:
       - 'crates/herder/src/application/scoped_stop/mcp_stop/**'
       - 'crates/herder/src/bin/herder_native_stdio/owner_native_opencode/**'
       - 'tests/native/opencode_stopped_session_probe.py'
+      - 'tests/native/test_opencode_stopped_session_workflow.py'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: opencode-stopped-session-\${{ github.event.pull_request.number || github.ref }}
+  group: opencode-stopped-session-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -27,7 +28,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_TARGET_DIR: \${{ github.workspace }}/target-rust-core
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,6 +52,8 @@ jobs:
           fi
           npm install --prefix "$RUNNER_TEMP/stopped-session-cli" --ignore-scripts --no-save --no-audit --no-fund \
             '@opencode/cli-linux-x64@2.6.7'
+      - name: Verify the boundary probe runner path
+        run: python3 -B -m unittest discover -s tests/native -p test_opencode_stopped_session_workflow.py
       - name: Build herder-http
         run: cargo build --locked --manifest-path crates/herder-http/Cargo.toml --bin herder-http
       - name: Check four isolated sessions against a fake model
