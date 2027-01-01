@@ -469,3 +469,47 @@ test('an uncertain cancellation replay is reserved once per head before the prov
   expect(saved.get("reruns")).toEqual({ "megamen32/App#9@abc": time });
   expect(sets).toEqual([]);
 });
+
+test.each(["merge", "check"])("ready own PRs use only the standing lane (%s), even while it has no reservation", async mode => {
+  const absent = { ...recoveryDraft, draft: false, checks: [] };
+  const cancelled = { ...recoveryDraft, draft: false, number: 10, head: "cancelled-head" };
+  const { calls, sets, saved } = world([absent, cancelled], { mode, pins: [] });
+  await main();
+  await main();
+  const admitted = JSON.stringify([[[9, "abc"], [10, "cancelled-head"]], []]);
+  expect(calls).toEqual([
+    ["standing-integration.py", recoveryDraft.repo, admitted],
+    ["standing-integration.py", recoveryDraft.repo, admitted],
+  ]);
+  expect(saved.get("reruns")).toEqual({});
+  expect(sets).toEqual([]);
+});
+
+test.each(["merge", "check"])("a ready PR outside standing lane's base still recovers (%s)", async mode => {
+  const stacked = { ...recoveryDraft, draft: false, base: "parent-branch" };
+  const { calls } = world([stacked], { mode });
+  await main();
+  expect(calls).toEqual([["gh workflow run", stacked.repo, "9", "abc"]]);
+});
+
+test("ready own PRs still recover when the standing lane is disabled", async () => {
+  const cancelled = { ...recoveryDraft, draft: false };
+  const { calls } = world([cancelled], { mode: "off" });
+  await main();
+  expect(calls).toEqual([["gh workflow run", cancelled.repo, "9", "abc"]]);
+});
+
+test.each(["merge", "check"])("other repositories do not replay cancelled ready PRs beside standing CI (%s)", async mode => {
+  const cancelled = { ...pull, checks: [{ ...red, state: "CANCELLED" }] };
+  const { calls } = world([cancelled], { mode });
+  await main();
+  expect(calls).toEqual([["standing-integration.py", cancelled.repo, JSON.stringify([[[9, "abc"]], []])]]);
+});
+
+test.each(["merge", "check"])("checkRecovery uses the same standing eligibility (%s)", mode => {
+  const ready = { ...recoveryDraft, draft: false };
+  for (const pr of [ready, { ...ready, checks: [] }])
+    expect(checkRecovery(pr, [pr], [], [], {}, time, mode)).toBe("leave");
+  for (const pr of [recoveryDraft, { ...ready, labels: ["hold"] }, { ...ready, base: "parent-branch" }])
+    expect(checkRecovery(pr, [pr], [], [], {}, time, mode)).toBe("short");
+});
