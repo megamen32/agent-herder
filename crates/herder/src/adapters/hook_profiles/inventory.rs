@@ -208,6 +208,7 @@ fn read_document(path: &Path) -> Document {
 /// Only the protected owner profile supplies these paths, never the browser.
 pub struct ClaudeProfile {
     executable: PathBuf,
+    path: String,
     home: PathBuf,
     config: PathBuf,
     cwd: PathBuf,
@@ -218,6 +219,10 @@ impl ClaudeProfile {
         let path = |key| env.get(key).filter(|s| !s.is_empty()).map(PathBuf::from);
         Self {
             executable: path("CLAUDE_BIN").unwrap_or_else(|| PathBuf::from("claude")),
+            path: env
+                .get("PATH")
+                .cloned()
+                .unwrap_or_else(|| "/usr/bin:/bin".into()),
             home: home.to_owned(),
             config: path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
             cwd: path("CLAUDE_CWD").unwrap_or_else(|| cwd.to_owned()),
@@ -228,7 +233,7 @@ impl ClaudeProfile {
         let mut command = Command::new(&self.executable);
         command
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", &self.path)
             .env("HOME", &self.home)
             .env("CLAUDE_CONFIG_DIR", &self.config)
             .current_dir(&self.cwd);
@@ -324,6 +329,7 @@ mod tests {
         let cwd = Path::new("/project");
         let defaults = ClaudeProfile::from_settings(home, cwd, &BTreeMap::new());
         assert_eq!(defaults.config, home.join(".claude"));
+        assert_eq!(defaults.path, "/usr/bin:/bin");
         assert_eq!(defaults.cwd, cwd);
         let configured = ClaudeProfile::from_settings(
             home,
