@@ -1,5 +1,34 @@
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 
+#[path = "delivery_k3s.rs"]
+mod k3s;
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum Target {
+    Docker(String),
+    K3s(k3s::Target),
+}
+
+pub(super) type Targets = BTreeMap<String, Target>;
+
+pub(super) fn parse_targets(raw: &str) -> Targets {
+    serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(repo, value)| serde_json::from_value(value).ok().map(|target| (repo, target)))
+        .collect()
+}
+
+fn target<'a>(repo: &str, targets: &'a Targets) -> Option<&'a Target> {
+    let target = targets.get(repo)?;
+    // A legacy Docker instance is not the designated UserIO production role.
+    if repo == "megamen32/universal-userio" && !matches!(target, Target::K3s(_)) {
+        return None;
+    }
+    Some(target)
+}
+
 pub(super) fn sha(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -53,7 +82,7 @@ fn runtime_revision(manifest: &[u8]) -> Option<String> {
 
 pub(super) async fn revision(
     repo: &str,
-    containers: &BTreeMap<String, String>,
+    containers: &Targets,
 ) -> Option<String> {
     if repo == "megamen32/agent-herder" {
         // Use the manifest next to the executable of this process, not the
@@ -64,9 +93,10 @@ pub(super) async fn revision(
         // The package version is not evidence of what source is running.
         return runtime_revision(&tokio::fs::read(manifest).await.ok()?);
     }
-    let name = containers.get(repo).map(String::as_str).or_else(|| {
-        (repo == "megamen32/universal-userio").then_some("userio-airlock-standalone-move-userio-1")
-    })?;
+    let name = match target(repo, containers)? {
+        Target::K3s(target) => return k3s::revision(target, repo).await,
+        Target::Docker(name) => name,
+    };
     let output = tokio::process::Command::new("docker")
         .args([
             "inspect",
@@ -106,6 +136,23 @@ mod tests {
             assert_eq!(runtime_revision(missing), None);
         }
     }
+    #[test]
+    fn userio_never_uses_a_matching_legacy_docker_replica_as_its_live_role() {
+        let userio = "megamen32/universal-userio";
+        let targets: Targets = serde_json::from_value(serde_json::json!({
+            (userio): "legacy-userio",
+            "o/r": "ordinary-docker"
+        })).unwrap();
+        assert!(target(userio, &targets).is_none());
+        assert!(target(userio, &Targets::new()).is_none());
+        assert!(matches!(target("o/r", &targets), Some(Target::Docker(_))));
+        let malformed = parse_targets(r#"{"megamen32/universal-userio":{"kind":"k3s"},"o/r":"ordinary-docker"}"#);
+        assert!(target(userio, &malformed).is_none());
+        assert!(matches!(target("o/r", &malformed), Some(Target::Docker(_))));
+        let explicit = parse_targets(r#"{"megamen32/universal-userio":{"kind":"k3s","namespace":"synthetic","deployment":"worker","container":"app","receipt":"/synthetic/receipt.json"}}"#);
+        assert!(matches!(target(userio, &explicit), Some(Target::K3s(_))));
+    }
+
     #[test]
     fn only_a_running_image_counts_and_comparison_is_in_the_same_repo() {
         let live = "a".repeat(40);

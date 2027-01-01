@@ -230,6 +230,10 @@ pub(crate) fn resolved(task: &Task, review: Review) -> (TaskLine, Option<TaskLin
     let mut note = format!("{status}\n{}", task.goal.note.as_deref().unwrap_or(""));
     note.truncate(note.floor_char_boundary(super::model::MAX_TEXT_BYTES));
     let after = child.as_ref().map(|child| vec![child.id.clone()]);
+    // The real-path check and request coverage are separate. An owner item
+    // without a usable comparison remains blocked for a person to resolve;
+    // Unavailable is not pending and does not repeat the free-model turn.
+    let unavailable_owner = task.gain == Some(Gain::Owner) && matches!(&review, Review::Unavailable);
     (
         TaskLine {
             id: task.id.clone(),
@@ -241,6 +245,8 @@ pub(crate) fn resolved(task: &Task, review: Review) -> (TaskLine, Option<TaskLin
                 via: Some("delivery-review".into()),
                 state: Some(if child.is_some() {
                     GoalState::Open
+                } else if unavailable_owner {
+                    GoalState::Blocked
                 } else {
                     GoalState::Done
                 }),
@@ -277,6 +283,14 @@ mod tests {
             read(r#"{"covered":"","missing":""}"#),
             Review::Unavailable
         ));
+        let (unavailable, child) = resolved(task, Review::Unavailable);
+        assert_eq!(unavailable.goal.state, Some(GoalState::Blocked));
+        assert!(child.is_none());
+        let blocked = super::super::task::next_task(Some(task), unavailable).unwrap();
+        assert!(!pending(&blocked), "an unavailable review is not retried automatically");
+        let mut ordinary = task.clone();
+        ordinary.gain = Some(Gain::Upkeep);
+        assert_eq!(resolved(&ordinary, Review::Unavailable).0.goal.state, Some(GoalState::Done));
         assert!(!proved(task, None, "Tests passed"));
         assert!(proved(
             task,

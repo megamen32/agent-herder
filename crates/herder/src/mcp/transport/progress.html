@@ -143,7 +143,9 @@ function itemLabel(t) {
   const detail = [split && t.title ? line : "", full && full.replace(/^(Goal|Цель):\s*/i, "") !== title ? full : ""].filter(Boolean).join("\n");
   return { ...(t.title ? { title, what: "" } : { what: title }), detail };
 }
-const blockedText = t => ({
+const unverifiedScope = t => t.state === "blocked" && t.deliveryReview?.status === "unavailable";
+const blockedText = t => unverifiedScope(t) ?
+  [deliveryOf(t), "охват просьбы владельца не проверен"].filter(Boolean).join(" · ") : ({
   follower: "Разбирает агент, который следит за делом. С вас ничего не нужно.",
   planner: "Разбирает планировщик направления. С вас ничего не нужно.",
   coordinator: "Разбирает координатор проекта. С вас ничего не нужно.",
@@ -196,7 +198,7 @@ function view(tasks, waiting, running, failed, now, project) {
       out.work.push({ ...row(t), who: [held ? "herder" : t.assignee, t.session_id].filter(Boolean).join(" · "), step, said, warn, model: ask?.model || "", pr: ask?.pr || t.delivery?.url || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
     } else if (t.needsOwner && t.question?.text) out.asks.push({ ...row(t), question: t.question.text, options: arr(t.question.options) });
     else if (t.needsOwner) out.stuck.push({ ...row(t), why: "разбирает координатор проекта" });
-    else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
+    else if (t.state === "blocked") out.stuck.push({ ...row(t), why: blockedText(t) || "вернулось без результата" });
     else if (t.state === "open") {
       const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
       const why = t.standing === "later" ? later(t) : before.length ? "после: " + before.join(", ")

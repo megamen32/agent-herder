@@ -107,13 +107,24 @@ The worker still returns its PR once pushed. The existing mailbox PR reader is
 the only watcher: an open PR is **written**, a GitHub merge is **merged**, and a
 merge contained in the running build is **live**. None of these substitutes for
 an owner item's **proved** check. For Herder the running executable supplies
-the release identity; for Universal UserIO the server reads the OCI revision of
-the running UserIO MCP container. Other Docker services can be configured by
-the operator with \`AGENT_HERDER_DELIVERY_CONTAINERS\` (JSON object mapping
-\`owner/repo\` to an exact local container name). The reader requires a running
-container and a full revision, not an installed image, release tag alone for
-containers, or a commit at the tip of a branch. Unsupported or unavailable
-readings never promote a deployment to live.
+the release identity. Other projects use the operator's existing
+`AGENT_HERDER_DELIVERY_CONTAINERS` JSON map. A string value remains an exact
+local Docker name, requiring a running container and a full OCI source
+revision. Universal UserIO does **not** use the old Docker name, even if that
+container runs the requested revision; its designated production workload must
+be configured explicitly.
+
+A Kubernetes map entry is an object, for example (synthetic target):
+`{"owner/repo":{"kind":"k3s","namespace":"example","deployment":"app","container":"server","receipt":"/operator/image-receipt.json"}}`.
+The existing read-only `kubectl` connection must be able to read that exact
+Deployment, its matchLabels-selected Pods and owning ReplicaSet. A complete
+ready/updated/available replica set must be serving the same immutable
+`imageID`; a protected operator/build receipt with full `source_sha` and
+`image_id` must match that running digest (not a mutable image tag, desired
+spec or Deployment revision). If any observation is missing, denied,
+mixed, changed or does not match the receipt, the revision stays unknown.
+No runtime access or deployment settings are granted by this map itself.
+Only the owner's separate real-path check proves acceptance.
 
 An owner item reports \`Live check passed on <revision>: <observed result>\`
 on the owner's actual path. Herder reads the running revision again before

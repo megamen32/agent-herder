@@ -447,3 +447,15 @@ test("paired wait snapshots render only after both sources update", async () => 
   await going;
   assert.deepEqual(seen, ["list", "runs", "show"]);
 });
+
+test("an unavailable owner scope review distinguishes delivered evidence from missing coverage", () => {
+  const t = task("scope-unknown", {state:"blocked", standing:"waits", gain:"owner",
+    blockedHandler:{kind:"coordinator"}, deliveryReview:{status:"unavailable"},
+    delivery:{stage:"proved",url:"https://github.com/o/r/pull/42"}});
+  const seen = page.view([t], [], [], [], now, "");
+  assert.equal(seen.work.length, 0);
+  assert.equal(seen.queue.length, 0);
+  assert.equal(seen.stuck.length, 1);
+  assert.match(seen.stuck[0].why, /охват просьбы владельца не проверен/);
+  assert.match(seen.stuck[0].why, /проверено на рабочем пути/);
+});

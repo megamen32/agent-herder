@@ -124,10 +124,9 @@ async fn pull_round(store: ChannelStore, items: Vec<Item>) -> io::Result<()> {
     if requests.is_empty() {
         return Ok(());
     }
-    let containers: BTreeMap<String, String> = std::env::var("AGENT_HERDER_DELIVERY_CONTAINERS")
-        .ok()
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default();
+    let containers = revision::parse_targets(
+        &std::env::var("AGENT_HERDER_DELIVERY_CONTAINERS").unwrap_or_default()
+    );
     let repos: BTreeSet<_> = requests
         .iter()
         .filter(|(_, rollout)| **rollout)

@@ -279,3 +279,16 @@ fn december_replay_keeps_pushed_items_written_and_the_harness_change_unproved() 
     assert_eq!(live.goal.state, Some(GoalState::Open));
     assert_eq!(live.pull_wait.unwrap().stage, Stage::Live);
 }
+
+#[test]
+fn ready_userio_revision_without_real_path_acceptance_is_live_not_proved() {
+    let c = fold(r#"{"type":"task","id":"userio","from":"coord","gain":"owner","text":"Owner: «Deliver the actual working path»","note":"PR merged"}"#);
+    let task = &c.tasks["userio"];
+    let mut wait = delivery("https://github.com/megamen32/universal-userio/pull/42").unwrap();
+    wait.live_revision = Some("b".repeat(40));
+    let live = update(task, wait.clone(), reading(&serde_json::json!({"state":"MERGED"}), true, &wait).unwrap(), None).unwrap();
+    assert_eq!(live.goal.state, Some(GoalState::Open));
+    let live_wait = live.pull_wait.unwrap();
+    assert_eq!(live_wait.stage, Stage::Live);
+    assert!(!super::super::delivery_review::proved(task, Some(&live_wait), "Deployment ready"));
+}
