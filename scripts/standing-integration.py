@@ -32,7 +32,8 @@ def tick(github, mode, candidates, urgent):
         run = github.receipt(tip)
         if not run or run["status"] != "completed":
             return "waiting for the run of " + tip
-        conclusion = run["conclusion"]
+        # A workflow GitHub refuses to start is broken by what was joined, like any red check.
+        conclusion = "failure" if run["conclusion"] == "startup_failure" else run["conclusion"]
         if conclusion not in ("failure", "success"):
             return f"{tip}: {conclusion}; rerun the integration workflow, no member blamed"
         group = batch["group"]
@@ -363,6 +364,53 @@ class GitHub:
         return True
 
 
+PREPUSH_CONTEXT = "herder / local prepush"
+
+
+def accepts_prepush(blob, sha, receipt):
+    return receipt.get("sha") == sha and any(
+        status["context"] == PREPUSH_CONTEXT and
+        (status["state"], status["description"]) in (
+            ("success", "PASSED " + blob), ("error", "NOT_CHECKED " + blob))
+        for status in receipt["statuses"])
+
+
+def prepush_receipt(github, sha):
+    path = f"commits/{sha}/status?per_page=100"
+    page = 1
+    while True:
+        try:
+            result = github.api(path if page == 1 else f"{path}&page={page}")
+        except CommandError as error:
+            if "(HTTP 404)" in str(error):
+                return {}  # Head no longer visible; let other candidates proceed.
+            raise
+        statuses = result["statuses"]
+        if len(statuses) < 100 or any(s["context"] == PREPUSH_CONTEXT for s in statuses):
+            return result
+        page += 1
+
+
+def prepush_candidates(github, candidates):
+    """Opt-in belongs to the trusted default branch; no receipt is not a pass."""
+    try:
+        config = github.api("contents/.herder-prepush.json?ref=main")
+    except CommandError as error:
+        if "(HTTP 404)" not in str(error) and str(error) != "HTTP 404":
+            raise
+        return candidates
+    blob = config.get("sha", "")
+    if config.get("type") != "file" or not SHA.fullmatch(blob):
+        raise CommandError("invalid local pre-push configuration reference")
+    allowed = []
+    for number, sha in candidates:
+        if not SHA.fullmatch(sha):
+            continue
+        if accepts_prepush(blob, sha, prepush_receipt(github, sha)):
+            allowed.append([number, sha])
+    return allowed
+
+
 def main(args):
     if args[0] == "mode":
         print(queue_mode(args[1]))
@@ -382,7 +430,12 @@ def main(args):
         github = GitHub(repo, cwd)
         if github.api(f"actions/workflows/{WORKFLOW}")["state"] != "active":
             sys.exit(f"{WORKFLOW} is not active in {repo}; no ref changed")
-        print(tick(github, mode, candidates, urgent))
+        eligible = prepush_candidates(github, candidates)
+        urgent = [member for member in urgent if member in eligible]
+        held = [f"#{number}" for number, sha in candidates if [number, sha] not in eligible]
+        print(tick(github, mode, eligible, urgent))
+        if held:
+            print("Waiting for a current local pre-push receipt: " + ", ".join(held))
 
 
 if __name__ == "__main__":

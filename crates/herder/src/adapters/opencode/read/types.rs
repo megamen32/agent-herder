@@ -57,6 +57,9 @@ pub struct OpenCodeSearchInventory {
 pub struct OpenCodeMessage {
     pub id: String,
     pub parent_id: Option<String>,
+    /// Native input ownership; absent when the runner did not report it.
+    pub input_message_ids: Option<Vec<String>>,
+    pub execution_turn_id: Option<String>,
     pub model: Option<String>,
     pub role: String,
     pub text: String,
