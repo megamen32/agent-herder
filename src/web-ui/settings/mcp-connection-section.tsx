@@ -15,6 +15,8 @@ const publicationInfo = {
   registered: "BezHook подтвердил сквозной TLS при регистрации. Это не проверка доступности сейчас; проверьте вход и запуск хода в своём MCP-клиенте.",
   retrying: "BezHook сейчас не подтвердил публикацию. Пастух повторит попытку с тем же адресом; кабинет остаётся доступен.",
   "config-error": "BezHook не запущен. Проверьте файл настройки публикации и журнал пастуха.",
+  "bezhook-not-found": "BezHook не найден в PATH службы пастуха. Установите BezHook с подкомандой tls; пастух повторит попытку с тем же адресом.",
+  "bezhook-command-rejected": "BezHook отклонил команду публикации. Проверьте, что bezhook tls --help показывает справку для tls, а не общую справку. Пастух повторит попытку с тем же адресом.",
 } as const;
 type PublicAddress = { url: string; provider: keyof typeof providerInfo; publication?: keyof typeof publicationInfo };
 type Publication = NonNullable<PublicAddress["publication"]>;

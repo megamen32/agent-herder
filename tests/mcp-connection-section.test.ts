@@ -29,7 +29,7 @@ describe("the MCP connection section", () => {
   });
   it("does not mistake the configured address for a confirmed publication", () => {
     const address = { url: "https://tls-home.t.became.bezrabotnyi.com/mcp", provider: "managed" };
-    for (const publication of ["starting", "registered", "retrying", "config-error"]) {
+    for (const publication of ["starting", "registered", "retrying", "config-error", "bezhook-not-found", "bezhook-command-rejected"]) {
       expect(connectionRead(true, { mode: "public_oauth", ...address, publication })).toEqual({
         kind: "public", address: { ...address, publication },
       });
@@ -37,6 +37,17 @@ describe("the MCP connection section", () => {
     expect(connectionRead(true, { mode: "public_oauth", ...address, publication: "unexpected" })).toEqual({
       kind: "public", address,
     });
+  });
+  it.each([
+    ["bezhook-not-found", "не найден в PATH службы пастуха"],
+    ["bezhook-command-rejected", "bezhook tls --help"],
+  ] as const)("shows how to repair publication when the status is %s", (publication, hint) => {
+    const markup = renderToStaticMarkup(createElement(McpPublicationStatus, {
+      publication, stale: false, busy: false, onRefresh: vi.fn(),
+    }));
+    expect(markup).toContain(hint);
+    expect(markup).toContain("повторит попытку с тем же адресом");
+    expect(markup).not.toContain("BezHook подтвердил");
   });
   it("can refresh a TLS receipt without claiming that the address is live", () => {
     const render = (stale: boolean, busy = false) => renderToStaticMarkup(createElement(McpPublicationStatus, {

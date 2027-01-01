@@ -29,6 +29,26 @@ pub enum Status {
     Registered,
     Retrying,
     ConfigError,
+    BezhookNotFound,
+    BezhookCommandRejected,
+}
+
+type Failure = (Status, &'static str);
+const NO_RECEIPT: Failure = (
+    Status::Retrying,
+    "no matching TLS readiness receipt (check the origin, certificate and relay)",
+);
+
+fn early_exit(code: Option<i32>) -> Failure {
+    // Older BezHook builds reject the tls subcommand with a usage error.
+    // Other errors (e.g. origin or relay failure) don't imply bad syntax.
+    match code {
+        Some(2) => (
+            Status::BezhookCommandRejected,
+            "bezhook rejected the TLS command; check bezhook tls --help",
+        ),
+        _ => NO_RECEIPT,
+    }
 }
 
 #[derive(Deserialize)]
@@ -161,22 +181,19 @@ impl Publisher {
     async fn supervise(self, mut stop: watch::Receiver<bool>) {
         loop {
             self.status.send_replace(Status::Starting);
-            let reason = match self.plan.spawn() {
+            let (phase, reason) = match self.plan.spawn() {
                 Ok(child) => {
                     match supervise_child(child, &self.plan.origin, &self.status, &mut stop).await {
                         Some(reason) => reason,
                         None => break,
                     }
                 }
-                Err(error) => {
-                    if error.kind() == io::ErrorKind::NotFound {
-                        "bezhook not found on PATH"
-                    } else {
-                        "could not start bezhook"
-                    }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    (Status::BezhookNotFound, "bezhook not found on PATH")
                 }
+                Err(_) => (Status::Retrying, "could not start bezhook"),
             };
-            self.status.send_replace(Status::Retrying);
+            self.status.send_replace(phase);
             // Never log child output: its config and failures may contain provider credentials.
             herder::qlog!("herder-http: MCP publication: {reason}; retrying the same name");
             tokio::select! {
@@ -209,13 +226,20 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|requested| *requested).await;
 }
 
-async fn receipt(stdout: ChildStdout, expected: &str) -> bool {
+enum ReceiptRead {
+    Confirmed,
+    Empty,
+    Unconfirmed,
+}
+
+async fn receipt(stdout: ChildStdout, expected: &str) -> ReceiptRead {
     let mut input = BufReader::new(stdout.take(MAX_RECEIPT));
     let mut line = Vec::new();
-    matches!(
-        timeout(STARTUP, input.read_until(b'\n', &mut line)).await,
-        Ok(Ok(_))
-    ) && registered(&line, expected)
+    match timeout(STARTUP, input.read_until(b'\n', &mut line)).await {
+        Ok(Ok(0)) => ReceiptRead::Empty,
+        Ok(Ok(_)) if registered(&line, expected) => ReceiptRead::Confirmed,
+        _ => ReceiptRead::Unconfirmed,
+    }
 }
 
 async fn supervise_child(
@@ -223,7 +247,7 @@ async fn supervise_child(
     expected: &str,
     status: &watch::Sender<Status>,
     stop: &mut watch::Receiver<bool>,
-) -> Option<&'static str> {
+) -> Option<Failure> {
     let stdout = child.stdout.take().expect("BezHook stdout is piped");
     let ready = tokio::select! {
         biased;
@@ -233,9 +257,30 @@ async fn supervise_child(
         }
         ready = receipt(stdout, expected) => ready,
     };
-    if !ready {
-        close(&mut child).await;
-        return Some("no matching TLS readiness receipt (check the origin, certificate and relay)");
+    match ready {
+        ReceiptRead::Confirmed => {}
+        ReceiptRead::Empty => {
+            // EOF can arrive a little before the exit status. Reap the child
+            // before classifying it; don't turn our own signal into evidence.
+            tokio::select! {
+                biased;
+                _ = stopped(stop) => {
+                    close(&mut child).await;
+                    return None;
+                }
+                result = timeout(CLOSE, child.wait()) => {
+                    if let Ok(Ok(exit)) = result {
+                        return Some(early_exit(exit.code()));
+                    }
+                }
+            }
+            close(&mut child).await;
+            return Some(NO_RECEIPT);
+        }
+        ReceiptRead::Unconfirmed => {
+            close(&mut child).await;
+            return Some(NO_RECEIPT);
+        }
     }
     status.send_replace(Status::Registered);
     tokio::select! {
@@ -249,7 +294,7 @@ async fn supervise_child(
             if result.is_err() {
                 close(&mut child).await;
             }
-            Some("TLS publisher exited")
+            Some((Status::Retrying, "TLS publisher exited"))
         }
     }
 }
@@ -401,6 +446,18 @@ mod tests {
             ("log line\n", false),
         ] {
             assert_eq!(registered(line.as_bytes(), OWN), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_usage_exit_without_a_receipt_reports_command_rejection() {
+        for (code, expected) in [
+            (Some(2), "bezhook-command-rejected"),
+            (Some(1), "retrying"),
+            (Some(0), "retrying"),
+            (None, "retrying"),
+        ] {
+            assert_eq!(serde_json::to_value(early_exit(code).0).unwrap(), expected);
         }
     }
 }
