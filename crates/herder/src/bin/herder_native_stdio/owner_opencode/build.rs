@@ -14,7 +14,7 @@ use herder::{
     },
     application::scoped_stop::{
         automation::ScopedAutomationApplication,
-        automation_driver::{self, AutomationTick},
+        automation_driver::AutomationTick,
         mcp_create::ScopedCreateApplication,
         mcp_deliver::ScopedDeliverApplication,
         mcp_task_server::ScopedTaskServer,
@@ -45,24 +45,6 @@ use std::{
 
 /// Directory beside the protected profile's database that holds the adapter lease journals.
 const WRITER_LEASE_DIR: &str = "adapter-lease";
-
-pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = Arc::new(DependencyRegistry::new());
-    let fallback = opened.clone();
-    let source = herder::workflows::InstanceSource::launched(&opened.owner.instance, &opened.owner.ahap_env, &opened.owner.code_home);
-    let binding = match build_with_registry(opened, registry.clone()) {
-        Ok(binding) => binding,
-        Err(error) => {
-            let reason = error.to_string();
-            herder::qlog!("owner adapter startup unavailable cause={reason}");
-            super::super::owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
-        }
-    };
-    registry.configure(vec![binding.source.clone()])?;
-    if binding.adapter_available { herder::workflows::publish_running_source(source); }
-    automation_driver::start(vec![binding.driver_owner()])?;
-    super::super::owner_multi::serve_bindings(vec![binding]).await
-}
 
 pub(crate) fn open_adapter(
     owner: &OwnerProfile,

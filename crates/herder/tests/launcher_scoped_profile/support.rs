@@ -397,6 +397,14 @@ pub(super) fn start_opencode_fixture_with_id(
     f: &Fixture,
     native_session_id: &str,
 ) -> (FixtureChild, FixtureChild, serde_json::Value) {
+    start_opencode_fixture_with_owners(f, native_session_id, &[])
+}
+
+pub(super) fn start_opencode_fixture_with_owners(
+    f: &Fixture,
+    native_session_id: &str,
+    others: &[&Fixture],
+) -> (FixtureChild, FixtureChild, serde_json::Value) {
     use std::io::{BufRead, BufReader};
 
     let mut server = FixtureChild(
@@ -415,7 +423,7 @@ pub(super) fn start_opencode_fixture_with_id(
     BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut port)
         .unwrap();
-    let (owner, session) = start_opencode_owner(f, native_session_id, port.trim().parse().unwrap());
+    let (owner, session) = start_opencode_owner_with_others(f, native_session_id, port.trim().parse().unwrap(), others);
     (server, owner, session)
 }
 
@@ -434,6 +442,15 @@ pub(super) fn start_opencode_owner(
     f: &Fixture,
     native_session_id: &str,
     port: u16,
+) -> (FixtureChild, serde_json::Value) {
+    start_opencode_owner_with_others(f, native_session_id, port, &[])
+}
+
+fn start_opencode_owner_with_others(
+    f: &Fixture,
+    native_session_id: &str,
+    port: u16,
+    others: &[&Fixture],
 ) -> (FixtureChild, serde_json::Value) {
     use herder::{
         domain::address::NodeRef,
@@ -467,7 +484,7 @@ pub(super) fn start_opencode_owner(
         "worker":env!("CARGO_BIN_EXE_herder_process_worker"),"execution_root":f.root.join("executions"),
         "administrators":["owner"]}).to_string()).unwrap();
 
-    let mut owner = FixtureChild(launch_recovery_owner_with_config(f, Some(&f.config)));
+    let mut owner = FixtureChild(launch_owners(f, Some(&f.config), others));
     let session = call_opencode_fixture(
         &mut owner.0,
         "session_register",

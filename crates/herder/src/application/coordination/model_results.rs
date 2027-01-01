@@ -56,7 +56,7 @@ pub fn end_of(finals: Option<&Value>, ended: bool, item: &str) -> End {
         Some("done") if entry.is_some_and(|entry| entry["red"] == true) => End::NotDone,
         Some("done") => End::Done,
         Some("not_done") => End::NotDone,
-        Some("lost" | "unsent" | "unchecked" | "broken" | "gone" | "quota") => End::Cut,
+        Some("lost" | "unsent" | "worker_gone" | "unchecked" | "broken" | "gone" | "quota") => End::Cut,
         _ => End::Unknown,
     }
 }

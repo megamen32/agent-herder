@@ -106,6 +106,20 @@ test.each([
   expect(verdict({ state, checks: { passed, failed: list(failed), pending: list(pending).map(c => c.name) } })).toBe(said);
 });
 
+test("a measured route moves past a proven unsent start but never past an uncertain send", async () => {
+  const lower = place("i", "low"), higher = place("i", "high");
+  const over = { route: [lower, higher], steps: [[lower], [higher]] };
+  const yes = { outcome: "done", result: "checked" };
+  const absent = Object.assign(new Error("code: owner_unavailable"), { unsent: true });
+  const skipped = await run(["a"], [absent, yes], undefined, [], {}, over);
+  expect(skipped.asked.map(a => a.route[0].model)).toEqual(["low", "high"]);
+  expect(skipped.sets.at(-1).answer.outcome).toBe("done");
+
+  const unknown = await run(["a"], [new Error("prompt delivery outcome unknown"), yes], undefined, [], {}, over);
+  expect(unknown.asked.map(a => a.route[0].model)).toEqual(["low"]);
+  expect(unknown.sets.at(-1).answer.outcome).toBe("lost");
+});
+
 test("a planner's refusal is recorded without an immediate retry", async () => {
   const { asked, sets } = await run(["direction"], [{ outcome: "not_done", result: "missing reading" }], undefined, [], {}, { planner: true });
   expect(asked).toHaveLength(1);
@@ -325,6 +339,10 @@ test("a start the node kept refusing as busy goes back to the list, a merely uns
   expect((await run(["a"], [busy])).sets[1].answer.outcome).toBe("unsent");
   const unreachable = Object.assign(new Error("workflow child instance is unreachable"), { unsent: true });
   expect((await run(["a"], [unreachable])).sets[1].answer.outcome).toBe("lost");
+  const absent = Object.assign(new Error("code: owner_adapter_unavailable"), { unsent: true, ownerUnavailable: true });
+  expect((await run(["a"], [absent])).sets[1].answer.outcome).toBe("unsent");
+  const uncertain = Object.assign(new Error("owner disappeared after send"), { ownerUnavailable: true });
+  expect((await run(["a"], [uncertain])).sets[1].answer.outcome).toBe("lost");
 });
 
 const until = Date.parse("2027-01-05T02:06:22.000Z");

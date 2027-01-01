@@ -18,7 +18,7 @@ pub(super) enum Busy {
     GiveUp,
 }
 
-fn code(error: &str) -> Option<String> {
+pub(super) fn code(error: &str) -> Option<String> {
     if let Some(rest) = error.strip_prefix("code: ") {
         return Some(rest.split(';').next().unwrap_or_default().trim().to_owned());
     }

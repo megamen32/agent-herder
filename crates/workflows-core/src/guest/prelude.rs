@@ -81,8 +81,10 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   // `busy`: and the last place was given up because its node stayed busy.
   let everyUnsent = true;
   let lastBusy = false;
+  let lastOwnerUnavailable = false;
+  let workerGone = false;
   const failed = () => Object.assign(new Error(lastError), guarded || everyUnsent ? {unsent:true} : {},
-    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried});
+    everyUnsent && lastBusy ? {busy:true} : {}, everyUnsent && lastOwnerUnavailable ? {ownerUnavailable:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried, workerGone});
   // What each place answered last, for whoever reports the failure.
   const tried = [];
   const legacyErrors = [];
@@ -111,13 +113,15 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
       } catch (error) {
         previous = key;
         lastError = String(error);
-        if (!lastError.startsWith("workflow_ask:")) everyUnsent = lastBusy = false;
+        if (!lastError.startsWith("workflow_ask:")) everyUnsent = lastBusy = lastOwnerUnavailable = false;
         if (lastError.startsWith("workflow_ask:")) {
           const failure = JSON.parse(lastError.slice("workflow_ask:".length));
           lastError = failure.error;
           resetsAt = failure.resetsAt;
           everyUnsent = everyUnsent && failure.unsent === true;
           lastBusy = failure.busy === true;
+          lastOwnerUnavailable = failure.ownerUnavailable === true;
+          workerGone = failure.workerGone === true;
           if (failure.action !== "retry") tried.push(`${[step.instance, step.model].filter(Boolean).join("/") || "default"}: ${lastError}`);
           if (mutating) throw new Error(lastError);
           if (guarded && failure.unsent !== true) throw new Error(lastError);

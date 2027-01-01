@@ -496,6 +496,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     };
     try {
       try {
+        let notSent;
         // The free head members get first refusal before any measurement step.
         const firstModel = route.findIndex((place: any) => !place.members);
         const head = firstModel < 0 ? route.length : firstModel;
@@ -505,7 +506,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           // One model and effort after the other, each from the same beginning, until one solves it.
           for (const [n, step] of steps.entries()) {
             measured = true;
-            const said = await runner(step)(prompt + (n ? AFRESH : ""));
+            const said = await runner(step)(prompt + (n ? AFRESH : "")).catch(error => {
+              if (!(error as any)?.unsent || (error as any)?.resetsAt != null) throw error;
+              notSent = error;
+              return {};
+            });
             if (said.outcome === "done") { answer = said; break; }
           }
         }
@@ -514,8 +519,9 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           prompt += AFRESH;
         }
         if (!answer && await walk(route) === "gone") return { id: start.id, outcome: "gone" };
+        if (!answer && notSent) throw notSent;
       } catch (error) {
-        if (refused || !/cyber_policy/i.test(String(error))) throw error;
+        if (refused || (error as any)?.unsent || !/cyber_policy/i.test(String(error))) throw error;
         refused = true;
         answer = undefined;
         const said = String(error).slice(0, 600);
@@ -539,9 +545,9 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
-      // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
-      const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
+      // Only an explicit admission refusal with no send can return the item for another run.
+      const resting = (error as any)?.unsent === true && ((error as any)?.busy === true || (error as any)?.ownerUnavailable === true);
+      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: resting ? "unsent" : "lost", result: failure(error) };
     }
     if (answer.outcome === "waits") {
       await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), note: `Waits, nothing to do until then: ${answer.result}` });
