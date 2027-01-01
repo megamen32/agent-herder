@@ -275,7 +275,7 @@ def test_ci_marks_workflow_preserves_standing_integration():
     for native_test in (
         "test_ci_marks.py", "test_check_replaced_code.py", "test_session_copy.py",
         "test_pr_concurrency.py", "test_standing_integration.py", "test_ci_docs_only.py",
-        "test_full_build_once.py", "test_tested_tree.py", "test_traz.py",
+        "test_full_build_once.py", "test_called_workflow_permissions.py", "test_tested_tree.py", "test_traz.py",
     ):
         assert f"tests/native/{native_test}" in workflow
     for old in ("expired-ok", "check_remove_after.py", "uses: ./.github/actions/replaced-code-check"):

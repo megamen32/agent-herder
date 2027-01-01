@@ -10,6 +10,19 @@ mod snapshot;
 
 use herder::domain::address::{InstanceRef, SessionRef};
 use rusqlite::{params, Connection};
+
+/// A listing proof read failure remains fail-closed. Only fixed categories leave
+/// this boundary; never log SQLite's error message, query or bound values.
+fn listing_failure(error: &rusqlite::Error) -> &'static str {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "policy_unavailable:sqlite_busy",
+        Some(ErrorCode::OperationInterrupted) => "policy_unavailable:sqlite_interrupted",
+        Some(ErrorCode::SystemIoFailure | ErrorCode::DiskFull | ErrorCode::CannotOpen |
+            ErrorCode::DatabaseCorrupt) => "policy_unavailable:sqlite_storage",
+        _ => "policy_unavailable:sqlite_query_or_schema",
+    }
+}
 /// True only for one consistent native-create or native-registration proof.
 /// Both paths retain the pinned authority, exact principal, immutable mapping
 /// and sealed HumanStop checks; registration is not a native-create claim.
@@ -241,7 +254,14 @@ impl OwnerPolicy {
             &self.generation,
             &self.harness,
         )
-        .map_err(|_| "policy_unavailable")?;
+        .map_err(|error| {
+            let code = listing_failure(&error);
+            herder::application::log_queue::line(format!(
+                "herder_owner_policy_read_failure {}",
+                serde_json::json!({"owner": self.instance.instance_id, "stage": "listing_proofs", "category": code})
+            ));
+            code
+        })?;
         Ok(move |session: &SessionRef| {
             // Enrolled sessions are few and also depend on the profile's allowlist.
             let member = if proofs.is_enrolled(session) { self.is_member(db, session) } else { proofs.member(session) }
@@ -346,6 +366,16 @@ impl herder::application::scoped_stop::create_prompt::FreshSessionGrantPolicy fo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_interrupt_has_a_fixed_diagnostic() {
+        let error = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        );
+        assert_eq!(listing_failure(&error), "policy_unavailable:sqlite_interrupted");
+    }
+
     use herder::domain::address::NodeRef;
     #[test]
     fn member_grants_keep_exact_principal_session_and_action() {
@@ -415,6 +445,54 @@ mod tests {
                 assert_eq!(grants(&session).unwrap().is_some(), policy.is_member(&db, &session).unwrap(), "{harness}: {change}");
             }
         }
+    }
+
+    #[test]
+    fn missing_listing_store_is_a_refusal_with_safe_diagnostic_not_an_empty_list() {
+        let db = Connection::open_in_memory().unwrap();
+        let (_, instance, _) = setup();
+        let policy = policy(&instance, "opencode");
+        let identity = owner();
+        let code = policy.list_grants(&db, &identity, &instance).err()
+            .expect("missing policy tables cannot grant reads");
+        let reply = super::super::owner_reads::error(code);
+        assert_eq!(reply.is_error, Some(true));
+        let value = reply.structured_content.unwrap();
+        assert_eq!(value["code"], serde_json::json!("policy_unavailable"));
+        assert_eq!(value["effect"], serde_json::json!("none"));
+        assert_eq!(value["error"], serde_json::json!("sqlite_query_or_schema"));
+        assert!(value.get("sessions").is_none());
+        assert!(value.get("hits").is_none());
+
+        // An unrelated owner remains a request refusal, not a storage fault.
+        let mut foreign = instance.clone();
+        foreign.instance_id = "foreign-fixture".into();
+        let denied = policy.list_grants(&db, &identity, &foreign).err().unwrap();
+        let value = super::super::owner_reads::error(denied).structured_content.unwrap();
+        assert_eq!(value["code"], serde_json::json!("unauthorized"));
+        assert!(value.get("error").is_none());
+    }
+
+    #[test]
+    fn busy_listing_store_refuses_read_with_distinct_safe_diagnostic() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("policy.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        writer.execute_batch("CREATE TABLE intents(principal TEXT,target TEXT,state TEXT,payload_hash TEXT,native_receipt TEXT,request_key TEXT); BEGIN EXCLUSIVE;").unwrap();
+        let (_, instance, _) = setup();
+        let policy = policy(&instance, "opencode");
+        let identity = owner();
+        let code = policy.list_grants(&reader, &identity, &instance).err()
+            .expect("locked policy store cannot grant reads");
+        let reply = super::super::owner_reads::error(code);
+        assert_eq!(reply.is_error, Some(true));
+        let value = reply.structured_content.unwrap();
+        assert_eq!(value["code"], serde_json::json!("policy_unavailable"));
+        assert_eq!(value["effect"], serde_json::json!("none"));
+        assert_eq!(value["error"], serde_json::json!("sqlite_busy"));
+        writer.execute_batch("ROLLBACK").unwrap();
     }
 
     pub(super) fn policy(instance: &InstanceRef, harness: &str) -> OwnerPolicy {

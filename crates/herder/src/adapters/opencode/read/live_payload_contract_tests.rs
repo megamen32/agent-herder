@@ -67,6 +67,25 @@ fn legacy_parentid_payload_is_passed_through_verbatim() {
     assert_eq!(projected[0].parent_id.as_deref(), Some("msg_28168a995001C1dJQGYJ2i8j8h"));
     let envelope = serde_json::to_value(&projected).unwrap();
     assert_eq!(envelope[0]["parent_id"], "msg_28168a995001C1dJQGYJ2i8j8h");
+    assert!(envelope[0].get("input_message_ids").is_none());
+    assert!(envelope[0].get("execution_turn_id").is_none());
+}
+
+#[test]
+fn native_execution_ownership_is_separate_from_parent_id() {
+    let wire = serde_json::from_value(serde_json::json!({
+        "type": "assistant", "id": "msg_answer", "parentID": "msg_parent",
+        "inputMessageIDs": ["msg_receipt", "msg_steer"], "executionTurnID": "turn_exact",
+        "time": {"created": 1.0, "completed": 2.0}
+    }))
+    .unwrap();
+    let message = serde_json::to_value(project_message(wire).unwrap()).unwrap();
+    assert_eq!(message["parent_id"], "msg_parent");
+    assert_eq!(
+        message["input_message_ids"],
+        serde_json::json!(["msg_receipt", "msg_steer"])
+    );
+    assert_eq!(message["execution_turn_id"], "turn_exact");
 }
 
 #[test]
