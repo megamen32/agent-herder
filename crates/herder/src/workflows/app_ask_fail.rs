@@ -94,7 +94,8 @@ impl WorkflowApplication {
         let retry_here = allow_retry && !owner_create_refused;
         let class = classify(error);
         let now = unix_ms();
-        // A start refused at admission sent nothing: it waits for the node, whatever the retry cap.
+        // Delivery refusals may use bounded busy retries, but a proven owner-create
+        // refusal must move to the next owner instead of retrying this owner.
         let busy = retry_here.then(|| {
             let started = self.jobs.get(id).ok().flatten().and_then(|job| job.result)
                 .and_then(|result| result["dispatch"][&call.key]["started_at"].as_u64());
@@ -123,7 +124,24 @@ impl WorkflowApplication {
             Some(RetryDecision::ReleaseLongQuota(at)) => (None, Some(at)),
             Some(RetryDecision::None) | None => (None, None),
         };
-        let class_label = match class {
+        // An expired first-letter retry reopens the item; it must not start another chat.
+        let delivery_busy_expired = busy == Some(super::busy_retry::Busy::GiveUp)
+            && error.starts_with("deliver failed: ");
+        let action = if !allow_retry || delivery_busy_expired {
+            "fail"
+        } else if next_at.is_some() {
+            "retry"
+        } else if busy.is_some() {
+            "fallback"
+        } else if error.starts_with("code: unsupported_model") {
+            "model_fallback"
+        } else if class != AskError::Permanent || error.starts_with("schema") || error.contains("account_not_allowed") {
+            // An account the project does not take says nothing about the next place.
+            "fallback"
+        } else {
+            "fail"
+        };
+        let class = match class {
             _ if busy.is_some() => "busy",
             AskError::Transient => "transient",
             AskError::Quota => "quota",
@@ -145,6 +163,8 @@ impl WorkflowApplication {
                     result["dispatch"][key]["slot"] = Value::Null;
                 }
                 let dispatch = &mut result["dispatch"][&call.key];
+                // Guest retries have fresh call keys. Multiple dispatches under one key
+                // instead mean recovery, where an earlier send may have landed.
                 unsent = proven_unsent && dispatch["dispatched"] != true
                     && dispatch["attempts"] == 1
                     && dispatch["create_check_at"].is_null()

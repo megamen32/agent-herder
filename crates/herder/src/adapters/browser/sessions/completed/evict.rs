@@ -34,18 +34,24 @@ fn home(v: &Value) -> bool {
         && (v["marker"].is_string() || empty_composer(v))
 }
 
-/// Herder created the conversation, it is still the page herder's record names, and nobody typed since.
-fn conversation_page(v: &Value, remote: &str) -> bool {
-    settled(v)
-        && empty_composer(v)
-        && v["href"] == format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote))
-        && v["marker"].as_str().is_some_and(|marker| marker.starts_with("draft:"))
+/// A quiet conversation on the exact route of the tab record.
+fn exact_chat_page(v: &Value, remote: &str) -> bool {
+    read_page(v) && v["href"] == format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote))
 }
 
-/// A tab herder opened only to read a chat (its id is remembered as `readtab:<id>`): finished, nobody typing.
-/// It carries no draft marker, so `conversation_page` would never let it go; after a restart it is an orphan.
+/// A tab herder opened only to read a chat (its id is remembered as \`readtab:<id>\`): finished, nobody typing.
+/// It carries no draft marker, so the exact tab/route record is the ownership proof instead.
 fn read_page(v: &Value) -> bool {
-    settled(v) && empty_composer(v) && v["href"].as_str().is_some_and(|href| href.starts_with("https://chatgpt.com/c/"))
+    settled(v) && empty_composer(v)
+        && v["user"] != true && v["role"] != "user"
+        && v["href"].as_str().is_some_and(|href| href.starts_with("https://chatgpt.com/c/"))
+}
+
+/// An unowned slot is not eligible just because herder read its conversation.
+/// The page must still carry the marker of a draft herder created there.
+fn conversation_page(v: &Value, remote: &str, owned: bool) -> bool {
+    exact_chat_page(v, remote)
+        && (owned || v["marker"].as_str().is_some_and(|marker| marker.starts_with("draft:")))
 }
 
 /// A tab with no chat id to check against: herder's own finished chat (`tab_capacity::slots` says `Read` only for
@@ -115,6 +121,9 @@ pub(in crate::adapters::browser) async fn one(
     slot: &Slot,
 ) -> Result<bool, RpcError> {
     let target = format!("bezbrowser-tab-{}", slot.id);
+    if config.browser_id.as_deref().is_some_and(|browser| super::super::super::page::tab_turn_held(browser, slot.id)) {
+        return Ok(false);
+    }
     if slot.lease == Lease::Herder && !release_own_lease(config, slot).await {
         note(config, &format!("kept {} (lease release refused)", slot.id));
         return Ok(false);
@@ -134,16 +143,22 @@ pub(in crate::adapters::browser) async fn one(
             return Ok((dot_page(&v, remote, slot.herder || slot.used == Use::Spare), v));
         }
         if memory.remembered_tab(&format!("readtab:{}", slot.id)).ok().flatten().is_some() {
-            return Ok((read_page(&v), v));
+            return Ok((exact_chat_page(&v, remote), v));
         }
         if judged_by_idleness(&slot.used, slot.herder, expected.is_some()) {
-            return Ok((read_page(&v), v));
+            return Ok((exact_chat_page(&v, remote), v));
         }
-        if !conversation_page(&v, remote) {
+        if !conversation_page(&v, remote, slot.herder) {
             return Ok((false, v));
         }
-        let last = page.messages(remote, "tab-capacity", 1).await.ok().and_then(|rows| super::final_answer(&rows).map(str::to_owned));
-        Ok((answered(expected.as_deref(), last.as_deref().map(Some)), v))
+        if expected.as_deref().is_some_and(|answer| v["id"] == answer && v["role"] == "assistant") {
+            return Ok((true, v));
+        }
+        let last = Box::pin(page.messages(remote, "tab-capacity", 1))
+            .await
+            .ok()
+            .map(|rows| super::final_answer(&rows).map(str::to_owned));
+        Ok((answered(expected.as_deref(), last.as_ref().map(|id| id.as_deref())), v))
     }
     .await;
     let (verdict, v) = match probe {
@@ -245,8 +260,19 @@ mod tests {
         ] {
             let mut v = probe(&href);
             v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-            assert_eq!(conversation_page(&v, REMOTE), closes, "{change}");
+            assert_eq!(conversation_page(&v, REMOTE, false), closes, "{change}");
         }
+    }
+
+    #[test]
+    fn exact_tab_ownership_survives_marker_loss_but_never_a_pending_user_message() {
+        let href = format!("https://chatgpt.com/c/{REMOTE}");
+        let mut v = probe(&href);
+        v["marker"] = Value::Null;
+        assert!(conversation_page(&v, REMOTE, true));
+        assert!(!conversation_page(&v, REMOTE, false));
+        v["role"] = json!("user");
+        assert!(!conversation_page(&v, REMOTE, true));
     }
 
     #[test]

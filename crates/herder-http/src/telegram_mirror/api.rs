@@ -104,7 +104,7 @@ impl Bot {
             let mut args = json!({"chat_id":p.chat,"message_thread_id":p.topic,"text":html,"parse_mode":"HTML"});
             if let Some(id) = target {
                 args["reply_parameters"] =
-                    json!({"message_id":id,"allow_sending_without_reply":true});
+                    json!({"message_id":id,"allow_sending_without_reply":p.private});
             }
             let reply = match self.call("sendMessage", args.clone()).await {
                 Err(400) => {

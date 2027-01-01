@@ -31,7 +31,7 @@ fn read_only(tool: &str) -> bool {
 }
 
 /// Codes that mean "the owner is full right now", not a verdict on the request.
-fn transient(code: &str) -> bool {
+pub(crate) fn transient(code: &str) -> bool {
     matches!(
         code,
         "node_busy"

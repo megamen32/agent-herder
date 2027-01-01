@@ -79,6 +79,48 @@ fn bounded_page_replays_trimmed_rows_before_advancing_native_cursor() {
 }
 
 #[test]
+fn trimming_mesh_metadata_keeps_only_the_scoped_callback_proof() {
+    // Oversized optional metadata may disappear, but an explicitly scoped
+    // callback graph must remain verifiably from its named owner.
+    for proof in [json!(true), json!(false), json!("not a proof")] {
+        let page = json!({
+            "scope": "authorized_callback_waits",
+            "process_waits_complete": proof,
+            "sessions": [{"session_ref": "child"}],
+            "external_waits": [{"waiter": "parent", "kind": "timer"}],
+            "complete": true,
+            "next_cursor": null,
+            "unused_metadata": "x".repeat(super::super::wire::LIMIT),
+        });
+        let result = bounded("session_list", vec![("a", Position::default(), Ok(page))]).unwrap();
+        assert_eq!(result["sessions"], json!([{"session_ref":"child"}]));
+        assert_eq!(
+            result["external_waits"],
+            json!([{"waiter":"parent","kind":"timer"}])
+        );
+        assert_eq!(result["sources"][0]["instance_ref"], "a");
+        assert_eq!(result["sources"][0]["ok"], true);
+        let mut expected = json!({"scope":"authorized_callback_waits"});
+        if proof.is_boolean() {
+            expected["process_waits_complete"] = proof;
+        }
+        assert_eq!(result["sources"][0]["result"], expected);
+        assert!(super::super::wire::success_bytes(&result).len() <= super::super::wire::LIMIT);
+    }
+    let ordinary = bounded(
+        "session_list",
+        vec![(
+            "a",
+            Position::default(),
+            Ok(json!({"scope":"all","complete":true,"sessions":[1],
+            "unused_metadata":"x".repeat(super::super::wire::LIMIT)})),
+        )],
+    )
+    .unwrap();
+    assert!(ordinary["sources"][0].get("result").is_none());
+}
+
+#[test]
 fn only_unaddressed_listings_go_to_all() {
     for tool in [
         "discover_instances",

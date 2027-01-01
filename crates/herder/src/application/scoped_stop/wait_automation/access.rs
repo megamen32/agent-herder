@@ -166,7 +166,10 @@ impl WaitAutomationApplication {
             )
             .map_err(|_| "store_unavailable")?
             .ok_or("wait_state_missing")?;
-        let state: WaitState = serde_json::from_str(&raw).map_err(|_| "store_unavailable")?;
+        Ok((revision, Self::decode_state(&raw, rule)?))
+    }
+    pub(super) fn decode_state(raw: &str, rule: &WaitRule) -> Result<WaitState> {
+        let state: WaitState = serde_json::from_str(raw).map_err(|_| "store_unavailable")?;
         if !matches!(
             state.phase.as_str(),
             "armed"
@@ -212,7 +215,7 @@ impl WaitAutomationApplication {
         if state.webhook_token.as_ref() != webhook_token.as_ref() {
             return Err("invalid_wait_state");
         }
-        Ok((revision, state))
+        Ok(state)
     }
     pub(super) fn read_state(&self, rule: &WaitRule) -> Result<(u64, WaitState)> {
         let writer = self
