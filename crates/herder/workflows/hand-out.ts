@@ -42,6 +42,30 @@ const ROUTER_SCHEMA = {
 const firstLook = 5 * 60000;
 const rarest = 15 * 60000;
 const longestWait = 3 * 24 * 3600000;
+const interval = 3 * 60000;
+const checkCeiling = 3600000;
+const MAX_CHECK_READS = 27;
+
+// `last`: the deadline has come, this read decides; nothing waits or repairs after it.
+// `plain`: reads in a row that saw no checks at all — a repository that registers none would
+// otherwise hold the item for a whole day on the pending rule.
+type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string; last?: boolean; plain?: number };
+
+type Seen =
+  | { kind: "woke"; nowMs: number }
+  | { kind: "read"; pull: GitPull }
+  | { kind: "read"; error: string }
+  | { kind: "repaired"; outcome: string; result: string };
+
+type Move =
+  | { move: "read"; next: Follower }
+  | { move: "sleep"; next: Follower }
+  | { move: "repair"; note: string; next: Follower }
+  | { move: "finish"; outcome: string; result: string };
+
+const finish = (base: string, note: string, outcome = "done"): Move => ({ move: "finish", outcome, result: `${base}${note}` });
+const neverFinished = "the checks never finished: still pending after 24 hours";
+
 
 type Waiting = { deadlineMs: number; delayMs: number; errors: number };
 type Look = { nowMs: number; state?: GitPull["state"]; error?: string };
@@ -77,6 +101,52 @@ export function failureAnswer(error: unknown, before?: { result?: string; pr?: s
   const pr = before?.pr ? ` Its PR is open, go on with it: ${before.pr}` : "";
   const earlier = before ? `. Work was begun: ${String(before.result ?? "").slice(0, 600)}${pr}` : "";
   return { outcome: "sign_in_refused", result: `${fault.place}: ${said}${earlier}` };
+}
+
+// Pure: what a follower does next after the clock moved, a check read or the
+// worker's repair. The check reader only runs the returned action.
+export function advance(f: Follower, seen: Seen): Move {
+  if (seen.kind === "woke") {
+    return { move: "read", next: seen.nowMs >= f.deadlineMs ? { ...f, last: true } : f };
+  }
+  if (seen.kind === "repaired") {
+    if (seen.outcome !== "done") return { move: "finish", outcome: seen.outcome, result: seen.result };
+    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: interval } };
+  }
+  if ("error" in seen) {
+    if (f.last) return finish(f.base, neverFinished, "not_done");
+    const errors = f.errors + 1;
+    if (errors === 3) return finish(f.base, `checks were not followed: ${seen.error}`);
+    return { move: "sleep", next: { ...f, errors, delayMs: interval } };
+  }
+  const { state, checks } = seen.pull;
+  const { plain: _previousEmpty, ...rest } = f;
+  if (state === "CLOSED") return finish(f.base, "the PR was closed");
+  if (state === "MERGED") return finish(f.base, "all checks green");
+  if (seen.pull.conflict === true) {
+    const decision = `The PR conflicts with ${seen.pull.base}: merge origin/${seen.pull.base} into the branch, keep both sides, push`;
+    if (f.repairs === 2 || f.last) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
+    return { move: "repair", note: decision, next: { ...f, errors: 0 } };
+  }
+  // An unknown conflict state is not evidence that a no-check PR is safe to finish.
+  // Keep waiting (or report the deadline) and discard the no-check streak.
+  if (seen.pull.conflict == null) {
+    if (f.last) return finish(f.base, neverFinished, "not_done");
+    return { move: "sleep", next: { ...rest, errors: 0, delayMs: interval } };
+  }
+  // Two reads apart, a PR with no checks registered is green as it stands (30.12.2026,
+  // server-100: five items sat held ~12 h on such PRs, and the items after them never started).
+  if (!checks.pending.length && !checks.passed && !checks.failed.length) {
+    if (f.plain || f.last) return finish(f.base, "no checks run on this PR");
+    return { move: "sleep", next: { ...f, plain: 1, errors: 0, delayMs: interval } };
+  }
+  if (checks.pending.length) {
+    return { move: "sleep", next: { ...rest, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, checkCeiling) } };
+  }
+  if (!checks.failed.length) return finish(f.base, "all checks green");
+  const decision = checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`).join("\n");
+  if (f.repairs === 2 || f.last) return finish(f.base, `Failed checks:\n${decision}`, "not_done");
+  return { move: "repair", note: decision, next: { ...f, errors: 0 } };
 }
 
 // Pure: what the checks of a PR say about the model that made it; undefined while they run.
@@ -121,15 +191,23 @@ async function merged(url: string): Promise<string> {
 const longestLook = 20 * 3600000; // below the day after which an item in work counts as left alone
 
 async function graded(url: string): Promise<"green" | "red" | undefined> {
-  const until = await now() + longestLook;
-  for (let delay = firstLook; await now() < until; delay = Math.min(delay * 2, rarest)) {
-    await sleep(delay);
+  let follower: Follower = { deadlineMs: await now() + longestLook, delayMs: firstLook, errors: 0, repairs: 0, base: "" };
+  for (let reads = 0; reads < MAX_CHECK_READS; reads++) {
+    const time = await now();
+    if (time >= follower.deadlineMs) break;
+    await sleep(Math.min(follower.delayMs, follower.deadlineMs - time));
+    let seen: Seen;
     try {
-      const pull = await git({ op: "pull", url }), said = verdict(pull);
+      const pull = await git({ op: "pull", url });
+      const said = verdict(pull);
       if (said) return said;
-      // Checks are listed within minutes, even in a long queue: a repository without any gives no verdict.
-      if (delay > firstLook && !pull.checks.passed && !pull.checks.pending.length) return undefined;
-    } catch (_) { /* the next look reads it */ }
+      seen = { kind: "read", pull };
+    } catch (error) {
+      seen = { kind: "read", error: String(error) };
+    }
+    const next = advance(follower, seen);
+    if (next.move !== "sleep") break;
+    follower = next.next;
   }
   return undefined;
 }

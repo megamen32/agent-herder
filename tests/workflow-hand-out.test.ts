@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { isoTime, afterLook, currentPlaces, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
+import main, { advance, isoTime, afterLook, currentPlaces, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => {
@@ -22,6 +22,48 @@ test.each([
   [{}, { nowMs: wait.deadlineMs, state: "MERGED" }, { note: "The PR is merged." }],
 ] as [Partial<typeof wait>, any, any][])("how the wait for the merge goes on %#", (over, look, expected) => {
   expect(afterLook({ ...wait, ...over }, look)).toEqual(expected);
+});
+
+const empty = { state: "OPEN", conflict: false, base: "main", checks: { passed: 0, failed: [], pending: [] } };
+const bad = { ...empty, checks: { ...empty.checks, failed: [{ name: "build", detailsUrl: "https://example.org/build" }] } };
+const good = { ...empty, checks: { ...empty.checks, passed: 1 } };
+const neutral = { ...empty, checks: { ...empty.checks, passed: 0, failed: [], pending: [] } };
+const failingCheck = "build: https://example.org/build";
+const day = 24 * 3600000;
+const base = { deadlineMs: day, delayMs: 300000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
+test.each([
+  [{}, { kind: "woke", nowMs: 600000 }, { move: "read", next: base }],
+  [{}, { kind: "woke", nowMs: 5400000 }, { move: "read", next: base }],
+  [{}, { kind: "woke", nowMs: day }, { move: "read", next: { ...base, last: true } }],
+  [{ last: true }, { kind: "read", pull: { ...empty, checks: { ...empty.checks, pending: ["lint"] } } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
+  [{ last: true }, { kind: "read", pull: empty }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nno checks run on this PR` }],
+  [{ last: true }, { kind: "read", pull: { ...empty, conflict: null } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
+  [{ last: true }, { kind: "read", error: "offline" }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
+  [{ last: true }, { kind: "read", pull: good }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
+  [{ last: true }, { kind: "read", pull: { ...empty, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
+  [{ last: true }, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
+  [{ last: true }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failingCheck}` }],
+  [{ last: true }, { kind: "read", pull: { ...good, conflict: true, base: "main" } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nPR conflicts with main` }],
+  [{}, { kind: "read", error: "not found" }, { move: "sleep", next: { ...base, errors: 1, delayMs: 180000 } }],
+  [{ errors: 2 }, { kind: "read", error: "HTTP 403" }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: HTTP 403` }],
+  [{}, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
+  [{ delayMs: 2400000 }, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
+  [{ delayMs: 3600000 }, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
+  [{}, { kind: "read", pull: { ...bad, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
+  [{}, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
+  [{}, { kind: "read", pull: bad }, { move: "repair", note: failure, next: base }],
+  [{}, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
+  [{}, { kind: "read", pull: { ...good, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
+  [{}, { kind: "read", pull: { ...empty, conflict: null, base: "main" } }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
+  [{ repairs: 2 }, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nPR conflicts with main` }],
+  [{}, { kind: "read", pull: { ...neutral, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
+  [{}, { kind: "read", pull: neutral }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
+  [{}, { kind: "read", pull: { ...neutral, checks: { ...neutral.checks, passed: 1 } } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
+  [{ repairs: 2 }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failingCheck}` }],
+  [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
+  [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 180000 } }],
+] as [Partial<typeof base>, any, any][])("what the follower decides %#", (over, seen, expected) => {
+  expect(advance({ ...base, ...over }, seen)).toEqual(expected);
 });
 /** An item whose worker answers with a PR; `looks` are the states GitHub shows. */
 async function follow(looks: unknown[], awaited: boolean, answers: any[] = [done]) {
@@ -48,7 +90,7 @@ test("a pushed PR ends the item at once, whatever its checks say", async () => {
 
 // PR 1955 was handed in with "tests are left to GitHub" and did not compile.
 const checks = (passed: number, failed: string[] = [], pending: string[] = []) =>
-  ({ state: "OPEN", checks: { passed, failed: failed.map(name => ({ name, detailsUrl: "https://x/1" })), pending } });
+  ({ state: "OPEN", conflict: false, checks: { passed, failed: failed.map(name => ({ name, detailsUrl: "https://x/1" })), pending } });
 test.each([
   ["tests", [], 0, "done", ""],
   ["no_code", [], 0, "done", ""],
