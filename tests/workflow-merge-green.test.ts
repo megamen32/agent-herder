@@ -87,7 +87,7 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, mode = "", touches = {} as { [number: string]: string[] }, baseRed = [] as string[] } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, mode = "", touches = {} as { [number: string]: string[] }, baseRed = [] as string[], requireReserved = false } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [], searchScripts: string[] = [];
   if (seen) saved.set("seen", Object.fromEntries(pulls.map(p => [keyOf(p), p.head]))); // the look before found them ready too
@@ -114,6 +114,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     if (script.includes("/compare/")) return files ? done(JSON.stringify(files)) : done("", 1);
     if (script.includes("standing-integration.py") && argv[4] === "mode") return done(mode);
     const verb = ["standing-integration.py", "/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
+    if (requireReserved && verb === "gh run rerun") expect(saved.get("reruns")?.["megamen32/App#9@abc"]).toBe(time);
     calls.push([verb, ...argv.slice(4)]);
     if (verb === refuse) return done("", 1);
     return done(verb === "update-branch" ? update : "");
@@ -366,4 +367,55 @@ test("an isolated head gets a repair, never a GitHub per-PR rerun", async () => 
   await main();
   expect(sets[0].id).toBe("pr-app-1");
   expect(calls).toEqual([["standing-integration.py", pull.repo, JSON.stringify([[[2, "h2"]], []])]]);
+});
+
+test('legacy cancelled newest head restarts once without handing a repair to a model', async () => {
+  const list = [{ ...pull, checks: [{ ...red, state: "CANCELLED" }] }];
+  const { calls, sets, saved } = world(list);
+  await main();
+  expect(calls).toEqual([["gh run rerun", "megamen32/App", "9", "abc", "false", "5"]]);
+  expect(saved.get("reruns")).toEqual({ "megamen32/App#9@abc": time });
+  await main();
+  expect(calls).toHaveLength(1);
+  list[0] = { ...list[0], head: "new", checks: [{ ...red, state: "CANCELLED", run: 6 }] };
+  await main();
+  expect(calls).toHaveLength(2);
+  expect(sets).toEqual([]);
+});
+
+test('a cancelled PR in an open batch or standing integration is not rerun alone', async () => {
+  const cancelled = { ...pull, checks: [{ ...red, state: "CANCELLED" }] };
+  const joined = { ...pull, number: 10, branch: "batch", joins: [9], draft: true, checks: [] };
+  const batch = world([cancelled, joined]);
+  await main();
+  expect(batch.calls).toEqual([]);
+  const integration = world([cancelled], { mode: "merge" });
+  await main();
+  expect(integration.calls.every(call => call[0] !== "gh run rerun")).toBe(true);
+});
+
+test('legacy draft only restarts its actual cancelled short Rust lane, not readiness or full CI', async () => {
+  const draft = { ...pull, repo: "megamen32/agent-herder", draft: true,
+    checks: [{ ...red, name: "Rust affected crates (fast, draft)", state: "CANCELLED" }] };
+  const worldDraft = world([draft]);
+  await main();
+  await main();
+  expect(worldDraft.calls).toEqual([["gh run rerun", "megamen32/agent-herder", "9", "abc", "true", "5"]]);
+  expect(worldDraft.sets).toEqual([]);
+  for (const p of [{ ...draft, checks: [{ ...red, name: "Rust core tests", state: "CANCELLED" }] },
+    { ...draft, labels: ["full-ci"] }, { ...draft, repo: "megamen32/Other" }]) {
+    const blocked = world([p]);
+    await main();
+    expect(blocked.calls).toEqual([]);
+  }
+});
+
+test('an uncertain cancellation replay is reserved once per head before the provider call', async () => {
+  const cancelled = { ...pull, checks: [{ ...red, state: "CANCELLED" }] };
+  const { calls, sets, saved } = world([cancelled], { refuse: "gh run rerun", requireReserved: true });
+  await main();
+  await main();
+  expect(calls).toHaveLength(1);
+  expect(saved.get("reruns")).toEqual({ "megamen32/App#9@abc": time });
+  expect(sets).toEqual([]);
 });
