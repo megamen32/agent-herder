@@ -124,21 +124,28 @@ async fn friends(opening: [Value; 2], menu: &str) {
     let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
     let output = sent.clone();
     let completed = Arc::new(tokio::sync::Notify::new());
-    let observed = completed.clone();
+    let orphan_attempts = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let attempts = orphan_attempts.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route("/bot22:test/{method}",post(move |Path(method):Path<String>,Json(v):Json<Value>| {
-        let (output,opening,observed)=(output.clone(),opening.clone(),observed.clone());
+        let (output,opening,attempts)=(output.clone(),opening.clone(),attempts.clone());
         async move {
             let result=match method.as_str(){
                 "getMe"=>json!({"id":22,"username":"testbot"}),
                 "createForumTopic"=>json!({"message_thread_id":10}),
                 "sendMessage"=>{
+                    if v["text"] == "orphaned-fixture-response" {
+                        attempts.lock().unwrap().push(v.clone());
+                        // Telegram would publish a non-reply if the missing target
+                        // were allowed; otherwise both HTML/plain attempts fail.
+                        if v["reply_parameters"]["allow_sending_without_reply"] != true {
+                            return Json(json!({"ok":false,"error_code":400,"description":"Bad Request: message to reply not found"}));
+                        }
+                    }
                     let mut log = output.lock().unwrap();
                     let id = log.len() + 17;
-                    let done = v["text"] == "ответ";
                     log.push(v);
-                    if done { observed.notify_one(); }
                     json!({"message_id":id})
                 },
                 "getUpdates"=>{
@@ -157,7 +164,7 @@ async fn friends(opening: [Value; 2], menu: &str) {
                         10 if log.iter().any(|v|v["text"].as_str().is_some_and(|t|t.starts_with("Группа подключена"))) =>
                             json!([msg(10,-5,1,"/connect")]),
                         11 if log.iter().any(|v|v["text"].as_str().is_some_and(|t|t.starts_with("Группа уже подключена"))) => {
-                            if let Some(at) = log.iter().position(|v| v["text"] == "первое сообщение Дота") {
+                            if let Some(at) = log.iter().position(|v| v["text"].as_str().is_some_and(|t|t.starts_with("Группа подключена"))) {
                                 let mut reply = msg(11,-5,2,"привет");
                                 reply["message"]["reply_to_message"] = json!({"message_id": at + 17, "from": {"id":22,"is_bot":true}});
                                 json!([reply.clone(), reply])
@@ -165,6 +172,8 @@ async fn friends(opening: [Value; 2], menu: &str) {
                                 json!([])
                             }
                         }
+                        12 if log.iter().any(|v|v["text"] == "ответ") =>
+                            json!([msg(12,-5,2,"/ask пропавшая цель")]),
                         _=>json!([]),
                     }
                 },
@@ -176,6 +185,8 @@ async fn friends(opening: [Value; 2], menu: &str) {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = calls.clone();
+    let checked = completed.clone();
+    let tried = orphan_attempts.clone();
     let task = tokio::spawn(run(root.to_owned(), base, move |tool, args: Value| {
         let mut log = seen.lock().unwrap();
         let result = match tool {
@@ -190,20 +201,31 @@ async fn friends(opening: [Value; 2], menu: &str) {
                 json!({})
             }
             "session_messages" if args["session_ref"] == "session:child" => {
-                let mut messages = vec![json!({"id":"first","role":"assistant","text":"первое сообщение Дота"})];
+                let mut messages = vec![json!({"id":"first","role":"assistant","text":"unbound-opening-fixture"})];
                 if let Some(delivered) = log.get(2) {
                     messages.extend([
                         json!({"id":"u","role":"user","text":delivered["message"]}),
                         json!({"id":"a","role":"assistant","text":"ответ"}),
                     ]);
                 }
-                json!({"page":{"messages":messages,"ended_message_ids":["first","a"]}})
+                if let Some(delivered) = log.get(3) {
+                    messages.extend([
+                        json!({"id":"u2","role":"user","text":delivered["message"]}),
+                        json!({"id":"a2","role":"assistant","text":"orphaned-fixture-response"}),
+                        json!({"id":"local","role":"user","text":"synthetic-local-only-fixture"}),
+                        json!({"id":"unbound","role":"assistant","text":"unbound-local-fixture"}),
+                    ]);
+                    // A later poll proves that the preceding rows were handled,
+                    // including the refused/orphaned reply and unbound output.
+                    if !tried.lock().unwrap().is_empty() { checked.notify_one(); }
+                }
+                json!({"page":{"messages":messages,"ended_message_ids":["first","a","a2","unbound"]}})
             }
             _ => json!({"page":{"messages":[],"ended_message_ids":[]}}),
         };
         async move { Ok(result) }
     }));
-    tokio::time::timeout(Duration::from_secs(15), completed.notified())
+    tokio::time::timeout(Duration::from_secs(20), completed.notified())
         .await
         .expect("the same Dot should answer the Telegram reply");
     task.abort();
@@ -211,7 +233,7 @@ async fn friends(opening: [Value; 2], menu: &str) {
     let _ = task.await;
     let _ = server.await;
     let log = calls.lock().unwrap();
-    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log.len(), 4, "{log:?}");
     assert_eq!(log[0]["parent"], "session:a");
     let first = log[0]["prompt"].as_str().unwrap();
     assert!(
@@ -221,17 +243,24 @@ async fn friends(opening: [Value; 2], menu: &str) {
     assert_eq!(log[0]["request_key"], log[1]["request_key"]);
     assert_eq!(log[2]["session_ref"], "session:child");
     assert_eq!(log[2]["message"], "Лев: привет");
+    assert_eq!(log[3]["session_ref"], "session:child");
+    assert_eq!(log[3]["message"], "Лев: пропавшая цель");
     let output = sent.lock().unwrap();
     assert!(output.iter().all(|v| v["chat_id"] == -5));
     let texts: Vec<_> = output.iter().map(|v| v["text"].as_str().unwrap()).collect();
-    assert_eq!(texts.len(), 6, "{texts:?}");
+    assert_eq!(texts.len(), 5, "{texts:?}");
     assert!(texts[0].contains(menu), "{texts:?}");
     assert!(texts[1].starts_with("Подключаю: A."));
     assert!(texts[2].starts_with("Группа подключена: A."));
-    assert!(texts.contains(&"первое сообщение Дота"));
     assert!(texts.iter().any(|t| t.starts_with("Группа уже подключена")));
-    assert_eq!(texts[5], "ответ");
-    assert_eq!(output[5]["reply_parameters"]["message_id"], 11);
+    assert_eq!(texts[4], "ответ");
+    assert_eq!(output[4]["reply_parameters"]["message_id"], 11);
+    assert_eq!(output[4]["reply_parameters"]["allow_sending_without_reply"], false);
+    let tried = orphan_attempts.lock().unwrap();
+    assert!((1..=2).contains(&tried.len()), "{tried:?}");
+    assert!(tried.iter().all(|v| v["chat_id"] == -5
+        && v["reply_parameters"]["message_id"] == 12
+        && v["reply_parameters"]["allow_sending_without_reply"] == false), "{tried:?}");
     let state: Value = serde_json::from_slice(
         &fs::read(root.join("telegram-mirror-state.json")).unwrap(),
     )
