@@ -141,24 +141,33 @@ pub(super) fn legacy_chat_due(entry: Option<(u32, u64)>, now: u64, sent: Option<
     })
 }
 
-/// No terminal turn and no sign of movement is a quiet sample, even if the
-/// history request succeeded. Back it off like a failed read.
-pub(super) fn legacy_chat_read(open: bool, turns_recorded: &[bool]) -> Read {
-    if open || turns_recorded.iter().any(|done| !done) {
-        Read::Active
-    } else if turns_recorded.is_empty() {
-        Read::Failed
-    } else {
-        Read::Settled
+/// A quiet poll can look open without yielding a turn. Only a terminal
+/// observation can settle discovery, after its callback work is resolved.
+pub(super) fn legacy_chat_read(open: bool, terminal_resolved: Option<bool>) -> Read {
+    match terminal_resolved {
+        None | Some(false) => Read::Failed,
+        Some(true) if !open => Read::Settled,
+        Some(true) => Read::Active,
     }
+}
+
+/// A newer send gets a fresh watch, not the remaining budget of an old turn.
+fn after_legacy_read(
+    entry: Option<(u32, u64)>, read: Read, now: u64, sent: Option<u64>,
+) -> Option<(u32, u64)> {
+    let prior = if sent_after(entry, sent) { None } else { entry };
+    after_read(prior, read, now)
 }
 
 #[test]
 fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send() {
+    assert_eq!(legacy_chat_read(true, Some(false)), Read::Failed);
+    assert_eq!(legacy_chat_read(false, Some(false)), Read::Failed);
+    assert_eq!(legacy_chat_read(true, Some(true)), Read::Active);
     // The AHAP callback projection reports an empty successful read as open.
-    assert_eq!(legacy_chat_read(true, &[]), Read::Failed);
-    assert_eq!(legacy_chat_read(false, &[true, false]), Read::Active);
-    let settled = after_read(None, legacy_chat_read(false, &[true]), 100);
+    assert_eq!(legacy_chat_read(true, None), Read::Failed);
+    assert_eq!(legacy_chat_read(false, None), Read::Failed);
+    let settled = after_legacy_read(None, legacy_chat_read(false, Some(true)), 100, Some(99));
     assert!(!legacy_chat_due(settled, 180_000, Some(99)));
     assert!(legacy_chat_due(settled, 180_000, Some(101)));
     assert!(!legacy_chat_due(None, 8 * 3_600_000, Some(0)));
@@ -166,13 +175,22 @@ fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send()
     let mut now = 0;
     for attempts in 1..=SETTLED_FAILURES {
         assert!(legacy_chat_due(entry, now, None));
-        entry = after_read(entry, legacy_chat_read(true, &[]), now);
+        entry = after_legacy_read(entry, legacy_chat_read(true, None), now, None);
         assert_eq!(entry, Some((attempts, now)));
         assert!(!legacy_chat_due(entry, now + gap_ms(attempts) - 1, None));
         now += gap_ms(attempts);
     }
     assert!(!legacy_chat_due(entry, now, None));
     assert!(legacy_chat_due(entry, now, Some(now)));
+    assert_eq!(after_legacy_read(entry, Read::Failed, now, Some(now)), Some((1, now)));
+}
+
+pub(super) fn settle_legacy(key: &RegistrationKey, read: Read, now: u64, sent: Option<u64>) {
+    let Ok(mut book) = book().lock() else { return };
+    match after_legacy_read(book.get(key).copied(), read, now, sent) {
+        Some(entry) => { book.insert(key.clone(), entry); }
+        None => { book.remove(key); }
+    }
 }
 
 /// Callback-input reads are always recorded, while preserving any failure count.

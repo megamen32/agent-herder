@@ -76,6 +76,7 @@ struct Work {
     child: TrackedChild,
     native: bool,
     stamp: Option<i64>,
+    sent: Option<u64>,
     previous: Option<CallbackStamp>,
     explicit: std::sync::Arc<HashSet<(String,String)>>,
     /// Read for an end-of-turn event or its follow-up.
@@ -244,7 +245,7 @@ fn plan_observed(
             rows.push((key.clone(),owner.index,choice.urgent));
             work.insert(key.clone(),Work {
                 owner:owner.index,previous:state.seen.get(&key).copied(),key,child,
-                native:choice.native,stamp,explicit:explicit.clone(),event,
+                native:choice.native,stamp,sent,explicit:explicit.clone(),event,
                 event_generation,
             });
         }
@@ -280,7 +281,7 @@ fn admission_needs_retry(admission: &Result<Result<completion::Admission,complet
 fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
     let mut result = WorkResult::default();
     if stopping::requested() { return result; }
-    let Work { key,child,native,stamp,previous,explicit,.. } = work;
+    let Work { key,child,native,stamp,sent,previous,explicit,.. } = work;
     let event_feed = child_owner.callback_events.is_some();
     let policy = &child_owner.policy;
     let Ok(authority) = ScopedAuthority::new(policy.db.clone(),policy.gate.clone(),policy.generation.clone())
@@ -290,7 +291,9 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
     let gate = readiness::gate(child_owner,&reference,&parent);
     readiness::emit(child_owner,&authority,&reference,&target.native_session_id,&parent,&gate);
     let controlled = child_owner.callback_control.is_some();
-    let Some(((child,address),Ok(observation))) = scan_work(
+    let callback_inputs = profiles::profile(&child_owner.harness).callback_inputs;
+    let legacy = callback_inputs && completion.is_none();
+    let Some(((child,address),(Ok(observation),read_started))) = scan_work(
         native,controlled,
         || authorize_reference(&child_owner.identity,policy,&child_owner.instance,&reference)
             .ok().map(|(child,address,_)|(child,address)),
@@ -300,24 +303,15 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
         |(_,address)| child_owner.callback_running(address),
         |(child,address)| {
             result.reads += 1;
+            let read_started = now();
             let stamp = stamp.filter(|_| controlled && address.native_session_id == target.native_session_id);
             let observation = child_owner.callback_turns(address,child,completion.as_ref().map(|callback|callback.turn_id.as_str()));
             result.open = observation.as_ref().is_ok_and(|observed| observed.open);
-            if profiles::profile(&child_owner.harness).callback_inputs {
-                if completion.is_some() {
+            if callback_inputs {
+                if !legacy {
                     read_backoff::settle_callback_input(&key, now());
-                } else {
-                    let observed = observation.as_ref().ok();
-                    let recorded: Vec<bool> = observed.filter(|o| !o.turns.is_empty()).map(|o| {
-                        let db = read_store(policy).ok();
-                        o.turns.iter().map(|turn| db.as_ref().is_some_and(|db| {
-                            callback_recorded_in(db, &reference, &turn.turn_id)
-                        })).collect()
-                    }).unwrap_or_default();
-                    let read = read_backoff::legacy_chat_read(
-                        observed.is_some_and(|o| o.open), &recorded,
-                    );
-                    read_backoff::settle(&key, read, now());
+                } else if observation.is_err() {
+                    read_backoff::settle_legacy(&key, read_backoff::Read::Failed, read_started, sent);
                 }
             } else if turn_end::books_reads(read_backoff::polled(child_owner),event_feed,controlled)
                 || (event_feed && controlled && observation.is_err())
@@ -339,9 +333,10 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
                 Err("observation_busy") => busy_stamp(previous,stamp),
                 Err(_) => CallbackStamp::settled(stamp),
             });
-            observation
+            (observation,read_started)
         },
     ) else { return result; };
+    let terminal_seen = !observation.turns.is_empty();
     let prefix = completion::callback_message_prefix();
     let wanted = observation.turns.into_iter().filter(|turn| {
         gate.admits(turn, completion.as_ref(), &explicit, &reference)
@@ -400,9 +395,17 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
             // overwritten or leased. Re-observe after backoff in case an
             // operator repairs the evidence, not in a hot loop.
             herder::application::log_queue::line("parent callback discovery: unresolved outbox identity");
-            read_backoff::settle(&key,read_backoff::Read::Failed,now());
+            if !legacy {
+                read_backoff::settle(&key,read_backoff::Read::Failed,now());
+            }
         }
         result.retry |= admission_needs_retry(&admission);
+    }
+    if legacy {
+        // Once terminal callback work has been admitted, the outbox owns it.
+        // Do not reopen the chat just to check that the admission is recorded.
+        let read = read_backoff::legacy_chat_read(result.open, terminal_seen.then_some(!result.retry));
+        read_backoff::settle_legacy(&key, read, read_started, sent);
     }
     if result.retry {
         // Another owner's short commit can temporarily own the same gate.
