@@ -1,12 +1,18 @@
 use super::*;
-use crate::application::coordination::channel::{fold, address::TERM_MS};
+use crate::application::coordination::channel::{address::TERM_MS, fold};
 use serde_json::json;
 
 const NOW: i64 = 10 * TERM_MS;
 fn row(session: &str, by: By, home: &str) -> SessionRow {
     SessionRow {
-        session: session.into(), by, home: Some(home.into()), last_activity: NOW - 1,
-        archived: false, stopped: false, excluded: false, owner: None,
+        session: session.into(),
+        by,
+        home: Some(home.into()),
+        last_activity: NOW - 1,
+        archived: false,
+        stopped: false,
+        excluded: false,
+        owner: None,
     }
 }
 fn topics(channel: Channel) -> Vec<(String, Channel)> {
@@ -27,9 +33,17 @@ fn candidate_table_excludes_unknown_agents_and_non_project_sessions() {
     child.excluded = true;
     let mut stale = row("stale", By::Owner, "shop");
     stale.last_activity = NOW - TERM_MS;
-    let rows = vec![owner, archived, stopped, child, stale,
-        row("agent", By::Agent, "shop"), row("unknown", By::Unknown, "shop"),
-        row("wrong-home", By::Owner, "other")];
+    let rows = vec![
+        owner,
+        archived,
+        stopped,
+        child,
+        stale,
+        row("agent", By::Agent, "shop"),
+        row("unknown", By::Unknown, "shop"),
+        row("wrong-home", By::Owner, "other"),
+        row("temp", By::Owner, "/tmp/shop"),
+    ];
     let result = candidates(&rows, &topics(Channel::default()), NOW);
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].session, "session-owner");
@@ -44,35 +58,67 @@ fn role_transaction_rechecks_holder_and_releases_without_waking() {
     let snapshot = candidates(&rows, &topics(Channel::default()), NOW);
     // A competing holder arrived after the snapshot was read.
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, format!(r#"{{"type":"address","from":"other","name":"coordinator","holder":"other","untilMs":{},"atMs":{}}}"#, NOW+TERM_MS, NOW)).unwrap();
-    assert_eq!(apply(&store, "shop", &snapshot, NOW, "fixture", "m-test").unwrap(), Decision::Keep);
-    assert_eq!(store.read(&path).unwrap().addresses["coordinator"].holder.as_deref(), Some("other"));
+    std::fs::write(&path, format!(r#"{{"type":"address","from":"other","name":"coordinator","kind":"role","holder":"other","untilMs":{},"atMs":{}}}"#, NOW+TERM_MS, NOW)).unwrap();
+    assert_eq!(
+        apply(&store, "shop", &snapshot, NOW, "fixture", "m-test").unwrap(),
+        Decision::Keep
+    );
+    assert_eq!(
+        store.read(&path).unwrap().addresses["coordinator"]
+            .holder
+            .as_deref(),
+        Some("other")
+    );
 
     // An expired holder may be replaced; existing mailbox routing resolves
     // the exact session, without a post that starts a turn.
-    std::fs::write(&path, format!(r#"{{"type":"address","from":"other","name":"coordinator","holder":"other","untilMs":{},"atMs":{}}}"#, NOW-1, NOW-TERM_MS)).unwrap();
-    assert!(matches!(apply(&store, "shop", &snapshot, NOW, "fixture", "m-test").unwrap(), Decision::Assign { .. }));
+    std::fs::write(&path, format!(r#"{{"type":"address","from":"other","name":"coordinator","kind":"role","holder":"other","untilMs":{},"atMs":{}}}"#, NOW-1, NOW-TERM_MS)).unwrap();
+    assert!(matches!(
+        apply(&store, "shop", &snapshot, NOW, "fixture", "m-test").unwrap(),
+        Decision::Assign { .. }
+    ));
     let channel = store.read(&path).unwrap();
     let role = &channel.addresses["coordinator"];
     let holder = role.holder.clone().unwrap();
-    assert_eq!(channel.members[&holder].session.as_deref(), Some("session-a"));
+    assert_eq!(
+        channel.members[&holder].session.as_deref(),
+        Some("session-a")
+    );
     assert_eq!(role.via.as_deref(), Some("herder"));
     assert!(channel.posts.is_empty());
     assert!(crate::application::coordination::channel::due_wakes(&channel, NOW).is_empty());
-    let release = format!(r#"{{"type":"address","from":"{holder}","name":"coordinator","atMs":{}}}"#, NOW+1);
-    let channel = fold(&format!("{}\n{release}", std::fs::read_to_string(&path).unwrap()));
-    assert_eq!(decide(&channel, &snapshot, NOW+2), Decision::Keep);
+    let release = format!(
+        r#"{{"type":"address","from":"{holder}","name":"coordinator","kind":"role","atMs":{}}}"#,
+        NOW + 1
+    );
+    let channel = fold(&format!(
+        "{}\n{release}",
+        std::fs::read_to_string(&path).unwrap()
+    ));
+    assert_eq!(decide(&channel, &snapshot, NOW + 2), Decision::Keep);
 }
 
 #[test]
 fn owner_message_rank_and_override_require_real_new_owner_text() {
     let mut a = row("session-a", By::Owner, "shop");
     let mut b = row("session-b", By::Owner, "shop");
-    a.owner = owner_activity(&page("hello", NOW-3));
-    b.owner = owner_activity(&page("Mail in herder (пастух), topic shop, for test:\n> /main", NOW-1));
-    let live = fold(&format!(r#"{{"type":"address","from":"other","name":"coordinator","holder":"other","untilMs":{},"atMs":{}}}"#, NOW+TERM_MS, NOW-10));
+    a.owner = owner_activity(&page("hello", NOW - 3));
+    b.owner = owner_activity(&page(
+        "Mail in herder (пастух), topic shop, for test:\n> /main",
+        NOW - 1,
+    ));
+    let live = fold(&format!(
+        r#"{{"type":"address","from":"other","name":"coordinator","kind":"role","holder":"other","untilMs":{},"atMs":{}}}"#,
+        NOW + TERM_MS,
+        NOW - 10
+    ));
     let candidates_for = |rows| candidates(rows, &topics(live.clone()), NOW);
-    assert_eq!(decide(&live, &candidates_for(&[a.clone(), b.clone()]), NOW), Decision::Keep);
-    b.owner = owner_activity(&page("/main please", NOW-1));
-    assert!(matches!(decide(&live, &candidates_for(&[a,b]), NOW), Decision::Assign { session, explicit: true, .. } if session == "session-b"));
+    assert_eq!(
+        decide(&live, &candidates_for(&[a.clone(), b.clone()]), NOW),
+        Decision::Keep
+    );
+    b.owner = owner_activity(&page("/main please", NOW - 1));
+    assert!(
+        matches!(decide(&live, &candidates_for(&[a,b]), NOW), Decision::Assign { session, explicit: true, .. } if session == "session-b")
+    );
 }

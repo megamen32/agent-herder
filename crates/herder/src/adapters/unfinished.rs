@@ -53,3 +53,18 @@ pub fn local(home: &Path) -> Vec<Source> {
         Source::new("openchamber", move || openchamber::read(&openchamber)),
     ]
 }
+
+/// Resolve a local session's working folder to its project checkout. The
+/// caller must first establish that this path belongs to an authorized local
+/// instance; a remote cwd is never interpreted on this machine.
+pub fn main_session_home(cwd: &str, home: &std::path::Path) -> Option<String> {
+    let path = std::fs::canonicalize(cwd).ok()?;
+    let home = std::fs::canonicalize(home).ok()?;
+    let allowed = |path: &std::path::Path| {
+        path != home && !path.starts_with("/tmp") && !path.starts_with("/var/tmp")
+    };
+    if !allowed(&path) { return None; }
+    let checkout = std::fs::canonicalize(root::of(path.to_str()?)?).ok()?;
+    if !allowed(&checkout) || !checkout.join(".git").is_dir() { return None; }
+    crate::application::coordination::channel::topic_for_workspace(checkout.to_str()?)
+}
