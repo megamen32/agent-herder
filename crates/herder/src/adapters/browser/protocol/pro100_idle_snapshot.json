@@ -1,0 +1,26 @@
+{
+  "source": "2027-01-02 00:22 MSK; saved Pro100 observer listing, local runner records and retained bridge journal; tabs renumbered, page content removed",
+  "notes": "Lease age is relative to the end of the snapshot minute, not the runner idle clock. Stored labels are from read-only bridge metadata and do not establish live epoch. The regression assumes valid labels to isolate the busy-read clock.",
+  "tabs": [
+    {"tab": 1, "kind": "home", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": false, "lease_age_s": 31113, "retained_acquisitions": 1, "sweep_records": 0},
+    {"tab": 2, "kind": "home", "anchor": false, "reserved": true, "live_lease": false, "stored_runner_label": false, "lease_age_s": null, "retained_acquisitions": 0, "sweep_records": 0},
+    {"tab": 3, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 38, "retained_acquisitions": 124, "sweep_records": 0},
+    {"tab": 4, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 349, "retained_acquisitions": 121, "sweep_records": 0},
+    {"tab": 5, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 113, "retained_acquisitions": 122, "sweep_records": 0},
+    {"tab": 6, "kind": "home", "anchor": false, "reserved": true, "live_lease": false, "stored_runner_label": false, "lease_age_s": null, "retained_acquisitions": 0, "sweep_records": 0},
+    {"tab": 7, "kind": "home", "anchor": false, "reserved": true, "live_lease": false, "stored_runner_label": false, "lease_age_s": 5091, "retained_acquisitions": 38, "sweep_records": 0},
+    {"tab": 8, "kind": "work", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 350, "retained_acquisitions": 154, "sweep_records": 0},
+    {"tab": 9, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 171, "retained_acquisitions": 189, "sweep_records": 0},
+    {"tab": 10, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 292, "retained_acquisitions": 192, "sweep_records": 0},
+    {"tab": 11, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 291, "retained_acquisitions": 66, "sweep_records": 0},
+    {"tab": 12, "kind": "classifier", "anchor": true, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 233, "retained_acquisitions": 191, "sweep_records": 0},
+    {"tab": 13, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 37, "retained_acquisitions": 190, "sweep_records": 0},
+    {"tab": 14, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 233, "retained_acquisitions": 194, "sweep_records": 0},
+    {"tab": 15, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 116, "retained_acquisitions": 128, "sweep_records": 0},
+    {"tab": 16, "kind": "dot", "anchor": false, "reserved": false, "live_lease": true, "stored_runner_label": true, "lease_age_s": 38, "retained_acquisitions": 2400, "sweep_records": 0},
+    {"tab": 17, "kind": "work", "anchor": false, "reserved": false, "live_lease": true, "stored_runner_label": false, "lease_age_s": 30, "retained_acquisitions": 1537, "sweep_records": 0},
+    {"tab": 18, "kind": "work", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 46, "retained_acquisitions": 697, "sweep_records": 0},
+    {"tab": 19, "kind": "classifier", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 113, "retained_acquisitions": 46, "sweep_records": 0},
+    {"tab": 20, "kind": "work", "anchor": false, "reserved": false, "live_lease": false, "stored_runner_label": true, "lease_age_s": 51, "retained_acquisitions": 699, "sweep_records": 0}
+  ]
+}

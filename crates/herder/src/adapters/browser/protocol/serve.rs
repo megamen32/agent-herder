@@ -45,6 +45,10 @@ fn tab_asker(method: &str, params: &Value) -> read_gap::Asker {
     }
 }
 
+#[cfg(test)]
+#[path = "serve_busy_tab_tests.rs"]
+mod busy_tab_tests;
+
 #[test]
 fn status_polls_do_not_extend_the_tab_lifetime() {
     use read_gap::Asker::*;
