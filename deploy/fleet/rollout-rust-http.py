@@ -14,6 +14,7 @@ import shlex
 import re
 import runpy
 import subprocess
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -668,6 +669,29 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
         subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
         raise
 
+def sync_build_lease(root: Path, sha: str) -> str | None:
+    """An optional post-rollout step, including when the old rollout command started us."""
+    git = ["git", "-C", str(root)]
+    keeper = "deploy/build-keeper"
+    installed = Path.home() / ".local/share/agent-herder/build-lease/active/install.sh"
+    try:
+        # Rollback and direct invocations can use scripts from a different checkout.
+        policy = subprocess.check_output([*git, "ls-tree", sha, "--", f"{keeper}/machines.json"], timeout=5)
+        if not policy:
+            if installed.is_file():
+                subprocess.run(["bash", str(installed), "remove"], timeout=15, check=True, stdout=sys.stderr)
+            return None
+        with tempfile.TemporaryDirectory(prefix="herder-build-lease-") as folder:
+            for name in ("install.sh", "build_lease.py", "machines.json"):
+                blob = subprocess.check_output([*git, "show", f"{sha}:{keeper}/{name}"], timeout=5)
+                (Path(folder) / name).write_bytes(blob)
+            subprocess.run(["bash", str(Path(folder) / "install.sh"), "deploy", sha],
+                           timeout=15, check=True, stdout=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"build lease was not synchronized: {error}"
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--resource", default="agent-herder.service")
@@ -730,6 +754,10 @@ def main() -> int:
         config_sha, link_sha, _ = observe_live_revision(catalog, args.unit, running_sha=running_sha)
         main_guard.reconcile_live(config_sha, link_sha, running_sha)
         result = same_revision(args) if args.same_revision_config else post_rollout_check.guard(apply(args, lock), args, lambda a: apply(a, lock), mcp_ready, active_generation)
+        if result.get("state") == "completed" and not args.same_revision_config:
+            if warning := sync_build_lease(ROOT, args.sha):
+                print(f"warning: {warning}", file=sys.stderr)
+                result["build_lease_warning"] = warning
         print(json.dumps(result, sort_keys=True))
     return 0
 

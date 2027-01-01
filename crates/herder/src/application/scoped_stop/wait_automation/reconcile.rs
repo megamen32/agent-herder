@@ -1,38 +1,12 @@
+pub(super) mod decide;
+#[cfg(test)]
+mod decide_tests;
+mod intent;
+use decide::*;
+
 use super::*;
 
 impl WaitAutomationApplication {
-    pub(super) async fn reconcile_intent(
-        &self,
-        identity: &ConnectionIdentity,
-        rule: &WaitRule,
-        grants: Vec<Grant>,
-        mut intent: String,
-        revision: u64,
-        mut state: WaitState,
-    ) -> Result<Value> {
-        if matches!(intent.as_str(), "admitted" | "unknown" | "dispatching") {
-            let reconciler = self.reconciler.clone();
-            let identity = identity.clone();
-            let policy = self.policy.clone();
-            let task = Self::task_id(rule);
-            let _ = tokio::task::spawn_blocking(move || {
-                reconciler.reconcile(identity, grants, task, Some(policy))
-            })
-            .await;
-            intent = self.intent_state(rule)?.ok_or("delivery_intent_missing")?;
-        }
-        state.delivery_task = Some(Self::task_id(rule));
-        if !state.wake_cancelled {
-            state.apply_intent(rule, &intent)?;
-            if matches!(state.phase.as_str(), "confirmed" | "rejected")
-                && state.completed_at.is_none()
-            {
-                state.completed_at = Some(utc_millis(now_ms()?)?);
-            }
-        }
-        self.persist_receipt(rule, revision, state).await?;
-        self.snapshot(rule)
-    }
     pub(super) async fn reconcile_rule(
         &self,
         identity: &ConnectionIdentity,
@@ -53,12 +27,16 @@ impl WaitAutomationApplication {
         if state.settled() {
             return self.snapshot(rule);
         }
-        if state.phase == "armed"
-            && cloud_wait_session(&rule.session_ref).is_none()
-            && !(*capability
+        let is_cloud_session = cloud_wait_session(&rule.session_ref).is_some();
+        let supported = if state.phase == "armed" && !is_cloud_session {
+            let result = capability
                 .get_or_init(|| self.refresh_automatic_continuation())
-                .await)?
-        {
+                .await;
+            *result.as_ref().map_err(|error| *error)?
+        } else {
+            true
+        };
+        if continuation_unsupported(&state.phase, is_cloud_session, supported) {
             state.phase = "failed".into();
             state.detail = Some(CONTINUATION_UNSUPPORTED.into());
             state.completed_at = Some(utc_millis(now_ms()?)?);
@@ -78,7 +56,9 @@ impl WaitAutomationApplication {
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
-        if recover(Wait::snapshot(rule, &state), None)? == "delivery_unknown" {
+        if retry_decision(recover(Wait::snapshot(rule, &state), None)?)
+            == RetryDecision::PreserveUnknown
+        {
             state.phase = "delivery_unknown".into();
             state.detail = Some(
                 "dispatch admission receipt unavailable; automatic resend is forbidden".into(),
@@ -86,104 +66,110 @@ impl WaitAutomationApplication {
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
-        if resume_after::expired(&rule.rule, now_ms()?)? {
-            state.cancel("wait_expired");
-            let _ = self.state_cas(rule, revision, &state)?;
-            return self.snapshot(rule);
-        }
-        match self.validate_proofs(identity, rule) {
-            Ok(locked) => drop(locked),
-            Err(
-                code @ ("human_stop_active"
-                | "human_stop_generation_changed"
-                | "session_binding_changed"),
-            ) => {
-                state.cancel(code);
+        match close_decision(None, resume_after::expired(&rule.rule, now_ms()?)?) {
+            CloseDecision::Expired => {
+                state.cancel("wait_expired");
                 let _ = self.state_cas(rule, revision, &state)?;
                 return self.snapshot(rule);
             }
-            Err(code) => return Err(code),
+            CloseDecision::Continue | CloseDecision::CancelValidation(_) => {}
+        }
+        match self.validate_proofs(identity, rule) {
+            Ok(locked) => drop(locked),
+            Err(code) => match close_decision(Some(code), false) {
+                CloseDecision::CancelValidation(reason) => {
+                    state.cancel(reason);
+                    let _ = self.state_cas(rule, revision, &state)?;
+                    return self.snapshot(rule);
+                }
+                _ => return Err(code),
+            },
         }
         let external_evidence = self.external_condition(identity, rule).await?;
-        if rule.due_unix_ms.is_some() {
-            if !self.timer_ready(rule, revision, &mut state).await? {
-                return self.snapshot(rule);
-            }
-        } else if rule.kind() == "session_completion" {
-            let mut detail = None;
-            for proof in &rule.dependencies {
-                if state
-                    .completed_dependencies
-                    .contains_key(&proof.session_ref)
-                {
-                    continue;
+        match reconcile_trigger(rule.due_unix_ms.is_some(), rule.kind()) {
+            ReconcileTrigger::Timer => {
+                if !self.timer_ready(rule, revision, &mut state).await? {
+                    return self.snapshot(rule);
                 }
-                let source = self.registry.for_proof(identity, proof, false)?;
-                let mut selected = proof.clone();
-                let next = rule.next_dependencies.contains(&proof.session_ref);
-                // The successor of a finished baseline is selected once and
-                // pinned, so a restart keeps waiting for the same turn.
-                let successor = if next {
-                    match state.selected_turns.get(&proof.session_ref) {
-                        Some(pinned) => {
-                            selected.native_turn = Some(pinned.clone());
+            }
+            ReconcileTrigger::SessionCompletion => {
+                let mut detail = None;
+                for proof in &rule.dependencies {
+                    if state
+                        .completed_dependencies
+                        .contains_key(&proof.session_ref)
+                    {
+                        continue;
+                    }
+                    let source = self.registry.for_proof(identity, proof, false)?;
+                    let mut selected = proof.clone();
+                    let next = rule.next_dependencies.contains(&proof.session_ref);
+                    // A finished baseline is only a baseline for the next turn.
+                    // A selected successor stays pinned across restarts.
+                    let successor_id = match dependency_turn_selection(
+                        next,
+                        state.selected_turns.get(&proof.session_ref),
+                        proof.native_turn.as_ref(),
+                    ) {
+                        DependencyTurnSelection::Pinned(pinned) => {
+                            selected.native_turn = Some(pinned);
                             None
                         }
-                        None => proof.native_turn.as_ref().map(|t| t.turn_id.as_str()),
-                    }
-                } else {
-                    None
-                };
-                let waiting = if next {
-                    "waiting for next native turn"
-                } else {
-                    "waiting for the registered turn to complete"
-                };
-                match source.read_turn(&selected, successor).await {
-                    Ok(Some(turn)) => {
-                        if successor.is_some()
-                            && resume_after::matches_dependency(
-                                selected.native_turn.as_ref().map(|t| t.turn_id.as_str()),
-                                true,
-                                &turn.turn_id,
-                            )
-                        {
-                            state
-                                .selected_turns
-                                .insert(proof.session_ref.clone(), turn.clone());
+                        DependencyTurnSelection::Successor(id) => Some(id),
+                        DependencyTurnSelection::Registered => None,
+                    };
+                    let waiting = dependency_waiting_message(next);
+                    let successor = successor_id.as_deref();
+                    match source.read_turn(&selected, successor).await {
+                        Ok(Some(turn)) => {
+                            match dependency_update(
+                                successor.is_some(),
+                                selected.native_turn.as_ref(),
+                                &turn,
+                            ) {
+                                DependencyUpdate::PinnedAndWaiting => {
+                                    state.selected_turns.insert(proof.session_ref.clone(), turn);
+                                    detail = Some(waiting.into());
+                                }
+                                DependencyUpdate::PinnedAndCompleted => {
+                                    state
+                                        .selected_turns
+                                        .insert(proof.session_ref.clone(), turn.clone());
+                                    state
+                                        .completed_dependencies
+                                        .insert(proof.session_ref.clone(), turn);
+                                }
+                                DependencyUpdate::Completed => {
+                                    state
+                                        .completed_dependencies
+                                        .insert(proof.session_ref.clone(), turn);
+                                }
+                                DependencyUpdate::Waiting => detail = Some(waiting.into()),
+                            }
                         }
-                        // A finished baseline is the baseline of the next turn,
-                        // never proof that this wait already fired.
-                        if wait_sources::completion_turn_matches(
-                            selected.native_turn.as_ref(),
-                            &turn,
-                        ) {
-                            state
-                                .completed_dependencies
-                                .insert(proof.session_ref.clone(), turn);
-                        } else {
-                            detail = Some(waiting.into());
-                        }
+                        Ok(None) => detail = Some(waiting.into()),
+                        Err(code) => detail = Some(code.into()),
                     }
-                    Ok(None) => detail = Some(waiting.into()),
-                    Err(code) => detail = Some(code.into()),
+                }
+                state.detail = detail;
+                if !self.state_cas(rule, revision, &state)? {
+                    return self.snapshot(rule);
+                }
+                (revision, state) = self.read_state(rule)?;
+                if !Wait::snapshot(rule, &state).ready(0) {
+                    return self.snapshot(rule);
                 }
             }
-            state.detail = detail;
-            if !self.state_cas(rule, revision, &state)? {
-                return self.snapshot(rule);
-            }
-            (revision, state) = self.read_state(rule)?;
-            if !Wait::snapshot(rule, &state).ready(0) {
-                return self.snapshot(rule);
-            }
+            ReconcileTrigger::ExternalObservation => {}
         }
-        if resume_after::expired(&rule.rule, now_ms()?)? {
+        if close_decision(None, resume_after::expired(&rule.rule, now_ms()?)?)
+            == CloseDecision::Expired
+        {
             state.cancel("wait_expired");
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
-        if let Some(evidence) = external_evidence {
+        if let Some(mut evidence) = external_evidence {
             state.begin_dispatch()?;
             if !self.state_cas(rule, revision, &state)? {
                 return self.snapshot(rule);
@@ -218,38 +204,32 @@ impl WaitAutomationApplication {
                 state.delivery_task = Some(Self::task_id(rule));
                 state.apply_intent(rule, &intent)?;
             } else if !state.wake_cancelled {
-                let none = result
-                    .as_ref()
-                    .and_then(|r| r.structured_content.as_ref())
-                    .and_then(|v| v.get("effect"))
-                    == Some(&json!("none"));
-                state.missing_intent(none);
+                let delivery = delivery_decision(
+                    result
+                        .as_ref()
+                        .and_then(|r| r.structured_content.as_ref())
+                        .and_then(|v| v.get("effect")),
+                );
+                state.missing_intent(delivery == DeliveryDecision::Retry);
             }
-            if matches!(state.phase.as_str(), "confirmed" | "rejected")
-                && state.completed_at.is_none()
-            {
+            if needs_completion_timestamp(&state.phase, state.completed_at.as_deref()) {
                 state.completed_at = Some(utc_millis(now_ms()?)?);
             }
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
-        // Every acquisition uses the nonblocking pinned gate primitive. A
-        // competing multi-source admission therefore defers, never waits while
-        // holding another gate. Recheck every source under its canonical gate. Foreign dependency
-        // gates stay held through bounded native handoff; the ordinary deliver
-        // gate serializes the parent and same-authority dependencies with stop.
+        // Nonblocking pinned gates defer competing admission; foreign dependency
+        // gates stay held through handoff, while the parent gate serializes with stop.
         let mut locked = match self.validate_proofs(identity, rule) {
             Ok(v) => v,
-            Err(
-                code @ ("human_stop_active"
-                | "human_stop_generation_changed"
-                | "session_binding_changed"),
-            ) => {
-                state.cancel(code);
-                let _ = self.state_cas(rule, revision, &state)?;
-                return self.snapshot(rule);
-            }
-            Err(code) => return Err(code),
+            Err(code) => match close_decision(Some(code), false) {
+                CloseDecision::CancelValidation(reason) => {
+                    state.cancel(reason);
+                    let _ = self.state_cas(rule, revision, &state)?;
+                    return self.snapshot(rule);
+                }
+                _ => return Err(code),
+            },
         };
         state.begin_dispatch()?;
         if !Self::state_cas_locked(
@@ -295,16 +275,28 @@ impl WaitAutomationApplication {
             .await;
             drop(dependency_guards);
             let (revision, mut state) = self.read_state(rule)?;
-            match result {
-                Ok(Ok(_receipt)) => {
+            match cloud_send_decision(
+                matches!(&result, Ok(Ok(_))),
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.as_ref().err())
+                    .map(|e| e.code),
+            ) {
+                CloudSendDecision::Confirmed => {
                     state.phase = "confirmed".into();
                     state.completed_at = Some(utc_millis(now_ms()?)?);
                 }
-                Ok(Err(error)) => {
-                    state.phase = cloud_failure_phase(&error).into();
+                CloudSendDecision::Failed => {
+                    let error = result
+                        .as_ref()
+                        .expect("failed result")
+                        .as_ref()
+                        .unwrap_err();
+                    state.phase = cloud_failure_phase(error).into();
                     state.detail = Some(error.code.into());
                 }
-                Err(_) => {
+                CloudSendDecision::Unconfirmed => {
                     state.phase = "delivery_unknown".into();
                     state.detail = Some("cloud_send_unconfirmed".into());
                 }
@@ -334,15 +326,15 @@ impl WaitAutomationApplication {
             state.delivery_task = Some(Self::task_id(rule));
             state.apply_intent(rule, &intent)?;
         } else if !state.wake_cancelled {
-            let none = result
-                .as_ref()
-                .and_then(|r| r.structured_content.as_ref())
-                .and_then(|v| v.get("effect"))
-                == Some(&json!("none"));
-            state.missing_intent(none);
+            let delivery = delivery_decision(
+                result
+                    .as_ref()
+                    .and_then(|r| r.structured_content.as_ref())
+                    .and_then(|v| v.get("effect")),
+            );
+            state.missing_intent(delivery == DeliveryDecision::Retry);
         }
-        if matches!(state.phase.as_str(), "confirmed" | "rejected") && state.completed_at.is_none()
-        {
+        if needs_completion_timestamp(&state.phase, state.completed_at.as_deref()) {
             state.completed_at = Some(utc_millis(now_ms()?)?);
         }
         let _ = self.state_cas(rule, revision, &state)?;

@@ -219,42 +219,58 @@ UI ставит команда [`herder-rollout`](rollout.md) после рес�
 отменяет. На сервере UI не собирается. `herder-rollout back` возвращает и UI. Сам `rollout-rust-http.py` UI не трогает.
 Вручную: `cd /var/www/agent-herder-ui && ln -s <прежний> .next && mv -T .next current`.
 
+### Аренда места для сборок
+
+`herder-rollout apply` берёт `build_lease.py`, установщик и политику `deploy/build-keeper/machines.json`
+из того же коммита, что и новый herder. Ошибка этого необязательного шага — предупреждение, не
+причина откатывать herder. Архивы каналов `dev` и `stable` несут те же файлы.
+На server-100 установка включает обёртки обычных команд; на server-88, server-44 и машинах,
+не указанных в политике, они отключены. Чужие файлы и ссылки в PATH не меняются.
+Если `~/.local/bin/pytest` уже занят, обёртка ставится в `~/bin/pytest`;
+для её работы `~/bin` должен быть раньше `~/.local/bin` в PATH.
+
+В «Настройках → Сборки: ограничитель ресурсов» выключение убирает ссылки, которыми управляет
+herder. Даже если ссылки не удалось обновить, новые вызовы идут сразу в настоящие программы:
+сама обёртка читает `BUILD_LEASE_ENABLED` из `~/.config/agent-herder/herder.env` на каждом вызове.
+Перезапуск не нужен. Программа работает и при остановленном herder. Страница «Ресурсы» и
+`resource_status` читают одну и ту же книгу `~/.local/state/build-lease/book.json`, не меняя её.
+
 ## Сторож расписаний
 
 Linux-релиз несёт TypeScript 5.9.3 и необходимые стандартные декларации рядом
-с \`herder-http\`, в \`typescript/lib\`. Распаковку проверяет \`SHA256SUMS\`, а
+с `herder-http`, в `typescript/lib`. Распаковку проверяет `SHA256SUMS`, а
 staging и promote сверяют содержимое с манифестом релиза. Бинарник предпочитает
 эту копию независимо от рабочего каталога. Для сборки из исходников без
-комплекта по-прежнему можно задать \`AGENT_HERDER_TYPESCRIPT_MODULE\` или
-использовать локальный \`node_modules\`. Node остаётся системной зависимостью.
+комплекта по-прежнему можно задать `AGENT_HERDER_TYPESCRIPT_MODULE` или
+использовать локальный `node_modules`. Node остаётся системной зависимостью.
 
 После установки релиза на server-100 включите независимый пользовательский
 юнит для каждого владельца, который исполняет расписания. В
-\`~/.config/agent-herder/cron-watch-<owner>.env\` укажите
-\`WORKFLOW_STORE=/абсолютный/путь/state.workflows.json\` (рядом с базой этого
-владельца). Юнит берёт \`NOTIFY_CENTER_EVENT_URL\`, \`NOTIFY_CENTER_TOKEN\`,
-\`NOTIFY_CENTER_PROJECT\` и \`NOTIFY_CENTER_RECIPIENT\` из \`herder.env\`. Токен
-должен иметь право публиковать инциденты уровня \`important\` для этой цели.
+`~/.config/agent-herder/cron-watch-<owner>.env` укажите
+`WORKFLOW_STORE=/абсолютный/путь/state.workflows.json` (рядом с базой этого
+владельца). Юнит берёт `NOTIFY_CENTER_EVENT_URL`, `NOTIFY_CENTER_TOKEN`,
+`NOTIFY_CENTER_PROJECT` и `NOTIFY_CENTER_RECIPIENT` из `herder.env`. Токен
+должен иметь право публиковать инциденты уровня `important` для этой цели.
 
-\`\`\`bash
+```bash
 install -m 0644 deploy/systemd/herder-cron-watch@.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now herder-cron-watch@<owner>.service
 journalctl --user -u herder-cron-watch@<owner>.service
-\`\`\`
+```
 
 Сторож не зависит от процесса Herder и читает атомарный файл автоматизаций
 без записи. На пятиминутной границе при просроченных расписаниях он публикует
-\`herder.cron-stalled\` в Notice Place. Повтор после сетевой ошибки использует
+`herder.cron-stalled` в Notice Place. Повтор после сетевой ошибки использует
 тот же ключ инцидента. Если вы вернулись к релизу без сторожа, уже запущенный
 сторож может читать его файл; перед перезапуском юнита верните релиз с
-\`--watch-workflow-cron\`.
+`--watch-workflow-cron`.
 
 Приёмка — только с отдельным хранилищем, расписанием раз в минуту и
 изолированной Notice Place целью без эскалации на телефон и без уведомлений
 владельцу. Запустите распакованный релиз из пустого рабочего каталога и
 дождитесь запуска. Затем в этом экземпляре заставьте запуск Node возвращать
 ошибку, не меняя сохранённый workflow. В журнале и диагностике автоматизации
-должна появиться причина, а \`next_fire_at_ms\` должен остаться прежним.
+должна появиться причина, а `next_fire_at_ms` должен остаться прежним.
 Сверьте время наступления пятиминутного порога с квитанцией Notice Place.
 Верните Node и проверьте, что тот же слот принят и диагностика очистилась.
