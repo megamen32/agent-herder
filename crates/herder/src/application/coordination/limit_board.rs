@@ -1,6 +1,7 @@
 //! Every subscription for the page «Лимиты»: names a person understands, one
 //! bar per window with the mark of time passed, and one line on top. Pure:
 //! the plan readings, the cached limits and `now` are arguments.
+use super::quota_targets::Targets;
 use crate::application::account_names::{Account, Names, identify};
 use crate::domain::limit_period::{AHEAD_POINTS, mark, period, period_genitive, same_week, window_length};
 use serde_json::{Value, json};
@@ -252,6 +253,40 @@ pub fn read_weekly(plans: &Value, now: i64) -> Value {
     json!(read)
 }
 
+/// The fresh account-wide weekly reading that the bar and hand-out use.
+pub fn target_weeks(plans: &Value, now: i64) -> Value {
+    let mut read = Vec::new();
+    for plan in plans.as_array().into_iter().flatten() {
+        let Some(provider) = plan["provider"].as_str().filter(|p| title(p).is_some()) else { continue };
+        for row in plan_rows(plan).iter().filter(|row| unavailable_reason(row).is_none()) {
+            let id = row["backend_id"].as_str().unwrap_or(provider);
+            let tightest = raw_windows(row).into_iter().flatten().filter_map(|w| {
+                let reset = w["reset_at"].as_i64()?;
+                if kind(w).as_deref() != Some("weekly") || reset <= now { return None; }
+                let used = w["used_percent"].as_f64()?;
+                Some((if w["limit_reached"] == true { 100. } else { used }, reset))
+            }).reduce(|a, b| if b.0 > a.0 { b } else { a });
+            if let Some((used, reset)) = tightest {
+                read.push(json!({"provider":provider,"backendId":id,"usedPercent":used,"resetAt":reset}));
+            }
+        }
+    }
+    json!(read)
+}
+
+#[test]
+fn targets_see_the_tightest_live_week_not_the_short_window_or_an_expired_week() {
+    let source = json!([{"provider":"minimax","accounts":[{"backend_id":"a","windows":[
+        {"window":"session","used_percent":99,"reset_at":5000},
+        {"window":"weekly","used_percent":91,"reset_at":20},
+        {"window":"weekly","used_percent":48,"reset_at":4000},
+        {"window":"weekly","used_percent":35,"reset_at":5000}
+    ]}]}]);
+    assert_eq!(target_weeks(&source, 21), json!([
+        {"provider":"minimax","backendId":"a","usedPercent":48.,"resetAt":4000}
+    ]));
+}
+
 fn same_read_week(read: &Value, provider: &str, id: &str, source: &Value, bars: &[Value], now: i64) -> Option<f64> {
     let (used, reset) = weekly_bar(bars, now)?;
     let (raw, raw_reset) = raw_week(source, now)?;
@@ -393,7 +428,7 @@ fn entries_with_rates(
     names: &[(String, i64)],
     own: &Names,
     now: i64,
-    estimates: Option<WeeklyEstimates<'_>>,
+    weekly: Option<WeeklyBoard<'_>>,
 ) -> Vec<(Value, Account)> {
     let known = plan_names(limits);
     let mut out = Vec::new();
@@ -421,13 +456,24 @@ fn entries_with_rates(
                 "account":whose.name(),"plan":name,"known":!bars.is_empty(),"windows":bars});
             if bars.is_empty() {
                 entry["reason"] = json!(reason(row));
-            } else if let Some(WeeklyEstimates { rates, read, medium_costs }) = estimates {
+            } else if let Some(WeeklyBoard { estimates: WeeklyEstimates { rates, read, medium_costs }, .. }) = weekly {
                 if unavailable_reason(row).is_none()
                     && estimate_name_is_unique(known_account, names, &bars, now)
                     && let Some(raw) = same_read_week(read, provider, id, row, &bars, now)
                     && let Some(left) = weekly_tokens(&entry, rates, now, raw, medium_costs)
                 {
                     entry["left"] = left;
+                }
+            }
+            if let Some((targets, quota_weeks)) = weekly.and_then(|weekly| weekly.targets)
+                && let Some(week) = entry["windows"].as_array_mut().into_iter().flatten()
+                    .find(|bar| bar["name"] == "Неделя")
+            {
+                let active = targets.bar(provider, id, week, quota_weeks, now);
+                let can_set = Targets::available(quota_weeks, provider, id, now);
+                if can_set || active.is_some() {
+                    week["targetControl"] = json!({"provider":provider,"account":id,
+                        "canSet":can_set,"active":active});
                 }
             }
             out.push((entry, whose));
@@ -515,12 +561,24 @@ pub struct WeeklyEstimates<'a> {
     pub medium_costs: &'a Value,
 }
 
+#[derive(Clone, Copy)]
+pub struct WeeklyBoard<'a> {
+    pub estimates: WeeklyEstimates<'a>,
+    /// Saved targets and the current raw quota weeks used to evaluate them.
+    pub targets: Option<(&'a Targets, &'a Value)>,
+}
+
 /// Same public board, with optional estimates joined only to actual weekly
 /// read evidence. Duplicate resolved account IDs cannot choose a rate.
 pub fn board_with_rates(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>,
     names: &[(String, i64)], own: &Names, now: i64, estimates: WeeklyEstimates<'_>) -> Value {
+    board_with_targets(plans, limits, account_plans, names, own, now, WeeklyBoard { estimates, targets: None })
+}
+
+pub fn board_with_targets(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>,
+    names: &[(String, i64)], own: &Names, now: i64, weekly: WeeklyBoard<'_>) -> Value {
     let mut subs: Vec<Value> = entries_with_rates(plans, limits, account_plans, names, own, now,
-        Some(estimates)).into_iter().map(|(entry, _)| entry).collect();
+        Some(weekly)).into_iter().map(|(entry, _)| entry).collect();
     let mut counts = BTreeMap::new();
     for account in subs.iter().filter_map(|sub| sub["accountId"].as_str()) {
         *counts.entry(account.to_owned()).or_insert(0usize) += 1;
@@ -544,6 +602,10 @@ pub fn week_period(limit: &Value) -> Option<u64> {
 pub fn with_account_marks(limit: &mut Value, now: i64) {
     let length = week_period(limit);
     for account in limit["accounts"].as_object_mut().into_iter().flat_map(|a| a.values_mut()) {
+        if let Some(fields) = account.as_object_mut() {
+            fields.remove("quotaTargetId");
+            fields.remove("quotaWeekSize");
+        }
         if let Some(left) = account["weekLeft"].as_f64() {
             let whole = period(account["weekReset"].as_i64(), length, account["weekSpendAt"].as_i64(), now);
             account["weekMark"] = mark(100. - left, whole, now);

@@ -62,16 +62,15 @@ use super::*;
     }
     #[test]
     fn messages_resolve_an_exact_registered_native_session_id_without_adoption() {
-        let f = Fixture::new();
-        f.own();
-        f.create(
-            "alice",
-            "owned-ses",
-            &f.policy.instance,
-            "ses_e24e15569ffeFe7Jwln5mtFqu3",
+        let mut f = Fixture::new();
+        f.policy.harness = "external-ahap".into();
+        f.create("alice", "owned-ses", &f.policy.instance, "tenant::thread");
+        assert!(
+            authorize_reference(&identity("bob"), &f.policy, &f.policy.instance, "tenant::thread")
+                .is_err()
         );
         let request = catalog::Request::Session(catalog::Session::Messages {
-            session_ref: "ses_e24e15569ffeFe7Jwln5mtFqu3".into(),
+            session_ref: "tenant::thread".into(),
             cursor: None,
             last: None,
         });
@@ -79,19 +78,19 @@ use super::*;
             assert_eq!(method, "getSessionMessages");
             assert_eq!(
                 params,
-                json!({"id": "ses_e24e15569ffeFe7Jwln5mtFqu3", "limit": 200})
+                json!({"id": "tenant::thread", "limit": 200})
             );
             Ok(json!([{"id":"message-1","role":"user","text":"native read"}]))
         }));
         assert_eq!(result["session_ref"], "owned-ses");
         assert_eq!(
             result["requested_reference"],
-            "ses_e24e15569ffeFe7Jwln5mtFqu3"
+            "tenant::thread"
         );
         assert_eq!(result["reference_kind"], "native_session_id");
         assert_eq!(
             result["native_session_id"],
-            "ses_e24e15569ffeFe7Jwln5mtFqu3"
+            "tenant::thread"
         );
         assert_eq!(result["page"]["messages"][0]["text"], "native read");
     }

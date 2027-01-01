@@ -44,21 +44,13 @@ fn archive_message(native_id: &str, index: usize, line: &str) -> Option<Value> {
     }))
 }
 
-fn message_tail(
-    native_id: &str,
-    lines: impl Iterator<Item = std::io::Result<String>>,
-    limit: usize,
-) -> Result<Value, ()> {
-    let mut rows = VecDeque::new();
-    for (i, line) in lines.enumerate() {
-        if let Some(row) = archive_message(native_id, i, &line.map_err(|_| ())?) {
-            rows.push_back(row);
-            if rows.len() > limit {
-                rows.pop_front();
-            }
+fn push_message(rows: &mut VecDeque<Value>, native_id: &str, index: usize, line: &str, limit: usize) {
+    if let Some(row) = archive_message(native_id, index, line) {
+        rows.push_back(row);
+        if rows.len() > limit {
+            rows.pop_front();
         }
     }
-    Ok(json!(rows))
 }
 
 pub fn messages(sessions: &Path, native_id: &str, limit: usize) -> Result<Value, ()> {
@@ -92,7 +84,12 @@ pub fn messages(sessions: &Path, native_id: &str, limit: usize) -> Result<Value,
         }
     }
     let file = fs::File::open(source.ok_or(())?.join("messages.jsonl")).map_err(|_| ())?;
-    message_tail(native_id, BufReader::new(file).lines(), limit)
+    let mut rows = VecDeque::new();
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|_| ())?;
+        push_message(&mut rows, native_id, index, &line, limit);
+    }
+    Ok(json!(rows))
 }
 
 #[cfg(test)]
@@ -126,8 +123,11 @@ mod tests {
             "invalid",
             r#"{"message":{"role":"assistant","content":"last"}}"#,
         ];
-        let tail = message_tail("s", lines.into_iter().map(|line| Ok(line.to_owned())), 1).unwrap();
-        assert_eq!(tail.as_array().unwrap().len(), 1);
+        let mut tail = VecDeque::new();
+        for (index, line) in lines.into_iter().enumerate() {
+            push_message(&mut tail, "s", index, line, 1);
+        }
+        assert_eq!(tail.len(), 1);
         assert_eq!(tail[0]["id"], "s:2");
     }
 }

@@ -418,6 +418,9 @@ jobs:
         run: |
           for c in ${{ steps.affected.outputs.crates }}; do
             m="crates/$c/Cargo.toml"
+            if [ "$c" = herder ] && [ "${{ matrix.part }}" != others ]; then
+              cargo test --locked --manifest-path "$m" --test opencode_read_cli_smoke compiled_cli_reads_v2_fixture_over_jsonl_stdio -- --exact
+            fi
             if [ "${{ matrix.part }}" = draft ]; then
               lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
               cargo test --locked --manifest-path "$m" $lib --bins --no-fail-fast
@@ -538,6 +541,9 @@ jobs:
   integration-macos:
     needs: [routing, architecture, rust-fast]
     if: inputs.integration && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    permissions:
+      contents: read
+      statuses: read
     uses: ./.github/workflows/macos.yml
 
   integration-v1-package:
