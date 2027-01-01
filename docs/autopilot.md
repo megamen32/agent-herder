@@ -193,7 +193,12 @@ watchdog settings are preserved.
 the session's last work: a human message or agent output. A failed recovery
 attempt is not work, so a session that keeps failing also ages out. The owner
 reads the setting before every start and before every send; no restart is needed.
-`PUT /api/session-autostart` with only this field changes it.
+`PUT /api/session-autostart` with only this field changes it. An edit also
+stores the cutoff from the tighter of the old and new windows at the time
+of the change. A later increase cannot make work older than that cutoff
+eligible again; the session remains visible and can still be resumed
+manually. Use the settings page or the API rather than replacing the JSON
+file, so the cutoff is preserved in the same write.
 
 At most three attempts follow one piece of work: at once, then after 2 and 10
 minutes. A human message or agent output starts a new count. A refused account

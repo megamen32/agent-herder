@@ -1,5 +1,16 @@
 use super::*;
 
+/// Keep the cutoff from both sides of a change, without depending on which sessions were scanned.
+/// The boundary itself remains inclusive; fresh human work can make the same session eligible.
+pub fn preserve_recovery_cutoff(mut file: File, previous_minutes: u64, now_ms: u64) -> File {
+    if previous_minutes != file.recover_within_minutes {
+        let tighter = previous_minutes.min(file.recover_within_minutes);
+        let cutoff = now_ms.checked_sub(tighter.saturating_mul(60_000));
+        file.recovery_not_before_ms = file.recovery_not_before_ms.max(cutoff);
+    }
+    file
+}
+
 pub fn set_global(mut file: File, options: &GlobalOptions) -> File {
     if let Some(value) = options.enabled {
         file.enabled = value;
