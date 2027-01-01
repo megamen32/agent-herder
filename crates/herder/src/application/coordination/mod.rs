@@ -46,6 +46,8 @@ pub mod mailbox_said;
 pub mod mailbox_session;
 #[cfg(unix)]
 pub mod main_session;
+#[cfg(unix)]
+pub mod main_notice;
 pub mod mailbox_view;
 #[cfg(unix)]
 pub mod mailbox_wake;
