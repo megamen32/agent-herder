@@ -183,6 +183,17 @@ pub fn decide(
         if !learns_session {
             line.session = None;
         }
+    } else if line.session.is_none() && let Some(mark) = mark {
+        // A newly declared goal may take the caller's known session, not
+        // another member slot's. Conflicting addresses are left unlinked.
+        let mut linked = channel.goals.values()
+            .filter(|goal| goal.from == line.from && goal.mark.as_deref() == Some(mark))
+            .filter_map(|goal| goal.session.as_deref().map(canonical));
+        if let Some(session) = linked.next()
+            && linked.all(|other| other == session)
+        {
+            line.session = Some(session);
+        }
     }
     let allocated = || {
         let suffix: String = new_id
