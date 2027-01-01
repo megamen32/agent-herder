@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the actual OpenCode before-tool boundary with a fake CI command and model."""
+"""Probe OpenCode watcher admission and the lifetime of an already-started shell."""
 
 import argparse
 import json
@@ -17,7 +17,7 @@ ANSWER = json.dumps({"outcome": "waits", "checked": "nothing", "result": "CI is 
 FEEDBACK = "Herder follows the GitHub checks. Finish with waits."
 
 
-def provider_handler(wake, feedback):
+def provider_handler(wake, feedback, command, running_marker=None):
     fixture = model_fixture()
 
     class Worker(fixture.Handler):
@@ -31,12 +31,15 @@ def provider_handler(wake, feedback):
             finish = "stop"
             if sequence == 1:
                 require("shell" in fixture.tool_names(request), "fixture requires the direct shell tool")
-                args = {"command": "gh run watch 123 --interval 20", "background": True}
+                args = {"command": command, "background": True}
                 delta = {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": "call_ci_watch", "type": "function",
                     "function": {"name": "shell", "arguments": json.dumps(args)},
                 }]}
                 finish = "tool_calls"
+            elif sequence == 2 and running_marker is not None:
+                wait_for("the background command did not start before the answer",
+                         running_marker.exists, seconds=10)
             chunks = [
                 {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
@@ -51,19 +54,38 @@ def provider_handler(wake, feedback):
     return Worker
 
 
-def probe(endpoint, project, wake, feedback):
+def probe(endpoint, project, wake, feedback, already_running):
     session = call(endpoint, "/api/session", {"title": "hand-out · fixture"})["id"]
     path = f"/api/session/{session}"
     call(endpoint, path + "/prompt",
          {"text": PROMPT, "metadata": {"agentHerderInputId": "job-" + "a" * 64 + ":1:agent.ask:g0"}})
 
     def answered():
-        return any(row.get("type") == "assistant" and row.get("finish") == "stop"
-                   and any(part.get("text") == ANSWER for part in row.get("content", []))
-                   for row in call(endpoint, path + "/message?limit=20"))
+        rows = call(endpoint, path + "/message?limit=20")
+        has_answer = any(row.get("type") == "assistant" and row.get("finish") == "stop"
+                         and any(part.get("text") == ANSWER for part in row.get("content", []))
+                         for row in rows)
+        return has_answer and (not already_running or any(row.get("type") == "idle" for row in rows))
 
     wait_for("the native assistant did not finish its waits answer", answered, seconds=30)
     jobs = call(endpoint, f"/api/experimental/job?sessionID={session}&kind=shell")
+    if already_running:
+        # Capture state before letting the command exit. A later exit is not cleanup.
+        pid = int((project / "watch-started").read_text())
+        try:
+            os.kill(pid, 0)  # Check the disposable fixture process without signalling it.
+            alive = True
+        except ProcessLookupError:
+            alive = False
+        running = sum(job.get("status") == "running" for job in jobs)
+        (project / "release-watch").touch()
+        wake.wait(8)
+        print(f"waits received; native shell jobs still running: {running}; "
+              f"fixture process alive: {int(alive)}; "
+              f"post-answer model requests from shell: {int(wake.is_set())}.", flush=True)
+        require(not running and not alive and not wake.is_set(),
+                "an already-running shell survived the final answer or woke the session")
+        return
     (project / "release-watch").touch()
     if jobs:
         # Red path: see the shell completion cross the model-request boundary.
@@ -82,6 +104,8 @@ def main():
     parser.add_argument("--opencode", type=Path, required=True)
     parser.add_argument("--plugin", type=Path, required=True)
     parser.add_argument("--hook-binary", type=Path, required=True)
+    parser.add_argument("--already-running", action="store_true",
+                        help="red acceptance probe for a shell outside the watcher admission rule")
     args = parser.parse_args()
     require(os.environ.get("HERDER_FIXTURE_PARENT_NET") not in (None, namespace())
             and {name for _, name in socket.if_nameindex()} == {"lo"},
@@ -92,15 +116,17 @@ def main():
     plugins = Path(os.environ["XDG_CONFIG_HOME"]) / "opencode" / "plugins"
     plugins.mkdir(parents=True)
     shutil.copyfile(args.plugin, plugins / "agent-herder-keys.js")
-    gh = project / "gh"
-    gh.write_text("#!/bin/sh\ntouch watch-started\n"
-                  "while [ ! -e release-watch ]; do sleep 0.1; done\necho fixture-watch-ended\n")
-    gh.chmod(0o700)
+    executable = project / ("fixture-background" if args.already_running else "gh")
+    command = "./fixture-background" if args.already_running else "gh run watch 123 --interval 20"
+    executable.write_text("#!/bin/sh\necho \"$$\" > watch-pid\nmv watch-pid watch-started\n"
+                          "while [ ! -e release-watch ]; do sleep 0.1; done\necho fixture-watch-ended\n")
+    executable.chmod(0o700)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         endpoint = f"http://127.0.0.1:{listener.getsockname()[1]}"
     wake, feedback = threading.Event(), threading.Event()
-    with http_fixture(provider_handler(wake, feedback)) as url:
+    running_marker = project / "watch-started" if args.already_running else None
+    with http_fixture(provider_handler(wake, feedback, command, running_marker)) as url:
         (project / "opencode.json").write_text(json.dumps({
             "autoupdate": False, "model": "fixture/herder-test",
             "provider": {"fixture": provider(url, "fixture-only", ["herder-test"])},
@@ -111,7 +137,7 @@ def main():
                    AGENT_HERDER_HOOK_BINARY=str(args.hook_binary),
                    PATH=f"{project}:{os.defpath}")
         with opencode(args.opencode, project, endpoint, env, project / "server.log"):
-            probe(endpoint, project, wake, feedback)
+            probe(endpoint, project, wake, feedback, args.already_running)
 
 
 if __name__ == "__main__":

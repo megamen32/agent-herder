@@ -59,6 +59,48 @@ python3 -uB tests/native/launch.py \
   --plugin "$PWD/integrations/opencode/agent-herder-keys.js"
 ```
 
+On 1 Jan 2027, the same command ran on server-100 with OpenCode v2.6.7 and
+`herder-http` from [the integration CI build at `b49354e9`](https://github.com/megamen32/agent-herder/actions/runs/53070744461/artifacts/18375388942).
+Both the watcher policy and the plugin match #2142. Output:
+`waits received; native shell jobs: 0; watcher started: 0; post-answer model requests from watcher: 0; Herder feedback seen: 1.`
+The model and `gh` are fixture doubles; the plugin, OpenCode server and
+Herder hook binary are real. This verifies admission, not workflow settlement.
+
+### A shell already running at the reply boundary
+
+Append `--already-running` to the same command for the red case. The model
+starts a finite fixture shell outside the CI-watch admission rule. The shell
+records its PID before the model replies; the probe sees the finished `waits`
+and idle in OpenCode before checking the job and process and releasing it.
+Expected acceptance: the job and process are already gone and the fixture model
+receives no request from the shell. This probe uses the native reply as the
+boundary; it does not simulate or claim a Herder workflow acceptance receipt.
+Observed on the same binaries:
+`waits received; native shell jobs still running: 1; fixture process alive: 1; post-answer model requests from shell: 1.`
+
+[OpenCode #77727](https://github.com/anomalyco/opencode/issues/77727) remains
+open. OpenCode exposes per-job quiet cancellation, but [v2.7.0's job registry](https://github.com/anomalyco/opencode/blob/v2.7.0/packages/core/src/job.ts)
+returns without suppressing a notice when that job is already settling.
+`experimental.idle` is observational and is skipped when input is pending.
+Deleting a pending inbox entry, archiving, and interrupting aren't a wake
+gate; interrupt may stop a real prompt and doesn't clean up these jobs.
+No production cancellation or wake suppression was enabled by this probe.
+
+Missing harness capability: opt-in, input-scoped settlement that holds
+job-driven wakeups at the reply boundary, then atomically cancels the input's
+transient shells and suppresses their notifications when Herder accepts that
+exact reply. It must leave persistent services and deploys running and admit
+later real prompts. Do not advertise the capability based on quiet cancel
+alone. Once native support exists, acceptance also needs to drive the actual
+Herder receipt and verify both a persistent service and a later real prompt.
+
+### Rollout and next sample
+
+On 1 Jan 2027, the running server-100 binary was `f749fc82`, the latest green
+`main` was `61449875` (neither includes #2142), and the installed OpenCode
+plugin predated #2142. The matching `main` build was queued; the isolated
+integration artifact is not evidence of rollout.
+
 Roll out the Herder binary and refresh the existing OpenCode plugin file per
 [the installation note](agent-plugin.md). Check a fresh native plugin load;
 a file update does not prove that already running instances use its bytes.
