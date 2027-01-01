@@ -190,11 +190,11 @@ export function dotActionExport(context: any, actions: any[], result: any): { id
   return { id, markdown };
 }
 
-// Pure: the last error and, when several places were tried, what each of them answered.
+// Pure: the last error and, when a place was tried, what each of them answered.
 export function failure(error: any): string {
   const last = String(error).slice(0, 600);
   const tried: string[] = error?.tried ?? [];
-  return tried.length > 1 ? `${last}\nPlaces tried:\n${tried.map(line => `- ${line.slice(0, 240)}`).join("\n")}` : last;
+  return tried.length > 0 ? `${last}\nPlaces tried:\n${tried.map(line => `- ${line.slice(0, 240)}`).join("\n")}` : last;
 }
 
 type Part = { members: string[] } | { models: any[] };
@@ -389,7 +389,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           catch (_) { /* Keep the last known route when refresh fails. */ }
         }
         const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
-        return ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
+        return ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, coordinatorTopic: topic, releaseLongQuota: !start.planner });
       };
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
@@ -457,8 +457,23 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
     };
     let answer: any;
+    let measured = false;
     let dotActionExports: string[] = [];
     let prompt = start.prompt;
+    const prAsk = async (said: any, again: (text: string) => Promise<any>): Promise<any> => {
+      if (start.planner || said.outcome !== "done" || said.pr) return said;
+      const ask = await call("goal_list", { answer: { outcome: said.outcome, result: said.result } });
+      if (!ask.answer) return said;
+      try {
+        const clarified = await again(`${prompt}\\n\\nPrevious answer (preserve its work and result):\\n${said.result}\\n\\n${ask.answer}`);
+        if (clarified?.pr && clarified.outcome === "done") return clarified;
+        return { ...said, result: `${said.result}\\nPR follow-up did not produce an open PR: ${clarified?.result ?? "no answer"}` };
+      } catch (error) {
+        const message = String(error);
+        if (/cyber_policy|the item was given to somebody else/i.test(message)) throw error;
+        return { ...said, result: `${said.result}\\nPR follow-up could not run: ${message.slice(0, 300)}` };
+      }
+    };
     // A GPT `cyber_policy` refusal: the item goes at once to the places that are not GPT (`start.away`),
     // and herder keeps the mark, so no later start or GPT account is asked again.
     let refused = false;
@@ -476,15 +491,24 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           const run = runner(part.models);
           answer = await run(prompt);
           if (!start.planner && answer.outcome === "not_done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result);
+          answer = await prAsk(answer, text => run(text));
         }
       }
     };
     try {
       try {
-        // One model and effort after the other, each from the same beginning, until one solves it.
-        for (const [n, step] of steps.entries()) {
-          const said = await runner(step)(prompt + (n ? AFRESH : ""));
-          if (said.outcome === "done") { answer = said; break; }
+        // The free head members get first refusal before any measurement step.
+        const firstModel = route.findIndex((place: any) => !place.members);
+        const head = firstModel < 0 ? route.length : firstModel;
+        if (head && await walk(route.slice(0, head)) === "gone") return { id: start.id, outcome: "gone" };
+        route = route.slice(head);
+        if (!answer) {
+          // One model and effort after the other, each from the same beginning, until one solves it.
+          for (const [n, step] of steps.entries()) {
+            measured = true;
+            const said = await runner(step)(prompt + (n ? AFRESH : ""));
+            if (said.outcome === "done") { answer = said; break; }
+          }
         }
         if (steps.length && !answer) {
           route = route.filter((place: any) => !steps.some(step => keptPlaces([place], step).length));
@@ -527,7 +551,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
     await call("goal_set", { ...item, answer: told });
     // The item is closed; the checks of its PR only say how good the model was.
-    const red = steps.length && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
+    const red = measured && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
     return {
       id: start.id,
       outcome: answer.outcome,

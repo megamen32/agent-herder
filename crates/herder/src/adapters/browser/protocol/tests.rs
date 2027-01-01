@@ -175,6 +175,71 @@ pub(super) fn config(provider: Provider) -> Config {
 }
 
 #[tokio::test]
+async fn activity_reports_a_provider_429_and_a_bridge_pause_differently() {
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    use std::sync::Arc;
+    const CHAT: &str = "c0010000-0000-4000-8000-000000000001";
+    struct Browser(bool);
+    impl BrowserMcp for Browser {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            Ok(match tool {
+                "browser_tabs" if args["action"] == "list" => json!({"tabs":[],"leases":[]}),
+                "browser_tabs" if args["action"] == "create" => json!({
+                    "tab":{"tabId":1}, "lease":{"leaseId":"activity-anchor"}
+                }),
+                "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                    let expression = args["params"]["expression"].as_str().unwrap();
+                    let mut page = json!({"origin":"https://chatgpt.com","scope":"a".repeat(64)});
+                    if expression.contains("herder.chatgpt.activity") {
+                        if self.0 {
+                            return Err(ParentSinkError {
+                                code:"browser_chat_tool_error", retry_at:None,
+                                retry_after_ms:Some(7250), message:"owner_read_cooling_down".into(),
+                            });
+                        }
+                        page["error"] = json!("provider");
+                        page["status"] = json!(429);
+                        page["retryAfter"] = json!("600");
+                    }
+                    json!({"result":{"value":page}})
+                }
+                "browser_script_save" | "browser_script_delete" => json!({"armed":false}),
+                "browser_script_list" => json!({"value":[]}),
+                "browser_script_events" => json!({"events":[],"next":0}),
+                _ => json!({}),
+            })
+        }
+    }
+    for (bridge, code, ms) in [(false, "rate_limited", 600_000), (true, "local_read_pause", 7_250)] {
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg = config(Provider::ChatGpt);
+        let browser = format!("fixture-activity-limit-{bridge}");
+        cfg.home = home.path().into();
+        cfg.endpoint = "https://chatgpt.com".into();
+        cfg.bezbrowser = Some(Arc::new(Browser(bridge)));
+        cfg.browser_id = Some(browser.clone());
+        cfg.bezbrowser_namespace = Some(browser.clone());
+        cfg.identity.browser_context_id = browser;
+        cfg.identity.target_id = "bezbrowser-anchor".into();
+        cfg.scope = "a".repeat(64);
+        let sessions = Sessions::open(&cfg).await.unwrap();
+        let mut runner = Runner {
+            config: cfg, initialized: true, ready: true, sessions: Some(sessions),
+            reopen: None, closing: Default::default(),
+        };
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"getSession",
+            "params":{"id":format!("chatgpt::{CHAT}")}}).to_string() + "\n";
+        let mut output = Vec::new();
+        super::serve::serve_with(
+            &mut runner, tokio::io::BufReader::new(request.as_bytes()), &mut output,
+            std::time::Duration::from_secs(8),
+        ).await.unwrap();
+        let reply: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply["error"]["data"], json!({"error":code,"retry_after_ms":ms}), "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn bounded_frames_resynchronize_without_opening_a_browser() {
     for provider in [Provider::ChatGpt, Provider::Zai] {
         let mut input = vec![b'x'; MAX_FRAME + 27];
@@ -404,6 +469,7 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
     use std::sync::{Arc, Mutex};
     const CHAT: &str = "6b26a218-9318-83eb-be97-1b9b22e4ae43";
+    const BOUND: &str = "c0010000-0000-4000-8000-000000000001";
     struct Browser(Mutex<Vec<String>>);
     impl BrowserMcp for Browser {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
@@ -412,7 +478,7 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
             Ok(match tool {
                 "browser_script_events" => {
                     let dot = format!("{}~{}", "a".repeat(64), "b".repeat(32));
-                    let rows = json!([{"id": CHAT, "title": "Разбор счетов", "at": "2026-12-24T10:00:00Z", "origin": null}, {"dot": dot, "title": "Точка", "primary": true}]);
+                    let rows = json!([{"id": CHAT, "title": "Разбор счетов", "at": "2026-12-24T10:00:00Z", "origin": null}, {"id": BOUND, "title": "Сверка расходов"}, {"dot": dot, "title": "Точка", "primary": true}]);
                     json!({"events": [{"name": "ready", "data": {}}, {"name": "chats", "ts": 1, "data": {"chats": rows}}], "next": 2})
                 }
                 "browser_tabs" => json!({"tabs": [], "leases": []}),
@@ -427,9 +493,15 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     cfg.bezbrowser_namespace = Some("fixture".into());
     cfg.bezbrowser = Some(browser.clone());
     cfg.home = home.path().into();
+    let drafts = super::super::sessions::Sessions::store(&cfg);
+    let draft = drafts.create("Initial prompt").unwrap();
+    drafts.begin(&draft.id).unwrap();
+    drafts.bind(&draft.id, BOUND, "input-1", "bezbrowser-tab-2").unwrap();
+    let draft_id = format!("chatgpt::{}", draft.id.replacen(':', "%3A", 1));
     let frames = [
         ("initialize", json!({"harness":"chatgpt","ahapVersion":"0.1"})),
         ("init", json!({})),
+        ("listSessions", json!({})),
         ("listSessions", json!({"options": {"inventory": true}})),
         ("getSession", json!({"id": format!("chatgpt::{CHAT}")})),
         ("shutdown", json!({})),
@@ -439,16 +511,20 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     let mut output = Vec::new();
     serve(cfg, input.as_bytes(), &mut output).await.unwrap();
     let answers: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    let listed: Vec<_> = answers[2]["result"].as_array().unwrap_or_else(|| panic!("{answers:?}")).iter().map(|row| (row["id"].as_str().unwrap(), row["title"].as_str().unwrap())).collect();
+    let listed: Vec<_> = answers[3]["result"].as_array().unwrap_or_else(|| panic!("{answers:?}")).iter().map(|row| (row["id"].as_str().unwrap(), row["title"].as_str().unwrap())).collect();
     let dot = format!("chatgpt::dot_{}_{}", "a".repeat(64), "b".repeat(32));
     assert_eq!(listed, [(format!("chatgpt::{CHAT}").as_str(), "Разбор счетов"), (dot.as_str(), "Dot")]);
-    let row = &answers[3]["result"];
+    let row = &answers[4]["result"];
     assert_eq!((row["title"].as_str(), row["status"].as_str(), row["lastActivity"].as_str()), (Some("Разбор счетов"), Some("unknown"), Some("2026-12-24T10:00:00.000Z")), "{answers:?}");
     assert_eq!(row["meta"]["noOpenTab"], true);
     // Herder did not create them: the account's own chat is a person's, so is the Dot.
-    let signs: Vec<_> = answers[2]["result"].as_array().unwrap().iter().map(|row| row["meta"]["startSign"].as_str()).collect();
+    let signs: Vec<_> = answers[3]["result"].as_array().unwrap().iter().map(|row| row["meta"]["startSign"].as_str()).collect();
     assert_eq!(signs, [Some("client_chat"), Some("dot")], "{answers:?}");
     assert_eq!(row["meta"]["startSign"], "client_chat");
+    let rows = answers[2]["result"].as_array().unwrap_or_else(|| panic!("{answers:?}"));
+    let bound = rows.iter().filter(|row| row["id"] == draft_id).collect::<Vec<_>>();
+    assert_eq!(bound.len(), 1, "{rows:?}");
+    assert_eq!(bound[0]["title"], "Сверка расходов");
     let calls = browser.0.lock().unwrap();
     assert!(calls.iter().all(|call| call == "browser_script_events:" || call == "browser_tabs:list"), "no tab, no request: {calls:?}");
 }

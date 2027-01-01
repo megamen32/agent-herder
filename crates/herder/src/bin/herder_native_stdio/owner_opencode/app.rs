@@ -250,6 +250,10 @@ impl ApplicationPort for App {
             )
             .await
             {
+                if matches!(&request, catalog::Request::Sessions(catalog::Sessions::List { scope: Some(scope), .. }) if scope == "callback_waits") {
+                    // A read-only wait map must not trigger inventory registration.
+                    return Some(super::super::owner_launch::process_wait_map(result, identity, self.process.as_deref()));
+                }
                 if matches!(&request, catalog::Request::Sessions(catalog::Sessions::List { .. })) {
                     self.register_inventory(identity);
                 }
