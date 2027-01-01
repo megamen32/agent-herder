@@ -145,7 +145,6 @@ fn only_an_unscoped_enable_or_disable_fans_out() {
     assert!(fleet_switch_args("extension_set", &add).is_none());
 }
 
-
 #[test]
 fn the_callback_fleet_view_requires_an_unbound_owner_and_the_exact_read() {
     let args = json!({"scope":"callback_waits"});
@@ -157,4 +156,23 @@ fn the_callback_fleet_view_requires_an_unbound_owner_and_the_exact_read() {
     ] {
         assert!(!callback_waits_request("session_list",args.as_object().unwrap(),true));
     }
+}
+
+#[test]
+fn session_list_fills_missing_starters_without_guessing_on_older_peers() {
+    let mut peer = other("b", &[("old", 9)]);
+    peer.sessions.push(json!({"id":"known","startedBy":{"by":"agent","reason":"workflow"}}));
+    let local = json!({"sessions":[{"id":"local","startedBy":{"by":"owner","reason":"project_thread"}}]});
+    let result = join(local, "sessions", &[&peer], &Shape::default());
+    let starters: Vec<_> = result["sessions"].as_array().unwrap().iter()
+        .map(|r| r["startedBy"].clone()).collect();
+    assert_eq!(starters, [
+        json!({"by":"owner","reason":"project_thread"}),
+        json!({"by":"unknown","reason":"unknown"}),
+        json!({"by":"agent","reason":"workflow"}),
+    ]);
+    let CallToolResponse::Complete(result) = answer("session_list", Some("b"),
+        Ok(json!({"sessions":[{"id":"old"}]})), false) else { panic!() };
+    assert_eq!(result.structured_content.unwrap()["sessions"][0]["startedBy"],
+        json!({"by":"unknown","reason":"unknown"}));
 }
