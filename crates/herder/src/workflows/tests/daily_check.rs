@@ -130,6 +130,13 @@ fn morning_using_reads(
                     assert_eq!(call.args["args"]["all"], true);
                     json!({"tasks": tasks})
                 }
+                // The last completed memory tidy run is read in full for its projects, not as a replacement lookup.
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "memory-tidy-daily" => {
+                    let query = &call.args["args"];
+                    assert_eq!(query["state"], "completed");
+                    assert_eq!(query["limit"], 1);
+                    json!({"runs": []})
+                }
                 ("herder", Some("workflow_runs")) if call.args["args"]["name"].is_string() => {
                     let query = &call.args["args"];
                     assert_eq!(query["view"], "summary");

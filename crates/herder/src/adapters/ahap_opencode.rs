@@ -91,6 +91,7 @@ use continuation::*;
 pub(crate) use native_reads::is_opencode_synthetic_input;
 use native_reads::*;
 use receipts::*;
+pub(crate) use receipts::completion_event_id;
 
 #[cfg(test)]
 mod tests;

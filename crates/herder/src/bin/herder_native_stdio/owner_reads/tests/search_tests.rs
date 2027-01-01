@@ -13,8 +13,8 @@ use super::*;
                 &search("NeedleTitle"),
                 &f.policy,
                 &f.root,
-                |_| Ok((b"unrelated".to_vec(), "text")),
-                |address| {
+                |_, _| Ok((b"unrelated".to_vec(), "text")),
+                |address, _| {
                     if address.native_session_id == "native-missing" {
                         return Err(ReadError("session unavailable".into()));
                     }
@@ -41,8 +41,8 @@ use super::*;
                 &search("NeedleTitle"),
                 &f.policy,
                 &f.root,
-                |_| Err(ReadError("transcript temporarily unavailable".into())),
-                |ids| {
+                |_, _| Err(ReadError("transcript temporarily unavailable".into())),
+                |ids, _| {
                     assert_eq!(ids.iter().map(String::as_str).collect::<Vec<_>>(), ["native-older", "native-owned"]);
                     inventory_calls.set(inventory_calls.get() + 1);
                     Ok((vec![
@@ -73,8 +73,8 @@ use super::*;
         });
         let result = payload(native_search_with_inventory(
             &identity("alice"), &request, &f.policy, &f.root,
-            |_| panic!("no session can be matched to the project without metadata"),
-            |_| Ok((vec![], false)),
+            |_, _| panic!("no session can be matched to the project without metadata"),
+            |_, _| Ok((vec![], false)),
         ).unwrap());
         assert_eq!(result["hits"], json!([]), "{result}");
         assert_eq!(result["authorized_sessions"], 0, "{result}");

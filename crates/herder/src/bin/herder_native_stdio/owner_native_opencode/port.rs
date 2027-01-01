@@ -1,3 +1,4 @@
+use super::native_control::search_read;
 use super::*;
 use herder::adapters::ahap_dispatch::local_extensions;
 
@@ -189,35 +190,22 @@ impl ApplicationPort for OwnerApp {
                 &request,
                 &self.policy,
                 &self.workspace,
-                |address| {
-                    let connection = self.interrupt.control.connection().clone();
-                    std::thread::scope(|scope| {
-                        scope
-                            .spawn(move || {
-                                let rt = tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                    .map_err(|e| {
-                                        herder::domain::adapter::ReadError(e.to_string())
-                                    })?;
-                                rt.block_on(async {
-                                    OpenCodeSessionReader::new(connection)
-                                        .raw_transcript(address)
-                                        .await
-                                        .map(|(bytes, _)| (bytes, "json-pages"))
-                                })
-                            })
-                            .join()
-                            .map_err(|_| {
-                                herder::domain::adapter::ReadError("transcript unavailable".into())
-                            })?
+                |address, budget| {
+                    let reader = OpenCodeSessionReader::new(
+                        self.interrupt.control.connection().clone(),
+                    );
+                    search_read(budget, async {
+                        reader
+                            .raw_transcript(address)
+                            .await
+                            .map(|(bytes, _)| (bytes, "json-pages"))
                     })
                 },
-                |requested| {
-                    let connection = self.interrupt.control.connection().clone();
-                    let inventory = thread_block_on(async move {
-                        OpenCodeSessionReader::new(connection).search_inventory(requested).await
-                    })?;
+                |requested, budget| {
+                    let reader = OpenCodeSessionReader::new(
+                        self.interrupt.control.connection().clone(),
+                    );
+                    let inventory = search_read(budget, reader.search_inventory(requested))?;
                     let rows = inventory
                         .sessions
                         .into_iter()

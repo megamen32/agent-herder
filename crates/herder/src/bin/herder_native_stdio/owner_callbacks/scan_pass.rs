@@ -227,7 +227,9 @@ fn plan_observed(
                 explicit:child.completion.is_some(),recorded,controlled:owner.controlled,
                 changed:!unchanged(&state.seen,&key,stamp.as_ref()),
                 // Callback-input owners use age-based pacing; other owners keep today's rule.
-                due:turn_end::due_now(if owner.callback_inputs {
+                due:turn_end::due_now(if owner.callback_inputs && child.completion.is_none() {
+                    read_backoff::legacy_chat_due(backoff,at,sent)
+                } else if owner.callback_inputs {
                     read_backoff::due_by_age(backoff,at,sent)
                 } else {
                     read_backoff::due_or_sent(backoff,at,||sent)
@@ -302,7 +304,21 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
             let observation = child_owner.callback_turns(address,child,completion.as_ref().map(|callback|callback.turn_id.as_str()));
             result.open = observation.as_ref().is_ok_and(|observed| observed.open);
             if profiles::profile(&child_owner.harness).callback_inputs {
-                read_backoff::settle_callback_input(&key, now());
+                if completion.is_some() {
+                    read_backoff::settle_callback_input(&key, now());
+                } else {
+                    let observed = observation.as_ref().ok();
+                    let recorded: Vec<bool> = observed.filter(|o| !o.turns.is_empty()).map(|o| {
+                        let db = read_store(policy).ok();
+                        o.turns.iter().map(|turn| db.as_ref().is_some_and(|db| {
+                            callback_recorded_in(db, &reference, &turn.turn_id)
+                        })).collect()
+                    }).unwrap_or_default();
+                    let read = read_backoff::legacy_chat_read(
+                        observed.is_some_and(|o| o.open), &recorded,
+                    );
+                    read_backoff::settle(&key, read, now());
+                }
             } else if turn_end::books_reads(read_backoff::polled(child_owner),event_feed,controlled)
                 || (event_feed && controlled && observation.is_err())
             {

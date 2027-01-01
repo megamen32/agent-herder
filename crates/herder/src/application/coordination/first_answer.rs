@@ -108,10 +108,18 @@ pub fn parse_judge(section: &Value, fallback: &[Model], fallback_timeout: u64) -
 
 /// Edge: current judge configuration, with fail-open semantics on bad data.
 pub fn judge() -> Option<Judge> {
-    let section = super::mailbox_cold::settings()?;
-    let first = parse(&section).ok().flatten();
+    configured_judge(&super::mailbox_cold::settings()?)
+}
+
+/// Pure: the judge the settings ask for. Settings that say nothing about
+/// judging give none, so the caller keeps the models it already has.
+pub fn configured_judge(section: &Value) -> Option<Judge> {
+    let first = parse(section).ok().flatten();
+    if first.is_none() && section.get("judge").is_none_or(Value::is_null) {
+        return None;
+    }
     let (fallback, timeout) = first.as_ref().map(|first| (first.models.as_slice(), first.timeout_seconds)).unwrap_or((&[][..], 60));
-    parse_judge(&section, fallback, timeout).ok()
+    parse_judge(section, fallback, timeout).ok()
 }
 
 /// `None` with a reason when the setting is there and unusable.
@@ -405,5 +413,17 @@ mod tests {
         for broken in [json!({"name":"cheap","models":[]}), json!({"name":"a b","models":[{"instance":"c"}]}), json!({"name":"c","models":[{"url":"http://x"}]}), json!({"name":"c","command":["/x"]}), json!(1)] {
             assert!(parse(&section(broken.clone())).is_err(), "{broken}");
         }
+    }
+}
+
+#[cfg(test)]
+mod configured_judge_tests {
+    use super::*;
+
+    #[test]
+    fn settings_silent_about_judging_leave_the_callers_models() {
+        assert!(configured_judge(&serde_json::json!({})).is_none());
+        let asked = configured_judge(&serde_json::json!({"judge":{"enabled":false}}));
+        assert!(asked.is_some_and(|judge| !judge.enabled));
     }
 }

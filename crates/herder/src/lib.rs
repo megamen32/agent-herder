@@ -69,6 +69,7 @@ pub mod adapters {
     pub mod qoder_port;
     pub mod codex {
         pub mod ahap_projection;
+        pub(crate) mod cloud_cli;
         pub mod connection;
         pub mod control;
         pub mod create;
@@ -148,6 +149,7 @@ pub mod adapters {
 }
 pub mod application {
     pub mod lock_blip;
+    pub mod session_search_budget;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod adapter_lease;
     pub mod autopilot_hold;

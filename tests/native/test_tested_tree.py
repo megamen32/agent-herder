@@ -48,7 +48,8 @@ def test_the_fast_tier_runs_on_a_batch_too():
     assert "github.event_name == 'pull_request'" in condition and "|| (inputs.integration" in condition
     assert "needs.scope.result != 'skipped'" in condition and "needs.scope.outputs.docs-only != 'true'" in condition
     # A batch carries `full-ci`: its paths are never classified, so it can never count as documentation only.
-    assert job(FLOW, "scope").count("if: \"!contains(github.event.pull_request.labels.*.name, 'full-ci')\"") == 2
+    guard = "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')"
+    assert job(FLOW, "scope").count(guard) == 2
     for name in ("browser-full", "rust-core-build", "rust-core-tests", "native-recovery"):
         block = job(FLOW, name)
         assert "needs.rust-fast.result == 'success'" in block
