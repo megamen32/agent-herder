@@ -321,7 +321,11 @@ test("pure pieces", () => {
   for (const [row, said] of [[{ changed: true }, "done"], [{ changed: false }, "same"], [{ code: "not_present", changed: false }, "none"],
     [{ error: "project_skill_edited_copy_kept", changed: true }, "failed"], [{ outcome: "not_confirmed", changed: true }, "failed"], [{ effect: "pending", code: "retry_same_state" }, "failed"]] as [any, string][])
     expect(receipt(row)).toBe(said);
-  expect(applied(proposal("a"), { instances: [{ error: "source_unavailable" }] }).failed).toEqual([["a-skill", "нет подтверждения"]]);
+  expect(applied(proposal("a"), { instances: [{ error: "source_unavailable" }] }).failed).toEqual([["a-skill", "source_unavailable"]]);
+  expect(applied(proposal("a"), { instances: [
+    { instance_ref: "ok", results: [{ name: "a-skill", changed: true }] },
+    { instance_ref: "offline", error: "source_unavailable" },
+  ])).toMatchObject({ done: ["a-skill"], failed: [["a-skill", "source_unavailable"]] });
   expect(applied(proposal("a"), { instances: [{ code: "invalid_instance", effect: "none" }] }).failed).toEqual([["a-skill", "invalid_instance"]]);
   expect(applied(proposal("a"), { instances: [{ results: [{ name: "a-skill", code: "not_present", changed: false }] }] }).same).toEqual(["a-skill"]);
   expect(summary([])).toBe("Ничего не изменилось: всё уже было так.");

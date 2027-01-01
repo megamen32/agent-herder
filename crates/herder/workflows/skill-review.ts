@@ -97,10 +97,10 @@ export function applied(proposal: Proposal, answer: any): Outcome {
   const instances: any[] = answer?.instances ?? [];
   const outcome: Outcome = { skills: proposal.skills, do: proposal.do, project: proposal.project, done: [], same: [], failed: [] };
   for (const name of proposal.skills) {
-    const rows = instances.map(one => ({ instance: one.instance_ref, row: one.results?.find((row: any) => row.name === name), code: one.code }));
-    const bad = rows.filter(one => receipt(one.row) === "failed");
+    const rows = instances.map(one => ({ instance: one.instance_ref, row: one.results?.find((row: any) => row.name === name), code: one.code, error: one.error }));
+    const bad = rows.filter(one => one.error || receipt(one.row) === "failed");
     if (bad.length || !rows.length) {
-      outcome.failed.push([name, bad.map(one => one.instance ?? one.row?.code ?? one.code ?? "нет подтверждения").join(", ") || "нет подтверждения"]);
+      outcome.failed.push([name, bad.map(one => one.error ? reason(one.error) : one.instance ?? one.row?.code ?? one.code ?? "нет подтверждения").join(", ") || "нет подтверждения"]);
     }
     const changed = rows.some(one => receipt(one.row) === "done");
     if (changed) outcome.done.push(name);
