@@ -303,6 +303,43 @@ mod tests {
         assert_eq!(configured.cwd, Path::new("/another/project"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_inventory_runs_executable_from_profile_path() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = profile_dir.path();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let executable = bin.join("claude");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+[ "$*" = "plugin list --json" ] || exit 1
+: > ran-profile-claude
+printf '%s\n' '[]'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = ClaudeProfile::from_settings(
+            root,
+            root,
+            &BTreeMap::from([("PATH".into(), bin.to_str().unwrap().into())]),
+        );
+
+        assert_eq!(
+            profile.read().await,
+            Some(Inventory {
+                installation: Installation::Missing,
+                foreign: vec![],
+                incomplete: false,
+            })
+        );
+        assert!(root.join("ran-profile-claude").is_file());
+    }
+
     #[test]
     fn claude_uses_the_installed_manifest_and_has_no_approval_button() {
         assert_eq!(claude_installation(&[], false), Installation::Missing);
