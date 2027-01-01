@@ -35,9 +35,11 @@ struct FixtureNative {
     creates: AtomicUsize,
     refuse: bool,
     models: Vec<String>,
+    catalog_probe: Option<Box<dyn Fn() + Send + Sync>>,
 }
 impl BoundedFreshRootCreate for FixtureNative {
     fn account_create_models(&self) -> Vec<String> {
+        if let Some(probe) = &self.catalog_probe { probe(); }
         self.models.clone()
     }
 
@@ -133,7 +135,7 @@ async fn child_create_recovers_the_first_post_without_a_second_send() {
     for (id, action) in [("fixture-issued", Action::Read), ("fixture-issued", Action::Write), ("child", Action::Write)] {
         grants.push(Grant {principal:principal.clone(), action, resource:PrivateResource::Session(SessionRef(id.into()))});
     }
-    let native = FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false, models: vec![]};
+    let native = FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false, models: vec![], catalog_probe: None};
     let parent = CreateRequest {intent_id:"parent",task_id:"parent-task",request_key:"room",specification:"fixture-child",now:"now",retain_until:"later"};
     authority.create_bound_root(&identity,&grants,&native,&native,&native,&parent.into_payload_request(),
         &CodexCreateOptions {name:Some("fixture-child".into()),..Default::default()}).unwrap();
@@ -165,7 +167,7 @@ async fn a_named_create_says_that_the_project_refuses_the_account() {
     let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:principal.clone()}), None);
     let grants = vec![Grant {principal, action:Action::Write,
         resource:PrivateResource::Resource(format!("instance:{}",serde_json::to_string(&instance).unwrap()))}];
-    let native = Arc::new(FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false, models: vec![]});
+    let native = Arc::new(FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false, models: vec![], catalog_probe: None});
     let app = ScopedCreateApplication::new(Arc::new(authority),"fixture-instance".into(),grants,native.clone(),native.clone(),
         native.clone(),native.clone(),native.clone(),Arc::new(NoAdditionalGrant),"later".into()).ok().unwrap();
     let body = app.call(&identity, named(false)).await.unwrap().structured_content.unwrap();
@@ -212,6 +214,7 @@ async fn delayed_named_create_missing_is_not_a_terminal_refusal() {
             creates: AtomicUsize::new(0),
             refuse,
             models: vec![],
+            catalog_probe: None,
         });
         let app = Arc::new(
             ScopedCreateApplication::new(
@@ -285,14 +288,16 @@ async fn named_start_must_resolve_an_account_in_every_harness() {
         std::fs::create_dir(folder).unwrap();
     }
     let places = |model| harnesses.map(|harness| format!("{harness}/{model}"));
-    std::fs::write(settings.path().join("worker-models.json"), json!({
+    let config = settings.path().join("worker-models.json");
+    let rules = json!({
         "accountPlaces": {"gpt/allowed": places("pool/allowed"), "gpt/denied": places("pool/denied")},
         "projects": {"restricted": {"folder": project, "onlyAccounts": ["gpt/allowed"]}},
-    }).to_string()).unwrap();
+    });
     let principal = PrincipalId("fixture-owner".into());
     let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: principal.clone() }), None);
     for harness in harnesses {
-        for can_bind_model in [false, true] {
+        for (can_bind_model, during_catalog) in [(false, "none"), (true, "none"), (true, "policy"), (true, "unreadable"), (true, "stop")] {
+            std::fs::write(&config, rules.to_string()).unwrap();
             let (_root, path, gate) = v4_fixture();
             drop(gate);
             owner_store(&path);
@@ -309,7 +314,37 @@ async fn named_start_must_resolve_an_account_in_every_harness() {
             } else {
                 vec![]
             };
-            let native = Arc::new(FixtureNative { instance, creates: AtomicUsize::new(0), refuse: false, models });
+            let catalog_reads = Arc::new(AtomicUsize::new(0));
+            let reads = catalog_reads.clone();
+            let independent_write = authority.clone();
+            let mut changed_rules = rules.clone();
+            changed_rules["projects"]["restricted"]["onlyAccounts"] = json!(["gpt/unavailable"]);
+            let path = config.clone();
+            let stop_identity = identity.clone();
+            let stop_grants = vec![Grant {
+                principal: principal.clone(),
+                action: Action::Write,
+                resource: PrivateResource::Resource("humanstop:global".into()),
+            }];
+            // A real unrelated authority operation must be able to acquire the
+            // gate while the adapter is still obtaining its model catalog.
+            let catalog_probe = Box::new(move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                let other = independent_write.lock_bounded(std::time::Duration::ZERO);
+                assert!(other.is_ok(), "a catalog read must not hold the canonical write gate");
+                drop(other);
+                match during_catalog {
+                    "policy" => std::fs::write(&path, changed_rules.to_string()).unwrap(),
+                    "unreadable" => std::fs::write(&path, "{").unwrap(),
+                    "stop" => {
+                        independent_write.stop(
+                            &stop_identity, &stop_grants, "global", "fixture owner stop", "now",
+                        ).unwrap();
+                    }
+                    _ => {}
+                }
+            });
+            let native = Arc::new(FixtureNative { instance, creates: AtomicUsize::new(0), refuse: false, models, catalog_probe: Some(catalog_probe) });
             let app = ScopedCreateApplication::new(
                 authority, harness.into(), grants, native.clone(), native.clone(),
                 native.clone(), native.clone(), native.clone(), Arc::new(NoAdditionalGrant), "later".into(),
@@ -322,6 +357,16 @@ async fn named_start_must_resolve_an_account_in_every_harness() {
                 app.call(&identity, request(cwd)).await.unwrap().structured_content.unwrap()
             };
             let reply = start(&project).await;
+            if during_catalog != "none" {
+                if during_catalog == "stop" {
+                    assert!(reply.get("session_ref").is_none(), "{harness}: {reply}");
+                } else {
+                    assert_eq!((&reply["code"], &reply["effect"]), (&json!("create_not_sent"), &json!("none")), "{harness}: {reply}");
+                }
+                assert_eq!(native.creates.load(Ordering::SeqCst), 0);
+                assert_eq!(catalog_reads.load(Ordering::SeqCst), 1);
+                continue;
+            }
             if can_bind_model {
                 // The fixture asserts that the allowed model was sent, not just planned.
                 assert_eq!(reply["session_ref"], "fixture-issued", "{harness}: {reply}");
@@ -336,6 +381,7 @@ async fn named_start_must_resolve_an_account_in_every_harness() {
                 assert_eq!(start(&free).await["session_ref"], "fixture-issued", "{harness}");
             }
             assert_eq!(native.creates.load(Ordering::SeqCst), 1, "{harness}");
+            assert_eq!(catalog_reads.load(Ordering::SeqCst), 1, "{harness}: replay or unrestricted launch must not read catalog");
         }
     }
 }
