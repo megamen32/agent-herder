@@ -195,6 +195,11 @@ impl CodexCreateOptions {
 /// Only a trusted native adapter that can prove an isolated root creation may
 /// implement this synchronous bounded seam. UNKNOWN must never be retried.
 pub trait BoundedFreshRootCreate {
+    /// The trusted workspace actually used when a request omits its folder.
+    fn default_create_folder(&self) -> Option<String> { None }
+    /// Exact model IDs this instance can bind at creation. Empty when the
+    /// capability is absent or its catalog cannot be read.
+    fn account_create_models(&self) -> Vec<String> { Vec::new() }
     fn supports_child_create(&self) -> bool { false }
     /// Where a session that gets a child works.
     fn parent_place(&self, _: &crate::domain::address::SessionAddress) -> SessionPlace {
