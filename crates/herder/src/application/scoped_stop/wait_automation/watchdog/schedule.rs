@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-const RETRY_SECS: u64 = 2;
+pub(super) const RETRY_SECS: u64 = 2;
 
 pub(super) fn now() -> u64 {
     Utc::now().timestamp().max(0) as u64

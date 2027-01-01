@@ -178,8 +178,9 @@ fn due(
                 chosen.push(task);
                 RETRY
             }
-            // Let the next coordinator tick take the remaining ready tasks.
-            _ => Duration::ZERO,
+            // Pace a ready backlog at the previous coordinator tick rate;
+            // it is not itself a new grace or retry deadline.
+            _ => Duration::from_secs(schedule::RETRY_SECS),
         };
         next = Some(next.map_or(delay, |current| current.min(delay)));
     }
