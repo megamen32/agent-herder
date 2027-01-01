@@ -41,7 +41,7 @@ struct Loaded {
 
 /// The session of one scope, its messages, and the child sessions registered
 /// under it. The same verification as the transcript route.
-async fn load(panel: Panel, harness: &str, host: Option<&str>, id: &str) -> Result<Loaded, Error> {
+async fn load(panel: Panel, harness: &str, host: Option<&str>, id: &str, file_evidence: bool) -> Result<Loaded, Error> {
     let (panel, context) = panel.target(harness, host, id).await?;
     let page = panel.call("session_list", json!({})).await?;
     let rows: &[Value] = page["sessions"]
@@ -65,12 +65,11 @@ async fn load(panel: Panel, harness: &str, host: Option<&str>, id: &str) -> Resu
         })
         .filter_map(|r| panel.row(r).ok())
         .collect();
-    let result = panel
-        .call(
-            "session_messages",
-            json!({"session_ref": context["session_ref"]}),
-        )
-        .await?;
+    let mut arguments = json!({"session_ref": context["session_ref"]});
+    if file_evidence {
+        arguments["cursor"] = json!(herder::application::scoped_stop::mcp_read::FILE_EDITOR_MESSAGE_CURSOR);
+    }
+    let result = panel.call("session_messages", arguments).await?;
     let messages = result
         .pointer("/page/messages")
         .or_else(|| result.get("messages"))
@@ -140,8 +139,9 @@ async fn inspect(
     Query(query): Query<HostQuery>,
 ) -> Result<Json<Value>, Error> {
     let local_host = panel.host.clone();
-    let loaded = load(panel, &harness, query.host_id.as_deref(), &id).await?;
-    if let Some(file) = query.file.as_deref() {
+    let file = query.file;
+    let loaded = load(panel, &harness, query.host_id.as_deref(), &id, file.is_some()).await?;
+    if let Some(file) = file.as_deref() {
         let mut answer = file_editor::inspect(&loaded.session, &loaded.messages, loaded.complete, &local_host, file).await;
         answer["identity"] = json!({"sessionId":loaded.session["id"],"harness":loaded.session["harness"],"hostId":loaded.session["hostId"]});
         return Ok(Json(answer));
@@ -165,7 +165,7 @@ async fn visualization(
     Path((harness, id)): Path<(String, String)>,
     Query(query): Query<HostQuery>,
 ) -> Result<Response, Error> {
-    let loaded = load(panel, &harness, query.host_id.as_deref(), &id).await?;
+    let loaded = load(panel, &harness, query.host_id.as_deref(), &id, false).await?;
     let html = page::visualization_page(&loaded.session, &loaded.messages);
     Ok((
         [

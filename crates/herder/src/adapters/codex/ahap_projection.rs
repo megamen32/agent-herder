@@ -254,6 +254,11 @@ fn session(t: &Value, host: &str, log: Option<&Log>) -> Reply {
     Ok(out)
 }
 
+/// Native projected events with preserved call identity, including edit receipts.
+pub(crate) fn projected_rollout(home: &Path, id: &str) -> Option<Vec<Value>> {
+    rollout(home, id).ok().flatten().map(|log| log.messages)
+}
+
 // Re-resolve the exact ID for each read: an archive move invalidates the old path.
 fn rollout(home: &Path, id: &str) -> Result<Option<Log>, Fault> {
     use rusqlite::OptionalExtension;

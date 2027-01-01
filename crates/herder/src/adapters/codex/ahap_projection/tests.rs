@@ -163,3 +163,29 @@ fn edit_receipt_keeps_native_call_identity_and_checkout() {
     assert_eq!(parts[1]["call_id"], "edit-1");
     assert_eq!(parts[1]["timestamp"], "2026-12-30T00:00:02Z");
 }
+
+#[test]
+fn exec_apply_patch_projects_a_whole_file_receipt() {
+    let patch = "*** Begin Patch\n*** Add File: local.txt\n+fixture\n*** End Patch";
+    let input = format!(
+        "const patch = {};\ntext(await tools.apply_patch(patch))",
+        serde_json::to_string(patch).unwrap()
+    );
+    let rows = [
+        json!({"timestamp":"2026-12-30T00:00:00Z","type":"turn_context","payload":{"turn_id":"t","cwd":"/fixture/checkout"}}),
+        json!({"timestamp":"2026-12-30T00:00:01Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"edit-1","name":"exec","input":input}}),
+        json!({"timestamp":"2026-12-30T00:00:02Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"edit-1","output":[{"type":"input_text","text":"Script completed\nWall time 0.2 seconds\nOutput:\n"},{"type":"input_text","text":"{}"}]}}),
+    ];
+    let data = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    let log = project(&data).unwrap();
+    let parts = &log.messages[0]["parts"];
+    assert_eq!(parts[0]["name"], "apply_patch");
+    assert_eq!(parts[0]["input"], patch);
+    assert_eq!(parts[0]["cwd"], "/fixture/checkout");
+    assert_eq!(parts[1]["call_id"], "edit-1");
+    assert_eq!(
+        parts[1]["output"],
+        "Success. Updated the following files:\nA local.txt"
+    );
+    assert_eq!(parts[1]["timestamp"], "2026-12-30T00:00:02Z");
+}

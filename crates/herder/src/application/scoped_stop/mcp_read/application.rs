@@ -64,9 +64,10 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                 }) => (session_ref, None, Some((message_id, attachment_id))),
                 _ => return None,
             };
-            // This cursor requests the normal first page without indexing side effects.
+            // These cursors request the normal first page without indexing side effects.
             let read_only = cursor.as_deref() == Some("message-read-only-v1");
-            let cursor = if read_only { None } else { cursor };
+            let file_editor_evidence = cursor.as_deref() == Some(FILE_EDITOR_MESSAGE_CURSOR);
+            let cursor = if read_only || file_editor_evidence { None } else { cursor };
             let session = SessionRef(session_ref);
             if identity
                 .authorize(
@@ -155,6 +156,19 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     ));
                 }
             };
+            if file_editor_evidence {
+                let page = self
+                    .reader
+                    .lock()
+                    .map_err(|_| ())
+                    .and_then(|mut reader| reader.read_file_editor_messages(&address));
+                return Some(match page {
+                    Ok(page) => CallToolResult::structured(json!({"session_ref":session.0,"page":page})),
+                    Err(_) => CallToolResult::structured_error(
+                        json!({"code":"source_unavailable","effect":"none"}),
+                    ),
+                });
+            }
             let index_revision = self
                 .authority
                 .message_observation_revision(identity, &self.grants, &session, &self.instance)

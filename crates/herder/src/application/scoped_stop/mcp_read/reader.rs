@@ -3,6 +3,10 @@ use super::*;
 /// Trusted composition supplies a reader for exactly the selected instance.
 pub trait ScopedMessageReader: Send {
     fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()>;
+    /// File attribution needs native edit receipts; other readers keep their normal page.
+    fn read_file_editor_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
+        self.read_messages(address)
+    }
     /// Optional completion metadata must respect the shared absolute deadline.
     /// It is never added to public message pages and may be skipped entirely.
     fn read_index_observation(

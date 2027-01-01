@@ -38,8 +38,9 @@ impl ApplicationPort for InspectorOwner {
                 catalog::Request::Sessions(catalog::Sessions::List { .. }) => json!({"sessions":[{
                     "session_ref":"session:fixture","id":"fixture-session","native":{"id":"fixture-session","cwd":self.cwd}
                 }]}),
-                catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) => {
+                catalog::Request::Session(catalog::Session::Messages { session_ref, cursor, .. }) => {
                     assert_eq!(session_ref, "session:fixture");
+                    assert_eq!(cursor.as_deref(), Some(herder::application::scoped_stop::mcp_read::FILE_EDITOR_MESSAGE_CURSOR));
                     json!({"page":{"complete":true,"messages":self.messages}})
                 }
                 _ => panic!("unexpected inspection operation {request:?}"),

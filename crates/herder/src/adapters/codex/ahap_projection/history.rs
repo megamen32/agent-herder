@@ -49,6 +49,92 @@ pub(super) struct Log {
     pub stop: Value,
 }
 
+fn output_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn split_json_literal(raw: &str) -> Option<(&str, &str)> {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut escaped = false;
+    for (i, &byte) in bytes.iter().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            return Some((&raw[..=i], &raw[i + 1..]));
+        }
+    }
+    None
+}
+
+/// Codex's JS exec tool can call `tools.apply_patch` with a whole-file patch.
+fn exec_apply_patch(input: &str) -> Option<String> {
+    let text = input.trim();
+    if let Some(rest) = text.strip_prefix("const patch = ") {
+        let rest = rest.trim_start();
+        let (literal, tail) = split_json_literal(rest)?;
+        if tail
+            .trim_start()
+            .strip_prefix(';')
+            .is_some_and(|tail| tail.trim() == "text(await tools.apply_patch(patch))")
+        {
+            let patch: String = serde_json::from_str(literal).ok()?;
+            if patch.starts_with("*** Begin Patch") {
+                return Some(patch);
+            }
+        }
+    }
+    if let Some(arg) = text
+        .strip_prefix("text(await tools.apply_patch(")
+        .and_then(|s| s.strip_suffix("))"))
+    {
+        let arg = arg.trim();
+        if let Some(raw) = arg.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+            if !raw.contains('`') && raw.starts_with("*** Begin Patch") {
+                return Some(raw.to_owned());
+            }
+        } else if let Some(raw) = arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            let patch: String = serde_json::from_str(&format!("\"{raw}\"")).ok()?;
+            if patch.starts_with("*** Begin Patch") {
+                return Some(patch);
+            }
+        }
+    }
+    None
+}
+
+fn add_file_path(patch: &str) -> Option<&str> {
+    let mut lines = patch.lines();
+    if lines.next()? != "*** Begin Patch" {
+        return None;
+    }
+    lines.next()?.strip_prefix("*** Add File: ")
+}
+
+fn exec_patch_success(output: &str, patch: &str) -> Option<String> {
+    if !output.starts_with("Script completed") {
+        return None;
+    }
+    let body = output.split_once("Output:\n")?.1.trim();
+    if serde_json::from_str::<Value>(body).ok() != Some(json!({})) {
+        return None;
+    }
+    let path = add_file_path(patch)?;
+    Some(format!("Success. Updated the following files:\nA {path}"))
+}
+
 pub(super) fn project(data: &str) -> Result<Log, Fault> {
     let mut log = Log::default();
     let mut turn = Value::Null;
@@ -128,7 +214,7 @@ pub(super) fn project(data: &str) -> Result<Log, Fault> {
                 }
             }
             Some("function_call" | "custom_tool_call" | "CommandExecution" | "SubAgentActivity") => {
-                let (name, input) = match item["type"].as_str() {
+                let (mut name, mut input) = match item["type"].as_str() {
                     Some("CommandExecution") => ("command", item["command"].clone()),
                     Some("SubAgentActivity") => ("subagent", json!({"id":item["agent_thread_id"],"kind":item["kind"]})),
                     _ => (
@@ -136,6 +222,12 @@ pub(super) fn project(data: &str) -> Result<Log, Fault> {
                         item.get("input").unwrap_or(&item["arguments"]).clone(),
                     ),
                 };
+                if name == "exec" {
+                    if let Some(patch) = input.as_str().and_then(exec_apply_patch) {
+                        name = "apply_patch";
+                        input = json!(patch);
+                    }
+                }
                 let mut call = json!({"type":"tool_call","name":name,"input":input});
                 if let Some(cwd) = turn_cwd.as_str() {
                     call["cwd"] = json!(cwd);
@@ -151,10 +243,24 @@ pub(super) fn project(data: &str) -> Result<Log, Fault> {
             }
             Some("function_call_output" | "custom_tool_call_output") => {
                 if let Some(&i) = positions.get(&id) {
+                    let (name, patch) = {
+                        let old = &log.messages[i]["parts"];
+                        (
+                            old[0]["name"].clone(),
+                            old[0]["input"].as_str().map(str::to_owned),
+                        )
+                    };
+                    let mut output = output_text(&item["output"]);
+                    if name == "apply_patch" {
+                        if let Some(patch) = patch.as_deref() {
+                            if let Some(success) = exec_patch_success(&output, patch) {
+                                output = success;
+                            }
+                        }
+                    }
                     let old = &mut log.messages[i]["parts"];
-                    let name = old[0]["name"].clone();
                     if old[1].is_null() {
-                        let mut result = json!({"type":"tool_result","name":name,"output":item["output"].as_str().unwrap_or_default()});
+                        let mut result = json!({"type":"tool_result","name":name,"output":output});
                         if let Some(call_id) = item["call_id"].as_str() {
                             result["call_id"] = json!(call_id);
                         }
