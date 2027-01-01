@@ -155,6 +155,17 @@ class StandingIntegrationTest(unittest.TestCase):
         self.tick(gh, members)
         self.assertEqual(gh.manifest["group"], members[2:])
 
+    def test_a_cancelled_run_is_left_behind_once_main_has_moved(self):
+        gh = FakeGitHub()
+        self.tick(gh, pulls(2))
+        gh.finish("cancelled")
+        self.tick(gh, pulls(2))  # Same main: somebody can still rerun it.
+        self.assertEqual(len(gh.published), 1)
+        gh.base = "fixed"
+        self.tick(gh, pulls(2))
+        self.assertEqual(gh.published[-1]["base"], "fixed")
+        self.assertEqual(gh.published[-1]["group"], pulls(2))
+
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()
         self.tick(gh, pulls(1))
