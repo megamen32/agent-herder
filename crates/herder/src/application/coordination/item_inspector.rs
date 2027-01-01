@@ -106,6 +106,7 @@ impl Inspector<'_> {
                     return "folder";
                 }
                 let names = hand_out::every_name(
+                    self.models,
                     &hand_out::steps(self.models, self.topic, task),
                     hand_out::names(self.models, self.topic, task, size),
                 );
@@ -218,7 +219,7 @@ pub fn save(
 /// can be started and in which folder.
 pub(super) fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open() || task.native_only) {
-        let names = hand_out::every_name(&hand_out::steps(models, topic, task), hand_out::names(models, topic, task, size));
+        let names = hand_out::every_name(models, &hand_out::steps(models, topic, task), hand_out::names(models, topic, task, size));
         let pinned = task.worker_model.is_some();
         let names = task.worker_model.as_ref().map_or(names, |model| vec![model.clone()]);
         value["models"] = json!(names);

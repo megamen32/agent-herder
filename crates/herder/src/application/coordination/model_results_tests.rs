@@ -260,7 +260,7 @@ fn the_cost_page_report_gives_each_chat_its_price() {
 }
 
 fn row(model: &str, size: Size, outcome: Outcome, minutes: f64, session: &str) -> Row {
-    Row { model: model.into(), effort: None, size, outcome, minutes: Some(minutes), sessions: vec![session.into()] }
+    Row { model: model.into(), effort: None, size, outcome, minutes: Some(minutes), sessions: vec![session.into()], started_ms: 0, has_all_sessions: true }
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn rows_become_a_table_of_models_and_sizes() {
 fn a_red_pr_is_not_solved_and_only_the_first_try_counts_as_solved() {
     let finals = json!([{"id": "a", "outcome": "done", "red": true}, {"id": "b", "outcome": "done"}]);
     assert_eq!((end_of(Some(&finals), true, "a"), end_of(Some(&finals), true, "b")), (End::NotDone, End::Done));
-    let row = |outcome| super::model_results::Row { model: "m".into(), effort: None, size: Size::S, outcome, minutes: None, sessions: vec![] };
+    let row = |outcome| super::model_results::Row { model: "m".into(), effort: None, size: Size::S, outcome, minutes: None, sessions: vec![], started_ms: 0, has_all_sessions: false };
     let rows = [Outcome::First, Outcome::Repaired, Outcome::NotDone, Outcome::GivenOn, Outcome::Cut].map(row);
     assert_eq!(super::model_results::tried(&rows), [(("m".to_owned(), Size::S), (1, 3))].into());
 }
@@ -309,7 +309,7 @@ fn a_red_pr_is_not_solved_and_only_the_first_try_counts_as_solved() {
 #[test]
 fn only_five_priced_finished_medium_items_make_a_usual_cost() {
     let row = |model: &str, size, outcome, session: &str| Row {
-        model: model.into(), size, outcome, minutes: None, sessions: vec![session.into()],
+        model: model.into(), size, outcome, minutes: None, sessions: vec![session.into()], started_ms: 10, has_all_sessions: true,
     };
     let mut rows = vec![
         row("opencodex/gpt-6.2-sol", Size::M, Outcome::First, "one"),
@@ -333,7 +333,7 @@ fn only_five_priced_finished_medium_items_make_a_usual_cost() {
         (("outlier", "gpt-6.3-astra"), 100.),
     ]);
     let typical = |rows: &[Row], costs: &std::collections::BTreeMap<(&str, &str), f64>| {
-        finished_medium_costs(rows, |session, model| costs.get(&(session, model)).copied())
+        finished_medium_costs(rows, 10, &json!({}), |session, model| costs.get(&(session, model)).copied())
     };
     assert!(typical(&rows, &costs).is_empty());
     let mut repaired = row("opencodex/gpt-6.2-sol#high", Size::M, Outcome::Repaired, "five");
@@ -342,6 +342,30 @@ fn only_five_priced_finished_medium_items_make_a_usual_cost() {
     costs.insert(("five", "opencodex/gpt-6.2-sol#high"), 6.);
     assert!(typical(&rows, &costs).is_empty());
     costs.insert(("missing", "opencodex/gpt-6.2-sol#high"), 1.);
+    rows.last_mut().unwrap().started_ms = 9;
+    assert!(typical(&rows, &costs).is_empty(), "the first dispatch predates the report");
+    rows.last_mut().unwrap().started_ms = 10;
+    rows.last_mut().unwrap().has_all_sessions = false;
+    assert!(typical(&rows, &costs).is_empty(), "one dispatch has no session ID");
+    rows.last_mut().unwrap().has_all_sessions = true;
     assert_eq!(typical(&rows, &costs),
         std::collections::BTreeMap::from([("gpt-6.2-sol".into(), 3.)]));
+}
+
+#[test]
+fn finished_medium_costs_group_claude_aliases_under_the_rate_model() {
+    let prices = json!({"models":{
+        "anthropic/claude-sonnet-5-6":{"models_dev":{"model":{"release_date":"2026-01-01"}}}
+    }});
+    let models = ["sonnet", "claude-sonnet-5-6", "sonnet", "claude/sonnet", "claude-sonnet-5-6"];
+    let mut asks = models.iter().enumerate().map(|(n, model)| {
+        ask("run", &format!("item-{n}"), model, 2, Said::Done)
+    }).collect::<Vec<_>>();
+    let sizes = asks.iter().map(|ask| sized(&ask.item, 0, Size::M)).collect::<Vec<_>>();
+    let estimate = |asks: &[Dispatch]| {
+        finished_medium_costs(&attempts(asks, &sizes), 2 * MIN, &prices, |_, _| Some(3.))
+    };
+    assert_eq!(estimate(&asks), [("claude-sonnet-5-6".into(), 3.)].into());
+    asks[0].at_ms -= 1;
+    assert!(estimate(&asks).is_empty());
 }

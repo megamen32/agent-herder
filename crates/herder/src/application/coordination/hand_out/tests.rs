@@ -98,22 +98,29 @@ fn a_folder_inside_another_project_gets_only_the_accounts_of_that_one() {
 }
 
 #[test]
-fn an_item_climbs_the_ladder_before_the_usual_places_unless_it_is_urgent() {
+fn ladder_respects_size_lists_and_head_members() {
     let models: WorkerModels = serde_json::from_value(json!({
-        "sizes": {"S": ["Big"]}, "projects": {"p": {"folder": "/srv/p"}},
-        "places": {"Low": {"instance": "i", "model": "low"}, "Max": {"instance": "i", "model": "max"}, "Big": {"instance": "i", "model": "big"}},
-        "ladder": {"measure": true, "models": [["Low", "Max"]]}
+        "sizes": {"S": ["Dot", "DeepSeek low", "DeepSeek max", "Big"], "M": ["Dot", "DeepSeek low", "DeepSeek max", "Big"], "L": ["Dot", "Big"]},
+        "projects": {"p": {"folder": "/srv/p"}, "q": {"folder": "/srv/q", "sizes": {"M": ["Dot", "Big"]}}},
+        "places": {"Dot": {"members": ["test-dot"]}, "DeepSeek low": {"instance": "i", "model": "deepseek-low"}, "DeepSeek max": {"instance": "i", "model": "deepseek-max"}, "Big": {"instance": "i", "model": "big"}},
+        "ladder": {"measure": true, "models": [["DeepSeek low", "DeepSeek max"], ["Dot"]]}
     })).unwrap();
+    let dot = json!({"members": ["test-dot"]});
     let place = |model: &str| json!({"instance": "i", "model": model});
-    for (more, route, steps) in [
-        ("", vec!["low", "max", "big"], vec![vec!["low"], vec!["max"]]),
-        (r#","urgent":true"#, vec!["big"], vec![]),
+    for (topic, size, urgent, allowed) in [
+        ("p", "S", false, true), ("p", "M", false, true), ("p", "L", false, false), ("q", "M", false, false),
+        ("p", "S", true, true),
     ] {
-        let file = item("a", &format!(r#","size":"S"{more}"#));
-        let start = &startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut Slots::default())[0];
-        assert_eq!(json!(start.route), json!(route.into_iter().map(place).collect::<Vec<_>>()), "{more}");
-        let steps: Vec<Vec<_>> = steps.into_iter().map(|step| step.into_iter().map(place).collect()).collect();
-        assert_eq!(json!(start.steps), json!(steps), "{more}");
+        let file = item("a", &format!(r#","size":"{size}","urgent":{urgent}"#));
+        let mut slots = Slots::default();
+        slots.free_members(1);
+        let start = &startable(configured, &fold(&file), topic, &models, 1, 0, "r1", &[], &mut slots)[0];
+        let mut route = vec![dot.clone()];
+        if allowed { route.extend([place("deepseek-low"), place("deepseek-max")]); }
+        route.push(place("big"));
+        assert_eq!(json!(start.route), json!(route), "{topic}/{size}");
+        let steps = if allowed && !urgent { vec![vec![place("deepseek-low")], vec![place("deepseek-max")]] } else { vec![] };
+        assert_eq!(json!(start.steps), json!(steps), "{topic}/{size}");
     }
 }
 

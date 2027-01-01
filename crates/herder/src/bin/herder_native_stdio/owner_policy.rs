@@ -5,6 +5,8 @@
 pub(super) mod models;
 #[path = "owner_extensions.rs"]
 pub(super) mod extensions;
+#[path = "owner_policy_snapshot.rs"]
+mod snapshot;
 
 use herder::domain::address::{InstanceRef, SessionRef};
 use rusqlite::{params, Connection};
@@ -83,15 +85,20 @@ impl OwnerPolicy {
                         }
                         // The panel reads attachment flags from
                         // capabilities.controlCapabilities; the rest of the
-                        // blob (methods, delivery modes) stays behind.
+                        // blob (methods, delivery modes) stays behind. The short
+                        // nativeProtocol name stays too.
                         let browser_features = capabilities
                             .get("browserFeatures")
                             .filter(|flags| flags.is_object());
                         let control = capabilities
                             .get("controlCapabilities")
                             .filter(|flags| flags.is_object());
-                        if browser_features.is_some() || control.is_some() {
+                        let protocol = capabilities.get("nativeProtocol");
+                        if browser_features.is_some() || control.is_some() || protocol.is_some() {
                             let mut projected = serde_json::Map::new();
+                            if let Some(protocol) = protocol {
+                                projected.insert("nativeProtocol".into(), protocol.clone());
+                            }
                             if let Some(flags) = browser_features {
                                 projected.insert("browserFeatures".into(), flags.clone());
                             }
@@ -295,6 +302,8 @@ impl OwnerPolicy {
         c.execute_batch("COMMIT").map_err(|_| ())?;
         Ok(matches.then(|| self.member_grant(session, action)))
     }
+
+
 }
 impl herder::application::scoped_stop::create_prompt::FreshSessionGrantPolicy for OwnerPolicy {
     fn session_write_grant(
@@ -312,6 +321,26 @@ impl herder::application::scoped_stop::create_prompt::FreshSessionGrantPolicy fo
         s: &SessionRef,
     ) -> Result<Option<herder::auth::identity::Grant>, ()> {
         self.grant(p, i, s, herder::auth::identity::Action::Read)
+    }
+
+    fn session_read_grant_in_snapshot(
+        &self,
+        p: &herder::auth::identity::PrincipalId,
+        i: &InstanceRef,
+        s: &SessionRef,
+        db: &Connection,
+    ) -> Result<Option<herder::auth::identity::Grant>, ()> {
+        self.grant_in_snapshot(p, i, s, herder::auth::identity::Action::Read, db)
+    }
+
+    fn session_write_grant_in_snapshot(
+        &self,
+        p: &herder::auth::identity::PrincipalId,
+        i: &InstanceRef,
+        s: &SessionRef,
+        db: &Connection,
+    ) -> Result<Option<herder::auth::identity::Grant>, ()> {
+        self.grant_in_snapshot(p, i, s, herder::auth::identity::Action::Write, db)
     }
 }
 #[cfg(test)]
@@ -345,7 +374,7 @@ mod tests {
             );
         }
     }
-    fn setup() -> (Connection, InstanceRef, SessionRef) {
+    pub(super) fn setup() -> (Connection, InstanceRef, SessionRef) {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE intents(principal TEXT,target TEXT,state TEXT,payload_hash TEXT,native_receipt TEXT,request_key TEXT); CREATE TABLE session_bindings(session_ref TEXT,node_ref TEXT,instance_id TEXT,native_session_id TEXT); CREATE TABLE humanstop_sessions(session_ref TEXT,authority_generation TEXT); CREATE TABLE lineage(session_ref TEXT,creator_ref TEXT,parent_ref TEXT,sender_ref TEXT); CREATE TABLE humanstop_authority(singleton INTEGER,generation TEXT); CREATE TABLE humanstop_scopes(session_ref TEXT,scope_ref TEXT); INSERT INTO humanstop_authority VALUES(1,'g'); INSERT INTO session_bindings VALUES('s','n','i','native'); INSERT INTO humanstop_sessions VALUES('s','g'); INSERT INTO lineage VALUES('s','owner',NULL,NULL); INSERT INTO humanstop_scopes VALUES('s','global'),('s','session:s');").unwrap();
         let i = InstanceRef {
@@ -388,7 +417,7 @@ mod tests {
         }
     }
 
-    fn policy(instance: &InstanceRef, harness: &str) -> OwnerPolicy {
+    pub(super) fn policy(instance: &InstanceRef, harness: &str) -> OwnerPolicy {
         OwnerPolicy {
             principal: herder::auth::identity::PrincipalId("owner".into()),
             instance: instance.clone(),

@@ -17,9 +17,10 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
     // it was taken back from neither closes nor changes it.
     let says = line.goal.state.is_some() || line.goal.note.is_some();
     let hands = |holder: &str| super::super::super::hand_out::is_hands(holder) && says && line.assignee.is_none();
+    let reserved = task.member_reservation && says && line.assignee.is_none();
     task.assignee
         .as_deref()
-        .filter(|holder| working && (taking || hands(holder)) && *holder != line.goal.from)
+        .filter(|holder| (reserved || (working && (taking || hands(holder)))) && *holder != line.goal.from)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

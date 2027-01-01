@@ -213,9 +213,7 @@ fn apply(channel: &mut Channel, entry: Entry, since_ms: Option<i64>) -> bool {
             question.closed = answer.close;
         }
         Entry::Goal(line) => {
-            let from = line.from.clone();
-            let key = goal_key(&from, line.thread.as_deref());
-            let Some(goal) = personal::legacy(channel.goals.get(&key), line) else {
+            let Some((key, goal)) = personal::by_hand(&channel.goals, line) else {
                 return false;
             };
             record_goal(channel, key, goal, since_ms);

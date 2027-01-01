@@ -446,3 +446,15 @@ test("rendered untitled task leads with its title and keeps instructions in deta
   const question = { id: "legacy-question", topic: "t", what: "Old worker text", age: "1 ч", question: "Продолжать?", options: ["Да", "Нет"] };
   assert.deepEqual(visible(render.decide(question)), ["Продолжать?", "t · legacy-question · ждёт 1 ч"]);
 });
+
+test("paired wait snapshots render only after both sources update", async () => {
+  const seen = [];
+  let finishRuns;
+  const slow = new Promise(done => { finishRuns = done; });
+  const going = pass(async () => seen.push("list"), async () => { await slow; seen.push("runs"); }, () => seen.push("show"), true);
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(seen, ["list"]);
+  finishRuns();
+  await going;
+  assert.deepEqual(seen, ["list", "runs", "show"]);
+});

@@ -312,6 +312,6 @@ function dataOf(result) {
   try { return JSON.parse(text); } catch { return { message: text }; }
 }
 /* Список дел читается за секунду, запуски десятки секунд: показываем после каждого шага. */
-async function pass(list, runs, show) { await list(); show(); await runs(); show(); }
+async function pass(list, runs, show, paired = false) { await list(); if (!paired) show(); await runs(); show(); }
 /* pure:end */
 </script>

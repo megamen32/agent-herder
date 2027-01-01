@@ -137,6 +137,8 @@ struct ListArgs {
     /// The page «Сколько стоили дела» asks what each model did with the items.
     #[serde(default)]
     results: bool,
+    #[serde(default)]
+    wait_questions: bool,
 }
 
 #[cfg(unix)]
@@ -564,7 +566,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let id = args.id.as_deref().ok_or("id_required")?;
                 return item_inspector::read(store, topic, id, jobs, ctx.now_ms).map_err(Refusal::from);
             }
-            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.answer.is_some();
+            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.answer.is_some() || args.wait_questions;
             // The one-item detail can expose the current route without scanning
             // the entire topic (also after cancellation, for an external reserve).
             if !args.recent_goals && !asks && let (Some(topic), Some(id), Some(false)) = (picked.as_deref(), args.id.as_deref(), args.brief) {
@@ -676,11 +678,19 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut closed = 0;
             let mut told = Vec::new();
             let since_ms = args.recent_goals.then(|| ctx.now_ms.saturating_sub(DAY_MS));
+            let mut question_rows = Vec::new();
+            let mut questions_complete = true;
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read_goals_since(&path, since_ms).map_err(io)?;
                 if let Some(me) = args.me.as_deref().filter(|_| picked.is_some()) {
                     told.extend(super::goal_tree::tell_once(store, topic, me, &channel));
+                }
+                if args.wait_questions {
+                    let (rows, complete) = super::wait_questions::project(topic, &channel, ctx.now_ms);
+                    question_rows.extend(rows);
+                    questions_complete &= complete;
+                    questions_complete &= super::wait_questions::newest(&mut question_rows);
                 }
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
@@ -717,6 +727,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }
             }
             let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
+            if args.wait_questions {
+                list["waitQuestions"] = json!(question_rows);
+                list["waitQuestionsComplete"] = json!(questions_complete);
+            }
             if let Some(lines) = told.pop() {
                 list["tree"] = json!(lines);
             }

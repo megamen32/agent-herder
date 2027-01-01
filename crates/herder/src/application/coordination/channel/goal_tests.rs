@@ -168,3 +168,26 @@ fn the_since_time_of_a_reopened_personal_goal_is_the_new_start() {
     let reopen = GoalLine { at: Some("three".into()), ..line(None, Some(GoalState::Active)) };
     assert_eq!(next_personal_goal(Some(&closed), reopen).unwrap().since.as_deref(), Some("three"));
 }
+
+#[test]
+fn a_hand_written_line_without_text_reaches_the_only_open_goal() {
+    let set = personal::decide(&fold(""), line(Some("ship"), None), None, Some("chat"), "m-1");
+    let event = set.line.unwrap();
+    let by_hand = r#"{"type":"goal","from":"a","state":"blocked","note":"no access"}"#;
+    let channel = fold(&format!("{event}\n{by_hand}"));
+    assert!(channel.skipped.is_empty());
+    let goal = &channel.goals[&personal::key("g-1")];
+    assert_eq!(goal.state, GoalState::Blocked);
+    assert_eq!(goal.note.as_deref(), Some("no access"));
+    assert_eq!((goal.id.as_deref(), goal.mark.as_deref()), (Some("g-1"), Some("chat")));
+    assert_eq!(channel.goals.len(), 1);
+}
+
+#[test]
+fn a_hand_written_line_is_not_guessed_between_two_open_goals() {
+    let first = personal::decide(&fold(""), line(Some("one"), None), None, Some("x"), "m-1").line.unwrap();
+    let second = personal::decide(&fold(&first), line(Some("two"), None), None, Some("y"), "m-2").line.unwrap();
+    let by_hand = r#"{"type":"goal","from":"a","state":"done"}"#;
+    let channel = fold(&format!("{first}\n{second}\n{by_hand}"));
+    assert!(channel.goals.values().all(|goal| goal.state == GoalState::Active));
+}

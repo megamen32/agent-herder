@@ -136,10 +136,11 @@ pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
     }).collect()
 }
 
-/// The steps first, then the usual names that are no step.
-pub(super) fn every_name(steps: &[String], usual: Vec<String>) -> Vec<String> {
-    let rest = usual.into_iter().filter(|name| !steps.contains(name));
-    steps.iter().cloned().chain(rest).collect()
+/// Head members take the item first, then the allowed ladder steps and the other names.
+pub(super) fn every_name(models: &WorkerModels, steps: &[String], usual: Vec<String>) -> Vec<String> {
+    let head = usual.iter().take_while(|name| models.places.get(*name).is_some_and(|place| !place.members.is_empty())).count();
+    let (members, rest) = usual.split_at(head);
+    members.iter().chain(steps).chain(rest.iter().filter(|name| !steps.contains(name))).cloned().collect()
 }
 
 /// The places a folder takes: it may lie in another project as well, whose accounts count too.
@@ -227,9 +228,11 @@ pub(super) fn route(models: &WorkerModels, topic: &str, task: &Task, names: &[St
 /// item and a planner go straight to the usual lists.
 pub(super) fn steps(models: &WorkerModels, topic: &str, task: &Task) -> Vec<String> {
     let Some((ladder, size)) = models.ladder.as_ref().zip(task.size).filter(|_| !task.urgent) else { return vec![] };
-    let gpt = |name: &str| models.places.get(name).is_some_and(|place| worker_models::gpt(models, place));
+    let eligible = names(models, topic, task, size);
     ladder::climb(models, ladder, size, |name| {
-        worker_models::takes_kind(models, topic, task.kind.as_deref(), name) && !(task.without_gpt && gpt(name))
+        eligible.iter().any(|allowed| allowed == name)
+            && models.places.get(name).is_some_and(|place| place.members.is_empty())
+            && worker_models::takes_kind(models, topic, task.kind.as_deref(), name)
     })
 }
 
@@ -288,7 +291,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let names = names(models, topic, task, size);
         let pinned = !planner && task.worker_model.is_some();
         let steps = if planner || pinned { vec![] } else { steps(models, topic, task) };
-        let names = every_name(&steps, names);
+        let names = every_name(models, &steps, names);
         let mut candidates = selected::route(models, topic, task, None, pinned, &names);
         if planner { candidates.retain(|place| place.members.is_empty()); }
         if candidates.is_empty() { return None; }
@@ -307,7 +310,11 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             let places = worker_models::project_route(models, topic, std::slice::from_ref(name));
             route.iter().filter(|place| place.members.is_empty() && places.contains(place)).cloned().collect::<Vec<_>>()
         }).filter(|places| !places.is_empty()).collect();
-        let first = steps.first().map_or(route.as_slice(), Vec::as_slice);
+        let first = if route.first().is_some_and(|place| !place.members.is_empty()) {
+            route.as_slice()
+        } else {
+            steps.first().map_or(route.as_slice(), Vec::as_slice)
+        };
         let by_member = slots.by_member(first);
         if full && !by_member { return None; }
         slots.take(first);

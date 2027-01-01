@@ -25,6 +25,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
     search_metadata: &impl Fn(&Corpus) -> ReadResult<SearchMetadata>,
 ) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
+    if let Some(result) = callback_status::scope_list(identity, policy, instance, request) { return Some(result); }
     if let Some(result) = indexed_call(identity, request, policy, instance) {
         return Some(result);
     }
@@ -63,7 +64,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             let id = address.native_session_id;
             let row = native("getSession", json!({"id":id,"options":{"includeLimit":true}})).map_err(|_| "source_unavailable")?;
             if row["id"] != id { return Err("owner_profile_mismatch"); }
-            Ok(callback_status::observe(policy, &canonical.0, json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"],
+            Ok(callback_status::observe(identity, policy, instance, &canonical.0, json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"],
                 "model":row["model"],"lastActivityAt":row["lastActivity"],"status_authoritative":row["status_authoritative"],
                 "meta":{"contextTokens":row["meta"]["contextTokens"],"cutChars":row["meta"]["cutChars"],
                     "turnTimes":row["meta"]["turnTimes"]}})))
@@ -93,7 +94,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 let id = &address.native_session_id;
                 let read = native("watchdogObserve", json!({"id":id,"statusOnly":true})).map_err(Into::into);
                 let seen = owner_status::snapshot(&policy.harness, &instance.instance_id, id, read);
-                return Ok(callback_status::observe(policy, &canonical.0, seen));
+                return Ok(callback_status::observe(identity, policy, instance, &canonical.0, seen));
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
             let mut raw = match native("getRawTranscript", json!({"id":address.native_session_id})).map_err(Into::into) {
@@ -103,7 +104,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                     let id = &address.native_session_id;
                     let read = native("getSession", json!({"id":id})).map_err(Into::into);
                     let seen = owner_status::session_snapshot(&policy.harness, &instance.instance_id, id, read);
-                    return Ok(callback_status::observe(policy, &canonical.0, seen));
+                    return Ok(callback_status::observe(identity, policy, instance, &canonical.0, seen));
                 }
                 Err(_) => return Err("source_unavailable"),
             };
@@ -130,7 +131,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 options,
             )?;
             if options.observation_only {
-                return Ok(callback_status::observe(policy, &canonical.0, exported));
+                return Ok(callback_status::observe(identity, policy, instance, &canonical.0, exported));
             }
             exported["indexing"] = export_indexing_result(ingest(
                 identity,

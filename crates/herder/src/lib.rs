@@ -70,6 +70,7 @@ pub mod adapters {
     pub mod qoder_port;
     pub mod codex {
         pub mod ahap_projection;
+        pub(crate) mod cloud_cli;
         pub mod connection;
         pub mod control;
         pub mod create;
