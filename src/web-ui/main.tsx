@@ -38,7 +38,8 @@ import {type SessionStatusFilter, listStillComing, shouldClearSelection} from '.
 import {useSessionFacts} from './use-session-facts.js';
 import {initialPanelLayout, isEmbeddedLhc, writePanelLayout, type PanelLayout} from './ui-layout.js';
 import {HistoryRoleWarning,RemoteSessionView,TranscriptRequestOwner,fetchIntegratorTranscriptPage,firstEventIndexForTurn,integratorEventDisplay,localTranscriptAddressFor,mergeTranscriptPageIfCurrent,transcriptForAddress,transcriptValueIfCurrent,type TranscriptUpdate,type TranscriptView} from './fleet/RemoteSessionView.js';
-import {SessionViewCache,indexedViewCacheStore,readViewCacheSettings,writeViewCacheSettings,storedCopyLabel,useCacheIdentity,useStoredList,type CacheIdentity,type ViewCacheSettings} from './fleet/FleetCabinet.js';
+import {writeViewCacheSettings,storedCopyLabel,useStoredList,type ViewCacheSettings} from './fleet/FleetCabinet.js';
+import { BrowserViewCache, type ViewSettings } from "./fleet/BrowserViewCache.js";
 import type {MeshAddress} from '../mesh/protocol.js';
 import { FleetCabinet } from "./fleet/FleetCabinet.js";
 import { RagSearchView } from "./rag-search-view.js";
@@ -231,7 +232,6 @@ function ServiceNote({ label, message }: { label: string; message: SessionMessag
   </div>;
 }
 
-type ViewSettings = {viewCache:SessionViewCache;identity?:CacheIdentity;viewCacheSettings:ViewCacheSettings;setViewCacheSettings:(settings:ViewCacheSettings)=>void};
 function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSettings) {
   const [listSettings, setListSettings] = React.useState<SessionListSettings>(() => readSessionListSettings(window.localStorage));
   React.useEffect(() => { writeSessionListSettings(window.localStorage, listSettings); }, [listSettings]);
@@ -1518,5 +1518,4 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
   </main>;
 }
 
-function BrowserViewCache(){const [viewCacheSettings,setViewCacheSettings]=React.useState(()=>readViewCacheSettings(window.localStorage));const settings=React.useRef(viewCacheSettings);settings.current=viewCacheSettings;const [viewCache]=React.useState(()=>new SessionViewCache(indexedViewCacheStore(),()=>settings.current));const {identity,generation}=useCacheIdentity(viewCache);return <App key={generation} {...{viewCacheSettings,setViewCacheSettings,viewCache,identity}}/>;}
-createRoot(document.getElementById("root")!).render(<AppErrorBoundary><BrowserViewCache/></AppErrorBoundary>);
+createRoot(document.getElementById("root")!).render(<AppErrorBoundary><BrowserViewCache app={App}/></AppErrorBoundary>);

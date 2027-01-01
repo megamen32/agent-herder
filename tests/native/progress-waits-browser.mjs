@@ -8,11 +8,11 @@ import { join } from "node:path";
 import { once } from "node:events";
 
 const root = new URL("../../crates/herder/src/mcp/transport/", import.meta.url);
-const [progress, waits] = await Promise.all(["progress.html","waits.html"].map(name => readFile(new URL(name,root),"utf8")));
+const [progress, view, board, waits] = await Promise.all(["progress.html","progress-view.html","progress-board.html","waits.html"].map(name => readFile(new URL(name,root),"utf8")));
 const styleOf = html => html.match(/<style>([\s\S]*?)<\/style>/)[1];
 const pureOf = html => html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/,"");
-const picking = line => progress.split("\n").find(s => s.startsWith(line));
-const drawMap = progress.split("function drawMap(box, v) {")[1].split("\nfunction mode(on)")[0];
+const picking = line => board.split("\n").find(s => s.startsWith(line));
+const drawMap = board.split("function drawMap(box, v) {")[1].split("\nfunction mode(on)")[0];
 const drawWaits = waits.split("/* pure:end */")[1].split("</script>")[0];
 const profile = await mkdtemp(join(tmpdir(),"herder-wait-map-fixture-"));
 const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new","--disable-gpu",
@@ -51,7 +51,7 @@ try {
     return result.result.value;
   };
   await evaluate(`(() => {
-    ${pureOf(progress)}
+    ${pureOf(view)}
     ${pureOf(waits)}
     ${drawWaits}
     ${picking("const $ = ")}
@@ -67,7 +67,7 @@ try {
       resources:[{resource:"synthetic resource with long queue",holder:"opaque:owner",queue:Array.from({length:60},(_,i)=>"opaque:resource-"+i),unavailable:false}],
       questions:Array.from({length:32},(_,i)=>({topic:"synthetic",seq:i+1,from:"asking-member",to:["holding-member"],question:"Synthetic question "+i+" "+("long word ".repeat(9)),at:"2026-01-02T00:00:00Z"}))
     };
-    const mode=()=>{}, fresh=()=>{};
+    const mode=()=>{}, fresh=()=>{}, appendSession=()=>{}, home=false;
     function drawMap(box, v) {${drawMap}
     document.documentElement.innerHTML='<head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><main><h1 id="head"></h1><div id="board"></div></main></body>';
     const style=document.createElement("style"); style.textContent=${JSON.stringify(styleOf(progress)+styleOf(waits))}; document.head.append(style);

@@ -270,11 +270,11 @@ sys.exit(0 if len(payload) <= 512 and len(parts) == 2
         install_helpers "$home/current" "$enable_helper"
     elif [ -n "$enable_helper" ]; then
         fail "--enable-helper requires Linux user systemd"
+    fi
     if [ -n "$autostart" ]; then
         [ -f "$home/current/platform_service.py" ] || fail "this release predates --autostart; install the current release first"
         command -v python3 >/dev/null || fail "python3 is required for --autostart"
         python3 "$home/current/platform_service.py" install "$home"
-    fi
     fi
     if [ -n "$start_local" ]; then
         [ -f "$home/current/start-local.py" ] || fail "this release predates --start-local; binaries are installed, see README.md"

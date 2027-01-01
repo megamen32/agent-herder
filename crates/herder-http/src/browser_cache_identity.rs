@@ -22,10 +22,10 @@ pub(crate) fn routes(fleet: Arc<Fleet>, sso: Arc<OAuthService>) -> Router {
             let sso = sso.clone();
             async move {
                 let response = match sso.verified_owner(&headers).await {
-                    Ok(owner) => {
-                        let profile = browser_scope(&fleet.profile, &fleet.principal);
+                    Ok(_) => {
+                        // SSO proves the owner; fleet profile and principal name the authorized listing.
                         Json(json!({
-                            "scope": browser_scope(&profile, &owner),
+                            "scope": browser_scope(&fleet.profile, &fleet.principal),
                             "localHostId": fleet.local_host,
                         }))
                         .into_response()
