@@ -84,6 +84,17 @@ test("the worker brief holds the limits and keeps facts as data", () => {
   expect(replyPrompt("yes")).toContain("yes");
 });
 
+test("disk repair briefs require fresh live path checks before a move or delete", () => {
+  for (const brief of [workerPrompt(job), workerPrompt({ ...job, kind: "repair" }),
+    workerPrompt({ ...job, kind: "continuation" }), continuePrompt(job)]) {
+    for (const rule of ["Before any disk-cleanup move or delete", "ExecStart", "WorkingDirectory",
+      '"$HERDER_HTTP" --cleanup-paths', '"$HERDER_HTTP" --cleanup-dry-run < candidates.txt',
+      "skip: true", "~/herder-artifacts/releases", "browser-runner in use"]) {
+      expect(brief).toContain(rule);
+    }
+  }
+});
+
 const stopWatching = { id: "stop", title: "Снять с наблюдения", off_watch: true };
 const chosen: Job = { ...job, kind: "repair", plan: stopWatching };
 

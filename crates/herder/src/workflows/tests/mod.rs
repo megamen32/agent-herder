@@ -21,6 +21,8 @@ mod daily_check;
 mod journal_store;
 mod hand_out_route;
 mod np_repair;
+#[cfg(unix)]
+mod hand_out_revision;
 mod release_sync;
 mod remote_poll_writes;
 mod nightly_live_path;
@@ -41,12 +43,14 @@ mod activity_writes;
 mod retry_keys_lost_ack;
 mod retry_catalog_fallback;
 mod busy_start_retry;
+mod busy_delivery_retry;
 mod timeouts_failures;
 mod expired_ask_ends;
 mod native_exec_access;
 mod review_effect_barriers;
 mod stopped_runtime;
 mod workflow_kinds;
+mod archive_record;
 use support::*;
 use support_fakes::*;
 
