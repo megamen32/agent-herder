@@ -268,6 +268,12 @@ impl WorkflowApplication {
         ) else {
             return;
         };
+        let deadline = idle_key.is_none().then(|| delivery_receipt_deadline(call, dispatch)).flatten();
+        let recover = super::receipt_recovery::enabled(dispatch, deadline);
+        let now = unix_ms();
+        if recover && dispatch["ask_recovery_at"].as_u64().is_some_and(|at| at > now) {
+            return;
+        }
         let inflight_key = format!("receipt:{id}:{}", call.key);
         {
             let mut inflight = self
@@ -295,10 +301,6 @@ impl WorkflowApplication {
             request_key: request_key.to_owned(),
             reconcile: true,
         });
-        let deadline = idle_key
-            .is_none()
-            .then(|| delivery_receipt_deadline(&call, dispatch))
-            .flatten();
         let receipt_key = request_key.to_owned();
         let receipt_session = session_ref.to_owned();
         let expected_dispatch = dispatch.clone();
@@ -311,7 +313,9 @@ impl WorkflowApplication {
             let read = port.call(&identity, request);
             let response = match deadline {
                 Some(deadline) => tokio::time::timeout(
-                    Duration::from_millis(receipt_look_ms(deadline, unix_ms())),
+                    Duration::from_millis(if recover && now >= deadline {
+                        super::receipt_recovery::LATE_RECEIPT_LOOK_MS
+                    } else { receipt_look_ms(deadline, now) }),
                     read,
                 )
                 .await
@@ -370,6 +374,11 @@ impl WorkflowApplication {
                     });
                 } else if rejected && (!original_baseline || super::ask_accepted::reconcile::proves_no_send(&content)) {
                     rejected_original = true;
+                    if recover && application.retry_proven_unsent(&id, &call, &expected_dispatch,
+                        &receipt_session, &receipt_key, generation) {
+                        application.finish_host_operation(&inflight_key);
+                        return;
+                    }
                     if expected_dispatch["ask_delivery_baseline"].is_object() {
                         // A generic refusal/failure is not proof that an uncertain
                         // effect never ran. Only the explicit pre-submission
@@ -406,12 +415,18 @@ impl WorkflowApplication {
                     }
                 }
             }
+            let late = recover && deadline.is_some_and(|at| unix_ms() >= at);
             if !rejected_original && let Some(read_port) = observation_port {
                 application.observe_uncertain_ask(&id, &call, &expected_dispatch, generation,
-                    &receipt_key, &read_port, &identity).await;
+                    &receipt_key, &read_port, &identity, late).await;
             }
+            let give_up = if late && !rejected_original {
+                application.finish_receipt_look(&id, &call, &expected_dispatch)
+            } else {
+                !recover && deadline.is_some_and(|at| receipt_given_up(at, answered, unix_ms()))
+            };
             if !rejected_original
-                && deadline.is_some_and(|deadline| receipt_given_up(deadline, answered, unix_ms()))
+                && give_up
                 && application.ask_pending(&id, &call.key)
                 && application
                     .jobs

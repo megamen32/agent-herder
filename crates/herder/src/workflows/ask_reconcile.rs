@@ -113,6 +113,7 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
     let page = page(value, requested)?;
     if anchor["scope"] != page.scope { return None; }
     let before_send = baseline["before_send_ms"].as_u64()?;
+    let empty_latest = anchor["kind"] == "empty_latest";
     let (suffix, mut previous_at) = match anchor["kind"].as_str()? {
         "message" => {
             let id = short_id(&anchor["id"])?;
@@ -126,11 +127,15 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
             (&page.rows[index + 1..], at)
         }
         "empty" if page.complete && page.tail_start.is_none() => (page.rows, 0),
+        // A newly created OpenCode chat was observed empty. A legacy latest
+        // window can establish presence only if it still starts with this exact
+        // prompt and has not filled the requested window.
+        "empty_latest" if page.rows.len() < MAX_ROWS && page.tail_start.is_none() => (page.rows, 0),
         _ => return None,
     };
     let expected = baseline["prompt_digest"].as_str()?;
     let mut matching = None;
-    for row in suffix {
+    for (index, row) in suffix.iter().enumerate() {
         let at = timestamp(row)?;
         if at < previous_at || at > read_at_ms { return None; }
         previous_at = at;
@@ -141,7 +146,8 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
         // A second equal user prompt after the anchor is ambiguous even when one
         // predates the send. A message with independent sender or file evidence
         // cannot be attributed to this text-only ask.
-        if matching.is_some() || at <= before_send || row["partial"] == true
+        if matching.is_some() || (if baseline["fresh_opencode"] == true { at < before_send } else { at <= before_send })
+            || empty_latest && index != 0 || row["partial"] == true
             || ["sender","sender_ref","sender_session_ref","senderId","authorId","author_id","userId","user_id"]
                 .iter().any(|key| !row[*key].is_null())
             || !row["author"].is_null() && row["author"].as_object().is_none_or(|author|
@@ -286,8 +292,18 @@ impl WorkflowApplication {
         if saved["delivery_key"] == key {
             return baseline_matches(saved, session, key, generation, &prompt_digest);
         }
-        let value = read_page(port, identity, session, wall_deadline(call, started_at)).await;
-        let evidence = baseline(&value, session, key, generation, &prompt_digest, unix_ms());
+        let opencode = dispatch["harness"] == "opencode";
+        let fresh = opencode && dispatch["created_child"] == true && dispatch["hand_out_item"].is_array()
+            && call.args["continue_key"].is_null() && dispatch["revised_brief"].is_null();
+        let mut value = read_page(port, identity, session, wall_deadline(call, started_at)).await;
+        if opencode { receipt_recovery::normalize_opencode_page(&mut value); }
+        let mut evidence = baseline(&value, session, key, generation, &prompt_digest, unix_ms());
+        if fresh && let Some(page) = page(&value, session).filter(|page| page.rows.is_empty() && page.tail_start.is_none()) {
+            evidence["fresh_opencode"] = json!(true);
+            if !page.complete {
+                evidence["anchor"] = json!({"scope":page.scope,"kind":"empty_latest"});
+            }
+        }
         let mut admitted = false;
         let saved = self.jobs.update(id, |job| {
             if !exact_pending(job, call, session, generation) { return; }
@@ -353,7 +369,7 @@ impl WorkflowApplication {
     /// is committed; late reads cannot replace a newer delivery.
     pub(in crate::workflows) async fn observe_uncertain_ask(
         &self, id: &str, call: &PendingCall, expected: &Value, generation: u64, key: &str,
-        port: &Arc<dyn ApplicationPort>, identity: &ConnectionIdentity,
+        port: &Arc<dyn ApplicationPort>, identity: &ConnectionIdentity, force: bool,
     ) {
         let Some(session) = expected["session_ref"].as_str() else { return; };
         let evidence = &expected["ask_delivery_baseline"];
@@ -373,12 +389,13 @@ impl WorkflowApplication {
         let saved = self.jobs.update(id, |job| {
             if !current(job) { return; }
             let dispatch = &mut job.result.as_mut().expect("active ask has result")["dispatch"][&call.key];
-            if dispatch["ask_observation_retry_at"].as_u64().is_some_and(|at| at > now) { return; }
+            if !force && dispatch["ask_observation_retry_at"].as_u64().is_some_and(|at| at > now) { return; }
             dispatch["ask_observation_retry_at"] = json!(now.saturating_add(REMOTE_POLL_MS));
             claimed = true;
         });
         if saved.is_err() || !claimed { return; }
-        let value = read_page(port, identity, session, wall_deadline(call, expected["started_at"].as_u64().unwrap_or(now))).await;
+        let mut value = read_page(port, identity, session, wall_deadline(call, expected["started_at"].as_u64().unwrap_or(now))).await;
+        if expected["harness"] == "opencode" { receipt_recovery::normalize_opencode_page(&mut value); }
         let Some(observation) = reconcile(evidence, &value, unix_ms()) else { return; };
         let _ = self.jobs.update(id, |job| {
             if !current(job) { return; }
@@ -430,6 +447,25 @@ mod tests {
         let observation = reconcile(&baseline,&after(),1300).unwrap();
         json!({"dispatched":true,"awaiting_receipt":false,"turn_id":null,
             "delivery_key":KEY,"session_ref":SESSION,"ask_delivery_baseline":baseline,"observed_delivery":observation})
+    }
+
+    #[test]
+    fn fresh_empty_latest_window_requires_the_exact_first_prompt() {
+        let baseline = json!({
+            "session_ref":SESSION,"delivery_key":KEY,"generation":3,
+            "before_send_ms":1000,"prompt_digest":digest(PROMPT.as_bytes()),
+            "fresh_opencode":true,"anchor":{"scope":SESSION,"kind":"empty_latest"}
+        });
+        let candidate = row("prompt", "user", PROMPT, 1000);
+        let older = row("other", "user", "another prompt", 900);
+        for (page, accepted) in [
+            (latest(vec![candidate.clone()]), true),
+            (latest(vec![]), false),
+            (latest(vec![older, candidate.clone()]), false),
+            (latest(vec![candidate, row("repeat", "user", PROMPT, 1100)]), false),
+        ] {
+            assert_eq!(reconcile(&baseline, &page, 1200).is_some(), accepted);
+        }
     }
 
     #[test]

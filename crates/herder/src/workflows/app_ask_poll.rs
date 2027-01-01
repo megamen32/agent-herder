@@ -341,7 +341,7 @@ impl WorkflowApplication {
                 || WORKFLOW_TURN_CURSOR.into(),
                 |turn| format!("{WORKFLOW_TURN_CURSOR}:{turn}"),
             );
-            let (messages, cursor_refused) = if observed_only {
+            let (mut messages, cursor_refused) = if observed_only {
                 (read(catalog::Request::Session(catalog::Session::Messages {
                     session_ref:session_ref.clone(),cursor:None,
                     last: None,
@@ -349,6 +349,9 @@ impl WorkflowApplication {
             } else {
                 read_remote_workflow_messages(&read, &session_ref, cursor, !pace.cursor_refused).await
             };
+            if observed_only && dispatch["harness"] == "opencode" {
+                super::receipt_recovery::normalize_opencode_page(&mut messages);
+            }
             let evidence_current = !observed_only || super::ask_accepted::reconcile::reconcile(
                 &dispatch["ask_delivery_baseline"], &messages, unix_ms()
             ).is_some_and(|observed| observed == dispatch["observed_delivery"]);
