@@ -14,6 +14,10 @@ mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod caller;
+#[cfg(target_os = "linux")]
+mod cleanup_paths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cron_watch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
 mod hooks;
@@ -93,12 +97,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(result) = herder::cli::orphan_files::run(std::env::args_os().skip(1)) {
         return Ok(result?);
     }
+    #[cfg(target_os = "linux")]
+    if cleanup_paths::handle(std::env::args_os().nth(1).as_deref())? {
+        return Ok(());
+    }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
     let mut ownership = production::Ownership::default();
     // Drop the runtime (including blocking native calls) before releasing leases.
     let runtime = tokio::runtime::Runtime::new()?;
-    let result = runtime.block_on(run(&mut ownership));
+    let result = runtime.block_on(run(&mut ownership, std::env::args().collect()));
     ownership.drain.phase("runtime");
     drop(runtime);
     ownership.drain.phase("owner cleanup");
@@ -107,9 +115,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
-    let raw_args: Vec<String> = std::env::args().collect();
     if let [_, flag, path] = raw_args.as_slice()
         && matches!(
             flag.as_str(),
@@ -119,6 +126,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         return Ok(
             adapter_profile::serve(Path::new(path), flag == "--production-adapter-profile").await?,
         );
+    }
+    if let [_, flag, path, scope] = raw_args.as_slice()
+        && flag == "--watch-workflow-cron"
+    {
+        return cron_watch::run(Path::new(path), scope).await;
     }
     if let [_, flag, path] = raw_args.as_slice()
         && flag == "--check-workflow-store"
@@ -531,7 +543,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         // The UI is a small client-side app. Only its known page paths get the
         // shell; API, MCP and unknown paths keep their existing routes/404s.
         for path in [
-            "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines",
+            "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines", "/disks",
             "/statistics", "/limits", "/logs", "/projects", "/settings", "/harnesses",
             "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
         ] {

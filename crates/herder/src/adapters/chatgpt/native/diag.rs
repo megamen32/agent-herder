@@ -51,6 +51,17 @@ pub(super) fn page(op: &str, result: &serde_json::Value) -> Option<String> {
     Some(line)
 }
 
+/// The line for a request the page script made on its own (`get()` reached the network, or the site refused it):
+/// one per request, so the own requests of the day can be counted by op. A read the page answered from what it
+/// had already loaded (the cache or the intercepted load) is not one.
+pub(super) fn own_request(op: &str, result: &serde_json::Value) -> Option<String> {
+    let refused = result["error"] == "provider";
+    (result["network"] == true || refused || result["warning"] == "chatgpt_baseline_unavailable" && result["status"].is_u64()).then(|| {
+        let status = result["status"].as_u64().map_or_else(|| "ok".to_owned(), |status| status.to_string());
+        format!("chatgpt own-request op={} status={status}", clean(op))
+    })
+}
+
 fn kind(value: &serde_json::Value, key: &str) -> &'static str {
     match value.get(key) {
         None => "absent",
@@ -194,4 +205,18 @@ fn an_unknown_step_names_itself_and_stays_short() {
 fn only_a_room_read_with_older_pages_leaves_a_line() {
     assert_eq!(dot_pages(1, 0), None);
     assert_eq!(dot_pages(3, 4100).as_deref(), Some("chatgpt Dot room read: pages=3 older_ms=4100"));
+}
+
+#[test]
+fn table_only_a_request_the_page_script_made_itself_is_counted_by_op() {
+    for (op, result, expected) in [
+        ("baseline", serde_json::json!({"network": true, "value": {}}), Some("chatgpt own-request op=baseline status=ok")),
+        ("baseline", serde_json::json!({"warning": "chatgpt_baseline_unavailable", "status": 429}), Some("chatgpt own-request op=baseline status=429")),
+        ("list", serde_json::json!({"error": "provider", "status": 429}), Some("chatgpt own-request op=list status=429")),
+        ("read", serde_json::json!({"value": {}}), None),
+        ("read", serde_json::json!({"error": "cache_miss"}), None),
+        ("activity", serde_json::json!({"error": "account"}), None),
+    ] {
+        assert_eq!(own_request(op, &result).as_deref(), expected, "{op} {result}");
+    }
 }
