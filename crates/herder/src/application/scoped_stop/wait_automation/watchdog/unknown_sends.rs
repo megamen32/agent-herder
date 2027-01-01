@@ -213,9 +213,33 @@ fn a_task_is_reconciled_again_only_after_the_retry_period() {
         (vec![], Some(RETRY / 2))
     );
     assert_eq!(due(["a".into()], &mut last, now + RETRY).0, ["a"]);
-    let (many, next) = due((0..9).map(|i| i.to_string()), &mut HashMap::new(), now);
-    assert_eq!(many.len(), PER_TICK);
-    assert_eq!(next, Some(Duration::ZERO));
+}
+
+#[test]
+fn overdue_recovery_backlog_waits_one_previous_tick_before_its_next_batch() {
+    let now = Instant::now();
+    let mut last = HashMap::new();
+    let ids = || (0..9).map(|i| i.to_string());
+    let (first, next) = due(ids(), &mut last, now);
+    assert_eq!(first, ["0", "1", "2", "3"]);
+    assert_eq!(retry_at(10, next.unwrap()), 12);
+    let (second, next) = due(ids(), &mut last, now + Duration::from_secs(2));
+    assert_eq!(second, ["4", "5", "6", "7"]);
+    assert_eq!(retry_at(12, next.unwrap()), 14);
+}
+
+#[test]
+fn an_earlier_existing_retry_is_not_postponed_by_backlog_pacing() {
+    let started = Instant::now();
+    let mut last = HashMap::from([("previous".to_owned(), started)]);
+    let now = started + RETRY - Duration::from_secs(1);
+    let (chosen, next) = due(
+        std::iter::once("previous".to_owned()).chain((0..9).map(|i| i.to_string())),
+        &mut last,
+        now,
+    );
+    assert_eq!(chosen, ["0", "1", "2", "3"]);
+    assert_eq!(retry_at(10, next.unwrap()), 11);
 }
 
 fn started() -> &'static Mutex<HashMap<String, Instant>> {
