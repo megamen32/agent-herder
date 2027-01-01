@@ -20,6 +20,7 @@ const assert=require('node:assert/strict');
         const field=(id,question,options,extra={})=>({id,question,options,multi:false,allow_free_text:false,...extra});
         let sub=null, devices=[], replies=[], questions=[
           {source:'opencode',id:'opencode:aa:form',status:'pending',kind:'user',read_only:false,title:'Черновик статьи',
+            session:{hostId:'internal-host-id',harness:'opencode',nativeSessionId:'internal-session-id'},
             fields:[field('q0','Что сохранить?',[{label:'Текст'},{label:'Картинки'}],{multi:true}),field('q1','Куда?',[{label:'Диск'}])]},
           {source:'workflow',id:'workflow:r:q',status:'pending',kind:'user',read_only:false,title:'Месячный отчёт',
             fields:[field('answer','Когда опубликовать отчёт?',[{label:'Сейчас',description:'Отчёт уйдёт подписчикам сразу'},{label:'Завтра утром',description:'В 09:00 по Москве'}],{allow_free_text:true})]}];
@@ -33,7 +34,7 @@ const assert=require('node:assert/strict');
           if(path.endsWith('/subscriptions'))devices=init.method==='DELETE'?[]:[{name:data.name,id:'desk'}];
           if(path.endsWith('/trial'))window.trial=data.endpoint;
           if(path.endsWith('/reply')){replies.push(data);window.replies=replies;const open=questions.some(q=>q.id===data.id);questions=questions.filter(q=>q.id!==data.id);return {ok:open,status:open?'answered':'already_closed'};}
-          return {ok:true,id:'desk',questions};
+          return {ok:true,id:'desk',questions,partial:true,failed_sources:['codex:internal-source-id']};
         };
         await import('/tokens.css');await import('/design.css');
         const {React,createRoot,HumanQuestionInbox}=await import('/fixture.js');
@@ -47,6 +48,11 @@ const assert=require('node:assert/strict');
       const tap=page.locator('.question-tap',{hasText:'Сейчас'});
       assert.match(await tap.innerText(),/подписчикам сразу/);
       assert.ok((await tap.boundingBox()).height>=44);
+      // Internal addresses route the chat link but are not rendered as copy.
+      assert.equal(await page.getByText('OpenCode',{exact:true}).count(),1);
+      assert.equal(await page.getByRole('link',{name:'Открыть чат'}).count(),1);
+      assert.match(await page.locator('.question-inbox').innerText(),/Пока не ответили: Codex/);
+      assert.doesNotMatch(await page.locator('.question-inbox').innerText(),/internal-(host|session|source)-id/);
       // Several fields keep the form with radio/checkboxes.
       assert.equal(await page.locator('article').nth(1).locator('input[type=checkbox]').count(),2);
       if(process.env.UPDATE_LEGACY_QUESTION_PICTURES && width!==1280)await page.screenshot({path:`docs/questions-${width}.png`,fullPage:true});

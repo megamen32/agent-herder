@@ -86,6 +86,22 @@ bash() { echo "$2"; [ "$2" != "$failing_phase" ]; }
                 self.assertEqual((result.returncode, result.stdout), (code, output),
                                  result.stderr)
 
+    def test_mac_workflow_keeps_the_pr_queue_contract(self):
+        workflow = (ROOT / ".github/workflows/macos.yml").read_text()
+        types = next(line for line in workflow.splitlines() if "types:" in line)
+        for action in ("synchronize", "closed", "labeled", "unlabeled", "ready_for_review"):
+            self.assertIn(action, types)
+        group = next(line for line in workflow.splitlines() if "group:" in line)
+        self.assertIn("github.event.pull_request.number || github.ref", group)
+        self.assertIn("github.event.action == 'labeled' || github.event.action == 'unlabeled'", group)
+        self.assertIn("github.event.label.name != 'full-ci' && github.run_id || 'active'", group)
+        self.assertIn("cancel-in-progress: "+chr(36)+"{{ github.event_name == 'pull_request' }}", workflow)
+        select = next(line for line in workflow.splitlines() if line.startswith("    if:"))
+        self.assertIn("github.event.action != 'closed'", select)
+        self.assertIn("github.event.action != 'unlabeled'", select)
+        self.assertIn("github.event.label.name == 'full-ci'", select)
+        self.assertIn("!github.event.pull_request.draft", select)
+
     def test_public_leg_has_only_hosted_runners(self):
         workflow = (ROOT / ".github/workflows/macos-leg.yml").read_text()
         self.assertIn("head.repo.id == github.event.repository.id", workflow)
