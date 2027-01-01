@@ -164,14 +164,30 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
     let ctx = Context::now("test".into()).unwrap();
     let adapter = CLAUDE_WEB
         .replace("2026-11-29T10:00:00Z", &ctx.at)
-        .replace("for line in sys.stdin:", "from pathlib import Path\\nother=dict(session,id='session_02ab',lastActivity='2000-01-01T00:00:00Z')\\nfor line in sys.stdin:")
-        .replace("elif m=='getSession':v=session", "elif m=='getSession':v=other if r['params']['id']==other['id'] else session")
-        .replace("elif m=='listSessions':v=[session]", "elif m=='listSessions':v=[session,other] if Path('full-inventory').exists() else [session]")
-        .replace("else:raise Exception(m)", "elif m=='sendMessage':\n  from pathlib import Path\n  Path('unexpected-send').touch()\n  raise Exception('sweep must not start a turn')\n else:raise Exception(m)");
+        .replace(
+            "for line in sys.stdin:",
+            "from pathlib import Path\nother=dict(session,id='session_02ab',lastActivity='2000-01-01T00:00:00Z')\nfor line in sys.stdin:",
+        )
+        .replace(
+            "elif m=='getSession':v=session",
+            "elif m=='getSession':v=other if r['params']['id']==other['id'] else session",
+        )
+        .replace(
+            "elif m=='listSessions':v=[session]",
+            "elif m=='listSessions':v=[session,other] if Path('full-inventory').exists() else [session]",
+        )
+        .replace(
+            "else:raise Exception(m)",
+            "elif m=='sendMessage':\n  Path('unexpected-send').touch()\n  raise Exception('sweep must not start a turn')\n else:raise Exception(m)",
+        );
     let (root, db, gate) = authority(&adapter);
     let profile = owner_profile(root.path(), &db, &gate, "claude", "claude-web");
     let owner = herder::local_owner::scoped_profile::open_http_owner(&profile).unwrap();
-    let live = Arc::new(herder::local_owner::owner_multi::build_http(vec![owner]).await.unwrap());
+    let live = Arc::new(
+        herder::local_owner::owner_multi::build_http(vec![owner])
+            .await
+            .unwrap(),
+    );
     let own = live.readers().remove(0);
     let topic = "main-session-fixture";
     let args = json!({
@@ -181,16 +197,33 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
     let mut other = args.clone();
     other["native_session_id"] = json!("session_02ab");
     other["request_key"] = json!("main-fixture-other");
-    let other = own.3.panel_call(catalog::dispatch("session_register", other).unwrap()).await.unwrap();
+    let other = own
+        .3
+        .panel_call(catalog::dispatch("session_register", other).unwrap())
+        .await
+        .unwrap();
     assert_ne!(other.is_error, Some(true), "{:?}", other.structured_content);
-    let answer = own.3.panel_call(catalog::dispatch("session_register", args).ok().unwrap()).await.unwrap();
-    assert_ne!(answer.is_error, Some(true), "{:?}", answer.structured_content);
-    let registered = answer.structured_content.unwrap()["session_ref"].as_str().unwrap().to_owned();
+    let answer = own
+        .3
+        .panel_call(catalog::dispatch("session_register", args).ok().unwrap())
+        .await
+        .unwrap();
+    assert_ne!(
+        answer.is_error,
+        Some(true),
+        "{:?}",
+        answer.structured_content
+    );
+    let registered = answer.structured_content.unwrap()["session_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let home_session = registered.clone();
     let owners = Owners::new(
         (&own.0, &own.1, &own.2, Arc::new(own.3.clone()).into()),
         Arc::new(move || live.readers()),
-    ).with_started_by_labels(Arc::new(move |mut rows| {
+    )
+    .with_started_by_labels(Arc::new(move |mut rows| {
         let session = home_session.clone();
         Box::pin(async move {
             for row in &mut rows {
@@ -202,7 +235,13 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
         })
     }));
     let store = ChannelStore::new(root.path().join("channels"));
-    mailbox::call(&store, "mailbox_join", json!({"topic":topic,"me":"fixture"}), &ctx).unwrap();
+    mailbox::call(
+        &store,
+        "mailbox_join",
+        json!({"topic":topic,"me":"fixture"}),
+        &ctx,
+    )
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let router = herder_http::mailbox::router(store.clone());
@@ -213,7 +252,10 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
     owners.sweep_main_sessions(&store).await;
     let path = store.topic_path(topic).unwrap();
     let partial = store.read(&path).unwrap();
-    assert!(partial.addresses.get("coordinator").is_none_or(|role| role.holder.is_none()));
+    assert!(partial
+        .addresses
+        .get("coordinator")
+        .is_none_or(|role| role.holder.is_none()));
     assert!(partial.posts.is_empty());
     assert!(!root.path().join("unexpected-send").exists());
 
@@ -226,13 +268,23 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
     assert_eq!(member.session.as_deref(), Some(registered.as_str()));
     assert_eq!(role.reason.as_deref(), Some("only_active_owner_session"));
     assert!(channel.posts.is_empty());
-    assert!(herder::application::coordination::channel::due_wakes(&channel, ctx.now_ms + 21_600_000).is_empty());
+    assert!(herder::application::coordination::channel::due_wakes(
+        &channel,
+        ctx.now_ms + 21_600_000
+    )
+    .is_empty());
     assert!(!root.path().join("unexpected-send").exists());
 
     let share = mailbox::call(&store, "mailbox_share", json!({"topic":topic}), &ctx).unwrap();
     let link = share["link"].as_str().expect("public topic link");
     let path = reqwest::Url::parse(link).unwrap();
-    let reply = reqwest::get(format!("{base}{}?{}", path.path(), path.query().unwrap_or_default())).await.unwrap();
+    let reply = reqwest::get(format!(
+        "{base}{}?{}",
+        path.path(),
+        path.query().unwrap_or_default()
+    ))
+    .await
+    .unwrap();
     assert!(reply.status().is_success());
     http.abort();
 }

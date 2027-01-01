@@ -19,31 +19,34 @@ fn page(rows: Vec<Value>) -> Value {
 
 #[test]
 fn incomplete_pages_supply_no_candidates() {
-    let list = page(vec![owner_row(
-        "chan_a",
-        "opaque-parent",
-        "project",
-        Value::Null,
-    )]);
+    let mut row = owner_row("chan_a", "opaque-parent", "project", Value::Null);
+    row["workspace"] = Value::Null;
+    row["cwd"] = json!("/work/shop");
+    let list = page(vec![row]);
     for (field, value) in [
         ("complete", json!(false)),
         ("main_session_recent_coverage", json!(false)),
         ("next_cursor", json!("more")),
         ("archive_warning", json!("unverified archive state")),
+        ("scope", json!("unscoped")),
+        ("main_session_recent", json!(false)),
+        ("sessions", Value::Null),
     ] {
         let mut partial = list.clone();
         partial[field] = value;
-        let observation = page_observation(&partial, "node", "instance", false, |_| {
+        let observation = page_observation(&partial, "node", "instance", |_| {
             panic!("must not resolve homes from a partial inventory")
         });
-        assert!(!observation.complete, "{field}");
+        assert_eq!(observation.coverage, Coverage::Partial, "{field}");
         assert!(observation.rows.is_empty(), "{field}");
     }
-    assert_eq!(
-        page_observation(&list, "node", "instance", false, |_| None).rows.len(),
-        1,
-    );
-    assert!(page_rows(&list, "node", "different", false, |_| None).is_empty());
+    let home = |_: &str| Some("shop".to_owned());
+    let complete = page_observation(&list, "node", "instance", home);
+    assert_eq!(complete.coverage, Coverage::Complete);
+    assert_eq!(complete.rows.len(), 1);
+    assert!(page_observation(&list, "node", "different", home)
+        .rows
+        .is_empty());
 }
 
 #[test]
@@ -52,23 +55,14 @@ fn only_known_project_room_receives_thread_candidate() {
     parent["startedBy"] = json!({"by":"unknown","reason":"unknown"});
     let thread = owner_row("thread-a", "opaque-thread", "thread", json!("chan_a"));
     let list = page(vec![parent.clone(), thread.clone()]);
-    let rows = page_rows(&list, "node", "instance", false, |_| None);
+    let rows = page_rows(&list, "node", "instance", |_| None);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].row.session, "opaque-parent");
     assert_eq!(rows[0].row.home.as_deref(), Some("shop"));
-    assert!(page_rows(&page(vec![thread]), "node", "instance", false, |_| None).is_empty());
+    assert!(page_rows(&page(vec![thread]), "node", "instance", |_| None).is_empty());
     parent["workspace"] = Value::Null;
     let thread = owner_row("thread-a", "opaque-thread", "thread", json!("chan_a"));
-    assert!(
-        page_rows(
-            &page(vec![parent, thread]),
-            "node",
-            "instance",
-            false,
-            |_| None
-        )
-        .is_empty()
-    );
+    assert!(page_rows(&page(vec![parent, thread]), "node", "instance", |_| None).is_empty());
 }
 
 #[test]
@@ -114,7 +108,7 @@ fn unknown_archive_stop_and_child_provenance_never_supply_candidate() {
         let mut row = source.clone();
         row[field] = value;
         assert!(
-            page_rows(&page(vec![row]), "node", "instance", false, |_| None).is_empty(),
+            page_rows(&page(vec![row]), "node", "instance", |_| None).is_empty(),
             "{field}"
         );
     }
@@ -188,51 +182,78 @@ async fn a_main_notice_rides_one_ordinary_wake_and_never_its_own_turn() {
     }
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 2);
-    assert!(
-        sent[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("main session of project shop")
-    );
-    assert!(
-        !sent[1]["message"]
-            .as_str()
-            .unwrap()
-            .contains("main session of project shop")
-    );
+    assert!(sent[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("main session of project shop"));
+    assert!(!sent[1]["message"]
+        .as_str()
+        .unwrap()
+        .contains("main session of project shop"));
     assert!(sent.iter().all(|args| args["mode"] == "current"));
 }
 
 #[test]
-fn unavailable_instance_does_not_stop_a_known_candidate() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = ChannelStore::new(dir.path());
-    let ctx = Context::now("test".into()).unwrap();
-    let mut row = owner_row("fixture-session", "opaque-fixture", "project", Value::Null);
-    row["lastActivity"] = json!(ctx.now_ms - 1);
-    let known = page_observation(&page(vec![row]), "node", "instance", false, |_| None);
-    let unavailable = page_observation(&Value::Null, "another", "dead", false, |_| None);
-    assert!(!unavailable.complete && unavailable.rows.is_empty());
-    let topics = vec![("shop".into(), Channel::default())];
-    let rows = known
-        .rows
-        .into_iter()
-        .map(|observation| observation.row)
-        .collect::<Vec<_>>();
-    let candidates = main_session::candidates(&rows, &topics, ctx.now_ms);
-    assert!(matches!(
-        main_session::apply(
-            &store,
-            "shop",
-            &candidates,
-            ctx.now_ms,
-            &ctx.at,
-            &ctx.new_id
-        )
-        .unwrap(),
-        main_session::Decision::Assign {
-            explicit: false,
-            ..
+fn unavailable_source_is_skipped_but_partial_source_defers_automatic_choice() {
+    let now = 1001;
+    let known = page_observation(
+        &page(vec![owner_row(
+            "chan_a",
+            "opaque-fixture",
+            "project",
+            Value::Null,
+        )]),
+        "node",
+        "instance",
+        |_| None,
+    );
+    let unavailable = SourceObservation::default();
+    let mut fallback = page(vec![json!({"source":"registered"})]);
+    fallback["native_list_error"] = json!({"code":"source_unavailable"});
+    fallback["complete"] = json!(false);
+    fallback["main_session_recent_coverage"] = json!(false);
+    let fallback = page_observation(&fallback, "other-node", "dead", |_| None);
+    for source in [&unavailable, &fallback] {
+        assert_eq!(source.coverage, Coverage::Unavailable);
+        assert!(source.rows.is_empty());
+    }
+
+    let topics = [("shop".into(), Channel::default())];
+    let row = known.rows.into_iter().next().unwrap().row;
+    let mut older = row.clone();
+    older.session = "opaque-other".into();
+    let mut newer = row.clone();
+    for (row, at) in [(&mut older, 999), (&mut newer, 1000)] {
+        row.owner = main_session::owner_activity(&json!({
+            "page": {"messages":[{"role":"user","text":"please continue","timestamp":at}],"complete":true}
+        }));
+    }
+    for (rows, reason) in [
+        (vec![row], "only_active_owner_session"),
+        (vec![older, newer], "latest_owner_message"),
+    ] {
+        let candidates = main_session::candidates(&rows, &topics, now);
+        for (other, want) in [
+            (unavailable.coverage, true),
+            (fallback.coverage, true),
+            (Coverage::Partial, false),
+        ] {
+            let complete = competing_coverage([known.coverage, other]);
+            assert_eq!(complete, want);
+            let decision =
+                main_session::decide_with_coverage(&topics[0].1, &candidates, now, complete);
+            if want {
+                assert!(
+                    matches!(
+                        decision,
+                        main_session::Decision::Assign { ref session, explicit: false, reason: actual, .. }
+                            if session == "opaque-fixture" && actual == reason
+                    ),
+                    "{decision:?}"
+                );
+            } else {
+                assert_eq!(decision, main_session::Decision::Keep);
+            }
         }
-    ));
+    }
 }

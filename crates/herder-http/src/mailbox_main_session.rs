@@ -1,12 +1,12 @@
 //! Periodic collection for the existing mailbox coordinator role.
 //! Only known registry rows from the same authenticated principal may enter.
 use super::*;
-use futures_util::{StreamExt, stream};
+use futures_util::{stream, StreamExt};
 use herder::application::{
     coordination::{
         channel::{
+            address::{find_project, COORDINATOR},
             Channel,
-            address::{COORDINATOR, find_project},
         },
         main_session::{self, SessionRow},
     },
@@ -82,28 +82,65 @@ struct Observed {
     active_turn: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Coverage {
+    #[default]
+    Unavailable,
+    Partial,
+    Complete,
+}
+
 #[derive(Default)]
 struct SourceObservation {
     rows: Vec<Observed>,
-    complete: bool,
+    coverage: Coverage,
 }
 
-/// A page's coverage is diagnostic. Each row still needs exact scope,
-/// archive and stop evidence. Failure of another source is not a veto.
+fn page_coverage(page: &Value) -> Coverage {
+    // The local owner may report a failed native read as a registry-only
+    // fallback page. That is an unavailable source, not a truncated read.
+    if page["code"] == "source_unavailable"
+        || page["native_list_error"]["code"] == "source_unavailable"
+            && page["sessions"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(|row| row["source"] == "registered"))
+    {
+        Coverage::Unavailable
+    } else if page["main_session_recent"] == true
+        && page["scope"] == "authorized_registered_sessions"
+        && page["sessions"].is_array()
+        && page["complete"] == true
+        && page["main_session_recent_coverage"] == true
+        && page["next_cursor"].is_null()
+        && page["archive_warning"].is_null()
+    {
+        Coverage::Complete
+    } else {
+        Coverage::Partial
+    }
+}
+
 fn page_observation(
     page: &Value,
     node: &str,
     instance: &str,
-    dot: bool,
     local_home: impl Fn(&str) -> Option<String>,
 ) -> SourceObservation {
-    let complete = dot
-        || page["complete"] == true
-            && page["main_session_recent_coverage"] == true
-            && page["next_cursor"].is_null()
-            && page["archive_warning"].is_null();
-    let rows = page_rows(page, node, instance, dot, local_home);
-    SourceObservation { rows, complete }
+    let coverage = page_coverage(page);
+    let rows = if coverage == Coverage::Complete {
+        page_rows(page, node, instance, local_home)
+    } else {
+        vec![]
+    };
+    SourceObservation { rows, coverage }
+}
+
+/// A responding partial page can hide a competitor in any project. A source
+/// that could not be read does not veto assignments from the other instances.
+fn competing_coverage(sources: impl IntoIterator<Item = Coverage>) -> bool {
+    sources
+        .into_iter()
+        .all(|coverage| coverage != Coverage::Partial)
 }
 
 fn project_room_home(row: &Value) -> Option<String> {
@@ -126,16 +163,8 @@ fn page_rows(
     page: &Value,
     node: &str,
     instance: &str,
-    dot: bool,
     local_home: impl Fn(&str) -> Option<String>,
 ) -> Vec<Observed> {
-    if dot
-        || page["main_session_recent"] != true
-        || page["scope"] != "authorized_registered_sessions"
-        || !page["archive_warning"].is_null()
-    {
-        return vec![];
-    }
     let Some(rows) = page["sessions"].as_array() else {
         return vec![];
     };
@@ -260,7 +289,7 @@ async fn list(
             owner,
             SourceObservation {
                 rows: vec![],
-                complete: true,
+                coverage: Coverage::Complete,
             },
         );
     }
@@ -290,7 +319,9 @@ async fn list(
     else {
         return (owner, SourceObservation::default());
     };
-    if let Some(rows) = page["sessions"].as_array_mut() {
+    if page_coverage(&page) == Coverage::Complete
+        && let Some(rows) = page["sessions"].as_array_mut()
+    {
         for row in rows.iter_mut() {
             // Never use a client-supplied host/harness for the owner override.
             if valid_row(row, &owner.instance.node.0, &owner.instance.instance_id) {
@@ -308,7 +339,6 @@ async fn list(
         &page,
         &owner.instance.node.0,
         &owner.instance.instance_id,
-        false,
         |cwd| {
             if local_node != owner.instance.node.0 {
                 return None;
@@ -357,14 +387,16 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
     .collect()
     .await;
     for (owner, source) in &sources {
-        if !source.complete {
+        if source.coverage != Coverage::Complete {
             herder::qlog!(
-                "main session source incomplete: {} / {}",
+                "main session source {:?}: {} / {}",
+                source.coverage,
                 owner.instance.node.0,
                 owner.instance.instance_id
             );
         }
     }
+    let complete_coverage = competing_coverage(sources.iter().map(|(_, source)| source.coverage));
     let mut rows: Vec<(usize, Observed)> = sources
         .iter()
         .enumerate()
@@ -491,7 +523,8 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
                 && known.server.same_principal_as(&current_primary)
                 && known.instance == original.instance
         });
-        let project_complete = observed_sources == current_sources
+        let project_complete = complete_coverage
+            && observed_sources == current_sources
             && primary.same_principal_as(&current_primary)
             && before_grants == group.len();
         let eligible: Vec<_> = group
