@@ -104,6 +104,13 @@ fn an_offer_that_went_on_is_left_out_with_its_note() {
         (vec![offer("x", 0), went_on("y", 1)], Some(vec![1, 2])),
         // A later offer after the note is not the one that went on.
         (vec![went_on("x", 0), offer("x", 1)], Some(vec![1, 2])),
+        // The taken-back offer and note are gone; the newer offer is live.
+        (vec![offer("x", 0), went_on("x", 1), offer("x", 2), offer("y", 3)], Some(vec![3, 4])),
+        // A note to a different worker must not cancel our offer.
+        (vec![offer("x", 0), went_on("x", 1).replace(r#""to":["b"]"#, r#""to":["c"]"#)], Some(vec![1])),
+        // A second unmatched note remains visible.
+        (vec![offer("x", 0), went_on("x", 1), went_on("x", 2), letter("important", 3)], Some(vec![3, 4])),
+
     ];
     for (lines, wanted) in cases {
         let got = wake(&lines).map(|(seqs, _)| seqs);
