@@ -549,7 +549,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         // shell; API, MCP and unknown paths keep their existing routes/404s.
         for path in [
             "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines", "/disks",
-            "/statistics", "/limits", "/logs", "/projects", "/settings", "/harnesses",
+            "/statistics", "/limits", "/logs", "/projects", "/skills", "/settings", "/harnesses",
             "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
         ] {
             routes = routes.route_service(path, ServeFile::new(index.clone()));

@@ -337,11 +337,11 @@ function App() {
   const [workSection, setWorkSection] = React.useState<WorkSection>(() => screensOf(readPage()).work);
   const [showQuota, setShowQuota] = React.useState(() => readPage() === "quota");
   const [showSearch, setShowSearch] = React.useState(() => readPage() === "search");
-  const [showProjects, setShowProjects] = React.useState(() => ["projects","settings","harnesses","hooks"].includes(readPage()));
+  const [showProjects, setShowProjects] = React.useState(() => screensOf(readPage()).settingsTab !== undefined);
   // The screen of the settings has two tabs: the settings of the herder
   // and the models of the projects. The second tab belongs to the
   // Projects contour; the herder only gives it a place.
-  const [settingsTab, setSettingsTab] = React.useState<"settings" | "harnesses" | "projects" | "hooks">(() => readPage() === "projects" ? "projects" : readPage() === "harnesses" ? "harnesses" : readPage() === "hooks" ? "hooks" : "settings");
+  const [settingsTab, setSettingsTab] = React.useState(() => screensOf(readPage()).settingsTab ?? "settings");
   const [advancedSearchQuery, setAdvancedSearchQuery] = React.useState<string | undefined>(() => new URLSearchParams(window.location.search).get("q") || undefined);
   const consumeAdvancedSearchInitialQuery = React.useCallback(() => setAdvancedSearchQuery(undefined), []);
   const [showFleet, setShowFleet] = React.useState(() => readPage() === "machines");
@@ -887,7 +887,7 @@ function App() {
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);
-  React.useEffect(() => { const path = window.location.pathname === "/" ? legacyPagePath(window.location.search) : undefined; if (!path) return; const url = new URL(window.location.href); url.pathname = path; url.searchParams.delete("page"); history.replaceState(null, "", url); }, []);
+  React.useEffect(() => { const path = window.location.pathname === "/hooks" ? pagePath("skills") : window.location.pathname === "/" ? legacyPagePath(window.location.search) : undefined; if (!path) return; const url = new URL(window.location.href); url.pathname = path; url.searchParams.delete("page"); history.replaceState(null, "", url); }, []);
   React.useEffect(() => {
     const followPage = () => {
       const next = readPage(); pageRef.current = next; goToRef.current(next);
