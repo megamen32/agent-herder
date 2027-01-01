@@ -379,12 +379,16 @@ mod review_receipt_tests {
         let good = root.path().join("good.jsonl");
         std::fs::write(&good, QUEUED).unwrap();
         let c = fold(QUEUED);
-        let items = [bad1, bad2, good.clone()].into_iter().map(|path| Item {
+        let items = [bad1.clone(), bad2.clone(), good.clone()].into_iter().map(|path| Item {
             topic:"test".into(), path, task:c.tasks["a"].clone(), wait:None,
         }).collect();
         round(store.clone(), items, std::sync::Arc::new(|_| Box::pin(async {
             Some(r#"{"covered":"all","missing":""}"#.into())
         }))).await.unwrap();
+        for unwritable in [&bad1, &bad2] {
+            assert!(unwritable.is_dir());
+            assert!(std::fs::read_dir(unwritable).unwrap().next().is_none());
+        }
         let settled = store.read(&good).unwrap();
         let task = &settled.tasks["a"];
         assert_eq!(task.goal.state, super::super::channel::GoalState::Done);
