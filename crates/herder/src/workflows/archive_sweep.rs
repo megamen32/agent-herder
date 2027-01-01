@@ -108,6 +108,7 @@ impl Cache {
             usize::MAX,
             |_, updated| updated >= since,
             true,
+            Default::default(),
             |job: &JobRecord| job.kind == "workflow" && app.owns_job(job) && snapshot(job).is_some(),
         )? {
             self.record(app, &job);
