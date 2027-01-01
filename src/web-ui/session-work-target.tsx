@@ -1,4 +1,5 @@
 import * as React from "react";
+import { FileEditorLookup, sameFileEditorTarget, type FileEditorTarget } from "./file-editor-fact.js";
 
 /** The four states of one work-target operation; the same states the MCP tool returns. */
 export type SessionTargetState = "updated" | "unchanged" | "unreachable" | "unsupported";
@@ -31,6 +32,7 @@ export type SessionSubagentFact = { id: string; name: string; named: boolean; ro
 
 /** What the session inspector knows for certain about the session. */
 export type SessionInspectFacts = {
+  identity?: { sessionId: string; harness: string; hostId: string };
   model: { native?: string };
   lastAction: { label: string; tool?: string; at?: string } | null;
   files: SessionFileFact[];
@@ -166,10 +168,11 @@ export async function applyWorkTarget(
 const CUSTOM_HOST = "__custom__";
 
 /** Reads what the session inspector can prove about this session. */
-export async function readSessionInspectFacts(session: { id: string; harness: string }): Promise<SessionInspectFacts | undefined> {
+export async function readSessionInspectFacts(session: FileEditorTarget): Promise<SessionInspectFacts | undefined> {
   try {
-    const query = new URLSearchParams({ sessionId: session.id, harness: session.harness });
-    const response = await fetch(`/api/sessions/${encodeURIComponent(session.harness)}/${encodeURIComponent(session.id)}/inspect`, { headers: { accept: "application/json" }, cache: "no-store" });
+    const query = new URLSearchParams();
+    if (session.hostId) query.set("hostId", session.hostId);
+    const response = await fetch(`/api/sessions/${encodeURIComponent(session.harness)}/${encodeURIComponent(session.id)}/inspect?${query}`, { headers: { accept: "application/json" }, cache: "no-store" });
     if (!response.ok) return undefined;
     const body = await response.json().catch(() => undefined) as SessionInspectFacts | undefined;
     return body && typeof body === "object" ? body : undefined;
@@ -187,7 +190,7 @@ export async function readSessionInspectFacts(session: { id: string; harness: st
  * its height for the conversation. Every long list is folded behind its own
  * summary, so the panel shows the count first and the details on demand.
  */
-export function SessionInspectBlock({ facts, pendingModel }: { facts?: SessionInspectFacts; pendingModel?: string; loading?: boolean }) {
+export function SessionInspectBlock({ facts, pendingModel, session }: { facts?: SessionInspectFacts; pendingModel?: string; loading?: boolean; session?: FileEditorTarget }) {
   if (!facts) {
     return <section className="inspector-facts" aria-label="Работа по сессии">
       <span className="eyebrow">РАБОТА ПО СЕССИИ</span>
@@ -195,7 +198,7 @@ export function SessionInspectBlock({ facts, pendingModel }: { facts?: SessionIn
     </section>;
   }
   const rows = modelRows(facts.model.native, pendingModel);
-  const files = facts.files.length ? facts.files : facts.worktreeFiles.map((path) => ({ path, operation: "Изменение файлов" }));
+  const files = [...new Set([...facts.files.map((file) => file.path), ...facts.worktreeFiles])];
   const shown = files.slice(0, 200);
   return <section className="inspector-facts" aria-label="Работа по сессии">
     <span className="eyebrow">РАБОТА ПО СЕССИИ</span>
@@ -210,7 +213,9 @@ export function SessionInspectBlock({ facts, pendingModel }: { facts?: SessionIn
     <details className="inspector-fold" open>
       <summary>Файлы <span>{files.length}</span></summary>
       {files.length
-        ? <ul className="inspector-facts-files">{shown.map((file) => <li key={file.path} title={file.path}>{file.path}</li>)}</ul>
+        ? <ul className="inspector-facts-files">{shown.map((path) => <li key={path} title={path}>{path}
+          {session && sameFileEditorTarget(session, facts.identity) && <FileEditorLookup key={`${session.hostId}:${session.harness}:${session.id}:${path}`} session={session} path={path} />}
+        </li>)}</ul>
         : <p className="inspector-facts-empty">изменённых файлов не зафиксировано</p>}
       {files.length > shown.length && <small className="settings-hint">Показаны первые {shown.length} из {files.length}.</small>}
     </details>

@@ -135,6 +135,17 @@ class StandingIntegrationTest(unittest.TestCase):
         action = {"name": "integration / batch", "conclusion": "success", "app": {"id": 42}}
         self.assertEqual(queue.missing_checks(required, [status], [action]), [])
 
+    def test_a_run_that_cannot_start_is_red_and_does_not_hold_the_queue(self):
+        gh = FakeGitHub()
+        members = pulls(2)
+        self.tick(gh, members)
+        for _ in range(8):
+            if gh.run is None:
+                gh.finish("startup_failure" if members[1] in gh.manifest["group"] else "success")
+            self.tick(gh, [p for p in members if not any(p in merged for merged in gh.merges)])
+        self.assertEqual([p[0] for group in gh.merges for p in group], [1])
+        self.assertEqual(gh.statuses[tuple(members[1])][0], "failure")
+
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()
         self.tick(gh, pulls(1))
