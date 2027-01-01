@@ -3,6 +3,7 @@ name: macOS checks
 # Optional platform gate. Linux CI and the required browser check are not
 # dependent on a Mac runner; selected Mac jobs build useful exact-source artifacts.
 on:
+  workflow_call:
   push:
     branches: [main]
     tags: ['v[0-9]*']
@@ -29,7 +30,7 @@ concurrency:
 jobs:
   select:
     # Ignore unrelated label events; they cannot cancel a running Mac check.
-    if: (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci'))) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci'))) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
