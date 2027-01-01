@@ -18,19 +18,31 @@ fn page(rows: Vec<Value>) -> Value {
 }
 
 #[test]
-fn incomplete_page_can_supply_scoped_rows_but_not_cross_instance_rows() {
-    let mut list = page(vec![owner_row(
+fn incomplete_pages_supply_no_candidates() {
+    let list = page(vec![owner_row(
         "chan_a",
         "opaque-parent",
         "project",
         Value::Null,
     )]);
-    list["complete"] = json!(false);
+    for (field, value) in [
+        ("complete", json!(false)),
+        ("main_session_recent_coverage", json!(false)),
+        ("next_cursor", json!("more")),
+        ("archive_warning", json!("unverified archive state")),
+    ] {
+        let mut partial = list.clone();
+        partial[field] = value;
+        let observation = page_observation(&partial, "node", "instance", false, |_| {
+            panic!("must not resolve homes from a partial inventory")
+        });
+        assert!(!observation.complete, "{field}");
+        assert!(observation.rows.is_empty(), "{field}");
+    }
     assert_eq!(
-        page_rows(&list, "node", "instance", false, |_| None).len(),
-        1
+        page_observation(&list, "node", "instance", false, |_| None).rows.len(),
+        1,
     );
-    list["complete"] = json!(true);
     assert!(page_rows(&list, "node", "different", false, |_| None).is_empty());
 }
 
