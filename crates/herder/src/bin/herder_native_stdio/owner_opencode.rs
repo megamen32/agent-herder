@@ -23,7 +23,7 @@ mod probes;
 use super::owner_policy::OwnerPolicy;
 pub(super) use bound::merge_wait_status;
 pub(super) use build::open_adapter;
-pub use build::{build_with_registry, serve};
+pub use build::{build_standalone, build_with_registry, serve};
 pub(super) use deliver::deliver_to_owner;
 use herder::{
     adapters::ahap_opencode::AhapOpenCode,

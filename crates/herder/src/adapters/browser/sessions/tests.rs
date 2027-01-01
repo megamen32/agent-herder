@@ -71,6 +71,10 @@ impl BrowserMcp for ActivityBrowser {
                     json!({"owner":options["owner"],"documentId":options["documentId"],
                         "deadlineMs":options["deadlineMs"],"available":true,"cleaned":true,
                         "next":1,"events":events,"state":null})
+                } else if expression == "({origin:location.origin,path:location.pathname,href:location.href})" {
+                    // Tab 2 owns the conversation in both the bound-draft and writer cleanup fixtures.
+                    let path = if args["tabId"] == 2 { format!("/c/{TEST_REMOTE}") } else { "/".into() };
+                    json!({"origin":"https://chatgpt.com","href":format!("https://chatgpt.com{path}"),"path":path})
                 } else if expression.contains("herder.chatgpt.activity") {
                     if self.anchor_activity_error && args["tabId"]==1 {
                         return Err(ParentSinkError::unknown("fixture_anchor_activity_failed"));
@@ -159,6 +163,34 @@ async fn activity_fixture_with_parallel_calls(
     sessions.close().await;
     let calls = browser.calls.lock().unwrap().clone();
     (result, calls)
+}
+
+#[tokio::test]
+async fn get_session_prefers_the_saved_chat_tab_to_a_failing_anchor() {
+    let home = tempfile::tempdir().unwrap();
+    let browser = Arc::new(ActivityBrowser {
+        calls: Mutex::new(vec![]), activities: Mutex::new(["busy", "busy"].into()),
+        available: false, matched: false, parallel_calls: false,
+        hint_tab: 2, next_tab: std::sync::atomic::AtomicU64::new(1),
+        anchor_activity_error: true, release_gate: None, observe_gate: None,
+    });
+    let config = activity_config(home.path(), browser.clone());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.bind(&draft.id, TEST_REMOTE, "input", "bezbrowser-tab-2").unwrap();
+    // The persistent runner already has an unrelated home anchor. Both forms
+    // of the request must prefer the actual conversation, not that home page.
+    for id in [config.provider.public_route(TEST_REMOTE), config.provider.public_draft(&draft)] {
+        assert_eq!(sessions.get(&config, &id).await.unwrap()["status"], "running");
+    }
+    sessions.close().await;
+    let calls = browser.calls.lock().unwrap();
+    let activity_tabs: Vec<_> = calls.iter().filter_map(|(_, args)| {
+        args["params"]["expression"].as_str()?.contains("herder.chatgpt.activity")
+            .then(|| args["tabId"].as_u64().unwrap())
+    }).collect();
+    assert_eq!(activity_tabs, [2, 2]);
 }
 
 #[tokio::test]

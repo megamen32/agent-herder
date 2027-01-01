@@ -1,0 +1,105 @@
+name: One macOS architecture
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
+      macos_target:
+        required: true
+        type: string
+      macos_archive:
+        required: true
+        type: boolean
+      native_herder:
+        required: true
+        type: boolean
+      native_watch:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+  statuses: read
+
+jobs:
+  request:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      !inputs.macos_archive &&
+      ((inputs.macos_target == 'aarch64-apple-darwin' && vars.MAC_ARM64_SSH_RUNNER == '1') ||
+       (inputs.macos_target == 'x86_64-apple-darwin' && vars.MAC_X64_SSH_RUNNER == '1'))
+    # Keep launchd bootstrap tests out of the personal Mac's build sandbox.
+    # The first boolean in the broker's existing request format is native_herder.
+    name: Mac request ${{ inputs.macos_target }} ${{ github.event.pull_request.number }} ${{ github.sha }} false ${{ inputs.native_watch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    outputs:
+      handled: ${{ steps.wait.outputs.handled }}
+    steps:
+      - name: Wait for the personal Mac or use GitHub
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET: ${{ inputs.macos_target }}
+        run: |
+          context="mac-ci/$TARGET/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+          deadline=$((SECONDS + 180))
+          finish=$((SECONDS + 7600))
+          while (( SECONDS < deadline && SECONDS < finish )); do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/statuses?per_page=100" --paginate --slurp |
+              jq -r --arg context "$context" '
+              flatten | map(select(.context == $context)) | first |
+              if .description == "Mac running" and (now - (.updated_at | fromdateiso8601)) > 120
+              then "Use GitHub" else .description // empty end') || state=
+            case "$state" in
+              'Mac running') deadline=$finish ;;
+              'Mac passed') echo 'handled=true' >> "$GITHUB_OUTPUT"; exit 0 ;;
+              'Mac failed')
+                echo 'handled=true' >> "$GITHUB_OUTPUT"
+                echo 'failed=true' >> "$GITHUB_OUTPUT"
+                exit 0 ;;
+              'Use GitHub') break ;;
+            esac
+            sleep 15
+          done
+          echo '::notice::Personal Mac unavailable; using GitHub-hosted macOS'
+      - name: Report the personal Mac test failure
+        if: steps.wait.outputs.failed == 'true'
+        run: exit 1
+
+  hosted:
+    needs: request
+    if: ${{ !cancelled() && needs.request.outputs.handled != 'true' }}
+    uses: ./.github/workflows/routing.yml
+    with:
+      os: ${{ inputs.os }}
+      # Preserve native Intel routing; the M1 broker path above handles arm64 only.
+      runner: ${{ inputs.macos_target == 'x86_64-apple-darwin' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MAC_INTEL_RUNNER || inputs.os }}
+      macos_target: ${{ inputs.macos_target }}
+      macos_archive: ${{ inputs.macos_archive }}
+      native_herder: ${{ inputs.native_herder }}
+      native_watch: ${{ inputs.native_watch }}
+
+  hosted-supervision:
+    needs: request
+    # The hosted fallback above already runs this suite if a Mac did not take the check.
+    if: ${{ needs.request.result == 'success' && needs.request.outputs.handled == 'true' && inputs.native_herder }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: ${{ inputs.macos_target == 'x86_64-apple-darwin' && 120 || 60 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify launchd process supervision
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          TARGET: ${{ inputs.macos_target }}
+          PROFILE: dev
+          NATIVE_HERDER: 'true'
+          NATIVE_WATCH: 'false'
+        run: bash scripts/macos-native-check.sh test

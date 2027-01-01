@@ -57,7 +57,6 @@ class PlatformCI(unittest.TestCase):
             ({'labels':label},True),
             ({'labels':label,'head':{'ref':'x'}},True),
             ({'labels':[]},False),
-            ({'labels':label,'head':{'ref':'merge-batch/1'}},False),
             (hand,False),
             ({**hand,'head':{'ref':'agent/thread','repo':{'full_name':'fork/project'}}},True),
             ({**hand,'body':'Mentions Joins: #12 in prose'},True),
@@ -66,6 +65,7 @@ class PlatformCI(unittest.TestCase):
                 self.assertEqual(m.forced(pr),wanted)
                 self.assertEqual(m.archive_for('pull_request',{'pull_request':pr}),wanted)
         self.assertTrue(m.archive_for('push',{}))
+        self.assertFalse(m.archive_for('push',{'ref':'refs/heads/integration'}))
 
     def test_architecture_policy(self):
         self.assertEqual(m.targets_for('push','refs/heads/main',{}),[m.ARM])
@@ -86,8 +86,11 @@ class PlatformCI(unittest.TestCase):
         self.assertIn("scripts/platform-ci-needed.py",mac)
         self.assertIn("native_herder:",routing)
         self.assertIn("python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py",routing)
-        pack=routing.index("python3 scripts/package_macos.py")
-        native=routing.index('cargo test --profile "$PROFILE" --locked --target',pack)
+        native_script=(ROOT/'scripts/macos-native-check.sh').read_text()
+        pack=routing.index("bash scripts/macos-native-check.sh build")
+        native=routing.index("bash scripts/macos-native-check.sh test",pack)
+        self.assertIn("python3 scripts/package_macos.py",native_script)
+        self.assertIn('cargo test --profile "$PROFILE" --locked --target',native_script)
         upload=routing.index("uses: actions/upload-artifact@v4",native)
         self.assertLess(pack,native)
         verify = routing.index("name: Verify native macOS release tests",pack)
@@ -95,8 +98,8 @@ class PlatformCI(unittest.TestCase):
         self.assertLess(verify,native)
         self.assertLess(native,upload)
         self.assertIn("inputs.macos_target == 'x86_64-apple-darwin' && 120 || inputs.macos_target != '' && 60 || 15",routing)
-        self.assertIn('HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"',routing[verify:upload])
-        self.assertIn('test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"',routing[verify:upload])
+        self.assertIn('HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"',native_script)
+        self.assertIn('test "$SOURCE_SHA" = "$(git rev-parse "$EXPECTED_SHA^{commit}")"',native_script)
         self.assertIn('CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core',routing[verify:upload])
         self.assertIn("if-no-files-found: error",routing[upload:])
         self.assertIn("inputs.macos_archive && 'release' || 'dev'",routing[verify:upload])

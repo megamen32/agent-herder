@@ -15,6 +15,7 @@ use super::plan::{Gain, Size, released, results, starter, waited_for};
 use super::tag::Tag;
 use super::trial::Trial;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 
 /// The member with this area gets whatever nobody else has declared.
 pub const ANY_AREA: &str = "*";
@@ -126,6 +127,10 @@ pub struct Task {
     pub area: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// A mailed hand-out is reserved even before its recipient confirms it.
+    /// Rebuilt from the transfer lines, not from the recipient's name.
+    #[serde(skip)]
+    pub(crate) member_reservation: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_owner: bool,
     /// What the owner is asked.
@@ -279,15 +284,28 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
             goal
         }
     };
-    let holder = current.and_then(|task| task.assignee.clone());
+    let holder = current.and_then(|task| task.assignee.as_deref());
     let assignee = match (&line.assignee, asked) {
-        (Some(_), _) => given(&line.assignee).map(Into::into),
-        (None, Some(GoalState::Active)) => Some(from),
+        (Some(_), _) => given(&line.assignee),
+        (None, Some(GoalState::Active)) => Some(from.as_str()),
         // Who puts work off knows it best and is asked first when it is due.
-        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from),
-        (None, Some(_)) => holder.or(Some(from)),
+        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from.as_str()),
+        (None, Some(_)) => holder.or(Some(from.as_str())),
         (None, None) => holder,
     };
+    // The hand-out transfers an active hands item with an open, explicit
+    // self-assignment in the recipient's name (so no automatic letter fires).
+    let member_reservation = assignee.is_some_and(|to| {
+        current.is_some_and(|task| {
+            (task.assignee.as_deref() == Some(to) && task.member_reservation)
+                || (asked == Some(GoalState::Open)
+                    && line.assignee.is_some()
+                    && to == from.as_str()
+                    && task.goal.state == GoalState::Active
+                    && task.assignee.as_deref().is_some_and(super::super::hand_out::is_hands)
+                    && !super::super::hand_out::is_hands(to))
+        })
+    });
     let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
     let kept = |new: &Option<String>, old: Option<String>| match new {
         Some(_) => given(new).map(Into::into),
@@ -314,7 +332,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         level: kept(&line.level, current.and_then(|task| task.level.clone())),
         lead: kept(&line.lead, current.and_then(|task| task.lead.clone())),
         measure: super::measure::next_measure(current, line.measure),
-        assignee,
+        assignee: assignee.map(Into::into),
+        member_reservation,
         tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
@@ -369,14 +388,17 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
     // it was taken back from neither closes nor changes it.
     let says = line.goal.state.is_some() || line.goal.note.is_some();
     let hands = |holder: &str| super::super::hand_out::is_hands(holder) && says && line.assignee.is_none();
+    let reserved = task.member_reservation && says && line.assignee.is_none();
     task.assignee
         .as_deref()
-        .filter(|holder| working && (taking || hands(holder)) && *holder != line.goal.from)
+        .filter(|holder| (reserved || (working && (taking || hands(holder)))) && *holder != line.goal.from)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskDecision {
     pub task: Task,
+    /// This change saved herder's default date for put-off work.
+    pub defaulted_due: bool,
     /// Somebody else is on it, so nothing changed.
     pub held_by: Option<String>,
     /// Who gets a letter about it.
@@ -385,6 +407,8 @@ pub struct TaskDecision {
     pub released: Vec<String>,
     /// Who gets the news, of those that follow it.
     pub told: Vec<String>,
+    /// Every `to` of the letters written, as named: whom the change reaches.
+    pub reached: Vec<String>,
     /// The lines to append.
     pub line: Option<String>,
 }
@@ -425,14 +449,15 @@ fn letter(topic: &str, task: &Task, to: &str) -> String {
     )
 }
 
-/// Asks whoever filed the item to check that it is really done.
+/// Tells whoever filed the item that it closed: id, the result with the PR,
+/// and the one way back. It assigns no checking task.
 fn check_letter(topic: &str, task: &Task, by: &str) -> String {
     let said = |name: &str, text: &Option<String>| {
         let text = text.as_ref().map(|text| start_of(text));
         text.map_or(String::new(), |text| format!("\n{name}: {text}"))
     };
     format!(
-        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nThis is a claim: check it yourself. When it holds, nothing is needed. When it does not: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
+        "Shared list \"{topic}\": {by} closed the item {id} that you filed:\n{text}{proof}{check}\n\nThis is a claim: check it yourself. When the result does not hold: goal_set {{\"topic\":\"{topic}\",\"me\":\"{author}\",\"id\":\"{id}\",\"state\":\"open\",\"assignee\":\"{by}\",\"note\":\"what is wrong\"}}.",
         id = task.id,
         text = start_of(&task.goal.text),
         proof = said("Proof given", &task.goal.note),
@@ -459,21 +484,23 @@ pub fn decide_task(
     let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
-    let mut line = if line.question.is_some() || line.choice.is_some() {
+    let line = if line.question.is_some() || line.choice.is_some() {
         owner_ask::settled(current, line, clock.now_ms)
     } else {
         follow::as_follower(current, line)
     };
-    line = super::remind::dated(current, line, clock.now_ms);
+    let (mut line, defaulted_due) = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;
     let unchanged = |held_by: Option<&str>| {
         current.map(|task| TaskDecision {
             task: task.clone(),
+            defaulted_due: false,
             held_by: held_by.map(Into::into),
             asked: None,
             released: vec![],
             told: vec![],
+            reached: vec![],
             line: None,
         })
     };
@@ -553,13 +580,14 @@ pub fn decide_task(
         None => vec![],
     };
     // Herder's news about an item waits for other such news (`gather`).
+    let reached = RefCell::new(Vec::new());
     let write_about = |to: Vec<String>, tag: Tag, text: &str, new_id: &str, about: Option<About>| {
         let input = PostInput {
             from: &from,
             text,
             kind: Kind::Message,
             tag: Some(tag),
-            to,
+            to: to.clone(),
             reply_to: None,
             paths: vec![],
             ttl_ms: None,
@@ -567,12 +595,16 @@ pub fn decide_task(
             via: line.goal.via.as_deref(),
             verified: false,
         };
-        match (decide_post(channel, input, clock.now_ms, clock.at, new_id), about) {
+        let written = match (decide_post(channel, input, clock.now_ms, clock.at, new_id), about) {
             (Ok(decision), Some(about)) => gather::marked(decision, about),
             (Ok(PostDecision::Append { line, .. }), None) => Some(line),
             // The item matters more than the notice about it.
             _ => None,
+        };
+        if written.is_some() {
+            reached.borrow_mut().extend(to);
         }
+        written
     };
     let write = |to: Vec<String>, tag: Tag, text: &str, new_id: &str| {
         write_about(to, tag, text, new_id, None)
@@ -602,10 +634,12 @@ pub fn decide_task(
     let released = free.iter().map(|task| task.id.clone()).collect();
     Ok(TaskDecision {
         task: next,
+        defaulted_due,
         held_by: None,
         asked,
         released,
         told: if news.is_some() { told } else { vec![] },
+        reached: reached.into_inner(),
         // The change comes last: if the write breaks off, the call is repeated
         // and a letter comes twice, but none is lost.
         line: Some(post.into_iter().chain(starts).chain(news).chain(owner).chain(first).chain([written]).collect::<Vec<_>>().join("\n")),

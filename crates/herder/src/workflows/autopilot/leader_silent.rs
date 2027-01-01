@@ -10,23 +10,22 @@ use crate::adapters::chatgpt::autopilot_turn::Status;
 
 /// Seconds the leader has for a review. Its answers take 10 to 45 seconds.
 pub const SILENT_S: u64 = 240;
-/// Results in a row that go on without a review. After them the run waits for the leader up to its time limit.
-pub const MAX_UNREVIEWED: usize = 3;
 /// What the executor is told in place of the leader's correction.
 pub const GO_ON: &str = "Продолжай: выполни следующий незавершённый шаг задачи и покажи результат проверки. Если всё уже сделано, ничего не меняй и дай итог со ссылками и проверками.";
 
 /// The verdict that stands in for the review nobody gave, or `None` while the leader has time. A result the executor
 /// itself calls the end always waits: only the leader may accept it. A question that provably never reached the
 /// leader waits too, since it is asked again (`ask_run::retry_due`).
+/// Only one fallback correction in a row is allowed, even if its delivery has not been confirmed.
 pub fn receipt(runtime: &Runtime, runs: &[RunView], status: Status<'_>, now_ms: u64) -> Option<Receipt> {
     let run = runtime.run.as_ref()?;
     let asked = runtime.pending.iter().find(|intent| intent.receipt.is_none() && matches!(intent.effect, Effect::AskLeader { .. }))?;
     let refused = ask_run::latest_attempt(runs, &asked.key).is_some_and(|last| delivery_of(last.phase, &last.dispatches) == Delivery::NotSent);
-    let unreviewed = run.state.corrections.iter().rev().take_while(|sent| sent.text == GO_ON).count();
+    let already_continued = run.state.corrections.last().is_some_and(|sent| sent.text == GO_ON);
     let waits = refused
         || claims_end(run)
         || status == Status::Running
-        || unreviewed >= MAX_UNREVIEWED
+        || already_continued
         || (now_ms / 1000).saturating_sub(run.state.last_progress_at) < SILENT_S;
     (!waits).then(|| Receipt { key: asked.key.clone(), body: verdict() })
 }
@@ -70,6 +69,8 @@ mod tests {
         let summarizer = Some(Effect::AskSummarizer { session: "s".into(), result_id: "r".into(), prompt: "p".into() });
         let refused = attempt(Phase::Ended, vec![json!({"dispatched": false, "refusal": {"code": "adapter_refused", "effect": "none"}})]);
         let open = attempt(Phase::Open, vec![]);
+        let mut unconfirmed = runtime(&[GO_ON], None, leader());
+        unconfirmed.run.as_mut().unwrap().state.corrections[0].confirmed = false;
         let cases = [
             ("asked and silent", runtime(&[], None, leader()), open.clone(), Status::Ended, LATE_MS, true),
             ("waits behind another chat", runtime(&[], None, leader()), vec![], Status::Ended, LATE_MS, true),
@@ -80,9 +81,10 @@ mod tests {
             ("the executor says it is done", runtime(&[], Some("done"), leader()), open.clone(), Status::Ended, LATE_MS, false),
             ("the executor is at work", runtime(&[], Some("active"), leader()), open.clone(), Status::Ended, LATE_MS, true),
             ("the chat is writing", runtime(&[], None, leader()), open.clone(), Status::Running, LATE_MS, false),
-            ("two unreviewed", runtime(&["fix", GO_ON, GO_ON], None, leader()), open.clone(), Status::Ended, LATE_MS, true),
-            ("three unreviewed", runtime(&[GO_ON, GO_ON, GO_ON], None, leader()), open.clone(), Status::Ended, LATE_MS, false),
-            ("a review in between", runtime(&[GO_ON, GO_ON, GO_ON, "fix"], None, leader()), open, Status::Ended, LATE_MS, true),
+            ("already continued without review", runtime(&["fix", GO_ON], None, leader()), open.clone(), Status::Ended, LATE_MS, false),
+            ("previous fallback delivery unconfirmed", unconfirmed, open.clone(), Status::Ended, LATE_MS, false),
+            ("multiple fallbacks saved by the old policy", runtime(&[GO_ON, GO_ON], None, leader()), open.clone(), Status::Ended, LATE_MS, false),
+            ("a review in between", runtime(&[GO_ON, "fix"], None, leader()), open, Status::Ended, LATE_MS, true),
         ];
         for (name, runtime, runs, status, now_ms, goes_on) in cases {
             assert_eq!(receipt(&runtime, &runs, status, now_ms).is_some(), goes_on, "{name}");

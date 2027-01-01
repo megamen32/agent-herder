@@ -44,11 +44,22 @@ pub struct OpenCodeSessionPage {
     pub next: Option<String>,
 }
 
+/// Verified native metadata for the requested IDs. `complete` means all
+/// requested IDs were found; partial results retain the verified rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenCodeSearchInventory {
+    pub sessions: Vec<OpenCodeSession>,
+    pub complete: bool,
+}
+
 /// One native OpenCode message projected without inventing turn links.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenCodeMessage {
     pub id: String,
     pub parent_id: Option<String>,
+    /// Native input ownership; absent when the runner did not report it.
+    pub input_message_ids: Option<Vec<String>>,
+    pub execution_turn_id: Option<String>,
     pub model: Option<String>,
     pub role: String,
     pub text: String,
