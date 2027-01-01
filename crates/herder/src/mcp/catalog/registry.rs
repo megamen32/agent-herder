@@ -79,6 +79,9 @@ actions!(Sessions {
     List {
         project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String>,
         #[serde(skip)] panel_snapshot: bool,
+        /// Internal owner sweep only: one bounded recent-activity page, never
+        /// accepted as public MCP metadata.
+        #[serde(skip)] main_session_recent: bool,
         /// Include job costs for today (1) or seven UTC calendar days (7).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_days: Option<u8>,

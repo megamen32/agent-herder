@@ -272,6 +272,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             scope,
             archived,
             parent,
+            main_session_recent,
             ..
         }) => registered_listing(
             identity,
@@ -289,8 +290,12 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
         )
         .and_then(|mut value| {
             if value.get("code").is_some() { return Ok(value); }
-            let warning =
-                super::super::registry_archive::apply(policy, *archived == Some(true), &mut value);
+            let warning = if *main_session_recent {
+                super::super::registry_archive::project_for_main_session(policy, &mut value);
+                None
+            } else {
+                super::super::registry_archive::apply(policy, *archived == Some(true), &mut value)
+            };
             paginate_listing(
                 value,
                 identity,

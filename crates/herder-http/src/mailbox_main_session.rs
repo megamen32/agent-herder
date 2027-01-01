@@ -67,9 +67,10 @@ fn page_rows(
     local_home: impl Fn(&str) -> Option<String>,
 ) -> Vec<SessionRow> {
     if dot
+        || page["main_session_recent"] != true
         || page["scope"] != "authorized_registered_sessions"
         || page["complete"] != true
-        || page["native_coverage_complete"] != true
+        || page["main_session_recent_coverage"] != true
         || !page["next_cursor"].is_null()
         || !page["archive_warning"].is_null()
     {
@@ -193,7 +194,29 @@ async fn list(
     labels: StartedByLabels,
 ) -> (Owner, Vec<SessionRow>) {
     let args = json!({"instance_ref":owner.instance.instance_id,"node_ref":owner.instance.node.0,"archived":false});
-    let Some(mut page) = read(&owner, "session_list", args).await else {
+    let Ok(mut request) = catalog::dispatch("session_list", args) else {
+        return (owner, vec![]);
+    };
+    if let catalog::Request::Sessions(catalog::Sessions::List {
+        main_session_recent,
+        ..
+    }) = &mut request.request
+    {
+        *main_session_recent = true;
+    } else {
+        return (owner, vec![]);
+    }
+    let Some(result) = tokio::time::timeout(READ_TIMEOUT, owner.server.panel_call(request))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return (owner, vec![]);
+    };
+    let Some(mut page) = result
+        .structured_content
+        .filter(|_| result.is_error != Some(true))
+    else {
         return (owner, vec![]);
     };
     if let Some(rows) = page["sessions"].as_array_mut() {

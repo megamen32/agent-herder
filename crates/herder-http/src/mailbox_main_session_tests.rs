@@ -13,7 +13,7 @@ fn owner_row(id: &str, reference: &str, kind: &str, parent: Value) -> Value {
 }
 
 fn page(rows: Vec<Value>) -> Value {
-    json!({"scope":"authorized_registered_sessions","complete":true,"native_coverage_complete":true,
+    json!({"scope":"authorized_registered_sessions","main_session_recent":true,"main_session_recent_coverage":true,"complete":true,"native_coverage_complete":true,
         "next_cursor":null,"sessions":rows})
 }
 

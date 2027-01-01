@@ -32,7 +32,7 @@ fn session_list_rows_carry_started_by_with_a_reason() {
     store("child", "created_by", AttributionRecord { created_by_session: Some(lead.clone()), parent_session: Some(lead), ..Default::default() });
     let request = catalog::Request::Sessions(catalog::Sessions::List {
         project_ref: None, node_ref: None, instance_ref: None, cursor: None, scope: None,
-        archived: None, parent: None, limit: None, status: None, panel_snapshot: false, cost_days: None,
+        archived: None, parent: None, limit: None, status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
     });
     let listed = payload(f.invoke(request, |method: &str, _: Value| {
         assert_eq!(method, "listSessions");

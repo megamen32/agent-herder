@@ -10,7 +10,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         catalog::Request::Sessions(catalog::Sessions::List {
             project_ref: project.map(str::to_owned), node_ref: None, instance_ref: None,
             cursor: None, scope: scope.map(str::to_owned), archived: None,
-            parent: parent.map(str::to_owned), limit: None, status: None, panel_snapshot: false, cost_days: None,
+            parent: parent.map(str::to_owned), limit: None, status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
         })
     };
     let read = |request, failure| {
@@ -100,7 +100,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
                 archived: None,
                 parent: parent.map(str::to_owned),
                 limit: None,
-                status: None, panel_snapshot: false, cost_days: None,
+                status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
             })
         };
         let native = |method: &str, _: Value| {
@@ -131,7 +131,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         }
         let request = catalog::Request::Sessions(catalog::Sessions::List {
             project_ref: None, node_ref: None, instance_ref: None, cursor: None, scope: None,
-            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, cost_days: None,
+            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
         });
         let listed = payload(f.invoke(request, |_: &str, _: Value| Ok(json!([
             {"id":"chatgpt::dot_a","title":"Dot"},
@@ -153,7 +153,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         f.create("alice", "long", &f.policy.instance, "native-long");
         let request = catalog::Request::Sessions(catalog::Sessions::List {
             project_ref: None, node_ref: None, instance_ref: None, cursor: None, scope: None,
-            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, cost_days: None,
+            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
         });
         let listed = payload(f.invoke(request, |_: &str, _: Value| Ok(json!([
             {"id":"native-owned","title":"short"},
@@ -475,14 +475,14 @@ fn internal_main_session_page_selects_recent_activity_before_the_fifty_row_limit
     let mut native = Vec::new();
     // A large number of newer registrations with old activity must not push
     // an older, active registration out of the one bounded result.
+    for (id, at) in [("active-a", now-30_000), ("active-b", now-10_000)] {
+        f.create("alice", id, &f.policy.instance, id);
+        native.push(json!({"id":id,"lastActivity":at,"status":"idle","meta":{"startSign":"terminal"}}));
+    }
     for i in 0..55 {
         let id = format!("stale-{i:02}");
         f.create("alice", &id, &f.policy.instance, &id);
         native.push(json!({"id":id,"lastActivity":old,"status":"idle"}));
-    }
-    for (id, at) in [("active-a", now-30_000), ("active-b", now-10_000)] {
-        f.create("alice", id, &f.policy.instance, id);
-        native.push(json!({"id":id,"lastActivity":at,"status":"idle","meta":{"startSign":"terminal"}}));
     }
     f.create("bob", "foreign", &f.policy.instance, "foreign");
     native.push(json!({"id":"foreign","lastActivity":now-1,"status":"running"}));
@@ -511,4 +511,20 @@ fn internal_main_session_page_selects_recent_activity_before_the_fifty_row_limit
         .map(|row| row["session_ref"].as_str().unwrap()).collect();
     assert_eq!(refs, ["active-b", "thread", "active-a", "room"]);
     assert!(catalog::dispatch("session_list", json!({"main_session_recent":true})).is_err());
+}
+
+
+#[test]
+fn recent_page_does_not_invent_complete_coverage_or_exceed_the_bound() {
+    let now = 3 * herder::application::coordination::channel::TERM_MS;
+    let rows: Vec<_> = (0..51).map(|i|json!({"id":format!("n-{i}"),"session_ref":format!("s-{i}"),
+        "lastActivity":now-i-1})).collect();
+    let page = super::super::listing::recent_main_session_page(json!({"sessions":rows,
+        "complete":true,"native_coverage_complete":true}), now).unwrap();
+    assert_eq!(page["complete"],false);
+    assert_eq!(page["sessions"].as_array().unwrap().len(),50);
+    let absent = super::super::listing::recent_main_session_page(json!({"sessions":[],
+        "complete":true,"native_coverage_complete":false}),now).unwrap();
+    assert_eq!(absent["complete"],false);
+    assert_eq!(absent["main_session_recent_coverage"],false);
 }

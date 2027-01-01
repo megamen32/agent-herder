@@ -176,6 +176,24 @@ fn hide(policy: &OwnerPolicy, principal: &str, markers: &[(String, Value)]) -> b
     store(&mut writer, principal, markers).is_ok()
 }
 
+/// The background main-session read must not carry out registry cleanup.
+pub(super) fn project_for_main_session(policy: &OwnerPolicy, value: &mut Value) {
+    let Some(rows) = value["sessions"].as_array_mut().map(std::mem::take) else { return; };
+    let (markers, checked) = load_checked(policy, &policy.principal.0);
+    let mut projected = project(rows, &markers, false);
+    if checked {
+        for row in &mut projected {
+            if row["native"]["archived"] != true {
+                row["archived"] = json!(false);
+            }
+        }
+    } else {
+        value["complete"] = json!(false);
+        value["archive_warning"] = json!("Archive state could not be verified");
+    }
+    value["sessions"] = json!(projected);
+}
+
 /// Apply to one owner listing. A hide that cannot be recorded keeps its row
 /// visible. The warning of a hide is returned for the caller to attach after
 /// paging: a page cursor hashes the rows only.

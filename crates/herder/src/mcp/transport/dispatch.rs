@@ -197,7 +197,7 @@ impl NativeServer {
             return Some(failure("owner_read_cooling_down", delay));
         }
         let started = tokio::time::Instant::now();
-        let list_permit = if matches!(&request.request, catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot: true, .. })) {
+        let list_permit = if matches!(&request.request, catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot: true, .. } | catalog::Sessions::List { main_session_recent: true, .. })) {
             if let Some(slots) = &self.node_list_slots {
                 match tokio::time::timeout_at(started + isolation.read_timeout, slots.clone().acquire_owned()).await {
                     Ok(Ok(permit)) => Some(permit),

@@ -42,10 +42,14 @@ pub(in super::super) fn paginate_listing(
     let catalog::Request::Sessions(mut scope) = request.clone() else {
         return Err("unsupported_cursor");
     };
-    let catalog::Sessions::List { cursor: bound, panel_snapshot, cost_days, .. } = &mut scope else { return Err("unsupported_cursor"); };
+    let catalog::Sessions::List { cursor: bound, panel_snapshot, main_session_recent, cost_days, .. } = &mut scope else { return Err("unsupported_cursor"); };
     let (policy, now) = (super::super::registry_cleanup::Policy::load(), super::super::registry_cleanup::now_ms());
     for row in value["sessions"].as_array_mut().into_iter().flatten() {
         policy.mark(row, now);
+    }
+    if *main_session_recent {
+        if cursor.is_some() || *panel_snapshot || cost_days.is_some() { return Err("unsupported_cursor"); }
+        return recent_main_session_page(value, now);
     }
     if *panel_snapshot && cursor.is_none() { return Ok(value); }
     let days = *cost_days;
@@ -495,4 +499,42 @@ pub(in super::super) fn codex_registered_list(
         }
         Err(code) => error(code),
     })
+}
+
+
+/// One owner-scoped recent page. An incomplete native/registry source remains
+/// incomplete; filtering must not manufacture a proof of sole candidacy.
+/// Include only the exact known parent room needed by an active project
+/// thread, never a lookup or a newly registered session.
+pub(super) fn recent_main_session_page(mut value: Value, now: i64) -> ReadResult<Value> {
+    use herder::application::{coordination::channel::TERM_MS, session_children::activity_ms};
+    use std::collections::BTreeSet;
+    let rows = value["sessions"].as_array().ok_or("invalid_source_response")?;
+    let time = |row: &Value| activity_ms(&row["lastActivity"]).and_then(|at| i64::try_from(at).ok());
+    let mut active: Vec<_> = rows.iter().filter(|row| time(row).is_some_and(|at|
+        at <= now && now.saturating_sub(at) < TERM_MS)).cloned().collect();
+    active.sort_by(|a,b| time(b).cmp(&time(a)).then_with(|| a["session_ref"].as_str().cmp(&b["session_ref"].as_str())));
+    let parents: BTreeSet<_> = active.iter().filter(|row| row["native"]["meta"]["claudeWeb"] == true
+        && row["native"]["meta"]["kind"] == "thread")
+        .filter_map(|row| row["parent"].as_str().map(str::to_owned)).collect();
+    let seen: BTreeSet<_> = active.iter().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect();
+    let mut context: Vec<_> = rows.iter().filter(|row| row["id"].as_str().is_some_and(|id|
+        parents.contains(id) && !seen.contains(id)) && row["native"]["meta"]["claudeWeb"] == true
+        && row["native"]["meta"]["kind"] == "project").cloned().collect();
+    context.sort_by(|a,b| a["session_ref"].as_str().cmp(&b["session_ref"].as_str()));
+    active.extend(context);
+    let bounded = active.len() <= PAGE_SIZE;
+    let coverage = value["native_coverage_complete"] == true || value["main_session_recent_coverage"] == true;
+    value["complete"] = json!(value["complete"] == true && coverage && bounded);
+    value["main_session_recent_coverage"] = json!(coverage);
+    if !bounded {
+        if let Some(notes) = value["limitations"].as_array_mut() {
+            notes.push(json!("Recent activity exceeds the bounded main-session page."));
+        }
+        active.truncate(PAGE_SIZE);
+    }
+    value["sessions"] = json!(active);
+    value["next_cursor"] = Value::Null;
+    value["main_session_recent"] = json!(true);
+    Ok(value)
 }
