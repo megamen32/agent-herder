@@ -1,0 +1,41 @@
+
+[1m[30m[46m RUN [49m[39m[22m [36mv4.1.10 [39m[90m/home/roomhacker/agents-projects/.worktrees/herder-noticeplace-native-contract-20261209[39m
+
+ [31m❯[39m tests/v1-noticeplace-task-result.test.ts [2m([22m[2m1 test[22m[2m | [22m[31m1 failed[39m[2m)[22m[32m 90[2mms[22m[39m
+[31m   [31m×[31m reads the standard completed task payload without another native mutation[39m[32m 89[2mms[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 1 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m tests/v1-noticeplace-task-result.test.ts[2m > [22mreads the standard completed task payload without another native mutation
+[31m[1mAssertionError[22m: expected { taskId: 'task:original', …(1) } to deeply equal { taskId: 'task:original', …(2) }[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[2m  {[22m
+[32m-   "result": {[39m
+[32m-     "structuredContent": {[39m
+[32m-       "created": true,[39m
+[32m-       "session_ref": "session:created",[39m
+[32m-     },[39m
+[32m-   },[39m
+[2m    "status": "completed",[22m
+[2m    "taskId": "task:original",[22m
+[2m  }[22m
+
+[36m [2m❯[22m tests/v1-noticeplace-task-result.test.ts:[2m11:48[22m[39m
+    [90m  9|[39m   const client={connect:async()=>{},close:async()=>{},request,callTool…
+    [90m 10|[39m   const port=new NoticePlaceMcpPort(async()=> 'fixture-only',()=>clien…
+    [90m 11|[39m   expect(await port.readTask('task:original')).toEqual({taskId:'task:o…
+    [90m   |[39m                                                [31m^[39m
+    [90m 12|[39m   [34mexpect[39m(request[33m.[39mmock[33m.[39mcalls[33m.[39m[34mmap[39m(([input])[33m=>[39minput))[33m.[39m[34mtoEqual[39m([
+    [90m 13|[39m     {method[33m:[39m[32m'tasks/get'[39m[33m,[39mparams[33m:[39m{taskId[33m:[39m[32m'task:original'[39m}}[33m,[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m   Start at [22m 21:41:50
+[2m   Duration [22m 1.72s[2m (transform 281ms, setup 116ms, import 794ms, tests 90ms, environment 0ms)[22m
+

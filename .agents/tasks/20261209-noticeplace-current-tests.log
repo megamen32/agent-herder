@@ -1,0 +1,52 @@
+
+ RUN  v4.1.10 /home/roomhacker/agents-projects/.worktrees/herder-noticeplace-native-contract-20261209
+
+ ❯ tests/v1-noticeplace-mcp.test.ts (8 tests | 1 failed) 1602ms
+     ✓ preserves compat_task task identity/status/result from one structuredContent layer 196ms
+     ✓ uses one authenticated client connection for concurrent calls 1ms
+   ✓ preserves a definitive Rust no-effect refusal instead of losing it as a transport error 0ms
+     ✓ pins the authenticated native loopback endpoint and public Host without following redirects 1ms
+     ✓ refuses remote cleartext credential endpoints before connecting 1ms
+     ✓ reads explicitly returned native task identities through tasks/get without another mutation 96ms
+     ✓ rejects a task result for any other operation 2ms
+   × reads the canonical owner STOP endpoint with the same native bearer and Host 1300ms
+ ✓ tests/v1-noticeplace-native-contract.test.ts (7 tests) 295ms
+ ✓ tests/v1-noticeplace-diagnosis-runtime.test.ts (3 tests) 601ms
+ ✓ tests/v1-noticeplace-diagnosis-once.test.ts (6 tests) 2604ms
+     ✓ admits one fresh initial turn without arming unsafe automatic continuation  1396ms
+     ✓ replays the stable original result without another create  501ms
+ ✓ tests/v1-noticeplace-session-read.test.ts (14 tests) 596ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  tests/v1-noticeplace-mcp.test.ts > reads the canonical owner STOP endpoint with the same native bearer and Host
+AssertionError: expected [ { …(3) } ] to deeply equal [ { …(3) } ]
+
+- Expected
++ Received
+
+  [
+    {
+      "auth": "Bearer native-fixture",
+-     "host": "agent.bezrabotnyi.com",
++     "host": "127.0.0.1:27509",
+      "url": "/api/settings/automation/disarm",
+    },
+  ]
+
+ ❯ tests/v1-noticeplace-mcp.test.ts:90:18
+     88|     const port=new NoticePlaceMcpPort(async()=> 'native-fixture',undef…
+     89|     expect(await port.readOwnerState()).toMatchObject({state:{disarmed…
+     90|     expect(seen).toEqual([{url:'/api/settings/automation/disarm',auth:…
+       |                  ^
+     91|   }finally{await new Promise<void>(resolve=>server.close(()=>resolve()…
+     92| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed | 4 passed (5)
+      Tests  1 failed | 37 passed (38)
+   Start at  20:21:57
+   Duration  59.91s (transform 21.99s, setup 1.51s, import 35.59s, tests 5.70s, environment 1ms)
+
