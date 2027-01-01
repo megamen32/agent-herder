@@ -27,16 +27,15 @@ fn routing_and_receipts() {
 use serde_json::json;
 #[test]
 fn history() {
-    let mut t = Topic::default();
+    let mut t = Topic {
+        place: Place { private: true, ..Default::default() },
+        ..Default::default()
+    };
     let page = json!({"messages":[{"id":"1","role":"user","text":"hello"},{"id":"2","role":"assistant","text":"draft"}],"ended_message_ids":[]});
     assert_eq!(
         changes(&t, &page, false, false, None).unwrap(),
         vec![("2".into(), String::new())]
     );
-    for (cursor, present) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true)] {
-        t.last = cursor.map(str::to_owned);
-        assert_eq!(page_contains_cursor(&t, &page), present, "{cursor:?}");
-    }
     t.last = Some("0".into());
     assert!(changes(&t, &page, false, false, None).is_none());
     assert_eq!(

@@ -457,7 +457,7 @@ where
             let unknown = matches!(&outcome, Err(e) if e == OUTCOME_UNKNOWN);
             let notice = match outcome {
                 Ok(native) => {
-                    t.record(Pair {
+                    t.record_delivery(Pair {
                         telegram: id,
                         text: native.is_none().then_some(body),
                         native,
@@ -509,32 +509,17 @@ where
                 };
                 let page = &v["page"];
                 crate::dot_questions::record(key, page);
-                let Some(rows) = changes(&t, page, s.letters, last == 100, before.as_ref()) else {
+                let Some(plan) = plan_history(&t, page, s.letters, last == 100, before.as_ref()) else {
                     continue;
                 };
                 before = newest(page);
-                // Without the saved cursor, even a known user row might be
-                // old history. Consume this uncertain group window silently
-                // and wait for a new, proven Telegram user row.
-                if !t.place.private
-                    && t.last.as_deref().is_some_and(|last| !last.is_empty())
-                    && !page_contains_cursor(&t, page)
-                {
-                    t.reply_to = None;
-                    if let Some((id, _)) = rows.last() {
-                        t.last = Some(id.clone());
-                    }
+                if let Some(reset) = plan.reset {
+                    t = reset;
                     store.update(&t)?;
-                    break;
                 }
-                for (id, text) in rows {
+                for (id, text) in plan.rows {
                     if !t.place.private && let Some(row) = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id && r["role"] == "user")) {
-                        recognise(&mut t,&id,row["text"].as_str().unwrap_or_default());
-                        // Only a user row linked to this Telegram group can
-                        // anchor the following answer. Local and mail rows
-                        // must not inherit the previous person's anchor.
-                        t.reply_to = t.pairs.iter().find(|p| p.native.as_ref() == Some(&id)).map(|p| p.telegram).filter(|id| *id > 0);
-                        t.last=Some(id);
+                        t.advance_group_user(id, row["text"].as_str().unwrap_or_default());
                         store.update(&t)?;
                         continue;
                     }
