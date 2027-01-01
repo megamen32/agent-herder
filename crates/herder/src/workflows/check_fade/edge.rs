@@ -1,8 +1,8 @@
 use super::*;
 use crate::workflows::{PendingCall, WorkflowApplication};
-use futures_util::{future::BoxFuture, stream, StreamExt};
+use futures_util::{StreamExt, future::BoxFuture, stream};
 use serde::de::DeserializeOwned;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -59,9 +59,9 @@ pub(in crate::workflows) async fn run(
                 }
                 match save(app, &current, previous, run_id, &call.key, None) {
                     Ok(()) => {
-                        return Ok(json!(load(app)?
-                            .0
-                            .report(crate::workflows::util::unix_ms())))
+                        return Ok(json!(
+                            load(app)?.0.report(crate::workflows::util::unix_ms())
+                        ));
                     }
                     Err(e) if e == "workflow state revision conflict" => continue,
                     Err(e) => return Err(e),
@@ -116,124 +116,41 @@ fn save(
         .map_err(|e| e.to_string())
 }
 
-#[derive(Deserialize)]
-struct PullHead {
-    state: String,
-    head: Sha,
-}
-#[derive(Deserialize)]
-struct Sha {
-    sha: String,
-}
-#[derive(Deserialize)]
-struct CheckRuns {
-    total_count: usize,
-    check_runs: Vec<CheckRun>,
-}
-#[derive(Deserialize)]
-struct CheckRun {
-    conclusion: Option<String>,
-    details_url: Option<String>,
-    completed_at: Option<String>,
-}
-#[derive(Deserialize)]
-struct RunHead {
-    workflow_id: u64,
-    head_sha: String,
-}
-
 fn lookup(key: String, stop: Stop) -> BoxFuture<'static, Lookup> {
     Box::pin(async move { (key, follow(&stop).await) })
 }
 
 async fn follow(stop: &Stop) -> Option<(Option<Green>, bool)> {
-    if !valid_sha(&stop.head) {
-        return None;
+    let mut request = advance(stop, FollowObservation::Start);
+    loop {
+        request = match request {
+            FollowRequest::Done(result) => return result,
+            FollowRequest::Pull { pr } => {
+                let observation = api(&format!("repos/{REPO}/pulls/{pr}"), &[]).await;
+                advance(stop, FollowObservation::Pull(observation))
+            }
+            FollowRequest::Checks { head, name } => {
+                let result = api::<CheckRuns>(
+                    &format!("repos/{REPO}/commits/{head}/check-runs"),
+                    &[&format!("check_name={name}"), "per_page=100", "filter=all"],
+                )
+                .await;
+                advance(stop, FollowObservation::Checks { head, result })
+            }
+            FollowRequest::Run { green } => {
+                let result = api(&format!("repos/{REPO}/actions/runs/{}", green.run), &[]).await;
+                advance(stop, FollowObservation::Run { green, result })
+            }
+            FollowRequest::Compare { green, base, head } => {
+                let result = api::<Comparison>(
+                    &format!("repos/{REPO}/compare/{base}...{head}?per_page=100"),
+                    &[],
+                )
+                .await;
+                advance(stop, FollowObservation::Comparison { green, result })
+            }
+        };
     }
-    let green = match &stop.green {
-        Some(green) => green.clone(),
-        None => {
-            let pr: PullHead = api(&format!("repos/{REPO}/pulls/{}", stop.pr), &[]).await?;
-            // Closed/merged on the failed head, without a new PR head: no repair of
-            // this head was observed. Do not equate disappearance with closure.
-            if pr.state == "closed" && pr.head.sha == stop.head {
-                return Some((None, false));
-            }
-            if !valid_sha(&pr.head.sha) {
-                return None;
-            }
-            let checks: CheckRuns = api(
-                &format!("repos/{REPO}/commits/{}/check-runs", pr.head.sha),
-                &[
-                    &format!("check_name={}", stop.job.name),
-                    "per_page=100",
-                    "filter=all",
-                ],
-            )
-            .await?;
-            let green = verified_green(checks, &pr.head.sha, stop)?;
-            let run: RunHead =
-                api(&format!("repos/{REPO}/actions/runs/{}", green.run), &[]).await?;
-            if run.workflow_id != stop.job.workflow || run.head_sha != green.head {
-                return None;
-            }
-            green
-        }
-    };
-    if !valid_sha(&green.head) {
-        return None;
-    }
-    if green.head == stop.head {
-        return Some((Some(green), false));
-    }
-    let compare: Comparison = api(
-        &format!(
-            "repos/{REPO}/compare/{}...{}?per_page=100",
-            stop.head, green.head
-        ),
-        &[],
-    )
-    .await?;
-    let changed = product_change(&compare)?;
-    Some((Some(green), changed))
-}
-
-fn verified_green(checks: CheckRuns, head: &str, stop: &Stop) -> Option<Green> {
-    if checks.total_count != checks.check_runs.len() {
-        return None;
-    }
-    let prefix = format!("https://github.com/{REPO}/actions/runs/");
-    checks
-        .check_runs
-        .into_iter()
-        .filter_map(|job| {
-            if job.conclusion.as_deref() != Some("success") {
-                return None;
-            }
-            let end = u64::try_from(
-                chrono::DateTime::parse_from_rfc3339(&job.completed_at?)
-                    .ok()?
-                    .timestamp_millis(),
-            )
-            .ok()?;
-            if end <= stop.job.end {
-                return None;
-            }
-            let (run, job) = job
-                .details_url?
-                .strip_prefix(&prefix)?
-                .split_once("/job/")
-                .and_then(|(r, j)| Some((r.parse().ok()?, j.parse::<u64>().ok()?)))?;
-            if job == stop.job.id {
-                return None;
-            }
-            Some(Green {
-                head: head.to_owned(),
-                run,
-                end,
-            })
-        })
-        .min_by_key(|green| green.end)
 }
 
 async fn api<T: DeserializeOwned>(path: &str, fields: &[&str]) -> Option<T> {
@@ -263,51 +180,4 @@ async fn api<T: DeserializeOwned>(path: &str, fields: &[&str]) -> Option<T> {
     .await
     .ok()
     .flatten()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn readback_requires_a_later_success_with_a_complete_job_id() {
-        let stop = Stop {
-            pr: 1,
-            head: "a".repeat(40),
-            job: Job {
-                id: 8,
-                run: 2,
-                workflow: 4,
-                name: "check".to_owned(),
-                state: "FAILURE".to_owned(),
-                start: 100,
-                end: 1000,
-            },
-            seen: 1000,
-            green: None,
-            changed: None,
-            last_lookup: 0,
-        };
-        for (total, state, date, href, expected) in [
-            (1, "success", "1970-01-01T00:00:02Z", "/job/9", Some(3)),
-            (2, "success", "1970-01-01T00:00:02Z", "/job/9", None),
-            (1, "success", "1970-01-01T00:00:00Z", "/job/9", None),
-            (1, "failure", "1970-01-01T00:00:02Z", "/job/9", None),
-            (1, "success", "1970-01-01T00:00:02Z", "/job/8", None),
-            (1, "success", "1970-01-01T00:00:02Z", "/attempts/2", None),
-        ] {
-            let jobs = CheckRuns {
-                total_count: total,
-                check_runs: vec![CheckRun {
-                    conclusion: Some(state.to_owned()),
-                    completed_at: Some(date.to_owned()),
-                    details_url: Some(format!("https://github.com/{REPO}/actions/runs/3{href}")),
-                }],
-            };
-            assert_eq!(
-                verified_green(jobs, &stop.head, &stop).map(|g| g.run),
-                expected
-            );
-        }
-    }
 }

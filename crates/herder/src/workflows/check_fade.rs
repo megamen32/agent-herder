@@ -16,19 +16,194 @@ const LANES: [(u64, &str); 3] = [
     (407726374, "Rust affected crates (fast, others)"),
 ];
 
+const OWNERS: [&str; 2] = ["megamen32", "bezrabot"];
+static MERGE_WITHDRAWAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|не (?:сливать|вливать|мерж)",
+    )
+    .expect("static merge-withdrawal pattern")
+});
+static HOLD_LABEL: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bhold\b").expect("static hold pattern"));
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 struct Scan {
     at: u64,
-    complete: bool,
-    pulls: Vec<Pull>,
+    page_counts: Vec<usize>,
+    disabled_repositories: Vec<String>,
+    pulls: Vec<ObservedPull>,
 }
-#[derive(Debug, Clone, Deserialize)]
+impl Default for Scan {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            page_counts: Vec::new(),
+            disabled_repositories: Vec::new(),
+            pulls: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ObservedPull {
+    repo: String,
+    number: u64,
+    author: String,
+    fork: bool,
+    draft: bool,
+    title: String,
+    labels: Vec<String>,
+    head: String,
+    evidence: Option<Evidence>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Evidence {
+    head: Option<String>,
+    total: Option<usize>,
+    checks: Vec<ObservedCheck>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ObservedCheck {
+    kind: Option<String>,
+    id: Option<u64>,
+    name: Option<String>,
+    state: Option<String>,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    app: Option<String>,
+    run: Option<u64>,
+    workflow: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
 struct Pull {
     number: u64,
     head: String,
     complete: bool,
     checks: Vec<Job>,
+}
+
+impl Scan {
+    fn selected_pulls(&self) -> Vec<Pull> {
+        self.pulls
+            .iter()
+            .filter(|pull| {
+                pull.repo == REPO
+                    && OWNERS.contains(&pull.author.as_str())
+                    && !pull.fork
+                    && !withdrawn(pull)
+            })
+            .map(|pull| {
+                let (complete, checks) = pull
+                    .evidence
+                    .as_ref()
+                    .map(|evidence| evidence.jobs_for(&pull.head))
+                    .unwrap_or_default();
+                Pull {
+                    number: pull.number,
+                    head: pull.head.clone(),
+                    complete,
+                    checks,
+                }
+            })
+            .collect()
+    }
+
+    fn complete(&self) -> bool {
+        let Some(expected) = self.page_counts.first().copied() else {
+            return false;
+        };
+        let mut keys = BTreeSet::new();
+        let unique = self
+            .pulls
+            .iter()
+            .all(|pull| keys.insert((pull.repo.as_str(), pull.number)));
+        let selected = self.selected_pulls();
+        self.page_counts.iter().all(|count| *count == expected)
+            && self.pulls.len() == expected
+            && unique
+            && !self.disabled_repositories.iter().any(|repo| repo == REPO)
+            && selected.iter().all(|pull| pull.complete)
+    }
+}
+
+impl Evidence {
+    fn jobs_for(&self, head: &str) -> (bool, Vec<Job>) {
+        let mut complete =
+            self.head.as_deref() == Some(head) && self.total == Some(self.checks.len());
+        let mut jobs = Vec::new();
+        for check in &self.checks {
+            if check.kind.as_deref() != Some("CheckRun")
+                || check.app.as_deref() != Some("github-actions")
+            {
+                continue;
+            }
+            let Some(state) = check.state.as_deref() else {
+                continue;
+            };
+            if !matches!(
+                state,
+                "SUCCESS"
+                    | "FAILURE"
+                    | "TIMED_OUT"
+                    | "STARTUP_FAILURE"
+                    | "ACTION_REQUIRED"
+                    | "ERROR"
+            ) {
+                continue;
+            }
+            let (Some(id), Some(run), Some(workflow), Some(name), Some(completed_at)) = (
+                check.id,
+                check.run,
+                check.workflow,
+                check.name.as_deref(),
+                check.completed_at.as_deref(),
+            ) else {
+                complete = false;
+                continue;
+            };
+            let Some(end) = timestamp_ms(completed_at) else {
+                complete = false;
+                continue;
+            };
+            jobs.push(Job {
+                id,
+                run,
+                workflow,
+                name: name.to_owned(),
+                state: state.to_owned(),
+                start: check
+                    .started_at
+                    .as_deref()
+                    .and_then(timestamp_ms)
+                    .unwrap_or_default(),
+                end,
+            });
+        }
+        (complete, jobs)
+    }
+}
+
+fn timestamp_ms(value: &str) -> Option<u64> {
+    u64::try_from(
+        chrono::DateTime::parse_from_rfc3339(value)
+            .ok()?
+            .timestamp_millis(),
+    )
+    .ok()
+}
+
+fn withdrawn(pull: &ObservedPull) -> bool {
+    let text = format!("{}\n{}", pull.title, pull.labels.join("\n"));
+    pull.draft
+        || MERGE_WITHDRAWAL.is_match(&text)
+        || pull.labels.iter().any(|label| HOLD_LABEL.is_match(label))
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct Job {
@@ -73,7 +248,7 @@ impl Ledger {
         if self.last_scan.is_some_and(|last| scan.at <= last) {
             return; // safe after a cut and across overlapping looks
         }
-        let complete = scan.complete && scan.pulls.iter().all(|pull| pull.complete);
+        let complete = scan.complete();
         if !complete {
             self.since = None;
         } else if self.since.is_none()
@@ -84,7 +259,7 @@ impl Ledger {
             self.since = Some(scan.at);
         }
         self.last_scan = Some(scan.at);
-        for pull in scan.pulls {
+        for pull in scan.selected_pulls() {
             let mut checks = pull.checks;
             checks.sort_by_key(|job| (job.state == "SUCCESS", job.end, job.id));
             for job in checks {
@@ -249,64 +424,12 @@ impl Ledger {
     }
 }
 
-type Lookup = (String, Option<(Option<Green>, bool)>);
-
-fn valid_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-#[derive(Deserialize)]
-struct Comparison {
-    status: String,
-    total_commits: usize,
-    commits: Vec<Commit>,
-    files: Option<Vec<ChangedFile>>,
-}
-#[derive(Deserialize)]
-struct Commit {
-    parents: Vec<serde_json::Value>,
-}
-#[derive(Deserialize)]
-struct ChangedFile {
-    filename: String,
-    previous_filename: Option<String>,
-}
-
-fn product_change(c: &Comparison) -> Option<bool> {
-    let files = c.files.as_ref()?;
-    // A rebase, a merge from the base, or a truncated compare is not evidence of a fix.
-    if c.status != "ahead"
-        || c.total_commits == 0
-        || c.commits.len() != c.total_commits
-        || c.commits.iter().any(|commit| commit.parents.len() != 1)
-        || files.len() >= 300
-    {
-        return None;
-    }
-    let mut product = false;
-    for path in files
-        .iter()
-        .flat_map(|f| std::iter::once(f.filename.as_str()).chain(f.previous_filename.as_deref()))
-    {
-        if (path.starts_with("crates/")
-            && path.contains("/src/")
-            && path.ends_with(".rs")
-            && !path.contains("/tests/")
-            && !path.ends_with("_tests.rs")
-            && !path.ends_with("_test.rs"))
-            || path.starts_with("src/web-ui/")
-        {
-            product = true;
-        } else if !(path.starts_with(".github/")
-            || path.starts_with("docs/")
-            || path.starts_with("tests/")
-            || path.ends_with(".md"))
-        {
-            return None;
-        }
-    }
-    Some(product)
-}
+mod follow;
+use follow::{
+    CheckRuns, Comparison, FollowObservation, FollowRequest, Lookup, PullHead, RunHead, advance,
+};
+#[cfg(test)]
+use follow::{product_change, valid_sha};
 
 #[cfg(test)]
 mod tests;
