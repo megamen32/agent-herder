@@ -152,7 +152,8 @@ pub fn start(profiles: Vec<PathBuf>) -> Option<Worker> {
 async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::sync::Notify>) {
     let mut limiter: Option<Limiter> = None;
     let mut quiet = Retention::new();
-    let observation_clock = std::time::Instant::now();
+    // The same monotonic runtime clock drives observations and sweep timers.
+    let observation_clock = Instant::now();
     // Held for the worker's life; the kernel frees it on exit or crash.
     let mut right: Option<std::fs::File> = None;
     while !stop.load(Ordering::Acquire) {
@@ -211,7 +212,7 @@ fn publish(coverage: &super::coverage::Coverage) {
 }
 
 async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>,
-    quiet: &mut Retention, observation_clock: &std::time::Instant) {
+    quiet: &mut Retention, observation_clock: &Instant) {
     use super::{VectorIndex, coverage::{Coverage, outcome}, scope::IndexScope};
     let allowed = |budget| !stop.load(Ordering::Acquire) && Budget::configured() == Some(budget);
     let Some(index) = VectorIndex::configured() else { return; };
