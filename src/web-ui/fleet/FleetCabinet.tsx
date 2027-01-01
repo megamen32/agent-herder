@@ -21,7 +21,7 @@ export function fleetVersionLabel(info: VersionedHost["herder"]): string {
   compatible:"Совместимо",legacy:"Прежний протокол, версия не сообщена",unknown:"Совместимость не подтверждена",
   update_peer:"Несовместимо: обновите этот узел",update_local:"Несовместимо: обновите Herder на этой машине",
  } as Record<string,string>)[info.compatibility ?? ""] ?? "Совместимость не подтверждена";
- return [info.version, info.protocolVersion && \`протокол \${info.protocolVersion}\`, status].filter(Boolean).join(" · ");
+ return [info.version, info.protocolVersion && `протокол ${info.protocolVersion}`, status].filter(Boolean).join(" · ");
 }
 
 const fleetCatalog:VersionedHost[]=[
