@@ -26,7 +26,7 @@ export function plan(args: Args) {
   if (args.from === args.to) throw Error("from and to are one profile");
   return {
     bridge: args.bridge ?? "mcp:shell:server-100:bezbrowser",
-    audit: args.audit ?? "/var/lib/bezbrowser/roomhacker/state/account-transfer/audit.jsonl",
+    audit: args.audit ?? "",
     from: args.from, to: args.to, origin: args.origin.trim(), apply: args.apply === true,
   };
 }
@@ -84,8 +84,15 @@ async function audit(path: string, id: string): Promise<string> {
   try { return (await exec({ argv: ["grep", "-h", "-F", id, path] })).stdout; } catch { return ""; }
 }
 
+async function defaultAudit(): Promise<string> {
+  try {
+    const said = await exec({ argv: ["/bin/sh", "-c", 'printf "/var/lib/bezbrowser/%s/state/account-transfer/audit.jsonl" "$USER"'] });
+    return said.exitCode === 0 ? said.stdout.trim() : "";
+  } catch { return ""; }
+}
+
 export default async function main(args: Args): Promise<Result> {
-  const p = plan(args);
+  const p = plan({ ...args, audit: args.audit ?? await defaultAudit() });
   const { paired } = await ask(p.bridge, "browser_account_list", { browserId: p.to }, again);
   const saved = await ask(p.bridge, "browser_account_save", { browserId: p.from, origin: p.origin }, again);
   opened(paired, saved);

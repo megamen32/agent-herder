@@ -5,6 +5,7 @@ mod observation;
 mod open_wait;
 mod policy;
 mod read_tab;
+pub(super) mod router_tab;
 
 fn final_answer(rows: &Value) -> Option<&str> {
     let row = rows.as_array()?.last()?;
