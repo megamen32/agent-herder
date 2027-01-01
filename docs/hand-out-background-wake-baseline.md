@@ -85,6 +85,8 @@ returns without suppressing a notice when that job is already settling.
 Deleting a pending inbox entry, archiving, and interrupting aren't a wake
 gate; interrupt may stop a real prompt and doesn't clean up these jobs.
 No production cancellation or wake suppression was enabled by this probe.
+The [explicit stop/archive path](opencode-stop-archive.md) does not add a
+reply-boundary settlement hook.
 
 Missing harness capability: opt-in, input-scoped settlement that holds
 job-driven wakeups at the reply boundary, then atomically cancels the input's

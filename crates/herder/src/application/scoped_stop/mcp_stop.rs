@@ -4,11 +4,14 @@
 //! metadata as identity. Native interruption is reported only from the exact
 //! Rust owner port and its durable receipt binding.
 mod browser_input;
+mod session_control;
 pub(super) use browser_input::latest_input;
 pub(super) mod stall;
 #[cfg(test)]
 mod tests;
 pub use browser_input::BrowserInputInterrupt;
+pub use session_control::{BackgroundStop, BoundedSessionStop, NativeStopReport};
+use session_control::SessionStopIntent;
 
 use crate::{
     application::scoped_stop::{
@@ -23,16 +26,16 @@ use crate::{
 };
 use rmcp::model::CallToolResult;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// Compatibility stop application. Native interruption is opt-in because the
-/// OpenCode compatibility owner has no Rust interrupt port.
+/// A scoped hold with optional native capabilities supplied by its owner.
 pub struct ScopedStopApplication<C = NoNativeInterrupt> {
     authority: ScopedAuthority,
     instance: InstanceRef,
     grants: Vec<Grant>,
     control: StopControl<C>,
+    session_control: Option<Arc<dyn BoundedSessionStop>>,
 }
 enum StopControl<C> {
     HoldOnly,
@@ -57,6 +60,7 @@ impl ScopedStopApplication<NoNativeInterrupt> {
             instance,
             grants,
             control: StopControl::HoldOnly,
+            session_control: None,
         }
     }
 
@@ -71,6 +75,7 @@ impl ScopedStopApplication<NoNativeInterrupt> {
             instance,
             grants,
             control: StopControl::BrowserInput(control),
+            session_control: None,
         }
     }
 }
@@ -88,8 +93,25 @@ impl<C> ScopedStopApplication<C> {
             instance,
             grants,
             control: StopControl::Turn(control),
+            session_control: None,
         }
     }
+
+    pub fn with_session_control(mut self, control: Arc<dyn BoundedSessionStop>) -> Self {
+        self.session_control = Some(control);
+        self
+    }
+}
+
+enum ExactStop<'a> {
+    Hold,
+    Browser(&'a dyn BrowserInputInterrupt, &'a str),
+    Session(&'a dyn BoundedSessionStop, &'a str),
+}
+
+enum ExactResult {
+    Turn(InterruptDisposition),
+    Session(Value),
 }
 
 impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
@@ -152,6 +174,32 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                     )),
                 }
             }
+            // An explicit session stop may act without a delivery receipt.
+            // A workflow cancelling one delivery must keep its exact-turn guard.
+            if expected_delivery_key.is_none()
+                && !crate::mcp::transport::hold_only_stop()
+                && let Some(control) = self.session_control.clone()
+            {
+                let (authority, grants, instance, identity) =
+                    (self.authority.clone(), self.grants.clone(), self.instance.clone(), identity.clone());
+                let result = tokio::task::spawn_blocking(move || {
+                    authority.stop_exact_session(
+                        &identity, &grants, &session, &instance, &now,
+                        ExactStop::Session(control.as_ref(), &request_key), None,
+                    )
+                }).await;
+                return Some(match result {
+                    Ok(Ok(ExactResult::Session(value))) if value.get("code").is_some() =>
+                        CallToolResult::structured_error(value),
+                    Ok(Ok(ExactResult::Session(value))) => CallToolResult::structured(value),
+                    Ok(Err(GateError::Invalid)) => CallToolResult::structured_error(
+                        json!({"code":"scope_unavailable","effect":"none"}),
+                    ),
+                    _ => CallToolResult::structured_error(
+                        json!({"code":"stop_unavailable","effect":"unknown"}),
+                    ),
+                });
+            }
             let stop_exact = |browser: Option<&dyn BrowserInputInterrupt>| {
                 self.authority.stop_exact_session(
                     identity,
@@ -159,9 +207,12 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                     &session,
                     &self.instance,
                     &now,
-                    browser.map(|control| (control, request_key.as_str())),
+                    browser.map_or(ExactStop::Hold, |control| ExactStop::Browser(control, &request_key)),
                     expected_delivery_key.as_deref(),
-                )
+                ).map(|result| match result {
+                    ExactResult::Turn(disposition) => disposition,
+                    ExactResult::Session(_) => unreachable!("only a session-scoped control returns a session receipt"),
+                })
             };
             let result = match &self.control {
                 _ if crate::mcp::transport::hold_only_stop() => stop_exact(None),
@@ -404,9 +455,9 @@ impl ScopedAuthority {
         session: &SessionRef,
         instance: &InstanceRef,
         now: &str,
-        browser: Option<(&dyn BrowserInputInterrupt, &str)>,
+        native: ExactStop<'_>,
         expected_delivery_key: Option<&str>,
-    ) -> Result<InterruptDisposition, GateError> {
+    ) -> Result<ExactResult, GateError> {
         identity
             .authorize(
                 grants,
@@ -433,17 +484,33 @@ impl ScopedAuthority {
         if now.is_empty() {
             return Err(GateError::Invalid);
         }
+        let address = SessionAddress { instance: instance.clone(), native_session_id };
+        let session_stop = if let ExactStop::Session(control, request_key) = native {
+            let Caller::Principal(principal) = identity.caller() else {
+                return Err(GateError::Invalid);
+            };
+            let intent = SessionStopIntent {
+                principal: &principal.id.0, session, address: &address,
+                request_key, binding_generation: &generation,
+            };
+            if let Some(result) = intent.previous(&tx)? {
+                return Ok(ExactResult::Session(result));
+            }
+            Some((intent, control))
+        } else {
+            None
+        };
         let scope = format!("session:{}", session.0);
         tx.execute("INSERT INTO humanstop_holds(scope_ref,reason,created_at,released_at) VALUES (?1,'mcp_stop',?2,NULL) ON CONFLICT(scope_ref) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,released_at=NULL",params![scope,now]).map_err(|_|GateError::Store)?;
         super::process_automation::cancel_for_stop(&tx, &scope, now)?;
         super::wait_automation::cancel_for_stop(&tx, &scope, now)?;
-        if let Some((control, request_key)) = browser {
+        if let Some((intent, control)) = session_stop {
+            tx.commit().map_err(|_| GateError::Store)?;
+            return intent.dispatch(&mut writer, control, now).map(ExactResult::Session);
+        }
+        if let ExactStop::Browser(control, request_key) = native {
             let Caller::Principal(principal) = identity.caller() else {
                 return Err(GateError::Invalid);
-            };
-            let address = SessionAddress {
-                instance: instance.clone(),
-                native_session_id,
             };
             let attempt = browser_input::reserve(
                 &tx,
@@ -460,15 +527,15 @@ impl ScopedAuthority {
             // Commit both the hold and the interrupt fence before the one AHAP call.
             // The pinned gate stays held across native I/O and its durable outcome.
             tx.commit().map_err(|_| GateError::Store)?;
-            return attempt.finish(writer.connection(), control, &address, now);
+            return attempt.finish(writer.connection(), control, &address, now).map(ExactResult::Turn);
         }
         let possible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE target=?1 AND state IN ('dispatching','admitted','unknown','confirmed'))",[&session.0],|r|r.get(0)).map_err(|_|GateError::Store)?;
         tx.commit().map_err(|_| GateError::Store)?;
-        Ok(if possible {
+        Ok(ExactResult::Turn(if possible {
             InterruptDisposition::InterruptUnknown
         } else {
             InterruptDisposition::HeldBeforeHandoff
-        })
+        }))
     }
 }
 

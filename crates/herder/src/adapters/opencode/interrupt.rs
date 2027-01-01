@@ -13,9 +13,11 @@ use crate::{
 use serde_json::Value;
 use std::future::Future;
 
-/// Only an explicit `interrupted: true` on a success reply confirms the stop.
-pub(crate) fn outcome_from_reply(status: u16, body: Option<&Value>) -> InterruptOutcome {
-    let confirmed = body.and_then(|value| value["interrupted"].as_bool()) == Some(true);
+/// A session-scoped STOP accepts an explicit idle answer; an exact delivery
+/// interrupt still requires `interrupted: true`.
+pub(crate) fn outcome_from_reply(status: u16, body: Option<&Value>, idle_is_stopped: bool) -> InterruptOutcome {
+    let confirmed = body.and_then(|value| value["interrupted"].as_bool())
+        .is_some_and(|interrupted| interrupted || idle_is_stopped);
     match status {
         200..=299 if confirmed => InterruptOutcome::Interrupted,
         200..=299 => InterruptOutcome::OutcomeUnknown {
@@ -128,7 +130,13 @@ mod tests {
             ),
         ];
         for (status, body, expected) in table {
-            assert_eq!(outcome_from_reply(status, body.as_ref()), expected);
+            assert_eq!(outcome_from_reply(status, body.as_ref(), false), expected);
+            let session_stop = if status == 200 && body.as_ref().is_some_and(|v| v["interrupted"] == false) {
+                InterruptOutcome::Interrupted
+            } else {
+                expected
+            };
+            assert_eq!(outcome_from_reply(status, body.as_ref(), true), session_stop);
         }
     }
 

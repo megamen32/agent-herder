@@ -254,6 +254,12 @@ impl BoundedNativeInterrupt for NativeControl {
 }
 
 
+impl herder::application::scoped_stop::mcp_stop::BoundedSessionStop for NativeControl {
+    fn stop_session(&self, target: &SessionAddress) -> herder::application::scoped_stop::mcp_stop::NativeStopReport {
+        block_on(self.control.stop_session(target))
+    }
+}
+
 // The workflow owner creates this named child with a title issued by the workflow
 // engine. A hand-made namesake is also tool-free, never more privileged.
 fn text_review_permissions(title: &str) -> Option<serde_json::Value> {
