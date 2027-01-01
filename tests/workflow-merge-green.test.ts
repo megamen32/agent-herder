@@ -405,6 +405,32 @@ test('a cancelled PR in an open batch or standing integration is not rerun alone
   expect(integration.calls.every(call => call[0] !== "gh run rerun")).toBe(true);
 });
 
+// GitHub snapshot, 2027-01-01. The list adapter omits neutral/skipped contexts;
+// the remaining contexts on these heads were all cancelled, and neither PR was held.
+test.each(["", "merge"])("queue clean-up incident: repair conflict, recover stack once, leave batch pin (%s)", async mode => {
+  const lower: Pull = { ...pull, repo: "megamen32/agent-herder", number: 2099,
+    head: "6f4dc4e0f06d215e93cce910a56b9bf09c34861c", branch: "work/workflow-engine-in-core",
+    mergeable: "CONFLICTING", merge: "DIRTY", rollup: "FAILURE",
+    checks: [{ ...red, state: "CANCELLED", run: 52993577233 }] };
+  const above: Pull = { ...lower, number: 2158, head: "ed34b93f383f73c8efa4791243b17aef0994583a",
+    branch: "work/workflow-engine-in-core-ahap", base: lower.branch, mergeable: "MERGEABLE",
+    merge: "UNSTABLE", checks: [{ ...red, state: "CANCELLED", run: 53017876920 }] };
+  const pinned: Pull = { ...above, number: 2200, head: "pinned" };
+  const batch: Pull = { ...pull, repo: lower.repo, number: 2201, branch: "merge-batch/fixture",
+    batchHeads: { [pinned.number]: pinned.head }, checks: [], draft: true };
+  const tasks: any[] = [];
+  const { calls, sets } = world([lower, above, pinned, batch], { mode, tasks });
+  await main();
+  tasks.push(...sets);
+  await main();
+  expect(sets).toEqual([expect.objectContaining({
+    id: "pr-agent-herder-2099", text: expect.stringContaining("It conflicts with main."),
+  })]);
+  expect(calls.filter(([verb]) => verb === "gh workflow run")).toEqual([
+    ["gh workflow run", above.repo, String(above.number), above.head],
+  ]);
+});
+
 const recoveryDraft: Pull = { ...pull, repo: "megamen32/agent-herder", draft: true,
   checks: [{ ...red, name: "Rust affected crates (fast, draft)", state: "CANCELLED" }] };
 

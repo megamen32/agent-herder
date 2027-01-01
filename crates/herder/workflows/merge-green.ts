@@ -56,7 +56,7 @@ type CheckRecovery = "short" | number[] | "leave";
 
 // A reservation is for this exact head, not the PR number or the batch's branch.
 export function checkRecovery(p: Pull, all: Pull[], batch: Pin[], off: string[], reruns: Counts, time: number): CheckRecovery {
-  if (off.includes(p.repo) || p.fork || p.branch === "integration" || legacyBatch(p)
+  if (p.mergeable === "CONFLICTING" || off.includes(p.repo) || p.fork || p.branch === "integration" || legacyBatch(p)
     || Object.hasOwn(reruns, `${keyOf(p)}@${p.head}`)
     || batch.some(([number, head]) => number === p.number && head === p.head)
     || all.some(other => other.repo === p.repo && other.number !== p.number && owners.includes(other.author) && !other.fork
@@ -385,14 +385,14 @@ export default async function main() {
       });
       continue;
     }
-    // Cancellation alone is a CI transport event, not a model repair.
-    if (cut(p)) continue;
     const said = look(p, pulls, off, time);
+    if (said === "conflict") { await repair(p, `It conflicts with ${p.base}.`); continue; }
+    // Cancellation alone goes through check recovery, not the red-check repair.
+    if (cut(p)) continue;
     if (said === "red" && await spared(p, async () => {
       await shell(update, p.repo, String(p.number), p.head);
       return `${p.base} is whole again: brought up to date`;
     })) continue;
-    if (said === "conflict") { await repair(p, `It conflicts with ${p.base}.`); continue; }
     if (said === "red") { await repair(p, `Failed checks: ${failed(p).map(check => check.name).join(", ")}.`); continue; }
     if (said !== "ready" || touched.includes(p.repo)) { (waiting[said === "ready" ? "next look" : said] ??= []).push(key); continue; }
     if (seen[key] !== p.head) { (waiting["ready, one more look"] ??= []).push(key); continue; }
