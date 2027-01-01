@@ -59,7 +59,7 @@ impl WorkflowApplication {
         let class = classify(error);
         let now = unix_ms();
         let unavailable = proven_unsent && super::busy_retry::code(error).as_deref() == Some(super::owner_outage::CODE);
-        // A start refused at admission sent nothing: it waits for the node, whatever the retry cap.
+        // A start or delivery refused at admission sent nothing: wait regardless of the retry cap.
         let busy = allow_retry.then(|| {
             let started = self.jobs.get(id).ok().flatten().and_then(|job| job.result)
                 .and_then(|result| result["dispatch"][&call.key]["started_at"].as_u64());
@@ -88,7 +88,10 @@ impl WorkflowApplication {
             Some(RetryDecision::ReleaseLongQuota(at)) => (None, Some(at)),
             Some(RetryDecision::None) | None => (None, None),
         };
-        let action = if !allow_retry {
+        // An expired first-letter retry reopens the item; it must not start another chat.
+        let delivery_busy_expired = busy == Some(super::busy_retry::Busy::GiveUp)
+            && error.starts_with("deliver failed: ");
+        let action = if !allow_retry || delivery_busy_expired {
             "fail"
         } else if next_at.is_some() {
             "retry"
@@ -157,6 +160,7 @@ impl WorkflowApplication {
             "error": error,
             "unsent": unsent,
             "busy": unsent && busy.is_some(),
+            "ownerUnavailable": unsent && unavailable,
             "workerGone": error == super::owner_outage::WORKER_GONE,
         });
         if let Some(resets_at) = resets_at {

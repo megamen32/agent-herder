@@ -5,11 +5,26 @@
 use super::*;
 use axum::http::HeaderMap;
 
-/// Projects closed by the owner's rule; the panel keeps the same list.
-const RESTRICTED_PROJECT_ROOTS: [&str; 2] = [
-    "/home/roomhacker/PycharmProjects/TelegramAuto",
-    "/home/roomhacker/PycharmProjects/video_watching",
+/// Projects closed by the owner's rule, under the home of the user herder runs as.
+const RESTRICTED_PROJECT_RELATIVE: [&str; 2] = [
+    "PycharmProjects/TelegramAuto",
+    "PycharmProjects/video_watching",
 ];
+
+fn restricted_roots() -> Vec<String> {
+    if let Ok(raw) = std::env::var("AGENT_HERDER_RESTRICTED_PROJECT_ROOTS") {
+        return raw
+            .split(':')
+            .filter(|root| !root.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    let home = std::env::home_dir().unwrap_or_default();
+    RESTRICTED_PROJECT_RELATIVE
+        .iter()
+        .map(|root| home.join(*root).to_string_lossy().into_owned())
+        .collect()
+}
 const MAX_MODELS: usize = 64;
 const MAX_MODEL_ID: usize = 256;
 
@@ -104,11 +119,11 @@ fn canonical_project(path: &str) -> Option<String> {
 
 /// Whether the project is one the owner's rule closes. A path that cannot be
 /// normalized counts as closed, so its answer stays `unknown`, not `allowed`.
-pub(super) fn restricted_project(cwd: &str) -> bool {
+fn restricted_project_in(cwd: &str, roots: &[String]) -> bool {
     let Some(target) = canonical_project(cwd) else {
         return true;
     };
-    RESTRICTED_PROJECT_ROOTS.iter().any(|root| {
+    roots.iter().any(|root| {
         canonical_project(root)
             .is_some_and(|root| target == root || target.starts_with(&format!("{root}/")))
     })
@@ -116,7 +131,11 @@ pub(super) fn restricted_project(cwd: &str) -> bool {
 
 /// The verdict of every asked model id, keyed by id.
 pub(super) fn verdicts(ask: &Ask) -> Value {
-    let restricted = ask.harness == "opencode" && restricted_project(&ask.cwd);
+    verdicts_in(ask, &restricted_roots())
+}
+
+fn verdicts_in(ask: &Ask, roots: &[String]) -> Value {
+    let restricted = ask.harness == "opencode" && restricted_project_in(&ask.cwd, roots);
     let entry = if restricted {
         json!({"verdict": "unknown", "reason": "unverified"})
     } else {
@@ -222,32 +241,34 @@ mod tests {
 
     #[test]
     fn closed_projects_match_by_path_segment_and_case() {
+        let roots = vec![
+            "/home/user/PycharmProjects/TelegramAuto".to_owned(),
+            "/home/user/PycharmProjects/video_watching".to_owned(),
+        ];
         let cases = [
-            ("/home/roomhacker/PycharmProjects/TelegramAuto", true),
-            ("/home/roomhacker/pycharmprojects/telegramauto/", true),
-            ("/home/roomhacker/PycharmProjects/TelegramAuto/sub", true),
-            ("/home/roomhacker/PycharmProjects/TelegramAutoX", false),
-            ("/home/roomhacker/PycharmProjects/video_watching", true),
-            ("/home/roomhacker/other", false),
-            (
-                "/home/roomhacker/PycharmProjects/TelegramAuto/../other",
-                true,
-            ),
+            ("/home/user/PycharmProjects/TelegramAuto", true),
+            ("/home/user/pycharmprojects/telegramauto/", true),
+            ("/home/user/PycharmProjects/TelegramAuto/sub", true),
+            ("/home/user/PycharmProjects/TelegramAutoX", false),
+            ("/home/user/PycharmProjects/video_watching", true),
+            ("/home/user/other", false),
+            ("/home/user/PycharmProjects/TelegramAuto/../other", true),
         ];
         for (cwd, expected) in cases {
-            assert_eq!(restricted_project(cwd), expected, "{cwd}");
+            assert_eq!(restricted_project_in(cwd, &roots), expected, "{cwd}");
         }
     }
 
     #[test]
     fn verdicts_are_unknown_only_in_closed_opencode_projects() {
+        let roots = vec!["/home/user/PycharmProjects/TelegramAuto".to_owned()];
         let closed = Ask {
             harness: "opencode".into(),
-            cwd: "/home/roomhacker/PycharmProjects/TelegramAuto".into(),
+            cwd: "/home/user/PycharmProjects/TelegramAuto".into(),
             model_ids: vec!["m1".into()],
         };
         assert_eq!(
-            verdicts(&closed),
+            verdicts_in(&closed, &roots),
             json!({"m1": {"verdict": "unknown", "reason": "unverified"}})
         );
         let other_harness = Ask {
@@ -255,7 +276,7 @@ mod tests {
             ..closed
         };
         assert_eq!(
-            verdicts(&other_harness),
+            verdicts_in(&other_harness, &roots),
             json!({"m1": {"verdict": "allowed", "reason": "rule-not-applicable"}})
         );
     }

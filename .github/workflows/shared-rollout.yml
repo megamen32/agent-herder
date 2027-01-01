@@ -1,6 +1,8 @@
 name: Shared rollout drill
 on:
   push:
+    branches: [main]
+    tags: ['**']
     paths:
       - 'deploy/shared-rollout/**'
       - '.github/workflows/shared-rollout.yml'
@@ -18,7 +20,6 @@ permissions:
 
 jobs:
   drill:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:

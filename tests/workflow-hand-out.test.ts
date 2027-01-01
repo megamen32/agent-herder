@@ -106,6 +106,20 @@ test.each([
   expect(verdict({ state, checks: { passed, failed: list(failed), pending: list(pending).map(c => c.name) } })).toBe(said);
 });
 
+test("a measured route moves past a proven unsent start but never past an uncertain send", async () => {
+  const lower = place("i", "low"), higher = place("i", "high");
+  const over = { route: [lower, higher], steps: [[lower], [higher]] };
+  const yes = { outcome: "done", result: "checked" };
+  const absent = Object.assign(new Error("code: owner_unavailable"), { unsent: true });
+  const skipped = await run(["a"], [absent, yes], undefined, [], {}, over);
+  expect(skipped.asked.map(a => a.route[0].model)).toEqual(["low", "high"]);
+  expect(skipped.sets.at(-1).answer.outcome).toBe("done");
+
+  const unknown = await run(["a"], [new Error("prompt delivery outcome unknown"), yes], undefined, [], {}, over);
+  expect(unknown.asked.map(a => a.route[0].model)).toEqual(["low"]);
+  expect(unknown.sets.at(-1).answer.outcome).toBe("lost");
+});
+
 test("a planner's refusal is recorded without an immediate retry", async () => {
   const { asked, sets } = await run(["direction"], [{ outcome: "not_done", result: "missing reading" }], undefined, [], {}, { planner: true });
   expect(asked).toHaveLength(1);
@@ -178,7 +192,7 @@ test.each([
 test("a failed hand-out names what every tried place answered", () => {
   const error = (tried?: string[]) => Object.assign(new Error("last"), { tried });
   expect(failure(error())).toBe("Error: last");
-  expect(failure(error(["i/a: last"]))).toBe("Error: last");
+  expect(failure(error(["i/a: last"]))).toBe("Error: last\nPlaces tried:\n- i/a: last");
   expect(failure(error(["i/a: refused", "i/b: last"]))).toBe("Error: last\nPlaces tried:\n- i/a: refused\n- i/b: last");
 });
 
@@ -325,6 +339,10 @@ test("a start the node kept refusing as busy goes back to the list, a merely uns
   expect((await run(["a"], [busy])).sets[1].answer.outcome).toBe("unsent");
   const unreachable = Object.assign(new Error("workflow child instance is unreachable"), { unsent: true });
   expect((await run(["a"], [unreachable])).sets[1].answer.outcome).toBe("lost");
+  const absent = Object.assign(new Error("code: owner_adapter_unavailable"), { unsent: true, ownerUnavailable: true });
+  expect((await run(["a"], [absent])).sets[1].answer.outcome).toBe("unsent");
+  const uncertain = Object.assign(new Error("owner disappeared after send"), { ownerUnavailable: true });
+  expect((await run(["a"], [uncertain])).sets[1].answer.outcome).toBe("lost");
 });
 
 const until = Date.parse("2027-01-05T02:06:22.000Z");
@@ -386,7 +404,7 @@ test.each([
 });
 
 /** A route of one Dot, then a model; `looks` are what herder says of the item given to the Dot. */
-async function member(looks: any[], answers: any[] = []) {
+async function member(looks: any[], answers: any[] = [], over: Record<string, any> = {}, available = true) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("sleep", async (ms: number) => { time += ms; });
@@ -394,11 +412,11 @@ async function member(looks: any[], answers: any[] = []) {
   const calls: any[] = [];
   const asked: any[] = [];
   const start = [{ id: "a", topic: "p", me: "herder-hands-1", prompt: "do a", folder: "/srv/p",
-    route: [{ members: ["pro100-dot", "maha-dot"] }, { instance: "oc", model: "glm" }] }];
+    route: [{ members: ["pro100-dot", "maha-dot"] }, { instance: "oc", model: "glm" }], ...over }];
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     calls.push([tool, args]);
     if (tool === "goal_list" && args.start) return { start };
-    if (tool === "goal_list" && args.hand) return { hand: { seen: [{ id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }], pick: { id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }, letter: "Fix it\n\nHow to answer" } };
+    if (tool === "goal_list" && args.hand) return { hand: { seen: [{ id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }], pick: available ? { id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" } : null, letter: "Fix it\n\nHow to answer" } };
     if (tool === "goal_list" && args.watch) return { watch: looks.shift() };
     if (tool === "session_messages") throw new Error("unreadable");
     if (tool === "mailbox_post") return { post: { seq: 4 } };
@@ -453,6 +471,32 @@ test("a silent Dot gives the item back and the model hears what it reported", as
   expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
   const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
   expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "a-0-late" }]]);
+});
+
+test("a head member has first refusal even with a measurement ladder", async () => {
+  const ordinary = { instance: "oc", model: "glm" };
+  const lower = { instance: "oc", model: "low" }, higher = { instance: "oc", model: "high" };
+  const over = { route: [{ members: ["pro100-dot"] }, lower, higher, ordinary], steps: [[lower], [higher]] };
+  const yes = { outcome: "done", result: "checked" };
+  const finished = await member([{ step: "done", note: "member checked" }], [yes], over);
+  expect(finished.calls.some(([tool, args]) => tool === "mailbox_post" && args.tag === "important")).toBe(true);
+  expect(finished.asked).toHaveLength(0);
+  expect(finished.result).toMatchObject([{ id: "a", outcome: "done" }]);
+
+  const returned = await member([{ step: "back", note: "member unavailable", late: "went on" }], [yes], over);
+  expect(returned.asked.map(call => call.route.map((p: any) => p.model))).toEqual([["low"]]);
+  expect(returned.asked[0].prompt).toContain("member unavailable");
+  expect(returned.result).toMatchObject([{ id: "a", outcome: "done" }]);
+
+  const full = await member([], [yes], over, false);
+  expect(full.calls.some(([tool, args]) => tool === "goal_list" && args.hand)).toBe(true);
+  expect(full.asked.map(call => call.route.map((p: any) => p.model))).toEqual([["low"]]);
+  expect(full.asked[0].prompt).toContain("No member");
+
+  const no = { outcome: "not_done", result: "not finished" };
+  const last = await member([], [no, no, yes], over, false);
+  expect(last.asked.map(call => call.route.map((p: any) => p.model))).toEqual([["low"], ["high"], ["glm"]]);
+  expect(last.calls.filter(([tool, args]) => tool === "goal_list" && args.hand)).toHaveLength(2);
 });
 
 test("a Dot's pushed PR ends the item as well", async () => {
