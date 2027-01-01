@@ -51,7 +51,7 @@ fn adapter_identifies_events_and_keeps_context_on_a_replaced_result() {
 }
 
 #[test]
-fn account_refusal_names_the_part_and_unknown_place_passes() {
+fn account_refusal_names_the_part_and_blocks_an_unknown_place() {
     let models = serde_json::from_value(json!({
         "accountPlaces":{"gpt/test":["work"]},
         "projects":{"restricted":{"onlyAccounts":["gpt/other"]}}
@@ -74,7 +74,12 @@ fn account_refusal_names_the_part_and_unknown_place_passes() {
             .unwrap()
             .starts_with("Правило аккаунта: Проект «restricted»")
     );
-    assert_eq!(account_answer(&models, &paths, "unknown"), json!({}));
+    for place in ["unknown", ""] {
+        let answer = account_answer(&models, &paths, place);
+        assert_eq!(answer["decision"], "block");
+        assert!(answer["reason"].as_str().unwrap().contains("Не удалось определить аккаунт"));
+    }
+    assert_eq!(account_answer(&models, &[PathBuf::from("/home/test/free")], "unknown"), json!({}));
 }
 
 #[test]

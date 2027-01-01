@@ -106,6 +106,8 @@ struct ListArgs {
     cwd: Option<String>,
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    recent_goals: bool,
     start: Option<usize>,
     /// Branches only, in brief (goal_brief.rs). Without a topic this is the
     /// default; `false` asks for every item of every topic.
@@ -679,7 +681,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     questions_complete &= complete;
                     questions_complete &= super::wait_questions::newest(&mut question_rows);
                 }
-                let shown = shown(&channel, args.all);
+                let mut shown = shown(&channel, args.all);
+                if args.recent_goals && !args.all {
+                    shown.extend(activity::recent_done(&channel, ctx.now_ms));
+                }
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
@@ -687,7 +692,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| {
-                    let mut row = goal_json(topic, goal);
+                    let mut row = if args.recent_goals {
+                        activity::board_goal_json(topic, &channel, goal)
+                    } else {
+                        goal_json(topic, goal)
+                    };
                     if personal::silent(goal, ctx.now_ms) {
                         row["silent"] = json!(true);
                     }
@@ -707,6 +716,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         _ => Err("unsupported".into()),
     }
 }
+
+#[cfg(unix)]
+#[path = "goal_activity.rs"]
+mod activity;
 
 #[cfg(test)]
 #[path = "goals_tests.rs"]

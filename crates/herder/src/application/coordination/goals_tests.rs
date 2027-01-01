@@ -270,6 +270,7 @@ fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
     assert_eq!(list(16)["goals"], json!([]));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_finished_pull_request_waits_instead_of_closing_the_item_or_holding_a_worker() {
     let c = fold(r#"{"type":"task","id":"a","from":"lead","text":"do","state":"active","assignee":"herder-hands-r0"}"#);
@@ -279,7 +280,8 @@ fn a_finished_pull_request_waits_instead_of_closing_the_item_or_holding_a_worker
         outcome: hand_out::Ended::Done, result: format!("Implemented and pushed.\n{url}"),
         again: 0, gpt_refused: false, until: None,
     };
-    let line = answered(&c, line, Some(&answer), 0);
+    let revision = hand_out::brief_revision("do", None);
+    let line = answered(&c, line, Some(&answer), Some(&revision), 0);
     let t = super::super::channel::decide_task(&c, "agent-herder", line,
         &super::super::channel::Clock { now_ms: 0, at: "1970-01-01T00:00:00Z", new_id: "wait" }).unwrap().task;
     let value = task_json(&c, "agent-herder", &t, 0);
@@ -287,4 +289,46 @@ fn a_finished_pull_request_waits_instead_of_closing_the_item_or_holding_a_worker
     assert_eq!(value["standing"], "pull");
     assert_eq!(value["pullWait"]["url"], url);
     assert!(t.assignee.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn recent_board_keeps_personal_goal_ids_and_thread_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let now = 1_798_745_000_000_i64;
+    let invoke = |mark: Option<&str>, n, age: i64, tool, mut args: Value| {
+        let at = now - age;
+        let ctx = Context {
+            now_ms: at,
+            at: chrono::DateTime::from_timestamp_millis(at).unwrap().to_rfc3339(),
+            new_id: format!("m-{n}"), new_key: "test".into(),
+            via: "test".into(), session: None, mark: mark.map(str::to_owned),
+            public_base: "https://herder.example".into(), harnesses: Default::default,
+        };
+        args["topic"] = json!("p");
+        args["me"] = json!("dot");
+        super::super::mailbox::call(&store, tool, args, &ctx).unwrap()
+    };
+    let old = invoke(Some("private-old"), 1, 25 * 3600000, "goal_set",
+        json!({"text":"old","state":"done"}));
+    let recent = invoke(Some("private-recent"), 2, 3600000, "goal_set",
+        json!({"text":"recent","state":"done","note":"PR proof"}));
+    let a = invoke(Some("private-one"), 3, 0, "goal_set", json!({"text":"first"}));
+    let b = invoke(Some("private-two"), 4, 0, "goal_set", json!({"text":"second"}));
+    let list = invoke(None, 5, 0, "goal_list", json!({"recentGoals":true}));
+    let rows = list["goals"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let lookup = |answer: &Value| rows.iter().find(|row| row["id"] == answer["goal"]["id"]);
+    let one = lookup(&a).unwrap();
+    let two = lookup(&b).unwrap();
+    assert_ne!(one["thread"], two["thread"]);
+    assert_eq!(one["thread"].as_str().unwrap().len(), 64);
+    assert!(!list.to_string().contains("private-one"));
+    assert_eq!(lookup(&recent).unwrap()["note"], "PR proof");
+    assert!(lookup(&old).is_none());
+    let plain = invoke(None, 6, 0, "goal_list", json!({}));
+    assert_eq!(plain["goals"].as_array().unwrap().len(), 2);
+    let all = invoke(None, 7, 0, "goal_list", json!({"all":true,"recentGoals":true}));
+    assert_eq!(all["goals"].as_array().unwrap().len(), 4);
 }

@@ -71,6 +71,10 @@ impl OpenCodeCreateControl {
         self
     }
 
+    pub fn profile_directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
+    }
+
     pub fn connection(&self) -> &OpenCodeConnection {
         &self.connection
     }

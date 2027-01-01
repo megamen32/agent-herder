@@ -17,6 +17,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import http_process_pair as pair
+import workflow_compiler
 import main_guard
 
 
@@ -220,6 +221,7 @@ def check_process_runtime(manifest: dict, release: Path) -> dict | None:
 def check_candidate(release: Path) -> dict[str, object]:
     manifest_path = release / "rust-runtime.json"
     manifest = json.loads(manifest_path.read_text())
+    workflow_compiler.check_compiler(release, manifest.get("workflow_compiler"))
     binary = Path(manifest["binary"])
     if binary != (release / "herder-http").resolve():
         raise ValueError("rust candidate binary path mismatch")
