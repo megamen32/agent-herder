@@ -450,7 +450,7 @@ jobs:
               # `--lib` is an error for a crate that has only a binary.
               lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
               if [ "$c" = herder-http ]; then
-                (umask 077; cargo test --locked --manifest-path "$m" $lib --bins --test permission_respond_blackbox --test panel_chats)
+                (umask 077; cargo test --locked --manifest-path "$m" $lib --bins --test permission_respond_blackbox --test panel_chats --test telegram_mirror)
               elif [ "$c" = herder-rollout ]; then
                 cargo test --locked --manifest-path "$m"
               elif [ "$c" != herder ]; then
