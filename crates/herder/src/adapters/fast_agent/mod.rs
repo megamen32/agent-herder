@@ -5,6 +5,14 @@ use herder::{
 };
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
+
+/// A recorded FastAgent process was cut and its recovery could not launch.
+pub(crate) const RESTART_REQUEUE: &str =
+    "FastAgent turn interrupted; Herder could not relaunch its worker";
+/// Allows a hand-out spanning the rollout to settle an old runner's receipt.
+pub(crate) const LEGACY_RESTART_REQUEUE: &str =
+    "Interrupted before FastAgent confirmed a native session; task was not replayed";
+
 fn blocks(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(v))
 }

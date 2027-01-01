@@ -1,8 +1,8 @@
 //! FastAgent as a coding worker: the shared durable runner starts one `go` per turn.
 use crate::adapters::claude::worker::{
-    Driver, Outcome, TASK, ended, now, prompt, record_process, serve_driver, supervise, uuid,
+    ended, now, prompt, record_process, serve_driver, supervise, uuid, Driver, Outcome, TASK,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     env,
     fs::{self, File},
@@ -11,6 +11,9 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+#[path = "recovery.rs"]
+mod recovery;
 
 pub const HARNESS: &str = "fast-agent";
 
@@ -28,17 +31,7 @@ pub fn serve() -> io::Result<()> {
         home: "FAST_AGENT_HOME",
         default_model: "responses.gpt-6.3-astra?reasoning=low",
         punctuation: b"._-:?=&/+",
-        resume_error: |row| {
-            if !row["nativeId"].is_string() {
-                Some(
-                    "Interrupted before FastAgent confirmed a native session; task was not replayed",
-                )
-            } else if row["process"].is_null() {
-                Some("FastAgent process identity unavailable; cannot safely resume")
-            } else {
-                None
-            }
-        },
+        resume_error: recovery::resume_error,
         execute,
     };
     serve_driver(&driver, "", None)
@@ -199,10 +192,29 @@ fn execute(
         return Ok(Outcome::Stopped);
     }
     let home = PathBuf::from(env::var_os("FAST_AGENT_HOME").unwrap());
+    let resumed = row["resumed"] == true;
+    let old_capture = recovery::capture_path(dir, row);
+    if resumed && row["nativeId"].is_null() {
+        if let Some(id) = old_capture
+            .as_deref()
+            .and_then(|path| recovery::checkpoint(path, &home))
+        {
+            row["nativeId"] = json!(id);
+        }
+    }
+    let previous = row["nativeId"].as_str().map(str::to_owned);
+    let capture = if previous.is_none() {
+        // Keep native capture files private, and scoped to one generation.
+        Some(recovery::begin(dir)?)
+    } else {
+        None
+    };
+    row["fastAgentCapture"] = json!(capture
+        .as_ref()
+        .and_then(|c| c.path().file_name()?.to_str()));
     let cwd = row["info"]["cwd"].as_str().unwrap();
     let spec = row["info"]["model"].as_str().unwrap();
-    let previous = row["nativeId"].as_str();
-    let text = prompt(row, false);
+    let text = recovery::continuation(resumed, previous.is_some(), prompt(row, true));
     // Non-JSON prompt files are templates with role and resource delimiters.
     let prompt = tempfile::Builder::new().suffix(".json").tempfile_in(dir)?;
     serde_json::to_writer(
@@ -230,26 +242,45 @@ fn execute(
         .arg(&trajectory)
         .arg("--prompt-file")
         .arg(prompt.path());
-    if let Some(id) = previous {
+    if let Some(id) = previous.as_deref() {
         cmd.args(["--resume", id]);
     }
-    let mut child = cmd
+    if let Some(capture) = &capture {
+        cmd.arg("--atif2-output")
+            .arg(capture.path().join(recovery::OUTPUT));
+    }
+    let spawned = cmd
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
-        .spawn()?;
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(_) if resumed => {
+            recovery::discard(old_capture.as_deref());
+            return Ok(Outcome::Failed(super::fast_agent::RESTART_REQUEUE.into()));
+        }
+        Err(error) => return Err(error),
+    };
     record_process(dir, row, &mut child)?;
+    recovery::discard(old_capture.as_deref());
     let status = supervise(&mut child, &stop)?;
+    if !stop.exists() && ended(Outcome::Unknown, status) == Outcome::Cut {
+        if let Some(capture) = capture {
+            let _ = capture.keep();
+        }
+        let _ = fs::remove_file(trajectory);
+        return Ok(Outcome::Cut);
+    }
+    row["fastAgentCapture"] = Value::Null;
     stdout.rewind()?;
     let mut answer = String::new();
     stdout.read_to_string(&mut answer)?;
     let trace = load(&trajectory).unwrap_or_default();
     let _ = fs::remove_file(trajectory);
-    let native = native_id(&trace, previous).and_then(|id| {
-        let session = load(&home.join("sessions").join(&id).join("session.json")).ok()?;
-        (session["session_id"] == id).then_some((id, session))
-    });
+    let native = native_id(&trace, previous.as_deref())
+        .and_then(|id| recovery::snapshot(&home, &id).map(|session| (id, session)));
     let verified = native.is_some();
     if let Some((id, session)) = native {
         if let Some(mut record) = usage(&trace, &session, spec) {
@@ -266,9 +297,6 @@ fn execute(
     }
     if stop.exists() {
         return Ok(Outcome::Stopped);
-    }
-    if ended(Outcome::Unknown, status) == Outcome::Cut {
-        return Ok(Outcome::Cut);
     }
     if !status.success() || answer.trim().is_empty() {
         let start = stderr.metadata()?.len().saturating_sub(8192);

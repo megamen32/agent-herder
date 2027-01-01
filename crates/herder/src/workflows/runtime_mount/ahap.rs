@@ -80,7 +80,7 @@ impl WorkflowCompletionReader for AhapWorkflowReader {
             },
             TurnState::Failed => AskObservation {
                 terminal_turn: true,
-                outcome: Err("AHAP child turn failed or stopped".into()),
+                outcome: Err(terminal_diagnostic(self.harness(), &session).into()),
                 ..AskObservation::default()
             },
             TurnState::Completed => {
@@ -93,6 +93,14 @@ impl WorkflowCompletionReader for AhapWorkflowReader {
                 completed_observation(messages, &prompt, last_message)
             }
         }
+    }
+}
+
+fn terminal_diagnostic<'a>(harness: &str, session: &'a Value) -> &'a str {
+    use crate::adapters::fast_agent::{LEGACY_RESTART_REQUEUE, RESTART_REQUEUE};
+    match (harness, session["failure"].as_str()) {
+        ("fast-agent", Some(reason @ (RESTART_REQUEUE | LEGACY_RESTART_REQUEUE))) => reason,
+        _ => "AHAP child turn failed or stopped",
     }
 }
 
@@ -160,6 +168,18 @@ fn completed_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_known_restart_diagnostic_crosses_the_ahap_error_boundary() {
+        use crate::adapters::fast_agent::RESTART_REQUEUE;
+        for (harness, reason, expected) in [
+            ("fast-agent", RESTART_REQUEUE, RESTART_REQUEUE),
+            ("fake", RESTART_REQUEUE, "AHAP child turn failed or stopped"),
+            ("fast-agent", "opaque provider output", "AHAP child turn failed or stopped"),
+        ] {
+            assert_eq!(terminal_diagnostic(harness, &json!({"failure":reason})), expected);
+        }
+    }
 
     #[test]
     fn only_a_runner_with_exact_status_and_cancel_can_host() {

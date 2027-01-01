@@ -12,6 +12,8 @@ use std::cmp::Reverse;
 mod accounts;
 mod ladder;
 mod pace;
+mod restart;
+pub(super) use restart::restart_interruption;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
@@ -414,6 +416,10 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None, tries: None },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None, tries: None },
         (Ended::NotDone, None) => again("Not finished by the strongest models", None),
+        (Ended::Lost, _) if restart_interruption(answer) => Change {
+            due: Some(String::new()),
+            ..free("FastAgent was interrupted; the item is ready again without using a try. Check the existing branch or PR before starting.".into())
+        },
         (Ended::Lost, _) => again("The worker did not answer; look for its branch or PR first and go on from there", time(now_ms + LOST_PAUSE_MS)),
         (Ended::Broken, _) => again("Its draft PR does not pass; go on in that PR, repair what is red, and mark it ready when its narrow tests pass", Some(String::new())),
         // No place answered, so it says nothing about the item and is not counted.

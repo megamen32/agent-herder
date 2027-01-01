@@ -90,6 +90,9 @@ if msg in ('one','two'):
  assert '--resume' not in args
  sid='native-'+msg
  while not (home/'release').exists(): time.sleep(.01)
+elif msg.endswith('Original task:\nfirstcut'):
+ assert '--resume' not in args
+ sid='native-firstcut'
 else:
  sid=arg('--resume')
  assert sid==('native-two' if msg=='second' else 'native-one')
@@ -126,7 +129,7 @@ print('ok')
         (&a, "", "idle"),
         (&b, "", "idle"),
         (&b, "second", "idle"),
-        (&cut, "firstcut", "failed"),
+        (&cut, "firstcut", "idle"),
         (&a, "latercut", "idle"),
         (&a, "termcut", "idle"),
         (&a, long.as_str(), "idle"),
@@ -170,9 +173,6 @@ print('ok')
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(row["status"], status, "{row}");
-        if msg == "firstcut" {
-            assert!(row["failure"].as_str().unwrap().contains("native session"));
-        }
         if msg == "mismatch" {
             assert_ne!(rpc("sendMessage", send(id, msg))["admitted"], true);
         }
@@ -193,7 +193,7 @@ print('ok')
         1
     );
     let calls = fs::read_to_string(root.join("calls")).unwrap();
-    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 3)] {
+    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 4)] {
         assert_eq!(
             calls.lines().filter(|line| *line == prompt).count(),
             count,

@@ -182,6 +182,11 @@ if not started.exists():
                 'event':{'session':{'extensions':{'ai.fast-agent':{'producer':{'name':'fast-agent'}}}}}}) + '\n')
     else:
         snapshot('unrelated')
+    session_row = pathlib.Path(arg('--prompt-file')).parent / 'session'
+    deadline = time.monotonic() + 10
+    while (json.loads(session_row.read_text()).get('process') or {}).get('pid') != os.getpid():
+        if time.monotonic() >= deadline: sys.exit('missing Herder process receipt')
+        time.sleep(.02)
     tmp = started.with_suffix('.tmp')
     tmp.write_text(f'{os.getppid()} {os.getpid()}')
     tmp.rename(started)
@@ -209,7 +214,7 @@ print(json.dumps({'outcome':'done','result':'resumed fixture work','checked':'no
             "database":f.db,"gate":f.gate,"generation":"generation","owner":{
                 "kind":"fast-agent","principal":"owner","node":"local","instance":"fast-agent-local",
                 "executable":fs::canonicalize(env!("CARGO_BIN_EXE_herder_native_stdio")).unwrap(),
-                "code_home":f.root,"cwd":workspace,"restrict_cwd":false,
+                "code_home":f.root,"cwd":f.root,"restrict_cwd":false,
                 "ahap_env":{"FAST_AGENT_HOME":f.root,"FAST_AGENT_BIN":cli}
             }
         }).to_string()).unwrap();
@@ -261,6 +266,7 @@ print(json.dumps({'outcome':'done','result':'resumed fixture work','checked':'no
         assert!(!log.contains("without a result"), "{case}: {log}");
         if case == "missing" {
             assert_eq!(task["standing"], "free", "{task}");
+            assert!(task["note"].as_str().unwrap_or_default().contains("without using a try"), "{task}");
             assert!(task["due"].as_str().is_none_or(str::is_empty), "{task}");
             assert!(!f.root.join("resumed").exists());
         } else {
