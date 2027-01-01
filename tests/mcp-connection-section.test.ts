@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { classifySavedConnectionRead, readSavedConnection, revokeEffectText } from "../src/web-ui/settings/connections-section.js";
-import { connectionRead } from "../src/web-ui/settings/mcp-connection-section.js";
+import { connectionRead, readPublication } from "../src/web-ui/settings/mcp-connection-section.js";
 
 // edge.json is what herder-http answers on /api/mcp-connection (pinned by the Rust
 // test operator::connection_settings::tests::edge_fixture_matches_the_route).
@@ -12,6 +12,20 @@ describe("the MCP connection section", () => {
   it("treats the server's OAuth-at-the-edge answer as information, not a failure", () => {
     expect(edge.status).toBe(503);
     expect(connectionRead(false, edge.body)).toEqual({ kind: "edge" });
+  });
+  const publication = { url: "https://tls-one.t.became.bezrabotnyi.com/mcp", provider: "shared", phase: "retrying" };
+  it("shows a known address without claiming that it is registered", () => {
+    expect(connectionRead(false, { ...edge.body, publication })).toEqual({ kind: "edge", publication });
+    expect(readPublication({ ...publication, phase: "registered", extra: "not projected" }))
+      .toEqual({ ...publication, phase: "registered" });
+  });
+  it.each([
+    { phase: "unknown" }, { phase: "constructor" }, { provider: "ngrok" },
+    { url: "http://one.example.net/mcp" }, { url: "https://one.example.net/mcp?token=private" },
+    { url: "https://user:token@one.example.net/mcp" }, { url: "https://one.example.net/cabinet" },
+  ])("does not display invalid publication data %j", (change) => {
+    const body = { ...edge.body, publication: { ...publication, ...change } };
+    expect(connectionRead(false, body)).toEqual({ kind: "edge" });
   });
   it("keeps a connection and names known and unknown errors", () => {
     const connection = { url: "https://x/mcp", tokens: [] };

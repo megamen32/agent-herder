@@ -14,9 +14,36 @@ const errorText = (code: unknown) => ({
   token_not_found: "Токен не найден. Обновите список.",
 } as Record<string, string>)[String(code)] || "Не удалось выполнить запрос к BezHarness. Повторите чтение позже.";
 
+const publicationLabels = {
+  configuration_error: "Не удалось запустить BezHook: проверьте настройки адреса и локального TLS.",
+  starting: "BezHook проверяет регистрацию и сквозной TLS.",
+  registered: "BezHook подтвердил сквозной TLS. Доверие к сертификату и вход MCP проверяются отдельно.",
+  retrying: "Регистрация не подтверждена. BezHook повторит попытку с тем же адресом.",
+  stopped: "Публикация остановлена.",
+} as const;
+type Publication = {
+  url: string;
+  provider: "shared" | "own_frp";
+  phase: keyof typeof publicationLabels;
+};
+
+export function readPublication(value: unknown): Publication | undefined {
+  const record = value as Partial<Publication> | undefined;
+  if (!record || typeof record.url !== "string"
+    || (record.provider !== "shared" && record.provider !== "own_frp")
+    || typeof record.phase !== "string" || !Object.hasOwn(publicationLabels, record.phase)) return;
+  try {
+    const url = new URL(record.url);
+    if (url.protocol === "https:" && url.pathname === "/mcp"
+      && url.href === record.url && !url.search && !url.hash && !url.username && !url.password) {
+      return { url: record.url, provider: record.provider, phase: record.phase };
+    }
+  } catch { /* an invalid response is not a publication receipt */ }
+}
+
 export type ConnectionRead =
   | { kind: "connection"; connection: Connection }
-  | { kind: "edge" }
+  | { kind: "edge"; publication?: Publication }
   | { kind: "error"; message: string };
 
 /** What a read of the endpoint means. OAuth handled by the edge proxy is the
@@ -24,7 +51,10 @@ export type ConnectionRead =
 export function connectionRead(ok: boolean, body: unknown): ConnectionRead {
   if (ok) return { kind: "connection", connection: body as Connection };
   const code = (body as { error?: unknown } | null)?.error;
-  if (code === "mcp_oauth_managed_at_edge") return { kind: "edge" };
+  if (code === "mcp_oauth_managed_at_edge") {
+    const publication = readPublication((body as { publication?: unknown }).publication);
+    return publication ? { kind: "edge", publication } : { kind: "edge" };
+  }
   return { kind: "error", message: errorText(code) };
 }
 
@@ -38,6 +68,7 @@ export function McpConnectionSection(): React.ReactElement {
   const [notice, setNotice] = React.useState("");
   const [unknownIssue, setUnknownIssue] = React.useState(false);
   const [edge, setEdge] = React.useState(false);
+  const [publication, setPublication] = React.useState<Publication>();
   const pending = React.useRef(false);
 
   const read = React.useCallback(async (signal?: AbortSignal) => {
@@ -46,7 +77,8 @@ export function McpConnectionSection(): React.ReactElement {
     const outcome = connectionRead(response.ok, body);
     if (outcome.kind === "error") throw new Error(outcome.message);
     setEdge(outcome.kind === "edge");
-    if (outcome.kind === "connection") setConnection(outcome.connection);
+    setConnection(outcome.kind === "connection" ? outcome.connection : undefined);
+    setPublication(outcome.kind === "edge" ? outcome.publication : undefined);
   }, []);
   React.useEffect(() => {
     const controller = new AbortController();
@@ -98,13 +130,26 @@ export function McpConnectionSection(): React.ReactElement {
   };
   const config = issued && connection ? JSON.stringify({ mcpServers: { "agent-herder": { url: connection.url, headers: { Authorization: `Bearer ${issued.token}` } } } }, null, 2) : "";
 
-  const address = edge ? `${window.location.origin}/mcp` : connection?.url;
+  const address = publication?.url ?? (edge ? `${window.location.origin}/mcp` : connection?.url);
+  const canCopyAddress = !publication || publication.phase === "registered";
   return <section className="card" aria-label="Подключение MCP">
-    <p>Вставьте адрес в настройки MCP вашего агента. {edge ? 'Агент откроет страницу входа владельца.' : 'Токен даёт права владельца на просмотр чатов и управление ими.'}</p>
+    <p>{canCopyAddress ? "Вставьте адрес в настройки MCP вашего клиента." : "Дождитесь подтверждения адреса, прежде чем добавлять его в клиент."} {edge ? 'Для подключения по OAuth нужен вход владельца.' : 'Токен даёт права владельца на просмотр чатов и управление ими.'}</p>
     {address && <div className="row-top">
       <label className="field"><span>Адрес MCP</span><input aria-label="Адрес MCP" readOnly value={address} /></label>
-      <button className="btn" type="button" onClick={() => void copy(address, "Адрес MCP скопирован.")}>Скопировать адрес</button>
+      <button className="btn" type="button" disabled={!canCopyAddress} onClick={() => void copy(address, "Адрес MCP скопирован.")}>Скопировать адрес</button>
     </div>}
+    {publication && <>
+      <p role="status">{publication.provider === "shared" ? "Наше реле" : "Свой FRP"}: {publicationLabels[publication.phase]}</p>
+      <button type="button" className="herder-settings-button" onClick={() => {
+        setError("");
+        void read().catch((reason: Error) => setError(reason.message));
+      }}>Обновить статус адреса</button>
+    </>}
+    {edge && <details>
+      <summary>Кто может читать MCP-трафик?</summary>
+      <p>При сквозном TLS через наше реле или свой FRP трафик расшифровывается только на вашем узле. Реле видит имя узла и сетевые метаданные.</p>
+      <p>Cloudflare Tunnel и ngrok в обычной настройке завершают HTTPS у себя и могут читать MCP-запросы, ответы и токены.</p>
+    </details>}
     {connection && <>
       {connection.enabled === false && <p role="status">HTTP MCP на этом узле не включён. Выдача токенов недоступна.</p>}
       <details><summary>Подробности</summary>
