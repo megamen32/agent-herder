@@ -84,6 +84,12 @@ impl WorkflowApplication {
             Some(deleted) => format!("{name}:lifetime:{deleted}:revision:{definition_revision}:default:{args}"),
             None => format!("{name}:revision:{definition_revision}:default:{args}"),
         };
+        // The pre-revision key is a compatibility lookup, not a new
+        // admission. Its persisted receipt must prove this exact revision.
+        let previous_default_key = |args: &str| match lifetime {
+            Some(deleted) => format!("{name}:lifetime:{deleted}:default:{args}"),
+            None => format!("{name}:default:{args}"),
+        };
         let derived_key = cron.map_or_else(
             || default_key(&args_key),
             |occurrence| occurrence.request_key(&name),
@@ -106,7 +112,10 @@ impl WorkflowApplication {
             let legacy_raw_key = format!("{name}:{args_key}");
             let normalized_key = default_key(&normalized_digest);
             let legacy_normalized_key = format!("{name}:{normalized_digest}");
-            let known = [&request_key, &legacy_raw_key, &normalized_key, &legacy_normalized_key];
+            let previous_raw_key = previous_default_key(&args_key);
+            let previous_normalized_key = previous_default_key(&normalized_digest);
+            let known = [&request_key, &legacy_raw_key, &normalized_key, &legacy_normalized_key,
+                &previous_raw_key, &previous_normalized_key];
             let jobs = self.jobs.list_keyed(|key| known.iter().any(|known| *known == key))
                 .map_err(|_| "workflow_store_unavailable")?;
             let current_lifetime = |job: &&JobRecord| lifetime.is_none_or(|deleted| {
@@ -124,13 +133,17 @@ impl WorkflowApplication {
             let legacy_manual = current_jobs.clone().filter(|job| {
                 job.kind == "workflow" && !job.metadata.as_ref().is_some_and(|metadata| {
                     metadata["cron_automation_revision"].is_u64()
-                })
+                }) && job.metadata.as_ref().and_then(|metadata| metadata["definition_revision"].as_u64())
+                    .unwrap_or(0) == definition_revision
             });
-            if let Some(job) = legacy_manual.clone().find(|job| job.request_key == legacy_raw_key) {
+            if let Some(job) = legacy_manual.clone().find(|job| job.request_key == previous_raw_key)
+                .or_else(|| legacy_manual.clone().find(|job| job.request_key == legacy_raw_key))
+            {
                 return Ok(job.clone());
             }
             if cpu_limit.is_none() && leader.is_none() {
                 if let Some(job) = current_jobs.clone().find(|job| job.kind == "workflow" && job.request_key == normalized_key)
+                    .or_else(|| legacy_manual.clone().find(|job| job.request_key == previous_normalized_key))
                     .or_else(|| legacy_manual.clone().find(|job| job.request_key == legacy_normalized_key))
                 {
                     return Ok(job.clone());
@@ -192,7 +205,10 @@ impl WorkflowApplication {
         if !created {
             if manual_key.is_some() && job.metadata.as_ref().is_none_or(|existing| {
                 let requested = existing.get("requested_cpu_limit_ms").unwrap_or(&existing["cpu_limit_ms"]);
-                existing["args"] != metadata["args"] || requested != &metadata["requested_cpu_limit_ms"] || existing["leader"] != metadata["leader"]
+                existing["args"] != metadata["args"] || requested != &metadata["requested_cpu_limit_ms"]
+                    || existing["leader"] != metadata["leader"]
+                    || existing["definition_revision"].as_u64().unwrap_or(0) != definition_revision
+                    || existing["definition_lifetime"].as_u64() != lifetime
             }) {
                 return Err("workflow_request_key_conflict");
             }

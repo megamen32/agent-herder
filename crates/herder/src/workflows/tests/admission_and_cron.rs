@@ -483,25 +483,64 @@ async fn cron_due_is_not_lost_before_run_admission() {
     assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
 }
 
-#[test]
-fn manual_run_after_save_uses_new_definition_revision() {
+#[tokio::test]
+async fn manual_run_after_save_uses_new_definition_revision() {
     let directory = tempfile::tempdir().unwrap();
     let app = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
     let first_source = "export default async function main() { return 'first'; }";
-    app.workflows.save_source("sample", first_source, Some(0)).unwrap();
-    let first = app
-        .admit_workflow_run("sample".into(), first_source.into(), json!({"value": 1}), None, None, None)
-        .unwrap();
-    let revision = app.workflows.get("sample").unwrap().unwrap().revision;
+    let saved = app.workflows.save_source("sample", first_source, Some(0)).unwrap();
+    let args = json!({"value": 1});
+    let first = app.start_selected_workflow(saved.clone(), args.clone(), None, None).unwrap();
+    assert_eq!(terminal_with_ticks(&app, &first.id).await.result, Some(json!("first")));
+
     let second_source = "export default async function main() { return 'second'; }";
-    app.workflows.save_source("sample", second_source, Some(revision)).unwrap();
-    let second = app
-        .admit_workflow_run("sample".into(), second_source.into(), json!({"value": 1}), None, None, None)
-        .unwrap();
+    let edited = app.workflows.save_source("sample", second_source, Some(saved.revision)).unwrap();
+    let second = app.start_selected_workflow(edited.clone(), args.clone(), None, None).unwrap();
     assert_ne!(first.id, second.id);
     assert_ne!(first.request_key, second.request_key);
+    assert_eq!(terminal_with_ticks(&app, &second.id).await.result, Some(json!("second")));
+    let retry = app.start_selected_workflow(edited, args, None, None).unwrap();
+    assert_eq!(retry.id, second.id);
     assert_ne!(
         first.metadata.as_ref().unwrap()["definition_revision"],
         second.metadata.as_ref().unwrap()["definition_revision"]
     );
+}
+
+// The previous default key format is persisted by older binaries. A run of
+// the same saved definition is still the same invocation; a save is not.
+#[tokio::test]
+async fn legacy_default_run_is_reused_only_for_exact_saved_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+    let source = "export default async function main() { return 'first'; }";
+    let args = json!({"value": 1});
+    let saved = app.workflows.save_source("sample", source, Some(0)).unwrap();
+    let key = format!("sample:default:{}", digest(args.to_string().as_bytes()));
+    let old = app.jobs.admit("workflow", key, None, Some(json!({
+        "workflow": "sample", "definition_revision": saved.revision
+    })), |_| false).unwrap().0;
+    let same = app.start_selected_workflow(saved.clone(), args.clone(), None, None).unwrap();
+    assert_eq!(same.id, old.id);
+
+    let next = app.workflows.save_source("sample",
+        "export default async function main() { return 'second'; }",
+        Some(saved.revision)).unwrap();
+    let fresh = app.start_selected_workflow(next.clone(), args.clone(), None, None).unwrap();
+    assert_ne!(fresh.id, old.id);
+    assert_eq!(fresh.metadata.as_ref().unwrap()["definition_revision"], next.revision);
+    assert_eq!(app.start_selected_workflow(next, args, None, None).unwrap().id, fresh.id);
+}
+
+#[tokio::test]
+async fn explicit_request_key_does_not_replay_an_older_saved_definition() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+    let saved = app.workflows.save_source("sample", "export default async function main() { return 1; }", Some(0)).unwrap();
+    let first = app.start_selected_workflow(saved.clone(), Value::Null, None, Some("request-1".into())).unwrap();
+    assert_eq!(app.start_selected_workflow(saved.clone(), Value::Null, None, Some("request-1".into())).unwrap().id, first.id);
+    let next = app.workflows.save_source("sample", "export default async function main() { return 2; }", Some(saved.revision)).unwrap();
+    assert_eq!(app.start_selected_workflow(next.clone(), Value::Null, None, Some("request-1".into())).unwrap_err(), "workflow_request_key_conflict");
+    let run = app.start_selected_workflow(next, Value::Null, None, Some("request-2".into())).unwrap();
+    assert_ne!(run.id, first.id);
 }
