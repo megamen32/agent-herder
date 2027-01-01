@@ -72,10 +72,15 @@ impl WorkflowApplication {
         let remote_instance = args["instance"]
             .as_str()
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref);
-        let local = remote_instance.is_none().then(|| host.reader.harness());
-        let (harness, bound) = workflow_target(
-            local.map(|id| (id, manifest::caps(id))), args["harness"].as_str());
-        let is_codex = native_dispatch(harness, remote_instance.is_some());
+        let local = remote_instance.is_none().then(|| {
+            (host.reader.harness(), host.reader.model_at_create())
+        });
+        let (harness, bound) = workflow_target(local, args["harness"].as_str());
+        let is_codex = if remote_instance.is_some() {
+            native_dispatch(harness, true)
+        } else {
+            host.reader.local_native_workflow_turns(harness)
+        };
         if mutating && (!is_codex || remote_instance.is_some() || schema.is_some()) {
             fail("mutating ask requires a local Codex worker without schema corrections");
             return;

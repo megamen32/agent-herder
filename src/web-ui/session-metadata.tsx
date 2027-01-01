@@ -1,5 +1,6 @@
 import React from "react";
 import page from "../../crates/herder/src/mcp/transport/progress.html?raw";
+import activityPart from "../../crates/herder/src/mcp/transport/progress-activity.html?raw";
 import waitsPart from "../../crates/herder/src/mcp/transport/waits.html?raw";
 import "./app-crash.css";
 import "./unfinished-work.css";
@@ -597,7 +598,7 @@ export function ProgressScreen(): React.ReactElement {
     repaint.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     window.addEventListener("message", hear);
     // Только теперь: доска здоровается сразу, и без слушателя её приветствие пропало бы.
-    if (frame.current) frame.current.srcdoc = page + waitsPart;
+    if (frame.current) frame.current.srcdoc = page + activityPart + waitsPart;
     return () => { window.removeEventListener("message", hear); repaint.disconnect(); };
   }, []);
   return <div className="progress-page">
