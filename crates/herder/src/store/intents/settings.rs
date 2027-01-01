@@ -83,6 +83,8 @@ impl Writer {
             SettingAdmission::Stored
         };
         tx.commit()?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = add_companion;
         #[cfg(target_os = "linux")]
         if (matches!(result, SettingAdmission::Stored) || add_companion)
             && let Some(topic) = Topic::for_setting(scope)
