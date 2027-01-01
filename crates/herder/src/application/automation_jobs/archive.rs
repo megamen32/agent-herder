@@ -132,6 +132,21 @@ struct Place {
     request_key: String,
     created_at_ms: u64,
     updated_at_ms: u64,
+    state: Option<String>,
+    workflow: Option<String>,
+}
+
+/// What a listing filters by. Read apart from [`Identity`], so that a record of
+/// an odd shape stays in the index and is judged when it is read.
+#[derive(serde::Deserialize)]
+struct Filing {
+    state: Option<String>,
+    metadata: Option<Named>,
+}
+
+#[derive(serde::Deserialize)]
+struct Named {
+    workflow: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -142,6 +157,23 @@ struct Identity {
     created_at_ms: u64,
     #[serde(default)]
     updated_at_ms: u64,
+}
+
+/// What a listing asks for that the index can answer without reading a run.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Listed<'a> {
+    pub(crate) workflow: Option<&'a str>,
+    pub(crate) state: Option<&'a str>,
+}
+
+impl Listed<'_> {
+    /// Whether a run filed like this can be one of the listing. What the index
+    /// does not know never rules a run out.
+    pub(super) fn may(self, state: Option<&str>, workflow: Option<&str>, request_key: &str) -> bool {
+        let filed = workflow.or_else(|| request_key.split_once(':').map(|(saved, _)| saved));
+        self.state.zip(state).is_none_or(|(wanted, state)| wanted == state)
+            && self.workflow.is_none_or(|wanted| filed == Some(wanted))
+    }
 }
 
 /// Which time makes a job the newest.
@@ -166,10 +198,10 @@ fn newest_places(
     at: &HashMap<String, Place>,
     by: Newest,
     live: &HashSet<&str>,
-    time_matches: impl Fn(u64, u64) -> bool,
+    matches: impl Fn(&Place) -> bool,
 ) -> Vec<Place> {
     let mut places: Vec<_> = at.iter().filter(|(id, place)| {
-        !live.contains(id.as_str()) && time_matches(place.created_at_ms, place.updated_at_ms)
+        !live.contains(id.as_str()) && matches(place)
     }).map(|(_, place)| place.clone()).collect();
     places.sort_by_key(|place| std::cmp::Reverse((by.of(place.created_at_ms, place.updated_at_ms), place.offset)));
     places
@@ -204,7 +236,9 @@ impl Index {
             let at = &mut self.at;
             self.end = lines(file.try_clone()?, self.end, |offset, line| {
                 if let Ok(Identity { id, request_key, created_at_ms, updated_at_ms }) = serde_json::from_slice(line) {
-                    at.insert(id, Place { offset, length: line.len(), request_key, created_at_ms, updated_at_ms });
+                    let (state, workflow) = serde_json::from_slice::<Filing>(line)
+                        .map_or((None, None), |filing| (filing.state, filing.metadata.and_then(|named| named.workflow)));
+                    at.insert(id, Place { offset, length: line.len(), request_key, created_at_ms, updated_at_ms, state, workflow });
                 }
             })?;
         }
@@ -237,9 +271,14 @@ impl Index {
         by: Newest,
         live: &HashSet<&str>,
         time_matches: impl Fn(u64, u64) -> bool,
+        listed: Listed<'_>,
     ) -> io::Result<Option<Places>> {
         let Some(file) = self.refresh(store)? else { return Ok(None) };
-        Ok(Some(Places { file, places: newest_places(&self.at, by, live, time_matches) }))
+        let places = newest_places(&self.at, by, live, |place| {
+            time_matches(place.created_at_ms, place.updated_at_ms)
+                && listed.may(place.state.as_deref(), place.workflow.as_deref(), &place.request_key)
+        });
+        Ok(Some(Places { file, places }))
     }
 }
 
@@ -271,6 +310,23 @@ mod tests {
             id: id.into(), kind: "workflow".into(), request_key: id.into(), state,
             created_at_ms: 0, updated_at_ms, owner_session_id: None, progress: 0,
             status_message: None, result: None, metadata: None, error: None,
+        }
+    }
+
+    #[test]
+    fn table_a_listing_rules_out_only_what_is_surely_filed_elsewhere() {
+        for (wanted, state, workflow, key, expected) in [
+            ((None, None), Some("failed"), None, "a:1", true),
+            ((None, Some("failed")), Some("failed"), None, "a:1", true),
+            ((None, Some("failed")), Some("completed"), None, "a:1", false),
+            ((None, Some("failed")), None, None, "a:1", true),
+            ((Some("a"), None), None, Some("a"), "b:1", true),
+            ((Some("a"), None), None, Some("b"), "a:1", false),
+            ((Some("a"), None), None, None, "a:1", true),
+            ((Some("a"), None), None, None, "a", false),
+        ] {
+            let listed = Listed { workflow: wanted.0, state: wanted.1 };
+            assert_eq!(listed.may(state, workflow, key), expected, "{wanted:?} {state:?} {workflow:?} {key}");
         }
     }
 
@@ -314,7 +370,7 @@ mod tests {
         let at: HashMap<_, _> = [("a", 0, 3, 5), ("b", 10, 1, 9), ("c", 20, 3, 5), ("d", 30, 2, 7)]
             .into_iter()
             .map(|(id, offset, created_at_ms, updated_at_ms)| {
-                (id.to_owned(), Place { offset, length: 1, request_key: id.into(), created_at_ms, updated_at_ms })
+                (id.to_owned(), Place { offset, length: 1, request_key: id.into(), created_at_ms, updated_at_ms, state: None, workflow: None })
             })
             .collect();
         for (by, live, expected) in [
@@ -323,11 +379,11 @@ mod tests {
             (Newest::Created, vec!["c", "x"], vec![0, 30, 10]),
             (Newest::Updated, vec!["a", "b", "c", "d"], vec![]),
         ] {
-            let places = newest_places(&at, by, &live.iter().copied().collect(), |_, _| true);
+            let places = newest_places(&at, by, &live.iter().copied().collect(), |_| true);
             assert_eq!(places.iter().map(|place| place.offset).collect::<Vec<_>>(), expected, "{by:?} {live:?}");
         }
-        let filtered = newest_places(&at, Newest::Updated, &HashSet::new(), |created, updated| {
-            created >= 2 && updated <= 7
+        let filtered = newest_places(&at, Newest::Updated, &HashSet::new(), |place| {
+            place.created_at_ms >= 2 && place.updated_at_ms <= 7
         });
         assert_eq!(filtered.iter().map(|place| place.offset).collect::<Vec<_>>(), [30, 20, 0]);
     }

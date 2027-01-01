@@ -380,7 +380,18 @@ def drop_one(row, keep, want, said):
     if any(now[key] != row[key] for key in ("head", "branch", "gone", "locked")) or time.time() - moved(now) < want["quietH"] * 3600:
         return dict(done=False, why="somebody works in it again")
     if not row["gone"]:
-        if run(["find", path, "-xdev", "!", "-user", str(os.getuid()), "-print", "-quit"], must=False):
+        try:
+            ownership = subprocess.run(
+                ["find", path, "-xdev", "!", "-user", str(os.getuid()), "-print", "-quit"],
+                env=BASE, capture_output=True, text=True, errors="surrogateescape", timeout=300,
+            )
+        except FileNotFoundError:
+            return dict(done=False, why="ownership check failed: find is missing")
+        except subprocess.TimeoutExpired:
+            return dict(done=False, why="ownership check failed: find timed out")
+        if ownership.returncode != 0:
+            return dict(done=False, why="ownership check failed: find exited %d" % ownership.returncode)
+        if ownership.stdout:
             return dict(done=False, why="files of another user")
         if user_of(path, said):
             return dict(done=False, why="in use")

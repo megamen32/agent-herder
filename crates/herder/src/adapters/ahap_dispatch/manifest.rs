@@ -72,6 +72,12 @@ fn local_port_contracts() {
     assert!(!local_project_model_restrictions(DEFAULT));
     assert!(!local_project_model_restrictions("external"));
     assert_eq!(callback_owner("openchamber"), "opencode");
+    assert_eq!(
+        local_extensions("chatgpt")["extensions"]["mcp"]["actions"],
+        json!(["list", "add", "remove", "enable"])
+    );
+    assert_eq!(local_extensions("chatgpt")["extensions"]["mcp"]["enableByDisplayName"], true);
+    assert!(local_extensions("opencode")["extensions"]["mcp"]["enableByDisplayName"].is_null());
     assert_eq!(callback_owner("other"), "other");
     for id in ["chatgpt", "opencode", "codex", "claude"] {
         let profile = super::Profile::new(id, &["init"]).unwrap();

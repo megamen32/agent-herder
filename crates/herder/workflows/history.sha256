@@ -1,6 +1,7 @@
 # 00605b7e… is the text of #1661 as it was saved on server-100 by hand, with one comment line on top.
 # A changed workflow file needs its new line here: sha256sum < crates/herder/workflows/NAME.ts
 # sha256 of every Git version of each crates/herder/workflows/*.ts file; the startup sync of saved copies trusts these texts.
+17b4acbe1e18fc228df7d1ccd8b17363fa0a5f09975befaced280af32ed8652a skill-review
 6b9e019551c9071639df27650ba89534e63b62efa9ff5bda7f3d0a8b5b76de39 bezbrowser-inbox
 0c8c6ce463d736cd3659974ca36b5bfa56d1620617a150eea584ec60a6d754fa bezbrowser-chat
 1182a5b70645f2ab2099b8b35c22125475bec444fb57054092ba07cbef7ea076 bezbrowser-chat
@@ -135,6 +136,7 @@ e9ea3363a0ec4142d79b7998d073e705822be39adb899e00f00d6e41a1890be9 np-repair
 bb9df25effbed224222e8bad4559f87ff710fc307c8aa05be0c9c4752ae2ca13 hand-out
 3163176359f454bfe466ba23c8674511827c0d8cb6253c081a35bef68ade6070 focus-group
 9fd733a90f7c9cb071227667b169269ae6ff96bfbe327048cf123ee026f7e528 hand-out
+331b799ff6fdfb5f0a3c3c646f5663a8d25ac3eab3ca9896a2c9684ce2b7b5b6 worktree-sweep
 8a0621f3724c6b6f4561b5f53160e45d18b918c49c8b4c7b5028b6913e95c1c6 bezbrowser-chat
 2783a3be91865ad9a8801cfe531fb83c6b090c423c40ce3942655db78b3fde7b ci-repair
 b6d3769d272c4cfb26cf640a7c22515bacaba38335244fe405d3f088c1a83251 daily-check
@@ -150,3 +152,4 @@ a5afb53e41c2c49cbecbb993539bdcdcb59c441b61e2533b1f1e2519b0fa5ae4 focus-group
 14c898073e7abc30b4bbeb2a4ff680cee2aafaa937c5ec544413520965c5cd37 hand-out
 52a4f950c313db8449da4197e8ef7cbb2f17092d38fde6858f2593b4cb89b783 unfinished-review
 868edf095d881d6791eb07250e79ff0f51c79d1eb9c91bc932c45384d3dc9ff3 hand-out
+5149dc371dfd5fdfa03c801574a7bc703f7ae9ca9493f5dba97a59ca53f65b28 worktree-sweep

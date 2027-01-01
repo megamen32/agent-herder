@@ -97,7 +97,7 @@ impl Provider {
         match self {
             Self::ChatGpt => json!({"singleTurn":true,"idleSessionCosts":true,"oneContinueInARow":true,
                 "sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
-                "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove"]}}}),
+                "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove","enable"],"enableByDisplayName":true}}}),
             Self::Zai => json!({"preclickDiagnostics":true}),
             Self::DeepSeek => json!({}),
         }
