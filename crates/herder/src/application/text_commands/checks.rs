@@ -129,7 +129,8 @@ fn first_line(text: &str) -> &str {
 /// Pure: what one read means for the wait. `reading` is `None` when the deadline ended the wait before a read. A failed
 /// read counts; `UNREADABLE_READS` in a row end the wait with the error, so a herder that cannot read never holds a chat
 /// for the whole limit nor tells it the checks did not finish. An empty rollup is not proof: GitHub may still be
-/// scheduling the first checks on a push.
+/// scheduling the first checks on a push. Skipped-only runs (e.g. on repository branches in integration mode) are
+/// also not proof; a batch will publish a real commit status.
 pub fn decide(wait: &mut Wait, now_s: u64, reading: Option<Result<&Value, &str>>) -> Decision {
     if let Some(Err(error)) = reading {
         if error.contains("Could not resolve to a PullRequest") || error.contains("Could not resolve to a Repository") {
@@ -150,13 +151,18 @@ pub fn decide(wait: &mut Wait, now_s: u64, reading: Option<Result<&Value, &str>>
         return Decision::Waiting;
     };
     let mut failed = Vec::new();
+    let mut passed = false;
     for check in checks {
         if check["status"].as_str().is_some_and(|s| s != "COMPLETED") {
             return Decision::Waiting;
         }
         let conclusion = match check_result(check) {
             None | Some("" | "PENDING" | "EXPECTED") => return Decision::Waiting,
-            Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => continue,
+            Some("SUCCESS") => {
+                passed = true;
+                continue;
+            }
+            Some("NEUTRAL" | "SKIPPED") => continue,
             Some(conclusion) => conclusion,
         };
         let field = |a: &str, b: &str| {
@@ -172,10 +178,12 @@ pub fn decide(wait: &mut Wait, now_s: u64, reading: Option<Result<&Value, &str>>
                 .map_or_else(|| format!("{}/checks", wait.url), str::to_owned),
         });
     }
-    if failed.is_empty() {
+    if !failed.is_empty() {
+        Decision::Red(failed)
+    } else if passed {
         Decision::Green
     } else {
-        Decision::Red(failed)
+        Decision::Waiting
     }
 }
 
@@ -341,7 +349,8 @@ mod tests {
             ("queued", 1, Some(Ok(rollup(vec![red.clone(), pending]))), Decision::Waiting, None),
             ("empty", 1, Some(Ok(rollup(vec![]))), Decision::Waiting, None),
             ("green with skipped", 1, Some(Ok(rollup(vec![green.clone(), skipped.clone()]))), Decision::Green, Some("all green".into())),
-            ("all skipped", 1, Some(Ok(rollup(vec![skipped]))), Decision::Green, Some("all green".into())),
+            ("all skipped", 1, Some(Ok(rollup(vec![skipped.clone()]))), Decision::Waiting, None),
+            ("batch status", 1, Some(Ok(rollup(vec![skipped, json!({"context":"integration / batch","state":"SUCCESS"})]))), Decision::Green, Some("all green".into())),
             ("three red", 1, Some(Ok(rollup(vec![green, red, cancelled, legacy]))), Decision::Red(vec![
                 Failed { name: "smoke".into(), conclusion: "FAILURE".into(), url: "https://check".into() },
                 Failed { name: "unit".into(), conclusion: "CANCELLED".into(), url: "https://cancelled".into() },
