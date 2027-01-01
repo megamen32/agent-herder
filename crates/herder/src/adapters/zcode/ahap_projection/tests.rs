@@ -3,9 +3,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[test]
 fn zcode_launcher_caps_match_its_initialize_handshake() {
-    let caps =
-        crate::domain::harness_caps::HarnessCaps::from_init(&profile(false, &[]).initialize_result())
-            .unwrap();
+    let caps = crate::domain::harness_caps::HarnessCaps::from_init(
+        &profile(false, &[]).initialize_result(),
+    )
+    .unwrap();
     assert!(
         caps.stop_fence
             && caps.stop_check_idle
@@ -123,6 +124,40 @@ fn persisted_activity_and_lifecycle() {
     for raw in ["aborted", "cancelled", "canceled", "stopped"] {
         assert_eq!(status(raw, 1, 0, None, 999999, 1000000, 300000), Idle);
     }
+}
+
+#[test]
+fn terminal_or_explicit_state_skips_last_message_read_without_changing_status() {
+    for raw in [
+        "completed",
+        "ABORTED",
+        "cancelled",
+        "canceled",
+        "stopped",
+        "ERROR",
+        "waiting",
+        "NEEDS_INPUT",
+    ] {
+        let skipped = tail_for_status(raw, || panic!("unused tail must not be read"));
+        assert_eq!(skipped, 0);
+        for mark in [None, Some((Running, 999_999)), Some((Idle, 999_999))] {
+            for native in [0, 999_999] {
+                assert_eq!(
+                    status(raw, 999_990, native, mark, skipped, 1_000_000, 300_000),
+                    status(raw, 999_990, native, mark, 999_999, 1_000_000, 300_000),
+                );
+            }
+        }
+    }
+    let count = std::cell::Cell::new(0);
+    for raw in ["running", "unknown", ""] {
+        let tail = tail_for_status(raw, || {
+            count.set(count.get() + 1);
+            999_999
+        });
+        assert_eq!(status(raw, 1, 0, None, tail, 1_000_000, 300_000), Running);
+    }
+    assert_eq!(count.get(), 3);
 }
 
 #[test]
@@ -440,4 +475,151 @@ fn list_cwd_filter_normalizes_after_observing_persisted_rows() {
     assert_eq!(replies[2]["result"].as_array().map(Vec::len), Some(1));
     assert_eq!(replies[2]["result"][0]["id"], "task");
     assert_eq!(replies[2]["result"][0]["model"], "m1");
+}
+
+#[test]
+fn list_reuses_unchanged_task_stamp_until_a_zcode_event() {
+    let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("zcode-cached-list-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("db.sqlite");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "create table tasks(task_id,workspace_path,title,task_status,model,created_at,updated_at,deleted,archived);
+             insert into tasks values('task','/repo','T','completed',null,1,2,0,0);
+             create table session(id,directory,time_updated);
+             insert into session values('task','/repo',3);
+             create table turn_usage(session_id,turn_id,started_at,completed_at,status);
+             create table session_input(session_id,time_created);
+             create table message(session_id,data,sequence,time_updated);",
+        )
+        .unwrap();
+    let observer = Observer {
+        instance: ZcodeInstance::new(reference, dir.path().into()).unwrap(),
+        tasks: path.clone(),
+        native: path.clone(),
+        window_ms: 300000,
+        cold_queue: None,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let list = |observer: &Observer| {
+        let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"zcode","ahapVersion":"0.1"}}
+{"jsonrpc":"2.0","id":2,"method":"init","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"listSessions","params":{"options":{"cwd":"/repo"}}}
+"#;
+        let mut out = vec![];
+        stdio::serve(
+            &Profile::new("zcode", METHODS).unwrap(),
+            &input[..],
+            &mut out,
+            |call| rt.block_on(observer.invoke(call, &|_| None)),
+        )
+        .unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        replies[2].clone()
+    };
+    let first = list(&observer);
+    assert_eq!(first["result"][0]["id"], "task", "{first}");
+    let metadata = std::fs::metadata(&path).unwrap();
+    let before = crate::file_stamp::stamp(&metadata);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("update tasks set title='U' where task_id='task';")
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    assert_eq!(
+        crate::file_stamp::stamp(&std::fs::metadata(&path).unwrap()),
+        before
+    );
+    let cached = list(&observer);
+    assert_eq!(cached["result"][0]["title"], "T", "{cached}");
+    let event = serde_json::from_value(json!({
+        "kind":"session.updated", "harness":"zcode", "sessionId":"task"
+    }))
+    .unwrap();
+    note_event(&observer.tasks, &observer.native, &event);
+    let refreshed = list(&observer);
+    assert_eq!(refreshed["result"][0]["title"], "U", "{refreshed}");
+}
+
+#[test]
+fn task_selection_and_session_projection_use_only_observed_facts() {
+    let first = TaskFact {
+        id: "a".into(),
+        workspace_path: "/index/".into(),
+        title: "first".into(),
+        status: "completed".into(),
+        updated_at: 20,
+        model: None,
+    };
+    let mut duplicate = first.clone();
+    duplicate.title = "duplicate".into();
+    let mut other = first.clone();
+    other.id = "b".into();
+    let tasks = [first, duplicate, other];
+    let all = select_tasks(&tasks, None);
+    assert_eq!(
+        all.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let selected = select_tasks(&tasks, Some("a"));
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].title, "first");
+    for (directory, expected) in [
+        (None, "/index"),
+        (Some(""), "/index"),
+        (Some("/native/"), "/native"),
+    ] {
+        let row = project_session(
+            selected[0],
+            NativeFact {
+                directory: directory.map(str::to_owned),
+                updated: 40,
+                ..NativeFact::default()
+            },
+            "node",
+            None,
+            100,
+            300,
+        )
+        .unwrap();
+        assert_eq!(row.cwd, expected);
+    }
+    assert!(
+        project_session(
+            selected[0],
+            NativeFact {
+                directory: Some("relative".into()),
+                ..NativeFact::default()
+            },
+            "node",
+            None,
+            100,
+            300
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn memo_keys_scope_tasks_and_native_tail_modes() {
+    let db = Path::new("/db");
+    assert_eq!(tasks_key(db), "tasks:/db");
+    assert_eq!(native_key(db, "a", true), "native:/db:a:1");
+    assert_eq!(native_key(db, "a", false), "native:/db:a:0");
+    assert_ne!(native_key(db, "b", true), native_key(db, "a", true));
 }

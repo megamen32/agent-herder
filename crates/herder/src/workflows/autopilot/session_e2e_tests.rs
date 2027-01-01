@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering
 #[path = "goal_e2e_tests.rs"]
 mod goal;
 
+#[path = "role_recovery_e2e_tests.rs"]
+mod role_recovery;
+
 const INSTANCE: &str = "opencode-noticeplace-local";
 const WORK: &str = "session:2c0345c7dd3f313ffc34e5ebe0c09298";
 const SUMMARIZER: &str = "session:summarizer";
@@ -69,6 +72,7 @@ struct Herder {
     page_size: AtomicUsize,
     /// The owner answers its pages newest first.
     newest_first: AtomicBool,
+    legacy_role_page: AtomicBool,
 }
 
 fn iso(ms: u64) -> String {
@@ -128,6 +132,10 @@ impl Herder {
         let end = offset.saturating_add(size).min(all.len());
         let next = (end < all.len()).then(|| format!("page:{end}"));
         let messages = &all[offset.min(end)..end];
+        if session == SUMMARIZER && self.legacy_role_page.load(Ordering::SeqCst) {
+            let limitation = crate::workflows::ask_accepted::reconcile::LATEST_LIMITATION;
+            return json!({"page":{"complete":false,"next_cursor":null,"limitations":[limitation],"messages":messages}});
+        }
         json!({"page": {"backwards_cursor": null, "complete": next.is_none(), "next_cursor": next, "messages": messages}, "session_ref": session})
     }
 

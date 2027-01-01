@@ -1,6 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
+import { QuotaTargetControls } from "../src/web-ui/quota-target.js";
 import { CostSection, LimitBar, resetText, subscriptionName } from "../src/web-ui/quota-panel.js";
 
 it("shows the selected period, job and expandable mobile-sized branches", () => {
@@ -30,9 +31,31 @@ it("draws the used share and a mark at the passed share of the period", () => {
   expect(plain).not.toContain("осталось");
 });
 
+it("counts a bar to the held reset that comes first, and says why one is left to burn", () => {
+  const now = new Date(2026, 11, 29, 6);
+  const at = (d: Date) => d.getTime() / 1000;
+  const cut = renderToStaticMarkup(<LimitBar now={now} window={{ name: "Неделя", usedPercent: 50, passedPercent: 100,
+    caption: "Сейчас: 1 дн 16 ч из 1 дн 16 ч · сброс 31 декабря, сгорает", endAt: at(new Date(2026, 11, 31, 2)), resetAt: at(new Date(2027, 0, 5, 9)) }} />);
+  for (const text of ["left:100%", "сброс 31 декабря, сгорает", "Обновится в четверг, 02:00"]) expect(cut).toContain(text);
+  expect(cut).not.toContain("5 января");
+  const unspent = renderToStaticMarkup(<LimitBar now={now} window={{ name: "Неделя", usedPercent: 50, passedPercent: 24, note: "Сброс сгорит: вход в аккаунт не работает",
+    resetAt: at(new Date(2027, 0, 5, 9)), endAt: null }} />);
+  for (const text of ["Сброс сгорит: вход в аккаунт не работает", "Обновится 5 января, 09:00"]) expect(unspent).toContain(text);
+});
+
 it("groups repeated missing-cost explanations under details", () => {
   const html = renderToStaticMarkup(<CostSection days={1} setDays={() => {}} reload={() => {}} report={{ jobs: [], issues: ["Codex rollout missing · one", "Codex rollout missing · two", "Other issue"] }} />);
   expect(html).toContain("По 2 чатам расход неизвестен");
   expect(html).toContain("<details");
   expect(html).not.toContain("Codex rollout missing");
+});
+
+it("shows the remainder target in place of the ordinary mark and explains the pause", () => {
+  const target = { provider: "codex", account: "maha", canSet: true,
+    active: { date: "2027-01-03T18:00:00+03:00", left: 35, mark: 42.5, belowTarget: true } };
+  const bar = renderToStaticMarkup(<LimitBar window={{ name: "Неделя", usedPercent: 66, passedPercent: 93, targetControl: target }} />);
+  expect(bar).toContain("left:42.5%");
+  expect(bar).not.toContain("left:93%");
+  const controls = renderToStaticMarkup(<QuotaTargetControls target={target} request={async () => { throw new Error("not called"); }} onSaved={() => {}} />);
+  for (const text of ["оставить 35 %", "2027-01-03 18:00:00+03:00", "Снять цель", "Остаток уже ниже цели"]) expect(controls).toContain(text);
 });

@@ -2,16 +2,19 @@
 //!
 //! People keep comments and settings herder does not know in this file, so only the
 //! one server changes; every other byte stays where it was.
-use super::{Server, env_reference, shape};
+use super::{env_reference, shape, Server};
 use crate::{
     adapters::opencode::extension_edit::{Edit, EditError},
     domain::extension_change::McpServer,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike};
 
 const SERVERS: &str = "mcp_servers";
+const SKILL_DENY_MARKER: &str = " # agent-herder skill switch";
+const SKILL_FLAG_WAS_UNSET: &str = " # agent-herder skill switch: enabled was unset";
+const SKILL_FLAG_WAS_TRUE: &str = " # agent-herder skill switch: enabled was true";
 
 /// The server as Codex reads it, in the order it is written. A `{env:NAME}` reference
 /// becomes Codex's own way to take the value from the environment, so no token lands in the file.
@@ -196,10 +199,10 @@ fn denies_skill(table: &Table) -> bool {
 
 /// Only trailing denies affect the selected names or paths. Leave any earlier
 /// rules shadowed by an allow intact, including when undoing an appended deny.
-fn skill_rule_removals(config: &ArrayOfTables, names: &[String], paths: &[&str]) -> Vec<usize> {
+fn trailing_skill_denies(config: &ArrayOfTables, names: &[String], paths: &[&str]) -> Vec<usize> {
     let mut allowed_names = BTreeSet::new();
     let mut allowed_paths = BTreeSet::new();
-    let mut remove = Vec::new();
+    let mut indices = Vec::new();
     for index in (0..config.len()).rev() {
         let Some(table) = config.get(index) else {
             continue;
@@ -211,12 +214,36 @@ fn skill_rule_removals(config: &ArrayOfTables, names: &[String], paths: &[&str])
             allowed_paths.extend(path);
         } else if name.is_some_and(|name| {
             names.iter().any(|selected| selected.as_str() == name) && !allowed_names.contains(name)
-        }) || path.is_some_and(|path| paths.contains(&path) && !allowed_paths.contains(path))
+        }) || path
+            .is_some_and(|path| paths.contains(&path) && !allowed_paths.contains(path))
         {
-            remove.push(index);
+            indices.push(index);
         }
     }
-    remove
+    indices
+}
+
+/// Restore a flag changed by the legacy editor, or lift a manual deny in place.
+pub(super) fn lift_skill_deny(table: &mut Table) -> bool {
+    let Some(value) = table.get_mut("enabled").and_then(Item::as_value_mut) else {
+        return false;
+    };
+    if value.as_bool() != Some(false) {
+        return false;
+    }
+    let mut decor = value.decor().clone();
+    if let Some(suffix) = decor.suffix().and_then(toml_edit::RawString::as_str) {
+        if suffix == SKILL_FLAG_WAS_UNSET {
+            table.remove("enabled");
+            return true;
+        }
+        if let Some(original) = suffix.strip_suffix(SKILL_FLAG_WAS_TRUE) {
+            decor.set_suffix(original.to_owned());
+        }
+    }
+    *value = true.into();
+    *value.decor_mut() = decor;
+    true
 }
 
 /// Switch several skills in the single Codex user config text.
@@ -243,17 +270,40 @@ pub(super) fn edit_skill_config(
         let Some(Item::ArrayOfTables(config)) = skills.get_mut("config") else {
             return Ok(None);
         };
-        let remove = skill_rule_removals(config, names, paths);
-        if remove.is_empty() {
+        let indices = trailing_skill_denies(config, names, paths);
+        if indices.is_empty() {
             return Ok(None);
         }
-        for index in remove {
-            config.remove(index);
+        for index in indices {
+            let Some(table) = config.get_mut(index) else {
+                continue;
+            };
+            let observed_path = table
+                .get("path")
+                .and_then(Item::as_str)
+                .is_some_and(|path| paths.contains(&path));
+            if table.len() == 2
+                && ((observed_path && table.get("name").is_none())
+                    || (table.get("name").and_then(Item::as_str).is_some()
+                        && table
+                            .decor()
+                            .suffix()
+                            .and_then(toml_edit::RawString::as_str)
+                            == Some(SKILL_DENY_MARKER)))
+            {
+                config.remove(index);
+            } else {
+                lift_skill_deny(table);
+            }
         }
         if config.is_empty() {
             skills.remove("config");
-            if skills.is_empty() {
-                document.as_table_mut().remove("skills");
+            if document
+                .get("skills")
+                .and_then(Item::as_table)
+                .is_some_and(|table| table.is_empty() && table.is_implicit())
+            {
+                document.remove("skills");
             }
         }
         return Ok(Some(document.to_string()));
@@ -263,7 +313,9 @@ pub(super) fn edit_skill_config(
         Some(Item::Table(table)) => table,
         Some(_) => return Err(EditError::Unreadable),
         None => {
-            document.insert("skills", Item::Table(Table::new()));
+            let mut table = Table::new();
+            table.set_implicit(true);
+            document.insert("skills", Item::Table(table));
             document
                 .get_mut("skills")
                 .and_then(Item::as_table_mut)
@@ -283,10 +335,10 @@ pub(super) fn edit_skill_config(
     };
     let mut changed = false;
     for name in names {
-        // Codex uses the last matching named setting. Do not overwrite an existing
-        // enabled row: removing our later deny must restore the original bytes.
+        // Append a deny after the existing rule so enabling can restore the old bytes.
         if !named_skill_disabled(config, name) {
             let mut table = Table::new();
+            table.decor_mut().set_suffix(SKILL_DENY_MARKER);
             table.insert("name", Item::Value(name.as_str().into()));
             table.insert("enabled", Item::Value(false.into()));
             config.push(table);

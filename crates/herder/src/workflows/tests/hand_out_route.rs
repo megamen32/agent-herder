@@ -72,6 +72,56 @@ fn a_failed_item_names_every_place_that_was_tried() {
     panic!("the ask does not end");
 }
 
+#[test]
+fn hand_out_reports_the_last_dispatch_error_even_with_only_one_place() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let places = [
+        ("fast-agent-local", "opencodex/pro100/gpt-6-luna", "workflow dispatch attempt limit reached: code: no room"),
+        ("other", "model", "code: account_not_allowed"),
+    ];
+    for count in [1, 2] {
+        let route = places[..count].iter().map(|(instance, model, _)| json!({"instance": instance, "model": model})).collect::<Vec<_>>();
+        let start = json!({"id": "unban-receipts-ci", "topic": "antiwhorebot", "me": "herder-hands-job",
+            "folder": "/srv/TelegramAuto/AntiWhoreBot", "prompt": "run CI", "route": route});
+        let (mut journal, mut report) = (Journal::new(), Value::Null);
+        for _ in 0..40 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let entry = if call.kind == "agent.ask" {
+                    let (_, _, last_error) = places.iter().find(|(_, model, _)| call.args["model"].as_str() == Some(*model)).unwrap();
+                    let (action, error) = if call.args["attempt"] == 1 {
+                        ("retry", "earlier transient error")
+                    } else {
+                        ("fallback", *last_error)
+                    };
+                    let error = format!("workflow_ask:{}", json!({"action": action, "error": error, "unsent": true}));
+                    JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 }
+                } else {
+                    let value = match call.args["tool"].as_str() {
+                        Some("goal_list") => json!({"start": [start], "held": []}),
+                        Some("goal_set") if call.args["args"]["answer"].is_object() => {
+                            report = call.args["args"]["answer"].clone();
+                            json!({})
+                        }
+                        _ => json!({}),
+                    };
+                    JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 }
+                };
+                journal.insert(call.key, entry);
+            }
+        }
+        assert_eq!(report["outcome"], "lost", "{report}");
+        let result = report["result"].as_str().unwrap();
+        let expected = places[..count].iter().map(|(instance, model, error)| format!("- {instance}/{model}: {error}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(result.split_once("\nPlaces tried:\n").map(|(_, details)| details), Some(expected.as_str()), "{result}");
+        assert!(!result.contains("earlier transient error"), "{result}");
+    }
+}
+
 /// What the free judge writes goes through the engine's own reader of structured answers,
 /// so an answer the engine cannot take shows here as a worker on the usual route.
 #[test]
@@ -203,6 +253,7 @@ fn a_fixture_of_exports_lists_a_repeated_fault_with_its_sources() {
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-one-dot-1"));
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-two-dot-1"));
                     Ok(json!({"exports": [
+                        {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty", "result left empty"]},
                         {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty"]},
                         {"id": "dot-actions-plan-two-dot-1", "faults": ["result left empty", "pr named late"]},
                     ]}))
@@ -312,4 +363,54 @@ fn an_item_put_off_gets_its_time_in_the_real_sandbox() {
         }
         assert_eq!(put_off.as_deref(), Some(due), "{answer}");
     }
+}
+
+#[tokio::test]
+async fn the_recorded_opencode_switch_keeps_the_answer_and_offers_the_next_place() {
+    struct OpenCodeReplay(OpenCodeAnswerModel);
+    impl WorkflowCompletionReader for OpenCodeReplay {
+        fn completion(&self, native: &str, _: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {
+            Ok(Some(WorkflowCompletion { message_id: format!("{native}-answer"), text: native.into() }))
+        }
+
+        fn observe(&self, native: &str, _: Option<&str>, last: Option<&str>) -> AskObservation {
+            AskObservation {
+                opencode_answer_model: (native == "native-0").then(|| OpenCodeAnswerModel {
+                    model: self.0.model.clone(), completed_ms: self.0.completed_ms,
+                }),
+                terminal_turn: true,
+                outcome: self.completion(native, last),
+                ..AskObservation::default()
+            }
+        }
+    }
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/opencode-runner/model-switched.json"
+    )).unwrap();
+    let native = &fixture["data"][2];
+    let actual = format!("{}/{}", native["model"]["providerID"].as_str().unwrap(), native["model"]["id"].as_str().unwrap());
+    let requested = "opencode/deepseek-v4.1-flash-free";
+    let child = Arc::new(RetryingChild::default());
+    let directory = tempfile::tempdir().unwrap();
+    let application = retry_host(directory.path(), &child, Arc::new(OpenCodeReplay(OpenCodeAnswerModel {
+        model: actual.clone(), completed_ms: native["time"]["completed"].as_u64().unwrap(),
+    })));
+    let route = format!("[{{model:'{requested}',retries:2}},{{model:'next-place'}}]");
+    let source = format!("async function main() {{
+        const first = await ask('first item', {{route:{route}}});
+        const next = await ask('next item', {{route:{route}}});
+        return [first,next];
+    }}");
+    let run = application.start_run("opencode-switch".into(), source, Value::Null).unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    assert_eq!(done.result, Some(json!(["native-0","native-1"])), "{:?}", done.error);
+    assert_eq!(run_view::run_view(&done)["model_answers"], json!([
+        {"ask":"0:agent.ask","requested_model":requested,"actual_model":actual}
+    ]));
+    let events = child.0.lock().unwrap();
+    let created: Vec<_> = events.iter().filter(|event| event["op"] == "create")
+        .map(|event| event["model"].as_str().unwrap()).collect();
+    assert_eq!(created, [requested, "next-place"]);
+    assert_eq!(events.iter().filter(|event| event["op"] == "deliver").count(), 2);
 }

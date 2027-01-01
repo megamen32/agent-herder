@@ -162,7 +162,7 @@ impl ChatGptReader {
     }
 
     async fn filtered_history(&mut self, remote: &str, limit: usize, roots: &[String]) -> Result<ConversationSnapshot, ChatGptReadError> {
-        use dots::{history::RoomBinding, FirstHistory};
+        use dots::FirstHistory;
         let tbo=dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
         // Keep the existing cooldown/display fallback on the first read; a
         // later refusal stops at the last verified suffix and never retries.
@@ -189,7 +189,35 @@ impl ChatGptReader {
         let started=Instant::now();
         let room=(self.account_scope.clone(),tbo.clone());
         let known=rooms(|map|map.get(&room).cloned());
-        if let Some(known)=&known { history.recall(known); }
+        self.older_history(&tbo, &base, &mut history, known.as_ref()).await?;
+        if let Some(line)=super::diag::dot_pages(history.pages(),started.elapsed().as_millis()) { super::diag::emit(&line); }
+        if let Some(seen)=history.remember() { rooms(|map|map.insert(room,seen)); }
+        let result=history.finish().map_err(|_|ChatGptReadError::InvalidResponse)?;
+        Ok(ConversationSnapshot { messages:result.messages, omitted:Some(result.omitted), contiguous_tail_start:None })
+    }
+
+    /// Re-read the checked feed for an explicit export. Never substitute the
+    /// remembered/display history: it can omit picker actions or retain an old edit.
+    pub(crate) async fn dot_archive(&mut self, remote: &str) -> Result<Value, ChatGptReadError> {
+        let tbo = dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
+        let base = json!({"tbo":tbo,"history":true,"limit":20});
+        let file = gate(self).await?;
+        let first = self.dots_op("dotRead", base.clone(), file).await?;
+        let mut history = dots::history::RoomHistory::start_archive(&tbo, &first["tbo"], &first["page"])
+            .map_err(|_| ChatGptReadError::InvalidResponse)?;
+        self.older_history(&tbo, &base, &mut history, None).await?;
+        history.finish_archive().map_err(|_| ChatGptReadError::InvalidResponse)
+    }
+
+    async fn older_history(
+        &mut self,
+        tbo: &str,
+        base: &Value,
+        history: &mut dots::history::RoomHistory,
+        known: Option<&Remembered>,
+    ) -> Result<(), ChatGptReadError> {
+        use dots::history::RoomBinding;
+        if let Some(known)=known { history.recall(known); }
         while let Some(before)=history.older_cursor().map(str::to_owned) {
             let file=match gate(self).await {
                 Ok(file)=>file,
@@ -201,16 +229,13 @@ impl ChatGptReader {
                 Err(error @ (ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin))=>return Err(error),
                 Err(_)=>{ let _=history.older_failed(&before); break; }
             };
-            let Some(observed)=RoomBinding::from_tbo(&tbo,&page["tbo"]) else {
+            let Some(observed)=RoomBinding::from_tbo(tbo,&page["tbo"]) else {
                 let _=history.older_failed(&before); break;
             };
             if history.accept_older(&before,&observed,&page["page"]).is_err() { break; }
-            if let Some(known)=&known { history.recall(known); }
+            if let Some(known)=known { history.recall(known); }
         }
-        if let Some(line)=super::diag::dot_pages(history.pages(),started.elapsed().as_millis()) { super::diag::emit(&line); }
-        if let Some(seen)=history.remember() { rooms(|map|map.insert(room,seen)); }
-        let result=history.finish().map_err(|_|ChatGptReadError::InvalidResponse)?;
-        Ok(ConversationSnapshot { messages:result.messages, omitted:Some(result.omitted), contiguous_tail_start:None })
+        Ok(())
     }
 
     /// What the Dot page open in this tab says about its tasks: it opens the panel (and the task `topic`), looks at what the

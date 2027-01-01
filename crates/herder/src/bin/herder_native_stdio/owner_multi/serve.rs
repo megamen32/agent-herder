@@ -139,7 +139,7 @@ fn build_one(
     let harness = profile.owner.kind.clone();
     let instance = profile.owner.instance.clone();
     let native_opencode = owner_launch::has_native_opencode_binding(&profile.owner);
-    let result = if profile.owner.is_core_only() || profile.owner.is_extra_harness() {
+    let result = if profile.adapter_offline_at_launch() || profile.owner.is_extra_harness() {
         super::super::owner_unavailable::build(profile, registry.clone())
     } else if profile.owner.has_native_codex_binding() {
         owner_launch::build_with_registry(profile, registry.clone())
@@ -193,12 +193,11 @@ async fn assemble(
     let mut instances = HashSet::new();
     // Validate the complete set before starting any adapter.
     for profile in &profiles {
-        let native_binding = profile.owner.is_core_only()
-            || profile.owner.is_extra_harness()
+        let native_binding = profile.owner.is_extra_harness()
             || profile.owner.has_native_codex_binding()
             || owner_launch::has_native_opencode_binding(&profile.owner);
         if &profile.owner.principal != principal
-            || (!native_binding && !profile.owner.has_ahap_runner())
+            || (!native_binding && !profile.owner.has_ahap_runner() && !profile.adapter_offline_at_launch())
             || !instances.insert(profile.owner.instance.clone())
         {
             return Err(
@@ -355,6 +354,7 @@ impl LiveOwners {
         self.check_add(&binding.policy.principal.0, &binding.instance.instance_id)?;
         self.admit_new(&mut binding, &list_config)?;
         self.roster.push(binding);
+        self.waker.roster_changed();
         publish_running_source(source);
         super::port::FleetPort::attach(&self.roster);
         Ok(())
@@ -470,6 +470,7 @@ impl LiveOwners {
         );
         self.waker.admit(&binding);
         self.roster.replace_at(index, binding);
+        self.waker.roster_changed();
         publish_running_source(source);
         super::port::FleetPort::attach(&self.roster);
         Ok(())

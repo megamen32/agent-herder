@@ -2,21 +2,69 @@
 
 use crate::fleet_api::{Fleet, Peer};
 use axum::{
-    Json, Router,
     extract::State,
     http::StatusCode,
     routing::{get, post},
+    Json, Router,
 };
-use herder::domain::extensions::ExtensionKind;
+use herder::domain::extensions::{valid_project, ExtensionKind};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SwitchState {
+    On,
+    Off,
+    Project,
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SwitchBody {
     kind: ExtensionKind,
     names: Vec<String>,
-    enabled: bool,
+    state: Option<SwitchState>,
+    enabled: Option<bool>,
+    project: Option<String>,
+}
+
+impl SwitchBody {
+    fn state(&self) -> Option<SwitchState> {
+        match (self.state, self.enabled) {
+            (Some(state), None) => Some(state),
+            (None, Some(true)) => Some(SwitchState::On),
+            (None, Some(false)) => Some(SwitchState::Off),
+            _ => None,
+        }
+    }
+
+    fn action(&self) -> Result<&'static str, &'static str> {
+        match (
+            self.state().ok_or("invalid_state")?,
+            self.project.as_deref(),
+        ) {
+            (SwitchState::On, None) => Ok("enable"),
+            (SwitchState::Off, None) => Ok("disable"),
+            (SwitchState::Project, Some(folder))
+                if self.kind == ExtensionKind::Skill && valid_project(folder) =>
+            {
+                Ok("project_only")
+            }
+            _ => Err("invalid_project"),
+        }
+    }
+}
+
+fn state(row: &Value) -> &str {
+    if row["project"].is_string() {
+        "project"
+    } else if row["status"] == "disabled" {
+        "off"
+    } else {
+        "on"
+    }
 }
 
 pub(super) fn plugin_pack(source: Option<&str>) -> Option<String> {
@@ -57,6 +105,9 @@ pub(super) fn merge_items(rows: &[Value]) -> Value {
             "scope": row["scope"],
             "status": row["status"],
             "source": source.filter(|source| !source.contains("://")),
+            "state": state(row),
+            "project": row["project"],
+            "pending": row["error"] == "skill_scope_pending",
         });
         let item = merged.entry(key).or_insert_with(|| {
             json!({
@@ -77,15 +128,39 @@ pub(super) fn merge_items(rows: &[Value]) -> Value {
             .iter_mut()
             .find(|old| old["instance_ref"] == place["instance_ref"])
         {
-            // A name is one switch per instance even if a second copy is installed.
-            if previous["status"] == "disabled" && place["status"] != "disabled" {
+            // A journal annotation carries the instance's policy, not a copy's status.
+            if place["pending"] == true
+                || (previous["pending"] != true
+                    && (place["state"] == "project"
+                        || (previous["state"] != "project"
+                            && previous["status"] == "disabled"
+                            && place["status"] != "disabled")))
+            {
                 *previous = place;
             }
         } else {
             places.push(place);
         }
     }
-    Value::Array(merged.into_values().collect())
+    Value::Array(
+        merged
+            .into_values()
+            .map(|mut item| {
+                let places = item["places"].as_array().expect("places is an array");
+                let first = &places[0];
+                let (state, project) = if places.iter().all(|place| {
+                    place["state"] == first["state"] && place["project"] == first["project"]
+                }) {
+                    (first["state"].clone(), first["project"].clone())
+                } else {
+                    (json!("mixed"), Value::Null)
+                };
+                item["state"] = state;
+                item["project"] = project;
+                item
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn routes(fleet: Arc<Fleet>, sso: Option<Arc<crate::oauth::OAuthService>>) -> Router {
@@ -158,7 +233,7 @@ fn public_results(answer: &Value) -> Option<Vec<Value>> {
             .map(|row| {
                 let mut result = serde_json::Map::new();
                 for key in [
-                    "name", "changed", "code", "effect", "outcome", "status", "scope",
+                    "name", "changed", "code", "effect", "outcome", "status", "scope", "project",
                 ] {
                     if let Some(value) = row
                         .get(key)
@@ -175,6 +250,18 @@ fn public_results(answer: &Value) -> Option<Vec<Value>> {
                     ) = row["error"].as_str()
                 {
                     result.insert("code".into(), json!(code));
+                }
+                if row["status"] == "pending" {
+                    result.insert("effect".into(), json!("pending"));
+                    if let Some(code) = row["error"].as_str() {
+                        result.insert("code".into(), json!(code));
+                    }
+                }
+                if row["error"] == "project_skill_edited_copy_kept" {
+                    result.insert("code".into(), row["error"].clone());
+                    if let Some(source) = row["source"].as_str().filter(|s| !s.contains("://")) {
+                        result.insert("source".into(), json!(source));
+                    }
                 }
                 Value::Object(result)
             })
@@ -228,21 +315,73 @@ async fn switch(
             Json(json!({"ok":false,"error":"invalid_names"})),
         ));
     }
-    let action = if body.enabled { "enable" } else { "disable" };
-    Ok(Json(
-        switch_fleet(
-            &fleet,
-            &json!({
-                "change":action, "kind":body.kind, "names":body.names,
-            }),
+    let action = body.action().map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":error})),
         )
-        .await,
-    ))
+    })?;
+    let mut answer = switch_fleet(
+        &fleet,
+        &json!({
+            "change":action, "kind":body.kind, "names":body.names, "project":body.project,
+        }),
+    )
+    .await;
+    answer["changed"] = json!(answer["instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|instance| instance["results"].as_array().into_iter().flatten())
+        .any(|result| result["changed"] == true));
+    answer["state"] = json!(body.state());
+    answer["project"] = json!(body.project);
+    Ok(Json(answer))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_selects_the_native_switch_and_requires_an_absolute_project() {
+        let parse = |value| serde_json::from_value::<SwitchBody>(value).unwrap();
+        assert_eq!(
+            parse(json!({"kind":"skill","names":["note"],"state":"project","project":"/work"}))
+                .action(),
+            Ok("project_only")
+        );
+        assert_eq!(
+            parse(json!({"kind":"skill","names":["note"],"state":"project","project":"work"}))
+                .action(),
+            Err("invalid_project")
+        );
+        assert_eq!(
+            parse(json!({"kind":"skill","names":["note"],"state":"on"})).action(),
+            Ok("enable")
+        );
+        assert_eq!(
+            parse(json!({"kind":"skill","names":["note"],"state":"off"})).action(),
+            Ok("disable")
+        );
+        assert_eq!(
+            parse(json!({"kind":"skill","names":["note"],"enabled":true})).action(),
+            Ok("enable")
+        );
+        assert_eq!(
+            parse(json!({"kind":"skill","names":["note"],"state":"off","enabled":true})).action(),
+            Err("invalid_state")
+        );
+        let rows = json!([
+            {"kind":"skill","name":"note","project":"/work","status":"project","instance_ref":"a"},
+            {"kind":"skill","name":"note","status":"disabled","instance_ref":"a"}
+        ]);
+        assert_eq!(merge_items(rows.as_array().unwrap())[0]["project"], "/work");
+        assert_eq!(
+            merge_items(rows.as_array().unwrap())[0]["places"][0]["state"],
+            "project"
+        );
+    }
 
     #[test]
     fn packs_plugin_skill_paths_without_leaking_the_path() {
