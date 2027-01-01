@@ -250,7 +250,8 @@ staging и promote сверяют содержимое с манифестом �
 `WORKFLOW_STORE=/абсолютный/путь/state.workflows.json` (рядом с базой этого
 владельца). Юнит берёт `NOTIFY_CENTER_EVENT_URL`, `NOTIFY_CENTER_TOKEN`,
 `NOTIFY_CENTER_PROJECT` и `NOTIFY_CENTER_RECIPIENT` из `herder.env`. Токен
-должен иметь право публиковать инциденты уровня `important` для этой цели.
+должен иметь право публиковать инциденты уровня `critical` для этой цели.
+Адрес событий должен быть `https`, или `http` на этой же машине.
 
 ```bash
 install -m 0644 deploy/systemd/herder-cron-watch@.service ~/.config/systemd/user/

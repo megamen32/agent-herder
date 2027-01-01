@@ -5,6 +5,7 @@ use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use std::{
     env,
+    os::unix::fs::MetadataExt,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -15,8 +16,8 @@ fn alarm(project: &str, recipient: &str, scope: &str, outage: Outage) -> (String
             format!("herder-cron-stalled:{scope}:{since_ms}"),
             "есть просроченные расписания, но за пять минут не принят ни один запуск. Причина отказа — в диагностике автоматизации и журнале Herder.",
         ),
-        Outage::Unreadable { written_ms } => (
-            format!("herder-cron-unreadable:{scope}:{written_ms}"),
+        Outage::Unreadable { changed_ms } => (
+            format!("herder-cron-unreadable:{scope}:{changed_ms}"),
             "хранилище расписаний не читается пять минут, поэтому неизвестно, идут ли запуски. Причина — в журнале сторожа.",
         ),
     };
@@ -48,9 +49,10 @@ enum Outage {
     NoAdmission {
         since_ms: u64,
     },
-    /// Named by the store's last write, which an observer restart keeps.
+    /// Named by the store's last change (also of its permissions), which an
+    /// observer restart keeps.
     Unreadable {
-        written_ms: u64,
+        changed_ms: u64,
     },
 }
 
@@ -64,7 +66,7 @@ const LOOK_MS: u64 = 10_000;
 /// A store nobody can read is also a scheduler that cannot start anything.
 const UNREADABLE_MS: u64 = 5 * 60 * 1000;
 
-/// `Err` is a store that could not be read, with the time of its last write.
+/// `Err` is a store that could not be read, with the time of its last change.
 fn step(watched: Watched, now: u64, health: Result<CronHealth, u64>) -> (Watched, Step) {
     let unreadable_since = health
         .is_err()
@@ -75,9 +77,9 @@ fn step(watched: Watched, now: u64, health: Result<CronHealth, u64>) -> (Watched
     };
     let outage = match health {
         Ok(CronHealth::Stalled { since_ms }) => Some(Outage::NoAdmission { since_ms }),
-        Err(written_ms) => unreadable_since
+        Err(changed_ms) => unreadable_since
             .filter(|since| now.saturating_sub(*since) >= UNREADABLE_MS)
-            .map(|_| Outage::Unreadable { written_ms }),
+            .map(|_| Outage::Unreadable { changed_ms }),
         _ => None,
     };
     let step = match outage {
@@ -95,13 +97,21 @@ fn step(watched: Watched, now: u64, health: Result<CronHealth, u64>) -> (Watched
 }
 
 /// Zero when even the file's time cannot be read.
-fn last_write_ms(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-        .and_then(|age| u64::try_from(age.as_millis()).ok())
-        .unwrap_or(0)
+fn last_change_ms(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |meta| {
+        let seconds = u64::try_from(meta.ctime()).unwrap_or(0);
+        let nanos = u64::try_from(meta.ctime_nsec()).unwrap_or(0);
+        seconds * 1000 + nanos / 1_000_000
+    })
+}
+
+/// The token must not cross a network unencrypted.
+fn may_carry_token(endpoint: &Url) -> bool {
+    let local = matches!(
+        endpoint.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    );
+    endpoint.scheme() == "https" || (endpoint.scheme() == "http" && local)
 }
 
 pub async fn run(path: &Path, scope: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -119,6 +129,9 @@ pub async fn run(path: &Path, scope: &str) -> Result<(), Box<dyn std::error::Err
     let endpoint: Url = env::var("NOTIFY_CENTER_EVENT_URL")?
         .parse()
         .map_err(|_| "invalid Notice Place event URL")?;
+    if !may_carry_token(&endpoint) {
+        return Err("Notice Place event URL must be https, or http on this machine".into());
+    }
     let token = env::var("NOTIFY_CENTER_TOKEN")?;
     let project = env::var("NOTIFY_CENTER_PROJECT")?;
     let recipient = env::var("NOTIFY_CENTER_RECIPIENT")?;
@@ -140,7 +153,7 @@ pub async fn run(path: &Path, scope: &str) -> Result<(), Box<dyn std::error::Err
         let now = u64::try_from(age.as_millis())?;
         let health = watch.health_at(now).map_err(|error| {
             eprintln!("cron watch cannot read {scope}: {error}");
-            last_write_ms(path)
+            last_change_ms(path)
         });
         let (next, decision) = step(watched, now, health);
         watched = next;
@@ -224,13 +237,22 @@ mod tests {
         assert_eq!(wait, Step::Wait { ms: 10_000 });
         assert_eq!(first.unreadable_since, Some(1_000));
         assert_eq!(step(first, 300_999, Err(7)).1, Step::Wait { ms: 10_000 });
-        let outage = Step::Alarm(Outage::Unreadable { written_ms: 7 });
+        let outage = Step::Alarm(Outage::Unreadable { changed_ms: 7 });
         assert_eq!(step(first, 301_000, Err(7)).1, outage);
         // A restarted observer sees the same outage, so the alarm keeps its key.
         let restarted = step(SEEN, 900_000, Err(7)).0;
         assert_eq!(step(restarted, 1_200_000, Err(7)).1, outage);
         let read = step(first, 200_000, Ok(CronHealth::NoSchedule)).0;
         assert_eq!(read.unreadable_since, None);
+    }
+
+    #[test]
+    fn the_token_goes_only_over_https_or_to_this_machine() {
+        let may = |url: &str| may_carry_token(&url.parse().unwrap());
+        assert!(may("https://notice.example/v1/events"));
+        assert!(may("http://127.0.0.1:8091"));
+        assert!(may("http://[::1]:8091"));
+        assert!(!may("http://notice.internal/v1/events"));
     }
 
     #[test]
@@ -248,7 +270,7 @@ mod tests {
         );
         assert_ne!(key, alarm("fixture", "bot", "owner-1", at(124)).0);
         assert_ne!(key, alarm("fixture", "bot", "owner-2", at(123)).0);
-        let blind = Outage::Unreadable { written_ms: 123 };
+        let blind = Outage::Unreadable { changed_ms: 123 };
         assert_ne!(key, alarm("fixture", "bot", "owner-1", blind).0);
     }
 }

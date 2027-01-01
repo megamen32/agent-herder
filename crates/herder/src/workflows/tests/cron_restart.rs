@@ -36,6 +36,8 @@
 
         let reopened = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
         reopened.workflows.save_source("sample", &source.replace("42", "99"), Some(definition.revision)).unwrap();
+        let refused = reopened.workflows.list_automations(Some("sample")).unwrap().remove(0);
+        assert!(refused.diagnostic.is_some());
         reopened.tick_cron_automations_at(due);
         reopened.tick_cron_automations_at(due);
         let automation = reopened.workflows.list_automations(Some("sample")).unwrap().remove(0);

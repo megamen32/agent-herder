@@ -120,22 +120,32 @@ process.stdout.write(ts.transpileModule(runnable, {
 "#;
 
 pub(super) fn typescript_module() -> Option<PathBuf> {
-    if let Some(bundle) = std::env::current_exe().ok().and_then(|exe| {
-        exe.parent().map(|directory| directory.join("typescript"))
-    }).filter(|bundle| bundle.is_dir()) {
+    if let Some(bundle) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|directory| directory.join("typescript")))
+        .filter(|bundle| bundle.is_dir())
+    {
         let path = bundle.join("lib/typescript.js");
         return path.is_file().then_some(path);
     }
-    if let Some(configured) = std::env::var_os("AGENT_HERDER_TYPESCRIPT_MODULE") {
-        let path = PathBuf::from(configured);
-        return path.is_file().then_some(path);
-    }
-    let mut discovered = std::env::current_dir().ok().into_iter().flat_map(|dir| {
+    let configured = std::env::var_os("AGENT_HERDER_TYPESCRIPT_MODULE").map(PathBuf::from);
+    let discovered = std::env::current_dir().ok().into_iter().flat_map(|dir| {
         dir.ancestors()
             .map(|ancestor| ancestor.join("node_modules/typescript/lib/typescript.js"))
             .collect::<Vec<_>>()
     });
-    discovered.find(|path| path.is_file())
+    first_present(configured.into_iter().chain(discovered), |path| {
+        path.is_file()
+    })
+}
+
+/// A stale override must not hide a compiler that is there.
+fn first_present(
+    candidates: impl Iterator<Item = PathBuf>,
+    present: impl Fn(&std::path::Path) -> bool,
+) -> Option<PathBuf> {
+    let mut candidates = candidates;
+    candidates.find(|path| present(path))
 }
 
 pub fn compile_workflow(source: &str) -> io::Result<String> {
@@ -160,7 +170,13 @@ pub fn compile_workflow(source: &str) -> io::Result<String> {
         .arg(&source_path)
         .arg(&facade_path)
         .stdin(Stdio::null())
-        .output().map_err(|error| io::Error::new(error.kind(), format!("could not run Node for the workflow compiler: {error}")))?;
+        .output()
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not run Node for the workflow compiler: {error}"),
+            )
+        })?;
     if !output.status.success() {
         // The driver reports positions relative to its temporary directory: the author sees workflow.ts lines.
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -176,7 +192,6 @@ pub fn compile_workflow(source: &str) -> io::Result<String> {
     String::from_utf8(output.stdout)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
-
 
 fn preflight(source: &str) -> Option<&'static str> {
     for (needle, message) in [

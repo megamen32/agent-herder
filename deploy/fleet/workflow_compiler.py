@@ -1,4 +1,5 @@
 # Stage and verify the compiler shipped beside a Rust owner executable.
+from __future__ import annotations
 import hashlib
 from pathlib import Path
 import shutil
