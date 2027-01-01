@@ -1,9 +1,13 @@
 //! Which skills nobody needs and which only one project uses, counted from the chats.
-//! It only reads and proposes; the owner decides and `/api/extensions/switch` does it.
-//! `herder-http --skill-review DAYS` takes a [`Request`] on stdin and prints a [`Report`].
+//! The scan is read-only. The saved workflow uses a pure planner and calls the authorized
+//! `extension_set` tool only after reading an owner's answer.
+//! `herder-http --skill-review DAYS` reads a scan request and prints a [`Report`].
 mod decide;
 mod read;
 mod uses;
+mod workflow;
+
+pub use workflow::workflow_step;
 
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -68,7 +72,7 @@ fn window(now: i64, days: i64) -> Window {
 }
 
 pub fn run(input: &str, days: &str, home: &Path) -> Result<String, String> {
-    let request: Request = serde_json::from_str(input).map_err(|error| error.to_string())?;
+    let request = workflow::scan_input(input)?;
     let days = days.parse().ok().filter(|days| (1..=3650).contains(days)).ok_or("days: 1 to 3650")?;
     serde_json::to_string(&review(&request, days, home)).map_err(|error| error.to_string())
 }
