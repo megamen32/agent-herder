@@ -1,6 +1,8 @@
 //! Connection ownership for registered owner databases. Provisioning and migration
 //! tools which have not started an owner continue to use independent connections.
 use super::Writer;
+#[path = "authority_files.rs"]
+mod files;
 #[path = "authority_usage.rs"]
 mod usage;
 #[path = "authority_wal.rs"]
@@ -105,26 +107,38 @@ fn identity(_: &Path) -> Option<Identity> {
 
 struct Pool {
     file: Identity,
+    path: PathBuf,
+    files: Mutex<files::Files>,
+    checkpoint: Mutex<Connection>,
     state: Mutex<State>,
     ready: Condvar,
 }
 static POOLS: LazyLock<Mutex<HashMap<PathBuf, Arc<Pool>>>> = LazyLock::new(Default::default);
 
+impl Pool {
+    fn check(&self) -> Result<()> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).check(&self.path)
+    }
+}
+
 pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
-    if identity(path) != Some(file) {
-        return Err(Error::InvalidPath(path.into()));
+    let existing = POOLS.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned();
+    if let Some(pool) = existing {
+        return pool.check();
     }
-    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if pools.get(path).is_none_or(|p| p.file != file) {
-        pools.insert(
-            path.into(),
-            Arc::new(Pool {
-                file,
-                state: Default::default(),
-                ready: Condvar::new(),
-            }),
-        );
-    }
+    let (files, checkpoint) = files::Files::open(path, file)?;
+    POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        path.into(),
+        Arc::new(Pool {
+            file,
+            path: path.into(),
+            files: Mutex::new(files),
+            checkpoint: Mutex::new(checkpoint),
+            state: Default::default(),
+            ready: Condvar::new(),
+        }),
+    );
+    wal::watch();
     Ok(())
 }
 
@@ -360,10 +374,13 @@ impl Reservation {
         let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
         remaining()?;
         let read = self.role == Role::Reader;
+        let admission = if self.pool.is_none() && !read {
+            Some(files::admission(path, false)?)
+        } else {
+            None
+        };
         let cached = if let Some(pool) = &self.pool {
-            if identity(path) != Some(pool.file) {
-                return Err(Error::InvalidPath(path.into()));
-            }
+            pool.check()?;
             let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
             let db = state.lane(self.role).idle.pop();
             if db.is_some() {
@@ -428,6 +445,7 @@ impl Reservation {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
+                _admission: admission,
             },
         })
     }
@@ -477,12 +495,14 @@ impl Drop for Reservation {
 pub(crate) struct Lease {
     db: Option<Connection>,
     permit: Option<Reservation>,
+    _admission: Option<std::fs::File>,
 }
 impl From<Connection> for Lease {
     fn from(db: Connection) -> Self {
         Self {
             db: Some(db),
             permit: None,
+            _admission: None,
         }
     }
 }
@@ -518,6 +538,11 @@ impl Drop for Lease {
         }
         if std::thread::panicking() || !db.is_autocommit() || super::durability::wait_again(&db).is_err() {
             return;
+        }
+        if permit.role == Role::Writer {
+            // Recover an unlink that happened during the lease, before the
+            // writer slot is handed to another request.
+            let _ = pool.check();
         }
         pool.state
             .lock()
