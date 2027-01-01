@@ -13,14 +13,13 @@ use std::{
 use tokio::sync::Notify;
 
 const SECTION: &str = "codexRollouts";
+pub(crate) const DEFAULT_PERIOD: Duration = Duration::from_secs(1800);
 
 fn period(section: &serde_json::Value) -> Duration {
-    Duration::from_secs(
-        section["reconcileSeconds"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .map_or(1800, |n| n.clamp(60, 86400)),
-    )
+    section["reconcileSeconds"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .map_or(DEFAULT_PERIOD, |n| Duration::from_secs(n.clamp(60, 86400)))
 }
 
 pub(crate) fn reconcile_period() -> Duration {
