@@ -66,7 +66,9 @@ impl ApplicationPort for Owner {
                         return Some(CallToolResult::structured_error(json!({"code":"delivery_unavailable"})));
                     }
                     self.delivered.lock().unwrap().push(format!("{request:?}"));
-                    Some(CallToolResult::structured(json!({"outcome":"admitted"})))
+                    // Codex/OpenCode report this outcome on Admission, before a
+                    // keyed receipt becomes confirmed. Model that real response.
+                    Some(CallToolResult::structured(json!({"outcome":"confirmed","native_id":"fixture-admission"})))
                 }
                 _ => Some(CallToolResult::structured(json!({}))),
             }
