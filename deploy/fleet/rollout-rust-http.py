@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
 import main_guard, post_rollout_check, invoker_identity, profile_swap, shared_resource, owner_list
 import http_process_pair as pair
+import workflow_compiler
 import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 release_state, require_unchanged = CHECK["release_state"], CHECK["require_unchanged"]
@@ -59,6 +60,7 @@ def candidate(catalog: Path, sha: str) -> tuple[Path, dict[str, object]]:
         raise ValueError("rust_candidate_revision_invalid")
     release = (catalog / "releases" / sha).resolve(strict=True)
     manifest = json.loads((release / "rust-runtime.json").read_text())
+    workflow_compiler.check_compiler(release, manifest.get("workflow_compiler"))
     binary = release / "herder-http"
     if (manifest.get("runtime") != "rust-http" or manifest.get("source_sha") != sha
             or digest(binary) != manifest.get("binary_sha256")):
@@ -223,6 +225,12 @@ def rollback_quiescence_action(quiesced: bool, stop_attempted: bool, candidate_s
     if quiesced:
         return "restore"
     return "confirm_previous_stop" if stop_attempted else "unchanged"
+
+
+def starts_what_ran(recovery: str, cancelled: bool, unchanged: bool) -> bool:
+    """Pure: a stop that could not be confirmed, before anything on disk changed, ends with the
+    version that ran started again, unless somebody answered no."""
+    return recovery == "confirm_previous_stop" and unchanged and not cancelled
 
 
 def canonical_origin(value: str) -> str:
@@ -636,35 +644,41 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
             request_stop_decision(args.unit, old_port, error, "восстановить предыдущий релиз")
             require_unchanged(state, observed)
 
-        if not quiesced:
-            approve_restore(failure)
         try:
-            if recovery == "stop_candidate":
-                stop_attempted = False
-                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+            if not quiesced:
+                approve_restore(failure)
+            try:
+                if recovery == "stop_candidate":
+                    stop_attempted = False
+                    quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+                else:
+                    confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                approve_restore(error)
+                if recovery == "stop_candidate" and not stop_attempted:
+                    quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+                else:
+                    confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+            require_unchanged(state, observed)
+            if old_dropin is None:
+                state["dropin"].unlink(missing_ok=True)
             else:
-                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            approve_restore(error)
-            if recovery == "stop_candidate" and not stop_attempted:
-                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+                write_atomic(state["dropin"], old_dropin, 0o600)
+            write_atomic(state["config"], old_config)
+            owner_list.restore_change(list_change)
+            if old_link is not None:
+                temporary_link = catalog / f".current-rollback-{os.getpid()}"
+                temporary_link.symlink_to(old_link)
+                os.replace(temporary_link, state["current"])
             else:
-                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
-        require_unchanged(state, observed)
-        if old_dropin is None:
-            state["dropin"].unlink(missing_ok=True)
-        else:
-            write_atomic(state["dropin"], old_dropin, 0o600)
-        write_atomic(state["config"], old_config)
-        owner_list.restore_change(list_change)
-        if old_link is not None:
-            temporary_link = catalog / f".current-rollback-{os.getpid()}"
-            temporary_link.symlink_to(old_link)
-            os.replace(temporary_link, state["current"])
-        else:
-            state["current"].unlink(missing_ok=True)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
+                state["current"].unlink(missing_ok=True)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
+        except Exception as blocked:
+            cancelled = isinstance(blocked, StopDecision) and blocked.args[1] == "cancelled"
+            if starts_what_ran(recovery, cancelled, release_state(state) == previous):
+                subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
+            raise
         raise
 
 def sync_build_lease(root: Path, sha: str) -> str | None:
