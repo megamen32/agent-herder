@@ -14,17 +14,23 @@ fn with_neighbours(configured: &[Arc<Peer>], neighbours: Vec<Arc<Peer>>) -> Vec<
 impl Fleet {
     /// Every owner this machine can address now, its meshd neighbours included.
     pub async fn everyone(&self) -> Vec<Arc<Peer>> {
+        self.everyone_with_coverage().await.0
+    }
+
+    async fn everyone_with_coverage(&self) -> (Vec<Arc<Peer>>, bool) {
         let mut configured = self.peers.clone();
         if let Some(readers) = &self.local_peers {
             configured.extend((readers)().into_iter().map(Arc::new));
         }
-        with_neighbours(&configured, super::neighbours::peers().await)
+        let (neighbours, complete) = super::neighbours::peers().await;
+        (with_neighbours(&configured, neighbours), complete)
     }
 
     /// One bounded, read-only snapshot of pending callback edges from the
     /// configured owners and authenticated mesh peers, not inventory metadata.
     pub async fn callback_waits(&self) -> Value {
-        callback_waits_from(self.everyone().await).await
+        let (peers, complete) = self.everyone_with_coverage().await;
+        callback_waits_from_discovery(peers, complete).await
     }
 
     pub(super) async fn session(&self, q: &Params) -> Result<(Arc<Peer>, String, Value), ApiError> {
@@ -125,6 +131,17 @@ fn record_wait_label(labels: &mut BTreeMap<String, Option<Value>>, reference: &s
             *previous = None;
         } else {old.extend(incoming.clone());}
     }).or_insert(Some(label));
+}
+
+/// Discovery coverage is distinct from the known owners' page coverage.
+/// A silent configured neighbour may have unknown instances, so a good
+/// graph from the reachable owners cannot prove global completeness.
+pub(super) async fn callback_waits_from_discovery(peers: Vec<Arc<Peer>>, complete: bool) -> Value {
+    let mut graph = callback_waits_from(peers).await;
+    if !complete {
+        graph["complete"] = json!(false);
+    }
+    graph
 }
 
 /// Keep only the approved graph fields, not source metadata, native records,
