@@ -5,6 +5,8 @@ use super::Writer;
 mod usage;
 #[path = "authority_wal.rs"]
 mod wal;
+#[path = "authority_files.rs"]
+mod files;
 use rusqlite::{Connection, Error, OpenFlags, Result};
 use std::{
     collections::{HashMap, VecDeque},
@@ -105,6 +107,7 @@ fn identity(_: &Path) -> Option<Identity> {
 
 struct Pool {
     file: Identity,
+    files: files::Files,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -115,16 +118,23 @@ pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
         return Err(Error::InvalidPath(path.into()));
     }
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if pools.get(path).is_none_or(|p| p.file != file) {
-        pools.insert(
-            path.into(),
-            Arc::new(Pool {
-                file,
-                state: Default::default(),
-                ready: Condvar::new(),
-            }),
-        );
+    if let Some(pool) = pools.get(path) {
+        return if pool.file == file { Ok(()) } else {
+            Err(files::explain("authority database was replaced while its owner is active"))
+        };
     }
+    let protected = files::Files::start(path, file)?;
+    pools.insert(
+        path.into(),
+        Arc::new(Pool {
+            file,
+            files: protected,
+            state: Default::default(),
+            ready: Condvar::new(),
+        }),
+    );
+    drop(pools);
+    wal::watch();
     Ok(())
 }
 
@@ -139,6 +149,14 @@ pub(crate) fn store(
             .get(path)
             .cloned(),
     )
+}
+
+pub(super) fn check_files(path: &Path) -> Result<()> {
+    let pool = POOLS.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned();
+    if let Some(pool) = pool {
+        pool.files.check()?;
+    }
+    Ok(())
 }
 
 fn busy() -> Error {
@@ -360,7 +378,16 @@ impl Reservation {
         let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
         remaining()?;
         let read = self.role == Role::Reader;
+        let process_lock = if self.pool.is_none() && !read {
+            Some(files::process_lock(path, false)?)
+        } else {
+            None
+        };
+        if self.pool.is_none() {
+            files::before_offline_open(path, read)?;
+        }
         let cached = if let Some(pool) = &self.pool {
+            pool.files.check()?;
             if identity(path) != Some(pool.file) {
                 return Err(Error::InvalidPath(path.into()));
             }
@@ -395,6 +422,9 @@ impl Reservation {
                         OpenFlags::SQLITE_OPEN_READ_WRITE
                     },
                 )?;
+                if !read {
+                    files::persist_wal(&db)?;
+                }
                 if self.pool.is_some() && !read {
                     observe_transactions(&db);
                     wal::defer(&db);
@@ -428,6 +458,7 @@ impl Reservation {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
+                _process_lock: process_lock,
             },
         })
     }
@@ -477,12 +508,14 @@ impl Drop for Reservation {
 pub(crate) struct Lease {
     db: Option<Connection>,
     permit: Option<Reservation>,
+    _process_lock: Option<std::fs::File>,
 }
 impl From<Connection> for Lease {
     fn from(db: Connection) -> Self {
         Self {
             db: Some(db),
             permit: None,
+            _process_lock: None,
         }
     }
 }
@@ -508,6 +541,11 @@ impl Drop for Lease {
         let Some(permit) = &self.permit else { return };
         let Some(pool) = &permit.pool else { return };
         let Some(db) = self.db.take() else { return };
+        // Also heal an unlink that happened while a caller held the writer.
+        // Do not turn a committed receipt into an error or retry its effects.
+        if permit.role == Role::Writer {
+            let _ = pool.files.check();
+        }
         // A search deadline is request-local. Clear its handler before any
         // cleanup SQL as well as before lending the connection to another read.
         if db.progress_handler(0, None::<fn() -> bool>).is_err() {

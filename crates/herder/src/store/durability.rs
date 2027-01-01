@@ -41,6 +41,7 @@ pub(crate) fn aside<T>(wait: impl FnOnce() -> T) -> T {
 pub(crate) fn reach_disk(database: &Path) -> io::Result<()> {
     #[cfg(test)]
     REACHED.with(|reached| reached.set(reached.get() + 1));
+    super::authority::check_files(database).map_err(io::Error::other)?;
     match File::open(log_path(database)) {
         Ok(log) => aside(|| log.sync_data()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
