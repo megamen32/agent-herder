@@ -220,14 +220,20 @@ fn a_long_context_fits_one_question() {
 
 #[test]
 fn leader_message_with_23k_original_task_keeps_worker_result_under_transport_limit() {
-    let original_task = format!("original-task-start {} original-task-end", "x".repeat(23_000));
+    let (start, end) = ("original-task-start ", " original-task-end");
+    let original_task = format!("{start}{}{end}", "x".repeat(23_000 - start.len() - end.len()));
     let worker_result = "worker-result-marker: completed the requested check";
-    let message = review_context(Some(&original_task), Some(worker_result), &[], None, &[], 5, None, None);
-    let data: serde_json::Value = serde_json::from_str(message.rsplit_once('\n').unwrap().1).unwrap();
+    let message = review_context_with_task(
+        Some("Summarized goal"), Some(worker_result), &[], None, &[], 5, None, None, Some(&original_task),
+    );
+    let (_, payload) = message.rsplit_once('\n').unwrap();
+    let data: serde_json::Value = serde_json::from_str(payload).unwrap();
 
-    assert!(units(&message) <= 24_000, "{}", units(&message));
-    assert!(data["goal"].as_str().unwrap().contains("original-task-start"));
-    assert!(data["executor_model_result"].as_str().unwrap().contains(worker_result));
+    assert!(units(&message) <= QUESTION_UNITS, "{}", units(&message));
+    assert_eq!(data["goal"], "Summarized goal");
+    assert_eq!(data["executor_model_result"], worker_result);
+    let shown = data["original_task"].as_str().unwrap();
+    assert!(shown.starts_with(start) && shown.ends_with(end));
 }
 
 #[test]

@@ -186,6 +186,19 @@ mod tests {
     }
 
     #[test]
+    fn goal_prompt_with_23k_original_task_keeps_worker_result() {
+        let task = "x".repeat(23_000);
+        let result = "worker-result-marker";
+        let prompt = goal_prompt(&[], None, None, result, Some(&task));
+        let (_, payload) = prompt.rsplit_once('\n').unwrap();
+        let data: serde_json::Value = serde_json::from_str(payload).unwrap();
+
+        assert!(units(&prompt) <= QUESTION_UNITS, "{}", units(&prompt));
+        assert_eq!(data["executor_model_result"], result);
+        assert!(data["original_task"].as_str().unwrap().contains("[… пропущено "));
+    }
+
+    #[test]
     fn autopilot_prompts_goal_prompt_without_owner_messages_keeps_the_field() {
         let prompt = goal_prompt(&[], None, None, "ответ", None);
         assert!(prompt.contains("\"owner_messages\":null"));
