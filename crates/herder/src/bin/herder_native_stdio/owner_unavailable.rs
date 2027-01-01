@@ -1,5 +1,4 @@
 //! Preserve a configured owner's authority when only its adapter transport is offline.
-//! Native workflows require their own explicit protected-profile capability.
 use super::{
     owner_opencode::BoundOwner,
     owner_policy::OwnerPolicy,
@@ -26,6 +25,7 @@ use herder::{
         catalog,
         transport::{ApplicationFuture, ApplicationPort},
     },
+    workflows::{WorkflowHost, runtime_mount::WorkflowStore},
 };
 use rmcp::model::CallToolResult;
 use serde_json::json;
@@ -100,7 +100,6 @@ impl ApplicationPort for RefuseNative {
     }
 }
 struct App {
-    workflows: Arc<herder::workflows::WorkflowApplication>,
     adapter_startup: Option<AdapterStartup>,
     messages: Option<std::sync::Mutex<super::owner_extra_harnesses::BoundMessages>>,
     models: super::owner_policy::models::Reader,
@@ -151,22 +150,6 @@ impl ApplicationPort for App {
                 &self.policy.instance,
             ) {
                 return Some(result);
-            }
-            if matches!(
-                &request,
-                catalog::Request::Workflow(_) | catalog::Request::Block(_)
-            )
-            {
-                return self.workflows.call(identity, request).await;
-            }
-            if matches!(
-                &request,
-                catalog::Request::JobGet(_)
-                    | catalog::Request::JobCancel(_)
-                    | catalog::Request::JobList(_)
-            )
-            {
-                return self.workflows.call_jobs(identity, request).await;
             }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
@@ -352,30 +335,22 @@ pub(super) fn build_with_reason(
         principal: principal.clone(),
         reason: reason.clone(),
     });
-    let workflow_jobs = Arc::new(herder::workflows::WorkflowApplication::open_jobs(&policy.db)?);
-    let mut application = herder::workflows::WorkflowApplication::open_with_jobs(
-        &policy.db, workflow_jobs.clone(),
-    )?.with_legacy_jobs(opened.local_cabinet && opened.legacy_workflow_owner);
-    // A personal cabinet is its own scheduler. A fleet adapter going offline
-    // must not take over scheduled work from another owner using the same store.
-    if opened.local_cabinet {
-        application = application.with_host(herder::workflows::WorkflowHost {
-            identity: identity.clone(),
-            create: refuse.clone(),
-            create_resolver: None,
-            deliver: refuse.clone(),
-            mcp: herder::application::fleet::relay::Relay::link(),
-            callback: None,
-            reader: Arc::new(UnavailableReader),
-            instance_ref: instance.instance_id.clone(),
-            cwd: opened.owner.cwd.to_string_lossy().into_owned(),
-            reads: Default::default(),
-        });
-    }
-    let workflows = Arc::new(match native_exec {
-        Some(native) => application.with_native_exec(native),
-        None => application,
+    let workflow_store = WorkflowStore::open(&policy.db)?;
+    let workflow_jobs = workflow_store.jobs();
+    let cabinet = opened.local_cabinet.then(|| WorkflowHost {
+        identity: identity.clone(),
+        create: refuse.clone(),
+        create_resolver: None,
+        deliver: refuse.clone(),
+        mcp: herder::application::fleet::relay::Relay::link(),
+        callback: None,
+        reader: Arc::new(UnavailableReader),
+        instance_ref: instance.instance_id.clone(),
+        cwd: opened.owner.cwd.to_string_lossy().into_owned(),
+        reads: Default::default(),
     });
+    let workflows =
+        workflow_store.bind_unavailable(cabinet, opened.legacy_workflow_owner, native_exec);
     let source = Arc::new(DependencySource::new(
         authority.clone(),
         instance.clone(),
@@ -397,7 +372,6 @@ pub(super) fn build_with_reason(
         .with_automatic_continuation(false),
     );
     let app = Arc::new(App {
-        workflows: workflows.clone(),
         adapter_startup: opened.adapter_startup,
         models,
         messages,
@@ -409,8 +383,8 @@ pub(super) fn build_with_reason(
     let app = super::owner_coordination::mount(
         app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session(),
     );
-    workflows.attach_reads(app.clone());
-    workflows.start_tick();
+    let (app, activate) = workflows.mount(app);
+    activate();
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())
