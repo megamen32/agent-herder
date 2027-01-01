@@ -163,14 +163,20 @@ pub(super) struct Monitor {
 
 impl Monitor {
     pub(super) fn open(path: &Path, file: Identity) -> Result<Self> {
-        let opened = files::open(path, file)?;
-        let health = opened.as_ref().map_or(Health::Rollback, |(_, names)| {
-            Health::Attached(names.clone())
-        });
+        let Some((db, names)) = files::open(path, file)? else {
+            return Ok(Self::unwatched());
+        };
         Ok(Self {
-            health: Mutex::new(health),
-            attached: Mutex::new(opened.map(|(db, names)| Attachment::new(db, names))),
+            health: Mutex::new(Health::Attached(names.clone())),
+            attached: Mutex::new(Some(Attachment::new(db, names))),
         })
+    }
+
+    pub(super) fn unwatched() -> Self {
+        Self {
+            health: Mutex::new(Health::Rollback),
+            attached: Mutex::new(None),
+        }
     }
 
     pub(super) fn ready(&self, path: &Path) -> bool {

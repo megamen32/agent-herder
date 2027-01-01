@@ -106,7 +106,7 @@ struct Pool {
     state: Mutex<State>,
     ready: Condvar,
     wal: wal::Monitor,
-    _owner: Arc<std::fs::File>,
+    _owner: Option<Arc<std::fs::File>>,
 }
 
 impl Pool {
@@ -154,7 +154,7 @@ pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
             state: Default::default(),
             ready: Condvar::new(),
             wal,
-            _owner: owner,
+            _owner: Some(owner),
         })
     });
     if pool.file != file {
@@ -672,9 +672,12 @@ fn opening_site_counts_only_real_opens() {
 #[test]
 fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
     let pool = Arc::new(Pool {
+        path: PathBuf::new(),
         file: (0, 0),
         state: Default::default(),
         ready: Condvar::new(),
+        wal: wal::Monitor::unwatched(),
+        _owner: None,
     });
     let store = Sqlite(Some(pool.clone()));
     let first = store.writer(Wait::Try).unwrap();
