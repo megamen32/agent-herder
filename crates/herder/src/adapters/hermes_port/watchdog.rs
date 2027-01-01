@@ -32,8 +32,16 @@ pub(super) fn ready_to_wait(stdout: bool, stderr: bool) -> bool { !stdout && !st
 
 pub(super) fn process_group(pid: Option<u32>) -> Option<i32> { pid.map(|pid| -(pid as i32)) }
 
-pub(super) fn after_reap(ok: bool, reason: &'static str) -> &'static str {
-    if ok { reason } else { "error" }
+pub(super) fn after_reap(
+    status: Option<(bool, Option<i32>)>,
+    signalled: bool,
+    reason: &'static str,
+) -> &'static str {
+    match status {
+        Some((_, Some(libc::SIGKILL))) if signalled => reason,
+        Some((true, _)) => "completed",
+        _ => "error",
+    }
 }
 
 #[cfg(test)]
@@ -72,15 +80,12 @@ mod tests {
         for (pid, expected) in [(Some(123), Some(-123)), (None, None)] {
             assert_eq!(process_group(pid), expected);
         }
-        for (wait_ok, reason, expected) in [
-            (true, "cancelled", "cancelled"),
-            (true, "timeout", "timeout"),
-            (true, "stalled", "stalled"),
-            (true, "error", "error"),
-            (false, "cancelled", "error"),
-        ] {
-            assert_eq!(after_reap(wait_ok, reason), expected);
-        }
+        let killed = Some((false, Some(libc::SIGKILL)));
+        assert_eq!(after_reap(killed, true, "cancelled"), "cancelled");
+        assert_eq!(after_reap(killed, true, "timeout"), "timeout");
+        assert_eq!(after_reap(killed, false, "cancelled"), "error");
+        assert_eq!(after_reap(Some((true, None)), true, "cancelled"), "completed");
+        assert_eq!(after_reap(None, true, "cancelled"), "error");
     }
 
     #[test]

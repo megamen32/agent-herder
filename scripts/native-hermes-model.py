@@ -1,5 +1,6 @@
 """Loopback-only OpenAI-compatible deterministic model for Hermes canaries."""
 import json
+from time import sleep
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
 
@@ -31,6 +32,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, 'text/plain', b'not found')
         with self.lock:
             type(self).count += 1
+        if 'HERDER_TEST_DELAYED_TURN' in json.dumps(request.get('messages', [])):
+            sleep(20)
         common = {'id':'fixture', 'created':0, 'model':request.get('model', 'herder-test')}
         if request.get('stream'):
             chunk = {**common, 'object':'chat.completion.chunk', 'choices':[{'index':0, 'delta':{'role':'assistant','content':'HERDER_TEST_MODEL_OK'}, 'finish_reason':None}]}

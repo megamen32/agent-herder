@@ -1,6 +1,4 @@
-//! Pure shaping for Hermes `getRawTranscript` on the Gateway route (TS `getRawTranscript`,
-//! observed-gateway branch). The shell reads `messages_read`, maps the rows with `rows`,
-//! and applies the result. Nothing here performs I/O.
+//! Size-bounded projections of rendered gateway history and CLI job previews.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
@@ -29,16 +27,29 @@ pub(super) fn archive_bytes(messages: &[Value]) -> Vec<u8> {
 /// Builds the `RawTranscriptExport` wire value, or `None` when it cannot fit one AHAP frame.
 /// Refuses instead of truncating, because a partial archive would look complete.
 pub(super) fn export(session: &str, messages: &[Value]) -> Option<Value> {
+    projected("observed-gateway-messages", &format!("hermes:mcp:messages_read:{session}"), LIMITATION, messages)
+}
+
+pub(super) fn export_job(session: &str, messages: &[Value]) -> Option<Value> {
+    projected(
+        "rendered-cli-job-messages",
+        &format!("hermes:cli-job:{session}"),
+        "Only retained, redacted CLI progress previews and submitted messages; not a native Hermes archive.",
+        messages,
+    )
+}
+
+fn projected(kind: &str, location: &str, limitation: &str, messages: &[Value]) -> Option<Value> {
     let result = json!({
         "bytes_base64": STANDARD.encode(archive_bytes(messages)),
         "complete": false,
         "source": {
-            "kind": "observed-gateway-messages",
-            "location": format!("hermes:mcp:messages_read:{session}"),
+            "kind": kind,
+            "location": location,
             "format": "json",
         },
         "timestampCoverage": coverage(messages),
-        "limitations": [LIMITATION],
+        "limitations": [limitation],
     });
     let size = serde_json::to_vec(&result).ok()?.len();
     (size + ENVELOPE_RESERVE_BYTES < FRAME_BUDGET_BYTES).then_some(result)
@@ -91,6 +102,16 @@ mod tests {
         );
         assert_eq!(result["timestampCoverage"], "none");
         assert_eq!(result["limitations"], json!([LIMITATION]));
+    }
+
+    #[test]
+    fn cli_projection_is_not_a_native_archive() {
+        let messages = [json!({"role":"assistant","text":"safe preview"})];
+        let value = export_job("job", &messages).unwrap();
+        assert_eq!(value["source"]["kind"], "rendered-cli-job-messages");
+        assert_eq!(value["source"]["location"], "hermes:cli-job:job");
+        assert_eq!(value["complete"], false);
+        assert_eq!(STANDARD.decode(value["bytes_base64"].as_str().unwrap()).unwrap(), archive_bytes(&messages));
     }
 
     #[test]

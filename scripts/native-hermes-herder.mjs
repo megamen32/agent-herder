@@ -13,6 +13,8 @@ const child = spawn(bin, [], {
     AHAP_HARNESS: 'hermes',
     AHAP_ROLE: 'adapter',
     HERMES_AHAP_STATE: stateDir,
+    HERMES_AHAP_MODE: 'job',
+    AHAP_EVENT_DELIVERY: 'push',
     HERMES_BIN: '/home/roomhacker/.hermes/hermes-agent/venv/bin/hermes',
     HERMES_HEALTH_PROVIDER: 'custom',
     HERMES_HEALTH_REASONING: 'low',
@@ -55,21 +57,51 @@ const call = (method, params = {}) => new Promise((resolve, reject) => {
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
 });
 
-await call('initialize', { ahapVersion: '0.1', harness: 'hermes' });
-await call('subscribeEvents', {});
-const created = await call('createSession', { options: { name: 'isolated-hermes-l13', cwd: '/work' } });
-const accepted = await call('sendMessage', { id: created.id, options: { message: 'Reply with the test token.' } });
-assert.equal(accepted.ok, true);
-let state;
-for (let i = 0; i < 120; i++) {
-  await new Promise(r => setTimeout(r, 250));
-  state = await call('getSession', { id: created.id });
-  if (state.status !== 'running') break;
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+try {
+  const initialized = await call('initialize', { ahapVersion: '0.1', harness: 'hermes' });
+  assert.equal(initialized.capabilities.cancelByInput, true);
+  await call('init');
+  await call('subscribeEvents');
+  const create = name => call('createSession', { options: { name, cwd: '/work' } });
+  const send = (id, inputId, message) => call('sendMessage', { id, options: { inputId, message } });
+  const completed = await create('isolated-hermes-history');
+  assert.equal((await send(completed.id, 'history', 'Reply with the test token.')).ok, true);
+  let state;
+  for (let i = 0; i < 120; i++) {
+    await delay(250);
+    state = await call('getSession', { id: completed.id });
+    if (state.status !== 'running') break;
+  }
+  assert.equal(state.status, 'stopped');
+  const transcript = await call('getTranscript', { id: completed.id });
+  assert.ok(transcript.includes('HERDER_TEST_MODEL_OK'));
+  const archive = await call('getRawTranscript', { id: completed.id });
+  assert.equal(archive.complete, false);
+  assert.ok(Buffer.from(archive.bytes_base64, 'base64').toString().includes('HERDER_TEST_MODEL_OK'));
+  assert.ok(events.some(e => e.sessionId === completed.id && e.completionState?.outcome === 'completed'));
+
+  const stopped = await create('isolated-hermes-stop');
+  assert.equal((await send(stopped.id, 'current', 'HERDER_TEST_DELAYED_TURN')).ok, true);
+  for (let i = 0; i < 100; i++) {
+    if (events.some(e => e.sessionId === stopped.id && e.kind === 'message.updated')) break;
+    await delay(100);
+  }
+  assert.ok(events.some(e => e.sessionId === stopped.id && e.kind === 'message.updated'));
+  const cancel = inputMessageId => call('cancelTurn', { id: stopped.id, inputMessageId });
+  assert.equal((await cancel('stale')).cancelled, false);
+  assert.equal((await call('getSession', { id: stopped.id })).status, 'running');
+  assert.deepEqual(await cancel('current'), { sessionId: stopped.id, inputMessageId: 'current', cancelled: true });
+  assert.equal((await call('getSession', { id: stopped.id })).status, 'stopped');
+  const terminal = events.filter(e => e.sessionId === stopped.id && e.completionState);
+  assert.equal(terminal.length, 1);
+  assert.equal(terminal[0].completionState.outcome, 'stopped');
+  assert.equal(terminal[0].completionState.turnId, 'current');
+  console.log(JSON.stringify({ history: 'confirmed', wrongInput: 'untouched', stop: 'confirmed', terminal: terminal[0] }));
+} finally {
+  try {
+    await call('shutdown');
+  } finally {
+    child.stdin.end();
+  }
 }
-const transcript = await call('getTranscript', { id: created.id });
-await call('shutdown', {});
-child.stdin.end();
-console.log(JSON.stringify({ session: created.id, status: state.status, transcript, accepted, events }));
-assert.equal(state.status, 'stopped');
-assert.ok(events.some(event => event.kind === 'turn.completed' && event.nativeType === 'cli-completed'));
-assert.ok(JSON.stringify(transcript).includes('HERDER_TEST_MODEL_OK'));

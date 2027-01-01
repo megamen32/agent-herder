@@ -1,7 +1,16 @@
 use super::*;
+use crate::adapters::{
+    ahap_contract::HarnessEvent,
+    ahap_dispatch::connection::{Delivery, Input, Observation},
+};
+use std::cell::RefCell;
 
-const METHODS: &[&str] =
-    &["init", "getSession", "getSessionMessages", "listActiveSessions", "getNativeWorkspaceDirectory"];
+mod control;
+
+const METHODS: &[&str] = &[
+    "init", "getSession", "getSessionMessages", "getTranscript", "listActiveSessions",
+    "getNativeWorkspaceDirectory", "stopSession", "subscribeEvents", "pollEvents",
+];
 struct Port {
     root: PathBuf,
     manifest: Option<PathBuf>,
@@ -148,10 +157,10 @@ impl Port {
     fn invoke(&self, c: &Call) -> Read {
         let id = c.params.id.as_deref().unwrap_or_default();
         match c.method() {
-            "init" => Ok(Value::Null),
+            "init" | "subscribeEvents" => Ok(Value::Null),
             "getNativeWorkspaceDirectory" => Ok(self.db().and_then(|db| self.cwd(&db, id)).unwrap_or_default()),
             "listActiveSessions" => self.active(&self.db().ok_or(FAILED)?, self.controller()),
-            "getSession" | "getSessionMessages" => {
+            "getSession" | "getSessionMessages" | "getTranscript" => {
                 let port = self.controller().ok_or(FAILED)?;
                 let body = self.get(port, id, "", None)?;
                 if body.is_null() {
@@ -159,9 +168,13 @@ impl Port {
                 }
                 let row = &body["session"];
                 identity(id, row)?;
-                if c.method() == "getSessionMessages" {
-                    let n = c.params.limit.unwrap_or(100).clamp(1, 5000) as usize;
-                    return messages(id, &self.get(port, id, "message", Some(n))?["messages"], n);
+                if c.method() != "getSession" {
+                    let transcript = c.method() == "getTranscript";
+                    let n = if transcript { 100 } else {
+                        c.params.limit.unwrap_or(100).clamp(1, 5000) as usize
+                    };
+                    let views = messages(id, &self.get(port, id, "message", Some(n))?["messages"], n)?;
+                    return if transcript { control::transcript(&views) } else { Ok(views) };
                 }
                 let state = continuation(&self.get(port, id, "turn-continuation", None)?)?;
                 Ok(self.project(self.db().as_ref(), row.clone(), Some(state), now()))
@@ -184,13 +197,39 @@ pub fn serve() -> io::Result<()> {
         rt: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
         client: reqwest::Client::builder()
             .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(io::Error::other)?,
     };
     let profile = Profile::new("minimax-code", METHODS).unwrap().with_launcher_caps(&["quickNoList", "quickDirectFirst", "quickDirectOnly", "noSessionConvert", "quotaFallback"]);
-    stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |c| port.invoke(c))
+    serve_connection(&port, &profile, io::stdin().lock(), io::stdout().lock(),
+        Delivery::from_setting(env::var("AHAP_EVENT_DELIVERY").ok().as_deref()))
+}
+
+fn serve_connection(
+    port: &Port,
+    profile: &Profile<'_>,
+    input: impl io::BufRead,
+    output: impl io::Write,
+    delivery: Delivery,
+) -> io::Result<()> {
+    let pending = RefCell::new(None::<HarnessEvent>);
+    let mut frames = stdio::frames(input);
+    let inputs = std::iter::from_fn(|| {
+        pending.borrow_mut().take().map(|event| Ok(Input::Event(event))).or_else(|| frames.next())
+    });
+    stdio::serve_stream(profile, delivery, inputs, output, |c| {
+        let reply = if c.method() == "stopSession" {
+            let (reply, event) = port.stop(&c.params);
+            pending.replace(event);
+            reply
+        } else {
+            port.invoke(c)
+        };
+        Observation::Reply(reply)
+    })
 }
 #[test]
 fn one_encoded_segment() {
@@ -248,13 +287,14 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
 {"jsonrpc":"2.0","id":5,"method":"stopSession","params":{"id":"live"}}
 "#;
     let mut out = vec![];
-    stdio::serve(&profile, &input[..], &mut out, |c| port.invoke(c)).unwrap();
+    serve_connection(&port, &profile, &input[..], &mut out, Delivery::Poll).unwrap();
     let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter().collect::<Result<_, _>>().unwrap();
     assert_eq!(replies[0]["result"]["capabilities"]["methods"], json!(METHODS));
     assert_eq!(replies[2]["result"].as_array().unwrap().len(), 1);
     assert_eq!(replies[2]["result"][0]["title"], "goal");
     assert_eq!(replies[3]["result"]["cwd"], json!(root.canonicalize().unwrap()));
-    assert_eq!(replies[4]["error"]["code"], -32601);
+    assert_eq!(replies[4]["error"]["code"], FAILED.code);
+    assert_eq!(replies[4]["error"]["message"], FAILED.message);
 
     use std::io::{BufRead, Write};
     let listener = crate::test_ports::loopback_listener();
@@ -265,18 +305,23 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
     )
     .unwrap();
     let controller = std::thread::spawn(move || {
-        for (path, body) in [
-            ("live", json!({"session":{"session_id":"live","title":"C2"}})),
-            ("live/turn-continuation", json!({"state":2})),
-            ("live", json!({"session":{"session_id":"live"}})),
+        for (method, path, body) in [
+            ("GET", "live", json!({"session":{"session_id":"live","title":"C2"}})),
+            ("GET", "live/turn-continuation", json!({"state":2})),
+            ("GET", "live", json!({"session":{"session_id":"live"}})),
             (
-                "live/message?limit=3",
+                "GET", "live/message?limit=3",
                 json!({"messages":[{"msg_id":"m","turn_id":"t","role":"assistant","msg_content":"answer"}]}),
             ),
+            ("GET", "live", json!({"session":{"session_id":"live"}})),
+            ("GET", "live/message?limit=100", json!({"messages":[{"msg_id":"m","role":"assistant","msg_content":"answer"}]})),
+            ("GET", "wrong", json!({"session":{"session_id":"live"}})),
+            ("GET", "live", json!({"session":{"session_id":"live"}})),
+            ("POST", "live/abort", json!({"success":true})),
         ] {
             let (mut socket, _) = listener.accept().unwrap();
             let mut lines = io::BufReader::new(&socket).lines();
-            assert_eq!(lines.next().unwrap().unwrap(), format!("GET /minimax-desktop/api/v1/session/{path} HTTP/1.1"));
+            assert_eq!(lines.next().unwrap().unwrap(), format!("{method} /minimax-desktop/api/v1/session/{path} HTTP/1.1"));
             while !lines.next().unwrap().unwrap().is_empty() {}
             write!(
                 socket,
@@ -290,12 +335,26 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
     frames.extend_from_slice(
         br#"{"jsonrpc":"2.0","id":3,"method":"getSession","params":{"id":"live"}}
 {"jsonrpc":"2.0","id":4,"method":"getSessionMessages","params":{"id":"live","limit":3}}
+{"jsonrpc":"2.0","id":5,"method":"getTranscript","params":{"id":"live"}}
+{"jsonrpc":"2.0","id":6,"method":"subscribeEvents","params":{}}
+{"jsonrpc":"2.0","id":7,"method":"stopSession","params":{"id":"live","inputId":"old"}}
+{"jsonrpc":"2.0","id":8,"method":"stopSession","params":{"id":"wrong"}}
+{"jsonrpc":"2.0","id":9,"method":"stopSession","params":{"id":"live"}}
+{"jsonrpc":"2.0","id":10,"method":"pollEvents","params":{}}
+{"jsonrpc":"2.0","id":11,"method":"pollEvents","params":{}}
 "#,
     );
     out.clear();
-    stdio::serve(&profile, &frames[..], &mut out, |c| port.invoke(c)).unwrap();
+    serve_connection(&port, &profile, &frames[..], &mut out, Delivery::Poll).unwrap();
     let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter().collect::<Result<_, _>>().unwrap();
     assert_eq!(replies[2]["result"]["status"], "running");
     assert_eq!(replies[3]["result"][0]["turnId"], "t");
+    assert_eq!(replies[4]["result"], "assistant: answer");
+    assert_eq!(replies[6]["result"]["ok"], false);
+    assert_eq!(replies[7]["error"]["message"], "minimax_native_session_identity_mismatch");
+    assert_eq!(replies[8]["result"], json!({"ok":true,"sessionId":"live"}));
+    assert_eq!(replies[9]["result"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(replies[9]["result"]["events"][0]["nativeType"], "desktop-abort-accepted");
+    assert_eq!(replies[10]["result"]["events"], json!([]));
     controller.join().unwrap();
 }

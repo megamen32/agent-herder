@@ -382,15 +382,6 @@ pub fn serve() -> io::Result<()> {
         Ok("job") => None,
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    let names = profile::advertised(gateway.is_some());
-    let profile = Profile::new("hermes", &names)
-        .unwrap()
-        .with_launcher_caps(&[
-            "externalReceipts",
-            "noSessionConvert",
-            "observedCliOutput",
-            "quotaFallback",
-        ]);
     let env_of = |key: &str| env::var(key).ok();
     let (tx, rx) = std::sync::mpsc::channel();
     pump_stdin(tx.clone());
@@ -400,6 +391,12 @@ pub fn serve() -> io::Result<()> {
     let handle = rt.handle().clone();
     rt.block_on(async move {
         tokio::task::spawn_blocking(move || {
+            let names = profile::advertised(gateway.is_some());
+            let mut caps = vec!["externalReceipts", "noSessionConvert", "observedCliOutput", "quotaFallback"];
+            if gateway.is_none() {
+                caps.push("cancelByInput");
+            }
+            let profile = Profile::new("hermes", &names).unwrap().with_launcher_caps(&caps);
             let result = serve_stream(&profile, mode, inputs, io::stdout().lock(), |c| {
                 let method = c.method();
                 if method == "init" {
