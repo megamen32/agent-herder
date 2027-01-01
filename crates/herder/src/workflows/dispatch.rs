@@ -201,9 +201,13 @@ impl WorkflowApplication {
                         let before = journal.len();
                         match dispatch_decide::dispatch(&call.kind, &call.args) {
                             Dispatch::Decide => {
-                                // Old saved recipes can still resume with a pending decision.
-                                let entry = JournalValue::Err {
-                                    ok: false, error: "unknown decision".into(), rev: 0, issued_rev: 0,
+                                let entry = match merge_green::decision(&call.args) {
+                                    Ok(value) => JournalValue::Ok {
+                                        ok: true, value, rev: 0, issued_rev: 0,
+                                    },
+                                    Err(error) => JournalValue::Err {
+                                        ok: false, error, rev: 0, issued_rev: 0,
+                                    },
                                 };
                                 stamp_journal(&mut journal, call, entry);
                                 changed = true;
