@@ -100,6 +100,7 @@ def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int, *,
     stage(staged, binary_sha256, source=binary)
     if "workflow_compiler" in manifest:
         workflow_compiler.stage_compiler(compiler, candidate, manifest["workflow_compiler"])
+        workflow_compiler.check_loads(candidate)
     if prepared is not None:
         runtime = manifest["process_runtime"]
         stage(Path(runtime["worker"]), runtime["worker_sha256"], source=prepared[0])

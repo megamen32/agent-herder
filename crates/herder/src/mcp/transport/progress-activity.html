@@ -1,0 +1,96 @@
+<style>
+.people li{overflow-wrap:anywhere}.people .what{white-space:pre-wrap;color:var(--ink);font-size:15px}
+.people .chat{display:inline-flex;align-items:center;min-height:44px}.people progress{width:7em;accent-color:var(--ok);vertical-align:middle}
+.people .status-active{color:var(--ok)}.people .status-blocked,.people .status-quiet{color:var(--wait)}
+</style>
+<script>
+/* pure:start — personal goals and matching shared items */
+const activityKey = (topic, id) => JSON.stringify([topic, id]);
+function chatOf(ref) {
+  const match = /^(claude-web):(chan_|session_)([A-Za-z0-9_-]+)$/.exec(ref || "");
+  if (match) return "https://claude.ai/" + (match[2] === "chan_" ? "duet/" : "code/") + match[2] + match[3];
+  return /^(session|chatgpt|claude|codex|opencode|fast-agent|hermes|openchamber|zcode|gemini|mesh):[^\s]+$/.test(ref || "")
+    ? "https://agent.bezrabotnyi.com/#/session/" + encodeURIComponent(ref) : "";
+}
+function activity(goals, tasks, now) {
+  const live = [], done = [], mirrored = new Set(), people = new Map(), shared = new Map();
+  const group = (map, key, row) => { if (!map.has(key)) map.set(key, []); map.get(key).push(row); };
+  for (const goal of arr(goals)) {
+    if (goal.state === "active" || goal.state === "blocked") group(people, activityKey(goal.topic, goal.from), goal);
+  }
+  for (const task of arr(tasks)) {
+    if (task.assignee && !task.level && ["active", "blocked"].includes(task.state)) group(shared, activityKey(task.topic, task.assignee), task);
+  }
+  const sameItem = (g, t) => g.text === t.text || g.text === t.title ||
+    (t.id?.length >= 5 && String(g.text || "").split(/[^\w.-]+/).includes(t.id));
+  const time = at => Date.parse(at) || 0;
+  const add = row => {
+    const age = now - time(row.lastAt || row.at);
+    const status = row.state === "active" && age >= 3 * 3600000 ? "quiet" : row.state;
+    const todos = arr(row.todos).filter(t => t.state !== "cancelled");
+    const progress = todos.length ? [todos.filter(t => t.state === "completed" || t.state === "done").length, todos.length] : null;
+    const out = { ...row, status, progress };
+    if (status === "done" && now - time(row.at) < 864e5) done.push(out);
+    else if (["active", "blocked", "quiet"].includes(status)) live.push(out);
+  };
+  for (const goal of arr(goals)) {
+    const key = activityKey(goal.topic, goal.from), items = shared.get(key) || [];
+    const same = items.filter(t => sameItem(goal, t));
+    const peers = people.get(key) || [];
+    const item = !peers.includes(goal) ? null : same.length === 1 &&
+        peers.filter(g => sameItem(g, same[0])).length === 1 ? same[0] : null;
+    if (item) mirrored.add(activityKey(item.topic, item.id));
+    const waits = item && (item.needsOwner || item.state === "blocked");
+    const lastAt = [goal.lastAt, goal.at, item?.at].sort((a, b) => time(b) - time(a))[0];
+    add({ ...goal, item: item?.id, lastAt, session: goal.session || item?.session,
+      state: waits ? "blocked" : goal.state, note: goal.note || (waits ? blockedText(item) || item.question?.text || item.note : "") });
+  }
+  for (const items of shared.values()) for (const item of items) {
+    if (!mirrored.has(activityKey(item.topic, item.id))) add({ ...item, from: item.assignee,
+      state: item.needsOwner ? "blocked" : item.state, note: blockedText(item) || item.question?.text || item.note });
+  }
+  const order = { active: 0, blocked: 1, quiet: 2 };
+  live.sort((a, b) => order[a.status] - order[b.status] || time(b.lastAt || b.at) - time(a.lastAt || a.at));
+  done.sort((a, b) => time(b.at) - time(a.at));
+  return { live, done, mirrored };
+}
+/* pure:end */
+const statusWords = { active: "в работе", blocked: "ждёт", quiet: "давно молчит", done: "готово" };
+const when = at => at && Number.isFinite(Date.parse(at))
+  ? new Date(at).toLocaleString("ru", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "неизвестно";
+function person(r, el, openChat) {
+  const li = el("li"), top = el("div", "top");
+  const who = r.from + (r.thread ? " · тред " + r.thread.slice(0, 8) : "");
+  const url = chatOf(r.session), author = el(url ? "a" : "b", url ? "chat" : "", who);
+  if (url) {
+    author.href = url; author.title = "Открыть чат"; author.target = "_blank"; author.rel = "noopener";
+    author.addEventListener("click", e => { e.preventDefault(); openChat(url); });
+  }
+  top.append(author, el("span", "chip status-" + r.status, statusWords[r.status]));
+  li.append(top, el("p", "dim", r.item ? r.topic + " · " + r.item : r.topic), el("p", "what", r.text));
+  const note = r.note || (r.status === "blocked" ? "Причина не указана" : r.status === "done" ? "Подтверждение не указано" : "");
+  if (note) li.append(el("p", "what", note));
+  li.append(el("p", "dim", "С " + when(r.since || r.at) + " · Последний сигнал: " + when(r.lastAt || r.at)));
+  if (r.progress) {
+    const [did, total] = r.progress, label = "Шаги: " + did + " из " + total, meter = el("progress");
+    meter.max = total; meter.value = did; meter.setAttribute("aria-label", label);
+    const p = el("p", "dim"); p.append(meter, " " + label); li.append(p);
+  }
+  return li;
+}
+function whoDoesWhat(box, { live, done }, work, { el, track, link, folded, openChat }) {
+  const part = el("section", "people");
+  part.append(el("h2", "", "Кто чем занят"));
+  const ul = el("ul"), steps = new Map(work.map(r => [activityKey(r.topic, r.id), r]));
+  live.forEach(row => {
+    const li = person(row, el, openChat), step = steps.get(activityKey(row.topic, row.item));
+    if (step?.step != null && row.status === "active") li.append(track(step));
+    if (step?.said) li.append(el("p", step.warn ? "warn" : "dim", step.said));
+    if (step?.pr) li.append(link(step.pr));
+    ul.append(li);
+  });
+  part.append(live.length ? ul : el("p", "dim", "Нет открытых целей и назначенных дел."));
+  folded(part, "Готово за последние 24 часа", done, row => person(row, el, openChat));
+  box.append(part);
+}
+</script>
