@@ -31,6 +31,8 @@ pub mod limit_board;
 pub mod limit_relay;
 pub mod mailbox;
 #[cfg(unix)]
+pub mod mail_border;
+#[cfg(unix)]
 pub mod mailbox_address;
 pub mod mailbox_cold;
 pub mod mailbox_choice;
