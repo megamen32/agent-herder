@@ -46,7 +46,7 @@ fn item_cost_request_reaches_the_real_goal_list_results_handler() {
     let catalog::Request::Coordination { name, arguments } = request.request else {
         panic!("expected a coordination request");
     };
-    let reply = goals::call(&store, name, arguments, &context, Some(&jobs)).unwrap();
+    let reply = goals::call(&store, name, arguments, &context, Some(&jobs), &|_| None).unwrap();
     // With no completed items, the results handler returns an empty object, not a brief tree.
     assert_eq!(
         extract_item_costs(Some(CallToolResult::structured(reply))),
