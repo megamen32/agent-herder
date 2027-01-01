@@ -353,7 +353,9 @@ mod review_receipt_tests {
     use super::*;
     use super::super::channel::fold;
 
-    const QUEUED: &str = r#"{"type":"task","id":"a","from":"coord","text":"Owner: «Do this»","gain":"owner","state":"open","note":"worker report","deliveryReview":{"status":"queued"}}"#;
+    // A normal queued owner review has already passed its delivered-path
+    // acceptance; the fixture represents a report with no rollout.
+    const QUEUED: &str = r#"{"type":"task","id":"a","from":"coord","text":"Owner: «Do this»","gain":"owner","state":"open","note":"No rollout: fixture report\nCheck passed on delivered path: synthetic report observed","deliveryReview":{"status":"queued"}}"#;
 
     #[test]
     fn subscription_change_does_not_invalidate_a_received_verdict() {
@@ -383,6 +385,10 @@ mod review_receipt_tests {
         round(store.clone(), items, std::sync::Arc::new(|_| Box::pin(async {
             Some(r#"{"covered":"all","missing":""}"#.into())
         }))).await.unwrap();
-        assert_eq!(store.read(&good).unwrap().tasks["a"].goal.state, super::super::channel::GoalState::Done);
+        let settled = store.read(&good).unwrap();
+        let task = &settled.tasks["a"];
+        assert_eq!(task.goal.state, super::super::channel::GoalState::Done);
+        assert_eq!(task.delivery_review, Some(Review::Checked { covered: "all".into(), missing: "".into() }));
+        assert!(task.goal.note.as_deref().unwrap().contains("Check passed on delivered path: synthetic report observed"));
     }
 }
