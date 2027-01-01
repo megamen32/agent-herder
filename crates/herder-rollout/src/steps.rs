@@ -77,11 +77,13 @@ pub fn prepare(place: &Place, build: &plan::Build, previous: &str, drop: &[Strin
     download(&work, build)?;
     let bin = work.join("bin");
     let mut launch = plan::launch(&edge::read(&place.dropin())?)?;
-    let dropped = leave_out(&mut launch, drop)?;
+    // Check the current start line: an excluded owner still lives on disk and
+    // can return on rollback.
     for path in &launch.profiles {
         let path = Path::new(path);
         crate::owner_storage::warn(path, &edge::json(path)?);
     }
+    let dropped = leave_out(&mut launch, drop)?;
     let listed = match &launch.owner_list {
         Some(path) => {
             let list = edge::json(Path::new(path))?;
