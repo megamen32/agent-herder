@@ -311,15 +311,17 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     };
     // A previous acceptance receipt belongs to the old criterion; retain the
     // PR identity and actual revision, but require a new check on that path.
-    if scope_changed && line.pull_wait.is_none()
-        && let Some(wait) = &mut pull_wait
-        && matches!(wait.stage, super::pull_wait::Stage::Verify | super::pull_wait::Stage::Proved)
-    {
-        wait.stage = if wait.live_revision.is_some() {
-            super::pull_wait::Stage::Live
-        } else {
-            super::pull_wait::Stage::Acceptance
-        };
+    if scope_changed && line.pull_wait.is_none() {
+        if let Some(wait) = &mut pull_wait
+            && matches!(wait.stage, super::pull_wait::Stage::Verify | super::pull_wait::Stage::Proved)
+        {
+            wait.stage = if wait.live_revision.is_some() {
+                super::pull_wait::Stage::Live
+            } else {
+                super::pull_wait::Stage::Acceptance
+            };
+        }
+        // No-rollout receipts also belong to the old criterion.
         goal.note = goal.note.map(|note| note.lines().filter(|l| {
             let l = l.trim();
             !l.starts_with("Live check passed on ") && !l.starts_with("Check passed on delivered path:")
@@ -380,7 +382,9 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         deferred_by,
         pull_wait,
         delivery_review: line.delivery_review.or_else(|| current.filter(|_| !reopened && !scope_changed).and_then(|t| t.delivery_review.clone())),
-        review_words: line.review_words.or_else(|| current.filter(|_| !reopened && !scope_changed).and_then(|t| t.review_words.clone())),
+        // The quote is provenance, not the verdict. Changing the criterion
+        // requires a fresh verdict without losing the owner's original words.
+        review_words: line.review_words.or_else(|| current.filter(|_| !reopened && !text_changed).and_then(|t| t.review_words.clone())),
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
