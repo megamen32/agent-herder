@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { isBoardTaskRead } from "../src/web-ui/session-metadata.js";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { matchesSessionQuery } from "../src/web-ui/session-list.js";
@@ -692,4 +693,17 @@ it("imports shared UI contracts only as types from the UI boundary", () => {
     ["web-ui/quota-panel.tsx", ["AgentActivityStatistics", "DistributionSummary", "ActivitySource", "ActivityProgress"]],
     ["web-ui/fleet/RemoteSessionView.tsx", ["NativeTranscriptEvent", "NativeTranscriptAuthor"]],
   ] as const) for (const name of names) expect(ast(file).statements.some(node => (ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node)) && node.name.text === name && node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)), `${file}: ${name}`).toBe(true);
+});
+
+
+it("only caches the work board's full task list, including the activity and waits reads", () => {
+  for (const args of [
+    { brief: false },
+    { recentGoals: true, brief: false },
+    { brief: false, recentGoals: true, waitQuestions: true, waitResources: true },
+  ]) expect(isBoardTaskRead({ params: { name: "goal_list", arguments: args } })).toBe(true);
+  for (const args of [{ brief: true }, { brief: false, topic: "demo" }, { brief: false, all: true }]) {
+    expect(isBoardTaskRead({ params: { name: "goal_list", arguments: args } })).toBe(false);
+  }
+  expect(isBoardTaskRead({ params: { name: "goal_set", arguments: { brief: false } } })).toBe(false);
 });

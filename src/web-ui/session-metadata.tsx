@@ -522,6 +522,13 @@ export function boardRequest(name: unknown, args: Params): { url: string; init: 
   return { url: `/api/progress?${new URLSearchParams({ tool: String(name), arguments: JSON.stringify(args) })}`, init: shared };
 }
 
+/** Only the board's unfiltered task read can replace the last list. */
+export function isBoardTaskRead({params}: BoardMessage): boolean {
+  const args = boardObject(params?.arguments);
+  return params?.name === "goal_list" && args.brief === false &&
+    Object.keys(args).every(key => ["brief", "recentGoals", "waitQuestions", "waitResources"].includes(key));
+}
+
 export function boardStep(message: BoardMessage, context: ReturnType<typeof boardContext>): BoardStep {
   if (message?.jsonrpc !== "2.0") return { kind: "none" };
   const { id, method, params = {} } = message;
@@ -613,7 +620,8 @@ export function ProgressScreen({cache,scope}:{cache?:SessionViewCache;scope?:str
     const refuse = (id: number, message: string) => send({ id, error: { code: -32000, message } });
     const hear = async (event: MessageEvent) => {
       if (!frame.current || event.source !== frame.current.contentWindow) return;
-      const step = boardStep(event.data as BoardMessage, readContext());
+      const message = event.data as BoardMessage;
+      const step = boardStep(message, readContext());
       if (step.kind === "height") setHeight(step.height);
       if (step.kind === "plan") {
         history.replaceState(history.state, "", planAddress(window.location.href, step.topic, step.waits));
@@ -640,8 +648,7 @@ export function ProgressScreen({cache,scope}:{cache?:SessionViewCache;scope?:str
       if (step.kind !== "call") return;
       if(activeCopy.current&&step.init.method==="POST"){refuse(step.id,"Пока показана сохранённая копия. Дождитесь свежего списка.");return;}
       const requestedScope=scopeRef.current;
-      const tool=new URL(step.url,location.origin).searchParams;
-      const primary=tool.get("tool")==="goal_list"&&tool.get("arguments")==='{"brief":false}';
+      const primary = isBoardTaskRead(message);
       try {
         const response = await fetch(step.url, {...step.init, signal:controller.signal});
         if (!response.ok) {refuse(step.id, failureText(response.status));return;}
