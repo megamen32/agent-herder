@@ -84,10 +84,10 @@ class BuildLeasePath(unittest.TestCase):
     def test_two_worktrees_share_cache_and_release_outputs_after_detached_child(self):
         with tempfile.TemporaryDirectory(prefix="lease-") as temp:
             top = Path(temp)
-            front, commands, root, one, two = (top / name for name in ("front", "commands", "cache", "one", "two"))
-            for folder in (front, commands, root, one):
+            commands, root, one, two = (top / name for name in ("commands", "cache", "one", "two"))
+            for folder in (commands, root, one):
                 folder.mkdir(mode=0o700)
-            (front / "cargo").symlink_to(HERE / "build_lease.py")
+            front = top / ".local/bin"
             fixture = commands / "cargo"
             fixture.write_text(f"#!{sys.executable}\n" + FIXTURE)
             fixture.chmod(0o700)
@@ -101,9 +101,13 @@ class BuildLeasePath(unittest.TestCase):
             env = {key: value for key, value in os.environ.items()
                    if key not in cargo.OUTPUT_ENV | {"BUILD_LEASE_HELD", "BUILD_LEASE_CARGO_SCRATCH"}
                    and not key.startswith("SCCACHE_")}
-            env.update(PATH=f"{front}:{commands}:{env['PATH']}", BUILD_LEASE_BOOK=str(top / "book"),
-                       BUILD_LEASE_IO="0", BUILD_LEASE_HERDER="/nowhere", BUILD_LEASE_MEMORY="1000",
-                       BUILD_LEASE_WAIT="5")
+            env.update(HOME=str(top), PATH=f"{front}:{commands}:{env['PATH']}",
+                       BUILD_LEASE_HOST="server-100", BUILD_LEASE_SETTINGS=str(top / "herder.env"),
+                       BUILD_LEASE_BOOK=str(top / "book"), BUILD_LEASE_IO="0",
+                       BUILD_LEASE_HERDER="/nowhere", BUILD_LEASE_MEMORY="1000", BUILD_LEASE_WAIT="5")
+            subprocess.run(["bash", str(HERE / "install.sh"), "deploy", "a" * 40],
+                           env=env, check=True, timeout=15)
+            self.assertTrue((front / "cargo").is_symlink())
             self.assertIsNone(cargo.configured_root(top, env))
             self.assertEqual(cargo.configured_root(two, {**env, "BUILD_LEASE_CARGO_SCRATCH": ""}), "")
             cache_env = {**env, **cargo.cache_settings(root)}

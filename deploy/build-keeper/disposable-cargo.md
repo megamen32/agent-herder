@@ -39,8 +39,10 @@ their outputs are used by another process. Direct toolchain Cargo and
 nested invocations that already hold a lease do not acquire a new lease.
 In particular, don't prepend `~/.rustup/toolchains/.../bin` as in the
 AutoTelegramViews local build script: use `cargo +TOOLCHAIN` through
-`~/.local/bin/cargo`. An existing fallback HDD config is not changed by
-this patch; removing it or placing an explicit artifact target elsewhere
+`~/.local/bin/cargo`. The helper ships with that wrapper in Linux releases
+and fleet rollouts; use the installer, not a standalone copy of
+`build_lease.py`. An existing fallback HDD config is not changed by this
+patch; removing it or placing an explicit artifact target elsewhere
 must be planned separately for jobs that bypass or opt out of this route.
 
 To verify the lease without a Rust build, with `sccache` and `cc` on PATH:
