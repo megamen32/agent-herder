@@ -100,7 +100,16 @@ fn an_offer_that_went_on_is_left_out_with_its_note() {
         (vec![offer("x", 0), went_on("x", 1), letter("important", 2)], Some(vec![3])),
         (vec![offer("x", 0)], Some(vec![1])),
         (vec![went_on("x", 0)], Some(vec![1])),
-        (vec![offer("x", 0), task("x", "active")], None),
+        // A task in the delivery topic with the same id does not withdraw an offer.
+        (
+            vec![offer("x", 0).replace(r#"\"topic\":\"t\""#, r#"\"topic\":\"plan\""#), task("x", "active")],
+            Some(vec![1]),
+        ),
+        // Item news and actionable offers are independent in either order.
+        (vec![item("x", false, 0), offer("x", 1)], Some(vec![1, 2])),
+        (vec![offer("x", 0), item("x", false, 1)], Some(vec![1, 2])),
+        // Another hand-out can use the same item id for a different topic.
+        (vec![offer("x", 0), went_on("x", 1).replace("herder-hands-job-1", "herder-hands-job-2")], Some(vec![1, 2])),
         (vec![offer("x", 0), went_on("y", 1)], Some(vec![1, 2])),
         // A later offer after the note is not the one that went on.
         (vec![went_on("x", 0), offer("x", 1)], Some(vec![1, 2])),
@@ -110,7 +119,6 @@ fn an_offer_that_went_on_is_left_out_with_its_note() {
         (vec![offer("x", 0), went_on("x", 1).replace(r#""to":["b"]"#, r#""to":["c"]"#)], Some(vec![1])),
         // A second unmatched note remains visible.
         (vec![offer("x", 0), went_on("x", 1), went_on("x", 2), letter("important", 3)], Some(vec![3, 4])),
-
     ];
     for (lines, wanted) in cases {
         let got = wake(&lines).map(|(seqs, _)| seqs);
@@ -133,15 +141,16 @@ fn the_newest_letter_of_an_item_is_kept_and_the_order_stays() {
     assert_eq!(seqs, [2, 3, 4]);
 }
 
-
 #[test]
 fn carried_leaves_out_an_offer_and_its_note_when_the_item_went_elsewhere() {
     let channel = channel(&[
-        r#"{"from":"herder-hands-a","to":["dot"],"text":"Fix\n\nHow to answer: when you start, goal_set {\"topic\":\"plan\",\"me\":\"dot\",\"id\":\"item-a\",\"state\":\"active\"}. When you end."}"#,
-        r#"{"from":"herder-hands-a","to":["dot"],"tag":"log","text":"The item item-a went on to another worker; you need not answer it."}"#,
-        r#"{"from":"lead","to":["dot"],"tag":"important","text":"Keep this useful letter."}"#,
+        offer("x", 0),
+        offer("y", 1),
+        went_on("y", 2),
+        letter("important", 3),
+        went_on("x", 4),
     ]);
-    let letters: Vec<&Post> = channel.posts.iter().collect();
+    let letters = channel.posts.iter().collect();
     let seqs: Vec<u64> = carried(&channel, letters).iter().map(|post| post.seq).collect();
-    assert_eq!(seqs, [3]);
+    assert_eq!(seqs, [4]);
 }
