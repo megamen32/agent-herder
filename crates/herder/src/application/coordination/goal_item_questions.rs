@@ -110,10 +110,10 @@ mod tests {
     fn only_open_item_questions_with_a_short_title() {
         let rows = questions("proj", &fold(&[
             json!({"type":"task","id":"explicit","from":"a","text":"Long","title":"Short",
-                "state":"open","question":{"text":"Pick?","options":["A"]}}),
+                "state":"open","needsOwner":true,"question":{"text":"Pick?","options":["A"]}}),
             json!({"type":"task","id":"line","from":"a","text":"First\nSecond",
-                "state":"open","question":{"text":"Pick?","options":["A"]}}),
-            json!({"type":"task","id":"closed","from":"a","text":"Done","state":"done","question":{"text":"Pick?","options":["A"]}}),
+                "state":"open","needsOwner":true,"question":{"text":"Pick?","options":["A"]}}),
+            json!({"type":"task","id":"closed","from":"a","text":"Done","state":"done","needsOwner":true,"question":{"text":"Pick?","options":["A"]}}),
             json!({"type":"task","id":"quiet","from":"a","text":"No question","state":"open"}),
         ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n")));
         let mut titles: Vec<_> = rows
