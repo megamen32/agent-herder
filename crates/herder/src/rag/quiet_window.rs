@@ -118,8 +118,12 @@ mod tests {
         assert_eq!(first, QuietDecision::Waiting);
         let (old, near) = observe(old, &source, at(600));
         assert_eq!(near, QuietDecision::Waiting);
-        let (_, boundary) = observe(old, &source, at(601));
+        let (old, just_before) = observe(old, &source, Duration::from_millis(600_999));
+        assert_eq!(just_before, QuietDecision::Waiting);
+        let (old, boundary) = observe(old, &source, Duration::from_millis(601_000));
         assert_eq!(boundary, QuietDecision::ObservedQuiet);
+        let (_, after) = observe(old, &source, Duration::from_millis(601_001));
+        assert_eq!(after, QuietDecision::ObservedQuiet);
     }
 
     #[test]
