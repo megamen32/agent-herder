@@ -22,12 +22,16 @@ fn address() -> SessionAddress {
     }
 }
 
-struct Native {
+struct Native<'a> {
     instance: InstanceRef,
     folder: Option<String>,
     calls: Cell<usize>,
+    catalog: Option<&'a dyn Fn() -> Vec<String>>,
 }
-impl BoundedFreshRootCreate for Native {
+impl BoundedFreshRootCreate for Native<'_> {
+    fn account_create_models(&self) -> Vec<String> {
+        self.catalog.map_or_else(Vec::new, |catalog| catalog())
+    }
     fn instance(&self) -> &InstanceRef {
         &self.instance
     }
@@ -39,7 +43,7 @@ impl BoundedFreshRootCreate for Native {
         Ok(address())
     }
 }
-impl BoundedNativeHandoff for Native {
+impl BoundedNativeHandoff for Native<'_> {
     fn session_place(&self, _: &SessionAddress) -> SessionPlace {
         SessionPlace { folder: self.folder.clone(), model: None }
     }
@@ -48,12 +52,12 @@ impl BoundedNativeHandoff for Native {
         Ok(Admission::from(NativeReceipt { target: plan.target, native_id: "receipt".into() }))
     }
 }
-impl SessionRefIssuer for Native {
+impl SessionRefIssuer for Native<'_> {
     fn issue(&self) -> Result<SessionRef, RegistryUnavailable> {
         Ok(SessionRef("session".into()))
     }
 }
-impl ScopeGenerationIssuer for Native {
+impl ScopeGenerationIssuer for Native<'_> {
     fn issue(&self) -> Result<String, ()> {
         Ok("scope".into())
     }
@@ -86,10 +90,15 @@ fn a_project_refuses_a_foreign_account_at_create_and_at_every_turn() {
         grant(PrivateResource::Session(SessionRef("session".into()))),
         grant(PrivateResource::Resource(format!("instance:{instance}"))),
     ];
-    let native = |folder: Option<&str>| Native { instance: address().instance, folder: folder.map(str::to_owned), calls: Cell::new(0) };
+    let native = |folder: Option<&str>| Native {
+        instance: address().instance,
+        folder: folder.map(str::to_owned),
+        calls: Cell::new(0),
+        catalog: None,
+    };
     let expected = "account_not_allowed: project films takes only gpt two, this session runs on gpt one";
 
-    let create = |key: &str, folder: &str, control: &Native| {
+    let create = |key: &str, folder: &str, control: &Native<'_>| {
         let intent = format!("create-{key}");
         let task = format!("task-{key}");
         let request = CreateRequest { intent_id: &intent, task_id: &task, request_key: key, specification: "text", now: "now", retain_until: "later" };
@@ -101,7 +110,7 @@ fn a_project_refuses_a_foreign_account_at_create_and_at_every_turn() {
     assert_eq!(control.calls.get(), 0, "nothing reaches the adapter");
     assert!(matches!(create("b", "/w/free", &control), CreateResult::Created(_)));
 
-    let turn = |key: &str, control: &Native| {
+    let turn = |key: &str, control: &Native<'_>| {
         let target = address();
         let plan = || DispatchPlan { target: address(), mode: SendMode::Start, expected_turn: None };
         let binding = ReceiptBinding { intent_id: key, principal: "alice", target_ref: "session", request_key: key, address: &target };
@@ -116,4 +125,91 @@ fn a_project_refuses_a_foreign_account_at_create_and_at_every_turn() {
     // Another project and a folder nobody can tell go on.
     assert_eq!(turn("t2", &native(Some("/w/free"))).1, 1);
     assert_eq!(turn("t3", &native(None)).1, 1);
+}
+
+#[test]
+fn an_account_mapping_removed_during_catalog_lookup_cannot_admit_a_start() {
+    use serde_json::json;
+
+    let (_root, path, gate) = v4_fixture();
+    drop(gate);
+    owner_store(&path);
+    let settings = tempfile::tempdir().unwrap();
+    let project = settings.path().join("films");
+    std::fs::create_dir(&project).unwrap();
+    let write_settings = |places| {
+        std::fs::write(
+            settings.path().join("worker-models.json"),
+            json!({
+                "accountPlaces": places,
+                "projects": {"films": {"folder": project, "onlyAccounts": ["gpt/allowed"]}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_settings(json!({"gpt/allowed": ["any-harness/pool/model"]}));
+
+    let authority = ScopedAuthority::new(path.clone(), path.with_file_name("gate"), "v5-fixture".into())
+        .unwrap()
+        .with_account_limits(Some(ChannelStore::new(settings.path())));
+    let lookups = Cell::new(0);
+    let list_catalog = || {
+        lookups.set(lookups.get() + 1);
+        let (gate, writer) = authority
+            .lock_bounded(std::time::Duration::ZERO)
+            .expect("catalog lookup must leave the canonical gate free");
+        drop(writer);
+        drop(gate);
+        write_settings(json!({}));
+        vec!["pool/model".into()]
+    };
+    let control = Native {
+        instance: address().instance,
+        folder: None,
+        calls: Cell::new(0),
+        catalog: Some(&list_catalog),
+    };
+    let principal = PrincipalId("alice".into());
+    let identity = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal { id: principal.clone() }),
+        None,
+    );
+    let instance = serde_json::to_string(&control.instance).unwrap();
+    let grants = [Grant {
+        principal,
+        resource: PrivateResource::Resource(format!("instance:{instance}")),
+        action: Action::Write,
+    }];
+    let request = CreateRequest {
+        intent_id: "create-a",
+        task_id: "task-a",
+        request_key: "a",
+        specification: "text",
+        now: "now",
+        retain_until: "later",
+    };
+    let options = CodexCreateOptions {
+        cwd: Some(project.to_str().unwrap().into()),
+        ..Default::default()
+    };
+    let result = authority
+        .create_bound_root(
+            &identity,
+            &grants,
+            &control,
+            &control,
+            &control,
+            &request.into_payload_request(),
+            &options,
+        )
+        .unwrap();
+    assert!(
+        matches!(&result, CreateResult::DefinitelyNotSent { reason }
+            if reason.starts_with("account_not_allowed: project films ")
+                && reason.contains("account could not be determined")),
+        "{result:?}"
+    );
+    assert_eq!(lookups.get(), 1, "evaluate the result of one catalog lookup");
+    assert_eq!(control.calls.get(), 0, "no native create may use the stale mapping");
 }
