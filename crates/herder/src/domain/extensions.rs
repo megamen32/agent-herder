@@ -39,6 +39,7 @@ pub enum ExtensionScope {
 pub struct KindSupport {
     pub scopes: Vec<String>,
     pub actions: Vec<String>,
+    pub enable_by_display_name: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -64,6 +65,7 @@ impl ExtensionCaps {
             Some(KindSupport {
                 scopes: words("scopes"),
                 actions: words("actions"),
+                enable_by_display_name: block.get("enableByDisplayName").and_then(Value::as_bool) == Some(true),
             })
         };
         Self {

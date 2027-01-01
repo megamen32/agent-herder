@@ -87,6 +87,9 @@ export function projectRoutes(policy: unknown): Array<{ project: string; profile
   });
 }
 
+const buildLeaseWarning = (view: SettingsView): string | undefined =>
+  (view as SettingsView & { buildLeaseWarning?: string }).buildLeaseWarning;
+
 export function SettingsScreen({
   tab,
   onTabChange,
@@ -204,9 +207,9 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
     // and the answer of the nodes is the confirmation of the delivery. The
     // panel never says "применено" on its own.
     const common = touchesCommonSettings(view, ids);
-    setNotice(common
+    setNotice(buildLeaseWarning(result.view) ?? (common
       ? "Записано. Доставка общих настроек на узлы — в блоке «Общие настройки флота»."
-      : "Записано.");
+      : "Записано."));
     if (common) setDelivery((value) => value + 1);
     await reload();
   };
@@ -256,7 +259,7 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
       return;
     }
     setView(result.view);
-    setNotice(`Откат выполнен: ${record.key}`);
+    setNotice(buildLeaseWarning(result.view) ?? `Откат выполнен: ${record.key}`);
     await reload();
   };
 
@@ -305,7 +308,17 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
                     </details>
                   </td>
                   <td>
-                    {secret ? (
+                    {key === "BUILD_LEASE_ENABLED" ? (
+                      <label className="herder-settings-switch">
+                        <input
+                          type="checkbox"
+                          checked={!["0", "off", "no", "false"].includes((drafts[key] ?? recordValue(record)).trim().toLowerCase())}
+                          onChange={(event) => setDrafts((previous) => ({ ...previous, [key]: event.target.checked ? "1" : "0" }))}
+                          aria-label={`${record.humanName}: включено`}
+                        />
+                        {!["0", "off", "no", "false"].includes((drafts[key] ?? recordValue(record)).trim().toLowerCase()) ? "включено" : "выключено"}
+                      </label>
+                    ) : secret ? (
                       <span className="herder-settings-secret">
                         {record.desired.fingerprint ? `задан · ${record.desired.fingerprint}` : "не задан"}
                       </span>

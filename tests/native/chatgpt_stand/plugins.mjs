@@ -9,6 +9,7 @@ const apps = new Map(); // connector id -> {name, url, oauth, link}
 const plugin = ([id, app]) => ({ id: "plugin_" + id, name: "dev-" + id.slice(9), scope: "USER", status: "ENABLED", canonical_app_id: id, connector_id: id, release: { display_name: app.name } });
 const add = (name, url, oauth, link) => { const id = "asdk_app_" + randomBytes(16).toString("hex"); apps.set(id, { name, url, oauth, link }); return id; };
 add("gptadmin", LOGIN + "/existing", true, "ACTIVE");
+add("Документы команды", LOGIN + "/saved", true, "ACTIVE"); // a name as a person types it, for enable
 export const appsNow = () => [...apps.values()];
 
 function pageMain(account, plugins, app, oauth) {

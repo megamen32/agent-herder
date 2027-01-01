@@ -171,6 +171,22 @@ impl CodexReader {
         result
     }
 
+    pub fn observe_workflow_turn(
+        &mut self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        last_message_id: Option<&str>,
+    ) -> crate::workflows::AskObservation {
+        use crate::workflows::{AskObservation, codex_ask_observation, workflow_read_error};
+        match self.read_workflow_turn(thread_id, turn_id) {
+            Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
+            Err(error) => AskObservation {
+                read_error: Some(workflow_read_error(error)),
+                ..AskObservation::default()
+            },
+        }
+    }
+
     /// Bounded workflow read. Summary turns omit item progress and can omit
     /// the item following commentary, so read the bound turn's actual tail.
     pub fn read_workflow_turn(

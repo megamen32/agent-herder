@@ -78,10 +78,10 @@ async function getJson<T>(path: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-/** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). */
-export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null };
+/** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). `endAt`: the reset the mark counts to when a held free reset comes before the provider's one; `note`: why one is left to burn. */
+export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null; endAt?: number | null; note?: string | null };
 export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
-export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; left?: Array<{ model: string; tokens: number }> };
+export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; left?: Array<{ model: string; tokens: number; items?: number }> };
 type Band = { low: number; high: number };
 type ModelRate = {
   model: string; level: "good" | "rough" | "none"; estimated: boolean; accuracy: string; steps: number;
@@ -114,13 +114,16 @@ const leftRows = (s: Subscription) => s.known && Array.isArray(s.left) ? s.left.
 export const leftScale = (subs: readonly Subscription[]) => subs.flatMap(leftRows).reduce((max, row) => Math.max(max, row.tokens), 0) || 1;
 const leftCount = (tokens: number, compact = true) => tokens > 0 && tokens < 1 ? "< 1 токена" : `${compact && tokens >= 1e6 ? tokensShort(tokens) : numberRu(tokens, 0)} токенов`;
 const leftDetails = "Оценка по прошлому расходу недельного лимита; не учитывает окно 5 ч.";
+const itemsPlural = new Intl.PluralRules("ru-RU");
+const itemWords: Record<string, string> = { one: "дело", few: "дела" };
+const itemsCount = (items: number) => `≈ ${numberRu(items, 0)} ${itemWords[itemsPlural.select(items)] ?? "дел"}`;
 export function LimitTokensLeft({ sub, scale }: { sub: Subscription; scale: number }) {
   const rows = leftRows(sub);
   if (!rows.length) return sub.known ? <div className="limit-left-unknown" title={leftDetails}>Нет оценки остатка токенов</div> : null;
   return <div className="limit-left" title={leftDetails}>
     <small>Примерно осталось до сброса недели</small>
-    {rows.map(({ model, tokens }) => <div key={model} className="limit-left-row">
-      <div className="limit-left-label"><span>{humanModelName(model)}</span><b>{leftCount(tokens)}</b></div>
+    {rows.map(({ model, tokens, items }) => <div key={model} className="limit-left-row">
+      <div className="limit-left-label"><span>{humanModelName(model)}</span><b>≈ {leftCount(tokens)}{items != null && Number.isSafeInteger(items) && items >= 0 ? ` · ${itemsCount(items)}` : ""}</b></div>
       <div className="limit-left-track" role="img" aria-label={`${humanModelName(model)}: примерно ${leftCount(tokens, false)}; ${leftDetails}`}><div className="limit-left-fill" style={{ width: `${share(tokens / scale * 100)}%` }} /></div>
     </div>)}
   </div>;
@@ -192,7 +195,8 @@ export function LimitBar({ window: w, now = new Date() }: { window: LimitWindow;
       {passed != null && <span className="limit-bar-mark" role="img" aria-label={w.aria || w.caption || `Прошло ${Math.round(passed)} % периода`} style={{ left: `${passed}%` }} />}
     </div>
     {passed != null && w.caption && <small className="limit-bar-caption" aria-hidden="true" style={{ marginLeft: `${passed}%`, transform: `translateX(-${passed}%)` }}>{w.caption}</small>}
-    {w.resetAt ? <small className="limit-bar-reset">{resetText(w.resetAt, now)}</small> : null}
+    {w.note ? <small className="limit-bar-reset">{w.note}</small> : null}
+    {(w.endAt ?? w.resetAt) ? <small className="limit-bar-reset">{resetText(w.endAt ?? w.resetAt ?? 0, now)}</small> : null}
   </div>;
 }
 
@@ -235,7 +239,7 @@ export function LimitPeekBody({ board, accounts = [], now = new Date() }: { boar
       <span>{w.name}</span>
       <div className="limit-bar-track"><div className="limit-bar-fill" style={{ width: `${share(w.usedPercent)}%` }} />{w.passedPercent != null && <span className="limit-bar-mark" style={{ left: `${share(w.passedPercent)}%` }} />}</div>
       <b>{Math.round(w.usedPercent)} %</b>
-      <small>{w.resetAt ? peekReset(w.resetAt, now) : ""}</small>
+      <small>{(w.endAt ?? w.resetAt) ? peekReset(w.endAt ?? w.resetAt ?? 0, now) : ""}</small>
     </div>) : <small>{sub.reason ?? "Остаток неизвестен"}</small>}
     <LimitTokensLeft sub={sub} scale={scale} />
   </div>)}

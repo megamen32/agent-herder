@@ -33,7 +33,7 @@ fn occupancy(lease: &Value) -> Map<String, Value> {
 
 /// `known`: registered resources with what they are. `live`: whatever is held
 /// or waited for now, registered or not.
-pub fn overview(known: Vec<(String, String)>, live: Vec<(String, Value)>) -> Value {
+pub fn overview(known: Vec<(String, String)>, live: Vec<(String, Value)>) -> Vec<Value> {
     let mut rows: BTreeMap<String, Map<String, Value>> =
         known.into_iter().map(|(resource, what)| (resource, Map::from_iter([("what".into(), json!(what))]))).collect();
     for (resource, lease) in live {
@@ -60,10 +60,10 @@ mod tests {
         });
         let bare = json!({"holder": {"session_id":"c","expires_at":1_798_117_800,"holder_info":null,"until":null}, "queue": []});
         assert_eq!(
-            overview(
+            json!(overview(
                 vec![("phone".into(), "Samsung".into()), ("herder-restart".into(), "service".into())],
                 vec![("herder-restart".into(), held), ("unregistered".into(), bare), ("broken".into(), json!({"unavailable":true}))],
-            ),
+            )),
             json!([
                 {"resource_ref":"broken","unavailable":true},
                 {"resource_ref":"herder-restart","what":"service","holder":"a","expires":"16:10 MSK 24.12","purpose":"rollout","until":"run:7","queue":["b"]},

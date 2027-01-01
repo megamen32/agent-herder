@@ -210,23 +210,25 @@ impl Source<'_> {
                 let (files, changes) = ((*files).clone(), changes.to_vec());
                 let for_write = changes.clone();
                 match blocking(move || {
-                    Ok(json!(for_write
+                    let mut failed = false;
+                    Ok(for_write
                         .iter()
                         .map(|change| {
-                            match harness_files::apply::apply(&files, change) {
-                                Ok(receipt) => json!(receipt),
-                                Err(code) => json!({"code":code, "effect":"none"}),
+                            if failed {
+                                return Err(Refusal::nothing_changed("batch_stopped"));
                             }
+                            harness_files::apply::apply(&files, change)
+                                .map(|receipt| json!(receipt))
+                                .map_err(|code| {
+                                    failed = true;
+                                    Refusal::nothing_changed(code)
+                                })
                         })
-                        .collect::<Vec<_>>()))
+                        .collect())
                 })
                 .await
                 {
-                    Ok(Value::Array(values)) => values.into_iter().map(Ok).collect(),
-                    Ok(_) => changes
-                        .iter()
-                        .map(|_| Err(Refusal::nothing_changed("source_unavailable")))
-                        .collect(),
+                    Ok(results) => results,
                     Err(code) => changes
                         .iter()
                         .map(|_| Err(Refusal::nothing_changed(code)))

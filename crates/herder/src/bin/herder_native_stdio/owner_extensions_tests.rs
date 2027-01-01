@@ -127,6 +127,37 @@ async fn a_change_is_refused_with_the_reason_and_what_it_was_about() {
     assert_eq!((&value["name"], &value["instance_ref"]), (&json!("docs"), &json!("one")));
 }
 
+#[tokio::test]
+async fn only_a_declared_enable_takes_the_name_the_account_shows() {
+    let identity = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal { id: PrincipalId("local-owner".into()) }),
+        None,
+    );
+    use herder::adapters::ahap_dispatch::local_extensions;
+
+    let mut ids = local_extensions("chatgpt");
+    ids["extensions"]["mcp"].as_object_mut().unwrap().remove("enableByDisplayName");
+    let display = local_extensions("chatgpt");
+    // `source_unavailable`: past the name rule, stopped only because the test owner has no adapter.
+    for (caps, change, name, code) in [
+        (&display, "enable", "Документы команды", "source_unavailable"),
+        (&display, "enable", "Docs v2", "source_unavailable"),
+        (&display, "add", "Docs v2", "invalid_name"),
+        (&ids, "enable", "Docs v2", "invalid_name"),
+    ] {
+        let arguments =
+            json!({"action":"set_extension","instance_ref":"one","change":change,"kind":"mcp","name":name});
+        let request = Request::Discover(serde_json::from_value(arguments).unwrap());
+        let value = call(&identity, &request, &policy(), caps, Source::None)
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let row = if value["results"].is_array() { &value["results"][0] } else { &value };
+        assert_eq!(row["code"], code, "{change} {name}");
+    }
+}
+
 #[test]
 fn a_request_becomes_one_change_of_the_contract() {
     use herder::adapters::ahap_contract::by_name;
