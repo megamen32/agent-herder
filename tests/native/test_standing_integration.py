@@ -173,6 +173,15 @@ class StandingIntegrationTest(unittest.TestCase):
             with self.subTest(conclusion=conclusion, base=base):
                 self.assertEqual(queue.awaits_rerun(conclusion, base, "built-on", "tip"), waits)
 
+    def test_a_push_to_one_member_of_a_red_batch_does_not_rejoin_the_others_whole(self):
+        gh = FakeGitHub()
+        self.tick(gh, pulls(5))
+        gh.finish("failure")
+        pushed = [[1, "new-head"], *pulls(5)[1:]]
+        self.tick(gh, pushed)
+        self.assertEqual(gh.published[-1]["group"], pulls(5)[1:3])
+        self.assertEqual(gh.published[-1]["rest"], [pulls(5)[3:]])
+
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()
         self.tick(gh, pulls(1))

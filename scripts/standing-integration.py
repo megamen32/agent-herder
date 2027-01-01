@@ -72,6 +72,8 @@ def tick(github, mode, candidates, urgent):
                         if not github.promote(base, tip):
                             return f"{tip} checked, not promoted: main moved, or its rules refused the update"
                         base = tip
+            elif conclusion == "failure":  # A member changed: keep narrowing down the others.
+                rest = split([p for p in group if p in candidates]) + batch["rest"]
 
     # A priority label goes first, including during bisection. Never skip unfinished halves.
     # In check-only mode the certified heads still have open PRs.
