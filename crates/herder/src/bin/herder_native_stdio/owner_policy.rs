@@ -17,6 +17,7 @@ fn listing_failure(error: &rusqlite::Error) -> &'static str {
     use rusqlite::ErrorCode;
     match error.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "policy_unavailable:sqlite_busy",
+        Some(ErrorCode::OperationInterrupted) => "policy_unavailable:sqlite_interrupted",
         Some(ErrorCode::SystemIoFailure | ErrorCode::DiskFull | ErrorCode::CannotOpen |
             ErrorCode::DatabaseCorrupt) => "policy_unavailable:sqlite_storage",
         _ => "policy_unavailable:sqlite_query_or_schema",
@@ -365,6 +366,16 @@ impl herder::application::scoped_stop::create_prompt::FreshSessionGrantPolicy fo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_interrupt_has_a_fixed_diagnostic() {
+        let error = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        );
+        assert_eq!(listing_failure(&error), "policy_unavailable:sqlite_interrupted");
+    }
+
     use herder::domain::address::NodeRef;
     #[test]
     fn member_grants_keep_exact_principal_session_and_action() {

@@ -237,6 +237,7 @@ fn native_search_with_metadata(
 pub(in super::super) fn error(code: &str) -> CallToolResult {
     let category = match code {
         "policy_unavailable:sqlite_busy" => Some("sqlite_busy"),
+        "policy_unavailable:sqlite_interrupted" => Some("sqlite_interrupted"),
         "policy_unavailable:sqlite_storage" => Some("sqlite_storage"),
         "policy_unavailable:sqlite_query_or_schema" => Some("sqlite_query_or_schema"),
         _ => None,
