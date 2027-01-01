@@ -39,13 +39,28 @@ def test_every_lane_leaves_its_mark_and_asks_for_it():
     for lane, name in [("core", "rust-core-tests"), ("native", "native-recovery"), ("browser", "browser-full")]:
         condition = re.search(r"^    if: (.+)$", job(FLOW, name), re.M)[1]
         # `!cancelled()`: without a gate (a PR, the night) or with a broken one the tests run.
-        assert condition.endswith(" && !cancelled()") and f"needs.tested.outputs.{lane} != 'true'" in condition
+        assert " && !cancelled()" in condition and f"needs.tested.outputs.{lane} != 'true'" in condition
 
 
 def test_the_fast_tier_runs_on_a_batch_too():
     condition = re.search(r"^    if: (.+)$", job(FLOW, "rust-fast"), re.M)[1]
-    assert condition == ("${{ github.event_name == 'pull_request' && !cancelled() && needs.scope.result != 'skipped'"
-                         " && needs.scope.outputs.docs-only != 'true' }}")
+    # A stranger's PR is classified first; the joined integration tree has no classification.
+    assert "github.event_name == 'pull_request'" in condition and "|| (inputs.integration" in condition
+    assert "needs.scope.result != 'skipped'" in condition and "needs.scope.outputs.docs-only != 'true'" in condition
     # A batch carries `full-ci`: its paths are never classified, so it can never count as documentation only.
     guard = "if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')"
     assert job(FLOW, "scope").count(guard) == 2
+    for name in ("browser-full", "rust-core-build", "rust-core-tests", "native-recovery"):
+        block = job(FLOW, name)
+        assert "needs.rust-fast.result == 'success'" in block
+        assert "needs.architecture.result == 'success'" in block
+        assert "needs.routing.result == 'success'" in block
+
+
+def test_the_fast_tier_plans_against_main_without_a_pr_base():
+    # After an integration push there is no github.base_ref.
+    planner = job(FLOW, "rust-fast").split("- name: Affected crates\n", 1)[1].split("\n      - ", 1)[0]
+    assert "format('origin/{0}', github.base_ref || 'main')" in planner
+    assert 'scripts/affected-crates.py "$BASE_REF"' in planner
+    # Explicit bash uses pipefail: a failed planner must not look like an empty plan.
+    assert "shell: bash" in planner
