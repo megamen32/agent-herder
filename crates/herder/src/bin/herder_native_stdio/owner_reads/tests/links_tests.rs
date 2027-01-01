@@ -64,7 +64,12 @@ use super::*;
     fn messages_resolve_an_exact_registered_native_session_id_without_adoption() {
         let mut f = Fixture::new();
         f.policy.harness = "external-ahap".into();
-        f.create("alice", "owned-ses", &f.policy.instance, "tenant::thread");
+        // External harnesses must prove their exact owner through a bound creation
+        // receipt. Legacy registrations alone are not authority for a new profile.
+        f.create_with_harness(
+            "alice", "owned-ses", &f.policy.instance, "tenant::thread",
+            Some(&f.policy.harness),
+        );
         assert!(
             authorize_reference(&identity("bob"), &f.policy, &f.policy.instance, "tenant::thread")
                 .is_err()
@@ -93,6 +98,31 @@ use super::*;
             "tenant::thread"
         );
         assert_eq!(result["page"]["messages"][0]["text"], "native read");
+    }
+    #[test]
+    fn external_native_reads_never_adopt_unbound_or_mismatched_receipts() {
+        let mut f = Fixture::new();
+        f.policy.harness = "external-ahap".into();
+        f.create("alice", "legacy-ses", &f.policy.instance, "tenant::legacy");
+        f.create_with_harness(
+            "alice", "other-ses", &f.policy.instance, "tenant::other",
+            Some("another-ahap"),
+        );
+        f.create_with_harness(
+            "bob", "foreign-ses", &f.policy.instance, "tenant::foreign",
+            Some(&f.policy.harness),
+        );
+        for native in ["tenant::unknown", "tenant::legacy", "tenant::other", "tenant::foreign"] {
+            let result = payload(f.invoke(
+                catalog::Request::Session(catalog::Session::Messages {
+                    session_ref: native.into(),
+                    cursor: None,
+                    last: None,
+                }),
+                never,
+            ));
+            assert_eq!(result["code"], "unauthorized", "{native}");
+        }
     }
     #[test]
     fn incomplete_or_malformed_export_is_not_silently_repaired() {
