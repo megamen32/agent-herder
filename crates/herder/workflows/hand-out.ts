@@ -141,6 +141,7 @@ export function advance(f: Follower, seen: Seen): Move {
     return { move: "sleep", next: { ...f, plain: 1, errors: 0, delayMs: interval } };
   }
   if (checks.pending.length) {
+    if (f.last) return finish(f.base, neverFinished, "not_done");
     return { move: "sleep", next: { ...rest, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, checkCeiling) } };
   }
   if (!checks.failed.length) return finish(f.base, "all checks green");
@@ -207,7 +208,9 @@ async function graded(url: string): Promise<"green" | "red" | undefined> {
     }
     const next = advance(follower, seen);
     if (next.move !== "sleep") break;
-    follower = next.next;
+    follower = next.next.plain
+      ? { ...next.next, delayMs: Math.max(next.next.delayMs, firstLook * 2) }
+      : next.next;
   }
   return undefined;
 }

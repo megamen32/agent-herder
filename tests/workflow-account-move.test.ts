@@ -69,8 +69,14 @@ function world(over: { cut?: "applied" | "failed" | "claimed" | "untouched"; sav
     return tools[name](args);
   });
   vi.stubGlobal("sleep", async () => { sleeps++; if (over.cut === "claimed") done("consumed"); });
-  vi.stubGlobal("exec", async () => ({ exitCode: audit ? 0 : 1, stdout: audit }));
-  return { calls, slept: () => sleeps };
+  const auditPath = "/var/lib/bezbrowser/test/state/account-transfer/audit.jsonl";
+  const auditReads: string[][] = [];
+  vi.stubGlobal("exec", async ({ argv }: { argv: string[] }) => {
+    if (argv[0] === "/bin/sh") return { exitCode: 0, stdout: auditPath };
+    auditReads.push(argv);
+    return { exitCode: audit ? 0 : 1, stdout: audit };
+  });
+  return { calls, auditReads, auditPath, slept: () => sleeps };
 }
 const real = (calls: any[]) => calls.filter(c => c.name === "browser_account_apply" && !c.args.dry_run);
 
@@ -95,11 +101,12 @@ test("a move with apply writes once and answers from what the target said", asyn
 });
 
 test("a move cut by a restart is read back from the bridge and never sent twice", async () => {
-  const { calls, slept } = world({ cut: "applied" });
+  const { calls, auditReads, auditPath, slept } = world({ cut: "applied" });
   expect(await main({ ...asked, apply: true })).toMatchObject({ state: "consumed", said: tell("consumed") });
   expect(real(calls)).toHaveLength(1);
   expect(calls.at(-1)).toMatchObject({ name: "browser_account_list", args: {}, onCut: "repeat" });
   expect(slept()).toBe(0);
+  expect(auditReads).toEqual([["grep", "-h", "-F", "s1", auditPath]]);
 });
 
 test("a snapshot the bridge is still applying is waited for, and one it never claimed is not a move", async () => {

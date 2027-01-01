@@ -51,7 +51,7 @@ test.each([
   [{ delayMs: 3600000 }, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
   [{}, { kind: "read", pull: { ...bad, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{}, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
-  [{}, { kind: "read", pull: bad }, { move: "repair", note: failure, next: base }],
+  [{}, { kind: "read", pull: bad }, { move: "repair", note: failingCheck, next: base }],
   [{}, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
   [{}, { kind: "read", pull: { ...good, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
   [{}, { kind: "read", pull: { ...empty, conflict: null, base: "main" } }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
@@ -62,7 +62,7 @@ test.each([
   [{ repairs: 2 }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failingCheck}` }],
   [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
   [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 180000 } }],
-] as [Partial<typeof base>, any, any][])("what the follower decides %#", (over, seen, expected) => {
+] as [Partial<typeof base> & { plain?: number; last?: boolean }, any, any][])("what the follower decides %#", (over, seen, expected) => {
   expect(advance({ ...base, ...over }, seen)).toEqual(expected);
 });
 /** An item whose worker answers with a PR; `looks` are the states GitHub shows. */
