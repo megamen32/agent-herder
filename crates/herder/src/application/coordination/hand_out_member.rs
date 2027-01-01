@@ -4,7 +4,7 @@
 //! the item says about its work. The workflow `hand-out` posts and waits.
 
 use super::channel::{Channel, GoalState, HOLD_MS, Post, Standing, Task, quiet_for, standing};
-use super::hand_out::{ANSWER_PART, BUILD_PART, LIST_PART, WORK_PART};
+use super::hand_out::{ANSWER_PART, LIST_PART, WORK_PART};
 use super::take;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -95,12 +95,11 @@ pub fn asks_for_work(post: &Post) -> bool {
 pub fn letter(task: &Task, topic: &str, member: &str, prompt: &str, folder: &str) -> String {
     let at = |state: &str| format!(r#"goal_set {{"topic":"{topic}","me":"{member}","id":"{}","state":"{state}"}}"#, task.id);
     let how = format!(
-        "{HOW} {}. When you end, the same with \"state\":\"done\", or \"blocked\" if you cannot, and in note the result and the PR address. On server-100 build and test with the ordinary command from PATH (`cargo test`): it takes its share of the machine by itself and waits when there is no room. Look at ALL check runs of the head.",
+        "{HOW} {}. When you end, the same with \"state\":\"done\", or \"blocked\" if you cannot, and in note the result and the PR address. Look at ALL check runs of the head.",
         at("active"),
     );
     let rest = prompt
         .replace(WORK_PART, &format!("Work in {folder} on server-100, through GPT Admin (shell:server-100), and follow its AGENTS.md. The own workspace of a coding thread is read-only: tell every thread you start to use GPT Admin as well."))
-        .replace(BUILD_PART, "")
         .replace(LIST_PART, "")
         .replace(ANSWER_PART, "");
     format!("{}\n\n{how}\n\n{}", task.goal.text.trim(), rest.trim())
