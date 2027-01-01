@@ -175,7 +175,24 @@ impl WorkflowRepository {
             revision: definition.revision,
             created_at_ms: now,
         });
+        let known: Vec<String> = file
+            .automations
+            .iter()
+            .filter(|item| item.workflow == name)
+            .map(|item| item.automation_ref.clone())
+            .collect();
         sync_automations(&mut file, &definition, now, false)?;
+        if source_starts_disabled(source) {
+            // Only a new schedule starts switched off; what the owner switched on the page stays.
+            for automation in file
+                .automations
+                .iter_mut()
+                .filter(|item| item.workflow == name && !known.contains(&item.automation_ref))
+            {
+                automation.enabled = false;
+                automation.next_fire_at_ms = None;
+            }
+        }
         if was_archived {
             workflows_core::lifetime::reschedule_missed_cron(&mut file.automations, name, now, &next_workflow_cron);
         }

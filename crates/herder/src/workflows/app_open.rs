@@ -76,6 +76,12 @@ impl WorkflowApplication {
         let mut lines = self.workflows.sync_release_workflows();
         #[cfg(unix)]
         lines.extend(memory_tidy::install(self));
+        #[cfg(unix)]
+        if self.owner_instance() == Some("opencode-noticeplace-local")
+            && let Err(error) = self.workflows.install_skill_review()
+        {
+            lines.push(format!("attention: skill-review not saved: {error}"));
+        }
         lines
     }
 

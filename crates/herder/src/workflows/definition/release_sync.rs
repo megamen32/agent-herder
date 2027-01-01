@@ -29,10 +29,13 @@ const RELEASE_WORKFLOWS: &[(&str, &str)] = &[
     ("merge-green", include_str!("../../../workflows/merge-green.ts")),
     ("nightly-live-path", include_str!("../../../workflows/nightly-live-path.ts")),
     ("np-repair", include_str!("../../../workflows/np-repair.ts")),
-    ("skill-review", include_str!("../../../workflows/skill-review.ts")),
+    (SKILL_REVIEW_NAME, SKILL_REVIEW_SOURCE),
     ("unfinished-review", include_str!("../../../workflows/unfinished-review.ts")),
     ("worktree-sweep", include_str!("../../../workflows/worktree-sweep.ts")),
 ];
+
+const SKILL_REVIEW_NAME: &str = "skill-review";
+const SKILL_REVIEW_SOURCE: &str = include_str!("../../../workflows/skill-review.ts");
 
 const HISTORY: &str = include_str!("../../../workflows/history.sha256");
 
@@ -110,6 +113,17 @@ impl WorkflowRepository {
         let temporary = path.with_extension("json.tmp");
         fs::write(&temporary, serde_json::to_vec_pretty(sources).map_err(invalid_data)?)?;
         fs::rename(temporary, path)
+    }
+
+    /// Install the shipped recipe once; don't recreate one deliberately removed by the owner.
+    pub(in crate::workflows) fn install_skill_review(&self) -> io::Result<()> {
+        let file = self.read()?;
+        if !file.workflows.iter().any(|entry| entry.name == SKILL_REVIEW_NAME)
+            && !file.deleted_workflow_revisions.contains_key(SKILL_REVIEW_NAME)
+        {
+            self.save_source_with_triggers(SKILL_REVIEW_NAME, SKILL_REVIEW_SOURCE, Some(0), None, Some(0))?;
+        }
+        Ok(())
     }
 
     /// Owner start: bring saved copies of the workflow files to the texts of this release.
