@@ -122,7 +122,7 @@ fn availability(
     match adapter_startup {
         Some(AdapterStartup::NotInstalled) => ("not_installed", None),
         Some(AdapterStartup::NeedsConfiguration) => ("unavailable", Some("adapter_configuration_required")),
-        Some(AdapterStartup::Ready) | None => ("unavailable", Some(reason)),
+        Some(AdapterStartup::Ready | AdapterStartup::ExecutableMissing | AdapterStartup::ExecutableRefused) | None => ("unavailable", Some(reason)),
     }
 }
 impl ApplicationPort for App {
@@ -215,7 +215,12 @@ pub(super) fn build(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,
 ) -> Result<BoundOwner, Box<dyn std::error::Error>> {
-    build_with_reason(opened, registry, "adapter_startup_unavailable".into())
+    let reason = match opened.adapter_startup {
+        Some(AdapterStartup::ExecutableMissing) => "adapter_executable_missing",
+        Some(AdapterStartup::ExecutableRefused) => "adapter_executable_untrusted",
+        _ => "adapter_startup_unavailable",
+    };
+    build_with_reason(opened, registry, reason.into())
 }
 
 pub(super) fn build_with_reason(
