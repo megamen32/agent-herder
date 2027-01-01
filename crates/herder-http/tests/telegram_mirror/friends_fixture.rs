@@ -49,3 +49,17 @@ pub fn assert_group_state(root: &std::path::Path) {
     assert_eq!(groups[0]["place"]["chat"], -5);
     assert_eq!(groups[0]["child"], "session:child");
 }
+
+/// The fake bot's next history poll observes that the prior page was
+/// consumed. Reading the disposable persisted cursor avoids a timer-based
+/// negative assertion about a missing reply.
+pub fn group_cursor_is(root: &std::path::Path, expected: &str) -> bool {
+    std::fs::read(root.join("telegram-mirror-state.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|state| state["topics"].as_array().cloned())
+        .is_some_and(|topics| topics.iter().any(|t| {
+            t["session_ref"] == "session:child" && t["place"]["chat"] == -5
+                && t["last"] == expected
+        }))
+}
