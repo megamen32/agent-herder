@@ -243,9 +243,19 @@ fn december_replay_keeps_pushed_items_written_and_the_harness_change_unproved() 
         let task = &c.tasks[id];
         let wait = historical(topic, task, super::super::parse_due(AT).unwrap()).unwrap();
         assert_eq!(wait.url, url);
-        let facts = json!({"state":row["state"],"draft":row["isDraft"],"mergeState":row["mergeStateStatus"],
+        // The saved snapshot contains the open PRs' merge-state observations,
+        // not a GitHub state field. This is a replay of the open backlog;
+        // explicitly supply that synthetic fact, never infer it in the reducer.
+        assert!(
+            matches!(row["mergeStateStatus"].as_str(), Some("DIRTY" | "CLEAN" | "BLOCKED")),
+            "{id}: unexpected snapshot merge state"
+        );
+        let facts = json!({"state":"OPEN","draft":row["isDraft"],"mergeState":row["mergeStateStatus"],
             "conflict":row["mergeStateStatus"] == "DIRTY","checks":{"failed":[],"pending":[],"passed":1}});
-        let reading = reading(&facts, false, &wait).unwrap();
+        let mut missing_state = facts.clone();
+        missing_state.as_object_mut().unwrap().remove("state");
+        assert!(reading(&missing_state, false, &wait).is_none(), "{id}: missing state must not imply delivery");
+        let reading = reading(&facts, false, &wait).unwrap_or_else(|| panic!("{id}: open replay facts rejected"));
         let edit = update(task, wait, reading, None).unwrap();
         let t = super::super::task::next_task(Some(task), edit).unwrap();
         assert_eq!(t.goal.state, GoalState::Open, "{id}");
