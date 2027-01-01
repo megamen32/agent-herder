@@ -335,3 +335,192 @@ async fn stop_after_durable_registration_before_launch_prevents_a_new_build_afte
     assert_eq!(native.submits.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.wake_intents(), 0);
 }
+
+
+#[tokio::test]
+async fn process_graph_only_reads_configured_current_owner_and_exact_terminal_evidence() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let native = Native::new();
+    let app = application(&fixture, native.clone(), true);
+    // The local path admitted at creation is an alias for the original cwd.
+    // Once the process is live, retargeting the alias must not erase the wait.
+    let alias = fixture.root.join("cwd-alias");
+    let other = fixture.root.join("other-cwd");
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&fixture.root, &alias).unwrap();
+    let mut request = fixture.create("graph-read-only", vec![]);
+    let catalog::Automation::Create {
+        rule: catalog::AutomationRule::ProcessCompletion {
+            execution: catalog::ProcessExecution::Start { cwd, .. },
+            ..
+        },
+        ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *cwd = alias.display().to_string();
+    let first = call(&app, request).await;
+    let execution = reference(&first, "execution_ref");
+    let rule = reference(&first, "rule_ref");
+    fixture.execution_until(&execution, |s| s.confirmed_live).await;
+    {
+        let c = Connection::open(&fixture.db).unwrap();
+        let raw: String = c.query_row(
+            "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+            rusqlite::params!["automation:process-completion:alice", format!("rule:{rule}")],
+            |r| r.get(0),
+        ).unwrap();
+        let legacy: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(legacy.as_object().unwrap().len(), 9);
+        assert!(legacy.get("admitted_cwd").is_none());
+        let companion: String = c.query_row(
+            "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+            rusqlite::params!["automation:process-completion:alice", format!("cwd-binding:{rule}")],
+            |r| r.get(0),
+        ).unwrap();
+        let proof: Value = serde_json::from_str(&companion).unwrap();
+        assert_eq!(proof["cwd"], fixture.root.display().to_string());
+        assert_eq!(proof["execution_ref"], execution);
+    }
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    let running = app.armed_process_waits(&identity("alice")).unwrap();
+    assert_eq!(running["scope"], "authorized_process_waits");
+    assert_eq!(running["complete"], true);
+    assert_eq!(running["external_waits"], json!([
+        {"waiter":"parent","kind":"process","target_ref":execution,"status":"running"}
+    ]));
+    assert!(!running.to_string().contains("herder-fixture"));
+    assert!(!running.to_string().contains("Read the completed fixture receipt"));
+    assert!(app.armed_process_waits(&identity("mallory")).is_err());
+    let denied = application(&fixture, native.clone(), false)
+        .armed_process_waits(&identity("alice")).unwrap();
+    assert_eq!(denied["complete"], false);
+    assert_eq!(denied["external_waits"], json!([]));
+    assert!(!denied.to_string().contains(&execution));
+
+    // A companion with a wrong execution payload is not a new grant. The
+    // canonical alias cannot justify the projected edge when its proof fails.
+    {
+        let metadata = fs::metadata(&fixture.gate).unwrap();
+        let _gate = acquire_pinned(&fixture.gate, metadata.dev(), metadata.ino()).unwrap();
+        let mut writer = Writer::open_file(&fixture.db).unwrap();
+        let scope = "automation:process-completion:alice";
+        let key = format!("cwd-binding:{rule}");
+        let (revision, raw) = writer.get_setting_versioned(scope, &key).unwrap().unwrap();
+        let mut proof: Value = serde_json::from_str(&raw).unwrap();
+        proof["payload_hash"] = json!("wrong");
+        assert!(writer.compare_and_set_setting(scope, &key, revision, &proof.to_string(), "now").unwrap());
+        drop(writer);
+        drop(_gate);
+        let invalid = app.armed_process_waits(&identity("alice")).unwrap();
+        assert_eq!(invalid["complete"], false);
+        assert_eq!(invalid["external_waits"], json!([]));
+        let metadata = fs::metadata(&fixture.gate).unwrap();
+        let _gate = acquire_pinned(&fixture.gate, metadata.dev(), metadata.ino()).unwrap();
+        let mut writer = Writer::open_file(&fixture.db).unwrap();
+        let (revision, _) = writer.get_setting_versioned(scope, &key).unwrap().unwrap();
+        assert!(writer.compare_and_set_setting(scope, &key, revision, &raw, "now").unwrap());
+    }
+
+    // Create a genuine foreign-instance canonical binding in this fixture.
+    // The local configured application must not project its process rule.
+    struct ForeignId;
+    impl SessionRefIssuer for ForeignId {
+        fn issue(&self) -> Result<SessionRef, RegistryUnavailable> { Ok(SessionRef("foreign-session".into())) }
+    }
+    impl ScopeGenerationIssuer for ForeignId {
+        fn issue(&self) -> Result<String, ()> { Ok("scope-foreign".into()) }
+    }
+    let foreign = InstanceRef { node: NodeRef("foreign-node".into()), instance_id:"foreign-instance".into() };
+    let foreign_grant = Grant {
+        principal:PrincipalId("alice".into()),
+        resource:PrivateResource::Resource(format!("instance:{}", serde_json::to_string(&foreign).unwrap())),
+        action:Action::Write,
+    };
+    let mut foreign_grants = base_grants();
+    foreign_grants.push(foreign_grant);
+    assert_eq!(fixture.authority().create_fresh_root(
+        &identity("alice"), &foreign_grants,
+        &Creator(SessionAddress{instance:foreign,native_session_id:"native-foreign".into()}),
+        &ForeignId, &ForeignId,
+        CreateRequest{intent_id:"foreign-create",task_id:"foreign-task",request_key:"foreign-key",specification:"fixture",now:"now",retain_until:"later"},
+    ).unwrap(), CreateResult::Created(SessionRef("foreign-session".into())));
+    // Synthetically persist identity-consistent rules with missing and
+    // foreign bindings. The local process graph must reveal neither.
+    {
+        let metadata = fs::metadata(&fixture.gate).unwrap();
+        let _gate = acquire_pinned(&fixture.gate, metadata.dev(), metadata.ino()).unwrap();
+        let mut writer = Writer::open_file(&fixture.db).unwrap();
+        let scope = "automation:process-completion:alice";
+        let raw = writer.get_setting(scope, &format!("rule:{rule}")).unwrap().unwrap();
+        for session in ["missing-binding", "foreign-session"] {
+            let mut row: Value = serde_json::from_str(&raw).unwrap();
+            let missing = herder::process::execution_ref_for("alice", session, "synthetic");
+            let missing_rule = format!("process-rule:{}", missing.trim_start_matches("exec-"));
+            row["session_ref"] = json!(session);
+            row["request_key"] = json!("synthetic");
+            row["execution_ref"] = json!(missing);
+            row["rule_ref"] = json!(missing_rule);
+            writer.put_setting_once(scope, &format!("rule:{missing_rule}"), &row.to_string(), "now").unwrap();
+            writer.put_setting_once(scope, &format!("state:{missing_rule}"), &first["wait"].to_string(), "now").unwrap();
+        }
+    }
+    let partial = app.armed_process_waits(&identity("alice")).unwrap();
+    assert_eq!(partial["complete"], false);
+    assert_eq!(partial["external_waits"], running["external_waits"]);
+    assert!(!partial.to_string().contains("missing-binding"));
+    assert!(!partial.to_string().contains("foreign-session"));
+    fixture.finish();
+    fixture.execution_until(&execution, |s| s.record.receipt.is_some() && !s.record.finalization_pending).await;
+    let ended = app.armed_process_waits(&identity("alice")).unwrap();
+    assert_eq!(ended["complete"], false);
+    assert_eq!(ended["external_waits"], json!([
+        {"waiter":"parent","kind":"process","target_ref":execution,"status":"ended"}
+    ]));
+    assert_eq!(native.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(native.snapshots.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.wake_intents(), 0);
+}
+
+
+#[test]
+fn process_graph_marks_expired_unlaunched_evidence_without_inventing_completion() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let native = Native::new();
+    let app = application(&fixture, native.clone(), true);
+    let request_key = fixture.key("expired-graph");
+    let cwd = fixture.root.clone();
+    let record = fixture.store().prepare_start(StartRequest {
+        principal_ref:"alice".into(), session_ref:"parent".into(), request_key:request_key.clone(),
+        argv:vec!["/bin/true".into()], cwd:cwd.clone(), deadline_unix_ms:Some(1),
+        stop_grace_ms:100, scratch:None, io:None,
+    }).unwrap();
+    let rule = format!("process-rule:{}", record.execution_ref.trim_start_matches("exec-"));
+    // A persisted armed registration and a reserved local process whose
+    // deadline passed, but no launch or terminal receipt is proven.
+    {
+        let metadata = fs::metadata(&fixture.gate).unwrap();
+        let _gate = acquire_pinned(&fixture.gate, metadata.dev(), metadata.ino()).unwrap();
+        let mut writer = Writer::open_file(&fixture.db).unwrap();
+        let scope = "automation:process-completion:alice";
+        let row = json!({"version":1,"rule_ref":rule,"principal":"alice","session_ref":"parent",
+            "request_key":request_key,"execution_ref":record.execution_ref,
+            "execution":{"mode":"start","argv":["/bin/true"],"cwd":cwd,"deadline_unix_ms":1,"stop_grace_ms":100},
+            "bindings":[],"wake_message":"synthetic-private"});
+        writer.put_setting_once(scope, &format!("rule:{rule}"), &row.to_string(), "now").unwrap();
+        let state = json!({"phase":"armed","detail":null,"delivery_task":null,"wake_cancelled":false,"cancel_generation":0,"wake_message":null});
+        writer.put_setting_once(scope, &format!("state:{rule}"), &state.to_string(), "now").unwrap();
+    }
+    let page = app.armed_process_waits(&identity("alice")).unwrap();
+    assert_eq!(page["complete"], true);
+    assert_eq!(page["external_waits"], json!([
+        {"waiter":"parent","kind":"process","target_ref":record.execution_ref,
+         "status":"pending","deadline_unix_ms":1,"expired":true}
+    ]));
+    assert_eq!(native.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.wake_intents(), 0);
+}

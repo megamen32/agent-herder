@@ -62,11 +62,13 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::{
-        AskObservation, WorkflowCompletion, WorkflowCompletionReader,
         runtime_mount::{LegacyJobs, WorkflowPorts, WorkflowStore},
-        take_unseen_completion, workflow_read_error,
+        take_unseen_completion, workflow_read_error, AskObservation, WorkflowCompletion,
+        WorkflowCompletionReader,
     },
 };
+#[cfg(test)]
+use herder::adapters::opencode::read::opencode_observation;
 use serde_json::json;
 use std::{
     future::Future,

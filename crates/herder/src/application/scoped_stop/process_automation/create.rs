@@ -61,7 +61,14 @@ impl ProcessAutomationApplication {
             wake_message,
         };
         // Prepare writes no native effect; the durable rule then authorizes launch.
-        self.prepare(&rule)?;
+        let cwd_binding = self.prepare(&rule)?;
+        let rule_raw = serde_json::to_string(&rule).map_err(|_| "invalid_request")?;
+        let binding_raw = cwd_binding
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| "invalid_request")?;
+        let binding_key = format!("cwd-binding:{}", rule.rule_ref);
         let admission = {
             let (_gate, mut writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
             let held:bool=writer.connection().query_row(
@@ -79,12 +86,15 @@ impl ProcessAutomationApplication {
                 return Err("legacy_migration_quarantined");
             }
             writer
-                .put_setting_once(
+                .put_setting_once_with_companion(
                     &Self::scope(&rule.principal),
                     &Self::rule_key(&rule.rule_ref),
-                    &serde_json::to_string(&rule).map_err(|_| "invalid_request")?,
+                    &rule_raw,
                     &crate::application::scoped_stop::mcp_deliver::utc_now()
                         .map_err(|_| "clock_unavailable")?,
+                    binding_raw
+                        .as_deref()
+                        .map(|value| (binding_key.as_str(), value)),
                 )
                 .map_err(|_| "store_unavailable")?
         };
