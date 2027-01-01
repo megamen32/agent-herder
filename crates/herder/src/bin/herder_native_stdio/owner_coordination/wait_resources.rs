@@ -24,7 +24,7 @@ pub(super) fn project(answer: Option<CallToolResult>) -> (Vec<Value>, bool) {
         let unavailable = resource["unavailable"] == true;
         complete &= !unavailable;
         let Some(queue) = resource["queue"].as_array() else {
-            if resource.get("queue").is_some() { complete = false; }
+            if resource.get("queue").is_some() || resource["status"] == "waiting" { complete = false; }
             continue;
         };
         if queue.is_empty() { continue; }
@@ -66,4 +66,17 @@ fn rejects_an_error_and_bounds_queue_edges_without_lease_metadata() {
     assert!(!complete);
     assert_eq!(rows[0]["queue"].as_array().unwrap().len(),200);
     assert!(!json!(rows).to_string().contains("private"));
+}
+
+#[test]
+fn unrepresented_waiting_build_is_not_a_complete_resource_snapshot() {
+    let (rows, complete) = project(Some(CallToolResult::structured(json!({
+        "resources": [
+            {"resource_ref":"build:host/waiting-1","kind":"build","status":"waiting","waiting":"build-host-1"},
+            {"resource_ref":"build:host/1","kind":"build","status":"running","holder":"build-host-2"},
+            {"resource_ref":"shared","holder":"a","queue":["b"]}
+        ]
+    }))));
+    assert!(!complete);
+    assert_eq!(rows, vec![json!({"resource":"shared","holder":"a","queue":["b"],"unavailable":false})]);
 }

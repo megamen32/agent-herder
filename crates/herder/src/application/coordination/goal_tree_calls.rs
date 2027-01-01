@@ -228,3 +228,26 @@ fn goal_list_opt_in_questions_shows_only_current_unanswered_first_lines() {
     std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"\n{\"from\":\"bob\",\"replyTo\":1,\"text\":\"Checked\"}\n").unwrap();
     assert_eq!(read(json!({"brief":false,"waitQuestions":true}))["waitQuestions"], json!([]));
 }
+
+#[test]
+fn goal_list_questions_keep_each_unanswered_member_and_report_truncation() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let path = store.topic_path("t").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = std::fs::File::create(path).unwrap();
+    writeln!(file,"{}",json!({"from":"alice","to":["bob","charlie"],"tag":"question","text":"Check this"})).unwrap();
+    writeln!(file,"{}",json!({"from":"bob","replyTo":1,"text":"Done"})).unwrap();
+    writeln!(file,"{}",json!({"from":"unrelated","replyTo":1,"text":"Not my question"})).unwrap();
+    let read = || call(&store,"goal_list",json!({"brief":false,"waitQuestions":true}),&ctx("read")).unwrap();
+    let page = read();
+    assert_eq!(page["waitQuestionsComplete"],true);
+    assert_eq!(page["waitQuestions"][0]["to"],json!(["charlie"]));
+    for i in 0..200 {
+        writeln!(file,"{}",json!({"from":"alice","to":["bob"],"tag":"question","text":format!("Another {i}")})).unwrap();
+    }
+    let truncated = read();
+    assert_eq!(truncated["waitQuestionsComplete"],false);
+    assert_eq!(truncated["waitQuestions"].as_array().unwrap().len(),200);
+}

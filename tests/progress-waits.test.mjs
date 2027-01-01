@@ -330,3 +330,13 @@ test("map filters keep visible chains and neighbours of hidden cards", () => {
   assert.deepEqual(shape(map.chains), [[["working", 0, 1], ["another-later", 1, 0]]]);
   assert.equal(map.chains[0].holder.items[0].id, "working");
 });
+
+test("question text accepts the server's 160 Unicode scalar limit", () => {
+  const question = "x".repeat(159) + "😀";
+  const rows = page.waitItems([], [], new Set(), now, [], [
+    {topic:"t",seq:1,from:"alice",to:["bob"],question},
+    {topic:"t",seq:2,from:"charlie",to:["bob"],question:question+"x"}
+  ]);
+  assert.equal(rows.find(row=>row.id === "alice")?.questions[0], question);
+  assert.ok(!rows.some(row=>row.id === "charlie"));
+});

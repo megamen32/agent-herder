@@ -637,6 +637,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut closed = 0;
             let mut told = Vec::new();
             let mut question_rows = Vec::new();
+            let mut questions_complete = true;
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
@@ -644,8 +645,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     told.extend(super::goal_tree::tell_once(store, topic, me, &channel));
                 }
                 if args.wait_questions {
-                    question_rows.extend(super::wait_questions::project(topic, &channel, ctx.now_ms));
-                    super::wait_questions::newest(&mut question_rows);
+                    let (rows, complete) = super::wait_questions::project(topic, &channel, ctx.now_ms);
+                    question_rows.extend(rows);
+                    questions_complete &= complete;
+                    questions_complete &= super::wait_questions::newest(&mut question_rows);
                 }
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
@@ -663,7 +666,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }));
             }
             let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
-            if args.wait_questions { list["waitQuestions"] = json!(question_rows); }
+            if args.wait_questions {
+                list["waitQuestions"] = json!(question_rows);
+                list["waitQuestionsComplete"] = json!(questions_complete);
+            }
             if let Some(lines) = told.pop() {
                 list["tree"] = json!(lines);
             }

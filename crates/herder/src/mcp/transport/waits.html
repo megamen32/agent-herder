@@ -93,7 +93,7 @@ function callbackItems(rows, externalRows, now) {
 }
 /* Only the bounded outstanding question projection from goal_list. */
 function questionItems(rows) {
-  const members = new Map(), valid = s => typeof s === "string" && s.length > 0 && s.length <= 160 && !/[\x00-\x1f\x7f]/.test(s);
+  const members = new Map(), valid = s => typeof s === "string" && s.length > 0 && [...s].length <= 160 && !/[\x00-\x1f\x7f]/.test(s);
   function member(topic, name) {
     const key = "mail-member/" + encodeURIComponent(topic) + "/" + encodeURIComponent(name);
     if (!members.has(key)) members.set(key, {key,id:name || "Ответчик не указан",topic,title:name || "Ответчик не указан",kind:"open",said:"",note:"",who:"",still:"",question:"",questions:[],until:"",after:[],heard:[]});
