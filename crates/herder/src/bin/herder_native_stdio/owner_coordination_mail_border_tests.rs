@@ -328,6 +328,52 @@ fn herders_hand_out_jobs_are_outside_the_border() {
     assert_eq!(posts(&mail.store, "worker"), ["the list is ready"]);
 }
 
+/// An open item filed elsewhere does not turn a coordinator's own project into a banned project.
+#[test]
+fn the_senders_current_project_controls_the_mail_border() {
+    let mail = mail(settings());
+    let me = "free-coordinator";
+    let role = direct(
+        &mail.store, "mailbox_join",
+        json!({"topic": "free", "me": me, "role": "coordinator"}),
+    );
+    assert_eq!(role["role"]["holder"], me, "{role}");
+    direct(&mail.store, "mailbox_join", json!({"topic": "films", "me": me}));
+    direct(&mail.store, "goal_set", json!({
+        "topic": "films", "me": me, "state": "open", "text": "cut the trailer", "check": "it is cut"
+    }));
+    direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "sonnet-own", "role": "reviewer"}));
+
+    let mut letter = json!({
+        "topic": "free", "me": me, "to": ["sonnet-own"], "text": "the free list is ready", "nonce": "free"
+    });
+    let sent = call(&mail.store, "mailbox_post", letter.clone());
+    assert_eq!(sent["post"]["to"], json!(["sonnet-own"]), "{sent}");
+    assert!(sent.get("refused").is_none(), "{sent}");
+    assert!(sent.get("warning").is_none(), "{sent}");
+    assert_eq!(posts_in(&mail.store, "free", me), ["the free list is ready"]);
+
+    // Same sender and destination, but this time the sender is working from films.
+    letter["cwd"] = json!("/srv/films/src");
+    letter["text"] = json!("ready from films");
+    letter["nonce"] = json!("films");
+    let held = call(&mail.store, "mailbox_post", letter);
+    assert_eq!(held["code"], "owner_consent_needed", "{held}");
+    assert_eq!(held["refused"][0]["reason"], "project films does not use Claude Sonnet", "{held}");
+    assert_eq!(posts_in(&mail.store, "free", me), ["the free list is ready"]);
+
+    // An address supplies a destination, not a sender project. Both projects
+    // show work and neither the folder nor an explicit topic disambiguates it.
+    let uncertain = call(&mail.store, "mailbox_post", json!({
+        "me": me, "to": ["reviewer@free"], "text": "both projects have work", "nonce": "uncertain"
+    }));
+    let warning = uncertain["warning"].as_str().expect("unknown sender project warning");
+    assert!(warning.contains("cannot determine the sender's project"), "{uncertain}");
+    assert!(!warning.contains("films") && !warning.contains("free"), "{uncertain}");
+    assert_eq!(posts_in(&mail.store, "free", me), ["the free list is ready", "both projects have work"]);
+    assert!(journal(&mail.store).is_empty(), "no recipient was unknown or held");
+}
+
 /// Working in a project shows in its topic as well as in its folder: an open item there holds what the
 /// member writes elsewhere, and a dropped one holds no more.
 #[test]
