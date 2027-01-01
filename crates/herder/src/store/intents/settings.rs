@@ -2,6 +2,8 @@
 
 use super::super::Writer;
 use super::types::*;
+#[cfg(target_os = "linux")]
+use super::super::change_signal::{Topic, pulse};
 use rusqlite::{OptionalExtension, Result, TransactionBehavior, params};
 
 impl Writer {
@@ -40,6 +42,10 @@ impl Writer {
             }
         };
         tx.commit()?;
+        #[cfg(target_os = "linux")]
+        if matches!(result, SettingAdmission::Stored) && let Some(topic) = Topic::for_setting(scope) {
+            pulse::committed(&self.connection, topic);
+        }
         Ok(result)
     }
 
@@ -71,10 +77,15 @@ impl Writer {
         {
             return Ok(false);
         }
-        Ok(self.connection.execute(
+        let updated = self.connection.execute(
             "UPDATE settings SET value_json=?3,revision=revision+1,updated_at=?4 WHERE scope=?1 AND setting_key=?2 AND revision=?5",
             params![scope,key,value,now,expected_revision]
-        )? == 1)
+        )? == 1;
+        #[cfg(target_os = "linux")]
+        if updated && let Some(topic) = Topic::for_setting(scope) {
+            pulse::committed(&self.connection, topic);
+        }
+        Ok(updated)
     }
 
     /// A periodic note that the next look can make again. It does not wait for

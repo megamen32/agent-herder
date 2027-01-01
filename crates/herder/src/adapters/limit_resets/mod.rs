@@ -4,7 +4,7 @@
 mod claude;
 mod codex;
 pub mod logins;
-mod minimax;
+pub(crate) mod minimax;
 mod minimax_login;
 mod omniroute;
 pub(super) mod usage;

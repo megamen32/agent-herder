@@ -9,13 +9,14 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone)]
 pub(super) struct Item {
     key: String,
     field: &'static str,
     payload: Value,
 }
 
-pub(super) fn pending(store: &Value) -> Vec<Item> {
+pub(super) fn pending(store: &Value, now: u64) -> Vec<Item> {
     let mut work = Vec::new();
     for (key, row) in store.as_object().into_iter().flatten() {
         if !matches!(
@@ -25,7 +26,9 @@ pub(super) fn pending(store: &Value) -> Vec<Item> {
             continue;
         }
         for field in ["pendingIncidentUpdate", "pendingQuestion", "pendingNotice"] {
-            if row[field].is_object() {
+            if row[field].is_object()
+                && row["retryAfterMs"][field].as_u64().unwrap_or(0) <= now
+            {
                 work.push(Item {
                     key: key.clone(),
                     field,
@@ -44,6 +47,34 @@ pub(super) fn clear(store: &mut Value, sent: &[Item]) -> bool {
             && row.get(item.field) == Some(&item.payload)
         {
             row.remove(item.field);
+            if let Some(markers) = row.get_mut("retryAfterMs").and_then(Value::as_object_mut) {
+                markers.remove(item.field);
+                if markers.is_empty() {
+                    row.remove("retryAfterMs");
+                }
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+// A failed send retries no sooner than one backstop after its own failure,
+// whatever woke the drain.
+fn defer(store: &mut Value, failed: &[(Item, u64)]) -> bool {
+    let mut changed = false;
+    for (item, until) in failed {
+        if let Some(map) = store
+            .get_mut(&item.key)
+            .and_then(Value::as_object_mut)
+        {
+            let markers = map
+                .entry("retryAfterMs".to_string())
+                .or_insert_with(|| json!({}));
+            if !markers.is_object() {
+                *markers = json!({});
+            }
+            markers[item.field] = json!(until);
             changed = true;
         }
     }
@@ -51,7 +82,7 @@ pub(super) fn clear(store: &mut Value, sent: &[Item]) -> bool {
 }
 
 // Match the hook's exclusive-create lock. No network I/O in this scope.
-fn locked(path: &Path, sent: &[Item]) -> io::Result<Value> {
+fn locked(path: &Path, sent: &[Item], deferred: &[(Item, u64)]) -> io::Result<Value> {
     let dir = path.parent().unwrap();
     let lock = dir.join("state.lock");
     // Recover a crashed hook/owner only after the hook's own stale threshold.
@@ -77,7 +108,10 @@ fn locked(path: &Path, sent: &[Item]) -> io::Result<Value> {
     let result = (|| {
         writeln!(guard, "{}", std::process::id())?;
         let mut store: Value = serde_json::from_slice(&fs::read(path)?)?;
-        if clear(&mut store, sent) {
+        // Not `||`: one write carries both the cleared and the deferred items.
+        let cleared = clear(&mut store, sent);
+        let marked = defer(&mut store, deferred);
+        if cleared || marked {
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             herder::json_file::to_writer(&mut tmp, &store)?;
             tmp.as_file().sync_all()?;
@@ -275,7 +309,7 @@ fn read_callback(path: PathBuf) -> Option<Value> {
 }
 
 pub(super) async fn drain(path: &Path, home: &Path) -> io::Result<()> {
-    let work = pending(&locked(path, &[])?);
+    let work = pending(&locked(path, &[], &[])?, super::now());
     if work.is_empty() {
         return Ok(());
     }
@@ -326,23 +360,27 @@ async fn send(
         .build()
         .map_err(io::Error::other)?;
     let mut sent = vec![];
+    let mut deferred: Vec<(Item, u64)> = vec![];
     for item in work {
         if let Some(d) = route(&item, env, ask, callback)
             && !d.token.trim().is_empty()
-            && client
+        {
+            let outcome = client
                 .post(d.url)
                 .bearer_auth(d.token)
                 .header("idempotency-key", d.key)
                 .json(&d.body)
                 .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-        {
-            sent.push(item);
+                .await;
+            if outcome.is_ok_and(|r| r.status().is_success()) {
+                sent.push(item);
+            } else {
+                deferred.push((item, super::now().saturating_add(super::BACKSTOP)));
+            }
         }
     }
-    if !sent.is_empty() {
-        locked(path, &sent)?;
+    if !sent.is_empty() || !deferred.is_empty() {
+        locked(path, &sent, &deferred)?;
     }
     Ok(())
 }
@@ -362,7 +400,7 @@ mod tests {
         let notice = json!({"schema":"notify.event.v1","project":"p","recipient":"r","kind":"notification","severity":"info","title":"done","body":"ok","correlation_id":"c","dedup_key":"n"});
         let initial = json!({"a":{"kind":"done","pendingNotice":notice},"b":{"kind":"done","pendingNotice":notice},"c":{"kind":"done","pendingNotice":notice}});
         fs::write(&path, initial.to_string()).unwrap();
-        let work = pending(&locked(&path, &[]).unwrap());
+        let work = pending(&locked(&path, &[], &[]).unwrap(), 0);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1/events", listener.local_addr().unwrap());
         let file = path.clone();
@@ -399,10 +437,31 @@ mod tests {
         send(&path, work, &env, &ask, &Value::Null).await.unwrap();
         assert!(server.is_finished());
         server.await.unwrap();
-        let latest = locked(&path, &[]).unwrap();
+        let latest = locked(&path, &[], &[]).unwrap();
         assert_eq!(latest["a"]["pendingNotice"]["body"], "new");
         assert!(latest["b"].get("pendingNotice").is_none());
         assert_eq!(latest["c"]["pendingNotice"], notice);
+        // The 503 on c defers exactly that item, not the row's other fields.
+        let until = latest["c"]["retryAfterMs"]["pendingNotice"].as_u64().unwrap();
+        assert!(until > 0);
+        assert_eq!(pending(&latest, until - 1).len(), 1);
+        assert_eq!(pending(&latest, until).len(), 2);
+    }
+
+    #[test]
+    fn a_failed_send_waits_for_its_own_retry_time() {
+        let store = json!({"k":{"kind":"done","pendingQuestion":{"request_id":"r"}}});
+        let now = 1_000;
+        let work = pending(&store, now);
+        assert_eq!(work.len(), 1);
+        let mut after = store.clone();
+        assert!(defer(&mut after, &[(work[0].clone(), now + 30_000)]));
+        assert!(pending(&after, now + 29_999).is_empty());
+        assert_eq!(pending(&after, now + 30_000).len(), 1);
+        // The marker never outlives the field it guards.
+        assert!(clear(&mut after, &work));
+        assert!(after["k"].get("retryAfterMs").is_none());
+        assert_eq!(pending(&after, now).len(), 0);
     }
 
     #[test]
@@ -426,7 +485,7 @@ mod tests {
             "pendingNotice":{"schema":"notify.event.v1","project":"p","recipient":"r","kind":"notification","severity":"info","title":"done","body":"ok","correlation_id":"c","dedup_key":"n"},
             "pendingQuestion":{"kind":"user","native_target":{"session_id":"s"},"question":{"message":"choose","choices":[{"label":"yes","choice_id":"y"}]},"request_id":"q1","dedup_key":"q"},
             "pendingIncidentUpdate":{"binding":binding,"idempotencyKey":"u","step":"fixed","evidenceRefs":[],"fingerprint":"f"}}});
-        let work = pending(&store);
+        let work = pending(&store, 0);
         for (i, key, token, path) in [
             (0, "u", "incident", "/v1/incidents/i/health/progress"),
             (1, "q", "ask", "/ask"),
@@ -439,7 +498,7 @@ mod tests {
             );
         }
         store["key"]["pendingQuestion"]["noticeIncident"] = binding;
-        let work = pending(&store);
+        let work = pending(&store, 0);
         let q = route(&work[1], &env, &ask, &doc).unwrap();
         assert_eq!(q.body["choices"][0]["value"], "y");
         assert_eq!(q.body["project"], "original");
@@ -451,6 +510,6 @@ mod tests {
             assert!(route(&work[1], &env, &ask, &bad).is_none());
         }
         store["key"]["pendingQuestion"]["kind"] = json!("secret");
-        assert!(route(&pending(&store)[1], &env, &ask, &doc).is_none());
+        assert!(route(&pending(&store, 0)[1], &env, &ask, &doc).is_none());
     }
 }

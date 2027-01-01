@@ -11,7 +11,10 @@ cookie-auth контуром, а не встроенным OAuth-защитни�
 Прямой доступ к loopback обходит nginx, но workflow REST сохраняет проверку
 SSO-cookie владельца, в том числе при `Config::None`. Без cookie запрос получает
 `401 owner_sso_required`; недоступность SSO возвращается как
-`503 owner_sso_unavailable`.
+`503 owner_sso_unavailable`. Это правило сохраняется и для production
+на loopback. У личного кабинета `--start-local` с одним защищённым профилем,
+без публичного origin и с точным loopback-адресом workflow REST использует
+тот же локальный доступ владельца, что и `/mcp`.
 
 ## Сверка 6 декабря 2026 года, 03:55 (лид починки)
 

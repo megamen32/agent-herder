@@ -28,9 +28,13 @@ fn prices(section: &Value, catalog: &Value, model: &str) -> Option<(f64, f64)> {
         .max_by_key(|(key, _)| key.len());
     let Some((_, value)) = entry else {
         let quote = |id: &str| crate::adapters::worker_usage::price(catalog, &format!("claude/{id}"));
-        let [_, _, read, write] = quote(&model).or_else(|| {
+        let quoted = quote(&model).or_else(|| {
             (!model.starts_with("claude-")).then(|| format!("claude-{model}")).and_then(|id| quote(&id))
-        })?;
+        });
+        // Without a price list the one model the experiment began with keeps its price.
+        let Some([_, _, read, write]) = quoted else {
+            return model.contains("opus-5-6").then_some((8., 0.2));
+        };
         return (write > 0. && read >= 0.).then_some((write, read));
     };
     let (write, read) = (value["write"].as_f64()?, value["read"].as_f64()?);
