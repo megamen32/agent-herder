@@ -105,6 +105,18 @@ pub fn started_by(facts: &StartFacts) -> StartedBy {
     StartedBy { by: By::Unknown, reason: "unknown" }
 }
 
+/// Reuse an owner's answer at a listing boundary. Older peers may not send
+/// attribution at all. Never infer a person from that absence.
+pub fn listing_answer(row: &serde_json::Value) -> serde_json::Value {
+    let answer = &row["startedBy"];
+    match (answer["by"].as_str(), answer["reason"].as_str()) {
+        (Some("owner" | "agent" | "unknown"), Some(reason)) if !reason.trim().is_empty() => {
+            answer.clone()
+        }
+        _ => serde_json::json!(started_by(&StartFacts::default())),
+    }
+}
+
 /// What the owner's choice on a row is stored as.
 pub fn parse_choice(text: &str) -> Option<By> {
     match text {
@@ -154,5 +166,20 @@ mod tests {
         assert_eq!(parse_choice("owner"), Some(By::Owner));
         assert_eq!(parse_choice("agent"), Some(By::Agent));
         assert_eq!(parse_choice("unknown"), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn listing_answer_keeps_a_choice_or_an_observation_but_never_invents_one() {
+    use serde_json::json;
+
+    for (wire, expected) in [
+        (json!({"by":"owner","reason":"owner_choice"}), json!({"by":"owner","reason":"owner_choice"})),
+        (json!({"by":"agent","reason":"workflow"}), json!({"by":"agent","reason":"workflow"})),
+        (json!({"by":"owner","reason":""}), json!({"by":"unknown","reason":"unknown"})),
+        (json!(null), json!({"by":"unknown","reason":"unknown"})),
+    ] {
+        assert_eq!(listing_answer(&json!({"startedBy":wire})), expected);
     }
 }

@@ -1,0 +1,12 @@
+{
+  "name": "stable-release",
+  "instance_ref": "opencode-noticeplace-local",
+  "expected_revision": 0,
+  "keep_days": 0,
+  "triggers": [
+    {
+      "cron": "* * * * *"
+    }
+  ],
+  "source": "export default async function main() {\n  const result = await exec({\n    argv: [\"/bin/bash\", \"-c\", 'export HOME=~; exec /usr/bin/python3 \"$HOME/.local/lib/stable-release/stable_release.py\" tick'],\n    timeoutMs: 180000\n  });\n  if (result.exitCode !== 0) throw new Error(result.stdout + result.stderr);\n  const lines = result.stdout.trim().split(\"\\n\");\n  try {\n    const decision = JSON.parse(lines[lines.length - 1] || \"{}\");\n    if (decision.rollout_applied === false) return `${decision.summary}; rollout switch failed`;\n    return decision.summary ?? \"stable-release done\";\n  } catch (_) {\n    return result.stdout.trim() || \"stable-release done\";\n  }\n}\n"
+}
