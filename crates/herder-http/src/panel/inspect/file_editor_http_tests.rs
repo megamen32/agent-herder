@@ -32,7 +32,7 @@ impl ApplicationPort for InspectorOwner {
                         ),
                         ("codex", "fixture-session", Some("fixture-host"))
                     );
-                    json!({"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance",
+                    json!({"session_ref":"session:fixture","owner":{"instance_ref":"codex-local",
                         "node_ref":"fixture-host","harness":"codex","native_session_id":"fixture-session"}})
                 }
                 catalog::Request::Sessions(catalog::Sessions::List { .. }) => json!({"sessions":[{
@@ -118,7 +118,7 @@ async fn inspector_exact_file_editor_uses_commit_or_matching_success_and_never_g
     ));
     let panel = Panel {
         sources: crate::panel::fixed_sources(vec![crate::panel::Source::new(
-            "fixture-instance",
+            "codex-local",
             "fixture-host",
             "codex",
             owner.clone(),

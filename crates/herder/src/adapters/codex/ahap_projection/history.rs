@@ -79,6 +79,120 @@ fn split_json_literal(raw: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn template_hex_value(value: char) -> Option<u32> {
+    match value {
+        '0'..='9' => Some(value as u32 - '0' as u32),
+        'a'..='f' => Some(value as u32 - 'a' as u32 + 10),
+        'A'..='F' => Some(value as u32 - 'A' as u32 + 10),
+        _ => None,
+    }
+}
+
+fn template_hex(chars: &[char], next: &mut usize, digits: usize) -> Option<u32> {
+    let mut value = 0_u32;
+    for _ in 0..digits {
+        value = value
+            .checked_mul(16)?
+            .checked_add(template_hex_value(*chars.get(*next)?)?)?;
+        *next += 1;
+    }
+    Some(value)
+}
+
+fn template_unicode_value(chars: &[char], next: &mut usize) -> Option<u32> {
+    if chars.get(*next) != Some(&'{') {
+        return template_hex(chars, next, 4);
+    }
+    *next += 1;
+    let start = *next;
+    let mut value = 0_u32;
+    while let Some(&character) = chars.get(*next) {
+        if character == '}' {
+            break;
+        }
+        value = value
+            .checked_mul(16)?
+            .checked_add(template_hex_value(character)?)?;
+        *next += 1;
+    }
+    if *next == start || chars.get(*next) != Some(&'}') {
+        return None;
+    }
+    *next += 1;
+    Some(value)
+}
+
+fn template_unicode_char(chars: &[char], next: &mut usize) -> Option<char> {
+    let first = template_unicode_value(chars, next)?;
+    if (0xD800..=0xDBFF).contains(&first) {
+        if chars.get(*next) != Some(&'\\') || chars.get(*next + 1) != Some(&'u') {
+            return None;
+        }
+        *next += 2;
+        let second = template_unicode_value(chars, next)?;
+        if !(0xDC00..=0xDFFF).contains(&second) {
+            return None;
+        }
+        return char::from_u32(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00));
+    }
+    char::from_u32(first)
+}
+
+/// Decode the cooked value JavaScript passes for a supported template literal.
+/// Interpolations and lone UTF-16 surrogates cannot be represented faithfully.
+fn decode_template_literal(raw: &str) -> Option<String> {
+    let chars: Vec<_> = raw.chars().collect();
+    let mut decoded = String::with_capacity(raw.len());
+    let mut next = 0;
+    while let Some(&character) = chars.get(next) {
+        next += 1;
+        match character {
+            '`' => return None,
+            '$' if chars.get(next) == Some(&'{') => return None,
+            '\r' => {
+                if chars.get(next) == Some(&'\n') {
+                    next += 1;
+                }
+                decoded.push('\n');
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => decoded.push('\n'),
+            '\\' => {
+                let escaped = *chars.get(next)?;
+                next += 1;
+                match escaped {
+                    '\r' => {
+                        if chars.get(next) == Some(&'\n') {
+                            next += 1;
+                        }
+                    }
+                    '\n' | '\u{2028}' | '\u{2029}' => {}
+                    'b' => decoded.push('\u{0008}'),
+                    'f' => decoded.push('\u{000c}'),
+                    'n' => decoded.push('\n'),
+                    'r' => decoded.push('\r'),
+                    't' => decoded.push('\t'),
+                    'v' => decoded.push('\u{000b}'),
+                    '0' => {
+                        if chars.get(next).is_some_and(|value| value.is_ascii_digit()) {
+                            return None;
+                        }
+                        decoded.push('\0');
+                    }
+                    '1'..='9' => return None,
+                    'x' => {
+                        let value = template_hex(&chars, &mut next, 2)?;
+                        decoded.push(char::from_u32(value)?);
+                    }
+                    'u' => decoded.push(template_unicode_char(&chars, &mut next)?),
+                    other => decoded.push(other),
+                }
+            }
+            other => decoded.push(other),
+        }
+    }
+    Some(decoded)
+}
+
 /// Codex's JS exec tool can call `tools.apply_patch` with a whole-file patch.
 fn exec_apply_patch(input: &str) -> Option<String> {
     let text = input.trim();
@@ -102,8 +216,9 @@ fn exec_apply_patch(input: &str) -> Option<String> {
     {
         let arg = arg.trim();
         if let Some(raw) = arg.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
-            if !raw.contains('`') && raw.starts_with("*** Begin Patch") {
-                return Some(raw.to_owned());
+            let patch = decode_template_literal(raw)?;
+            if patch.starts_with("*** Begin Patch") {
+                return Some(patch);
             }
         } else if let Some(raw) = arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
             let patch: String = serde_json::from_str(&format!("\"{raw}\"")).ok()?;
@@ -321,4 +436,29 @@ pub(super) fn events(rows: &[Value], end: Option<usize>, limit: usize) -> Reply 
         })
         .collect();
     Ok(json!({"events":events,"nextCursor":(start>0).then(||format!("rollout.{start}"))}))
+}
+
+#[cfg(test)]
+mod template_literal_tests {
+    use super::exec_apply_patch;
+
+    #[test]
+    fn template_literal_escapes_match_the_javascript_argument() {
+        let input = r#"text(await tools.apply_patch(`*** Begin Patch\n*** Add File: receipt.js\n+const direct = "\\n";\n+const emoji = "\uD83D\uDE00";\n+const hex = "\x41";\n+const tick = "\`";\n+const template = "\${name}";\n*** End Patch`))"#;
+        let expected = r#"*** Begin Patch
+*** Add File: receipt.js
++const direct = "\n";
++const emoji = "😀";
++const hex = "A";
++const tick = "`";
++const template = "${name}";
+*** End Patch"#;
+        assert_eq!(exec_apply_patch(input).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn template_literal_interpolation_is_not_mistaken_for_applied_patch() {
+        let input = r#"text(await tools.apply_patch(`*** Begin Patch\n*** Add File: ${path}\n+value\n*** End Patch`))"#;
+        assert_eq!(exec_apply_patch(input), None);
+    }
 }

@@ -39,6 +39,14 @@ struct Loaded {
     children: Vec<Value>,
 }
 
+fn file_editor_message_cursor(
+    instance_ref: Option<&str>,
+    file_evidence: bool,
+) -> Option<&'static str> {
+    (file_evidence && instance_ref == Some("codex-local"))
+        .then_some(herder::application::scoped_stop::mcp_read::FILE_EDITOR_MESSAGE_CURSOR)
+}
+
 /// The session of one scope, its messages, and the child sessions registered
 /// under it. The same verification as the transcript route.
 async fn load(panel: Panel, harness: &str, host: Option<&str>, id: &str, file_evidence: bool) -> Result<Loaded, Error> {
@@ -66,8 +74,13 @@ async fn load(panel: Panel, harness: &str, host: Option<&str>, id: &str, file_ev
         .filter_map(|r| panel.row(r).ok())
         .collect();
     let mut arguments = json!({"session_ref": context["session_ref"]});
-    if file_evidence {
-        arguments["cursor"] = json!(herder::application::scoped_stop::mcp_read::FILE_EDITOR_MESSAGE_CURSOR);
+    if let Some(cursor) = file_editor_message_cursor(
+        context
+            .pointer("/owner/instance_ref")
+            .and_then(Value::as_str),
+        file_evidence,
+    ) {
+        arguments["cursor"] = json!(cursor);
     }
     let result = panel.call("session_messages", arguments).await?;
     let messages = result
@@ -212,6 +225,21 @@ mod tests {
         assert_eq!(response.status(),reqwest::StatusCode::NOT_FOUND);
         assert_eq!(fixture.0.load(Ordering::SeqCst),0);
         server.abort();
+    }
+
+    #[test]
+    fn file_editor_message_cursor_is_only_for_codex_local() {
+        let cursor = Some(herder::application::scoped_stop::mcp_read::FILE_EDITOR_MESSAGE_CURSOR);
+        assert_eq!(
+            file_editor_message_cursor(Some("codex-local"), true),
+            cursor
+        );
+        assert_eq!(
+            file_editor_message_cursor(Some("opencode-noticeplace-local"), true),
+            None
+        );
+        assert_eq!(file_editor_message_cursor(None, true), None);
+        assert_eq!(file_editor_message_cursor(Some("codex-local"), false), None);
     }
 
     #[test]
