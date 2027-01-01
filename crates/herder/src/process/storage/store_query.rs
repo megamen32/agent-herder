@@ -2,8 +2,17 @@ use super::*;
 
 impl ExecutionStore {
     pub fn status(&self, execution_ref: &str) -> io::Result<ExecutionSnapshot> {
-        let record = self.load_record(execution_ref)?;
-        let dir = self.execution_directory(execution_ref)?;
+        self.observe_record(self.load_record(execution_ref)?)
+    }
+
+    /// Observational status for read-only projections. Terminal input
+    /// reclamation belongs to ordinary status/reconciliation, not this read.
+    pub fn status_read_only(&self, execution_ref: &str) -> io::Result<ExecutionSnapshot> {
+        self.observe_record(self.load_record_read_only(execution_ref)?)
+    }
+
+    fn observe_record(&self, record: ExecutionRecord) -> io::Result<ExecutionSnapshot> {
+        let dir = self.execution_directory(&record.execution_ref)?;
         let worker_lock_held = lock_is_held(&dir.join("worker.lock"))?;
         let fresh = record
             .heartbeat_at_unix_ms
@@ -255,6 +264,12 @@ impl ExecutionStore {
         record.finalization_pending = false;
         record.finalization_error = None;
         atomic_json(&dir.join("record.json"), &record)
+    }
+
+    /// Reports whether all recorded identities of a lost local start are gone: a retry signal for a command
+    /// declared repeatable, weaker than `lost_tree_gone` because the root may never have been recorded.
+    pub(crate) fn lost_recorded_processes_gone(&self, snapshot: &ExecutionSnapshot) -> bool {
+        lost_recorded_processes_gone(&snapshot.record, snapshot.worker_lock_held, platform::observe_process)
     }
 
     /// A stop of a run may end when nothing of a lost local start is left.

@@ -1,5 +1,6 @@
 use super::{Place, Task, WorkerModels};
 use crate::workflows::JournalValue;
+use super::pace::Pace;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,10 +9,14 @@ pub(in crate::application::coordination) struct Slots {
     limits: Value,
     left: BTreeMap<String, usize>,
     refused: Vec<Refused>,
+    /// None: the number of items per project decides, not the mark.
+    pace: Option<Pace>,
     /// Topic and key of the items whose worker has answered: only the checks of the PR are awaited.
     answered: BTreeSet<(String, String)>,
     /// Unix seconds of the decision.
     now: i64,
+    /// Items the members of the mail still take. They cost no account and no number.
+    member_room: usize,
 }
 
 /// Over this share of its short (5 h) window an account takes no new item, so that the work
@@ -166,13 +171,14 @@ fn keys<'a>(limits: &'a Value, model: Option<&str>) -> impl Iterator<Item = &'a 
 }
 
 impl Slots {
-    fn new(models: &WorkerModels, limits: Value) -> Self {
+    fn new(models: &WorkerModels, limits: Value, now: i64) -> Self {
         let left = models
             .account_parallel
             .iter()
             .map(|(id, n)| (id.clone(), n.get()))
             .collect();
-        Self { limits, left, refused: Vec::new(), answered: BTreeSet::new(), now: 0 }
+        let pace = models.by_mark.then(|| Pace::new(models, &limits, now));
+        Self { limits, left, refused: Vec::new(), pace, answered: BTreeSet::new(), now, member_room: 0 }
     }
 
     /// Reads which places refused the sign-in lately; `fitting` passes them over.
@@ -190,7 +196,20 @@ impl Slots {
         Ok(&self.refused)
     }
 
-    /// Whether an item in work only waits for the checks of its PR and so takes no place.
+    pub(in crate::application::coordination) fn free_members(&mut self, room: usize) {
+        self.member_room = room;
+    }
+
+    pub(super) fn members_free(&self) -> bool {
+        self.member_room > 0
+    }
+
+    /// Whether this start goes to a member of the mail that has room for it.
+    pub(super) fn by_member(&self, route: &[Place]) -> bool {
+        self.member_room > 0 && route.first().is_some_and(|place| !place.members.is_empty())
+    }
+
+    /// Whether an item in work only waits for the merge of its PR and so takes no place.
     pub(super) fn only_waits(&self, topic: &str, task: &Task) -> bool {
         self.answered.contains(&(topic.to_owned(), key(&task.id)))
     }
@@ -208,7 +227,7 @@ impl Slots {
         jobs: Option<&crate::application::automation_jobs::JobRegistry>,
         now: i64,
     ) -> std::io::Result<Self> {
-        let mut slots = Self { now: now / 1000, ..Self::new(models, limits) };
+        let mut slots = Self::new(models, limits, now / 1000);
         let Some(jobs) = jobs else {
             return Ok(slots);
         };
@@ -224,7 +243,7 @@ impl Slots {
             .filter_map(|job| job.result.as_ref());
         let asks = current(runs);
         slots.answered = answered(&asks);
-        if slots.left.is_empty() {
+        if slots.left.is_empty() && slots.pace.is_none() {
             return Ok(slots);
         }
         let mut channels = BTreeMap::new();
@@ -251,11 +270,25 @@ impl Slots {
         Ok(slots)
     }
 
+    /// The places an item may begin at: those behind the mark of the time. With none the item
+    /// waits, it never goes on to a place past its mark. An urgent item needs no mark.
+    pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>, urgent: bool) -> Option<Vec<Place>> {
+        let open = self.open(route)?;
+        let Some(pace) = self.pace.as_ref().filter(|_| !urgent) else { return Some(open) };
+        let only = |keep: &dyn Fn(&str) -> bool| -> Vec<Place> {
+            open.iter().filter(|place| !place.members.is_empty() || keep(place.model.as_deref().unwrap_or(&place.instance))).cloned().collect()
+        };
+        let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
+        let behind = only(&|model| pace.begins(model, keys(&self.limits, Some(model))));
+        if modelled(&behind) || !modelled(&open) { return Some(behind); }
+        self.by_member(&behind).then_some(behind)
+    }
+
     /// The places whose account has room and refused neither the sign-in nor a request too many
     /// lately, in their order.
     /// An account at its parallel limit or with a nearly used short window has no room. Members of
     /// the mail have no account, but may all be busy, so models alone hold the item back.
-    pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>) -> Option<Vec<Place>> {
+    fn open(&self, route: Vec<Place>) -> Option<Vec<Place>> {
         let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
         let had = modelled(&route);
         let left: Vec<Place> = route
@@ -271,16 +304,20 @@ impl Slots {
                     && !self.refused.iter().any(|refusal| refusal.holds(place, &self.limits))
             })
             .collect();
-        (!left.is_empty() && (modelled(&left) || !had)).then_some(left)
+        (!left.is_empty() && (modelled(&left) || !had || self.by_member(&left))).then_some(left)
     }
 
     /// A start takes a slot of the first model it can reach, also behind members of the mail.
     pub(super) fn take(&mut self, route: &[Place]) {
+        if self.by_member(route) { self.member_room -= 1; return; }
         let first = route.iter().find(|place| place.members.is_empty());
-        self.charge(first.and_then(|place| place.model.as_deref()));
+        self.charge(first.map(|place| place.model.as_deref().unwrap_or(&place.instance)));
     }
 
     fn charge(&mut self, model: Option<&str>) {
+        if let (Some(pace), Some(model)) = (&mut self.pace, model) {
+            pace.charge(model, keys(&self.limits, Some(model)));
+        }
         for id in keys(&self.limits, model) {
             if let Some(n) = self.left.get_mut(id) {
                 *n = n.saturating_sub(1);
@@ -301,12 +338,13 @@ mod tests {
             "old":{"hand_out_item":["a","one"],"model":"q/c","dispatched_at":2}
         }});
         let models =
-            serde_json::from_value(json!({"accountParallel":{"shared":1,"second":1}})).unwrap();
+            serde_json::from_value(json!({"byMark":false,"accountParallel":{"shared":1,"second":1}})).unwrap();
         let mut slots = Slots::new(
             &models,
             json!({"p/a":{"accounts":{"shared":{}}},
             "p/b":{"accounts":{"shared":{}}},"p/side/a":{"accounts":{"second":{}}},
             "q/c":{"accounts":{"second":{}}}}),
+            0,
         );
         for ask in current(std::iter::once(&run)).into_values() {
             slots.charge(ask.model);
@@ -321,10 +359,10 @@ mod tests {
             (vec!["@dot", "p/a"], None),
             (vec!["@dot", "p/a", "q/c"], Some(vec!["@dot", "q/c"])),
         ] {
-            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{route:?}");
+            assert_eq!(slots.fitting(places(&route), false), wanted.map(|w| places(&w)), "{route:?}");
         }
         slots.take(&places(&["@dot", "q/c"]));
-        assert_eq!(slots.fitting(places(&["@dot", "q/c"])), None);
+        assert_eq!(slots.fitting(places(&["@dot", "q/c"]), false), None);
     }
 
     #[test]
@@ -334,12 +372,12 @@ mod tests {
             "dedicated/old/g":{"accountUnavailable":"auth","accounts":{"old":{}}},
             "dedicated/one/g":{"accounts":{"one":{}}},
             "dedicated/two/g":{"accounts":{"two":{}}},
-        }));
+        }), 0);
         let route = || places(&["dedicated/old/g", "dedicated/one/g", "dedicated/two/g"]);
-        let first = slots.fitting(route()).unwrap();
+        let first = slots.fitting(route(), false).unwrap();
         assert_eq!(first, places(&["dedicated/one/g", "dedicated/two/g"]));
         slots.take(&first);
-        assert_eq!(slots.fitting(route()), Some(places(&["dedicated/two/g"])));
+        assert_eq!(slots.fitting(route(), false), Some(places(&["dedicated/two/g"])));
     }
 
     #[test]
@@ -369,10 +407,10 @@ mod tests {
             (vec!["@dot", "p/a"], None),
             (vec!["p/c", "p/d"], Some(vec!["p/c", "p/d"])),
         ] {
-            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{route:?}");
+            assert_eq!(slots.fitting(places(&route), false), wanted.map(|w| places(&w)), "{route:?}");
         }
         let other = Place { instance: "elsewhere".into(), model: Some("p/a".into()), members: vec![] };
-        assert_eq!(slots.fitting(vec![other.clone()]), Some(vec![other]));
+        assert_eq!(slots.fitting(vec![other.clone()], false), Some(vec![other]));
         assert!(refused(std::iter::once(&run), 2_000 + REFUSED_MS + 5_000).is_empty());
     }
 
@@ -390,12 +428,37 @@ mod tests {
             let now = 10 * RATE_MS;
             let run = json!({"dispatch":{"one":{"model":"p/a","instance":"fixture","last_error":error,"failed_at":now - age}}});
             let slots = Slots { refused: refused(std::iter::once(&run), now), limits: limits.clone(), ..Slots::default() };
-            assert_eq!(slots.fitting(route()), Some(places(&wanted)), "{error} {age}");
+            assert_eq!(slots.fitting(route(), false), Some(places(&wanted)), "{error} {age}");
         }
         // Without known accounts only the place itself is passed over.
         let run = json!({"dispatch":{"one":{"model":"p/a","last_error":full,"failed_at":9}}});
         let slots = Slots { refused: refused(std::iter::once(&run), 10), ..Slots::default() };
-        assert_eq!(slots.fitting(route()), Some(places(&["p/b", "p/main/a"])));
+        assert_eq!(slots.fitting(route(), false), Some(places(&["p/b", "p/main/a"])));
+    }
+
+    #[test]
+    fn a_start_goes_to_the_account_behind_the_mark_and_past_it_the_item_waits() {
+        use crate::domain::limit_period::WEEK_SECONDS;
+        // Half of the week has passed; an item takes 4 percent.
+        let model = |account: &str, used: f64| json!({"weekLeft": 100. - used, "weekSize": 1., "weekReset": WEEK_SECONDS / 2,
+            "itemPercent": 4., "accounts": {account: {}}});
+        let begun = |a: f64, b: f64, urgent: bool| {
+            let mut slots = Slots::new(&WorkerModels::default(), json!({"p/a": model("x", a), "q/b": model("y", b)}), 0);
+            let mut first = Vec::new();
+            while let Some(route) = slots.fitting(places(&["p/a", "q/b"]), urgent).filter(|_| first.len() < 5) {
+                slots.take(&route);
+                first.push(route[0].model.clone().unwrap());
+            }
+            first
+        };
+        for (a, b, urgent, wanted) in [
+            (45., 60., false, vec!["p/a", "p/a"]),
+            (60., 45., false, vec!["q/b", "q/b"]),
+            (60., 60., false, vec![]),
+            (60., 60., true, vec!["p/a"; 5]),
+        ] {
+            assert_eq!(begun(a, b, urgent), wanted, "{a} {b} {urgent}");
+        }
     }
 
     #[test]
@@ -473,7 +536,7 @@ mod tests {
         ] {
             let limits = json!({"p/a": {"accounts": {"one": first}}, "q/b": {"accounts": {"two": second}}});
             let slots = Slots { limits, now, ..Slots::default() };
-            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{name}");
+            assert_eq!(slots.fitting(places(&route), false), wanted.map(|w| places(&w)), "{name}");
         }
     }
 
@@ -484,4 +547,5 @@ mod tests {
         };
         names.iter().map(place).collect()
     }
+
 }

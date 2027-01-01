@@ -1,13 +1,34 @@
 use super::*;
+use crate::application::session_search_budget::{SEARCH_BUDGET, SearchBudget};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestLane {
+    CoordinationRead,
+    AdapterRead,
+    Mutation,
+}
+
+/// Routing policy only; the request remains unchanged for application authorization.
+fn request_lane(request: &catalog::Dispatched) -> RequestLane {
+    match (&request.request, request.access) {
+        (catalog::Request::Coordination { .. }, catalog::Access::Read) => {
+            RequestLane::CoordinationRead
+        }
+        (_, catalog::Access::Read) => RequestLane::AdapterRead,
+        (_, catalog::Access::Mutate) => RequestLane::Mutation,
+    }
+}
 
 /// Only diagnostic labels: explicit wire names and admission policy are unchanged.
 fn internal_operation(request: &catalog::Request) -> &'static str {
-    use catalog::{Deliver, Discover, Export, Request, Session, Sessions};
+    use catalog::{Deliver, Discover, Export, Request, Search, Session, Sessions};
     match request {
         Request::Session(Session::Messages { .. }) => "session_messages",
+        Request::Session(Session::ObserveForArchive { .. }) => "session_archive_observation",
         Request::Session(Session::Recent { .. }) => "session_recent",
         Request::Session(Session::Context { .. }) => "session_context",
         Request::Session(Session::Search { .. }) => "session_search",
+        Request::Search(Search::Search { .. }) => "search_sessions",
         Request::Session(Session::LastAssistant { .. }) => "session_last_assistant",
         Request::Session(Session::Attachment { .. }) => "session_attachment",
         Request::Session(Session::Resolve { .. }) => "session_resolve",
@@ -120,6 +141,29 @@ impl NativeServer {
             return Some(CallToolResult::structured_error(
                 json!({"code":code,"effect":if read { "none" } else { "unknown" }}),
             ));
+        }
+        if request_lane(&request) == RequestLane::CoordinationRead {
+            let Ok(permit) = isolation.coordination_reads.clone().try_acquire_owned() else {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":"coordination_read_busy","effect":"none"}),
+                ));
+            };
+            let application = application.clone();
+            let identity = self.identity.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                runtime.block_on(application.call(&identity, request.request))
+            });
+            return match tokio::time::timeout(Duration::from_secs(15), task).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Some(CallToolResult::structured_error(
+                    json!({"code":"coordination_read_unavailable","effect":"none"}),
+                )),
+                Err(_) => Some(CallToolResult::structured_error(
+                    json!({"code":"coordination_read_timeout","effect":"none"}),
+                )),
+            };
         }
         if matches!(
             &request.request,
@@ -292,17 +336,34 @@ impl NativeServer {
         );
         active.list_permit = list_permit;
         let active = Arc::new(active);
+        let deadline = started + read_timeout;
+        let search = read
+            && matches!(&request.request, catalog::Request::Search(catalog::Search::Search { .. }));
+        let (_search_caller, search_budget) = if search {
+            let (caller, budget) = SearchBudget::new(deadline.into_std());
+            (Some(caller), Some(budget))
+        } else {
+            (None, None)
+        };
         let mut task = tokio::task::spawn_blocking(move || {
-            // Keep admission until the actual work ends, even if its caller
-            // times out: an adapter may be joining its own blocking worker.
+            // Admission follows the actual worker. The search cooperates with
+            // cancellation; abandoning a submitted mutation never cancels it.
             let call =
                 ACTIVE_REQUEST.scope(active.clone(), application.call(&identity, request.request));
-            let result = if fresh_create {
+            let result = if let Some(budget) = search_budget.as_ref() {
+                runtime.block_on(SEARCH_BUDGET.scope(budget.clone(), async {
+                    budget.run_while_live(call).await.flatten()
+                }))
+            } else if fresh_create {
                 let deadline = started + Duration::from_secs(35);
                 runtime.block_on(QUEUED_CREATE.scope((admission, Some(deadline)), call))
             } else {
                 runtime.block_on(call)
             };
+            if let Some(reason) = search_budget.as_ref().and_then(SearchBudget::stop_reason) {
+                active.set_reason(reason);
+                return None; // The caller has gone, or the outer timer returns the deadline error.
+            }
             active.set_reason(match &result {
                 Some(reply) if reply.is_error != Some(true) => "completed",
                 Some(_) => "error",
@@ -314,9 +375,9 @@ impl NativeServer {
             result
         });
         let result = if read {
-            match tokio::time::timeout_at(started + read_timeout, task).await {
-                Ok(result) => result,
-                Err(_) => {
+            match tokio::time::timeout_at(deadline, task).await {
+                Ok(result) if !search || tokio::time::Instant::now() < deadline => result,
+                _ => {
                     *isolation.retry_after.lock().unwrap() =
                         Some(std::time::Instant::now() + isolation.read_timeout);
                     return Some(failure("owner_read_timeout", isolation.read_timeout));
@@ -375,6 +436,37 @@ mod admission_label_tests {
             if observation { request.request = request.request.into_owner_read(); }
             let reply = server.call_application_with_method(&app, request, explicit).await.unwrap();
             assert_eq!(reply.structured_content.unwrap()["method"], expected, "{tool}");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod request_lane_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_coordination_read_adapter_read_and_mutation_separately() {
+        let cases = [
+            (
+                catalog::dispatch("goal_list", json!({})).unwrap(),
+                RequestLane::CoordinationRead,
+            ),
+            (
+                catalog::dispatch("mailbox_read", json!({"topic":"fixture"})).unwrap(),
+                RequestLane::CoordinationRead,
+            ),
+            (
+                catalog::dispatch("discover_projects", json!({})).unwrap(),
+                RequestLane::AdapterRead,
+            ),
+            (
+                catalog::dispatch("goal_set", json!({"me":"fixture"})).unwrap(),
+                RequestLane::Mutation,
+            ),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(request_lane(&request), expected);
         }
     }
 }

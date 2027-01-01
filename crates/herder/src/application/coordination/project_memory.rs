@@ -9,6 +9,7 @@ use super::memory_format::valid_name;
 use super::memory_record::{Anchor, Bound, Memory, MemoryKind, MemoryLine, check_memory_line, next_memory};
 use super::mailbox::Context;
 use super::memory_check::{Place, landmark, place, verdict};
+use super::refusal::{self, Refusal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -152,16 +153,16 @@ fn checkout_for(cwd: Option<&str>, records: &[Memory]) -> Option<Checkout> {
         .or_else(|| records.iter().rev().filter_map(|memory| memory.root.as_deref()).find_map(Checkout::open))
 }
 
-pub fn call(name: &str, args: Value, ctx: &Context) -> Result<Value, Code> {
+pub fn call(name: &str, args: Value, ctx: &Context) -> Result<Value, Refusal> {
     let root = memory_files::root().map_err(|_| "coordination_unavailable")?;
     call_in(&root, name, args, ctx)
 }
 
-fn call_in(root: &Path, name: &str, args: Value, ctx: &Context) -> Result<Value, Code> {
+fn call_in(root: &Path, name: &str, args: Value, ctx: &Context) -> Result<Value, Refusal> {
     let io = |_| "coordination_unavailable";
     match name {
         "project_memory_read" => {
-            let args: ReadArgs = serde_json::from_value(args).map_err(|_| "invalid_arguments")?;
+            let args: ReadArgs = refusal::arguments(args)?;
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let files = MemoryFiles::new(root, lessons::memory_project(&topic))?;
             let (mut memory, bad) = files.read().map_err(io)?;
@@ -176,6 +177,14 @@ fn call_in(root: &Path, name: &str, args: Value, ctx: &Context) -> Result<Value,
                 .filter(|(memory, places)| wanted(memory, places, args.path.as_deref(), args.query.as_deref()))
                 .map(|(memory, places)| record_json(memory, &places, ctx.now_ms))
                 .collect();
+            // Only targeted reads count as uses, never the default full listing.
+            if (args.query.is_some() || args.path.is_some()) && !records.is_empty()
+                && let Ok(repo) = super::memory_tidy::disk::Repo::open(root.to_owned())
+            {
+                let names: Vec<_> = records.iter().filter_map(|record|
+                    record["id"].as_str().map(|id| format!("{id}.md"))).collect();
+                let _ = repo.record_use(lessons::memory_project(&topic), &names, ctx.now_ms.max(0) as u64);
+            }
             Ok(json!({
                 "topic": topic,
                 "records": records,
@@ -187,12 +196,12 @@ fn call_in(root: &Path, name: &str, args: Value, ctx: &Context) -> Result<Value,
             }))
         }
         "project_memory_write" => {
-            let args: WriteArgs = serde_json::from_value(args).map_err(|_| "invalid_arguments")?;
+            let args: WriteArgs = refusal::arguments(args)?;
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let files = MemoryFiles::new(root, lessons::memory_project(&topic))?;
             let common_lessons = topic == lessons::COMMON;
             if common_lessons && args.kind.is_some_and(|kind| kind != MemoryKind::Lesson) {
-                return Err("lessons_need_lesson_kind");
+                return Err("lessons_need_lesson_kind".into());
             }
             let checkout = args.cwd.as_deref().filter(|_| !args.anchors.is_empty()).and_then(Checkout::open);
             let line = MemoryLine {
@@ -214,14 +223,14 @@ fn call_in(root: &Path, name: &str, args: Value, ctx: &Context) -> Result<Value,
             let date = ctx.at.get(..10).unwrap_or_default();
             let memory = files.change(&id, date, |current| {
                 if common_lessons && current.is_some_and(|memory| memory.kind != MemoryKind::Lesson) {
-                    return Err("lessons_need_lesson_kind");
+                    return Err("lessons_need_lesson_kind".into());
                 }
                 next_memory(current, line)
             }).map_err(io)??;
             let record = memory.map(|memory| record_json(&memory, &places(&memory, checkout.as_ref()), ctx.now_ms));
             Ok(json!({"id": id, "removed": record.is_none(), "record": record, "topic": topic, "file": files.project_dir().join(format!("{id}.md"))}))
         }
-        _ => Err("unsupported"),
+        _ => Err("unsupported".into()),
     }
 }
 

@@ -107,6 +107,9 @@ impl Ownership {
         );
         let mut candidates = vec![];
         for opened in profiles.iter_mut() {
+            if opened.adapter_offline_at_launch() {
+                continue;
+            }
             let p = &mut opened.owner;
             if !rust_owner(
                 enabled,

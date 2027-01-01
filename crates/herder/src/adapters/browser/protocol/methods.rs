@@ -101,7 +101,9 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
         "listSessions",
         "getSession",
         "getSessionMessages",
+        "getArchiveObservation",
         "getRecoveryBoundary",
+        "getRawTranscript",
         "createSession",
         "sendMessage",
         "getMessageAdmission",
@@ -123,9 +125,9 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
             // Z.ai archives its own conversation at once; ChatGPT is hidden in the herder registry, and the site follows
             // for the chats herder opened (`sessions::site_archive`).
             "archiveSession" => bezbrowser && matches!(provider, Provider::Zai | Provider::ChatGpt),
-            // Only ChatGPT keeps a journal of its sends to answer it from.
-            "getMessageAdmission" => provider == Provider::ChatGpt,
-            "unarchiveSession" | "watchdogObserve" | "sessionHandoff" | "clickHandoff" | "listExtensions" | "applyExtension" => {
+            // The send journal and native Dot room export are ChatGPT-only.
+            "getMessageAdmission" | "getRawTranscript" => provider == Provider::ChatGpt,
+            "unarchiveSession" | "watchdogObserve" | "getArchiveObservation" | "sessionHandoff" | "clickHandoff" | "listExtensions" | "applyExtension" => {
                 bezbrowser && provider == Provider::ChatGpt
             }
             _ => true,
@@ -136,6 +138,16 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
 /// The owner hides this provider's rows in its registry; the adapter archives the chat itself later.
 pub(super) fn registry_archive(provider: Provider) -> bool {
     provider == Provider::ChatGpt
+}
+
+#[test]
+fn dot_room_export_is_only_advertised_on_chatgpt() {
+    for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
+        assert_eq!(
+            available(provider, false).contains(&"getRawTranscript"),
+            provider == Provider::ChatGpt
+        );
+    }
 }
 
 #[test]
@@ -157,7 +169,9 @@ fn archive_follows_the_transport_and_the_provider() {
 fn watchdog_observation_is_only_advertised_on_chatgpt_bezbrowser() {
     for provider in [Provider::ChatGpt, Provider::Zai, Provider::DeepSeek] {
         for bez in [false, true] {
-            assert_eq!(available(provider, bez).contains(&"watchdogObserve"), bez && provider == Provider::ChatGpt);
+            let methods = available(provider, bez);
+            assert_eq!(methods.contains(&"watchdogObserve"), bez && provider == Provider::ChatGpt);
+            assert_eq!(methods.contains(&"getArchiveObservation"), bez && provider == Provider::ChatGpt);
         }
     }
 }

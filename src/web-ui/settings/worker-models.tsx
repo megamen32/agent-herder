@@ -1,4 +1,5 @@
 import React from "react";
+import { CodingRatingLine, CodingRatingOverride, type CodingRating } from "./coding-rating.js";
 import { humanModelName, LimitBar, type LimitMark } from "../quota-panel.js";
 
 const endpoint = "/api/settings/worker-models";
@@ -18,16 +19,18 @@ type Models = {
   accountProviders?: Record<string, Record<string, string>>;
   accountPlaces?: Record<string, string[]>;
   accountParallel?: Record<string, number>;
-  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean;
+  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean; byMark?: boolean;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
+  codingRatingOverrides?: Record<string, number>;
+  ladder?: { measure?: boolean; models: string[][]; known?: Record<string, Record<string, [number, number]>> };
 };
 type Account = { unavailable?: Limit["accountUnavailable"]; name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
 type Limit = { accountUnavailable?: "auth" | "no_active_plan" | "insufficient_balance" | null; remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
-type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
+type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; coding?: CodingRating; change: (next: Models) => void };
 
 export function move(list: string[], from: number, to: number) {
   if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) return list;
@@ -118,7 +121,7 @@ function focusPlace(name: string) {
   });
 }
 
-export function Cards({ models, limits, strength = {}, change, project }: Props & { project?: string }) {
+export function Cards({ models, limits, strength = {}, coding, change, project }: Props & { project?: string }) {
   const own: Project | undefined = project === undefined ? undefined : models.projects[project] ?? { sizes: {} };
   const off = models.off ?? [];
   return <div className="worker-models-grid">{(Object.keys(titles) as Size[]).map(size => {
@@ -210,6 +213,7 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
         {Object.hasOwn(models.places, name) && <div className="model-meters">
           <MeterRow label="Сила" meter={strengthMeter(strength[name])}
             full={strength[name] ? strengthText(strength[name]) : "Силу этой модели ещё не измеряли"} />
+          {coding && <CodingRatingLine rating={coding} name={name} />}
           {limit && <MeterRow label="Осталось" meter={leftMeter(limit)} full={limitText(limit)} />}
         </div>}
       </li>;
@@ -360,6 +364,14 @@ export function Editor(props: Props) {
     </select></label>
     <label><input type="checkbox" role="switch" checked={models.planner !== false}
       onChange={event => change({ ...models, planner: event.target.checked })} /> Пастух сам ведёт план</label>
+    <label><input type="checkbox" role="switch" aria-label="Раздавать дела по отметке лимита" checked={models.byMark !== false}
+      onChange={event => change({ ...models, byMark: event.target.checked ? undefined : false })} /> Раздавать дела по отметке лимита</label>
+    <small>Чем дальше аккаунт отстаёт от отметки времени на неделе, тем больше дел идёт одновременно. За отметкой дела идут по одному, срочные начинаются сразу.</small>
+    {models.ladder && <>
+      <label><input type="checkbox" role="switch" aria-label="Измерять модели на делах" checked={!!models.ladder.measure}
+        onChange={event => change({ ...models, ladder: { ...models.ladder!, measure: event.target.checked } })} /> Измерять модели на делах</label>
+      <small>Дело начинает самая простая модель: сначала наименьшее усилие, потом наибольшее, на следующих делах середина. Выключено: дело сразу получает ступень, которая уже справлялась. Порядок: {models.ladder.models.map(efforts => efforts.join(" → ")).join(", ")}.</small>
+    </>}
     <h3>Проекты</h3>
     {Object.keys(all).map(name => {
       const project: Project = projects[name] ?? { sizes: {} };
@@ -394,12 +406,16 @@ export function Editor(props: Props) {
       </div>;
     })}
     <AddName label="Добавить проект" taken={all} create={name => change({ ...models, projects: { ...projects, [name]: { sizes: {} } } })} />
-    <label>Одновременно дел в проекте <input type="number" min="1" defaultValue={models.parallel ?? 5}
+    <label>{models.byMark === false ? "Одновременно дел в проекте" : "Одновременно дел на модели без лимита"} <input type="number" min="1" defaultValue={models.parallel ?? 5}
       onChange={event => { if (event.target.validity.valid && event.target.value) change({ ...models, parallel: event.target.valueAsNumber }); }}
       onBlur={event => { event.target.value = String(models.parallel ?? 5); }} /></label>
     <details><summary>Где запускать</summary>
       {Object.entries(places).map(([name, place]) => <div key={name} className="worker-line">
         <strong>{versionedName(models, name)}</strong>
+        {props.coding && <CodingRatingLine rating={props.coding} name={name} />}
+        {props.coding?.places[name]?.model && <CodingRatingOverride name={name}
+          model={props.coding.places[name].model!} overrides={models.codingRatingOverrides}
+          onChange={codingRatingOverrides => change({ ...models, codingRatingOverrides })} />}
         {!place.members?.length && (["instance", "model"] as const).map(field => <label key={field}>{field === "instance" ? "Экземпляр" : "Модель"}
           <input id={field === "instance" ? `worker-place-${name}` : undefined} value={place[field] ?? ""} onChange={event => change({ ...models, places: {
             ...places, [name]: { ...place, [field]: event.target.value },
@@ -479,6 +495,7 @@ export function WorkerModelsSection() {
   const [models, setModels] = React.useState<Models>();
   const [limits, setLimits] = React.useState<Props["limits"]>({});
   const [strength, setStrength] = React.useState<Props["strength"]>({});
+  const [codingAnswer, setCodingAnswer] = React.useState<{ draft: Models; rating: CodingRating }>();
   const [problem, setProblem] = React.useState<string>();
   const [state, setState] = React.useState<State>("idle");
   const [save] = React.useState(() => autosave(async draft => {
@@ -495,14 +512,21 @@ export function WorkerModelsSection() {
   // Again after each save: another model in a place has another limit and strength.
   const settled = !!models && (state === "idle" || state === "saved");
   React.useEffect(() => {
-    if (!settled) return;
-    void fetch(`${endpoint}/limits`).then(async response => {
+    if (!settled || !models) return;
+    const controller = new AbortController();
+    const update = () => fetch(`${endpoint}/limits`, { signal: controller.signal }).then(async response => {
       if (!response.ok) return;
       const answer = await response.json();
+      if (controller.signal.aborted) return;
       setLimits(answer.limits ?? {});
       setStrength(answer.strength ?? {});
+      if (answer.codingRating) setCodingAnswer({ draft: models, rating: answer.codingRating });
     }).catch(() => {});
-  }, [settled]);
+    void update();
+    const timer = setInterval(() => void update(), 180_000);
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [models, settled]);
+  const coding = settled && codingAnswer?.draft === models ? codingAnswer?.rating : undefined;
   return <section className="worker-models" aria-label="Кому раздавать дела">
     <p className="hint">Сначала пастух пробует верхнюю модель. Перетащите её за ручку или нажмите ↑ и ↓. Изменения сохраняются автоматически.</p>
     <details><summary>Как выбирается модель</summary>
@@ -510,9 +534,11 @@ export function WorkerModelsSection() {
     <p>Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
     </details>
     {problem && (state === "idle" || state === "saved") && <p role="alert">{problem}</p>}
+    {coding?.problem && <p role="status">{coding.problem} {coding.date
+      ? `Показываем сохранённую копию от ${coding.date}.` : "Сохранённой копии пока нет."}</p>}
     {models && <>
       <SaveStatus state={state} retry={() => save(models)} />
-      <Editor knownProjects={knownProjects} models={models} limits={limits} strength={strength} change={next => { setModels(next); save(next); }} />
+      <Editor knownProjects={knownProjects} models={models} limits={limits} strength={strength} coding={coding} change={next => { setModels(next); save(next); }} />
     </>}
   </section>;
 }

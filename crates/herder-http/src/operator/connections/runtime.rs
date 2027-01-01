@@ -121,13 +121,11 @@ fn redact_account(entry: &Value) -> Value {
 
 async fn view(owner: &Owner, doc: Document) -> Json<Value> {
     let inventory = owner.instances().await;
+    let adapters = super::adapter_listing::harness_declarations(
+        inventory.as_deref().unwrap_or_default(),
+    );
     let mut ids: BTreeSet<_> = doc.harnesses.keys().cloned().collect();
-    if let Ok(rows) = &inventory {
-        ids.extend(
-            rows.iter()
-                .filter_map(|r| r["harness"].as_str().map(str::to_owned)),
-        );
-    }
+    ids.extend(adapters.keys().map(|id| (*id).to_owned()));
     let default_limit = env::var("AGENT_HERDER_BROWSER_CHAT_PREWARM_LIMIT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -137,7 +135,8 @@ async fn view(owner: &Owner, doc: Document) -> Json<Value> {
     let rows:Vec<_>=ids.into_iter().map(|id|{
         let default=Entry::default();
         let e=doc.harnesses.get(&id).unwrap_or(&default);
-        json!({"id":id,"name":id,"pollingEnabled":e.polling_enabled.unwrap_or(doc.polling_enabled),"pollingOverride":e.polling_enabled,"hooksEnabled":e.hooks_enabled.unwrap_or(true),"hooksOverride":e.hooks_enabled,"promptPollingEnabled":e.prompt_polling_enabled.unwrap_or(true),"promptPollingOverride":e.prompt_polling_enabled,"prewarmLimit":e.prewarm_limit.unwrap_or(default_limit),"prewarmLimitOverride":e.prewarm_limit})
+        let availability = adapters.get(id.as_str()).map(|(status, _)| *status);
+        json!({"id":id,"name":id,"availability":availability,"pollingEnabled":e.polling_enabled.unwrap_or(doc.polling_enabled),"pollingOverride":e.polling_enabled,"hooksEnabled":e.hooks_enabled.unwrap_or(true),"hooksOverride":e.hooks_enabled,"promptPollingEnabled":e.prompt_polling_enabled.unwrap_or(true),"promptPollingOverride":e.prompt_polling_enabled,"prewarmLimit":e.prewarm_limit.unwrap_or(default_limit),"prewarmLimitOverride":e.prewarm_limit})
     }).collect();
     v["harnesses"] = json!(rows);
     v["ok"] = json!(true);
@@ -171,6 +170,32 @@ fn update(
         if let Some(v) = fields.get(key) {
             after[key] = json!(v.as_bool().ok_or_else(invalid)?);
         }
+    }
+    if let Some(mail) = fields.get("mail") {
+        let patch = mail.as_object().ok_or_else(invalid)?;
+        let mut current = after.get("mail").and_then(Value::as_object).cloned().unwrap_or_default();
+        if let Some(judge) = patch.get("judge") {
+            if judge.is_null() {
+                current.remove("judge");
+            } else {
+                if !judge.is_object() { return Err(invalid()); }
+                current.insert("judge".into(), judge.clone());
+            }
+        }
+        let merged = Value::Object(current);
+        let fallback = herder::application::coordination::first_answer::parse(&merged)
+            .ok()
+            .flatten()
+            .map(|first| first.models)
+            .unwrap_or_default();
+        if herder::application::coordination::first_answer::parse_judge(
+            &merged,
+            &fallback,
+            90,
+        ).is_err() {
+            return Err(invalid());
+        }
+        after["mail"] = merged;
     }
     if let Some(h) = fields.get("harnesses") {
         for (id, entry) in h.as_object().ok_or_else(invalid)? {

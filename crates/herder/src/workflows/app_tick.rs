@@ -172,6 +172,12 @@ impl WorkflowApplication {
             }
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
                 let recorded = &result["dispatch"][&call.key];
+                if recorded["question"]["state"] == "coordinator" && !recorded["question"]["form"].is_object() {
+                    if let Some(error) = wall_timeout(call, recorded) {
+                        self.fail_ask_with_retry(&job.id, source, &journal, call, &error, false, Some(recorded));
+                    }
+                    continue;
+                }
                 if recorded["non_retryable_admission"] == true && recorded["admission_issued_rev"] == call.issued_rev
                     && crate::error::admitted_turn_failure(&recorded["refusal"]) {
                     self.fail_ask_with_retry(&job.id,source,&journal,call,&format!("deliver failed after admission: {}",recorded["refusal"]["reason"]),false,Some(recorded));
@@ -303,7 +309,8 @@ impl WorkflowApplication {
                             source,
                             &journal,
                             call,
-                            "workflow dispatch attempt limit reached",
+                            &["workflow dispatch attempt limit reached", dispatch["create_error"].as_str().unwrap_or_default()]
+                                .into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": "),
                             false,
                             None,
                         );

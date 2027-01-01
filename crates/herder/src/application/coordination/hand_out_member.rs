@@ -3,16 +3,16 @@
 //! only the decisions: which member is free, the one letter it gets, and what
 //! the item says about its work. The workflow `hand-out` posts and waits.
 
-use super::channel::{Channel, GoalState, HOLD_MS, Standing, Task, quiet_for, standing};
+use super::channel::{Channel, GoalState, HOLD_MS, Post, Standing, Task, quiet_for, standing};
 use super::hand_out::{ANSWER_PART, LIST_PART, WORK_PART};
 use super::take;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// Twenty minutes to take an item, then 90 without
+/// Ten minutes to take an item, then 45 without
 /// any movement. A run may pass shorter ones (tests).
-pub const TAKE_MS: i64 = 20 * 60_000;
-pub const QUIET_MS: i64 = 90 * 60_000;
+pub const TAKE_MS: i64 = 10 * 60_000;
+pub const QUIET_MS: i64 = 45 * 60_000;
 
 /// What herder knows of one member of a place.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -26,10 +26,24 @@ pub struct Seen {
     /// Why it is not free; none means free.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<&'static str>,
+    pub held: usize,
 }
 
+/// Pure: the free member with the fewest items, the first of the place on a tie.
+pub fn pick(seen: &[Seen]) -> Option<&Seen> {
+    seen.iter().filter(|seen| seen.why.is_none()).min_by_key(|seen| seen.held)
+}
+
+/// Pure: how many further items the free members take.
+pub fn room(seen: &[Seen]) -> usize {
+    seen.iter().filter(|seen| seen.why.is_none()).map(|seen| EACH.saturating_sub(seen.held)).sum()
+}
+
+/// Items a member holds at once: the Dots work several threads beside each other.
+pub const EACH: usize = 6;
+
 const ASLEEP: &str = "no session that letters can wake";
-const BUSY: &str = "holds an item already";
+const BUSY: &str = "holds as many items as it takes";
 const TAKEN: &str = "the owner took its room";
 /// How `newcomers` marks a session it copied from another topic.
 const COPIED: &str = "known-elsewhere";
@@ -46,7 +60,7 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
             Some((topic.clone(), session.to_owned()))
         });
         let bound = bound_in(false).or_else(|| bound_in(true));
-        let holds = channels.iter().any(|(_, channel)| channel.tasks.values().any(|task| {
+        let held = channels.iter().map(|(_, channel)| channel.tasks.values().filter(|task| {
             // Its queue counts too: an unanswered ask is free for others after an
             // hour, but the member still has it to finish, for a day. Without a
             // readable time (0) it would never end, so that one does not count.
@@ -55,17 +69,25 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
                 Standing::Free => (1..HOLD_MS).contains(&quiet_for(task, now_ms)),
                 _ => false,
             }
-        }));
+        }).count()).sum::<usize>();
         let taken = rooms.get(id).is_some_and(|page| take::taken(page, now_ms.max(0) as u64));
-        let why = match (&bound, holds, taken) {
+        let why = match (&bound, held >= EACH, taken) {
             (None, _, _) => Some(ASLEEP),
             (_, true, _) => Some(BUSY),
             (_, _, true) => Some(TAKEN),
             _ => None,
         };
         let (topic, session) = bound.unzip();
-        Seen { id: id.clone(), topic, session, why }
+        Seen { id: id.clone(), topic, session, why, held }
     }).collect()
+}
+
+const HOW: &str = "How to answer: when you start,";
+
+/// The letter that hands a member its next piece of work. It never waits: the
+/// model that judges letters read 19 of 42 as "nobody is blocked" on 31.12.
+pub fn asks_for_work(post: &Post) -> bool {
+    post.from.starts_with("herder-hands-") && post.text.contains(HOW)
 }
 
 /// The one letter: the request first, how to answer right after it, then
@@ -73,7 +95,7 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
 pub fn letter(task: &Task, topic: &str, member: &str, prompt: &str, folder: &str) -> String {
     let at = |state: &str| format!(r#"goal_set {{"topic":"{topic}","me":"{member}","id":"{}","state":"{state}"}}"#, task.id);
     let how = format!(
-        "How to answer: when you start, {}. When you end, the same with \"state\":\"done\", or \"blocked\" if you cannot, and in note the result and the PR address. You have no Rust compiler: write 'not run' for Rust tests, CI compiles; look at ALL check runs of the head. Never compile on server-100.",
+        "{HOW} {}. When you end, the same with \"state\":\"done\", or \"blocked\" if you cannot, and in note the result and the PR address. On server-100 build and test with the ordinary command from PATH (`cargo test`): it takes its share of the machine by itself and waits when there is no room. Look at ALL check runs of the head.",
         at("active"),
     );
     let rest = prompt

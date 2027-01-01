@@ -127,6 +127,13 @@ methods![
         GetSession, Option<GetSessionResult>
     ),
     (
+        "observeTurn",
+        "ahap_observe_turn",
+        Optional,
+        Read,
+        ObserveTurn, ObserveTurnResult
+    ),
+    (
         "getNativeWorkspaceDirectory",
         "ahap_get_native_workspace_directory",
         Optional,
@@ -218,6 +225,13 @@ methods![
         Messages, Option<Vec<SessionMessageView>>
     ),
     (
+        "getArchiveObservation",
+        "ahap_get_archive_observation",
+        Optional,
+        Read,
+        Id, ArchiveObservation
+    ),
+    (
         "listHistory",
         "ahap_list_history",
         Optional,
@@ -272,6 +286,13 @@ methods![
         Optional,
         Mutation,
         ApplyExtension, ExtensionReceipt
+    ),
+    (
+        "applySkillSwitch",
+        "ahap_apply_skill_switch",
+        Optional,
+        Mutation,
+        ApplySkillSwitch, Vec<SkillSwitchResult>
     ),
     (
         "invalidateHistory",
@@ -543,6 +564,10 @@ pub struct Params {
     pub input_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
