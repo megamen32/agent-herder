@@ -164,6 +164,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     let mut profile_list = None;
     let mut public_origin = None;
     let mut ingress_setting = None;
+    let mut bezhook_config = None;
     let mut issue_token = None;
     while let Some(flag) = args.next() {
         if flag == "--insecure-no-auth" {
@@ -185,6 +186,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             "--mcp-ingress" => {
                 if ingress_setting.replace(value).is_some() {
                     return Err("--mcp-ingress given twice".into());
+                }
+            }
+            "--mcp-bezhook" => {
+                if bezhook_config.replace(PathBuf::from(value)).is_some() {
+                    return Err("--mcp-bezhook given twice".into());
                 }
             }
             "--issue-oauth-token" => issue_token = Some(PathBuf::from(value)),
@@ -252,13 +258,19 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
             resource: format!("{origin}/mcp"),
         };
     }
-    let ingress = match ingress_setting {
+    let mut ingress = match ingress_setting {
         Some(setting) if issue_token.is_none() => {
             Some(public_ingress::Ingress::bind(&setting, address, &origin, &cfg).await?)
         }
         Some(_) => return Err("--mcp-ingress cannot be combined with --issue-oauth-token".into()),
         None => None,
     };
+    if let Some(path) = bezhook_config {
+        match &mut ingress {
+            Some(ingress) => ingress.enable_publication(&path, &origin, address),
+            None => herder::qlog!("herder-http: --mcp-bezhook ignored without --mcp-ingress"),
+        }
+    }
     let profiles = profile_paths
         .iter()
         .map(|path| local_owner::scoped_profile::open_http_owner(path))
@@ -447,7 +459,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     readers: preflight::Readers,
     ownership: &mut production::Ownership,
     oauth: Arc<oauth::OAuthService>,
-    ingress: Option<public_ingress::Ingress>,
+    mut ingress: Option<public_ingress::Ingress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
     let workflow_sso = matches!(auth_mode, "oauth" | "none").then(|| oauth.clone());
@@ -677,6 +689,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     // Clients that watch the tool list keep a request open: it ends with the signal.
     let (close, closing) = tokio::sync::watch::channel(false);
+    let publisher = ingress.as_mut().and_then(|ingress| ingress.publisher.take());
     let public = match (ingress, public_mcp) {
         (Some(ingress), Some(mcp)) => Some(ingress.routes(mcp, oauth.clone(), Closing(closing.clone()))?),
         _ => None,
@@ -721,7 +734,11 @@ async fn serve_http<S: ServerHandler + 'static>(
         herder::qlog!("herder-http: MCP ingress at {}", listener.local_addr()?);
     }
     herder::qlog!("herder-http: listening on {address}");
+    let publication = publisher.map(|publisher| publisher.start());
     let result = drain.serve((listener, app), public, shutdown, production::dismiss_runners).await;
+    if let Some(publication) = publication {
+        publication.stop().await;
+    }
     ownership.drain = drain;
     result?;
     Ok(())

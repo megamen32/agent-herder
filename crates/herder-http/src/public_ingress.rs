@@ -1,4 +1,6 @@
-//! Loopback origin for an existing tunnel. It serves MCP and OAuth, not the cabinet.
+//! Loopback origin for a tunnel. It serves MCP and OAuth, not the cabinet.
+mod publication;
+pub(crate) use publication::Status as PublicationStatus;
 use crate::{access, auth_trace, oauth::OAuthService};
 use axum::{
     extract::Request,
@@ -9,8 +11,8 @@ use axum::{
 };
 use herder::mcp::catalog_watch::Closing;
 use serde::Serialize;
-use std::{net::SocketAddr, sync::Arc};
-use tokio::net::TcpListener;
+use std::{net::SocketAddr, path::Path, sync::Arc};
+use tokio::{net::TcpListener, sync::watch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -22,15 +24,17 @@ pub enum Provider {
     Existing,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub struct Connection {
     pub provider: Provider,
     pub url: String,
+    pub publication: Option<watch::Receiver<PublicationStatus>>,
 }
 
 pub struct Ingress {
     pub listener: TcpListener,
     pub connection: Connection,
+    pub publisher: Option<publication::Publisher>,
 }
 
 fn plan(
@@ -76,8 +80,37 @@ impl Ingress {
             connection: Connection {
                 provider,
                 url: format!("{origin}/mcp"),
+                publication: None,
             },
+            publisher: None,
         })
+    }
+
+    pub fn enable_publication(&mut self, path: &Path, origin: &str, cabinet: SocketAddr) {
+        let result = self
+            .listener
+            .local_addr()
+            .map_err(Into::into)
+            .and_then(|ingress| {
+                publication::Publisher::load(
+                    path,
+                    self.connection.provider,
+                    origin,
+                    [cabinet.port(), ingress.port()],
+                )
+            });
+        match result {
+            Ok((publisher, view)) => {
+                self.publisher = Some(publisher);
+                self.connection.publication = Some(view);
+            }
+            Err(error) => {
+                // Leave the cabinet and explicit MCP ingress running; never fall back
+                // to starting a different public transport.
+                herder::qlog!("herder-http: MCP publication not started: {error}");
+                self.connection.publication = Some(watch::channel(PublicationStatus::ConfigError).1);
+            }
+        }
     }
 
     pub fn routes(

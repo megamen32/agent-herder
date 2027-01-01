@@ -25,6 +25,17 @@ describe("the MCP connection section", () => {
     expect(connectionRead(true, { mode: "mesh", meshUrl })).toEqual({ kind: "mesh", meshUrl });
     expect(connectionRead(true, { mode: "mesh", meshUrl: address.url })).toMatchObject({ kind: "error" });
   });
+  it("does not mistake the configured address for a confirmed publication", () => {
+    const address = { url: "https://tls-home.t.became.bezrabotnyi.com/mcp", provider: "managed" };
+    for (const publication of ["starting", "registered", "retrying", "config-error"]) {
+      expect(connectionRead(true, { mode: "public_oauth", ...address, publication })).toEqual({
+        kind: "public", address: { ...address, publication },
+      });
+    }
+    expect(connectionRead(true, { mode: "public_oauth", ...address, publication: "unexpected" })).toEqual({
+      kind: "public", address,
+    });
+  });
   it("keeps a connection and names known and unknown errors", () => {
     const connection = { url: "https://x/mcp", tokens: [] };
     expect(connectionRead(true, connection)).toEqual({ kind: "connection", connection });

@@ -4,13 +4,19 @@ type ClientToken = { id: string; name: string; createdAt: string; revokedAt?: st
 type Connection = { url: string; tokens: ClientToken[]; enabled?: boolean };
 const endpoint = "/api/mcp-connection";
 const providerInfo = {
-  managed: "Наш ретранслятор / meshd: при сквозном TLS ключ хранится у вас, ретранслятор не читает запросы. Настройку TLS на ретрансляторе пастух не проверяет.",
+  managed: "Наш ретранслятор: при сквозном TLS ключ хранится у вас, ретранслятор не читает запросы. Настройку TLS на ретрансляторе пастух не проверяет.",
   frp: "Свой FRP: при сквозном TLS на вашем узле FRP видит только шифротекст. Проверьте, что на реле нет завершения TLS и запасного HTTP-маршрута.",
   cloudflare: "Cloudflare завершает HTTPS у себя и может читать запросы и ответы MCP.",
   ngrok: "ngrok завершает HTTPS у себя и может читать запросы и ответы MCP.",
   existing: "Кто может читать запросы, зависит от того, где завершается HTTPS для вашего адреса.",
 } as const;
-type PublicAddress = { url: string; provider: keyof typeof providerInfo };
+const publicationInfo = {
+  starting: "BezHook проверяет сквозной TLS для этого адреса.",
+  registered: "BezHook подтвердил сквозной TLS при регистрации. Проверьте вход и запуск хода в своём MCP-клиенте.",
+  retrying: "BezHook сейчас не подтвердил публикацию. Пастух повторит попытку с тем же адресом; кабинет остаётся доступен.",
+  "config-error": "BezHook не запущен. Проверьте файл настройки публикации и журнал пастуха.",
+} as const;
+type PublicAddress = { url: string; provider: keyof typeof providerInfo; publication?: keyof typeof publicationInfo };
 const errorText = (code: unknown) => ({
   owner_required: "Для управления токенами войдите как владелец BezHarness.",
   managed_mcp_url_unavailable: "Публичный адрес MCP этого узла не настроен.",
@@ -38,10 +44,12 @@ export function connectionRead(ok: boolean, body: unknown): ConnectionRead {
     if (result?.mode === "mesh") return meshUrl ? { kind: "mesh", meshUrl } :
       { kind: "error", message: errorText("managed_mcp_url_unavailable") };
     if (result?.mode === "public_oauth") {
-      const { url, provider } = result;
+      const { url, provider, publication } = result;
       if (typeof url === "string" && url.startsWith("https://") &&
           provider && Object.prototype.hasOwnProperty.call(providerInfo, provider)) {
-        return { kind: "public", address: { url, provider }, ...(meshUrl ? { meshUrl } : {}) };
+        const state = publication && Object.prototype.hasOwnProperty.call(publicationInfo, publication)
+          ? { publication } : {};
+        return { kind: "public", address: { url, provider, ...state }, ...(meshUrl ? { meshUrl } : {}) };
       }
       return { kind: "error", message: errorText("managed_mcp_url_unavailable") };
     }
@@ -148,7 +156,9 @@ export function McpConnectionSection(): React.ReactElement {
       : <p>Вставьте адрес в настройки MCP вашего агента. {usesOAuth ? 'Агент откроет страницу входа владельца.' : 'Токен даёт права владельца на просмотр чатов и управление ими.'}</p>}
     {!showingMesh && publicAddress && <>
       <p>{providerInfo[publicAddress.provider]}</p>
-      <p>Адрес задан при запуске. Чтобы проверить, что он доступен извне, подключите его в MCP-клиенте.</p>
+      {publicAddress.publication
+        ? <p role="status">{publicationInfo[publicAddress.publication]}</p>
+        : <p>Адрес задан при запуске. Чтобы проверить, что он доступен извне, подключите его в MCP-клиенте.</p>}
     </>}
     {!showingMesh && meshUrl && legacyHttps && !publicAddress && <p>Это адрес кабинета. Доступность MCP по этому адресу зависит от настроек его прокси.</p>}
     {address && <div className="row-top">

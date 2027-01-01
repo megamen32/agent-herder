@@ -191,7 +191,14 @@ pub(super) fn routes(home: PathBuf, host: String, mcp: McpAddresses) -> Router {
                     } else {
                         None
                     };
-                    let Some(body) = mcp_connection_body(mcp.public.as_ref(), mesh_url.as_deref()) else {
+                    let publication = mcp
+                        .public
+                        .as_ref()
+                        .and_then(|p| p.publication.as_ref())
+                        .map(|view| *view.borrow());
+                    let Some(body) =
+                        mcp_connection_body(mcp.public.as_ref(), mesh_url.as_deref(), publication)
+                    else {
                         return edge().await;
                     };
                     (
@@ -225,10 +232,14 @@ async fn local_mesh_address() -> Option<String> {
 fn mcp_connection_body(
     public: Option<&crate::public_ingress::Connection>,
     mesh_url: Option<&str>,
+    publication: Option<crate::public_ingress::PublicationStatus>,
 ) -> Option<Value> {
     match (public, mesh_url) {
         (Some(public), mesh_url) => {
             let mut body = json!({"mode":"public_oauth","url":public.url,"provider":public.provider});
+            if let Some(publication) = publication {
+                body["publication"] = json!(publication);
+            }
             if let Some(mesh_url) = mesh_url {
                 body["meshUrl"] = json!(mesh_url);
             }
@@ -244,25 +255,28 @@ mod tests {
     #[test]
     fn addresses_do_not_imply_a_public_url_for_a_mesh_only_herder() {
         use super::{json, mcp_connection_body};
-        use crate::public_ingress::{Connection, Provider};
+        use crate::public_ingress::{Connection, Provider, PublicationStatus};
 
         let public = Connection {
             provider: Provider::Frp,
             url: "https://herder.example/mcp".into(),
+            publication: None,
         };
         let mesh = format!("mesh://{}/herder", "a".repeat(64));
-        assert_eq!(mcp_connection_body(None, None), None);
+        assert_eq!(mcp_connection_body(None, None, None), None);
         assert_eq!(
-            mcp_connection_body(None, Some(&mesh)),
+            mcp_connection_body(None, Some(&mesh), None),
             Some(json!({"mode":"mesh","meshUrl":mesh}))
         );
         assert_eq!(
-            mcp_connection_body(Some(&public), None),
+            mcp_connection_body(Some(&public), None, None),
             Some(json!({"mode":"public_oauth","url":public.url,"provider":"frp"}))
         );
         assert_eq!(
-            mcp_connection_body(Some(&public), Some(&mesh)),
-            Some(json!({"mode":"public_oauth","url":public.url,"provider":"frp","meshUrl":mesh}))
+            mcp_connection_body(Some(&public), Some(&mesh), Some(PublicationStatus::Retrying)),
+            Some(json!({
+                "mode":"public_oauth","url":public.url,"provider":"frp","meshUrl":mesh,"publication":"retrying"
+            }))
         );
     }
 
