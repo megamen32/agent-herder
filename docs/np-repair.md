@@ -54,3 +54,36 @@ Dots не получают эти дела, пока не подтверждён
 нативного старта с точными job, request_key, instance и model,
 с обработкой refused/unknown без запуска. До него обновление копии
 не является основанием для включения прямого резерва.
+
+## Native start admission: source-only, off by default
+
+`nativeAdmission` requests an opted-in Notice Place claim through the
+companion Notice Place pull API. The per-claim locator scopes the reserved
+named ask for both `hand-out` and the reserve, and survives workflow replay.
+It contains no worker token. A missing or malformed locator is not a legacy
+permission. A guarded hand-out cannot re-open on an admission denial or try
+a Dot, route fallback, schema correction, idle nudge or a raw owner-reply
+send. An interrupted reserve isn't started by a replacement workflow;
+the original durable delivery arm handles query-only readback. Operator
+replies remain at Notice Place; the guarded Herder path does not forward
+them through its unguarded generic delivery API.
+
+Only process composition can install `noticeplace_native::Ports`. It must
+allowlist the audited compiled source digest (including composed blocks)
+under `hand-out` and/or `np-repair`, use the exact claim worker identity
+through `NoticePlaceAuthority` at the trusted fixed HTTPS origin, and
+provide a `NativePort`. The port prepares native sessions without a model
+call. It uses `Boundary::invoke` after the queue and final verified route
+selection for every actual call, including native retries or tool loops. It
+keeps stable invocation ordinals for replay. `start_once` is a one-shot
+boundary, not a queue, multi-call turn, or transport with hidden retries.
+No generic AHAP prompt send, CLI turn or fleet send is a substitute: those
+transports cannot fence the eventual model invocation. If the check or
+readback capability is missing the guarded invocation doesn't start.
+
+The workflow neither changes the model catalog nor substitutes a provider
+or model. The checked path is only for the existing explicit OpenCode
+`minimax-coding-plan` route. Tests use an isolated fake native port/authority.
+No installed OpenCode adapter, service, workflow configuration or provider
+is changed. Keep this off until the exact linked PRs are green and a native
+provider boundary has been separately installed and authorized.

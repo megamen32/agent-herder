@@ -395,3 +395,59 @@ test("a report that did not reach Notice Place is sent again by the next run, wi
     expect(world.asks).toEqual([]);
   } finally { np.close(); }
 });
+
+const nativeRef = "0123456789abcdef0123456789abcdef";
+const guardedJob = { ...job, native_admission: nativeRef };
+
+test("native opt-in fails closed against a server that returns a legacy claim", async () => {
+  const np = await notice([job]);
+  try {
+    const { world, rows } = herderWorld(np.url);
+    rows.get("config")!.value.nativeAdmission = true;
+    const ask = vi.fn();
+    vi.stubGlobal("ask", ask);
+    expect(await main()).toEqual({ "fleet-health": "native claim was not confirmed" });
+    expect(np.seen[0].body).toMatchObject({ native_admission: true, project: "fleet-health" });
+    expect(world.item).toBeUndefined();
+    expect(ask).not.toHaveBeenCalled();
+  } finally { np.close(); }
+});
+
+test("native reserve uses the exact claim scope and never falls back to a plain ask", async () => {
+  const np = await notice([guardedJob], [{ text: "do not send this over a raw deliver" }]);
+  try {
+    const { world, rows } = herderWorld(np.url);
+    rows.get("config")!.value.nativeAdmission = true;
+    world.runs[world.run] = { state: "running", child_session_ref: "opencode-local:ses_1" };
+    const plain = vi.fn();
+    const scoped = vi.fn(async () => { throw Error("noticeplace_native_start_denied"); });
+    const steps: string[] = [];
+    vi.stubGlobal("ask", plain);
+    vi.stubGlobal("sleep", () => pause(5));
+    vi.stubGlobal("step", async (name: string, run: any) => { steps.push(name); return run({ ask: scoped }); });
+    expect(await main()).toEqual({ "fleet-health": "reported not_done" });
+    expect(steps).toEqual([`native-np-repair-guarded-dlv_one-${nativeRef}`]);
+    expect(scoped).toHaveBeenCalledTimes(1);
+    expect(plain).not.toHaveBeenCalled();
+    expect(world.delivered).toEqual([]);
+    expect(np.seen.filter(event => !event.path.endsWith("/claim")).every(event => !("session" in event.body))).toBe(true);
+  } finally { np.close(); }
+});
+
+test("a new reserve run never replays an interrupted native launch", async () => {
+  const np = await notice([]);
+  try {
+    const { world, rows } = herderWorld(np.url);
+    world.runs["cut"] = { state: "failed", child_session_ref: "opencode-local:ses_1" };
+    rows.set("job:fleet-health", { value: { phase: "direct", seed: "s", n: 0, key: "k", job: guardedJob },
+      revision: 1, last_writer_run: "cut" });
+    const ask = vi.fn();
+    vi.stubGlobal("ask", ask);
+    vi.stubGlobal("step", ask);
+    expect(await main()).toEqual({ "fleet-health": "reported not_done" });
+    expect(ask).not.toHaveBeenCalled();
+    expect(np.seen.map(event => event.path)).toEqual([
+      "/v1/repair-jobs/dlv_one/heartbeat", "/v1/repair-jobs/dlv_one/report",
+    ]);
+  } finally { np.close(); }
+});

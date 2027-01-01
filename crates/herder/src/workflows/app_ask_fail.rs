@@ -55,7 +55,7 @@ impl WorkflowApplication {
         &self, id: &str, source: &str, journal: &Journal, call: &PendingCall,
         error: &str, allow_retry: bool, expected: Option<&Value>, proven_unsent: bool,
     ) {
-        let allow_retry = allow_retry && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
+        let allow_retry = allow_retry && !noticeplace_native::required(&call.key) && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
         let class = classify(error);
         let now = unix_ms();
         // A start or delivery refused at admission sent nothing: wait regardless of the retry cap.
@@ -547,7 +547,7 @@ impl WorkflowApplication {
             self.stop_expired_ask(id, source, journal, call, dispatch, error);
             return;
         }
-        if dispatch["idle_probe"] == true {
+        if noticeplace_native::required(&call.key) || dispatch["idle_probe"] == true {
             self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
             return;
         }

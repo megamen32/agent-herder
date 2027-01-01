@@ -345,9 +345,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
     const nativeStep = `native-${start.id}`;
+    const guardedRepair = start.id.startsWith("np-repair-guarded-");
+    if (guardedRepair && !start.native_only) throw new Error("guarded Notice Place item must be native-only");
     let route = start.route;
     let steps: any[][] = start.steps ?? [];
-    if (start.router) {
+    if (start.router && !guardedRepair) {
       try {
         const judged = await ask<any>(start.router.prompt, {
           route: start.router.models.map((place: any) => ({ ...place, cwd: start.folder, retries: 0 })),
@@ -551,7 +553,8 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (start.native_only || (error as any)?.busy === true);
-      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
+      answer = guardedRepair ? { outcome: "lost", result: failure(error) }
+        : quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
     }
     if (start.native_only && answer.outcome === "waits") answer = { outcome: "not_done", result: answer.result };
     if (answer.outcome === "waits") {
