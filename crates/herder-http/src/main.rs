@@ -46,7 +46,7 @@ mod neighbour_tools;
 mod mail_event_stream;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    StreamableHttpService, session::local::LocalSessionManager,
 };
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -469,11 +469,8 @@ async fn serve_http<S: ServerHandler + 'static>(
         .ok_or("invalid origin")?
         .1
         .to_owned();
-    let (middleware_host, middleware_origin) = if ingress.is_some() {
-        (address.to_string(), format!("http://{address}"))
-    } else {
-        (host.clone(), origin.clone())
-    };
+    let (middleware_host, middleware_origin) =
+        public_ingress::cabinet_authority(ingress.is_some(), address, &host, &origin);
     let harness = owner.kind.clone();
     let node = owner.node.clone();
     let caller_node = node.clone();
@@ -527,22 +524,39 @@ async fn serve_http<S: ServerHandler + 'static>(
     let mail_events = mailbox.clone().filter(|_| auth_mode == "oauth")
         .map(|store| mail_event_stream::MailEvents::new(store, oauth.clone()));
     let advertise_mail_events = mail_events.is_some();
-    let service = StreamableHttpService::new(
-        {
-            // The owners are read anew for every request: a listed owner may join a running herder.
-            let (node, instance, launched, readers) = (node.clone(), fleet.profile.clone(), fleet.sender.is_some(), readers.clone());
-            let fleet = fleet.clone();
-            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers(), questions.clone(), fleet.clone())
-                .with_mail_events(advertise_mail_events))
-        },
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_allowed_hosts([host])
-            .with_allowed_origins([origin.clone()]),
-    );
-    let public_mcp = ingress.as_ref().map(|_| Router::new().route_service("/mcp", service.clone()));
+    let factory = {
+        // The owners are read anew for every request: a listed owner may join a running herder.
+        let (node, instance, launched, readers) = (
+            node.clone(),
+            fleet.profile.clone(),
+            fleet.sender.is_some(),
+            readers.clone(),
+        );
+        let fleet = fleet.clone();
+        let make_handler = Arc::new(make_handler);
+        move || {
+            Ok(neighbour_tools::Fleet::new(
+                Arc::new(make_handler()),
+                (&node, &instance),
+                launched,
+                &readers(),
+                questions.clone(),
+                fleet.clone(),
+            ).with_mail_events(advertise_mail_events))
+        }
+    };
+    let make_service = |host: &str, origin: &str| {
+        StreamableHttpService::new(
+            factory.clone(),
+            Arc::new(LocalSessionManager::default()),
+            public_ingress::mcp_http_config(host, origin),
+        )
+    };
+    // The progress board calls the cabinet service in-process with the cabinet Host.
+    let service = make_service(&middleware_host, &middleware_origin);
+    let public_mcp = ingress
+        .as_ref()
+        .map(|_| Router::new().route_service("/mcp", make_service(&host, &origin)));
     if let Some(store) = herder::application::coordination::channel_store::ChannelStore::from_env() {
         tokio::spawn(herder::application::coordination::worker_models::coding_rating::maintain(
             store.root().to_owned(),

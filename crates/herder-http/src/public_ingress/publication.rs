@@ -1,6 +1,8 @@
 //! Owns one optional BezHook child. BezHook owns the FRP protocol and name reservation.
+mod decision;
 use super::Provider;
-use serde::{Deserialize, Serialize};
+use decision::{Action, Observation, next};
+use serde::Serialize;
 use std::{
     ffi::OsString,
     io,
@@ -22,7 +24,7 @@ const STARTUP: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(15);
 const CLOSE: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
     Starting,
@@ -33,25 +35,7 @@ pub enum Status {
     BezhookCommandRejected,
 }
 
-type Failure = (Status, &'static str);
-const NO_RECEIPT: Failure = (
-    Status::Retrying,
-    "no matching TLS readiness receipt (check the origin, certificate and relay)",
-);
-
-fn early_exit(code: Option<i32>) -> Failure {
-    // Older BezHook builds reject the tls subcommand with a usage error.
-    // Other errors (e.g. origin or relay failure) don't imply bad syntax.
-    match code {
-        Some(2) => (
-            Status::BezhookCommandRejected,
-            "bezhook rejected the TLS command; check bezhook tls --help",
-        ),
-        _ => NO_RECEIPT,
-    }
-}
-
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Settings {
     tls_port: u16,
@@ -138,17 +122,6 @@ fn plan(
     })
 }
 
-#[derive(Deserialize)]
-struct Receipt<'a> {
-    url: &'a str,
-    ready: bool,
-}
-
-fn registered(line: &[u8], expected: &str) -> bool {
-    line.ends_with(b"\n")
-        && serde_json::from_slice::<Receipt<'_>>(line).is_ok_and(|r| r.ready && r.url == expected)
-}
-
 pub(crate) struct Publisher {
     plan: Plan,
     status: watch::Sender<Status>,
@@ -179,27 +152,84 @@ impl Publisher {
     }
 
     async fn supervise(self, mut stop: watch::Receiver<bool>) {
+        let mut action = Action::Launch;
+        let mut child = None;
         loop {
-            self.status.send_replace(Status::Starting);
-            let (phase, reason) = match self.plan.spawn() {
-                Ok(child) => {
-                    match supervise_child(child, &self.plan.origin, &self.status, &mut stop).await {
-                        Some(reason) => reason,
-                        None => break,
+            let observation = match action {
+                Action::Launch if *stop.borrow() || stop.has_changed().is_err() => {
+                    Observation::Stopped
+                }
+                Action::Launch => {
+                    self.status.send_replace(Status::Starting);
+                    match self.plan.spawn() {
+                        Ok(running) => {
+                            child = Some(running);
+                            Observation::Spawned
+                        }
+                        Err(error) => Observation::SpawnFailed(error.kind()),
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    (Status::BezhookNotFound, "bezhook not found on PATH")
+                Action::ReadReceipt => {
+                    let stdout = child
+                        .as_mut()
+                        .and_then(|running| running.stdout.take())
+                        .expect("BezHook stdout is piped");
+                    tokio::select! {
+                        biased;
+                        _ = stopped(&mut stop) => Observation::Stopped,
+                        receipt = read_receipt(stdout) => receipt,
+                    }
                 }
-                Err(_) => (Status::Retrying, "could not start bezhook"),
+                Action::AwaitEarlyExit => {
+                    // EOF may arrive before the exit status. Reap without sending a
+                    // signal so we can classify BezHook's own exit code.
+                    let running = child.as_mut().expect("BezHook was spawned");
+                    tokio::select! {
+                        biased;
+                        _ = stopped(&mut stop) => Observation::Stopped,
+                        result = timeout(CLOSE, running.wait()) => match result {
+                            Ok(Ok(exit)) => Observation::EarlyExit(exit.code()),
+                            _ => Observation::EarlyWaitFailed,
+                        },
+                    }
+                }
+                Action::AwaitRegisteredExit => {
+                    self.status.send_replace(Status::Registered);
+                    let running = child.as_mut().expect("BezHook was registered");
+                    tokio::select! {
+                        biased;
+                        _ = stopped(&mut stop) => Observation::Stopped,
+                        result = running.wait() => Observation::PublisherExited { reaped: result.is_ok() },
+                    }
+                }
+                Action::Retry {
+                    status,
+                    reason,
+                    close_child,
+                } => {
+                    if let Some(mut running) = child.take()
+                        && close_child
+                    {
+                        close(&mut running).await;
+                    }
+                    self.status.send_replace(status);
+                    // Never log child output: its config and failures may contain provider credentials.
+                    herder::qlog!("herder-http: MCP publication: {reason}; retrying the same name");
+                    tokio::select! {
+                        biased;
+                        _ = stopped(&mut stop) => Observation::Stopped,
+                        _ = sleep(RETRY) => Observation::RetryElapsed,
+                    }
+                }
+                Action::Stop => {
+                    if let Some(mut running) = child.take() {
+                        // Give BezHook a chance to release the name for the next launch.
+                        close(&mut running).await;
+                    }
+                    break;
+                }
             };
-            self.status.send_replace(phase);
-            // Never log child output: its config and failures may contain provider credentials.
-            herder::qlog!("herder-http: MCP publication: {reason}; retrying the same name");
-            tokio::select! {
-                _ = stopped(&mut stop) => break,
-                _ = sleep(RETRY) => (),
-            }
+            action = next(observation, &self.plan.origin);
         }
     }
 }
@@ -226,76 +256,13 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|requested| *requested).await;
 }
 
-enum ReceiptRead {
-    Confirmed,
-    Empty,
-    Unconfirmed,
-}
-
-async fn receipt(stdout: ChildStdout, expected: &str) -> ReceiptRead {
+async fn read_receipt(stdout: ChildStdout) -> Observation {
     let mut input = BufReader::new(stdout.take(MAX_RECEIPT));
     let mut line = Vec::new();
     match timeout(STARTUP, input.read_until(b'\n', &mut line)).await {
-        Ok(Ok(0)) => ReceiptRead::Empty,
-        Ok(Ok(_)) if registered(&line, expected) => ReceiptRead::Confirmed,
-        _ => ReceiptRead::Unconfirmed,
-    }
-}
-
-async fn supervise_child(
-    mut child: Child,
-    expected: &str,
-    status: &watch::Sender<Status>,
-    stop: &mut watch::Receiver<bool>,
-) -> Option<Failure> {
-    let stdout = child.stdout.take().expect("BezHook stdout is piped");
-    let ready = tokio::select! {
-        biased;
-        _ = stopped(stop) => {
-            close(&mut child).await;
-            return None;
-        }
-        ready = receipt(stdout, expected) => ready,
-    };
-    match ready {
-        ReceiptRead::Confirmed => {}
-        ReceiptRead::Empty => {
-            // EOF can arrive a little before the exit status. Reap the child
-            // before classifying it; don't turn our own signal into evidence.
-            tokio::select! {
-                biased;
-                _ = stopped(stop) => {
-                    close(&mut child).await;
-                    return None;
-                }
-                result = timeout(CLOSE, child.wait()) => {
-                    if let Ok(Ok(exit)) = result {
-                        return Some(early_exit(exit.code()));
-                    }
-                }
-            }
-            close(&mut child).await;
-            return Some(NO_RECEIPT);
-        }
-        ReceiptRead::Unconfirmed => {
-            close(&mut child).await;
-            return Some(NO_RECEIPT);
-        }
-    }
-    status.send_replace(Status::Registered);
-    tokio::select! {
-        // wait() is cancel-safe. On shutdown, give BezHook a chance to release
-        // the name, so the next service launch can resume it immediately.
-        _ = stopped(stop) => {
-            close(&mut child).await;
-            None
-        }
-        result = child.wait() => {
-            if result.is_err() {
-                close(&mut child).await;
-            }
-            Some((Status::Retrying, "TLS publisher exited"))
-        }
+        Ok(Ok(0)) => Observation::ReceiptEof,
+        Ok(Ok(_)) => Observation::ReceiptLine(line),
+        _ => Observation::ReceiptReadFailed,
     }
 }
 
@@ -416,48 +383,6 @@ mod tests {
             Provider::Existing,
         ] {
             assert!(plan(settings(), provider, OWN, [18787, 18788]).is_err());
-        }
-    }
-
-    #[test]
-    fn requires_a_complete_matching_readiness_receipt() {
-        for (line, expected) in [
-            (
-                "{\"url\":\"https://home.tunnels.example:8444\",\"ready\":true}\n",
-                true,
-            ),
-            (
-                "{\"url\":\"https://home.tunnels.example:8444\",\"ready\":false}\n",
-                false,
-            ),
-            (
-                "{\"url\":\"https://home.tunnels.example:8444\",\"ready\":true}",
-                false,
-            ),
-            (
-                "{\"url\":\"https://home.tunnels.example\",\"ready\":true}\n",
-                false,
-            ),
-            (
-                "{\"url\":\"http://home.tunnels.example:8444\",\"ready\":true}\n",
-                false,
-            ),
-            ("{\"url\":\"https://home.tunnels.example:8444\"}\n", false),
-            ("log line\n", false),
-        ] {
-            assert_eq!(registered(line.as_bytes(), OWN), expected, "{line}");
-        }
-    }
-
-    #[test]
-    fn only_a_usage_exit_without_a_receipt_reports_command_rejection() {
-        for (code, expected) in [
-            (Some(2), "bezhook-command-rejected"),
-            (Some(1), "retrying"),
-            (Some(0), "retrying"),
-            (None, "retrying"),
-        ] {
-            assert_eq!(serde_json::to_value(early_exit(code).0).unwrap(), expected);
         }
     }
 }

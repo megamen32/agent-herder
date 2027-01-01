@@ -10,6 +10,7 @@ use axum::{
     Extension, Router,
 };
 use herder::mcp::catalog_watch::Closing;
+use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
 use serde::Serialize;
 use std::{net::SocketAddr, path::Path, sync::Arc};
 use tokio::{net::TcpListener, sync::watch};
@@ -147,6 +148,28 @@ impl Ingress {
     }
 }
 
+/// With no dedicated ingress, keep the cabinet on the configured origin.
+pub(crate) fn cabinet_authority(
+    dedicated_ingress: bool,
+    address: SocketAddr,
+    public_host: &str,
+    public_origin: &str,
+) -> (String, String) {
+    if dedicated_ingress {
+        (address.to_string(), format!("http://{address}"))
+    } else {
+        (public_host.to_owned(), public_origin.to_owned())
+    }
+}
+
+pub(crate) fn mcp_http_config(host: &str, origin: &str) -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_allowed_hosts([host])
+        .with_allowed_origins([origin])
+}
+
 /// A missing Origin is ordinary for an MCP client. If the browser supplies one,
 /// it must match the Host we expect on this listener.
 fn matches_origin(headers: &HeaderMap, authority: &str, origin: &str) -> bool {
@@ -203,6 +226,31 @@ mod tests {
             ("existing@127.0.0.1:18788", local, public, "forward"),
         ] {
             assert!(plan(input, cabinet, origin, auth).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn cabinet_progress_and_public_mcp_use_their_own_authorities() {
+        let host = "herder.example";
+        let origin = "https://herder.example";
+        let public = mcp_http_config(host, origin);
+        assert_eq!(public.allowed_hosts, [host]);
+        assert_eq!(public.allowed_origins, [origin]);
+
+        for (split, address, cabinet_host, cabinet_origin) in [
+            (false, "127.0.0.1:18787", host, origin),
+            (
+                true,
+                "127.0.0.1:18787",
+                "127.0.0.1:18787",
+                "http://127.0.0.1:18787",
+            ),
+            (true, "[::1]:18787", "[::1]:18787", "http://[::1]:18787"),
+        ] {
+            let (host, origin) = cabinet_authority(split, address.parse().unwrap(), host, origin);
+            let cabinet = mcp_http_config(&host, &origin);
+            assert_eq!(cabinet.allowed_hosts, [cabinet_host]);
+            assert_eq!(cabinet.allowed_origins, [cabinet_origin]);
         }
     }
 
