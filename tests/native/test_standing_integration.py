@@ -146,6 +146,15 @@ class StandingIntegrationTest(unittest.TestCase):
         self.assertEqual([p[0] for group in gh.merges for p in group], [1])
         self.assertEqual(gh.statuses[tuple(members[1])][0], "failure")
 
+    def test_a_red_batch_looks_at_the_not_checked_members_first(self):
+        gh = FakeGitHub()
+        members = pulls(4)
+        self.tick(gh, members)
+        gh.manifest["unchecked"] = [3, 4]
+        gh.finish("failure")
+        self.tick(gh, members)
+        self.assertEqual(gh.manifest["group"], members[2:])
+
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()
         self.tick(gh, pulls(1))
