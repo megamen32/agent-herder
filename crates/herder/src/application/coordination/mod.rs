@@ -67,6 +67,7 @@ pub(crate) mod memory_tidy;
 pub mod memory_import;
 pub mod memory_record;
 pub mod model_results;
+mod model_figures;
 #[cfg(unix)]
 pub mod model_results_read;
 #[cfg(test)]

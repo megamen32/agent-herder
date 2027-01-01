@@ -90,21 +90,32 @@ struct Event {
     id: Option<String>,
     at: Option<String>,
     size: Option<Size>,
+    #[serde(rename = "kind")]
+    work_kind: Option<String>,
 }
 
 fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<Sized> {
     let Some(path) = store.topic_path(topic) else { return Vec::new() };
     let Ok(file) = fs::File::open(path) else { return Vec::new() };
     let mut out = Vec::new();
+    let mut last = BTreeMap::<String, (Option<Size>, super::model_figures::Kind)>::new();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if !line.contains("\"size\"") {
+        if !line.contains("\"size\"") && !line.contains("\"kind\"") {
             continue;
         }
-        let Ok(Event { kind: Some(kind), id: Some(id), at: Some(at), size: Some(size) }) = serde_json::from_str(&line) else { continue };
+        let Ok(Event { kind: Some(kind), id: Some(id), at: Some(at), size, work_kind }) = serde_json::from_str(&line) else { continue };
         let id = id.trim().to_lowercase();
         let Ok(at) = chrono::DateTime::parse_from_rfc3339(&at) else { continue };
-        if kind == "task" && items.contains(&id) {
-            out.push(Sized { topic: topic.into(), item: id, at_ms: at.timestamp_millis().max(0) as u64, size });
+        if kind != "task" || !items.contains(&id) || (size.is_none() && work_kind.is_none()) {
+            continue;
+        }
+        let previous = last.entry(id.clone()).or_default();
+        previous.0 = size.or(previous.0);
+        if let Some(kind) = work_kind.as_deref() {
+            previous.1 = Some(kind).into();
+        }
+        if let Some(size) = previous.0 {
+            out.push(Sized { kind: previous.1, topic: topic.into(), item: id, at_ms: at.timestamp_millis().max(0) as u64, size });
         }
     }
     out
@@ -169,13 +180,17 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         let routes = routes.get_or_init(crate::adapters::worker_usage::Routes::read);
         costs.price(session, model, &routes.resolve(model).1)
     };
+    let prices = crate::adapters::worker_usage::load(&store.root().join("worker-prices.json"));
     let medium = report["fromUtc"].as_u64().and_then(|seconds| seconds.checked_mul(1000))
-        .map(|from_ms| {
-            let prices = crate::adapters::worker_usage::load(&store.root().join("worker-prices.json"));
-            finished_medium_costs(&rows, from_ms, &prices, &price)
-        })
+        .map(|from_ms| finished_medium_costs(&rows, from_ms, &prices, &price))
         .unwrap_or_default();
+    let (models, _) = super::worker_models::file::read(store);
+    let figures = super::model_figures::export::previews(
+        &rows, &report, &prices, &chrono::Utc::now().date_naive().to_string(), crate::VERSION,
+        |id| super::worker_models::pick::unqualified(&models, id),
+    );
     json!({
+        "figures": figures,
         "cells": table_with_costs(&rows, &price).cells,
         "finishedMediumUsd": medium,
         "issues": issues,

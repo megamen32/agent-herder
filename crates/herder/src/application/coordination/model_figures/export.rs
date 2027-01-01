@@ -1,0 +1,225 @@
+use super::{model_parts, Effort, Figure, File, Kind, Source, MIN_SAMPLES, SHIPPED};
+use crate::application::coordination::{
+    channel::Size,
+    model_results::{Outcome, Row},
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Serialize)]
+pub(in crate::application::coordination) struct Preview {
+    name: String,
+    /// New files can be uploaded directly, existing ones need an append.
+    shipped: bool,
+    file: File,
+}
+
+#[derive(Default)]
+struct Totals {
+    samples: u32,
+    first: u32,
+    seconds: (u64, u32),
+    tokens: (u64, u32),
+    share: (f64, u32),
+}
+
+type Group = (Effort, Size, Kind);
+
+fn stats(report: &Value) -> BTreeMap<&str, (Option<u64>, Option<f64>)> {
+    let mut result = BTreeMap::new();
+    for job in report["jobs"].as_array().into_iter().flatten() {
+        for branch in job["branches"].as_array().into_iter().flatten() {
+            let Some(session) = branch["session"].as_str() else {
+                continue;
+            };
+            let Some(models) = branch["models"]
+                .as_object()
+                .filter(|models| !models.is_empty())
+            else {
+                continue;
+            };
+            let tokens = models
+                .values()
+                .map(|m| {
+                    let counts = m["tokens"]
+                        .as_array()?
+                        .iter()
+                        .map(Value::as_f64)
+                        .sum::<Option<f64>>()?;
+                    (counts.is_finite() && (0. ..=100_000_000.).contains(&counts))
+                        .then_some(counts as u64)
+                })
+                .sum::<Option<u64>>();
+            let share = branch["percentOfWeek"].as_f64();
+            result.insert(session, (tokens, share));
+        }
+    }
+    result
+}
+
+/// Match only a shipped or public catalog identity; a local alias is not
+/// sufficient evidence that the name is safe to export.
+fn public_model<'a>(catalog: &Value, id: &'a str) -> Option<(&'a str, &'a str, Effort)> {
+    let (provider, model, effort) = model_parts(id)?;
+    let vendor = match provider {
+        "opencodex" | "codex" => "openai",
+        "claude" => "anthropic",
+        "zai-coding-plan" => "zhipuai",
+        "minimax-coding-plan" => "minimax",
+        other => other,
+    };
+    (SHIPPED
+        .iter()
+        .any(|file| file.provider == provider && file.model_version == model)
+        || catalog["models"][format!("{vendor}/{model}")]["models_dev"]["model"].is_object())
+    .then_some((provider, model, effort))
+}
+
+pub(in crate::application::coordination) fn previews(
+    rows: &[Row],
+    report: &Value,
+    catalog: &Value,
+    date: &str,
+    version: &str,
+    logical_id: impl Fn(&str) -> String,
+) -> Vec<Preview> {
+    let usage = stats(report);
+    let mut groups = BTreeMap::<(String, String), BTreeMap<Group, Totals>>::new();
+    for row in rows.iter().filter(|r| r.outcome != Outcome::Cut) {
+        let id = logical_id(&row.model);
+        let Some((provider, model, effort)) = public_model(catalog, &id) else {
+            continue;
+        };
+        let totals = groups
+            .entry((provider.into(), model.into()))
+            .or_default()
+            .entry((effort, row.size, row.kind))
+            .or_default();
+        totals.samples += 1;
+        totals.first += u32::from(row.outcome == Outcome::First);
+        if let Some(seconds) = row
+            .minutes
+            .map(|n| n * 60.)
+            .filter(|n| (0. ..=86_400.).contains(n))
+        {
+            totals.seconds.0 += seconds.round() as u64;
+            totals.seconds.1 += 1;
+        }
+        if row.has_all_sessions && !row.sessions.is_empty() {
+            let sample = |id: &String| usage.get(id.as_str()).copied().unwrap_or_default();
+            if let Some(n) = row
+                .sessions
+                .iter()
+                .map(|id| sample(id).0)
+                .sum::<Option<u64>>()
+                .filter(|n| (1..=100_000_000).contains(n))
+            {
+                totals.tokens.0 += n;
+                totals.tokens.1 += 1;
+            }
+            if let Some(n) = row
+                .sessions
+                .iter()
+                .map(|id| sample(id).1)
+                .sum::<Option<f64>>()
+                .filter(|n| *n > 0. && *n <= 100.)
+            {
+                totals.share.0 += n;
+                totals.share.1 += 1;
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|((provider, model_version), rows)| {
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter(|(_, t)| t.samples >= MIN_SAMPLES)
+                .map(|((effort, size, kind), t)| Figure {
+                    effort,
+                    size,
+                    kind,
+                    samples: t.samples,
+                    first: t.first,
+                    seconds: (t.seconds.1 > 0)
+                        .then(|| (t.seconds.0 / u64::from(t.seconds.1)) as u32),
+                    tokens: (t.tokens.1 > 0).then(|| t.tokens.0 / u64::from(t.tokens.1)),
+                    limit_share: (t.share.1 > 0).then(|| t.share.0 / f64::from(t.share.1)),
+                })
+                .collect();
+            let shipped = SHIPPED
+                .iter()
+                .any(|file| file.provider == provider && file.model_version == model_version);
+            let file = File {
+                schema: 1,
+                provider,
+                model_version,
+                sources: vec![Source {
+                    // Replaced with an opaque ID on the browser before preview/download.
+                    source: "00000000000000000000000000000000".into(),
+                    date: date.into(),
+                    herder_version: Some(version.into()),
+                    rows,
+                }],
+            };
+            let name = file.filename();
+            file.valid(&name).then_some(Preview {
+                name,
+                shipped,
+                file,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn local_fixture_exports_only_public_aggregates_and_passes_the_repository_validator() {
+        let row = Row {
+            model: "opencodex/gpt-6-luna-max".into(),
+            size: Size::M,
+            kind: Kind::Other,
+            outcome: Outcome::First,
+            minutes: Some(1.),
+            sessions: vec!["private-session".into()],
+            started_ms: 0,
+            has_all_sessions: true,
+        };
+        let mut rows = vec![row.clone(); 5];
+        rows.extend(vec![
+            Row {
+                model: "private-account/private-model".into(),
+                ..row
+            };
+            5
+        ]);
+        let report = json!({"jobs":[{"title":"private project","branches":[
+            {"session":"private-session","percentOfWeek":0.5,"models":{"m":{"tokens":[10,20,30,40]}}}
+        ]}]});
+        let previews = previews(
+            &rows,
+            &report,
+            &json!({}),
+            "2027-01-01",
+            "dev-93bfe093",
+            str::to_owned,
+        );
+        assert_eq!(previews.len(), 1);
+        let preview = &previews[0];
+        let serialized = serde_json::to_string(&preview.file).unwrap();
+        assert!(!serialized.contains("private"));
+        let row = &super::super::parse(&preview.name, &serialized)
+            .unwrap()
+            .sources[0]
+            .rows[0];
+        assert_eq!(
+            (row.samples, row.seconds, row.tokens, row.limit_share),
+            (5, Some(60), Some(100), Some(0.5))
+        );
+    }
+}

@@ -25,7 +25,7 @@ fn ends(end: End, asks: Vec<Dispatch>) -> Vec<Dispatch> {
 }
 
 fn sized(item: &str, at: u64, size: Size) -> Sized {
-    Sized { topic: "p".into(), item: item.into(), at_ms: at * MIN, size }
+    Sized { kind: Default::default(), topic: "p".into(), item: item.into(), at_ms: at * MIN, size }
 }
 
 fn outcomes(rows: &[Row]) -> Vec<(String, Size, Outcome)> {
@@ -241,7 +241,7 @@ fn the_cost_page_report_gives_each_chat_its_price() {
 }
 
 fn row(model: &str, size: Size, outcome: Outcome, minutes: f64, session: &str) -> Row {
-    Row { model: model.into(), size, outcome, minutes: Some(minutes), sessions: vec![session.into()], started_ms: 0, has_all_sessions: true }
+    Row { kind: Default::default(), model: model.into(), size, outcome, minutes: Some(minutes), sessions: vec![session.into()], started_ms: 0, has_all_sessions: true }
 }
 
 #[test]
@@ -282,14 +282,14 @@ fn rows_become_a_table_of_models_and_sizes() {
 fn a_red_pr_is_not_solved_and_only_the_first_try_counts_as_solved() {
     let finals = json!([{"id": "a", "outcome": "done", "red": true}, {"id": "b", "outcome": "done"}]);
     assert_eq!((end_of(Some(&finals), true, "a"), end_of(Some(&finals), true, "b")), (End::NotDone, End::Done));
-    let row = |outcome| super::model_results::Row { model: "m".into(), size: Size::S, outcome, minutes: None, sessions: vec![], started_ms: 0, has_all_sessions: false };
+    let row = |outcome| super::model_results::Row { kind: Default::default(), model: "m".into(), size: Size::S, outcome, minutes: None, sessions: vec![], started_ms: 0, has_all_sessions: false };
     let rows = [Outcome::First, Outcome::Repaired, Outcome::NotDone, Outcome::GivenOn, Outcome::Cut].map(row);
     assert_eq!(super::model_results::tried(&rows), [(("m".to_owned(), Size::S), (1, 3))].into());
 }
 
 #[test]
 fn only_five_priced_finished_medium_items_make_a_usual_cost() {
-    let row = |model: &str, size, outcome, session: &str| Row {
+    let row = |model: &str, size, outcome, session: &str| Row { kind: Default::default(),
         model: model.into(), size, outcome, minutes: None, sessions: vec![session.into()], started_ms: 10, has_all_sessions: true,
     };
     let mut rows = vec![
