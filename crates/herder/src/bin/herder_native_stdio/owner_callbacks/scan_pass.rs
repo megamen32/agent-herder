@@ -60,6 +60,8 @@ pub(super) struct ScanState {
     streak: HashMap<usize, u8>,
     /// Children an end-of-turn event named, with the follow-up reads made.
     follow: HashMap<RegistrationKey, u8>,
+    /// Earliest time for the next post-event read; Store wakes do not bypass it.
+    follow_due: HashMap<RegistrationKey, u64>,
     /// Event generation for each registration; stale reads must not settle a newer event.
     event_generation: HashMap<RegistrationKey, u64>,
 }
@@ -201,6 +203,7 @@ fn plan_observed(
     if !matches!(kind,ScanKind::Reactive(_)) {
         reconcile_seen(&mut state.seen,&current);
         state.follow.retain(|key,_|current.contains(key));
+        state.follow_due.retain(|key,_|current.contains(key));
         state.event_generation.retain(|key,_|current.contains(key));
     }
     let mut rows=Vec::new();
@@ -216,14 +219,20 @@ fn plan_observed(
             let included=scan_includes(kind,&owner.instance,owner.event_feed,owner.callback_inputs,&child.target.native_session_id);
             if included && matches!(kind,ScanKind::Reactive(_)) {
                 state.follow.entry(key.clone()).or_insert(0);
+                state.follow_due.remove(&key);
                 let generation = state.event_generation.entry(key.clone()).or_insert(0);
                 *generation = generation.saturating_add(1);
             }
             let event=state.follow.contains_key(&key);
+            let event_due=event && turn_end::follow_due(state.follow_due.get(&key).copied(),at);
+            let retry_queued=queued.contains(&key);
+            // Follow-ups are not put on the runnable queue until their two-second
+            // deadline. A real local retry may still run immediately.
+            if event && !event_due && !retry_queued { continue; }
             let event_generation = event.then(|| state.event_generation.get(&key).copied()).flatten();
             let facts=schedule::Facts {
                 included:included && (!matches!(kind,ScanKind::InputPolling)||child.completion.is_some()),
-                queued:queued.contains(&key),
+                queued:retry_queued || event_due,
                 explicit:child.completion.is_some(),recorded,controlled:owner.controlled,
                 changed:!unchanged(&state.seen,&key,stamp.as_ref()),
                 // Callback-input owners use age-based pacing; other owners keep today's rule.
@@ -233,14 +242,17 @@ fn plan_observed(
                     read_backoff::due_by_age(backoff,at,sent)
                 } else {
                     read_backoff::due_or_sent(backoff,at,||sent)
-                },event),
+                },event,event_due || retry_queued),
                 readiness,new_send:read_backoff::sent_after(backoff,sent)||event,
             };
             let Some(choice)=schedule::choose(facts) else {
                 continue;
             };
             let event=event&&choice.native;
-            if !event { state.follow.remove(&key); }
+            if !event {
+                state.follow.remove(&key);
+                state.follow_due.remove(&key);
+            }
             rows.push((key.clone(),owner.index,choice.urgent));
             work.insert(key.clone(),Work {
                 owner:owner.index,previous:state.seen.get(&key).copied(),key,child,
@@ -415,21 +427,28 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
 
 /// Records one finished observation: its stamp, a local retry, and the
 /// follow-up of an end-of-turn event whose read still saw the turn open.
-fn record_result(state: &mut ScanState, key: &RegistrationKey, event: bool, event_generation: Option<u64>, result: WorkResult) {
+fn record_result(state: &mut ScanState, key: &RegistrationKey, event: bool, event_generation: Option<u64>, at: u64, result: WorkResult) {
     if let Some(stamp) = result.stamp { state.seen.insert(key.clone(),stamp); }
     let current_generation = state.event_generation.get(key).copied();
     if event && event_generation != current_generation {
         if result.retry && !state.pending.contains(key) { state.pending.push_back(key.clone()); }
         return;
     }
-    let current_event = event;
     let attempts = state.follow.get(key).copied().unwrap_or(0);
-    let follow = turn_end::follow_after(current_event, result.open, attempts);
+    let follow = turn_end::follow_after(event, result.open, attempts);
     match follow {
-        Some(attempts) => { state.follow.insert(key.clone(),attempts); }
-        None => { state.follow.remove(key); }
+        Some(attempts) => {
+            state.follow.insert(key.clone(),attempts);
+            state.follow_due.insert(key.clone(),turn_end::next_follow_at(at));
+        }
+        None => {
+            state.follow.remove(key);
+            state.follow_due.remove(key);
+        }
     }
-    if (result.retry || follow.is_some()) && !state.pending.contains(key) { state.pending.push_back(key.clone()); }
+    // A follow-up becomes runnable only when its deadline expires. Store wakes
+    // must not spend all five attempts back-to-back.
+    if result.retry && !state.pending.contains(key) { state.pending.push_back(key.clone()); }
 }
 
 /// A panic or shutdown in an observation cannot leave an owner permanently
@@ -443,7 +462,8 @@ struct Permit {
 }
 impl Permit {
     fn finish(&self,result:WorkResult) {
-        if let Ok(mut state) = self.state.lock() { record_result(&mut state,&self.key,self.event,self.event_generation,result); }
+        let at=now();
+        if let Ok(mut state) = self.state.lock() { record_result(&mut state,&self.key,self.event,self.event_generation,at,result); }
     }
 }
 impl Drop for Permit {
@@ -496,7 +516,7 @@ pub(super) fn scan_state(bindings:&[std::sync::Arc<BoundOwner>], state:&mut Scan
         let (owner,key,event,event_generation)=(work.owner,work.key.clone(),work.event,work.event_generation);
         let result=execute_work(&bindings[owner],work);
         reads+=result.reads;
-        record_result(state,&key,event,event_generation,result);
+        record_result(state,&key,event,event_generation,now(),result);
         state.busy.remove(&owner);
     }
     (plan.registered,reads)

@@ -6,15 +6,23 @@
 //! read that still sees the turn open looks again on the next ticks, a few times.
 //! The full pass stays as the safety net.
 
-/// Follow-up reads after an event whose read still saw the turn open. The
-/// two-second tick makes this about ten seconds of patience.
+/// Follow-up reads after an event whose read still saw the turn open.
 pub(super) const FOLLOW_UPS: u8 = 5;
+pub(super) const FOLLOW_UP_INTERVAL_MS: u64 = 2_000;
 
-/// Pure: may the child be read in this pass? `due`: its pause is over or
-/// something was sent to it; `event`: its harness said a turn ended (or a
-/// follow-up of such an event is pending).
-pub(super) fn due_now(due: bool, event: bool) -> bool {
-    due || event
+/// Pure: a follow-up is due only after the interval since the previous read.
+pub(super) fn follow_due(not_before: Option<u64>, at: u64) -> bool {
+    not_before.is_none_or(|not_before| at >= not_before)
+}
+
+/// Pure: may the child be read in this pass? A pending end-of-turn event is
+/// paced independently of the ordinary pause/age schedule.
+pub(super) fn due_now(due: bool, event: bool, event_due: bool) -> bool {
+    if event { event_due } else { due }
+}
+
+pub(super) fn next_follow_at(at: u64) -> u64 {
+    at.saturating_add(FOLLOW_UP_INTERVAL_MS)
 }
 
 /// Pure: the follow-up count after one read, or `None` when nothing follows.
@@ -37,10 +45,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_an_event_makes_the_child_due_now() {
-        for (due, event, expected) in [(false, false, false), (true, false, true), (false, true, true), (true, true, true)] {
-            assert_eq!(due_now(due, event), expected, "due={due} event={event}");
+    fn table_an_event_makes_the_child_due_only_when_its_follow_up_is_due() {
+        for (due, event, event_due, expected) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, false),
+            (true, true, false, false),
+            (false, true, true, true),
+            (true, true, true, true),
+        ] {
+            assert_eq!(due_now(due, event, event_due), expected, "due={due} event={event} event_due={event_due}");
         }
+    }
+
+    #[test]
+    fn follow_up_interval_is_measured_from_the_previous_observation() {
+        let next = next_follow_at(100);
+        assert_eq!(next, 100 + FOLLOW_UP_INTERVAL_MS);
+        assert!(!follow_due(Some(next), next - 1));
+        assert!(follow_due(Some(next), next));
+        assert!(follow_due(None, 100));
     }
 
     #[test]
@@ -83,7 +107,7 @@ mod tests {
             let event = (now % event_every == 0).then_some((now / event_every) as usize % children);
             for (index, entry) in book.iter_mut().enumerate() {
                 let named = event == Some(index);
-                if !(full || named) || !due_now(due_or_sent(*entry, now, || None), named) {
+                if !(full || named) || !due_now(due_or_sent(*entry, now, || None), named, named) {
                     continue;
                 }
                 reads += 1;

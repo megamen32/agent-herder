@@ -101,9 +101,12 @@ fn a_committed_outbox_write_notifies_an_independent_reader() {
 
 #[test]
 fn settling_a_change_invalidates_only_that_database_and_rescan_invalidates_all() {
+    let root = tempfile::tempdir().unwrap();
     let signal = Signal::new(Topic::Callbacks);
-    let a = PathBuf::from("/a/state.db");
-    let b = PathBuf::from("/b/state.db");
+    let a = root.path().join("a.db");
+    let b = root.path().join("b.db");
+    Connection::open(&a).unwrap();
+    Connection::open(&b).unwrap();
     assert_eq!(signal.revision(&a), None);
     {
         let mut state = signal.state.lock().unwrap();

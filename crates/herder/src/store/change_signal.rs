@@ -1,6 +1,7 @@
 //! Shared wait for SQLite-backed loops. Filesystem events are hints, not
 //! receipts: only the consumer's validated SQLite read can authorize work.
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -77,6 +78,11 @@ fn touches(_topic: Topic, db: &Path, kind: EventKind, path: &Path) -> bool {
     ) && matching(db, path)
 }
 
+struct VisibleVersion {
+    connection: Connection,
+    data_version: i64,
+}
+
 #[derive(Default)]
 struct State {
     paths: HashSet<PathBuf>,
@@ -85,6 +91,9 @@ struct State {
     uncertain: bool,
     // Only paths with a live directory subscription can serve cached reads.
     revisions: HashMap<PathBuf, u64>,
+    // Each data_version is sampled on a persistent connection so commits that
+    // become visible after their WAL hint still invalidate cached snapshots.
+    visible: HashMap<PathBuf, VisibleVersion>,
     revision: u64,
 }
 
@@ -99,6 +108,7 @@ impl State {
             self.dirty.clear();
             let revision = self.next_revision();
             self.revisions.values_mut().for_each(|old| *old = revision);
+            self.visible.clear();
             return Some(Wake::Roster);
         }
         if self.dirty.is_empty() {
@@ -110,8 +120,38 @@ impl State {
             if let Some(old) = self.revisions.get_mut(path) {
                 *old = revision;
             }
+            self.visible.remove(path);
         }
         Some(Wake::Changed(dirty))
+    }
+
+    fn visible_revision(&mut self, db: &Path) -> Option<u64> {
+        if !self.visible.contains_key(db) {
+            let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+            let data_version = connection
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .ok()?;
+            self.visible.insert(db.to_owned(), VisibleVersion { connection, data_version });
+        }
+        let Some(data_version) = self.visible.get(db).and_then(|visible| {
+            visible.connection
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .ok()
+        }) else {
+            self.visible.remove(db);
+            return None;
+        };
+        let changed = {
+            let visible = self.visible.get_mut(db)?;
+            let changed = visible.data_version != data_version;
+            visible.data_version = data_version;
+            changed
+        };
+        if changed {
+            let revision = self.next_revision();
+            self.revisions.insert(db.to_owned(), revision);
+        }
+        self.revisions.get(db).copied()
     }
 }
 
@@ -165,12 +205,14 @@ impl Signal {
 
     /// None means consumers must read through: there is no live watch or
     /// a possible commit has not passed the WAL notification debounce yet.
+    /// The persistent reader's data_version also catches a commit that becomes
+    /// visible after that debounce without another filesystem event.
     pub(crate) fn revision(&self, db: &Path) -> Option<u64> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.uncertain || state.roster || state.dirty.contains(db) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.uncertain || state.roster || state.dirty.contains(db) || !state.revisions.contains_key(db) {
             return None;
         }
-        state.revisions.get(db).copied()
+        state.visible_revision(db)
     }
 
     /// Watch the directory, not the WAL inode: SQLite may replace the WAL.
@@ -201,11 +243,9 @@ impl Signal {
             .map(Path::to_owned)
             .collect();
         let Some(watcher) = watcher.as_mut() else {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .revisions
-                .clear();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.revisions.clear();
+            state.visible.clear();
             return wanted.is_empty();
         };
         directories.retain(|dir| {
@@ -227,6 +267,8 @@ impl Signal {
                     .parent()
                     .is_some_and(|parent| directories.contains(parent))
         });
+        let subscribed: HashSet<_> = state.revisions.keys().cloned().collect();
+        state.visible.retain(|path, _| subscribed.contains(path));
         let revision = state.next_revision();
         for path in paths {
             if path

@@ -138,6 +138,52 @@ fn a_full_log_is_moved_into_the_database_without_the_writer() {
     assert!(*moved > before, "the log was never moved into the database");
 }
 
+/// A WAL hint may settle while the writer is still in fsync. The visible
+/// database version must invalidate a snapshot once that commit is published,
+/// even though there is no second WAL event.
+#[tokio::test]
+async fn a_slow_commit_invalidates_the_settled_store_revision_when_it_becomes_visible() {
+    use crate::store::change_signal::{Signal, Topic, Wake};
+
+    let (_root, path, _gate) = v4_fixture();
+    let disk = SlowDisk::under(path.parent().unwrap());
+    owner_store(&path);
+    let signal = std::sync::Arc::new(Signal::new(Topic::Callbacks));
+    let mut directories = std::collections::HashSet::new();
+    let mut watcher = signal.watch().unwrap();
+    assert!(signal.watch_paths(
+        std::collections::HashSet::from([path.clone()]),
+        &mut directories,
+        Some(&mut watcher),
+    ));
+    let initial = signal.revision(&path).unwrap();
+
+    disk.delay(Duration::from_secs(1));
+    let write_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        held(&write_path, |writer| {
+            drop(writer.put_setting_once("attribution", "slow-fsync", "committed", "now").unwrap());
+        })
+    });
+    let wake = tokio::time::timeout(
+        Duration::from_secs(5),
+        signal.wait(0, 60_000, None),
+    )
+    .await
+    .expect("the WAL hint did not settle");
+    assert!(matches!(wake, Wake::Changed(paths) if paths.contains(&path)), "{wake:?}");
+    assert!(!writer.is_finished(), "the filesystem hint should settle before fsync returns");
+    let settled = signal.revision(&path).expect("the settled watcher has a revision");
+    assert!(settled > initial);
+    assert!(!writer.is_finished(), "the commit should still be waiting on the slow disk");
+
+    writer.join().unwrap();
+    let visible = signal.revision(&path).expect("data_version should not need another file event");
+    assert!(visible > settled, "the committed row became visible without advancing the cache revision");
+    let saved = Writer::open_read_only(&path).unwrap().get_setting("attribution", "slow-fsync").unwrap();
+    assert_eq!(saved.as_deref(), Some("committed"));
+}
+
 /// The service's stderr is the journal, on the same disk: a full pipe there
 /// must not stop the pool, which reports a late request under its own lock.
 /// Runs itself again as a child whose stderr nobody reads.
