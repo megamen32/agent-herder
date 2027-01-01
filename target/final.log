@@ -1,0 +1,174 @@
+    Blocking waiting for file lock on build directory
+   Compiling herder v0.1.0 (/home/roomhacker/worktrees/agent-herder/workflow-jobs-one-file-per-run/crates/herder)
+warning: unused import: `decide::should_restart`
+   --> src/adapters/ahap.rs:534:5
+    |
+534 | use decide::should_restart;
+    |     ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Page`
+ --> src/adapters/browser/sessions/tool_pages.rs:4:21
+  |
+4 | use super::{Config, Page, Sessions};
+  |                     ^^^^
+
+warning: unused import: `Probe`
+ --> src/adapters/zcode/cold_read.rs:4:52
+  |
+4 |     self, Failure, MAX_ROWS, Persisted, Preflight, Probe, Row, Size, Sizes,
+  |                                                    ^^^^^
+
+warning: unused import: `super::queue::*`
+ --> src/application/lease_queue/agent_tests.rs:3:5
+  |
+3 | use super::queue::*;
+  |     ^^^^^^^^^^^^^^^
+
+warning: unused import: `retry_due`
+  --> src/application/scoped_stop/wait_automation/watchdog.rs:23:43
+   |
+23 | use crate::domain::auto_continue::{delay, retry_due};
+   |                                           ^^^^^^^^^
+
+warning: unused import: `super::*`
+ --> src/mcp/catalog/await_dispatch_tests.rs:3:9
+  |
+3 |     use super::*;
+  |         ^^^^^^^^
+
+warning: value assigned to `last` is never read
+   --> src/adapters/browser/sessions/completed.rs:341:20
+    |
+341 |     let mut last = String::from("no answer");
+    |                    ^^^^^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+347 |                 last = open_wait::describe(&answer);
+    |                 ---- `last` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> src/adapters/browser/sessions/tab_regression/no_tab.rs:284:9
+    |
+284 |     let mut sessions = Sessions::open(&config).await.unwrap();
+    |         ----^^^^^^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> src/adapters/claude/worker/turn.rs:68:13
+   |
+68 |         let mut value = value;
+   |             ----^^^^^
+   |             |
+   |             help: remove this `mut`
+
+warning: unused variable: `wanted`
+  --> src/adapters/chatgpt/native/model.rs:53:11
+   |
+53 | fn report(wanted: &str, outcome: Outcome) {
+   |           ^^^^^^ help: if this is intentional, prefix it with an underscore: `_wanted`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+  --> src/application/completion/delivery_tests.rs:66:9
+   |
+66 |     let mut pass = || {
+   |         ----^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: type `adapters::codex::control::types::ControlState` is more private than the item `adapters::codex::control::types::CodexControl::next_turn`
+  --> src/adapters/codex/control/types.rs:70:5
+   |
+70 |     pub(in crate::adapters::codex) fn next_turn(&self) -> Option<MutexGuard<'_, ControlState>> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ method `adapters::codex::control::types::CodexControl::next_turn` is reachable at visibility `pub(in crate::adapters::codex)`
+   |
+note: but type `adapters::codex::control::types::ControlState` is only usable at visibility `pub(in crate::adapters::codex::control)`
+  --> src/adapters/codex/control/types.rs:41:1
+   |
+41 | pub(super) struct ControlState {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: `#[warn(private_interfaces)]` on by default
+
+warning: field `topic` is never read
+   --> src/mcp/catalog/coordination.rs:484:5
+    |
+482 | struct ProgressShow {
+    |        ------------ field in this struct
+483 |     /// Show this project (topic) first; omitted: all of them.
+484 |     topic: Option<String>,
+    |     ^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `sample_from_schema` is never used
+ --> src/mcp/catalog/tests.rs:9:8
+  |
+9 |     fn sample_from_schema(schema: &Value, root: &Value) -> Value {
+  |        ^^^^^^^^^^^^^^^^^^
+
+warning: function `sample_arguments` is never used
+  --> src/mcp/catalog/tests.rs:73:8
+   |
+73 |     fn sample_arguments(tool: &ToolDefinition) -> Value {
+   |        ^^^^^^^^^^^^^^^^
+
+warning: function `source_files` is never used
+  --> src/mcp/catalog/tests.rs:77:8
+   |
+77 |     fn source_files(path: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+   |        ^^^^^^^^^^^^
+
+warning: `herder` (lib test) generated 16 warnings (run `cargo fix --lib -p herder --tests` to apply 10 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 6m 58s
+     Running unittests src/lib.rs (/srv/storage/cargo-builds/8d/43b955d0f9e45e/debug/deps/herder-bf58b2835a00f5e2)
+
+running 38 tests
+test application::automation_jobs::archive::tests::only_old_finished_archivable_jobs_are_cold ... ok
+test application::automation_jobs::archive::tests::the_live_record_wins_then_the_last_archived_line ... ok
+test application::automation_jobs::archive::tests::jobs_move_in_batches ... ok
+test application::automation_jobs::archive::tests::archived_places_go_newest_first_without_live_jobs ... ok
+test application::automation_jobs::archive::tests::a_listing_reads_no_further_than_its_limit ... ok
+test application::automation_jobs::helpers::table_only_progress_may_be_lost_in_a_power_cut ... ok
+test application::automation_jobs::mcp::tests::a_listing_is_bounded_with_and_without_a_limit ... ok
+test application::automation_jobs::tests::review_stop_post_rename_sync_failure_reports_unknown_effect ... ok
+test application::automation_jobs::tests::native_job_publication_opens_directory_before_rename ... ok
+test application::automation_jobs::slow_disk_tests::a_change_that_changes_nothing_is_not_written ... ok
+test application::automation_jobs::store_cache_tests::owners_of_one_file_in_a_process_parse_it_once_together ... ok
+test application::automation_jobs::tests::restart_does_not_make_a_cancel_requested_job_resumable ... ok
+test application::automation_jobs::slow_disk_tests::a_progress_note_does_not_wait_for_the_disk ... ok
+test application::automation_jobs::tests::native_exec_durable_cancellation_requires_process_receipt_after_restart ... ok
+test application::automation_jobs::slow_disk_tests::a_wait_for_the_disk_does_not_take_a_thread_of_the_server ... ok
+test application::automation_jobs::tests::unchanged_observation_shares_the_record ... ok
+test application::automation_jobs::tests::reopen_releases_a_new_owner_lock_when_persist_fails ... ok
+test application::automation_jobs::tests::native_exec_terminal_intent_survives_restart_but_explicit_cancel_wins ... ok
+test application::automation_jobs::store_cache_tests::an_unchanged_store_is_parsed_once_and_own_changes_not_at_all ... ok
+test application::automation_jobs::tests::interrupted_job_can_be_reopened_without_reopening_other_terminal_states ... ok
+test application::automation_jobs::tests::restart_marks_non_terminal_job_interrupted_and_keeps_terminal_receipt ... ok
+test application::automation_jobs::slow_disk_tests::nobody_else_waits_for_the_disk_of_a_saved_job ... ok
+test application::automation_jobs::store_cache_tests::a_kept_job_reads_as_the_one_in_the_file ... ok
+test application::automation_jobs::store_cache_tests::a_change_by_another_process_is_seen_and_kept ... ok
+test application::automation_jobs::history_tests::runs_finished_minutes_ago_are_not_rewritten_with_a_live_job ... ok
+test application::automation_jobs::history_tests::a_live_job_update_does_not_rewrite_finished_history ... ok
+test application::automation_jobs::history_tests::jobs_the_owner_still_consults_and_small_histories_stay_in_the_store ... ok
+test application::automation_jobs::store_cache_tests::an_unpublished_change_is_not_seen_by_the_next_reader ... ok
+test application::automation_jobs::history_tests::an_archived_job_can_be_reopened_and_its_new_state_wins ... ok
+test application::automation_jobs::history_tests::a_selection_of_the_history_is_the_same_part_of_the_list ... ok
+test application::automation_jobs::slow_disk_tests::a_job_reopened_while_its_end_reaches_the_disk_keeps_its_owner ... ok
+test application::automation_jobs::tests::second_client_observes_running_job ... ok
+test application::automation_jobs::tests::reopened_job_reacquires_its_owner_lock ... ok
+test application::automation_jobs::history_tests::the_newest_jobs_are_the_head_of_the_sorted_list ... ok
+test application::automation_jobs::history_tests::workflow_upgrade_preserves_live_and_archived_jobs_after_reopen ... ok
+test application::automation_jobs::history_tests::finished_history_stays_readable_and_keeps_its_request_keys ... ok
+one workflow step wrote 6192 bytes
+test application::automation_jobs::history_tests::a_torn_history_line_loses_nothing_else ... ok
+test application::automation_jobs::store_cache_tests::one_step_does_not_write_thirty_other_large_runs ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 4656 filtered out; finished in 8.78s
+
