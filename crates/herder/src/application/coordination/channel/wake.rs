@@ -98,6 +98,8 @@ pub fn wakes_for(channel: &Channel, work: &Work, now_ms: i64) -> Vec<Wake> {
             let (told, letters): (Vec<&Post>, Vec<&Post>) = unread_for(channel, me, now_ms)
                 .into_iter()
                 .filter(|post| calls_for(channel, post, me))
+                .filter(|post| !(post.tag == Some(Tag::Report) && post.from == HERDER
+                    && post.via.as_deref() == Some(super::READ_ONLY_REPORT_VIA)))
                 .filter(|post| is_first(channel, sharing, post, me))
                 .partition(|post| role_wait(channel, me, post.seq).unwrap_or(post.seq <= woken));
             let refused = channel.refused.get(me);

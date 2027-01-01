@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 mod bundle;
 mod decide;
+mod discovery;
+pub use discovery::tracked_callback_rows;
 mod deliver;
 mod engine;
 mod index;
@@ -34,7 +36,7 @@ mod tests;
 pub use decide::outbox_key;
 pub use recorded::{recorded_key,recorded_keys};
 use recorded::{decode_record,record_matches_key};
-pub use deliver::{CALLBACK_ROUTE_REFUSED, OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status};
+pub use deliver::{CALLBACK_ROUTE_REFUSED, OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status, pending_callback_rows};
 pub use stale::{
     STALE_REASON, StaleClose, StalePlan, StalePolicy, StaleReason, StaleRow, plan_stale,
     read_rows, stale_report,

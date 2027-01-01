@@ -27,6 +27,7 @@ import React from "react";
 export interface HarnessRuntimeHarnessView {
   id: string;
   name: string | null;
+  availability?: "active" | "not_installed" | "unavailable" | null;
   pollingEnabled: boolean;
   pollingOverride: boolean | null;
   promptPollingEnabled: boolean;
@@ -49,11 +50,12 @@ export interface HarnessRuntimeView {
   changedBy?: string;
   reason?: string;
   harnesses: HarnessRuntimeHarnessView[];
+  mail?: { judge?: { enabled?: boolean; timeout_seconds?: number; hold_seconds?: number } };
 }
 
 /** The harnesses whose sessions live on a site the herder can watch. */
 export function environmentName({id, name}: Pick<HarnessRuntimeHarnessView, 'id' | 'name'>): string {
-  return ({chatgpt: 'ChatGPT', codex: 'Codex', zai: 'Z.ai'} as Record<string, string>)[id] || name || 'Среда без названия';
+  return ({none: 'Без среды', chatgpt: 'ChatGPT', codex: 'Codex', zai: 'Z.ai'} as Record<string, string>)[id] || name || 'Среда без названия';
 }
 
 export function environmentText(enabled: boolean, scannedAt?: number): string {
@@ -62,7 +64,9 @@ export function environmentText(enabled: boolean, scannedAt?: number): string {
 }
 
 /** Whether an environment works, in a word and a coloured dot. */
-export function environmentState(harness: Pick<HarnessRuntimeHarnessView, 'hooksEnabled' | 'inventory'>): { tone: 'ok' | 'wait'; word: string; detail: string } {
+export function environmentState(harness: Pick<HarnessRuntimeHarnessView, 'hooksEnabled' | 'inventory' | 'availability'>): { tone: 'ok' | 'wait'; word: string; detail: string } {
+  if (harness.availability === 'not_installed') return { tone: 'wait', word: 'Не установлена', detail: 'Можно работать без среды или установить только ту, которой пользуетесь.' };
+  if (harness.availability === 'unavailable') return { tone: 'wait', word: 'Недоступна', detail: 'Остальные среды и функции пастуха работают независимо.' };
   return {
     tone: harness.hooksEnabled ? 'ok' : 'wait',
     word: harness.hooksEnabled ? 'Работает' : 'Не работает',
@@ -264,6 +268,19 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
     <div className="herder-settings-content">
       {error ? <p className="herder-settings-error" role="alert">{error}</p> : null}
       {notice ? <p className="herder-settings-notice" role="status">{notice}</p> : null}
+      <section className="herder-settings-block" aria-label="Судья важных писем">
+        <h2>Судья важных писем</h2>
+        <p className="herder-settings-hint">Меняется сразу, без перезапуска. Выключено — важные письма будят адресата напрямую.</p>
+        <label className="switch-label">
+          <span>{view?.mail?.judge?.enabled === false ? "Выключен" : "Включён"}</span>
+          <input type="checkbox" role="switch" className="switch"
+            checked={view?.mail?.judge?.enabled !== false}
+            disabled={busy || !view}
+            aria-label="Судья важных писем"
+            onChange={() => void apply({ mail: { judge: { enabled: view?.mail?.judge?.enabled === false } } },
+              view?.mail?.judge?.enabled === false ? "Судья важных писем включён без перезапуска." : "Судья важных писем выключен: важные письма будят сразу.")} />
+        </label>
+      </section>
 
       <ul className="rows environments">
         {view?.harnesses.map(harness => {
@@ -281,7 +298,7 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
             </a>
             <label className="switch-label">
               <span>События</span>
-              <input type="checkbox" role="switch" className="switch" checked={harness.hooksEnabled} disabled={busy}
+              <input type="checkbox" role="switch" className="switch" checked={harness.hooksEnabled} disabled={busy || harness.availability === 'not_installed'}
                 aria-label={`События: ${name}`}
                 onChange={() => void changeHarness(harness.id, 'hooksEnabled', !harness.hooksEnabled, harness.hooksEnabled ? `События ${name} выключены.` : `События ${name} включены.`)} />
             </label>

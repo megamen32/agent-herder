@@ -17,7 +17,10 @@ name=$(basename "$0"); M=@M@
 [ "$name" = nice ] && { shift; exec "$@"; }
 echo "$name $*" >> "$M/calls"
 case "$name $*" in
+  *"runs?"*"&page=2") cat "$M/runs-2.json";;
   *"runs?"*) cat "$M/runs.json";;
+  *"/jobs?"*) printf '['; cat "$M/jobs.json"; printf ']';;
+  *"/compare/"*) echo '{"status":"ahead"}';;
   *"/artifacts?"*) cat "$M/artifacts.json";;
   *"artifacts/1/zip"*) cat "$M/ui.zip";;
   *"artifacts/2/zip"*)
@@ -28,6 +31,12 @@ case "$name $*" in
   "systemctl "*InvocationID*) echo run-old;;
   "journalctl "*) cat "$M/journal" 2>/dev/null;;
   "systemd-run "*)
+    if [ -e "$M/unit-busy" ]; then
+      echo 'Failed to start transient service unit: Unit herder-rollout.service already exists.' >&2; exit 1
+    fi
+    if [ -e "$M/unit-denied" ]; then
+      echo 'Failed to start transient service unit: Access denied' >&2; exit 1
+    fi
     while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
       case "$1" in *StandardOutput=append:*) log=${1#*append:};; esac; shift; done
     "$@" >> "$log" 2>&1;;
@@ -139,8 +148,12 @@ impl Machine {
     }
 
     fn ci(&self, conclusion: &str) {
-        let run = json!({"workflow_runs": [{"id": 9, "head_sha": NEW, "event": "push", "status": "completed", "conclusion": conclusion}]});
+        let run = json!({"workflow_runs": [{"id": 9, "head_sha": NEW, "head_branch": "main", "event": "push", "status": "completed", "conclusion": conclusion}]});
         file(&self.at("runs.json"), run.to_string().as_bytes());
+        let jobs = json!({"total_count": 1, "jobs": [
+            {"name": "Linux release", "status": "completed", "conclusion": conclusion}
+        ]});
+        file(&self.at("jobs.json"), jobs.to_string().as_bytes());
     }
 
     /// An adapter in herder's own list, not in the arguments of the service.
@@ -187,6 +200,52 @@ impl Machine {
 }
 
 #[test]
+fn status_and_auto_accept_linux_ready_while_macos_is_queued() {
+    let m = Machine::new();
+    let runs = json!({"workflow_runs": [{
+        "id": 9, "head_sha": NEW, "head_branch": "main",
+        "event": "push", "status": "in_progress", "conclusion": null
+    }]});
+    let skipped: Vec<_> = (10..40).rev().map(|id| json!({
+        "id": id, "head_sha": NEW, "head_branch": "main",
+        "event": "push", "status": "completed", "conclusion": "skipped"
+    })).collect();
+    file(&m.at("runs.json"), json!({"workflow_runs": skipped}).to_string().as_bytes());
+    file(&m.at("runs-2.json"), runs.to_string().as_bytes());
+    let jobs = json!({"total_count": 2, "jobs": [
+        {"name": "Linux release", "labels": ["ubuntu-22.04"], "status": "completed", "conclusion": "success"},
+        {"name": "macOS checks", "labels": ["macos-15"], "status": "queued", "conclusion": null}
+    ]});
+    file(&m.at("jobs.json"), jobs.to_string().as_bytes());
+    let (code, said) = m.run(&["status"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("newest green main: {NEW}")), "{said}");
+
+    file(&m.at("unit-busy"), b"");
+    let (code, said) = m.run(&["auto"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("unit already exists; skipping this tick"), "{said}");
+    fs::remove_file(m.at("unit-busy")).unwrap();
+    file(&m.at("unit-denied"), b"");
+    let (code, said) = m.run(&["auto"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("Access denied"), "{said}");
+    fs::remove_file(m.at("unit-denied")).unwrap();
+
+    let (code, said) = m.run(&["auto"]);
+    assert_eq!(code, 0, "{said}\n{}", m.calls());
+    let log = fs::read_to_string(m.at(&format!("herder-artifacts/rollouts/{NEW}/auto-here.log"))).unwrap();
+    assert!(log.contains(&format!("now running: {NEW}")), "{log}");
+
+    let (code, said) = m.run(&["back"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("now running: {OLD}")), "{said}");
+    let (code, said) = m.run(&["auto"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("automatic rollout already attempted"), "{said}");
+}
+
+#[test]
 fn one_command_installs_the_newest_green_main_and_moves_the_adapters_that_run_its_programs() {
     let m = Machine::new();
     file(&m.at("torn"), b""); // the first download breaks off
@@ -220,6 +279,41 @@ fn one_command_installs_the_newest_green_main_and_moves_the_adapters_that_run_it
 
     let (code, said) = m.run(&["apply"]);
     assert_eq!((code, said.trim()), (0, format!("already running: {NEW}").as_str()));
+}
+
+#[test]
+fn a_plan_warns_about_owner_homes_in_ci_even_through_a_symlink() {
+    let m = Machine::new();
+    m.listed("listed");
+    let physical = m.at("builds/ci-runs/old/owner-home/authority");
+    let alias = m.at("alias");
+    file(&physical.join("state.db"), b"");
+    symlink(&physical, &alias).unwrap();
+
+    // A trusted owner names the CI database through an alias; an owner in the
+    // mutable list names it directly. The profile files themselves are stable.
+    for (name, db) in [
+        ("own", alias.join("state.db")),
+        ("listed", physical.join("state.db")),
+        ("cloud", m.at("builds-backup/installed/authority/state.db")),
+    ] {
+        let path = format!("authority/{name}.json");
+        let mut profile = m.json(&path);
+        profile["database"] = json!(db);
+        if name == "cloud" {
+            file(&db, b"");
+        }
+        file(&m.at(&path), profile.to_string().as_bytes());
+    }
+
+    let (code, said) = m.run(&["plan"]);
+    assert_eq!(code, 0, "{said}");
+    for owner in ["own", "listed"] {
+        assert!(said.contains(&format!("warning: owner {owner} uses build/CI storage:")), "{said}");
+    }
+    assert!(said.contains(physical.to_str().unwrap()), "{said}");
+    assert!(!said.contains("warning: owner cloud"), "{said}");
+    assert!(!m.calls().lines().any(|l| l.contains("rollout-rust-http") && l.ends_with("--apply")));
 }
 
 /// 28.12: `claude-code-local` was added through the list and every rollout left it on the runner of its first day.

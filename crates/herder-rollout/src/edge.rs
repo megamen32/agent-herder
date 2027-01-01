@@ -106,6 +106,10 @@ pub fn write(path: &Path, bytes: &[u8], mode: u32) -> Res<()> {
     at(path, fs::rename(&part, path))
 }
 
+pub fn sync_directory(path: &Path) -> Res<()> {
+    at(path, File::open(path).and_then(|dir| dir.sync_all()))
+}
+
 pub fn install(from: &Path, to: &Path) -> Res<()> {
     write(to, &at(from, fs::read(from))?, 0o700)
 }
@@ -145,6 +149,12 @@ fn tail(text: &str) -> String {
 
 pub fn github(path: &str) -> Res<Value> {
     let out = run("gh", &["api", &format!("repos/{REPO}/{path}")])?;
+    serde_json::from_str(&out).map_err(|e| format!("GitHub {path}: {e}"))
+}
+
+pub fn github_jobs(id: u64) -> Res<Value> {
+    let path = format!("repos/{REPO}/actions/runs/{id}/jobs?per_page=100");
+    let out = run("gh", &["api", "--paginate", "--slurp", &path])?;
     serde_json::from_str(&out).map_err(|e| format!("GitHub {path}: {e}"))
 }
 

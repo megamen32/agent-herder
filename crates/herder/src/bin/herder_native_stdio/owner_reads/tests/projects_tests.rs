@@ -221,6 +221,26 @@ for line in sys.stdin:
         }
     }
 
+    /// A native source that cannot be read still answers with its cause and the
+    /// call that helps, never with a bare refusal (2026-12-27 owner wish).
+    #[test]
+    fn discover_projects_names_the_cause_when_the_native_source_is_unreadable() {
+        let f = Fixture::new();
+        f.own();
+        let result = payload(f.invoke(
+            catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None }),
+            |method, _| {
+                assert_eq!(method, "listSessions");
+                Err(ReadError("not connected".into()))
+            },
+        ));
+        assert_eq!(result["projects"], json!([]));
+        assert_eq!(result["complete"], false);
+        assert!(result["reason"].as_str().is_some_and(|reason| reason.contains("unreachable")));
+        assert_eq!(result["help"], json!(herder::application::fleet::meshd::fanout::PROJECTS_HELP));
+        assert_eq!(result.get("code"), None);
+    }
+
     #[test]
     fn discover_projects_preserves_root_and_nested_observed_paths() {
         let f = Fixture::new();

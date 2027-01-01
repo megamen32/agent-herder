@@ -278,6 +278,19 @@ fn shared_notes_lift_once_and_partial_notes_stay() {
             vec![json!({"instance_ref":"i","result":{}})],
         ),
         (
+            "shared lines between differing lists",
+            vec![
+                src(json!({"limitations":["Only the newest registered sessions were searched.","2 sessions of this span have no readable record left."]})),
+                src(json!({"limitations":["Only the newest registered sessions were searched.","5 sessions are being read right now: ask again in half a minute."]})),
+            ],
+            Some(json!(["Only the newest registered sessions were searched."])),
+            None,
+            vec![
+                json!({"instance_ref":"i","result":{"limitations":["2 sessions of this span have no readable record left."]}}),
+                json!({"instance_ref":"i","result":{"limitations":["5 sessions are being read right now: ask again in half a minute."]}}),
+            ],
+        ),
+        (
             "no notes",
             vec![src(json!({"count":1})), src(json!({"count":2}))],
             None,
@@ -332,4 +345,26 @@ fn finish_listing_lifts_notes_every_source_shares() {
         assert!(source["result"].get("searchError").is_none());
         assert_eq!(source["result"]["semantic"], json!("available"));
     }
+}
+
+#[test]
+fn fleet_session_page_shows_recent_starters_before_an_older_first_instance() {
+    // The global read used to take 50 Codex rows before looking at any other
+    // owner binding, then sort only those 50 rows.
+    let mut rows: Vec<_> = (0..50)
+        .map(|i| json!({"id":format!("old-{i}"),"lastActivity":1798485147005_i64,
+            "startedBy":{"by":"unknown","reason":"unknown"}}))
+        .collect();
+    rows.extend([
+        json!({"id":"worker","lastActivity":"2026-12-31T17:02:43.069Z",
+            "startedBy":{"by":"agent","reason":"workflow"}}),
+        json!({"id":"thread","lastActivity":"2026-12-31T17:01:16.956383Z",
+            "startedBy":{"by":"owner","reason":"project_thread"}}),
+    ]);
+    let first = paged_answer("sessions", &Map::new(), &rows, &[], true, "p").unwrap();
+    assert_eq!(first["sessions"][0], rows[50]);
+    assert_eq!(first["sessions"][1], rows[51]);
+    let args = Map::from_iter([("cursor".into(), first["next_cursor"].clone())]);
+    let next = paged_answer("sessions", &args, &rows, &[], true, "p").unwrap();
+    assert_eq!(next["sessions"], json!([rows[48], rows[49]]));
 }

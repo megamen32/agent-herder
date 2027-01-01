@@ -1,4 +1,4 @@
-use super::*;
+use super::{native_skill_switch::plan_skill_switches, *};
 use serde_json::json;
 
 const HOME: &str = "/home/u";
@@ -218,4 +218,26 @@ fn files_follow_the_decisions() {
     let remove = change(json!({"change":"remove","kind":"skill","name":"m"}));
     assert_eq!(set_skill(&remove, folder, path.to_str(), &files), Ok(Some(path.clone())));
     assert_eq!(files.read(&path).unwrap(), None);
+}
+
+#[test]
+fn a_skill_batch_switch_restores_the_opencode_config_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let files = Files::new(root.path().to_str().unwrap());
+    let config = root.path().join("opencode.jsonc");
+    let original = "{\n  // keep\n  \"model\": \"a/b\",\n}\n";
+    std::fs::write(&config, original).unwrap();
+    let mut changes = ["one", "two"].map(|name| change(json!({"change":"disable","kind":"skill","name":name})));
+    let before = ["one", "two"].map(|name| row("skill", name, "project", "loaded"));
+    let (disabled, plan) = plan_skill_switches(original, &changes, &before);
+    assert_eq!(plan, [Ok(true), Ok(true)]);
+    files.write(&config, Some(original), &disabled).unwrap();
+    let text = files.read(&config).unwrap().unwrap();
+    assert!(["one", "two"].iter().all(|name| super::super::extension_edit::skill_denied(&text, name).unwrap()));
+    assert_eq!(plan_skill_switches(&text, &changes, &before), (disabled.clone(), vec![Ok(false), Ok(false)]));
+    for change in &mut changes { change.change = ExtensionAction::Enable; }
+    let (restored, plan) = plan_skill_switches(&text, &changes, &before);
+    assert_eq!(plan, [Ok(true), Ok(true)]);
+    files.write(&config, Some(&text), &restored).unwrap();
+    assert_eq!(std::fs::read_to_string(config).unwrap(), original);
 }

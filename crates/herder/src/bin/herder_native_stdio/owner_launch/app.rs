@@ -30,7 +30,7 @@ impl OwnerApp {
         use herder::adapters::harness_files::{FileHarness, Harness, capabilities};
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
         let files = FileHarness::codex(self.code_home.clone(), home);
-        extensions::call(identity, request, &self.policy, &capabilities(Harness::Codex), extensions::Source::Files(&files)).await
+        extensions::call(identity, request, &self.policy, &capabilities(Harness::Codex), extensions::Source::Codex(&files, &self.messages)).await
     }
 }
 
@@ -250,12 +250,12 @@ impl ApplicationPort for OwnerApp {
                 &request,
                 &self.policy,
                 &self.workspace,
-                |address| {
+                |address, budget| {
                     let thread = self
                         .interrupt
                         .create
                         .native_control()
-                        .read_snapshot_thread(address)?;
+                        .read_search_thread(address, budget)?;
                     let path = Path::new(
                         thread["path"]
                             .as_str()
@@ -269,11 +269,11 @@ impl ApplicationPort for OwnerApp {
                     .map_err(|_| ReadError("rollout unavailable".into()))?;
                     Ok((bytes, "jsonl"))
                 },
-                |address| {
+                |address, budget| {
                     self.interrupt
                         .create
                         .native_control()
-                        .read_snapshot_thread(address)
+                        .read_search_thread(address, budget)
                 },
             ) {
                 return Some(result);
@@ -286,7 +286,7 @@ impl ApplicationPort for OwnerApp {
                 &self.policy,
                 &self.messages,
             ) {
-                return Some(result);
+                return Some(process_wait_map(result, identity, self.process.as_deref()));
             }
             if matches!(routing::specialized(routing::SpecializedStage::Inventory, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
                 && let catalog::Request::Sessions(catalog::Sessions::Inventory {

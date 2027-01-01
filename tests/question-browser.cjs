@@ -20,6 +20,7 @@ const assert=require('node:assert/strict');
         const field=(id,question,options,extra={})=>({id,question,options,multi:false,allow_free_text:false,...extra});
         let sub=null, devices=[], replies=[], questions=[
           {source:'opencode',id:'opencode:aa:form',status:'pending',kind:'user',read_only:false,title:'Черновик статьи',
+            session:{hostId:'internal-host-id',harness:'opencode',nativeSessionId:'internal-session-id'},
             fields:[field('q0','Что сохранить?',[{label:'Текст'},{label:'Картинки'}],{multi:true}),field('q1','Куда?',[{label:'Диск'}])]},
           {source:'workflow',id:'workflow:r:q',status:'pending',kind:'user',read_only:false,title:'Месячный отчёт',
             fields:[field('answer','Когда опубликовать отчёт?',[{label:'Сейчас',description:'Отчёт уйдёт подписчикам сразу'},{label:'Завтра утром',description:'В 09:00 по Москве'}],{allow_free_text:true})]}];
@@ -33,7 +34,7 @@ const assert=require('node:assert/strict');
           if(path.endsWith('/subscriptions'))devices=init.method==='DELETE'?[]:[{name:data.name,id:'desk'}];
           if(path.endsWith('/trial'))window.trial=data.endpoint;
           if(path.endsWith('/reply')){replies.push(data);window.replies=replies;const open=questions.some(q=>q.id===data.id);questions=questions.filter(q=>q.id!==data.id);return {ok:open,status:open?'answered':'already_closed'};}
-          return {ok:true,id:'desk',questions};
+          return {ok:true,id:'desk',questions,partial:true,failed_sources:['codex:internal-source-id']};
         };
         await import('/tokens.css');await import('/design.css');
         const {React,createRoot,HumanQuestionInbox}=await import('/fixture.js');
@@ -42,21 +43,27 @@ const assert=require('node:assert/strict');
       await page.getByText(/Включить уведомления/).click();
       await page.getByText('Прислать пробное уведомление').click();
       assert.equal(await page.evaluate(()=>window.trial),'https://fcm.googleapis.com/fcm/send/test');
-      // The question from the notification comes first, with one-tap options.
+      // The question from the notification comes first; selection is not a send.
       assert.match(await page.locator('article').first().innerText(),/опубликовать/);
       const tap=page.locator('.question-tap',{hasText:'Сейчас'});
       assert.match(await tap.innerText(),/подписчикам сразу/);
       assert.ok((await tap.boundingBox()).height>=44);
+      // Internal addresses route the chat link but are not rendered as copy.
+      assert.equal(await page.getByText('OpenCode',{exact:true}).count(),1);
+      assert.equal(await page.getByRole('link',{name:'Открыть чат'}).count(),1);
+      assert.match(await page.locator('.question-inbox').innerText(),/Пока не ответили: Codex/);
+      assert.doesNotMatch(await page.locator('.question-inbox').innerText(),/internal-(host|session|source)-id/);
       // Several fields keep the form with radio/checkboxes.
       assert.equal(await page.locator('article').nth(1).locator('input[type=checkbox]').count(),2);
-      if(width!==1280)await page.screenshot({path:`docs/questions-${width}.png`,fullPage:true});
+      if(process.env.UPDATE_LEGACY_QUESTION_PICTURES && width!==1280)await page.screenshot({path:`docs/questions-${width}.png`,fullPage:true});
       await tap.click();
+      assert.equal(await page.evaluate(()=>window.replies),undefined);
+      await page.locator('article').first().getByRole('button',{name:'Отправить'}).click();
       await page.locator('.question-result',{hasText:'✓ Сейчас'}).waitFor();
       assert.deepEqual(await page.evaluate(()=>window.replies),[{id:'workflow:r:q',answers:{answer:['Сейчас']}}]);
       assert.equal(await page.locator('article').count(),1);
-      if(width!==1280)await page.screenshot({path:`docs/questions-${width}-answered.png`,fullPage:true});
-      // The same question inside its own chat: marked at once, back with an
-      // error when the server refuses, one row when it has the answer.
+      if(process.env.UPDATE_LEGACY_QUESTION_PICTURES && width!==1280)await page.screenshot({path:`docs/questions-${width}-answered.png`,fullPage:true});
+      // In chat, a proved rejection keeps the draft and allows correction.
       await page.evaluate(async()=>{
         const {React,createRoot,SessionQuestions}=await import('/fixture.js');
         const target={hostId:'h',harness:'opencode',sessionId:'s'};
@@ -66,6 +73,7 @@ const assert=require('node:assert/strict');
         const request=async(path)=>{
           if(!path.endsWith('/reply'))return {questions:rows,partial:true,failed_sources:['codex:h:i']};
           const status=await new Promise(done=>{window.finish=done;});
+          if(status==='invalid')throw new Error('invalid_question_answer');
           if(status==='answered')rows=[];
           return {status};
         };
@@ -75,15 +83,17 @@ const assert=require('node:assert/strict');
       const chat=page.locator('.session-question'), blue=chat.locator('.question-tap',{hasText:'Синий'}), red=chat.locator('.question-tap',{hasText:'Красный'});
       await blue.waitFor();
       assert.ok(!(await chat.innerText()).includes('foreign'),'only this chat');
-      if(width!==1280)await page.screenshot({path:`docs/questions-chat-${width}.png`});
-      await blue.click();
-      assert.match(await blue.getAttribute('class'),/question-picked/);
-      assert.match(await red.getAttribute('class'),/question-back/);
-      assert.match(await blue.innerText(),/^✓ Синий/);
-      await page.evaluate(()=>window.finish('unconfirmed'));
+      if(process.env.UPDATE_LEGACY_QUESTION_PICTURES && width!==1280)await page.screenshot({path:`docs/questions-chat-${width}.png`});
+      await chat.getByRole('textbox',{name:'Ваш ответ'}).fill('Лазурный');
+      const send=chat.getByRole('button',{name:'Отправить'});
+      await send.click();
+      await chat.getByText('Отправляем…').waitFor();
+      await page.evaluate(()=>window.finish('invalid'));
       await chat.getByRole('alert').waitFor();
-      assert.ok(await red.isEnabled(),'the options come back');
+      assert.equal(await chat.getByRole('textbox',{name:'Ваш ответ'}).inputValue(),'Лазурный');
       await red.click();
+      await send.click();
+      await chat.getByText('Отправляем…').waitFor();
       await page.evaluate(()=>window.finish('answered'));
       await chat.locator('.question-result',{hasText:'✓ Красный'}).waitFor();
       assert.equal(await chat.locator('button').count(),0);

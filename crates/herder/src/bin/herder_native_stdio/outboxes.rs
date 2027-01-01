@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn clear_only_the_exact_successful_field() {
         let mut receipts = json!({"a":{"pendingQuestion":{"v":1},"pendingNotice":{"v":2},"pendingIncidentUpdate":{"v":3},"kind":"done"}});
-        let work = notices::pending(&receipts);
+        let work = notices::pending(&receipts, 0);
         assert_eq!(work.len(), 3);
         receipts["a"]["pendingQuestion"] = json!({"v":4});
         assert!(notices::clear(&mut receipts, &work[..2]));

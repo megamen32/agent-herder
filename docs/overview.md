@@ -8,7 +8,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 
 - **веб-панель**: Новый, Чаты, Вопросы, Дела, Процессы, Расписание, Поиск, Машины, Статистика, Лимиты, Журнал, Проекты, Настройки;
 - **MCP** (`/mcp`): те же возможности для агентов, список инструментов ниже;
-- **команды в сессии**: `/autopilot` и `/goal`; в веб-чате `/workflow ID` показывает граф запуска с текущим шагом и дочерними сессиями. ID для команды виден при открытии запуска на странице «Процессы».
+- **команды в сессии**: `/autopilot` и `/goal`; в веб-чате `/workflow ID` открывает рядом с чатом граф запуска с текущим шагом и дочерними сессиями. Граф обновляется по событиям, команда не отправляется модели. ID виден при открытии запуска на странице «Процессы».
 
 ## Функции
 
@@ -20,7 +20,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 | Автовозобновление | Продолжает ход, оборванный ошибкой, лимитом или перезапуском | [recovery](system/recovery.md) |
 | Автопилот и цели | После каждого хода решает, продолжать ли работу, и ведёт её к цели | [autopilot](autopilot.md) |
 | Workflow | Сохранённые сценарии на TypeScript с шагами, повторами, расписанием и вопросами человеку | [workflow-native-exec](workflow-native-exec.md), [cadence](cadence-scheduler.md) |
-| Лимиты и модели | Остатки лимитов по аккаунтам, запасная модель, передача работы при лимите | [models-and-routing](system/models-and-routing.md), [limit-handoff](limit-handoff.md) |
+| Лимиты и модели | Остатки лимитов по аккаунтам, запасная модель, передача работы при лимите | [models-and-routing](system/models-and-routing.md), [limit-handoff](limit-handoff.md), [account-move](account-move.md) |
 | Общая почта, цели, память проекта | Агенты переписываются по темам, показывают цели, разбирают общий список дел темы, хранят факты о проекте | инструменты `mailbox_*`, `goal_*`, `project_memory_*` |
 | Общие ресурсы | `resource_acquire` (занять, продлить, встать в очередь), `resource_status` (посмотреть, что есть и кем занято), `resource_lease_release` (освободить, выйти из очереди) |
 | Вопросы человеку и разрешения | Вопрос агента доходит до владельца, ответ возвращается в ту же сессию | [human-requests](system/human-requests.md) |
@@ -36,7 +36,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 
 | Группа | Инструменты |
 | --- | --- |
-| Что есть вокруг | `discover_instances` (с kind: nodes — узлы, projects — проекты), `discover_models`, `discover_model_quotas`, `extension_list` (подключённые MCP и скиллы), `extension_set` (подключить или отключить их; OpenCode, ChatGPT, Codex и ZCode — у Codex и ZCode правятся их собственные файлы пользователя и проекта), `account_list` |
+| Что есть вокруг | `discover_instances` (с kind: nodes — узлы, projects — проекты), `discover_models`, `discover_model_quotas`, `extension_list` (подключённые MCP и скиллы), `extension_set` ([выбрать MCP для следующих чатов](mcp-saved-connections.md); OpenCode, ChatGPT, Codex и ZCode), `account_list` |
 | Найти и прочитать сессию | `session_list`, `session_inventory`, `session_status`, `session_messages` (с last_assistant: true — только последний ответ), `session_attachment`, `session_context`, `session_resolve`, `session_export`, `search_sessions` (по названию), `search_transcripts` (по тексту; с `session_ref` внутри одной сессии; с `from`/`to` — кто и что делал в эти часы) |
 | Создать и вести сессию | `session_create`, `session_create_cloud`, `session_register`, `session_set_settings`, `session_set_workspace`, `session_stop`, `session_resume`, `session_archive` (с archived: false — вернуть из архива) |
 | Написать | `deliver_message`, `deliver_receipt` |
@@ -71,3 +71,11 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 4. `scripts/check_remove_after.py` проверяет даты на каждом PR: за 14 дней предупреждает, со следующего дня после даты PR красный, пока старое не удалят. Срочное исправление проходит с меткой `expired-ok`. На выпуск и на `main` проверка не влияет.
 
 Вызовы собственных частей herder (панель, хуки, другие машины) лежат в `flat_rows_internal.rs`: они работают по имени, в списке их нет.
+
+### Личные цели
+
+\`goal_set {topic, me, text}\` добавляет личную цель, не закрывая предыдущие. Повтор того же текста из того же чата обновляет её. В ответе — \`goal.id\` и другие открытые цели этого имени, с готовыми вызовами для закрытия. Закрывайте цель только если она ваша и действительно закончена: \`goal_set {topic, me, goalId, state: "done", note: "результат"}\`. Поле \`id\` по-прежнему относится к общим делам.
+
+Без \`goalId\` заметка, список дел или статус применяются к единственной открытой цели; если целей несколько — к единственной цели, которую можно определить по чату. Если выбрать не удалось, ответ \`ambiguous_goal\` перечисляет кандидатов и ничего не меняет. Через сутки без обновления \`goal_list\` помечает открытую цель как \`silent\`, не закрывая её.
+
+Старые строки личных целей читаются без миграции. Старая версия herder при откате показывает только старый формат: новые записи остаются в том же журнале, не затрагиваются её записями и снова видны после обновления.

@@ -46,7 +46,11 @@ use herder::{
 use herder::{application::scoped_stop::attribution::{AttributionRecord, Scope, scope_address, selected}, mcp::catalog::DeliveryPeer};
 #[path = "owner_reads/callback_status.rs"]
 mod callback_status;
-pub(super) use callback_status::{observe as with_callbacks, receipts as callback_receipts, status_from_session};
+#[path = "owner_reads/wait_labels.rs"]
+mod wait_labels;
+#[path = "owner_reads/registered_callback_waits.rs"]
+mod registered_callback_waits;
+pub(super) use callback_status::{observe as with_callbacks, receipts as callback_receipts, status_from_session, wait_graph as callback_wait_graph};
 #[path = "owner_children.rs"]
 mod owner_children;
 #[path = "owner_started_by.rs"]
