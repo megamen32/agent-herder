@@ -36,6 +36,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         "validateTurnModel" => ("model", ""),
         "findNamedSessions" => ("name cwd", ""),
         "getSession" => ("id", "options"),
+        "observeTurn" => ("id", "turnId lastMessageId"),
         "getCoordinationMessageAdmission" => ("id inputId", ""),
         "getMessageAdmission" => ("id inputId", "cwd"),
         "getCodexHistoryPage" => ("id limit", "cursor"),
@@ -171,6 +172,14 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
         }
         "getNativeWorkspaceDirectory" => {
             v.is_null() || (v["sessionId"].as_str() == id && exact(&v["cwd"]))
+        }
+        "observeTurn" => {
+            typed::<crate::adapters::ahap_contract::ObserveTurnResult>(&v)
+                && v["sessionId"].as_str() == id
+                && match call.params.turn_id.as_deref() {
+                    Some(turn) => v["turnId"] == turn,
+                    None => v.get("turnId").is_none(),
+                }
         }
         "getPermissionState" => v.is_null() || v["target"]["sessionId"].as_str() == id,
         // A confirmed fork names the new session, not the source of the call.

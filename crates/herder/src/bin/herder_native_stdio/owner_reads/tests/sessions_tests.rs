@@ -145,6 +145,29 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         assert_eq!(titles, BTreeMap::from([("bare", Some("Dot")), ("both", Some("own name")), ("full", Some("chat"))]));
     }
 
+    /// Listings keep titles short: 80 characters name a thread, the rest is cut (2026-12-27 wish).
+    #[test]
+    fn session_titles_are_capped_at_eighty_characters() {
+        let f = Fixture::new();
+        f.own();
+        f.create("alice", "long", &f.policy.instance, "native-long");
+        let request = catalog::Request::Sessions(catalog::Sessions::List {
+            project_ref: None, node_ref: None, instance_ref: None, cursor: None, scope: None,
+            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, cost_days: None,
+        });
+        let listed = payload(f.invoke(request, |_: &str, _: Value| Ok(json!([
+            {"id":"native-owned","title":"short"},
+            {"id":"native-long","title":"x".repeat(200)}
+        ]))));
+        let rows = listed["sessions"].as_array().unwrap_or_else(|| panic!("{listed}"));
+        let long = rows.iter().find(|row| row["session_ref"] == "long").unwrap();
+        let title = long["title"].as_str().unwrap();
+        assert!(title.chars().count() <= 80, "{title}");
+        assert!(title.ends_with('…'));
+        let short = rows.iter().find(|row| row["session_ref"] == "owned").unwrap();
+        assert_eq!(short["title"], "short");
+    }
+
     #[test]
     fn bounded_corpus_keeps_the_newest_registrations() {
         // Production 20.12: 279 OpenCode bindings over a 256 bound, cut by
