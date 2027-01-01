@@ -62,7 +62,7 @@ impl NoticePlace {
                                 "incident":{"id":"inc-many","severity":self.severity,"title":"Сбой группы","body":"hosts one and two"}}})
                         } else if url.ends_with("/heartbeat") {
                             self.heartbeats += 1;
-                            json!({"operator_replies":[{"text": REPLY}]})
+                            json!({"operator_replies":[{"id":"reply-one","text": REPLY}]})
                         } else {
                             assert!(url.ends_with("/report"), "{url}");
                             self.report = Some(body);

@@ -35,9 +35,10 @@ export type Job = {
 };
 export type Outcome = "done" | "not_done" | "needs_owner" | "off_watch";
 export type Answer = { outcome: Outcome; summary: string; options?: Option[]; covers_all?: boolean };
+type OperatorReply = { id: string; text: string };
 export type Row = {
   phase: "idle" | "queued" | "direct" | "asking" | "reporting"; seed: string; n: number;
-  key?: string; job?: Job; child?: string; answer?: Answer; replies?: number; queuedAt?: number;
+  key?: string; job?: Job; child?: string; answer?: Answer; replies?: string[] | number; queuedAt?: number;
 };
 export type Step = "claim" | "wait" | "resume" | "report";
 
@@ -146,9 +147,23 @@ export function parseHttp(stdout: string, exitCode: number | null): { status: nu
   return { status, json };
 }
 
-// Pure: the owner's replies not yet passed into the session.
-export const freshReplies = (replies: { text: string; at?: string }[] | undefined, seen: number) =>
-  (replies ?? []).slice(seen).filter(reply => typeof reply?.text === "string" && reply.text.trim());
+// Pure: Notice Place returns the latest 20 replies, oldest first. A full
+// window can change without growing, so use audit IDs, not its length.
+export function freshReplies(replies: OperatorReply[] | undefined, before?: Row["replies"]) {
+  const valid = Array.isArray(replies) ? replies.filter(reply => typeof reply?.id === "string"
+    && /^[a-zA-Z0-9._-]{1,128}$/.test(reply.id) && typeof reply.text === "string" && reply.text.trim()) : [];
+  if (!valid.length) return { pending: [], seen: before };
+  // Migrate the counter from a running pre-upgrade session. Treat its known
+  // prefix as delivered; a legacy window that has already slid is ambiguous.
+  const known = typeof before === "number" ? valid.slice(0, before).map(reply => reply.id) : before ?? [];
+  const seen = new Set(known);
+  const pending = valid.filter(reply => {
+    if (seen.has(reply.id)) return false;
+    seen.add(reply.id);
+    return true;
+  });
+  return { pending, seen: pending.length ? [...seen].slice(-20) : known };
+}
 
 const facts = (job: Job) => JSON.stringify({ incident: job.incident ?? null, plan: job.plan ?? null, diagnosis: job.diagnosis ?? null, continuation: job.continuation ?? null }).slice(0, 3500);
 
@@ -414,15 +429,16 @@ async function pulse(c: Config, row: Row, child?: string) {
   return np(c, jobPath(row.job!, "heartbeat"), { request_key: row.key, lease_seconds: leaseSeconds, ...(session ? { session } : {}) });
 }
 
-async function passReplies(row: Row, child: string, replies: { text: string }[] | undefined): Promise<number> {
-  const seen = row.replies ?? 0;
-  if (!Array.isArray(replies) || replies.length <= seen) return seen;
-  for (let i = seen; i < replies.length; i++) {
-    const text = replies[i]?.text;
-    if (typeof text !== "string" || !text.trim()) continue;
-    await deliver({ session_ref: child, message: replyPrompt(text), request_key: `np-repair:${row.job!.job_id}:reply:${i}` });
+async function passReplies(row: Row, child: string, replies: OperatorReply[] | undefined): Promise<Row["replies"]> {
+  const { pending, seen } = freshReplies(replies, row.replies);
+  for (const [i, reply] of pending.entries()) {
+    // The first pass of a pre-upgrade session still uses its original keys
+    // to read back any uncheckpointed delivery instead of sending it twice.
+    const key = row.phase === "asking" && typeof row.replies === "number"
+      ? `reply:${row.replies + i}` : `reply-id:${reply.id}`;
+    await deliver({ session_ref: child, message: replyPrompt(reply.text), request_key: `np-repair:${row.job!.job_id}:${key}` });
   }
-  return replies.length;
+  return seen;
 }
 
 async function queued(c: Config, ref: ItemRef, row: Row, save: Save) {
@@ -460,7 +476,7 @@ async function queued(c: Config, ref: ItemRef, row: Row, save: Save) {
   }
   if (move === "direct") {
     // The tombstone excludes even a stale hand-out scan.
-    await save(row = { ...row, phase: "direct", child: undefined, replies: 0 });
+    await save(row = { ...row, phase: "direct", child: undefined, replies: [] });
     return direct(c, ref, row, save, false);
   }
   if (move === "report") {
@@ -506,7 +522,7 @@ async function project(c: Config, name: string, folder: string) {
       return "claim already ended";
     }
     if (typeof job.job_id !== "string" || !/^[a-z0-9._-]{1,100}$/.test(job.job_id)) return "invalid Notice Place job id";
-    await save({ ...row, phase: "queued", key: claimKey, job, queuedAt: await now(), replies: 0 });
+    await save({ ...row, phase: "queued", key: claimKey, job, queuedAt: await now(), replies: [] });
   }
   if (step === "report") return finish(c, row, save);
   const ref = { cwd: folder, id: itemId(row.job!) };

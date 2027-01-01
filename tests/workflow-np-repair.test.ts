@@ -51,7 +51,13 @@ test("session, report and HTTP parsing", () => {
   expect(body).not.toHaveProperty("session");
   expect(parseHttp('{"job":null}\n200', 0)).toEqual({ status: 200, json: { job: null } });
   expect(parseHttp("", 7)).toEqual({ status: 0, json: null });
-  expect(freshReplies([{ text: "a" }, { text: " " }, { text: "b" }], 1)).toEqual([{ text: "b" }]);
+  const window = Array.from({ length: 20 }, (_, i) => ({ id: `reply-${i}`, text: "один и тот же текст" }));
+  const first = freshReplies(window, 1); // legacy counter already recorded the first reply
+  expect(first.pending).toEqual(window.slice(1));
+  const later = { id: "reply-20", text: window[0].text };
+  const slid = freshReplies([...window.slice(1), later], first.seen);
+  expect(slid.pending).toEqual([later]);
+  expect(freshReplies([...window.slice(1), later], slid.seen).pending).toEqual([]);
 });
 
 test("a long text ends after a sentence or a word", () => {
@@ -128,7 +134,7 @@ test("the brief says when monitoring may end", () => {
 
 // A fake Notice Place: the real HTTP shape of docs/repair-worker-pull-api.md.
 type Seen = { path: string; auth: string | undefined; body: any };
-async function notice(queue: Job[], replies: { text: string }[] = []) {
+async function notice(queue: Job[], replies: { id: string; text: string }[] = []) {
   const seen: Seen[] = [], given = new Map<string, Job>();
   const server: Server = createServer((req, res) => {
     let raw = "";
@@ -298,7 +304,7 @@ const optionalKeys = (schema: any): string[] => !schema || typeof schema !== "ob
   ...Object.values(schema.properties ?? {}).flatMap(optionalKeys), ...optionalKeys(schema.items)];
 
 test("one job: one session in the project folder, heartbeats with the session, the owner's reply passed in, one report", async () => {
-  const np = await notice([job], [{ text: "Можно чистить" }]);
+  const np = await notice([job], [{ id: "reply-one", text: "Можно чистить" }]);
   try {
     const { world, rows } = herderWorld(np.url);
     world.runs["run-1"] = { state: "running", child_session_ref: "opencode-local:ses_1" };
@@ -313,6 +319,7 @@ test("one job: one session in the project folder, heartbeats with the session, t
     expect(beats.length).toBeGreaterThan(0);
     expect(beats.find(beat => beat.body.session)?.body.session).toEqual({ harness: "opencode-local", id: "opencode-local:ses_1", base_url: "https://herder.example" });
     expect(world.delivered.map(d => d.session_ref)).toEqual(["opencode-local:ses_1"]);
+    expect(world.delivered.map(d => d.request_key)).toEqual(["np-repair:dlv_one:reply-id:reply-one"]);
     const reports = np.seen.filter(s => s.path.endsWith("/report"));
     expect(reports).toHaveLength(1);
     expect(reports[0].body).toMatchObject({ request_key: "herder:fleet-health:1000:0", outcome: "done", options: [{ id: "grow", title: "Увеличить диск" }] });
