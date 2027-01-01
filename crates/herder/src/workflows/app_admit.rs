@@ -1,5 +1,16 @@
 use super::*;
 
+struct AdmissionError {
+    code: &'static str,
+    detail: Option<io::Error>,
+}
+
+impl From<&'static str> for AdmissionError {
+    fn from(code: &'static str) -> Self {
+        Self { code, detail: None }
+    }
+}
+
 impl WorkflowApplication {
     #[cfg(test)]
     pub(super) fn start_run(
@@ -59,7 +70,26 @@ impl WorkflowApplication {
         &self, name: String, source: String, args: Value, cpu_limit: Option<u64>,
         manual_key: Option<String>, cron: Option<&CronOccurrence>, leader: Option<Value>, cost_caller: Option<&str>,
     ) -> Result<JobRecord, &'static str> {
-        if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid"); }
+        self.admit_with_diagnostic(name, source, args, cpu_limit, manual_key, cron, leader, cost_caller)
+            .map_err(|error| error.code)
+    }
+
+    pub(super) fn admit_cron_run(
+        &self, workflow: &WorkflowDefinition, occurrence: &CronOccurrence,
+    ) -> Result<JobRecord, String> {
+        self.admit_with_diagnostic(
+            workflow.name.clone(), workflow.source.clone(), occurrence.event(), None, None, Some(occurrence), None, None,
+        ).map_err(|error| match error.detail {
+            Some(detail) => format!("{}: {detail}", error.code),
+            None => error.code.into(),
+        })
+    }
+
+    fn admit_with_diagnostic(
+        &self, name: String, source: String, args: Value, cpu_limit: Option<u64>,
+        manual_key: Option<String>, cron: Option<&CronOccurrence>, leader: Option<Value>, cost_caller: Option<&str>,
+    ) -> Result<JobRecord, AdmissionError> {
+        if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid".into()); }
         let args_key = format!(
             "{}{}{}",
             digest(args.to_string().as_bytes()),
@@ -107,7 +137,7 @@ impl WorkflowApplication {
             .list()
             .map_err(|_| "workflow_store_unavailable")?;
         let source = compile_workflow(&compose_source(&blocks, &source))
-            .map_err(|_| "workflow_compile_failed")?;
+            .map_err(|error| AdmissionError { code: "workflow_compile_failed", detail: Some(error) })?;
         if cron.is_none() && manual_key.is_none() {
             let legacy_raw_key = format!("{name}:{args_key}");
             let normalized_key = default_key(&normalized_digest);
@@ -210,7 +240,7 @@ impl WorkflowApplication {
                     || existing["definition_revision"].as_u64().unwrap_or(0) != definition_revision
                     || existing["definition_lifetime"].as_u64() != lifetime
             }) {
-                return Err("workflow_request_key_conflict");
+                return Err("workflow_request_key_conflict".into());
             }
             return Ok(job);
         }

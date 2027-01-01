@@ -357,7 +357,7 @@ fn selected_admission_decisions_distinguish_manual_and_webhook() {
         automation_ref: "a".into(), workflow: "sample".into(),
         trigger: catalog::WorkflowTrigger { cron: None, webhook: Some(json!({"source":"test","event":"push"})), resource: None },
         enabled: true, revision: 1, created_at_ms: 1, updated_at_ms: 1,
-        next_fire_at_ms: None, last_fired_at_ms: None, last_run_id: None, diagnostic: None,
+        next_fire_at_ms: None, last_fired_at_ms: None, last_admitted_at_ms: None, last_run_id: None, diagnostic: None,
     };
     for (enabled, workflow, event, expected) in [
         (true, "sample", json!({"source":"test","event":"push"}), true),
@@ -403,7 +403,7 @@ fn cron_receipt_is_persisted_even_if_next_schedule_fails() {
     let admissions = std::cell::Cell::new(0);
     repo.admit_cron_with_next_fire(&occurrence, &jobs, |_| {
         admissions.set(admissions.get() + 1);
-        Some(cron_test_run(&occurrence))
+        Ok(cron_test_run(&occurrence))
     }, |_, _| Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid_cron"))).unwrap();
     let saved = repo.list_automations(Some("sample")).unwrap().remove(0);
     assert_eq!(saved.last_fired_at_ms, Some(due));

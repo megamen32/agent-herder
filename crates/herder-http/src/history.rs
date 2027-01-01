@@ -68,10 +68,16 @@ fn failure_text(failure: &Value) -> String {
     format!("⚠️ Ответа нет: {reason}{status}.")
 }
 
+/// Hide recognized credentials in web message text and nested tool payloads.
+pub fn without_keys(message: &Value) -> Value {
+    use herder::application::found_keys::{hide, map_strings};
+    map_strings(message, &mut |text| hide(text, &mut |_, _| Some("[ключ скрыт]".to_owned())))
+}
+
 /// A message as the UI shows it. A failed turn often has no text of its own,
 /// and without the reason the chat would look silent.
 pub fn displayed(message: &Value) -> Value {
-    let mut display = message.clone();
+    let mut display = without_keys(message);
     if let Some(fields) = display.as_object_mut() {
         fields.entry("parts").or_insert_with(|| json!([]));
         let silent = message["text"].as_str().is_none_or(|text| text.trim().is_empty());
@@ -85,11 +91,11 @@ pub fn displayed(message: &Value) -> Value {
 /// One history event the UI renders through its `displayMessage`.
 fn event_for(message: &Value, index: usize) -> Value {
     let display = displayed(message);
-    let id = message["id"]
+    let id = display["id"]
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| format!("message-{index}"));
-    let role = message["role"].as_str().unwrap_or("");
+    let role = display["role"].as_str().unwrap_or("");
     let mut event = json!({
         "eventId": id,
         "kind": "message",
@@ -97,9 +103,9 @@ fn event_for(message: &Value, index: usize) -> Value {
         "text": display["text"].as_str().unwrap_or(""),
         "displayMessage": display,
     });
-    if let Some(turn) = message
+    if let Some(turn) = display
         .get("turnId")
-        .or_else(|| message.get("turn_id"))
+        .or_else(|| display.get("turn_id"))
         .and_then(Value::as_str)
     {
         event["turnId"] = json!(turn);
@@ -161,6 +167,20 @@ pub fn transcript_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_history_hides_keys_in_both_preview_and_transcript() {
+        let key = format!("ghp_{}", "aB3dE6gH9k".repeat(4));
+        let message = json!({"id":"m1","role":"user","text":format!("curl with {key} now"),
+            "parts":[{"output":{"authorization":format!("Bearer {key}")}}]});
+        let display = displayed(&message);
+        assert!(!without_keys(&message).to_string().contains(&key));
+        assert_eq!(display["text"], "curl with [ключ скрыт] now");
+        assert_eq!(display["parts"][0]["output"]["authorization"], "Bearer [ключ скрыт]");
+        let page = transcript_body(&json!({}), &[message], true, 1, 0, true);
+        assert!(!page.to_string().contains(&key));
+        assert_eq!(page["transcript"]["events"][0]["eventId"], "m1");
+    }
 
     fn messages(n: usize) -> Vec<Value> {
         (0..n)
