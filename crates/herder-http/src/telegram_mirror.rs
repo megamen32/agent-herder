@@ -457,7 +457,7 @@ where
             let unknown = matches!(&outcome, Err(e) if e == OUTCOME_UNKNOWN);
             let notice = match outcome {
                 Ok(native) => {
-                    t.record(Pair {
+                    t.record_delivery(Pair {
                         telegram: id,
                         text: native.is_none().then_some(body),
                         native,
@@ -487,7 +487,7 @@ where
                 }
             })?;
             if let Some(text) = notice {
-                if api::has_transcription_media(m) {
+                if !t.place.private || api::has_transcription_media(m) {
                     let _ = bot.reply(t.place, &text, Some(id)).await;
                 } else {
                     let _ = bot.send(t.place, &text).await;
@@ -509,27 +509,28 @@ where
                 };
                 let page = &v["page"];
                 crate::dot_questions::record(key, page);
-                let Some(rows) = changes(&t, page, s.letters, last == 100, before.as_ref()) else {
+                let Some(plan) = plan_history(&t, page, s.letters, last == 100, before.as_ref()) else {
                     continue;
                 };
                 before = newest(page);
-                for (id, text) in rows {
+                if let Some(reset) = plan.reset {
+                    t = reset;
+                    store.update(&t)?;
+                }
+                for (id, text) in plan.rows {
                     if !t.place.private && let Some(row) = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id && r["role"] == "user")) {
-                        recognise(&mut t,&id,row["text"].as_str().unwrap_or_default());
-                        // A skipped mail letter between a question and its answer changes nothing.
-                        if !text.is_empty() || t.pairs.iter().any(|p| p.native.as_ref() == Some(&id)) {
-                            t.reply_to = t.pairs.iter().find(|p| p.native.as_ref() == Some(&id)).map(|p| p.telegram).filter(|id| *id > 0);
-                        }
-                        t.last=Some(id);
+                        t.advance_group_user(id, row["text"].as_str().unwrap_or_default());
                         store.update(&t)?;
                         continue;
                     }
                     if text.is_empty() {
-                        let row = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id));
-                        if let Some(text) = row.and_then(|row| row["text"].as_str()) {
-                            recognise(&mut t, &id, text);
+                        if t.place.private {
+                            let row = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id));
+                            if let Some(text) = row.and_then(|row| row["text"].as_str()) {
+                                recognise(&mut t, &id, text);
+                            }
                         }
-                    } else {
+                    } else if t.place.private || t.reply_to.is_some_and(|id| id > 0) {
                         let ids = match bot.reply(t.place, &text,t.reply_to).await {
                             Ok(ids) => ids,
                             Err(code @ (403 | NO_TOPIC)) if !t.place.private => {
@@ -544,6 +545,12 @@ where
                             }
                             // The owner stopped the bot: the message waits for them.
                             Err(403) => break,
+                            Err(400) if !t.place.private => {
+                                // The reply was refused, so the group may have
+                                // deleted its target. Do not carry it forward.
+                                t.reply_to = None;
+                                vec![]
+                            }
                             Err(code) => {
                                 herder::qlog!("telegram mirror: a message was refused with {code}, going on");
                                 vec![]
