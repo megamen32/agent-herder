@@ -177,6 +177,14 @@ fn call_in(root: &Path, name: &str, args: Value, ctx: &Context) -> Result<Value,
                 .filter(|(memory, places)| wanted(memory, places, args.path.as_deref(), args.query.as_deref()))
                 .map(|(memory, places)| record_json(memory, &places, ctx.now_ms))
                 .collect();
+            // Only targeted reads count as uses, never the default full listing.
+            if (args.query.is_some() || args.path.is_some()) && !records.is_empty()
+                && let Ok(repo) = super::memory_tidy::disk::Repo::open(root.to_owned())
+            {
+                let names: Vec<_> = records.iter().filter_map(|record|
+                    record["id"].as_str().map(|id| format!("{id}.md"))).collect();
+                let _ = repo.record_use(lessons::memory_project(&topic), &names, ctx.now_ms.max(0) as u64);
+            }
             Ok(json!({
                 "topic": topic,
                 "records": records,

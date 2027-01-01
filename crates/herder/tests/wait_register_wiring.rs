@@ -24,14 +24,16 @@ fn native_opencode_serves_workflows_and_starts_the_engine() {
         include_str!("../src/bin/herder_native_stdio/owner_native_opencode.rs"),
         include_str!("../src/bin/herder_native_stdio/owner_native_opencode/port.rs"),
     );
-    assert!(owner.contains("open_workflow_host("));
-    let host = include_str!("../src/bin/herder_native_stdio/owner_launch/workflow_host.rs");
+    // The workflow mount lives in Herder: the owner binds the store, mounts it and hands on the activation.
+    assert!(owner.contains("workflow_store.bind("));
+    assert!(owner.contains("let (app, activate) = workflows.mount(app);"));
+    assert!(!owner.contains("start_tick()"));
+    let mount = include_str!("../src/workflows/runtime_mount.rs");
+    let (prepare, activation) = mount.split_once("let activate = move ||").unwrap();
     let publication = include_str!("../src/bin/herder_native_stdio/owner_multi/publication.rs");
-    let (prepare, activation) = owner.split_once("let activate = move ||").unwrap();
     assert!(!prepare.contains("start_tick()"));
-    assert!(activation.contains("workflows.attach_reads(reads)"));
-    assert!(activation.contains("activate_workflows(&workflows)"));
-    assert!(host.split_once("fn activate_workflows").unwrap().1.contains("application.start_tick()"));
+    assert!(activation.contains("application.attach_reads(reads)"));
+    assert!(activation.contains("application.start_tick()"));
     assert!(publication.find("self.replace(").unwrap() < publication.find("activate();").unwrap());
-    assert!(owner.contains("self.workflows.call(identity, request).await"));
+    assert!(mount.contains("Route::Workflow => self.runtime.application.call(identity, request)"));
 }

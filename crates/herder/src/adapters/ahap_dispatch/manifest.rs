@@ -16,12 +16,12 @@ pub(crate) fn declarations(name: &str) -> Value {
             json!({"create":true,"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true,"idleSessionCosts":true,
                 "extensions":{
                     "mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add","remove","enable","disable"]},
-                     "skill":{"scopes":["global","project"],"actions":["list","add","remove","enable","disable"]}}})
+                     "skill":{"scopes":["global","project"],"actions":["list","add","remove","enable","disable","project_only"]}}})
         }
         "claude" => json!({"cloudParentHost":"claude-web"}),
         "chatgpt" => {
             json!({"singleTurn":true,"idleSessionCosts":true,"oneContinueInARow":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
-            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove"]}}})
+            "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove","enable"],"enableByDisplayName":true}}})
         }
         "zai" => json!({"preclickDiagnostics":true}),
         _ => json!({}),
@@ -83,6 +83,12 @@ pub fn local_extensions(name: &str) -> Value {
 fn local_port_contracts() {
     assert_eq!(declarations(CREATE_MODEL_OWNER)["idleContinuation"], true);
     assert_eq!(callback_owner("openchamber"), "opencode");
+    assert_eq!(
+        local_extensions("chatgpt")["extensions"]["mcp"]["actions"],
+        json!(["list", "add", "remove", "enable"])
+    );
+    assert_eq!(local_extensions("chatgpt")["extensions"]["mcp"]["enableByDisplayName"], true);
+    assert!(local_extensions("opencode")["extensions"]["mcp"]["enableByDisplayName"].is_null());
     assert_eq!(callback_owner("other"), "other");
     for id in ["chatgpt", "opencode", "codex", "claude"] {
         let profile = super::Profile::new(id, &["init"]).unwrap();

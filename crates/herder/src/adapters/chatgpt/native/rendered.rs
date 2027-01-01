@@ -51,7 +51,7 @@ pub(super) fn blocked(
 ) -> Result<Option<Value>, ChatGptReadError> {
     let gated = gate.is_some();
     let delay = gate.map(|file| throttle::block(file, result["retryAfter"].as_str(), r["op"].as_str().unwrap_or("?")));
-    if r["op"] == "read"
+    if matches!(r["op"].as_str(), Some("read" | "list" | "activity"))
         && let Some(Ok(ms)) = delay
     {
         return Err(ChatGptReadError::RateLimited(ms));

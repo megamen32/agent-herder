@@ -150,8 +150,14 @@ async fn mounted_owner_settings() {
 
     let topics = root.path().join(".local/state/agent-herder/channels/topics");
     std::fs::create_dir_all(&topics).unwrap();
+    // Lesson definitions now live in the shared Markdown memory. Keep a
+    // different legacy value in the journal to prove it is not the source.
+    let memory = root.path().join("memory/common");
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("network.md"),
+        "---\nname: network\nkind: lesson\nsource: five builds\n---\n\nlook first\n").unwrap();
     std::fs::write(topics.join("lessons.jsonl"), concat!(
-        r#"{"type":"memory","from":"a","id":"network","kind":"lesson","text":"look first","source":"five builds"}"#, "\n",
+        r#"{"type":"memory","from":"a","id":"network","kind":"lesson","text":"stale legacy lesson","source":"legacy journal"}"#, "\n",
         r#"{"type":"task","id":"i","from":"a","text":"t","state":"done","trial":{"with":["lessons/network"],"again":1,"workedMs":120000,"finished":true}}"#, "\n",
     )).unwrap();
     let lessons = client.get(format!("{endpoint}/lessons")).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
