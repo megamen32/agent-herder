@@ -39,10 +39,35 @@ fn session_e2e_owner_exit_resumes_same_run_and_reports_done() {
     assert!(verdict.is_empty(), "the leader already answered");
     let before = load(&app);
     let id = before.active.as_ref().unwrap().run_id.as_deref().unwrap();
-    // The test port doesn't run the workflow scheduler. Model the chat job
-    // left sleeping by the previous owner, then reopen the real job registry.
-    app.jobs
-        .update(id, |job| job.state = JobState::Waiting)
+    // Drive the already admitted handle to its first durable sleep before
+    // dropping the owner. The session fixture does not run the scheduler.
+    let claimed = app
+        .jobs
+        .update(id, |job| job.state = JobState::Running)
+        .unwrap()
+        .unwrap();
+    let source = claimed.metadata.unwrap()["source"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(app.advance(id.to_owned(), source, Default::default()));
+    let sleeping = app
+        .jobs
+        .update(id, |job| {
+            assert_eq!(job.state, JobState::Waiting);
+            let result = job.result.as_mut().unwrap();
+            assert_eq!(result["pending"][0]["kind"], "sleep");
+            let key = result["pending"][0]["key"].as_str().unwrap().to_owned();
+            // The test controls the discovery clock. Keep the handle's
+            // unrelated timer pending regardless of the scheduler's wall clock.
+            result["due_at"] = json!(u64::MAX);
+            result["timer_deadlines"][&key] = json!(u64::MAX);
+        })
+        .unwrap()
         .unwrap();
     drop(app);
     let app = application(directory.path(), &herder, &callbacks);
@@ -65,38 +90,14 @@ fn session_e2e_owner_exit_resumes_same_run_and_reports_done() {
         "the interruption must preserve the active chat"
     );
 
-    // Exercise the ordinary scheduler, not a second admission. Disable the
-    // cron inside this private app: the test drives the session sweep itself.
+    // Recover via the ordinary scheduler. With no timer due, reopening a
+    // durable wait is synchronous and must not replace its saved continuation.
     tick_edge::register(&app.workflows, false).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                app.tick();
-                let job = app.jobs.get(id).unwrap().unwrap();
-                if job.state == JobState::Waiting
-                    && job
-                        .result
-                        .as_ref()
-                        .is_some_and(|result| result["pending"][0]["kind"] == "sleep")
-                {
-                    assert!(
-                        job.error.is_none(),
-                        "owner interruption is no longer an active error"
-                    );
-                    break;
-                }
-                assert!(!job.state.terminal(), "{:?}", job.error);
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("same workflow job resumes sleeping");
-    });
-    now = now.max(crate::workflows::util::unix_ms() + 1_000);
+    app.tick();
+    let resumed = app.jobs.get(id).unwrap().unwrap();
+    assert_eq!(resumed.state, JobState::Waiting);
+    assert_eq!(resumed.result, sleeping.result);
+    assert!(resumed.error.is_none());
     // A missed read on the first resumed sweep is not executor standstill.
     herder.fail_messages.store(true, Ordering::SeqCst);
     tick(&app, &herder, now);
