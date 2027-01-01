@@ -126,6 +126,7 @@ pub(crate) fn rows(listing: &Listing) -> Vec<Extension> {
             target: None,
             source: None,
             description: None,
+            project: None,
         })
         .collect()
 }

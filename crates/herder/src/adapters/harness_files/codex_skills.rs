@@ -1,11 +1,12 @@
 //! Codex app-server projects the skill inventory, including plugin and system skills.
 //! The app-server writes one name per RPC. Its user TOML setting can be edited atomically
 //! for a whole batch instead; the app-server then confirms the effective state.
-use super::{FileHarness, apply, clipped};
+use super::{apply, clipped, FileHarness};
 use crate::{
     adapters::{
         ahap_contract::{Extension, ExtensionOutcome, ExtensionReceipt},
         codex::read::CodexReader,
+        skill_scope::finish_batch,
     },
     domain::{
         extension_change::{ExtensionAction, ExtensionChange},
@@ -37,6 +38,7 @@ fn rows(reply: &Value) -> Result<Vec<Extension>, &'static str> {
                     "disabled"
                 }
                 .into(),
+                project: None,
                 source: skill["path"].as_str().map(str::to_owned),
                 description: skill["description"].as_str().map(clipped),
                 error: None,
@@ -52,6 +54,16 @@ pub fn list(
     project: Option<&str>,
 ) -> Result<Vec<Extension>, &'static str> {
     rows(&reader.skills(project).map_err(|_| "source_unavailable")?)
+}
+
+pub fn inventory(
+    reader: &mut CodexReader,
+    files: &FileHarness,
+    project: Option<&str>,
+) -> Result<Vec<Extension>, &'static str> {
+    let mut rows = list(reader, project)?;
+    super::codex_scope::store(files).annotate(&mut rows)?;
+    Ok(rows)
 }
 
 fn state(rows: &[Extension], name: &str) -> Option<bool> {
@@ -98,6 +110,48 @@ pub fn switch(
     reader: &mut CodexReader,
     files: &FileHarness,
     changes: &[ExtensionChange],
+) -> Result<Vec<Result<ExtensionReceipt, &'static str>>, &'static str> {
+    let first = changes.first().ok_or("names_required")?;
+    if first.project.is_some() && first.change != ExtensionAction::ProjectOnly {
+        return Ok(changes
+            .iter()
+            .map(|change| apply::apply(files, change))
+            .collect());
+    }
+    let store = super::codex_scope::store(files);
+    let mut native = Vec::new();
+    let mut scoped = Vec::new();
+    for change in changes {
+        let managed = if change.change == ExtensionAction::ProjectOnly {
+            Ok(true)
+        } else {
+            store.has_policy(&change.name)
+        };
+        scoped.push(match managed {
+            Ok(true) => Some(
+                super::codex_scope::switch(files, change)
+                    .and_then(|receipt| receipt.ok_or("invalid_switch_receipt")),
+            ),
+            Ok(false) => {
+                native.push(change);
+                None
+            }
+            Err(code) => Some(Err(code)),
+        });
+    }
+    // Preserve the completed journal receipts even if the native config cannot be read.
+    let native = if native.is_empty() {
+        Ok(vec![])
+    } else {
+        switch_native(reader, files, &native)
+    };
+    Ok(finish_batch(scoped, native))
+}
+
+fn switch_native(
+    reader: &mut CodexReader,
+    files: &FileHarness,
+    changes: &[&ExtensionChange],
 ) -> Result<Vec<Result<ExtensionReceipt, &'static str>>, &'static str> {
     let first = changes.first().ok_or("names_required")?;
     let project = first.project.as_deref();
@@ -151,13 +205,11 @@ mod tests {
         assert_eq!(rows[2].scope, ExtensionScope::Project);
         assert_eq!(state(&rows, "system"), Some(true));
         assert_eq!(state(&rows, "plug:one"), None);
-        assert!(
-            rows[0]
-                .source
-                .as_deref()
-                .unwrap()
-                .contains("/plug/1/skills/")
-        );
+        assert!(rows[0]
+            .source
+            .as_deref()
+            .unwrap()
+            .contains("/plug/1/skills/"));
         let change = ExtensionChange {
             change: ExtensionAction::Disable,
             kind: ExtensionKind::Skill,
