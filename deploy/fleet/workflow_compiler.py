@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 
 
@@ -23,6 +24,17 @@ def inventory(directory: Path) -> dict[str, str]:
     return result
 
 
+def pack_compiler(source: Path, target: Path) -> None:
+    """Copies what herder needs from an installed npm `typescript` into the release."""
+    (target / "lib").mkdir(parents=True)
+    for file in [source / "lib/typescript.js", *sorted((source / "lib").glob("lib.*.d.ts")),
+                 source / "LICENSE.txt", source / "ThirdPartyNoticeText.txt"]:
+        shutil.copyfile(file, target / file.relative_to(source))
+    # Without its own package.json a parent folder's "type": "module" makes Node load the compiler as
+    # an ES module that exports nothing, and no workflow compiles (01.01.2027: all schedules stopped).
+    (target / "package.json").write_text('{"type":"commonjs"}\n')
+
+
 def stage_compiler(source: Path, release: Path, expected: dict[str, str]) -> None:
     target = release / "typescript"
     if not target.exists():
@@ -39,3 +51,7 @@ def check_compiler(release: Path, expected: dict[str, str] | None) -> None:
     # Old candidates (including rollback targets) predate compiler packaging.
     if expected is not None and inventory(release / "typescript") != expected:
         raise ValueError("workflow compiler digest mismatch")
+
+
+if __name__ == "__main__":
+    pack_compiler(Path(sys.argv[1]), Path(sys.argv[2]))

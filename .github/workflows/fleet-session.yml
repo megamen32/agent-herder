@@ -232,11 +232,9 @@ jobs:
           cd ../../release-binaries
           npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
           compiler="$RUNNER_TEMP/ts/node_modules/typescript"
-          mkdir -p typescript/lib
-          cp "$compiler/lib/typescript.js" "$compiler"/lib/lib.*.d.ts typescript/lib/
-          cp "$compiler/LICENSE.txt" "$compiler/ThirdPartyNoticeText.txt" typescript/
+          python3 "$GITHUB_WORKSPACE/deploy/fleet/workflow_compiler.py" "$compiler" typescript
           git rev-parse HEAD > SOURCE_SHA
-          sha256sum herder* ahap-owner-bootstrap typescript/*.txt typescript/lib/* > SHA256SUMS
+          sha256sum herder* ahap-owner-bootstrap typescript/*.txt typescript/package.json typescript/lib/* > SHA256SUMS
           tar --zstd -cf ../release-binaries.tar.zst *
       - uses: actions/upload-artifact@v4
         with:

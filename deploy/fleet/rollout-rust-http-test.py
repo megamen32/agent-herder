@@ -6,6 +6,7 @@ import json
 import os
 import socket
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -17,6 +18,7 @@ def load(name, path):
     return module
 rollout = load("rollout_rust_http", "deploy/fleet/rollout-rust-http.py")
 builder = load("build_rust_http", "deploy/fleet/build-rust-http.py")
+compiler_bundle = load("workflow_compiler", "deploy/fleet/workflow_compiler.py")
 def promotion_args(root, old, new, *, rollback=False, profile=None):
     return Namespace(fleet_dir=root, unit="herder.service", previous_sha=old, sha=new,
                      rollback=rollback, public_origin=None, port=18787, auth_config=None,
@@ -624,5 +626,26 @@ class CatalogSelection(unittest.TestCase):
             installed.write_text("changed")
             with self.assertRaisesRegex(ValueError, "workflow compiler digest mismatch"):
                 rollout.candidate(catalog, sha)
+class WorkflowCompilerBundle(unittest.TestCase):
+    def test_packed_compiler_loads_under_an_es_module_folder(self):
+        # server-100 keeps releases under a package.json with "type": "module".
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            (source / "lib").mkdir(parents=True)
+            (source / "lib/typescript.js").write_text("module.exports = { ScriptTarget: 1 };\n")
+            for name in ("lib/lib.es2020.d.ts", "LICENSE.txt", "ThirdPartyNoticeText.txt"):
+                (source / name).write_text(name)
+            (source / "package.json").write_text('{"name": "typescript"}\n')
+            host = root / "host"
+            host.mkdir()
+            (host / "package.json").write_text('{"type": "module"}\n')
+            compiler_bundle.pack_compiler(source, host / "typescript")
+            loaded = subprocess.run(
+                ["node", "-e", "process.stdout.write(String(require(process.argv[1]).ScriptTarget))",
+                 str(host / "typescript/lib/typescript.js")], capture_output=True, text=True, check=True)
+            self.assertEqual(loaded.stdout, "1")
+
+
 if __name__ == "__main__":
     unittest.main()
