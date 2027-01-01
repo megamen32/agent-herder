@@ -161,6 +161,21 @@ test("Russian titles replace the worker text on the board, old items keep their 
   assert.deepEqual(done.map(r => [r.title, r.what]), [["Починить доску", ""], [undefined, "Old goal"]]);
 });
 
+test("the queue and plan show who set a deferral without hiding an advisory item", () => {
+  const parent = node("dates", { level: "direction" });
+  const wish = (id, dueBy, standing) => task(id, {
+    parent: parent.id, size: "S", gain: "owner", due: "2027-01-08", dueBy, standing,
+  });
+  const items = [parent, wish("agent", "agent_advisory", "free"), wish("owner", "owner", "later")];
+  const expected = [
+    ["agent", "open", "отложил агент до 08.01.2027 (не задерживает раздачу)"],
+    ["owner", "later", "отложил владелец до 08.01.2027"],
+  ];
+  const labels = rows => rows.map(({ id, kind, deferral }) => [id, kind, deferral]).sort(([a], [b]) => a.localeCompare(b));
+  assert.deepEqual(labels(page.view(items, [], [], [], now, "t").queue), expected);
+  assert.deepEqual(labels(tree.plan(items, "t")[0].kids), expected);
+});
+
 test("session-held active items are counted in work regardless of assignee", () => {
   const item = task("session-held", { state: "active", assignee: "codex", size: "M", session_id: "sess-1" });
   const seen = page.view([item], [], [], [], now, "");
