@@ -5,8 +5,9 @@ Installed under the names in TOOLS, before the real programs in PATH (`install.s
 The agent only says `cargo test`. A light command passes at once. A heavy one starts
 as soon as what it needs is free, beside others: how much memory and how many cores
 it needs is learned from its earlier runs in this project. No room: it waits, small
-ones may overtake it for a while; no room in time: CI builds it, where the project has
-CI. A busy or unknown output disk limits admission to one build at a time.
+ones may overtake it for a while. Eligible checks may overflow to an enrolled
+worker; otherwise, no room in time: CI builds it where the project has CI.
+A busy or unknown output disk limits admission to one build at a time.
 An operator can hold all builds with a reason in the file `quiet` beside the book. No build has a limit of its own: only when the
 server itself runs out of memory
 the youngest build is paused, and if that does not help ended and put back into the
@@ -16,6 +17,7 @@ fails in here is said and the command runs.
 import contextlib, ctypes, fcntl, json, os, re, signal, subprocess, sys, time
 
 import build_lease_disk as io_disk
+import build_lease_remote as remote
 
 SCRIPT = re.compile(r"^(build|test|check|typecheck|e2e|bench|coverage)([:.-]|$)")
 NODE = {"gb": 3, "cores": 4, "words": {"test", "t", "tst", "build"}, "script": True}
@@ -265,8 +267,8 @@ def announce(action, me, host):
         subprocess.run([herder, "--named-lease"], input=json.dumps(body), text=True, capture_output=True, timeout=5)
 
 
-def wait(book, me, patience, ci, devices):
-    """True when the build may start; it is then in the book as running."""
+def wait(book, me, patience, ci, devices, offer=None):
+    """(run locally, remote exit code). Only local starts enter the running book."""
     said = None
     before = io_disk.sample(devices or ())
     if before:
@@ -293,10 +295,17 @@ def wait(book, me, patience, ci, devices):
                 me["place"] = place({one["place"] for one in b["running"]})
                 b["running"].append({**me, "started": now})
             text = reason(me, space, b["running"], held)
+        if move == "run":
+            return True, None
+        if offer is not None:
+            def leave_local_queue():
+                with book.open() as b:
+                    b["waiting"] = [one for one in b["waiting"] if one["pid"] != me["pid"]]
+            if (code := offer(leave_local_queue)) is not None:
+                return False, code
         if move == "late":
             say(f"no room: {text}")
-        if move != "wait":
-            return move == "run"
+            return False, None
         if said is None or now - said >= 60:
             say(f"no room yet: {text}. Waited {(now - me['since']) / 60:.0f} of up to {patience / 60:.0f} min; it starts by itself, leave this command running.")
             said = now
@@ -394,18 +403,20 @@ def run(argv, env, book, me, host):
     return None if ended else code if code >= 0 else 128 - code, took
 
 
-def main(name, args):
+def main(name, args, *, worker=None):
     tool, program = TOOLS[name], real(name)
     if os.environ.get(HELD) or not heavy(tool, args):
         os.execv(program, [program, *args])
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     folder, dot_git, ci = repository(os.getcwd())
-    what, host = key(name, tool, args, project(folder, dot_git)), os.uname().nodename
+    what, host = key(name, tool, args, worker or project(folder, dot_git)), os.uname().nodename
     book = Book(os.path.expanduser(os.environ.get("BUILD_LEASE_BOOK") or "~/.local/state/build-lease/book.json"))
     env = {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "CARGO_BUILD_JOBS": "8", "GOMAXPROCS": "8", **os.environ, HELD: "1"}
     compiled, code = build_of_run(name, tool, args), None
     me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what}
+    started = False
+    offer = remote.lazy_offer(folder, name, args, say) if not worker else None
     try:
         devices = None if setting("IO", 1) == 0 else {
             io_disk.device(path) for path in io_disk.outputs(name, program, compiled or args, os.getcwd(), env)
@@ -413,11 +424,18 @@ def main(name, args):
         while code is None:
             with book.open() as b:
                 me.update(need(b["learned"], what, tool, os.cpu_count()))
-            if not wait(book, me, setting("WAIT", WITH_CI if ci else WITHOUT_CI), ci, devices):
+            admitted, exit_code = wait(book, me, 0 if worker else setting("WAIT", WITH_CI if ci else WITHOUT_CI),
+                                       ci, devices, None if started else offer)
+            if exit_code is not None:
+                return exit_code
+            if not admitted:
+                if worker:
+                    return 75 if started else None  # Decline only if no build was started.
                 say("no room on this machine in time. " + (
                     "Commit, push your branch, leave its PR a draft, say that nothing was compiled, and go on with your work."
                     if ci else "This project has no CI: do other work and run the same command again later."))
                 return 75
+            started = True
             code, took = run([program, *(compiled or args)], env, book, me, host)
             with book.open() as b:
                 b["running"] = [one for one in b["running"] if one["pid"] != me["pid"]]

@@ -38,7 +38,7 @@ class RolloutInstall(unittest.TestCase):
             repo = home / "repo"
             payload = repo / "deploy/build-keeper"
             payload.mkdir(parents=True)
-            for name in ("install.sh", "build_lease.py", "build_lease_disk.py", "machines.json"):
+            for name in ("install.sh", "build_lease.py", "build_lease_disk.py", "build_lease_remote.py", "machines.json"):
                 shutil.copyfile(HERE / name, payload / name)
 
             def git(*args):

@@ -694,7 +694,11 @@ def sync_build_lease(root: Path, sha: str) -> str | None:
                 subprocess.run(["bash", str(installed), "remove"], timeout=15, check=True, stdout=sys.stderr)
             return None
         with tempfile.TemporaryDirectory(prefix="herder-build-lease-") as folder:
-            for name in ("install.sh", "build_lease.py", "build_lease_disk.py", "machines.json"):
+            modules = ["install.sh", "build_lease.py", "build_lease_disk.py", "machines.json"]
+            # Earlier releases remain valid rollback targets without the overflow module.
+            if subprocess.check_output([*git, "ls-tree", sha, "--", f"{keeper}/build_lease_remote.py"], timeout=5):
+                modules.append("build_lease_remote.py")
+            for name in modules:
                 blob = subprocess.check_output([*git, "show", f"{sha}:{keeper}/{name}"], timeout=5)
                 (Path(folder) / name).write_bytes(blob)
             subprocess.run(["bash", str(Path(folder) / "install.sh"), "deploy", sha],
