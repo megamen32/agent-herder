@@ -242,16 +242,38 @@ fn used(path: &Path, rows: &[Row], home: &Path, now_ms: i64) -> Used {
     Used { links, spent }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StepSource<'a> {
+    Account(&'a [Spent]),
+    History,
+    Unavailable,
+}
+
+fn step_source<'a>(row: &Row, spent: &'a BTreeMap<String, Vec<Spent>>) -> StepSource<'a> {
+    let Some(name) = &row.name else {
+        return StepSource::History;
+    };
+    match (row.plan.as_ref(), spent.get(name)) {
+        (Some(_), Some(series)) => StepSource::Account(series),
+        _ => StepSource::Unavailable,
+    }
+}
+
 fn calculate(path: &Path, row: &Row, readings: &[Reading], excluded_readings: usize, used: &Used, prices: &Value, now_ms: i64) -> Option<StoredFit> {
-    let own = row.name.as_ref().and_then(|name| used.spent.get(name));
+    let source = step_source(row, &used.spent);
+    let account = row.account();
     let (days, steps) = choose(|days| {
         let from = now_ms - days * DAY_MS;
-        match own {
-            Some(spent) => steps::steps(readings, spent, from),
-            None if row.needs_verified_plan() => Vec::new(),
-            None => limit_history::steps_for(path, &row.account(), from, &used.links).unwrap_or_default(),
+        match source {
+            StepSource::Account(spent) => steps::steps(readings, spent, from),
+            StepSource::History => limit_history::steps_for(path, &account, from, &used.links).unwrap_or_default(),
+            StepSource::Unavailable => Vec::new(),
         }
     });
+    finish_fit(row, days, steps, excluded_readings, prices, now_ms)
+}
+
+fn finish_fit(row: &Row, days: i64, steps: Vec<Step>, excluded_readings: usize, prices: &Value, now_ms: i64) -> Option<StoredFit> {
     if steps.is_empty() && !row.needs_verified_plan() {
         return None;
     }

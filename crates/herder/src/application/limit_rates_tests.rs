@@ -153,3 +153,42 @@ fn stored_rates_use_the_current_verified_account_and_tariff() {
     assert!(!usable_stored_fit(&fit, &[Row { name:Some("other".into()), ..row.clone() }]));
     assert!(!usable_stored_fit(&fit, &[row.clone(), row]));
 }
+
+#[test]
+fn named_accounts_never_fall_back_to_aggregate_steps() {
+    let own = Spent {
+        account: "example".into(), model: "model".into(), effort: String::new(),
+        minute_ms: NOW, tokens: [100, 0, 0, 0],
+    };
+    let spent = BTreeMap::from([("example".into(), vec![own])]);
+    let row = Row {
+        provider: "codex".into(), id: "fixture".into(),
+        name: Some("example".into()), plan: Some("prolite".into()),
+    };
+    assert_eq!(step_source(&row, &spent), StepSource::Account(&spent["example"]));
+    assert_eq!(step_source(&row, &BTreeMap::new()), StepSource::Unavailable);
+    assert_eq!(step_source(&Row { plan: None, ..row.clone() }, &spent), StepSource::Unavailable);
+    assert_eq!(step_source(&Row { name: None, ..row }, &spent), StepSource::History);
+}
+
+#[test]
+fn empty_named_fits_explain_the_missing_measurement() {
+    let named = Row {
+        provider: "codex".into(), id: "fixture".into(),
+        name: Some("example".into()), plan: Some("prolite".into()),
+    };
+    let unnamed = Row { name: None, ..named.clone() };
+    let unverified = Row { plan: None, ..named.clone() };
+    let fit = |row, excluded| finish_fit(row, 7, vec![], excluded, &Value::Null, NOW);
+    assert!(fit(&unnamed, 0).is_none());
+    for (row, excluded, reason) in [
+        (&named, 0, "Пока нет подтверждённых изменений"),
+        (&named, 2, "Показания с неизвестным или другим тарифом исключены"),
+        (&unverified, 2, "Текущий тариф не подтверждён"),
+    ] {
+        let fit = fit(row, excluded).unwrap();
+        assert_eq!(fit.steps, 0);
+        assert_eq!(fit.result["models"], json!([]));
+        assert!(fit.result["rateNote"].as_str().unwrap().starts_with(reason));
+    }
+}
