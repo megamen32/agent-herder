@@ -3,7 +3,6 @@ use crate::application::coordination::{
     channel_store::ChannelStore, goals, hand_out, mailbox, worker_models::Place,
 };
 
-const TOPIC: &str = "late-receipt";
 const ITEM: &str = "one";
 const FILER: &str = "filer";
 const SESSION: &str = "session:fake-opencode";
@@ -11,6 +10,7 @@ const PROOF: &str = "The original OpenCode worker checked the result.";
 
 struct LateOpenCode {
     channels: ChannelStore,
+    topic: String,
     folder: String,
     sends: Mutex<Vec<(String, Value)>>,
     receipts: AtomicUsize,
@@ -43,17 +43,17 @@ impl ApplicationPort for LateOpenCode {
                     name: "goal_list",
                     arguments,
                 } if arguments["start"].is_number() => {
-                    let item = self.goal("goal_list", json!({"topic":TOPIC,"id":ITEM}));
+                    let item = self.goal("goal_list", json!({"topic":self.topic,"id":ITEM}));
                     let text = item["item"]["text"].as_str().unwrap();
                     let check = item["item"]["check"].as_str().unwrap();
                     let run = arguments["runId"].as_str().unwrap();
                     let start = hand_out::Start {
                         planner: false,
-                        topic: TOPIC.into(),
+                        topic: self.topic.clone(),
                         id: ITEM.into(),
                         me: format!("herder-hands-{run}"),
                         folder: self.folder.clone(),
-                        prompt: format!("{ITEM}: you do this one item of the shared list \"{TOPIC}\".\n\n{text}\n\nDone when: {check}"),
+                        prompt: format!("{ITEM}: you do this one item of the shared list \"{}\".\n\n{text}\n\nDone when: {check}", self.topic),
                         brief_revision: hand_out::brief_revision(text, Some(check)),
                         route: vec![Place {
                             instance: "test-instance".into(),
@@ -162,19 +162,27 @@ async fn hand_out_keeps_the_worker_after_its_receipt_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let child = Arc::new(LateOpenCode {
         channels: ChannelStore::new(dir.path().join("channels")),
+        topic: format!(
+            "late-receipt-{}",
+            dir.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        ),
         folder: dir.path().to_string_lossy().into_owned(),
         sends: Mutex::default(),
         receipts: AtomicUsize::new(0),
         reads_after_send: AtomicUsize::new(0),
         letters: AtomicUsize::new(0),
     });
-    child.goal("goal_set", json!({"topic":TOPIC,"id":ITEM,"me":FILER,
+    child.goal("goal_set", json!({"topic":child.topic,"id":ITEM,"me":FILER,
         "state":"open","size":"S","text":"Check this work","check":"Its own result is on the item"}));
     // Herder reports a chain's completion once, not for individual prerequisites.
     // That normal success letter is not the premature wake-up this test checks.
     child.goal(
         "goal_set",
-        json!({"topic":TOPIC,"id":"next","me":"next-worker",
+        json!({"topic":child.topic,"id":"next","me":"next-worker",
         "state":"open","text":"Use its result","after":[ITEM]}),
     );
     let reads: Arc<dyn ApplicationPort> = child.clone();
@@ -231,14 +239,14 @@ async fn hand_out_keeps_the_worker_after_its_receipt_deadline() {
         .unwrap();
     let worker = dispatch
         .values()
-        .find(|row| row["hand_out_item"] == json!([TOPIC, ITEM]))
+        .find(|row| row["hand_out_item"] == json!([child.topic, ITEM]))
         .unwrap();
     assert_eq!(worker["observed_delivery"]["prompt_id"], "msg_prompt");
     assert!(
         worker["turn_id"].is_null(),
         "no native receipt was fabricated"
     );
-    let item = child.goal("goal_list", json!({"topic":TOPIC,"id":ITEM}));
+    let item = child.goal("goal_list", json!({"topic":child.topic,"id":ITEM}));
     assert_eq!(item["item"]["state"], "done", "{item}");
     assert_eq!(item["item"]["note"], PROOF, "{item}");
     assert_eq!(child.sends.lock().unwrap().len(), 1);
@@ -246,7 +254,7 @@ async fn hand_out_keeps_the_worker_after_its_receipt_deadline() {
     assert_eq!(child.letters.load(Ordering::SeqCst), 0);
     let channel = child
         .channels
-        .read(&child.channels.topic_path(TOPIC).unwrap())
+        .read(&child.channels.topic_path(&child.topic).unwrap())
         .unwrap();
     assert!(channel
         .posts

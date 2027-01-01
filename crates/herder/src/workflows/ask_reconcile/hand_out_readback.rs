@@ -67,14 +67,14 @@ fn after_read(observed: Option<Value>, proved_absent: bool, budget: Budget) -> N
         };
     }
     const PAUSES_MS: [u64; 6] = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
-    let last_look = budget.now >= budget.receipt_deadline;
-    if budget.wall_expired || last_look && budget.misses >= PAUSES_MS.len() as u64 {
+    let past_receipt_deadline = budget.now >= budget.receipt_deadline;
+    if budget.wall_expired || past_receipt_deadline && budget.misses >= PAUSES_MS.len() as u64 {
         return Next::Exhausted;
     }
     let tier = budget.misses.min((PAUSES_MS.len() - 1) as u64) as usize;
     let at = budget.now.saturating_add(PAUSES_MS[tier]);
     Next::ReadAt {
-        at: if last_look {
+        at: if past_receipt_deadline {
             at
         } else {
             at.min(budget.receipt_deadline)
