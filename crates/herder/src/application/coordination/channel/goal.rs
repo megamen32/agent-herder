@@ -77,6 +77,10 @@ pub struct GoalLine {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Goal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip)]
+    pub(crate) mark: Option<String>,
     pub from: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,

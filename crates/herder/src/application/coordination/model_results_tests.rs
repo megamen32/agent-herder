@@ -309,7 +309,7 @@ fn a_red_pr_is_not_solved_and_only_the_first_try_counts_as_solved() {
 #[test]
 fn only_five_priced_finished_medium_items_make_a_usual_cost() {
     let row = |model: &str, size, outcome, session: &str| Row {
-        model: model.into(), size, outcome, minutes: None, sessions: vec![session.into()], started_ms: 10, has_all_sessions: true,
+        model: model.into(), effort: None, size, outcome, minutes: None, sessions: vec![session.into()], started_ms: 10, has_all_sessions: true,
     };
     let mut rows = vec![
         row("opencodex/gpt-6.2-sol", Size::M, Outcome::First, "one"),

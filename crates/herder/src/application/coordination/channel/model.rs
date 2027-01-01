@@ -35,6 +35,7 @@ pub enum Entry {
     Answer(Answer),
     Join(Member),
     Goal(GoalLine),
+    PersonalGoal(super::personal::PersonalLine),
     Task(TaskLine),
     /// Who holds a role or carries an alias, folded by `address`.
     Address(AddressLine),

@@ -2,7 +2,7 @@
 //! their writes still address the legacy slot, not any of these streams.
 use super::decide::{Code, Outcome};
 use super::deferred::{parse_due, HOLD_MS};
-use super::goal::{check_goal_line, next_personal_goal, Goal, GoalLine};
+use super::goal::{Goal, GoalLine, check_goal_line, goal_key, next_personal_goal};
 use super::model::{Channel, Entry};
 use super::parse::render_entry;
 use super::session::canonical;
@@ -37,14 +37,15 @@ pub fn key(id: &str) -> String {
 
 pub fn legacy(current: Option<&Goal>, line: GoalLine) -> Option<Goal> {
     let mut goal = next_personal_goal(current, line)?;
-    goal.id = Some(format!("{LEGACY}{}", super::goal::goal_key(&goal.from, goal.thread.as_deref())));
+    goal.id = Some(format!("{LEGACY}{}", goal_key(&goal.from, goal.thread.as_deref())));
     Some(goal)
 }
 
 /// A line written by hand names only its member. Without a slot of its own it
 /// means that member's one open goal; between several nothing is guessed.
 pub fn by_hand(goals: &BTreeMap<String, Goal>, line: GoalLine) -> Option<(String, Goal)> {
-    if !goals.contains_key(&line.from) && line.text.is_none() {
+    let slot = goal_key(&line.from, line.thread.as_deref());
+    if line.thread.is_none() && !goals.contains_key(&slot) && line.text.is_none() {
         let mut open = goals
             .iter()
             .filter(|(_, goal)| goal.from == line.from && goal.state.open());
@@ -56,8 +57,7 @@ pub fn by_hand(goals: &BTreeMap<String, Goal>, line: GoalLine) -> Option<(String
         }
         return None;
     }
-    let from = line.from.clone();
-    legacy(goals.get(&from), line).map(|goal| (from, goal))
+    legacy(goals.get(&slot), line).map(|goal| (slot, goal))
 }
 
 pub fn next(current: Option<&Goal>, mut line: PersonalLine) -> Option<Goal> {
@@ -205,6 +205,7 @@ pub fn decide(
         .and_then(|goal| goal.id.clone())
         .unwrap_or_else(allocated);
     let (goal, entry) = if id.starts_with(LEGACY) {
+        line.thread = known.and_then(|goal| goal.thread.clone());
         (legacy(known, line.clone()), Entry::Goal(line))
     } else {
         let event = PersonalLine {

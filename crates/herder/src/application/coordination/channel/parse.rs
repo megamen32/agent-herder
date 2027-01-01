@@ -1,5 +1,5 @@
 use super::address::{fold_address, fold_post, fold_read, fold_wake, valid_line};
-use super::goal::{Goal, GoalState, check_goal_line, goal_key};
+use super::goal::{Goal, GoalState, check_goal_line};
 use super::personal;
 use super::task::{check_areas, check_task_line, next_task, task_key};
 use super::session::split;
@@ -67,6 +67,7 @@ pub fn parse_line(line: &str) -> Parsed {
             !answer.from.trim().is_empty() && answer.text.len() <= MAX_TEXT_BYTES
         }
         Entry::Goal(goal) => check_goal_line(goal).is_ok(),
+        Entry::PersonalGoal(line) => personal::valid(line),
         Entry::Task(task) => check_task_line(task).is_ok(),
         Entry::Address(line) => valid_line(line),
         Entry::Share { .. } => true,

@@ -171,7 +171,7 @@ mod quality_tests {
     fn attempts_are_counted_by_effort_and_cut_attempts_are_ignored() {
         let row = |effort: Option<&str>, outcome| Row {
             model: "p/m".into(), effort: effort.map(str::to_owned), size: Size::M,
-            outcome, minutes: None, sessions: vec![],
+            outcome, minutes: None, sessions: vec![], started_ms: 0, has_all_sessions: false,
         };
         let rows = bench_rows(vec![
             row(None, Outcome::First), row(Some("high"), Outcome::Repaired),
