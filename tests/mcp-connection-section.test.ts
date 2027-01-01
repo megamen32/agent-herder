@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { classifySavedConnectionRead, readSavedConnection, revokeEffectText } from "../src/web-ui/settings/connections-section.js";
-import { connectionRead } from "../src/web-ui/settings/mcp-connection-section.js";
+import { connectionRead, McpPublicationStatus } from "../src/web-ui/settings/mcp-connection-section.js";
 
 // edge.json is what herder-http answers on /api/mcp-connection (pinned by the Rust
 // test operator::connection_settings::tests::edge_fixture_matches_the_route).
@@ -36,9 +38,21 @@ describe("the MCP connection section", () => {
       kind: "public", address,
     });
   });
+  it("can refresh a TLS receipt without claiming that the address is live", () => {
+    const render = (stale: boolean, busy = false) => renderToStaticMarkup(createElement(McpPublicationStatus, {
+      publication: "registered", stale, busy, onRefresh: vi.fn(),
+    }));
+    expect(render(false)).toContain("Обновить статус публикации");
+    expect(render(false)).toContain("Это не проверка доступности сейчас");
+    expect(render(true)).toContain("Состояние публикации не обновилось");
+    expect(render(true)).not.toContain("BezHook подтвердил");
+    expect(render(true, true)).toContain('disabled=""');
+  });
   it("keeps a connection and names known and unknown errors", () => {
     const connection = { url: "https://x/mcp", tokens: [] };
     expect(connectionRead(true, connection)).toEqual({ kind: "connection", connection });
+    expect(connectionRead(true, {})).toMatchObject({ kind: "error" });
+    expect(connectionRead(true, { url: connection.url })).toMatchObject({ kind: "error" });
     expect(connectionRead(false, { error: "token_not_found" })).toEqual({ kind: "error", message: "Токен не найден. Обновите список." });
     expect(connectionRead(false, {})).toEqual({ kind: "error", message: "Не удалось выполнить запрос к BezHarness. Повторите чтение позже." });
   });

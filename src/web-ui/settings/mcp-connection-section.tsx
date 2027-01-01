@@ -12,11 +12,12 @@ const providerInfo = {
 } as const;
 const publicationInfo = {
   starting: "BezHook проверяет сквозной TLS для этого адреса.",
-  registered: "BezHook подтвердил сквозной TLS при регистрации. Проверьте вход и запуск хода в своём MCP-клиенте.",
+  registered: "BezHook подтвердил сквозной TLS при регистрации. Это не проверка доступности сейчас; проверьте вход и запуск хода в своём MCP-клиенте.",
   retrying: "BezHook сейчас не подтвердил публикацию. Пастух повторит попытку с тем же адресом; кабинет остаётся доступен.",
   "config-error": "BezHook не запущен. Проверьте файл настройки публикации и журнал пастуха.",
 } as const;
 type PublicAddress = { url: string; provider: keyof typeof providerInfo; publication?: keyof typeof publicationInfo };
+type Publication = NonNullable<PublicAddress["publication"]>;
 const errorText = (code: unknown) => ({
   owner_required: "Для управления токенами войдите как владелец BezHarness.",
   managed_mcp_url_unavailable: "Публичный адрес MCP этого узла не настроен.",
@@ -53,11 +54,29 @@ export function connectionRead(ok: boolean, body: unknown): ConnectionRead {
       }
       return { kind: "error", message: errorText("managed_mcp_url_unavailable") };
     }
-    return { kind: "connection", connection: body as Connection };
+    const connection = body as Connection | null;
+    if (typeof connection?.url === "string" && Array.isArray(connection.tokens)) {
+      return { kind: "connection", connection };
+    }
+    return { kind: "error", message: "Ответ о подключении MCP неполный. Повторите чтение позже." };
   }
   const code = (body as { error?: unknown } | null)?.error;
   if (code === "mcp_oauth_managed_at_edge") return { kind: "edge" };
   return { kind: "error", message: errorText(code) };
+}
+
+export function McpPublicationStatus({ publication, stale, busy, onRefresh }: {
+  publication: Publication;
+  stale: boolean;
+  busy: boolean;
+  onRefresh: () => void;
+}): React.ReactElement {
+  return <div>
+    <p role="status">{stale
+      ? "Состояние публикации не обновилось. Ниже указан настроенный адрес, а не подтверждение его работы."
+      : publicationInfo[publication]}</p>
+    <button className="herder-settings-button" type="button" disabled={busy} onClick={onRefresh}>Обновить статус публикации</button>
+  </div>;
 }
 
 export function McpConnectionSection(): React.ReactElement {
@@ -71,18 +90,20 @@ export function McpConnectionSection(): React.ReactElement {
   const [unknownIssue, setUnknownIssue] = React.useState(false);
   const [edge, setEdge] = React.useState(false);
   const [publicAddress, setPublicAddress] = React.useState<PublicAddress>();
+  const [publicationStale, setPublicationStale] = React.useState(false);
   const [meshUrl, setMeshUrl] = React.useState<string>();
   const [transport, setTransport] = React.useState<"https" | "mesh">("https");
   const pending = React.useRef(false);
 
   const read = React.useCallback(async (signal?: AbortSignal) => {
-    const response = await fetch(endpoint, { signal, cache: "no-store" }).catch(() => { throw new Error("Не удалось связаться с BezHarness. Повторите чтение позже."); });
+    const response = await fetch(endpoint, { signal, cache: "no-store", redirect: "error" }).catch(() => { throw new Error("Не удалось связаться с BezHarness. Повторите чтение позже."); });
     const body = await response.json().catch(() => { throw new Error("Не удалось прочитать подключение MCP. Проверьте вход в кабинет и повторите чтение."); });
     const outcome = connectionRead(response.ok, body);
     if (outcome.kind === "error") throw new Error(outcome.message);
     setEdge(outcome.kind === "edge");
     setConnection(outcome.kind === "connection" ? outcome.connection : undefined);
     setPublicAddress(outcome.kind === "public" ? outcome.address : undefined);
+    setPublicationStale(false);
     setMeshUrl(outcome.kind === "mesh" || outcome.kind === "public" ? outcome.meshUrl : undefined);
   }, []);
   React.useEffect(() => {
@@ -91,6 +112,15 @@ export function McpConnectionSection(): React.ReactElement {
     return () => controller.abort();
   }, [read]);
 
+  const refresh = async (target: "publication" | "tokens") => {
+    if (pending.current) return;
+    pending.current = true; setBusy(true); setError("");
+    try { await read(); }
+    catch (reason) {
+      if (target === "publication") setPublicationStale(true);
+      setError((reason as Error).message);
+    } finally { pending.current = false; setBusy(false); }
+  };
   const copy = async (value: string, label: string) => {
     try { await navigator.clipboard.writeText(value); setError(""); setNotice(label); }
     catch { setError("Браузер не разрешил копирование. Выделите поле вручную и скопируйте его."); }
@@ -157,7 +187,7 @@ export function McpConnectionSection(): React.ReactElement {
     {!showingMesh && publicAddress && <>
       <p>{providerInfo[publicAddress.provider]}</p>
       {publicAddress.publication
-        ? <p role="status">{publicationInfo[publicAddress.publication]}</p>
+        ? <McpPublicationStatus publication={publicAddress.publication} stale={publicationStale} busy={busy} onRefresh={() => void refresh("publication")} />
         : <p>Адрес задан при запуске. Чтобы проверить, что он доступен извне, подключите его в MCP-клиенте.</p>}
     </>}
     {!showingMesh && meshUrl && legacyHttps && !publicAddress && <p>Это адрес кабинета. Доступность MCP по этому адресу зависит от настроек его прокси.</p>}
@@ -191,12 +221,7 @@ export function McpConnectionSection(): React.ReactElement {
     </>}
     {notice && <p role="status">{notice}</p>}
     {error && <p className="autopilot-error" role="alert">{error}</p>}
-    {!usesOAuth && !showingMesh && <div className="herder-settings-actions"><button type="button" className="herder-settings-button" disabled={busy} onClick={async () => {
-      if (pending.current) return;
-      pending.current = true; setBusy(true); setError("");
-      try { await read(); } catch (reason) { setError((reason as Error).message); }
-      finally { pending.current = false; setBusy(false); }
-    }}>Обновить список токенов</button>
+    {!usesOAuth && !showingMesh && <div className="herder-settings-actions"><button type="button" className="herder-settings-button" disabled={busy} onClick={() => void refresh("tokens")}>Обновить список токенов</button>
       {unknownIssue && <button type="button" className="quiet-button" onClick={() => { setUnknownIssue(false); setNotice("Для нового подключения будет создан другой токен. Неиспользуемый токен из предыдущей попытки можно отозвать в списке."); }}>Создать другой токен</button>}
     </div>}
   </section>;
