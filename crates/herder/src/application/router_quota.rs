@@ -1,5 +1,6 @@
 //! Router-local read-only telemetry. A cache entry does not prove membership of a model route.
 use super::interface_quota::{BackendQuota, Mode};
+use super::read_cache::{self, Memo, sqlite_files};
 use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
@@ -9,7 +10,8 @@ use std::{
     env,
     io::Read,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 pub struct Pool {
@@ -148,7 +150,25 @@ fn ocx(cache: &Path, now: i64) -> Result<Pool, &'static str> {
         membership: "unreported",
     })
 }
-fn omni(db: &Connection, model: &str, now: i64) -> Result<Pool, &'static str> {
+#[derive(Clone, PartialEq)]
+struct OmniSnapshot {
+    remaining: Option<f64>,
+    reset: Option<String>,
+    stamp: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct OmniRaw {
+    mode: Mode,
+    rows: Vec<(String, Vec<OmniSnapshot>)>,
+}
+
+fn omni_memo() -> &'static Memo<OmniRaw> {
+    static MEMO: OnceLock<Memo<OmniRaw>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("omniroute router quota"))
+}
+
+fn omni_raw(db: &Connection, model: &str) -> Result<OmniRaw, &'static str> {
     // Only an exact named combo with explicit connection IDs establishes membership.
     let combo:Option<(Option<String>,String)>=db.query_row("SELECT json_extract(data,'$.strategy'), json_extract(data,'$.models') FROM combos WHERE name=?1",[model],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|"router_schema_unavailable")?;
     let (strategy, models) = combo.ok_or("model_pool_membership_unreported")?;
@@ -191,27 +211,40 @@ fn omni(db: &Connection, model: &str, now: i64) -> Result<Pool, &'static str> {
         return Err("model_pool_membership_unreported");
     }
     let mut stmt=db.prepare("SELECT remaining_percentage,next_reset_at,created_at FROM quota_snapshots WHERE connection_id=?1 AND id IN (SELECT max(id) FROM quota_snapshots WHERE connection_id=?1 GROUP BY window_key) LIMIT 32").map_err(|_|"router_schema_unavailable")?;
-    let mut accounts = Vec::new();
+    let mut rows = Vec::new();
     for id in ids {
-        let mut row = BackendQuota::unknown("omniroute", "window_unavailable");
-        row.backend_id = backend_id("omni", &id);
         let records = stmt
-            .query_map([id], |r| {
-                Ok((
-                    r.get::<_, Option<f64>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+            .query_map([&id], |r| {
+                Ok(OmniSnapshot {
+                    remaining: r.get(0)?,
+                    reset: r.get(1)?,
+                    stamp: r.get(2)?,
+                })
             })
             .map_err(|_| "router_cache_unavailable")?;
+        let mut items = Vec::new();
         for record in records {
-            let (Some(left), reset, stamp) = record.map_err(|_| "invalid_router_cache")? else {
+            items.push(record.map_err(|_| "invalid_router_cache")?);
+        }
+        rows.push((id, items));
+    }
+    Ok(OmniRaw { mode, rows })
+}
+
+fn omni_pool(raw: &OmniRaw, now: i64) -> Pool {
+    let mut accounts = Vec::new();
+    for (id, records) in &raw.rows {
+        let mut row = BackendQuota::unknown("omniroute", "window_unavailable");
+        row.backend_id = backend_id("omni", id);
+        for record in records {
+            let Some(left) = record.remaining else {
                 continue;
             };
-            let fresh = DateTime::parse_from_rfc3339(&stamp)
+            let fresh = DateTime::parse_from_rfc3339(&record.stamp)
                 .ok()
                 .is_some_and(|t| (0..=300_000).contains(&now.saturating_sub(t.timestamp_millis())));
-            let reset = reset
+            let reset = record
+                .reset
                 .as_deref()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|t| t.timestamp());
@@ -226,10 +259,16 @@ fn omni(db: &Connection, model: &str, now: i64) -> Result<Pool, &'static str> {
                 row.error_class = Some("call_count_unreported".into());
             }
         }
-        accounts.push(row)
+        accounts.push(row);
     }
-    Ok(Pool::known(mode, accounts))
+    Pool::known(raw.mode, accounts)
 }
+
+#[cfg(test)]
+fn omni(db: &Connection, model: &str, now: i64) -> Result<Pool, &'static str> {
+    Ok(omni_pool(&omni_raw(db, model)?, now))
+}
+
 pub async fn router_backends(router: &'static str, model: String) -> Pool {
     tokio::task::spawn_blocking(move || {
         let now = std::time::SystemTime::now()
@@ -243,15 +282,23 @@ pub async fn router_backends(router: &'static str, model: String) -> Pool {
                 now,
             ),
             "omniroute" => {
-                let db = Connection::open_with_flags(
-                    path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")
-                        .ok_or("router_cache_unavailable")?,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .map_err(|_| "router_cache_unavailable")?;
-                db.busy_timeout(Duration::from_millis(150))
-                    .map_err(|_| "router_cache_unavailable")?;
-                omni(&db, &model, now)
+                let file = path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")
+                    .ok_or("router_cache_unavailable")?;
+                let key = format!("omni:{model}");
+                let raw = omni_memo().get(
+                    &key,
+                    &sqlite_files(&file),
+                    read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400),
+                    Instant::now(),
+                    || {
+                        let db = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                            .map_err(|_| "router_cache_unavailable")?;
+                        db.busy_timeout(Duration::from_millis(150))
+                            .map_err(|_| "router_cache_unavailable")?;
+                        omni_raw(&db, &model)
+                    },
+                );
+                raw.map(|raw| omni_pool(&raw, now))
             }
             _ => Err("unrecognized_provider"),
         })();

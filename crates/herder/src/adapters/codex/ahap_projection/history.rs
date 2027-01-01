@@ -52,6 +52,7 @@ pub(super) struct Log {
 pub(super) fn project(data: &str) -> Result<Log, Fault> {
     let mut log = Log::default();
     let mut turn = Value::Null;
+    let mut turn_cwd = Value::Null;
     let mut positions = HashMap::<String, usize>::new();
     for (n, line) in data.lines().enumerate() {
         if line.is_empty() {
@@ -62,11 +63,13 @@ pub(super) fn project(data: &str) -> Result<Log, Fault> {
         let item = match (row["type"].as_str(), p["type"].as_str()) {
             (Some("turn_context"), _) | (Some("event_msg"), Some("task_started")) => {
                 turn = p["turn_id"].clone();
+                turn_cwd = p["cwd"].clone();
                 log.stop = Value::Null;
                 continue;
             }
             (Some("event_msg"), Some("turn_aborted" | "task_complete" | "turn_complete")) => {
                 turn = Value::Null;
+                turn_cwd = Value::Null;
                 log.stop = if p["type"] == "turn_aborted" && p["turn_id"].is_string() {
                     json!({"id":p["turn_id"],"turnId":p["turn_id"],"reason":p["reason"]})
                 } else {
@@ -133,7 +136,15 @@ pub(super) fn project(data: &str) -> Result<Log, Fault> {
                         item.get("input").unwrap_or(&item["arguments"]).clone(),
                     ),
                 };
-                parts.push(json!({"type":"tool_call","name":name,"input":input}));
+                let mut call = json!({"type":"tool_call","name":name,"input":input});
+                if let Some(cwd) = turn_cwd.as_str() {
+                    call["cwd"] = json!(cwd);
+                }
+                if let Some(call_id) = item["call_id"].as_str() {
+                    call["call_id"] = json!(call_id);
+                }
+                parts.push(call);
+
                 if let Some(out) = item["aggregated_output"].as_str() {
                     parts.push(json!({"type":"tool_result","name":name,"output":out,"error":item["exit_code"]!=0}));
                 }
@@ -143,7 +154,14 @@ pub(super) fn project(data: &str) -> Result<Log, Fault> {
                     let old = &mut log.messages[i]["parts"];
                     let name = old[0]["name"].clone();
                     if old[1].is_null() {
-                        old.as_array_mut().ok_or(BAD)?.push(json!({"type":"tool_result","name":name,"output":item["output"].as_str().unwrap_or_default()}));
+                        let mut result = json!({"type":"tool_result","name":name,"output":item["output"].as_str().unwrap_or_default()});
+                        if let Some(call_id) = item["call_id"].as_str() {
+                            result["call_id"] = json!(call_id);
+                        }
+                        if let Some(at) = row["timestamp"].as_str() {
+                            result["timestamp"] = json!(at);
+                        }
+                        old.as_array_mut().ok_or(BAD)?.push(result);
                     }
                 }
                 continue;

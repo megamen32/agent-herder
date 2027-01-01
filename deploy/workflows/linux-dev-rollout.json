@@ -1,0 +1,12 @@
+{
+  "name": "linux-dev-rollout",
+  "instance_ref": "opencode-noticeplace-local",
+  "expected_revision": 0,
+  "keep_days": 0,
+  "triggers": [
+    {
+      "cron": "* * * * *"
+    }
+  ],
+  "source": "export default async function main() {\n  const result = await exec({\n    argv: [\"/bin/bash\", \"-c\", 'export HOME=~; rollout=\"$HOME/.local/bin/herder-rollout\"; if \"$rollout\" --help | grep -q \"^herder-rollout auto \"; then exec \"$rollout\" auto; fi'],\n    timeoutMs: 120000\n  });\n  if (result.exitCode !== 0) throw new Error(result.stdout + result.stderr);\n  return result.stdout.trim() || \"waiting for herder-rollout with auto support\";\n}\n"
+}

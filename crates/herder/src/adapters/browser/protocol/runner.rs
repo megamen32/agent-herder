@@ -152,10 +152,10 @@ impl Runner {
             return Err(RpcError::Protocol);
         }
         if method == "getMessageAdmission" {
-            return super::admission::lookup(config, params);
+            return super::admission::lookup(config, params).await;
         }
         // A send of an input the journal holds is answered before any tab: it is never clicked twice.
-        if method == "sendMessage" && let Some(answer) = super::admission::journaled(config, params) {
+        if method == "sendMessage" && let Some(answer) = super::admission::journaled(config, params).await {
             return Ok(answer);
         }
         if method == "getSession" && params.pointer("/options/attachmentDeliveryOnly") == Some(&Value::Bool(true)) {
@@ -184,6 +184,9 @@ impl Runner {
                 && row["meta"]["wait"].is_object() { return Ok(row); }
         }
         if let Some(wait) = config.session_wait("") && wait["readsPaused"] == true {
+            if method == "getRawTranscript" {
+                return Err(RpcError::Unavailable);
+            }
             if method == "listSessions" {
                 return super::serve::busy_read(config, method, params).unwrap_or(Err(RpcError::Unavailable));
             }
@@ -191,6 +194,9 @@ impl Runner {
                 Sessions::cached_route(config, session_id(params)?)?;
                 return Ok(json!({"messages":[],"index_observations":[],"wait":wait}));
             }
+        }
+        if method == "getRawTranscript" {
+            super::super::sessions::dot_room_id(config.provider, session_id(params)?)?;
         }
         if keeps_own_anchor(config.provider, config.bezbrowser.is_some())
             || (method == "getSessionMessages" && self.sessions.as_ref().is_some_and(Sessions::text_runs_wait)) {
@@ -227,6 +233,10 @@ impl Runner {
                 return Ok(Sessions::inventory(config).await);
             }
             let limit = limit(options.and_then(|v| v.get("limit")), 100, super::methods::LISTED)?;
+            if config.provider == Provider::ChatGpt && config.bezbrowser.is_some() {
+                // Pick up sidebar titles already observed by the browser; this makes no site request.
+                super::super::seen_chats::refresh(config).await;
+            }
             if self.sessions.is_none() {
                 match Sessions::open_read_only(config).await {
                     Ok(sessions) => self.sessions = Some(sessions),
@@ -296,6 +306,7 @@ impl Runner {
                 Err(RpcError::Missing) => Ok(Value::Null),
                 result => result,
             },
+            "getRawTranscript" => sessions.export_dot(config, session_id(params)?).await,
             "getSessionMessages" => {
                 let include_observation = match params.get("includeIndexObservation") {
                     None => false,
@@ -381,7 +392,7 @@ impl Runner {
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
                 let journal = super::admission::Journal::start(config, id, key, text, &files);
                 let admission = match sessions
-                    .send(
+                    .send_armed(
                         config,
                         id,
                         key,
@@ -389,6 +400,7 @@ impl Runner {
                         &files,
                         recovery.as_ref(),
                         model::send_model(&params["options"])?,
+                        Some(&journal),
                     )
                     .await
                 {

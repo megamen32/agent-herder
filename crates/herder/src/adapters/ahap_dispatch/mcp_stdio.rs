@@ -1,6 +1,6 @@
 //! MCP 2026-07-28 stdio binding for a single adapter profile.
 use super::{
-    connection::{Connection, Delivery, Input, Observation, Step},
+    connection::{Connection, Input, Observation, Step},
     *,
 };
 use crate::adapters::ahap_contract::mcp as binding;
