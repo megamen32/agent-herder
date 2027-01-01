@@ -445,7 +445,7 @@ pub(super) struct GoalList {
     answer: Option<serde_json::Value>,
     /// Hand-out model results by item size (costs page).
     results: Option<bool>,
-    /// Newest unanswered mailbox questions: first line only.
+    /// Newest unanswered mailbox questions: first line only; waitQuestionsComplete is false if bounded output omits rows or recipients.
     wait_questions: Option<bool>,
     /// Bounded resource queue graph via authorized status read.
     wait_resources: Option<bool>,

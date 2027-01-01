@@ -95,5 +95,13 @@ mod tests {
         assert_eq!(rows[0]["seq"],200);
         assert_eq!(rows.last().unwrap()["seq"],1);
         assert!(newest(&mut rows));
+        let mut rows = vec![
+            json!({"topic":"t","seq":10,"at":null}),
+            json!({"topic":"z","seq":1,"at":"2026-01-02T00:00:00Z"}),
+            json!({"topic":"a","seq":2,"at":"2026-01-02T00:00:00Z"}),
+            json!({"topic":"a","seq":3,"at":"2026-01-01T00:00:00Z"}),
+        ];
+        assert!(newest(&mut rows));
+        assert_eq!(rows.iter().map(|row|row["seq"].as_u64().unwrap()).collect::<Vec<_>>(),vec![2,1,3,10]);
     }
 }

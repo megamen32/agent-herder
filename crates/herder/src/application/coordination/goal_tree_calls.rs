@@ -222,6 +222,7 @@ fn goal_list_opt_in_questions_shows_only_current_unanswered_first_lines() {
     let read = |input| call(&store,"goal_list",input,&context).unwrap();
     let plain = read(json!({"brief":false}));
     assert!(plain.get("waitQuestions").is_none());
+    assert!(plain.get("waitQuestionsComplete").is_none());
     let page = read(json!({"brief":false,"waitQuestions":true}));
     assert_eq!(page["waitQuestions"], json!([{"topic":"t","seq":1,"from":"alice","to":["bob"],"at":"2026-01-02T00:00:00Z","question":"Can you check?"}]));
     assert!(!page["waitQuestions"].to_string().contains("private continuation"));
