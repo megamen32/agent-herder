@@ -165,6 +165,29 @@ fn of_several_recipients_the_allowed_ones_get_it_and_the_answer_names_the_others
     assert_eq!(posts(&mail.store, "worker").len(), 1);
 }
 
+/// The common topic must not show a partially delivered letter to a held
+/// reader, even when they request full history rather than their own mail.
+#[test]
+fn the_common_topic_does_not_show_a_partial_letter_to_the_held_reader() {
+    let mail = mail(settings());
+    for me in ["astra-pro100", "astra-maha"] {
+        direct(&mail.store, "mailbox_join", json!({"topic": "agents", "me": me}));
+    }
+    let mut both = letter("astra-pro100");
+    both["topic"] = json!("agents");
+    both["to"] = json!(["astra-pro100", "astra-maha"]);
+    let answer = call(&mail.store, "mailbox_post", both);
+    assert_eq!(answer["post"]["to"], json!(["astra-pro100"]), "{answer}");
+
+    for (me, expected) in [(Some("astra-pro100"), true), (Some("worker"), true), (Some("astra-maha"), false), (None, false)] {
+        let view = call(&mail.store, "mailbox_read", json!({
+            "topic": "agents", "me": me, "cursor": 0, "all": true
+        }));
+        let posts = view["posts"].as_array().expect("a mailbox view");
+        assert_eq!(posts.iter().any(|post| post["text"] == "the list is ready"), expected, "{me:?}: {view}");
+    }
+}
+
 /// A recipient without a current member record needs consent, too.
 #[test]
 fn a_recipient_who_has_not_joined_is_unknown() {

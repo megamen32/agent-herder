@@ -261,6 +261,8 @@ struct Named {
     /// The broadcast warning is summarized by topic, but the journal needs
     /// one repairable identity for each reader with missing facts.
     unknown_readers: Vec<(Facts, Vec<&'static str>)>,
+    /// A screened broadcast reaches the readers it was judged against.
+    readers: Vec<String>,
 }
 
 /// Whom a call reaches, with the name it used and what the sender's projects
@@ -311,6 +313,7 @@ fn named(
     if !addressed {
         let readers = channel.members.values().filter(|member| member.from != me)
             .map(|member| known(models, &channel, &member.from)).collect::<Vec<_>>();
+        named.readers = readers.iter().map(|reader| reader.member.clone()).collect();
         if let Some((facts, verdict)) = audience(&topic, projects, &readers) {
             named.recipients.push((None, facts, verdict));
             named.unknown_readers = readers.into_iter().filter_map(|reader| match judge(projects, &reader) {
@@ -327,6 +330,8 @@ fn named(
 pub struct Border {
     held: Vec<(Facts, Verdict)>,
     none: bool,
+    audience: Option<Vec<String>>,
+    unknown_sender: bool,
     /// Herder's letters are written by the call itself, so nothing else of it changed either.
     item: bool,
 }
@@ -359,10 +364,16 @@ impl Border {
         self.none
     }
 
+    pub fn audience(&self) -> Option<&[String]> {
+        self.audience.as_deref()
+    }
+
     /// Annotate a successful receipt with holds or an unresolved sender-project warning.
     pub fn merge(&self, result: &mut Value) {
         if self.held.is_empty() {
-            result["warning"] = json!(UNKNOWN_SENDER_PROJECT);
+            if self.unknown_sender {
+                result["warning"] = json!(UNKNOWN_SENDER_PROJECT);
+            }
             return;
         }
         result["code"] = json!(CODE);
@@ -425,9 +436,9 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
     if name == "mailbox_post" {
         mailbox_address::settle_topic(store, name, args)?;
     }
-    let mut border = Border { item: name == "goal_set", ..Border::default() };
+    let mut border = Border { item: name == "goal_set", unknown_sender, ..Border::default() };
     let (mut kept, mut allowed) = (Vec::new(), 0);
-    let Named { recipients, unknown_readers } = named(store, &models, &projects, name, args, ctx)?;
+    let Named { recipients, unknown_readers, readers } = named(store, &models, &projects, name, args, ctx)?;
     // No outgoing mail from this goal change.
     if border.item && recipients.is_empty() {
         return Ok(None);
@@ -439,6 +450,9 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
             "at": super::timestamp(now_ms), "atMs": now_ms, "me": me, "tool": name,
             "topic": args["topic"], "missing": ["sender project"], "reason": UNKNOWN_SENDER_PROJECT,
         }));
+    }
+    if name == "mailbox_post" && !projects.is_empty() {
+        border.audience = Some(approved_audience(&recipients, readers, said.is_some()));
     }
     // If any plausible project would hold a recipient, still ask for consent,
     // but report only the missing sender context, not a candidate's ban.
@@ -452,7 +466,7 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
         }
     }
     if border.held.is_empty() {
-        return Ok(unknown_sender.then_some(border));
+        return Ok((unknown_sender || border.audience.is_some()).then_some(border));
     }
     // What herder could not tell is written down, sent or not: it is repaired whatever the owner said.
     let (now_ms, names) = (super::now_ms(), projects.iter().map(|(topic, _)| *topic).collect::<Vec<_>>());
@@ -488,7 +502,22 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
         args["note"] = json!(quote(args["note"].as_str().unwrap_or_default()));
     }
     border.held.clear();
-    Ok(unknown_sender.then_some(border))
+    Ok((unknown_sender || border.audience.is_some()).then_some(border))
+}
+
+/// Explicit addresses use the resolved member, not the role that may later
+/// change hands. For a broadcast the audience is the roster just screened.
+fn approved_audience(
+    recipients: &[(Option<String>, Facts, Verdict)],
+    mut readers: Vec<String>,
+    consent: bool,
+) -> Vec<String> {
+    readers.extend(recipients.iter().filter(|(to, _, verdict)| {
+        to.is_some() && (consent || *verdict == Verdict::Allowed)
+    }).map(|(_, facts, _)| facts.member.clone()));
+    readers.sort();
+    readers.dedup();
+    readers
 }
 
 #[cfg(test)]

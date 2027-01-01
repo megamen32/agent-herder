@@ -64,6 +64,9 @@ pub struct Wake {
 /// anyone. A letter to everyone wakes nobody: a busy topic must not start a
 /// turn in every session that joined it.
 pub fn calls_for(channel: &Channel, post: &Post, me: &str) -> bool {
+    if !super::visible_to(post, Some(me)) {
+        return false;
+    }
     if !post.to.is_empty() {
         return post
             .to

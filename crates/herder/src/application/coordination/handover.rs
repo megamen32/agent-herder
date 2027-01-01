@@ -100,6 +100,11 @@ pub fn hand_over(channel: &Channel, wake: &Wake, ctx: &Context) -> (Vec<String>,
     let mut fresh_posts = Vec::new();
     let mut all = true;
     for post in pending {
+        // A lead was not screened by the sender. Keep the letter for its reader.
+        if post.audience.is_some() {
+            all = false;
+            continue;
+        }
         if !old(post, ctx.now_ms) {
             fresh_posts.push(post);
             continue;
@@ -222,6 +227,15 @@ mod tests {
 
     /// Live 28.12, bezhands letter 615: the coordinator answered a session that
     /// had closed its item, and the copy went to the coordinator itself.
+    #[test]
+    fn a_lead_does_not_get_a_copy_of_screened_mail() {
+        let post = json!({"from":"writer","text":"screened","to":["old"],"tag":"important","audience":["old"]});
+        let channel = fold(&[boss_leads(), post].iter().map(Value::to_string).collect::<Vec<_>>().join("\n"));
+        let (copies, all) = handed_over(&channel, None);
+        assert!(copies.is_empty());
+        assert!(!all);
+    }
+
     #[test]
     fn a_lead_does_not_get_its_own_letter() {
         let far = json!({"type":"join","from":"far","session":"session:far"});
