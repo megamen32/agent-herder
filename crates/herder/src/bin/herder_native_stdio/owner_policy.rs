@@ -417,6 +417,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_listing_store_is_a_refusal_with_safe_diagnostic_not_an_empty_list() {
+        let db = Connection::open_in_memory().unwrap();
+        let (_, instance, _) = setup();
+        let policy = policy(&instance, "opencode");
+        let identity = owner();
+        let code = policy.list_grants(&db, &identity, &instance).err()
+            .expect("missing policy tables cannot grant reads");
+        let reply = super::super::owner_reads::error(code);
+        assert_eq!(reply.is_error, Some(true));
+        let value = reply.structured_content.unwrap();
+        assert_eq!(value["code"], serde_json::json!("policy_unavailable"));
+        assert_eq!(value["effect"], serde_json::json!("none"));
+        assert_eq!(value["error"], serde_json::json!("sqlite_query_or_schema"));
+        assert!(value.get("sessions").is_none());
+        assert!(value.get("hits").is_none());
+
+        // An unrelated owner remains a request refusal, not a storage fault.
+        let mut foreign = instance.clone();
+        foreign.instance_id = "foreign-fixture".into();
+        let denied = policy.list_grants(&db, &identity, &foreign).err().unwrap();
+        let value = super::super::owner_reads::error(denied).structured_content.unwrap();
+        assert_eq!(value["code"], serde_json::json!("unauthorized"));
+        assert!(value.get("error").is_none());
+    }
+
     pub(super) fn policy(instance: &InstanceRef, harness: &str) -> OwnerPolicy {
         OwnerPolicy {
             principal: herder::auth::identity::PrincipalId("owner".into()),
