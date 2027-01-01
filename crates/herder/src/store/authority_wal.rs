@@ -74,3 +74,7 @@ fn checkpoint(path: &std::path::Path) -> Result<()> {
 fn the_bundled_sqlite_has_the_wal_reset_fix() {
     assert!(rusqlite::version_number() >= 3_051_003, "{}", rusqlite::version());
 }
+
+#[cfg(all(test, unix))]
+#[path = "authority_wal_tests.rs"]
+mod tests;
