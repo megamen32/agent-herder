@@ -31,7 +31,10 @@ pub(super) struct GoalSet {
     title: Option<String>,
     /// Assign to this member; empty unassigns.
     assignee: Option<String>,
-    /// Wait for owner; prefer question. Without it only the coordinator hears.
+    /// The owner's word, in quotes, that lets a held assignee through.
+    owner_said: Option<String>,
+    /// Shared item: it waits for the owner. Pass question instead, it says for
+    /// what; without one only the project's coordinator hears of it.
     needs_owner: Option<bool>,
     /// Ask and wait for owner only if rules, the coordinator and you cannot settle it.
     question: Option<OwnerQuestion>,

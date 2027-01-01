@@ -141,6 +141,10 @@ impl WorkflowApplication {
                 let Some(arguments) = call.args["args"].as_object() else {
                     return Err("herder args must be an object".to_owned());
                 };
+                // The owner's words that let a letter through a mail border are not a script's to give.
+                if matches!(tool, "mailbox_post" | "goal_set") && arguments.contains_key("ownerSaid") {
+                    return Err(format!("herder() refused {tool}: the owner's words are not a script's to give"));
+                }
                 let mut input = Value::Object(arguments.clone());
                 #[cfg(unix)]
                 if memory_tidy::handles(tool) {
