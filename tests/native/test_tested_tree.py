@@ -60,7 +60,7 @@ def test_the_fast_tier_runs_on_a_batch_too():
 def test_the_fast_tier_plans_against_main_without_a_pr_base():
     # After an integration push there is no github.base_ref.
     planner = job(FLOW, "rust-fast").split("- name: Affected crates\n", 1)[1].split("\n      - ", 1)[0]
-    assert "BASE_REF: origin/${{ github.base_ref || 'main' }}" in planner
+    assert "format('origin/{0}', github.base_ref || 'main')" in planner
     assert 'scripts/affected-crates.py "$BASE_REF"' in planner
     # Explicit bash uses pipefail: a failed planner must not look like an empty plan.
     assert "shell: bash" in planner
