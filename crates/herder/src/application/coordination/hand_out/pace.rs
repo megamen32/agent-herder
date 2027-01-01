@@ -227,14 +227,20 @@ mod tests {
             let pace = Pace::with_targets(&settings, &limits, time, &targets);
             assert_eq!(pace.begins(model, keys.iter()), wanted, "{left} {time}");
         }
-        let limits = json!({model: {"weekLeft":60,"weekSize":1,"weekReset":8*now,
+        // Both accounts are behind their own ordinary marks. Only maha is
+        // below its date target (57.5% left), so only its route should wait.
+        let limits = json!({model: {"weekLeft":60,"weekSize":1,"weekReset":5*now,
             "accounts":{
-                "maha-alias":{"quotaTargetId":"maha","weekLeft":34,"weekReset":4*now},
-                "pro100":{"weekLeft":60,"weekReset":8*now}
+                "maha-alias":{"quotaTargetId":"maha","weekLeft":57,"weekReset":4*now},
+                "pro100":{"weekLeft":60,"weekReset":5*now}
             }}});
+        let other_keys = ["pro100".into()];
+        let ordinary = Pace::new(&settings, &limits, now);
+        assert!(ordinary.begins(model, keys.iter()));
+        assert!(ordinary.begins(model, other_keys.iter()));
         let pace = Pace::with_targets(&settings, &limits, now, &targets);
         assert!(!pace.begins(model, keys.iter()));
-        assert!(pace.begins(model, ["pro100".into()].iter()));
+        assert!(pace.begins(model, other_keys.iter()));
     }
 
     #[test]
