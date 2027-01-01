@@ -67,6 +67,13 @@ pub fn builtins() -> Vec<Part> {
             &["UserPromptSubmit", "PostToolUse"][..],
             350,
         ),
+        (
+            "memory-brief",
+            "Память проекта в новом чате",
+            "Добавляет сводку общей памяти проекта и всех проектов.",
+            &["SessionStart"][..],
+            2000,
+        ),
     ]
     .into_iter()
     .map(|(id, title, description, events, timeout_ms)| Part {

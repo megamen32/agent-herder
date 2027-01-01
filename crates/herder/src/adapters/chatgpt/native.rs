@@ -301,18 +301,20 @@ impl ChatGptReader {
         text: &str,
         attachments: &[BrowserAttachment],
     ) -> Result<(String, String), BrowserSubmitError> {
-        self.submit_guarded(conversation_id, text, attachments, None)
+        self.submit_guarded(conversation_id, text, attachments, None, None)
             .await
     }
 
-    pub(crate) async fn submit_guarded_with_attempt(
+    /// `arm_attempt`: called with the chat's prompts once the page listed them, before anything is typed. Generic over
+    /// the callback: a reborrowed `&mut dyn FnMut` handed to an `async fn` is refused by the borrow checker.
+    pub(crate) async fn submit_guarded_with_attempt<A: FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>(
         &mut self,
         conversation_id: Option<&str>,
         text: &str,
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
         prior_homes: Option<(Vec<String>, i64)>,
-        arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
+        mut arm_attempt: Option<A>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Refused, Unknown};
         use crate::adapters::browser::Refusal;
@@ -355,7 +357,7 @@ impl ChatGptReader {
         {
             return Err(BeforeSend);
         }
-        if let Some(arm_attempt) = arm_attempt {
+        if let Some(arm_attempt) = arm_attempt.as_mut() {
             arm_attempt(&before, &ticket)?;
         }
         let mut fill = args.clone();

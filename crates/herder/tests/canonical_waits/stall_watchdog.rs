@@ -106,6 +106,21 @@ async fn run_ticks(case: Case) {
     .with_delivery_mode(SendMode::Start)
     .unwrap()
     .with_policy(o.policy.clone());
+    let initial = if case == Case::LostAckDisplaced {
+        // The first user input and lost automatic handoff happen in the past.
+        // The next input sees the real current time, so the existing age
+        // fence permits it without changing a finished dispatch in SQLite.
+        let calls = AtomicUsize::new(0);
+        initial.with_delivery_clock(Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Ok("2000-01-01T00:00:00Z".into())
+            } else {
+                Ok(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            }
+        }))
+    } else {
+        initial
+    };
     let initial = Arc::new(initial);
     let result = initial
         .call(
@@ -274,22 +289,17 @@ async fn run_ticks(case: Case) {
             if matches!(case, Case::NotSent | Case::UnconfirmedStop) { 1 } else { n + 1 }
         );
         if case == Case::LostAckDisplaced {
-            // The delivery fence admits a new input only after the unknown dispatch
-            // ages out. Advance the fixture's ledger timestamps, not its outcome.
-            o.store.change(
-                "BEGIN;
-                 UPDATE intents SET created_at='2000-01-01T00:00:00Z', updated_at='2000-01-01T00:00:00Z'
-                   WHERE state='unknown' AND request_key LIKE 'stall-continue:%';
-                 UPDATE humanstop_dispatches
-                   SET phase='handing_off'
-                   WHERE phase='claimed' AND intent_id IN (SELECT intent_id FROM intents
-                     WHERE state='unknown' AND request_key LIKE 'stall-continue:%');
-                 UPDATE humanstop_dispatches
-                   SET phase='finished', updated_at='2000-01-01T00:00:00Z'
-                   WHERE phase='handing_off' AND intent_id IN (SELECT intent_id FROM intents
-                     WHERE state='unknown' AND request_key LIKE 'stall-continue:%');
-                 COMMIT;",
-            );
+            // The delivery was recorded with the deterministic old timestamp.
+            // Verify that the unknown outcome remains pending before new input.
+            let evidence = Connection::open(&o.store.db).unwrap();
+            let (state, phase, recorded): (String, String, String) = evidence.query_row(
+                "SELECT i.state,d.phase,d.updated_at FROM intents i JOIN humanstop_dispatches d USING(intent_id)
+                 WHERE i.request_key LIKE 'stall-continue:%'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!((state.as_str(), phase.as_str(), recorded.as_str()),
+                ("unknown", "finished", "2000-01-01T00:00:00Z"));
+            drop(evidence);
             o.native.lost_ack.store(false, Ordering::SeqCst);
             let new = initial
                 .call(

@@ -5,7 +5,7 @@ use super::{
         validate_native_browser,
     },
     browser_backend, launch_decide,
-    trust::{invalid, trusted_executable},
+    trust::{ExecutableError, invalid, trusted_executable},
     types::OwnerProfile,
     AdapterStartup, OpenedOwner, Reader, THREAD_OWNER,
 };
@@ -139,18 +139,31 @@ fn open_bound_owner(
         None
     };
     if matches!(adapter_startup, None | Some(AdapterStartup::Ready)) {
-        if let Err(error) = validate_launch_binding(&owner, mode) {
-            if error.downcast_ref::<io::Error>().is_some_and(|io| io.kind() == io::ErrorKind::NotFound) {
-                adapter_startup = Some(AdapterStartup::NotInstalled);
-            } else {
-                return Err(error);
-            }
-        }
-        if let Err(error) = validate_codex_native_binding(&owner) {
-            if error.kind() == io::ErrorKind::NotFound {
-                adapter_startup = Some(AdapterStartup::NotInstalled);
-            } else {
-                return Err(error.into());
+        for result in [
+            validate_launch_binding(&owner, mode),
+            validate_codex_native_binding(&owner).map_err(Into::into),
+        ] {
+            if let Err(error) = result {
+                let io = error.downcast_ref::<io::Error>();
+                let missing = io.is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
+                let executable = io
+                    .and_then(io::Error::get_ref)
+                    .is_some_and(|cause| cause.is::<ExecutableError>());
+                // HTTP can keep the verified owner visible without launching its adapter.
+                // Stdio and read-only callers keep their previous trust behaviour.
+                if !stdio && restore_workspace && executable {
+                    adapter_startup = Some(if missing {
+                        AdapterStartup::ExecutableMissing
+                    } else {
+                        AdapterStartup::ExecutableRefused
+                    });
+                } else if missing {
+                    if matches!(adapter_startup, None | Some(AdapterStartup::Ready)) {
+                        adapter_startup = Some(AdapterStartup::NotInstalled);
+                    }
+                } else {
+                    return Err(error);
+                }
             }
         }
     }

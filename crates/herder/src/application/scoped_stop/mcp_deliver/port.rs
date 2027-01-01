@@ -204,7 +204,7 @@ where
             let suffix = delivery_suffix(&principal.id.0, &session.0, &request_key);
             let intent_id = format!("mcp-delivery-intent:{suffix}");
             let task_id = format!("mcp-delivery-task:{suffix}");
-            let now = match utc_now() {
+            let now = match (self.delivery_clock)() {
                 Ok(v) => v,
                 Err(_) => {
                     return Some(CallToolResult::structured_error(
