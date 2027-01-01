@@ -44,8 +44,6 @@ crates/herder-http/src/operator/diagnostics/health.rs	Some("opencode" | "codex" 
 crates/herder-http/src/operator/diagnostics/health.rs	let harness = v["harness"].as_str().unwrap_or("zcode");
 crates/herder-http/src/operator/diagnostics/health.rs	|| (!host_ok && (harness == "opencode" || r.get("hostId").is_some()))
 crates/herder-http/src/operator/diagnostics/quota_store.rs	"fastagent" => sessions(&configured_path(
-crates/herder-http/src/operator/document/view.rs	{"id":"profile/codex","humanName":"Профиль Codex","action":"Среда codex с моделью по умолчанию.","scope":{"kind":"mesh"},"harness":"codex","model":"gpt-5.6-sol"},
-crates/herder-http/src/operator/document/view.rs	{"id":"profile/opencode","humanName":"Профиль OpenCode","action":"Среда opencode через комбо-модель.","scope":{"kind":"mesh"},"harness":"opencode","model":"omniroute/minimax-combo-m3.1"}])
 crates/herder-http/src/operator/hooks/timeouts.rs	"claude" => newest(
 crates/herder-http/src/operator/hooks/timeouts.rs	"codex" => newest(
 crates/herder-http/src/operator/hooks/timeouts.rs	"minimax-code" => {
