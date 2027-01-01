@@ -147,3 +147,19 @@ fn public_items_keep_order_phase_and_stop() {
         "c"
     );
 }
+
+#[test]
+fn edit_receipt_keeps_native_call_identity_and_checkout() {
+    let rows = [
+        json!({"timestamp":"2026-12-30T00:00:00Z","type":"turn_context","payload":{"turn_id":"t","cwd":"/fixture/checkout"}}),
+        json!({"timestamp":"2026-12-30T00:00:01Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"edit-1","name":"apply_patch","input":"*** Begin Patch\n*** Add File: local.txt\n+fixture\n*** End Patch"}}),
+        json!({"timestamp":"2026-12-30T00:00:02Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"edit-1","output":"Success. Updated the following files:\nA local.txt"}}),
+    ];
+    let data = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    let log = project(&data).unwrap();
+    let parts = &log.messages[0]["parts"];
+    assert_eq!(parts[0]["cwd"], "/fixture/checkout");
+    assert_eq!(parts[0]["call_id"], "edit-1");
+    assert_eq!(parts[1]["call_id"], "edit-1");
+    assert_eq!(parts[1]["timestamp"], "2026-12-30T00:00:02Z");
+}

@@ -190,13 +190,7 @@ pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size)
 /// The models and efforts an item goes through one after the other, from the ladder; an urgent
 /// item and a planner go straight to the usual lists.
 pub(super) fn steps(models: &WorkerModels, topic: &str, task: &Task) -> Vec<String> {
-    let Some((ladder, size)) = models.ladder.as_ref().zip(task.size).filter(|_| !task.urgent) else { return vec![] };
-    let eligible = names(models, topic, task, size);
-    ladder::climb(models, ladder, size, |name| {
-        eligible.iter().any(|allowed| allowed == name)
-            && models.places.get(name).is_some_and(|place| place.members.is_empty())
-            && worker_models::takes_kind(models, topic, task.kind.as_deref(), name)
-    })
+    ladder::steps_for(models, topic, task, true)
 }
 
 /// The free classifier's answer is deliberately tiny: one configured kind and
@@ -251,6 +245,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if planner && planning { return None; }
         let names = names(models, topic, task, if planner { Size::L } else { task.size? });
         let steps = if planner { vec![] } else { steps(models, topic, task) };
+        let listed_steps = if planner { vec![] } else { ladder::steps_for(models, topic, task, false) };
+        let refusal_names = (steps != listed_steps).then(|| every_name(models, &listed_steps, names.clone()));
         let mut route = worker_models::project_route(models, topic, &every_name(models, &steps, names));
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
@@ -269,7 +265,10 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             places.into_iter().filter(|place| route.contains(place)).collect::<Vec<_>>()
         }).filter(|places| !places.is_empty()).collect();
         planning |= planner;
-        let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
+        // New measurement places are not destinations for a policy-refusal retry.
+        let refusal_route = refusal_names.map(|names| worker_models::project_route(models, topic, &names));
+        let away = refusal_route.as_deref().unwrap_or(&route).iter()
+            .filter(|place| !worker_models::gpt(models, place) && route.contains(place)).cloned().collect();
         let router = if !planner && task.kind.is_none() {
             let prompt = router_prompt(models, task);
             let configured = models.router.as_ref();

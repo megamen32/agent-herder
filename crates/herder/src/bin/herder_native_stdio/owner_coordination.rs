@@ -3,7 +3,7 @@
 use herder::{
     application::{
         coordination::{
-            Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox,
+            Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox, mail_border,
             mailbox_home, notes::Actor, refusal::Refusal,
         },
         fleet::meshd::{MeshdClient, MeshdFailure},
@@ -69,7 +69,7 @@ impl OwnerCoordination {
     }
 
     /// Reads files, also those of other harnesses, so it runs off the server's own thread.
-    async fn mailbox(&self, identity: &ConnectionIdentity, name: &str, args: Value) -> Option<CallToolResult> {
+    async fn mailbox(&self, identity: &ConnectionIdentity, name: &str, mut args: Value) -> Option<CallToolResult> {
         let Caller::Principal(principal) = identity.caller() else {
             return Some(refused("unauthorized"));
         };
@@ -89,7 +89,20 @@ impl OwnerCoordination {
             let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
             context.session = session;
             context.mark = mark;
-            let result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            // A project that bans accounts or models holds what its agent sends to a member on a banned
+            // or unknown account or model: its own letters, and herder's letters about an item it changes.
+            // A border that cannot be asked stops no mail: the log says so.
+            let border = mail_border::ask(&channels, &name, &mut args, &context).unwrap_or_else(|error| {
+                herder::qlog!("mail border could not be asked, the call goes on: {error}");
+                None
+            });
+            if let Some(border) = border.as_ref().filter(|border| border.none()) {
+                return Ok(border.warning());
+            }
+            let mut result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            if let Some(border) = border {
+                border.merge(&mut result);
+            }
             if name == "goal_list" {
                 for item in result["start"].as_array().into_iter().flatten() {
                     let local = item["route"].as_array().into_iter().flatten()
@@ -323,6 +336,9 @@ impl ApplicationPort for Mounted {
     }
 }
 
+#[cfg(test)]
+#[path = "owner_coordination_mail_border_tests.rs"]
+mod mail_border_tests;
 #[cfg(test)]
 #[path = "owner_coordination_tests.rs"]
 mod tests;

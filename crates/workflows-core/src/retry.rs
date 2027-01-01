@@ -149,7 +149,7 @@ mod tests {
 #[test]
 fn hand_out_reports_quota_without_waiting_even_with_a_fallback() {
     for (has_fallback, reset, expected) in [
-        (true, 4_102_444_800_000, RetryDecision::ReleaseLongQuota(4_102_444_800_000)),
+        (true, 4_102_444_800_000u64, RetryDecision::ReleaseLongQuota(4_102_444_800_000)),
         (false, 4_102_444_800_000, RetryDecision::ReleaseLongQuota(4_102_444_800_000)),
         (false, 1_798_000_000_000, RetryDecision::None),
     ] {

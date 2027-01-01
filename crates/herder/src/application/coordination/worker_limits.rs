@@ -256,6 +256,9 @@ fn pools(
             .collect::<Vec<_>>();
         let known = defaults.get(&plan_name).is_some();
         accounts[id] = json!({"name":known.then_some(&plan_name),"reported":observed.is_some() && known,"options":options});
+        if let Some(source) = row["quota_target_id"].as_str() {
+            accounts[id]["quotaTargetId"] = json!(source);
+        }
         let mut windows = BTreeMap::new();
         let list = row["windows"]
             .as_array()
@@ -301,6 +304,7 @@ fn pools(
                 .filter(|v| *v > 0.)
                 .or_else(|| defaults[&plan_name].as_f64())
                 .unwrap_or(1.);
+            if name == "weekly" { accounts[id]["quotaWeekSize"] = json!(weight); }
             let pool = pools.entry(name.to_string()).or_default();
             pool.left += (100. - used).max(0.) * weight;
             pool.size += weight;
@@ -493,7 +497,7 @@ const TTL: u64 = 180;
 pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     let file = root.join(CACHE);
     // A file from before the plans were kept serves the ranking, not the page.
-    let cached = |file: &Path| Some(inputs::load(file)).filter(|v| v.get("plans").is_some());
+    let cached = |file: &Path| Some(inputs::load(file)).filter(|v| v.get("quotaWeeks").is_some());
     if inputs::fresh(&file, TTL)
         && let Some(snapshot) = cached(&file)
     {
@@ -505,7 +509,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     // The HTTP server and the workflow runner may be separate processes.
     let lock = std::fs::File::create(root.join("worker-limits.lock")).ok();
     let old = inputs::load(&file);
-    if inputs::fresh(&file, TTL) || lock.as_ref().is_some_and(|file| file.try_lock().is_err()) {
+    if (inputs::fresh(&file, TTL) && old.get("quotaWeeks").is_some()) || lock.as_ref().is_some_and(|file| file.try_lock().is_err()) {
         return old;
     }
     let (plans, prices, reported) = tokio::join!(
@@ -574,6 +578,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
             "limits": limits,
             "plans": plans,
             "readWeekly": super::limit_board::read_weekly(&read_now, now_seconds),
+            "quotaWeeks": super::limit_board::target_weeks(&read_now, now_seconds),
             "modelRates": limit_rates::with_unread(rates.accounts, &old["modelRates"], &read_now),
         })
     })
@@ -585,11 +590,12 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     result
 }
 
-pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) -> (WorkerModels, Value) {
+pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) -> (WorkerModels, Value, super::quota_targets::Targets) {
     let root = store.root().to_owned();
     let file = root.join(CACHE);
     let mut cached = inputs::load(&file);
     let limits = cached["limits"].take();
+    let targets = super::quota_targets::Targets::for_run(&root, &cached["quotaWeeks"], now);
     // The start never waits for the network: what is read now serves the next one.
     if needs_limits(&models) && !inputs::fresh(&file, TTL) {
         let draft = models.clone();
@@ -612,7 +618,7 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
     let plans = models.account_plans.clone();
     let plan = |alias: &str, model: &str| inputs::defaults(model_plan(model))[plans.get(alias)?].as_f64();
     let models = ranked(models, if inputs::fresh(&file, 900) { &limits } else { &Value::Null }, now, plan);
-    (models, limits)
+    (models, limits, targets)
 }
 
 /// Every start to a place asks whether its account has nearly used its short window;

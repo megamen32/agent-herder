@@ -42,6 +42,7 @@ pub mod adapters {
     pub mod quota_envelope;
     pub mod plan_pool;
     pub mod quota_providers;
+    pub mod session_record;
     pub mod skill_review;
     #[cfg(unix)]
     pub mod worker_accounts;
@@ -220,6 +221,7 @@ pub mod application {
     pub mod project_release_bridge;
     #[cfg(unix)]
     pub mod provider_failure;
+    pub mod read_cache;
     pub mod recent;
     pub mod reconcile;
     pub mod resource;
