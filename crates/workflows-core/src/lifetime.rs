@@ -186,7 +186,7 @@ mod tests {
             automation_ref: format!("{workflow}:{next:?}"), workflow: workflow.into(),
             trigger: WorkflowTrigger { webhook: None, cron: cron.map(str::to_owned), resource: None },
             enabled, revision: 1, created_at_ms: 0, updated_at_ms: 0, next_fire_at_ms: next,
-            last_fired_at_ms: None, last_run_id: None, diagnostic: None,
+            last_fired_at_ms: None, last_admitted_at_ms: None, last_run_id: None, diagnostic: None,
         };
         let mut automations = vec![
             automation("w", true, Some("* * * * *"), Some(NOW - 5)),

@@ -19,7 +19,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "discover_model_quotas",
         tool: "discover",
         action: Some("model_quotas"),
-        description: "Read account plan windows and model quota observations. With `account`: what ran on that subscription account since its weekly reset (or `since`): projects, sessions, models, how it was started, share of the week, refusals of the provider. Without it `accountUse` holds the same in brief for every named account.",
+        description: "Read account plan windows and model quota observations. With `account`: what ran on that subscription account since its weekly reset (or `since`): projects, sessions, models, how it was started, share of the week, refusals of the provider. Without it `accountUse` holds the same in brief, with Claude Web profiles' five costliest observed sessions and coverage gaps.",
         read_only: true,
     },
     Flat {
@@ -33,14 +33,14 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "extension_set",
         tool: "discover",
         action: Some("set_extension"),
-        description: "Attach, detach, enable or disable one or many MCP servers or skills of a harness instance, globally or for one project. Pass `names` (1..256) beside `name` for one atomic batch; omit `instance_ref` for a switch across every reachable instance that declares the action. Runs at once, without asking the person. Calling it again with the same arguments is safe.",
+        description: "Attach, detach, enable or disable MCP servers or skills. `project_only` limits a skill to the absolute `project` folder; `enable` without a project restores the previous settings. Pass `names` beside `name` for per-name receipts (max 256). Omit `instance_ref` to switch across supporting instances. Safe to repeat.",
         read_only: false,
     },
     Flat {
         name: "session_list",
         tool: "sessions",
         action: Some("list"),
-        description: "List registered sessions. Set cost_days to 1 or 7 for jobCosts on the first page. Your children: pass parent = your own native session ID (a claude.ai thread: its session_… ID); each row then carries activity (state, ageSeconds, doing) and the result a children summary of the returned page (follow next_cursor for more).",
+        description: "List registered sessions. scope=callback_waits: bounded owner-authorized pending graph, no harness status reads; check complete. cost_days=1 or 7: first-page jobCosts. parent=own native ID (claude.ai: session_…) adds child activity (state, ageSeconds, doing) and page summary; follow next_cursor.",
         read_only: true,
     },
     Flat {

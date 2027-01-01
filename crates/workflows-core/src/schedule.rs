@@ -176,6 +176,7 @@ pub fn sync_automations(
                 updated_at_ms: now,
                 next_fire_at_ms: if allow_invalid { None } else { next_fire_at_ms },
                 last_fired_at_ms: None,
+                last_admitted_at_ms: None,
                 last_run_id: None,
                 diagnostic: None,
             },
@@ -184,7 +185,10 @@ pub fn sync_automations(
             automation.enabled &= automation.trigger.webhook.is_some();
             automation.next_fire_at_ms = None;
         }
-        automation.diagnostic = diagnostic;
+        // An unchanged trigger keeps why its last admission was refused.
+        if diagnostic.is_some() || exact.is_none() {
+            automation.diagnostic = diagnostic;
+        }
         file.automations.push(automation);
     }
     Ok(())
