@@ -71,6 +71,55 @@ class Decisions(unittest.TestCase):
         exchange.assert_called_once_with("spare", "status", "a" * 32)
 
 
+    def test_receipt_steps_do_not_need_io(self):
+        for receipt, last_seen, now, observed, expected in [
+            (None, 10, 10, False, ("poll", 10, None)),
+            ({"state": "accepted"}, 10, 10, False, ("poll", 10, None)),
+            ({"state": "pending"}, 10, 10, False, ("poll", 10, None)),
+            ({"state": "pending"}, 10, 90, True, ("wait", 90, None)),
+            (None, 90, 134, True, ("wait", 90, None)),  # transport failure
+            (None, 90, 135, True, ("timeout", 90, None)),
+            ({}, 90, 135, True, ("timeout", 90, None)),
+            ({"state": "missing"}, 90, 134, True, ("wait", 90, None)),
+            ({"state": "missing"}, 90, 135, True, ("timeout", 90, None)),
+            ({"state": "accepted"}, 90, 134, True, ("wait", 90, None)),
+            ({"state": "accepted"}, 90, 135, True, ("timeout", 90, None)),
+            ({"state": "declined"}, 90, 135, True, ("declined", 90, None)),
+            ({"state": "done", "code": 0}, 90, 135, True, ("download", 90, 0)),
+            ({"state": "done", "code": 75}, 90, 135, True, ("download", 90, 75)),
+            ({"state": "done", "code": True}, 90, 135, True, ("invalid", 90, None)),
+            ({"state": "failed"}, 90, 135, True, ("invalid", 90, None)),
+        ]:
+            with self.subTest(receipt=receipt, now=now, observed=observed):
+                self.assertEqual(remote.receipt_step(receipt, last_seen, now, observed), expected)
+
+    def test_repeated_acceptance_without_a_live_receipt_is_bounded(self):
+        job = "b" * 32
+        now = 0
+        calls = []
+        sleeps = []
+
+        def observe(alias, action, requested_job):
+            nonlocal now
+            calls.append((alias, action, requested_job))
+            self.assertLess(len(calls), 60, "receipt polling never stopped")
+            now += 1
+            return {"state": "accepted"}
+
+        def sleep(seconds):
+            nonlocal now
+            sleeps.append(seconds)
+            now += seconds
+
+        with patch.object(remote, "exchange", side_effect=observe), \
+                patch.object(remote.time, "monotonic", side_effect=lambda: now), \
+                patch.object(remote.time, "sleep", side_effect=sleep):
+            with self.assertRaisesRegex(ValueError, "worker receipt not reachable"):
+                remote.collect("spare", job, {"state": "accepted"})
+        self.assertTrue(sleeps, "must not busy-poll an admission-only receipt")
+        self.assertTrue(all(call == ("spare", "status", job) for call in calls))
+        self.assertGreaterEqual(now, 45)
+
 @unittest.skipUnless(sys.platform == "linux", "only Linux installs the build lease")
 class OverflowIntegration(unittest.TestCase):
     def test_ordinary_command_overflows_and_reads_result_even_after_lost_submit_reply(self):

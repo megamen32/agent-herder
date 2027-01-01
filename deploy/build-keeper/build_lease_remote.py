@@ -73,6 +73,26 @@ def build_code(receipt):
     return code if receipt.get("state") == "done" and type(code) is int and 0 <= code <= 255 else None
 
 
+def receipt_step(receipt, last_seen, now, observed):
+    """Choose the next read-only action from a receipt and an observed clock.
+
+    None means a lost reply or a transport failure. Only a pending status
+    confirms a live worker and renews the reachability window; admission
+    alone does not. The initial receipt is inspected before the first poll.
+    """
+    state = receipt.get("state") if receipt else None
+    if not receipt or state in {"accepted", "pending", "missing"}:
+        if not observed:
+            return "poll", last_seen, None
+        if state == "pending":
+            last_seen = now
+        action = "timeout" if now - last_seen >= 45 else "wait"
+        return action, last_seen, None
+    if state == "declined":
+        return "declined", last_seen, None
+    code = build_code(receipt)
+    return ("download" if code is not None else "invalid"), last_seen, code
+
 # Caller. There is deliberately no source upload or environment forwarding.
 def config(name):
     path = Path.home() / ".config/agent-herder" / name
@@ -122,23 +142,25 @@ def exchange(alias, action, job=None, body=None):
 def collect(alias, job, receipt=None):
     """Read only, including after a lost submit reply. Never resubmit the job."""
     last_seen = time.monotonic()
-    while not receipt or receipt.get("state") in {"accepted", "pending", "missing"}:
+    observed = False
+    while True:
+        action, last_seen, code = receipt_step(receipt, last_seen, time.monotonic(), observed)
+        if action == "declined":
+            return None
+        if action == "download":
+            break
+        if action == "timeout":
+            raise ValueError("worker receipt not reachable")
+        if action == "invalid":
+            raise ValueError("the worker stopped without a build result; inspect its journal")
+        if action == "wait":
+            time.sleep(2)
         try:
             receipt = exchange(alias, "status", job)
-            if receipt.get("state") == "pending":
-                last_seen = time.monotonic()
         except SSH_ERRORS:
             receipt = None
-        if not receipt or receipt.get("state") in {"pending", "missing"}:
-            if time.monotonic() - last_seen >= 45:
-                raise ValueError("worker receipt not reachable")
-            time.sleep(2)
+        observed = True
 
-    if receipt.get("state") == "declined":
-        return None
-    code = build_code(receipt)
-    if code is None:
-        raise ValueError("the worker stopped without a build result; inspect its journal")
     # Download both completely before exposing either (so a failed download
     # never prints a partial stream which a reconnect could print again).
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
