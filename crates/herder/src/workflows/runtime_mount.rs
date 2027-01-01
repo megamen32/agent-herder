@@ -1,5 +1,7 @@
 //! Herder's workflow transport and scheduler startup. Session adapters supply
 //! ports; the workflow store and compatibility job routing live here.
+pub mod ahap;
+
 use super::{
     native_exec, native_exec::NativeExec, CloudWorkflowCallback, WorkflowApplication,
     WorkflowCompletionReader, WorkflowCreateResolver, WorkflowHost,
@@ -48,6 +50,13 @@ impl WorkflowStore {
         Ok(Self {
             database: database.to_owned(),
             application: WorkflowApplication::open(database)?,
+        })
+    }
+
+    pub fn open_with_jobs(database: &Path, jobs: Arc<JobRegistry>) -> io::Result<Self> {
+        Ok(Self {
+            database: database.to_owned(),
+            application: WorkflowApplication::open_with_jobs(database, jobs)?,
         })
     }
 
