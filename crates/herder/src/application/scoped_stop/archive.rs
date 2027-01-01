@@ -21,6 +21,9 @@ fn archive_outcome(
     let receipt = receipt.unwrap_or(Value::Null);
     if receipt["sessionId"] == native_id && receipt["ok"] == true {
         let mut value = json!({"session_ref":session,"archived":archived,"effect":"confirmed"});
+        if let Some(background) = receipt.get("background_commands") {
+            value["background_commands"] = background.clone();
+        }
         // A registry-level archive names where the row went.
         if let Some(reason) = receipt.get("reason") {
             value["reason"] = reason.clone();
@@ -197,6 +200,15 @@ impl ScopedAuthority {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn confirmed_archive_keeps_the_native_background_warning() {
+        let jobs = super::json!({"state":"still_running","count":1});
+        let native = super::json!({"sessionId":"ses_test","ok":true,"background_commands":jobs});
+        let (state, result) = super::archive_outcome(Ok(native), "ref", "ses_test", true);
+        assert_eq!(state, "confirmed");
+        assert_eq!(result["background_commands"], jobs);
+    }
+
     #[test]
     fn table_a_stop_refuses_only_bringing_a_session_back() {
         for (held, archived, refused) in [(false, true, false), (false, false, false), (true, true, false), (true, false, true)] {

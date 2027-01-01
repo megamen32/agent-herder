@@ -45,7 +45,12 @@ pub async fn set_archived(
         .send()
         .await
         .map_err(|_| ())?;
-    receipt(id, response.status().is_success())
+    let mut result = receipt(id, response.status().is_success())?;
+    if archived {
+        result["background_commands"] =
+            super::background::stop_background_commands(connection, target).await.receipt();
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
