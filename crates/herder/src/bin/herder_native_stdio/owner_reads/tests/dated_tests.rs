@@ -113,7 +113,10 @@ fn ask(f: &Fixture, project: Option<&str>, store: Option<herder::search::history
     let catalog::Request::Search(catalog::Search::Indexed(mut input)) = dated("webmin", "2026-12-13", "2026-12-13") else { unreachable!() };
     input.project = project.map(str::to_owned);
     let window = herder::search::history::Window::parse(input.from.as_deref(), input.to.as_deref()).unwrap().unwrap();
-    super::dated::answer(&identity("alice"), &f.policy, &f.policy.instance, &input, window, store, &never).unwrap()
+    super::dated::answer(
+        &identity("alice"), &f.policy, &f.policy.instance, &input, window, store, &never,
+        &|_| panic!("unexpected native metadata read"),
+    ).unwrap()
 }
 
 #[test]

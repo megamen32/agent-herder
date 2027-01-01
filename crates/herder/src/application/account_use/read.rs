@@ -1,5 +1,5 @@
 //! Edge: the recorded requests, and the titles the harnesses keep.
-use super::{Facts, Limit, Session, ask, report};
+use super::{Facts, Limit, Session, ask, report, web};
 use crate::{
     adapters::worker_usage,
     application::{coordination::channel_store::ChannelStore, limit_history, limit_history::Reading},
@@ -66,14 +66,29 @@ pub fn week() -> Value {
 /// `null` when no account has a name or nothing is recorded.
 pub fn week_at(places: &Places, now_ms: i64) -> Value {
     let names = limit_history::names_in(&places.history);
-    let rows: serde_json::Map<_, _> = names
+    let mut rows: serde_json::Map<_, _> = names
         .into_iter()
         .map(|(name, _)| {
             let brief = report::brief(&answer_at(places, &name, None, now_ms, 0));
             (name, brief)
         })
         .collect();
+    for (profile, account) in web_state(places).accounts {
+        let week = web::report::current_week(account.week, now_ms);
+        let from = web::report::week_start(week, now_ms);
+        let key = format!("claude-web:{profile}");
+        let mut answer = web::report::usage(&account, from, now_ms, week, 5, false);
+        answer["account"] = json!(key);
+        rows.insert(key, answer);
+    }
     if rows.is_empty() { Value::Null } else { Value::Object(rows) }
+}
+
+fn web_state(places: &Places) -> web::State {
+    places.history.parent()
+        .and_then(|state| fs::File::open(state.join(web::FILE)).ok())
+        .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
+        .unwrap_or_default()
 }
 
 /// Seconds the time zone of this machine is ahead of UTC; 0 when unknown.
@@ -107,6 +122,19 @@ fn limit(readings: Vec<Reading>, facts: &Facts, account: &str) -> Option<Limit> 
 }
 
 pub fn answer_at(places: &Places, account: &str, since: Option<&str>, now_ms: i64, offset_s: i64) -> Value {
+    if let Some(profile) = account.trim().strip_prefix("claude-web:") {
+        let mut state = web_state(places);
+        let Some(row) = state.accounts.remove(profile) else {
+            return failed("unknown_account", json!({"accounts":state.accounts.keys().map(|id| format!("claude-web:{id}")).collect::<Vec<_>>()}));
+        };
+        let week = web::report::current_week(row.week, now_ms);
+        let Some(from) = ask::since(since, now_ms, web::report::week_start(week, now_ms), offset_s) else {
+            return failed("invalid_since", json!({}));
+        };
+        let mut answer = web::report::usage(&row, from, now_ms, week, 25, true);
+        answer["account"] = json!(account.trim());
+        return answer;
+    }
     let kept = now_ms - limit_history::REQUESTS_KEPT_MS;
     let Ok(mut facts) = limit_history::account_facts(&places.history, kept) else {
         return failed("records_unavailable", json!({}));

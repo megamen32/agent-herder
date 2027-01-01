@@ -46,6 +46,14 @@ pub(super) const OVERDUE_ROWS: &str = concat!(
     "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ",
     notifiable!(), "=1 AND ", created_at!(), "<=?1 ORDER BY +setting_key"
 );
+// For scheduling, the time bound covers every possible deadline. Keep the two
+// arms disjoint while reusing the existing ready and overdue partial indexes.
+pub(super) const LIVE_ROWS: &str = concat!(
+    "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ",
+    unfinished!(), "=1 AND ", ready_at!(), "<=?1 UNION ALL ",
+    "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ",
+    notifiable!(), "=1 AND ", created_at!(), "<=?1 AND ", unfinished!(), "=0"
+);
 pub(super) const CHILD_ROWS: &str = concat!(
     "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ", child!(),
     "=?1 ORDER BY updated_at DESC, setting_key"
