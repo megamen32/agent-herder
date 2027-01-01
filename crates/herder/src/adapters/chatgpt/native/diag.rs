@@ -51,6 +51,17 @@ pub(super) fn page(op: &str, result: &serde_json::Value) -> Option<String> {
     Some(line)
 }
 
+/// The line for a request the page script made on its own (`get()` reached the network, or the site refused it):
+/// one per request, so the own requests of the day can be counted by op. A read the page answered from what it
+/// had already loaded (the cache or the intercepted load) is not one.
+pub(super) fn own_request(op: &str, result: &serde_json::Value) -> Option<String> {
+    let refused = result["error"] == "provider";
+    (result["network"] == true || refused || result["warning"] == "chatgpt_baseline_unavailable" && result["status"].is_u64()).then(|| {
+        let status = result["status"].as_u64().map_or_else(|| "ok".to_owned(), |status| status.to_string());
+        format!("chatgpt own-request op={} status={status}", clean(op))
+    })
+}
+
 fn kind(value: &serde_json::Value, key: &str) -> &'static str {
     match value.get(key) {
         None => "absent",
