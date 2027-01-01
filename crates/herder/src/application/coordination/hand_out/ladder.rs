@@ -94,6 +94,61 @@ mod tests {
     }
 
     #[test]
+    fn size_list_admits_the_models_ladder_path_across_efforts_and_accounts() {
+        use super::super::{Slots, startable, steps};
+        use crate::application::coordination::channel::fold;
+
+        let mut models: WorkerModels = serde_json::from_value(json!({
+            "sizes": {"M": ["GPT Terra"], "L": ["Other"]},
+            "accounts": {"alt": {"pool": "alt"}},
+            "places": {
+                "GPT Terra": {"instance": "i", "model": "pool/alt/terra-low"},
+                "GPT Terra low": {"instance": "i", "model": "pool/terra-low"},
+                "GPT Terra medium": {"instance": "i", "model": "pool/terra-medium"},
+                "GPT Terra high": {"instance": "i", "model": "pool/terra-high"},
+                "GPT Terra xhigh": {"instance": "i", "model": "pool/terra-xhigh"},
+                "GPT Terra max": {"instance": "i", "model": "pool/terra-max"},
+                "Other": {"instance": "i", "model": "pool/other"},
+                "Other low": {"instance": "i", "model": "pool/other-low"},
+                "Other max": {"instance": "i", "model": "pool/other-max"}
+            },
+            "projects": {
+                "only-other": {"sizes": {"M": ["Other"]}},
+                "no-max": {"without": ["Terra max"]}
+            },
+            "router": {"kinds": {"review": {"without": ["Terra max"]}}},
+            "ladder": {"measure": true, "models": [
+                ["GPT Terra low", "GPT Terra medium", "GPT Terra high", "GPT Terra xhigh", "GPT Terra max"],
+                ["Other low", "Other max"]
+            ]}
+        })).unwrap();
+        let channel = fold(r#"{"type":"task","id":"a","from":"lead","text":"Work","size":"M"}"#);
+        let task = &channel.tasks["a"];
+        assert_eq!(steps(&models, "p", task), ["GPT Terra low", "GPT Terra max"]);
+        assert_eq!(steps(&models, "only-other", task), ["Other low", "Other max"]);
+        assert_eq!(steps(&models, "no-max", task), ["GPT Terra low", "GPT Terra xhigh"]);
+        let mut judged = task.clone();
+        judged.kind = Some("review".into());
+        assert_eq!(steps(&models, "p", &judged), ["GPT Terra low", "GPT Terra xhigh"]);
+        let mut refused = task.clone();
+        refused.without_gpt = true;
+        assert!(steps(&models, "p", &refused).is_empty());
+
+        let starts = startable(|_, _, _| Some("/srv/p".into()), &channel, "p", &models, 1, 0, "r", &[], &mut Slots::default());
+        let start = &starts[0];
+        assert_eq!(start.steps.len(), 2);
+        // No additional effort is sent to the existing refusal fallback.
+        assert!(start.away.iter().all(|place| matches!(place.model.as_deref(), Some("pool/terra-low" | "pool/alt/terra-low"))));
+        assert!(!start.away.is_empty());
+
+        models.ladder.as_mut().unwrap().known = [
+            ("GPT Terra low".into(), [(Size::M, (0, 1))].into()),
+            ("GPT Terra max".into(), [(Size::M, (1, 0))].into()),
+        ].into();
+        assert_eq!(steps(&models, "p", task), ["GPT Terra high", "GPT Terra max"]);
+    }
+
+    #[test]
     fn measuring_takes_the_lowest_the_highest_and_then_the_middle() {
         let none = (0, 0);
         for (name, own, wanted) in [
