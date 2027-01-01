@@ -201,3 +201,54 @@ fn ranking_uses_actual_owner_words_not_activity_or_delivered_letters() {
             Decision::Assign { session, explicit: false, reason: "latest_owner_message", .. } if session == expected));
     }
 }
+
+#[test]
+fn pure_transaction_table_covers_keep_renew_and_assign_without_io() {
+    let candidate = Candidate {
+        session: "session-a".into(),
+        topic: "shop".into(),
+        last_activity: NOW - 1,
+        owner: None,
+    };
+    let keep = transaction(&Channel::default(), "shop", &[], NOW, "test", "id", true);
+    assert_eq!(keep.result, Decision::Keep);
+    assert!(keep.line.is_none(), "keeping a role writes nothing");
+
+    let member = format!("main-{}", key_hash("session-a"));
+    let live = fold(&format!(
+        r#"{{"type":"member","from":"{member}","session":"session-a","at":"test"}}
+{{"type":"address","from":"{member}","name":"coordinator","kind":"role","holder":"{member}","untilMs":{},"atMs":{}}}"#,
+        NOW + TERM_MS,
+        NOW - 10
+    ));
+    let renewed = transaction(&live, "shop", &[candidate.clone()], NOW, "test", "id", true);
+    assert_eq!(
+        renewed.result,
+        Decision::Renew {
+            member: member.clone()
+        }
+    );
+    assert!(renewed
+        .line
+        .as_deref()
+        .is_some_and(|line| line.contains("session_activity")));
+
+    let assigned = transaction(
+        &Channel::default(),
+        "shop",
+        &[candidate],
+        NOW,
+        "test",
+        "id",
+        true,
+    );
+    assert!(matches!(
+        assigned.result,
+        Decision::Assign { ref session, explicit: false, reason: "only_active_owner_session", .. }
+            if session == "session-a"
+    ));
+    assert!(
+        assigned.line.is_some(),
+        "assignment returns its write without touching storage"
+    );
+}
