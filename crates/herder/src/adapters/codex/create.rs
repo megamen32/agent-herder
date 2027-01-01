@@ -207,6 +207,9 @@ impl NativeCreateControl for CodexCreateControl {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl crate::application::scoped_stop::BoundedFreshRootCreate for CodexCreateControl {
+    fn default_create_folder(&self) -> Option<String> {
+        self.cwd.to_str().map(str::to_owned)
+    }
     fn instance(&self) -> &InstanceRef {
         self.control.instance()
     }

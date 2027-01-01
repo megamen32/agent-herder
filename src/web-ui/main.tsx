@@ -13,7 +13,7 @@ import { CodexQuotaSettings } from "./codex-quota-settings.js";
 import { ClaudeSigninPanel, JobCosts, QuotaPanel, StatisticsView, SubscriptionLimits, useStatistics } from "./quota-panel.js";
 import { JobsView, useJobs, type HerderJob } from "./scheduled-tasks.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { AppErrorBoundary, ProgressScreen, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalCopy, retainLocalDetailTail, canAdoptLocalDetailScope, cacheableLocalDetails, cacheableChatPage, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
+import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalCopy, retainLocalDetailTail, canAdoptLocalDetailScope, cacheableLocalDetails, cacheableChatPage, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { useServiceTierControl } from "./service-tier-control.js";
 import { parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-permission.js";
@@ -23,11 +23,10 @@ import { pausesDetailPolling } from "./session-error-text.js";
 import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
 import "./tokens.css"; import "./styles.css"; import "./statistics-page.css"; import "./jobs-schedule.css";
 import "./codex-theme.css";
-import "./interface-polish.css"; import "./projects-screen.css";
-import { ResourcesPage } from "./resources/page.js";
-import { HumanQuestionInbox } from "./human-question-inbox.js";
+import "./interface-polish.css";
+import "./projects-screen.css";
+import { WorkSectionView } from "./work-section-view.js";
 import { CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, legacyPagePath, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
-import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
 import {isFleetSessionLink,localSessionReadKey} from './session-list.js'; import {sessionReference,useSessionReference} from './session-reference.js';
@@ -42,7 +41,6 @@ import {SessionViewCache,indexedViewCacheStore,readViewCacheSettings,writeViewCa
 import type {MeshAddress} from '../mesh/protocol.js';
 import { FleetCabinet } from "./fleet/FleetCabinet.js";
 import { RagSearchView } from "./rag-search-view.js";
-import { WorkflowScreen } from "./workflow-screen.js";
 import { shouldRestoreSessionLink } from "./workflow-policy.js";
 import { isLongVisibleMessage, readCollapseLongMessages, writeCollapseLongMessages } from "./message-collapse.js";
 import { ChatRead, readingMarker, useReadingAnchor, waitingQuestion, turnRows, chatParts, activitySummary, MessageActivityRows, MessageAttachment, visibleMessageAttachment, groupMessagePartSegments } from "./message-activity.js";
@@ -1452,7 +1450,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
 {showSearch && <PageFrame section="search"><RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} /></PageFrame>}
     {showFleet && <PageFrame section="machines"><FleetCabinet defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} onNewChat={openCreateSession} onOpenChat={(chat) => { goTo("chat"); selectSession(`${chat.harness}:${chat.nativeSessionId}`, chat.hostId); }} activityRows={activity.snapshot.confirmed} /></PageFrame>}
     {remoteSelection&&remoteHost&&<RemoteSessionView key={JSON.stringify(remoteSelection)+copyScope+cacheEpoch} groupWork={groupThinkingTools} renderMessage={(message,elapsedMs)=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={remoteHost} scope={copyScope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
-    {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : workSection === "resources" ? <ResourcesPage request={api} /> : <ProgressScreen cache={viewCache} scope={copyScope}/>}</PageFrame>}
+    {workSection && <WorkSectionView section={workSection} request={api} cache={viewCache} scope={copyScope} />}
     {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
     {showQuota && <PageFrame section="quota"><ClaudeSigninPanel /><SubscriptionLimits request={api} /><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
     {showStatistics && <PageFrame section="statistics"><StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} /></PageFrame>}
