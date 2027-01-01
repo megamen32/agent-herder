@@ -326,6 +326,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn candidates_select_scope_review_and_delivery_without_io() {
+        use pull_wait::Stage;
+
+        let c = fold(
+            r#"{"type":"task","id":"cancelled-parent","text":"stop","from":"coord","state":"cancelled"}
+{"type":"task","id":"cancelled-child","parent":"cancelled-parent","text":"stop","from":"coord","state":"open","deliveryReview":{"status":"queued"},"until":"https://github.com/megamen32/agent-herder/pull/42 merged"}
+{"type":"task","id":"review","text":"review first","from":"coord","state":"open","deliveryReview":{"status":"queued"},"until":"https://github.com/megamen32/agent-herder/pull/42 merged"}
+{"type":"task","id":"dependency","text":"wait for PR","from":"coord","state":"open","until":"https://github.com/megamen32/agent-herder/pull/42 merged"}
+{"type":"task","id":"repair","text":"repair PR","from":"coord","state":"open","pullWait":{"url":"https://github.com/megamen32/agent-herder/pull/42","stage":"repair","start":false,"rollout":true}}
+{"type":"task","id":"repair-reminder","text":"leave it for later","from":"coord","state":"open","due":"2027-01-02","remind":true,"pullWait":{"url":"https://github.com/megamen32/agent-herder/pull/42","stage":"repair","start":false,"rollout":true}}
+{"type":"task","id":"historical","text":"read back recent report","from":"coord","state":"done","note":"Worker report.\nhttps://github.com/megamen32/agent-herder/pull/42","at":"2026-12-30T12:00:00Z"}
+{"type":"task","id":"stale","text":"leave old reports alone","from":"coord","state":"done","note":"Worker report.\nhttps://github.com/megamen32/agent-herder/pull/42","at":"2026-12-28T12:00:00Z"}
+{"type":"task","id":"ordinary","text":"no scope or PR evidence","from":"coord","state":"open"}"#,
+        );
+        let topic = "agent-herder";
+        let path = Path::new("agent-herder.jsonl");
+        let now_ms = 1_798_718_400_000; // 2026-12-31T12:00:00Z
+        let actual: BTreeMap<_, _> = candidates(topic, path, &c, now_ms)
+            .into_iter()
+            .map(|item| {
+                assert_eq!(item.topic, topic);
+                assert_eq!(item.path.as_path(), path);
+                (item.task.id, item.wait.map(|wait| (wait.stage, wait.start)))
+            })
+            .collect();
+
+        assert_eq!(
+            actual,
+            BTreeMap::from([
+                ("dependency".into(), Some((Stage::Unknown, true))),
+                ("historical".into(), Some((Stage::Unknown, false))),
+                ("repair".into(), Some((Stage::Repair, false))),
+                ("review".into(), None),
+            ]),
+        );
+    }
+
+    #[test]
     fn one_github_read_for_every_named_pr_even_across_topics() {
         let c = fold(
             r#"{"type":"task","id":"a","text":"do","from":"a","until":"https://github.com/megamen32/agent-herder/pull/42 merged"}
