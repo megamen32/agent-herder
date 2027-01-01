@@ -228,11 +228,13 @@ mod tests {
             assert_eq!(pace.begins(model, keys.iter()), wanted, "{left} {time}");
         }
         let limits = json!({model: {"weekLeft":60,"weekSize":1,"weekReset":8*now,
-            "accounts":{"pro100":{"weekLeft":60,"weekReset":8*now}}}});
-        assert_eq!(
-            Pace::with_targets(&settings, &limits, now, &targets).begins(model, ["pro100".into()].iter()),
-            Pace::new(&settings, &limits, now).begins(model, ["pro100".into()].iter())
-        );
+            "accounts":{
+                "maha-alias":{"quotaTargetId":"maha","weekLeft":34,"weekReset":4*now},
+                "pro100":{"weekLeft":60,"weekReset":8*now}
+            }}});
+        let pace = Pace::with_targets(&settings, &limits, now, &targets);
+        assert!(!pace.begins(model, keys.iter()));
+        assert!(pace.begins(model, ["pro100".into()].iter()));
     }
 
     #[test]

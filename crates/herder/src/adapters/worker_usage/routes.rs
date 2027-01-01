@@ -5,6 +5,31 @@ use crate::application::coordination::worker_models::{WorkerModels, pick};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Translate local provider namespaces to the vendor namespace used by public
+/// model catalogs. This does not resolve or modify the model version.
+pub(crate) fn catalog_provider(provider: &str) -> &str {
+    match provider {
+        "opencodex" | "codex" | "ocx" => "openai",
+        "claude-code" | "claude" => "anthropic",
+        "zai-coding-plan" | "zhipuai-coding-plan" | "zhipuai" | "zhipu" | "zai" | "glm" => "z-ai",
+        "minimax-coding-plan" => "minimax",
+        other => other,
+    }
+}
+
+#[test]
+fn catalog_provider_preserves_unrelated_namespaces() {
+    for (provider, vendor) in [
+        ("opencodex", "openai"),
+        ("claude-code", "anthropic"),
+        ("zhipuai-coding-plan", "z-ai"),
+        ("minimax-coding-plan", "minimax"),
+        ("another", "another"),
+    ] {
+        assert_eq!(catalog_provider(provider), vendor);
+    }
+}
+
 #[test]
 fn pins_and_prices_follow_model_id() {
     let config = json!({"providers":{"opencodex":{"models":{"night":{"modelID":"main/gpt-6.3-astra"},"side":{"modelID":"p4a08eb/gpt-6.3-astra"}}}}});

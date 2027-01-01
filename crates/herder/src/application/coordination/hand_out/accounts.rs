@@ -571,4 +571,5 @@ mod tests {
         };
         names.iter().map(place).collect()
     }
+
 }

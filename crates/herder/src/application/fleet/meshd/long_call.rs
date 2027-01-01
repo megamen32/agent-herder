@@ -94,6 +94,13 @@ impl LongCalls {
         dispatch: &Dispatch,
         deadline: Duration,
     ) -> Result<Value, &'static str> {
+        // Metadata search has no retained reply nor a repeat exchange.
+        // Dropping its dispatch at this boundary also ends owner admission.
+        if tool == "search_sessions" {
+            return tokio::time::timeout(deadline, dispatch(tool, args))
+                .await
+                .unwrap_or(Err("owner_deadline"));
+        }
         let key = key(peer, &tool, &args);
         let mut rx = match &key {
             None => start(dispatch(tool, args)),

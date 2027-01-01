@@ -346,3 +346,25 @@ fn finish_listing_lifts_notes_every_source_shares() {
         assert_eq!(source["result"]["semantic"], json!("available"));
     }
 }
+
+#[test]
+fn fleet_session_page_shows_recent_starters_before_an_older_first_instance() {
+    // The global read used to take 50 Codex rows before looking at any other
+    // owner binding, then sort only those 50 rows.
+    let mut rows: Vec<_> = (0..50)
+        .map(|i| json!({"id":format!("old-{i}"),"lastActivity":1798485147005_i64,
+            "startedBy":{"by":"unknown","reason":"unknown"}}))
+        .collect();
+    rows.extend([
+        json!({"id":"worker","lastActivity":"2026-12-31T17:02:43.069Z",
+            "startedBy":{"by":"agent","reason":"workflow"}}),
+        json!({"id":"thread","lastActivity":"2026-12-31T17:01:16.956383Z",
+            "startedBy":{"by":"owner","reason":"project_thread"}}),
+    ]);
+    let first = paged_answer("sessions", &Map::new(), &rows, &[], true, "p").unwrap();
+    assert_eq!(first["sessions"][0], rows[50]);
+    assert_eq!(first["sessions"][1], rows[51]);
+    let args = Map::from_iter([("cursor".into(), first["next_cursor"].clone())]);
+    let next = paged_answer("sessions", &args, &rows, &[], true, "p").unwrap();
+    assert_eq!(next["sessions"], json!([rows[48], rows[49]]));
+}

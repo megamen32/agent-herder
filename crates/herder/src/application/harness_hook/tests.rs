@@ -151,10 +151,11 @@ async fn timed_out_and_disabled_parts_do_not_suppress_the_next_answer() {
          "timeoutMs":40,"command":["/bin/sh","-c","sleep 30"]},
         {"id":"off","title":"Выключено","description":"Не вызывается.","events":["SessionStart"],
          "timeoutMs":100,"command":["/bin/sh","-c","echo invalid"]},
-        {"id":"memory-brief","title":"Память","description":"Даёт краткую справку.","events":["SessionStart"],
+        {"id":"next","title":"Следующая часть","description":"Даёт краткую справку.","events":["SessionStart"],
          "timeoutMs":800,"command":["/bin/sh","-c","echo '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"brief\"}}'"]}
     ])).unwrap()).0;
     assert!(!settings::set(dir.path(), "unknown", false).unwrap());
+    assert!(settings::set(dir.path(), "memory-brief", false).unwrap());
     settings::atomic(&dir.path().join("enabled/off"), b"false").unwrap();
     settings::configured(dir.path(), &mut parts);
     let at = Instant::now();
@@ -163,6 +164,7 @@ async fn timed_out_and_disabled_parts_do_not_suppress_the_next_answer() {
         dir.path(),
         &parts,
         Profile::Claude,
+        dir.path(),
         None,
         |_, _, _| false,
     )
@@ -170,7 +172,39 @@ async fn timed_out_and_disabled_parts_do_not_suppress_the_next_answer() {
     assert_eq!(answer["hookSpecificOutput"]["additionalContext"], "brief");
     assert!(at.elapsed() < Duration::from_secs(3));
     assert!(!dir.path().join("last/off").exists());
+    assert!(!dir.path().join("last/memory-brief").exists());
     let last: Value =
         serde_json::from_slice(&fs::read(dir.path().join("last/slow")).unwrap()).unwrap();
     assert_eq!(last["fault"], "part timed out");
+}
+
+#[test]
+fn claude_session_start_caps_joined_context_on_a_character_boundary() {
+    let mut input = json!({});
+    let mut joined = Joined::default();
+    for (title, text) in [("Memory", "я".repeat(8000)), ("Other", "🌲".repeat(4000))] {
+        joined.apply(
+            &mut input,
+            title,
+            json!({"hookSpecificOutput":{"additionalContext":text}}),
+        );
+    }
+    let codex = wire(
+        Joined {
+            output: joined.output.clone(),
+            blocked: joined.blocked,
+        },
+        Profile::Codex,
+        "SessionStart",
+    );
+    let claude = wire(joined, Profile::Claude, "SessionStart");
+    let context = |answer: Value| {
+        answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .encode_utf16()
+            .count()
+    };
+    assert_eq!(context(codex), 16002);
+    assert_eq!(context(claude), 9998);
 }

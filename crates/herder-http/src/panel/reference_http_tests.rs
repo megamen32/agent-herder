@@ -26,7 +26,7 @@ async fn the_link_of_an_alarm_names_the_machine_and_the_native_session() {
     let panel = Panel { sources: listing::fixed_sources(sources), server: other.into(), harness: "opencode".into(), host: "server-88".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/session-reference", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, routes(panel, None, false, false)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, routes(panel, None, false, false, false)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for (link, status, body) in [
         ("session%3Asession%3A549bec", 200, json!({"harness":"codex","id":"0199-native","hostId":"server-100"})),

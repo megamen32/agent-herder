@@ -3,7 +3,7 @@ import * as React from "react";
 import { LimitPeek } from "./quota-panel.js";
 
 /** Разделы сайта: название, пояснение и место в меню. Чистые данные, общие для меню и заголовков. */
-export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "settings";
+export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "resources" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "settings";
 
 export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   chat: { label: "Чаты", lead: "Разговоры с агентами на всех машинах." },
@@ -11,6 +11,7 @@ export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   questions: { label: "Вопросы", lead: "Что агенты ждут от вас. Ответьте здесь или откройте исходную сессию." },
   workflows: { label: "Процессы", lead: "Сценарии, которые пастух запускает и доводит до конца сам." },
   jobs: { label: "Расписание", lead: "Что запустится само и что уже выполнено в фоне." },
+  resources: { label: "Ресурсы", lead: "Что занято, кто ждёт и сколько памяти и ядер нужно сборкам." },
   search: { label: "Поиск", lead: "Находите нужные слова в разговорах с агентами." },
   machines: { label: "Машины", lead: "Где работают агенты и есть ли с ними связь." },
   statistics: { label: "Статистика", lead: "Сколько работали агенты, на каких моделях и как долго." },
@@ -64,7 +65,7 @@ export const createApi = (send: typeof fetch = (path, init) => fetch(path, init)
   }, init, wait);
 
 export const NAVIGATION_GROUPS: readonly (readonly NavigationId[])[] = [
-  ["new", "chat", "questions", "unfinished", "workflows", "jobs"],
+  ["new", "chat", "questions", "unfinished", "workflows", "jobs", "resources"],
   ["search", "machines", "statistics", "quota", "logs"],
   ["projects", "settings", "menu"],
 ];
@@ -79,6 +80,7 @@ export const PAGE_PATHS = {
   questions: "/questions",
   workflows: "/workflows",
   jobs: "/jobs",
+  resources: "/resources",
   search: "/search",
   machines: "/machines",
   statistics: "/statistics",
@@ -108,7 +110,7 @@ export type HerderPage = SectionId | (typeof SETTINGS_TABS)[number] | (typeof AU
 
 export const pageFromSearch = (search: string): HerderPage => {
   const page = new URLSearchParams(search).get("page");
-  return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
+  return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","resources","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
 };
 
 export const pageFromLocation = (pathname: string, search: string): HerderPage => {
@@ -123,7 +125,7 @@ export const legacyPagePath = (search: string): string | undefined => {
 
 /** Что открыто на адресе страницы. Всегда открыт ровно один экран. */
 export const screensOf = (page: HerderPage) => ({
-  work: (["workflows", "unfinished", "logs", "questions"] as const).find(item => item === page),
+  work: (["workflows", "unfinished", "logs", "questions", "resources"] as const).find(item => item === page),
   settingsTab: SETTINGS_TABS.find(item => item === page),
   automation: AUTOMATION_PAGES.find(item => item === page),
   search: page === "search", fleet: page === "machines", jobs: page === "jobs", statistics: page === "statistics", quota: page === "quota",
@@ -160,6 +162,7 @@ const paths: Record<NavigationId, string> = {
   questions: "M4 4h16v13H11l-5 4v-4H4ZM9 8a3 3 0 1 1 3 3v1M12 14h.01",
   new: "M12 5v14M5 12h14",
   jobs: "M4 6h16v14H4ZM4 10h16M8 3v5M16 3v5M12 13v3l2 1",
+  resources: "M4 5h16v6H4ZM4 13h16v6H4ZM7 8h.01M7 16h.01",
   workflows: "M5 5h5v5H5ZM14 5h5v5h-5ZM9 15h6v5H9ZM10 7.5h4M16.5 10v3.5H12M7.5 10v3.5H12",
   unfinished: "M4 6l1.5 1.5L8 5M4 12.5 5.5 14 8 11.5M4 19l1.5 1.5L8 18M12 6.5h8M12 13h8M12 19.5h8",
   statistics: "M4 20V12M10 20V4M16 20V9M22 20H2",
