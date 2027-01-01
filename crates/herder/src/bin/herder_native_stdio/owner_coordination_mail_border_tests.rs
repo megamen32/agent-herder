@@ -86,6 +86,64 @@ fn item_of(store: &ChannelStore, id: &str) -> Task {
     fold(&std::fs::read_to_string(store.topic_path("films").unwrap()).unwrap()).tasks[id].clone()
 }
 
+/// A coordinator belongs to both projects and filed an item in the banned one,
+/// but the item's assignee works there. Its live role is in the free project.
+#[test]
+fn a_multi_project_sender_uses_the_project_of_this_call() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "coordinator", "role": "coordinator"}));
+    direct(&mail.store, "mailbox_join", json!({"topic": "films", "me": "coordinator"}));
+    direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "sonnet-own"}));
+    let filed = direct(&mail.store, "goal_set", json!({
+        "topic": "films", "me": "coordinator", "state": "open", "text": "cut the trailer",
+        "check": "it is cut", "assignee": "astra-pro100"
+    }));
+    assert!(filed["task"]["id"].is_string(), "{filed}");
+
+    let from_free = json!({
+        "topic": "free", "me": "coordinator", "text": "the list is ready",
+        "to": ["sonnet-own"], "nonce": "free-1"
+    });
+    let sent = call(&mail.store, "mailbox_post", from_free.clone());
+    assert_ne!(sent["code"], "owner_consent_needed", "{sent}");
+    assert_eq!(posts_in(&mail.store, "free", "coordinator"), ["the list is ready"]);
+    assert!(sent.get("mailBorderWarning").is_none(), "{sent}");
+
+    // Even when it writes in the free topic, its actual working folder in
+    // films makes the films ban apply; the same recipient is held.
+    let mut from_films = from_free;
+    from_films["cwd"] = json!("/srv/films/src");
+    from_films["nonce"] = json!("films-1");
+    let held = call(&mail.store, "mailbox_post", from_films);
+    assert_eq!(held["code"], "owner_consent_needed", "{held}");
+    assert_eq!(held["refused"][0]["reason"], "project films does not use Claude Sonnet");
+    assert_eq!(posts_in(&mail.store, "free", "coordinator"), ["the list is ready"]);
+}
+
+/// Two live roles without a working folder do not identify which project the
+/// sender is working in. The answer and the journal must say that, not guess.
+#[test]
+fn an_ambiguous_sender_project_is_reported_without_naming_a_project() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "coordinator", "role": "coordinator"}));
+    direct(&mail.store, "mailbox_join", json!({"topic": "films", "me": "coordinator", "role": "coordinator"}));
+    direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "sonnet-own"}));
+    let answer = call(&mail.store, "mailbox_post", json!({
+        "topic": "free", "me": "coordinator", "text": "the list is ready", "to": ["sonnet-own"]
+    }));
+    assert_ne!(answer["code"], "owner_consent_needed", "{answer}");
+    let warning = answer["mailBorderWarning"].as_str().unwrap();
+    assert!(warning.contains("cannot determine the sender's project"), "{answer}");
+    assert!(!warning.contains("films") && !warning.contains("free"), "{answer}");
+    assert_eq!(posts_in(&mail.store, "free", "coordinator"), ["the list is ready"]);
+    let log = std::fs::read_to_string(mail.store.root().join("mail-border-sender-project.jsonl")).unwrap();
+    let rows: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["missing"], json!(["sender_project"]));
+    assert!(rows[0].get("projects").is_none(), "{rows:?}");
+    assert!(rows[0]["message"].as_str().unwrap().contains("cannot determine the sender's project"));
+}
+
 #[test]
 fn a_letter_to_a_forbidden_account_is_not_sent_and_asks_for_the_owner() {
     let mail = mail(settings());
@@ -328,14 +386,14 @@ fn herders_hand_out_jobs_are_outside_the_border() {
     assert_eq!(posts(&mail.store, "worker"), ["the list is ready"]);
 }
 
-/// Working in a project shows in its topic as well as in its folder: an open item there holds what the
-/// member writes elsewhere, and a dropped one holds no more.
+/// An item assigned in a banned project identifies where the member works
+/// even when it writes elsewhere; a dropped assignment is not current work.
 #[test]
-fn an_open_item_in_a_banned_project_holds_the_members_letters_from_any_folder() {
+fn an_assigned_item_in_a_banned_project_holds_letters_to_unknown_members() {
     let mail = mail(settings());
     direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "stranger", "session": "zcode:sess_1"}));
-    let filed = direct(&mail.store, "goal_set", json!({"topic": "films", "me": "worker", "state": "open", "text": "cut the trailer", "check": "it is cut"}));
-    let mut letter = json!({"topic": "free", "me": "worker", "text": "the list is ready", "to": ["stranger"]});
+    let filed = direct(&mail.store, "goal_set", json!({"topic": "films", "me": "worker", "state": "open", "text": "cut the trailer", "check": "it is cut", "assignee": "worker"}));
+    let letter = json!({"topic": "free", "me": "worker", "text": "the list is ready", "to": ["stranger"]});
     let held = call(&mail.store, "mailbox_post", letter.clone());
     assert_eq!((held["code"].as_str(), held["refused"][0]["to"].as_str()), (Some("owner_consent_needed"), Some("stranger")), "{held}");
     assert!(posts_in(&mail.store, "free", "worker").is_empty());
