@@ -102,7 +102,7 @@ mod tests {
     fn a_quota_sleep_can_wake_without_bypassing_other_goals_or_owner_dates() {
         let due = "2027-01-03T02:06:22.000Z";
         let channel = super::super::super::channel::fold(&format!(
-            "{{\"type\":\"task\",\"id\":\"a\",\"from\":\"lead\",\"text\":\"work\",\"state\":\"open\",\"due\":\"{due}\",\"note\":\"No model had quota until {due}: glm\"}}\n"
+            "{{\"type\":\"task\",\"id\":\"a\",\"from\":\"herder-hands-r0\",\"text\":\"work\",\"state\":\"open\",\"assignee\":\"\",\"due\":\"{due}\",\"note\":\"No model had quota until {due}: glm\"}}\n"
         ));
         let task = &channel.tasks["a"];
         assert!(sleep_due(task).is_some());
