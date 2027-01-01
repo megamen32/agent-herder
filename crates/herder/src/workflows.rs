@@ -93,7 +93,9 @@ use kinds_view::{SaveRequest, save_request};
 
 mod app_artifacts;
 mod app_open;
+mod admission_receipts;
 mod app_admit;
+use admission_receipts::{DefaultReceiptKeys, request_key_conflicts, select_default_receipt};
 mod app_resume;
 mod resume_dispatch_guard;
 

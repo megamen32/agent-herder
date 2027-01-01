@@ -144,40 +144,32 @@ impl WorkflowApplication {
             let legacy_normalized_key = format!("{name}:{normalized_digest}");
             let previous_raw_key = previous_default_key(&args_key);
             let previous_normalized_key = previous_default_key(&normalized_digest);
-            let known = [&request_key, &legacy_raw_key, &normalized_key, &legacy_normalized_key,
-                &previous_raw_key, &previous_normalized_key];
+            let known = [
+                &request_key,
+                &legacy_raw_key,
+                &normalized_key,
+                &legacy_normalized_key,
+                &previous_raw_key,
+                &previous_normalized_key,
+            ];
             let jobs = self.jobs.list_keyed(|key| known.iter().any(|known| *known == key))
                 .map_err(|_| "workflow_store_unavailable")?;
-            let current_lifetime = |job: &&JobRecord| lifetime.is_none_or(|deleted| {
-                job.metadata.as_ref().is_some_and(|metadata| {
-                    metadata["definition_lifetime"].as_u64() == Some(deleted)
-                        || metadata["definition_revision"].as_u64().is_some_and(|revision| revision > deleted)
-                })
-            });
-            let current_jobs = jobs.iter().filter(current_lifetime);
-            if let Some(job) = current_jobs.clone()
-                .find(|job| job.kind == "workflow" && job.request_key == request_key)
-            {
+            let existing = select_default_receipt(
+                &jobs,
+                DefaultReceiptKeys {
+                    request: &request_key,
+                    normalized: &normalized_key,
+                    previous_raw: &previous_raw_key,
+                    legacy_raw: &legacy_raw_key,
+                    previous_normalized: &previous_normalized_key,
+                    legacy_normalized: &legacy_normalized_key,
+                },
+                definition_revision,
+                lifetime,
+                cpu_limit.is_none() && leader.is_none(),
+            );
+            if let Some(job) = existing {
                 return Ok(job.clone());
-            }
-            let legacy_manual = current_jobs.clone().filter(|job| {
-                job.kind == "workflow" && !job.metadata.as_ref().is_some_and(|metadata| {
-                    metadata["cron_automation_revision"].is_u64()
-                }) && job.metadata.as_ref().and_then(|metadata| metadata["definition_revision"].as_u64())
-                    .unwrap_or(0) == definition_revision
-            });
-            if let Some(job) = legacy_manual.clone().find(|job| job.request_key == previous_raw_key)
-                .or_else(|| legacy_manual.clone().find(|job| job.request_key == legacy_raw_key))
-            {
-                return Ok(job.clone());
-            }
-            if cpu_limit.is_none() && leader.is_none() {
-                if let Some(job) = current_jobs.clone().find(|job| job.kind == "workflow" && job.request_key == normalized_key)
-                    .or_else(|| legacy_manual.clone().find(|job| job.request_key == previous_normalized_key))
-                    .or_else(|| legacy_manual.clone().find(|job| job.request_key == legacy_normalized_key))
-                {
-                    return Ok(job.clone());
-                }
             }
         }
         // Admission and its exact compiled source are one durable write. A
@@ -233,13 +225,14 @@ impl WorkflowApplication {
             })?;
         // A retry returns the admitted run as it is: replaying it would repeat its effects.
         if !created {
-            if manual_key.is_some() && job.metadata.as_ref().is_none_or(|existing| {
-                let requested = existing.get("requested_cpu_limit_ms").unwrap_or(&existing["cpu_limit_ms"]);
-                existing["args"] != metadata["args"] || requested != &metadata["requested_cpu_limit_ms"]
-                    || existing["leader"] != metadata["leader"]
-                    || existing["definition_revision"].as_u64().unwrap_or(0) != definition_revision
-                    || existing["definition_lifetime"].as_u64() != lifetime
-            }) {
+            if manual_key.is_some()
+                && request_key_conflicts(
+                    job.metadata.as_ref(),
+                    &metadata,
+                    definition_revision,
+                    lifetime,
+                )
+            {
                 return Err("workflow_request_key_conflict".into());
             }
             return Ok(job);
