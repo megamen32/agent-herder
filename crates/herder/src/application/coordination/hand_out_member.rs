@@ -95,7 +95,7 @@ pub fn asks_for_work(post: &Post) -> bool {
 pub fn letter(task: &Task, topic: &str, member: &str, prompt: &str, folder: &str) -> String {
     let at = |state: &str| format!(r#"goal_set {{"topic":"{topic}","me":"{member}","id":"{}","state":"{state}"}}"#, task.id);
     let how = format!(
-        "{HOW} {}. When you end, the same with \"state\":\"done\", or \"blocked\" if you cannot, and in note the result and the PR address. On server-100 build and test with the ordinary command from PATH (`cargo test`): it takes its share of the machine by itself and waits when there is no room. Look at ALL check runs of the head.",
+        "{HOW} {}. When you end, the same with \"state\":\"done\", or \"blocked\" if you cannot, and in note the result and the PR address. Look at ALL check runs of the head.",
         at("active"),
     );
     let rest = prompt

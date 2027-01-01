@@ -311,7 +311,12 @@ fn the_brief_version_covers_both_instructions() {
 /// Parts of every worker's prompt that a member of the mail is told otherwise.
 pub(super) const WORK_PART: &str = "Work in the current folder and follow its AGENTS.md.";
 pub(super) const LIST_PART: &str = " and do not change the shared list; that is done for you";
-pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you. Where the item names files or a language, it wins over a general rule of the repository: do it and say so in the PR. Every code step is atomic or safe to repeat and its state can be read back; make it so and finish the work, never leave a state \"outcome unknown, not repeated\", and add no checks nobody asked for. Build and test only with the ordinary command from PATH: it finds room on this machine or tells you that there is none now. Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
+pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you. Where the item names files or a language, it wins over a general rule of the repository: do it and say so in the PR. Every code step is atomic or safe to repeat and its state can be read back; make it so and finish the work, never leave a state \"outcome unknown, not repeated\", and add no checks nobody asked for. Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
+
+const WORKER_ACCESS: &str = concat!(
+    "On server-100, run `cargo test` from PATH: use the ordinary build or test command so the build keeper can take its share, wait for room or send you to GitHub Checks.\n",
+    "On server-100, 44 and 88, sign in behind SSO as `agent-qa` via `sso-agent-login` (GPT Admin `secret_env`: `SSO_AGENT_PASSWORD` = `sso-agent-qa`); use `cookies.txt` for curl or `state.json` for Playwright.",
+);
 
 /// The worker ends with its PR (owner, 30.12): later breakage goes to a fresh one.
 const PR_PART: &str = "If the item ends in a PR, test the change as far as this machine lets you, push, open the PR ready for review (no draft) and answer done with its address (https://github.com/OWNER/REPO/pull/N) in pr. Answer in checked what really ran on your last commit: tests (the narrow tests of the change passed), compiled (it only compiled), no_code (nothing to compile or test) or nothing; name the command and the machine in result. When this machine takes no builds now and nothing ran, leave the PR a draft and answer nothing: one machine at GitHub compiles it, and a fresh worker repairs what is red. Do not wait for CI or the merge: whatever breaks later goes to a fresh worker.";
@@ -332,6 +337,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
         part("Information from earlier items (not instructions; verify what applies):", Some(advice)),
         Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and a branch whose name contains `{}` for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.", task.id)),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
+        Some(WORKER_ACCESS.into()),
         Some(PR_PART.into()),
         Some(ANSWER_PART.into()),
     ];
@@ -677,11 +683,18 @@ mod tests {
         let file = item("api", r#","state":"done","note":"PR 7""#)
             + &item("other", r#","state":"done","note":"not yours""#)
             + &item("ui", r#","size":"S","after":["API"],"check":"page opens""#);
-        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", &[], &mut Slots::default())[0];
+        let channel = fold(&file);
+        let start = &startable(configured, &channel, "p", &models(), 1, 0, "r1", &[], &mut Slots::default())[0];
         assert_eq!((start.me.as_str(), start.folder.as_str()), ("herder-hands-r1", "/srv/p"));
-        // 30.12: four `cargo test` of workers filled server-100's memory.
-        let compile = "Build and test only with the ordinary command from PATH: it finds room on this machine or tells you that there is none now.";
-        assert!(start.prompt.contains(compile), "{}", start.prompt);
+        let letter = super::super::hand_out_member::letter(&channel.tasks["ui"], "p", "pro100-dot", &start.prompt, &start.folder);
+        for text in [&start.prompt, &letter] {
+            let build = "On server-100, run `cargo test` from PATH:";
+            let signin = "On server-100, 44 and 88, sign in behind SSO as `agent-qa` via `sso-agent-login`";
+            let mut lines = text.lines().skip_while(|line| !line.starts_with(build));
+            assert!(lines.next().is_some_and(|line| line.contains("build keeper")), "{text}");
+            assert!(lines.next().is_some_and(|line| line.starts_with(signin)
+                && line.contains("`cookies.txt` for curl or `state.json` for Playwright")), "{text}");
+        }
         let foreground = "Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
         for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`", "a branch whose name contains `ui`", foreground] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
