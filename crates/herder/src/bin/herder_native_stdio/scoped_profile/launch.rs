@@ -18,9 +18,8 @@ use herder::{
 };
 use serde::Deserialize;
 use std::{
-    fs::OpenOptions,
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -380,12 +379,9 @@ fn open_profile(
     }
     let gm = std::fs::symlink_metadata(&p.gate)?;
     let _guard = acquire_pinned_soon(&p.gate, gm.dev(), gm.ino())?;
-    // O_NOFOLLOW | O_NONBLOCK prevents symlink and special-file blocking.
-    let database = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&p.database)?;
-    let dm = database.metadata()?;
+    // Never open a second, non-SQLite FD on this inode. Closing it would
+    // release this process's POSIX locks, even with pooled SQLite handles open.
+    let dm = p.database.symlink_metadata()?;
     let database_parent = p.database.parent().ok_or_else(invalid)?.canonicalize()?;
     if !launch_decide::database_metadata_valid(
         &canonical_parent,
@@ -399,20 +395,19 @@ fn open_profile(
         return Err(invalid().into());
     }
     // Protected ancestors prevent other UIDs from swapping the pathname while
-    // SQLite opens it. Pin the file descriptor and compare device/inode again
-    // before and after the single read transaction; no same-UID claim is made.
+    // SQLite opens it. Check the name again before and after the read
+    // transaction; no same-UID claim is made.
     let db = rusqlite::Connection::open_with_flags(
         &p.database,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let same = || -> io::Result<bool> {
-        let pinned = database.metadata()?;
-        let named = std::fs::symlink_metadata(&p.database)?;
+        let named = p.database.symlink_metadata()?;
         Ok(launch_decide::database_identity_valid(
-            pinned.is_file(),
+            dm.is_file(),
             named.is_file(),
-            pinned.dev(),
-            pinned.ino(),
+            dm.dev(),
+            dm.ino(),
             named.dev(),
             named.ino(),
             dm.dev(),

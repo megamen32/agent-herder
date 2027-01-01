@@ -19,17 +19,20 @@ impl ScopedAuthority {
 
     /// Once at owner startup, before background scans compete with readers.
     pub(crate) fn enable_wal(&self) -> Result<(), GateError> {
+        let _owner = crate::store::authority::claim_writer(&self.db).map_err(|error| {
+            crate::application::log_queue::line(format!("authority: {error}"));
+            GateError::Unavailable
+        })?;
         let (_guard, writer) = self.lock_bounded(std::time::Duration::from_secs(5))?;
         let file = std::fs::symlink_metadata(&self.db).map_err(|_| GateError::Unavailable)?;
         let mode = writer
             .connection()
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0));
-        crate::store::authority::register(&self.db, (file.dev(), file.ino()))
-            .map_err(|_| GateError::Unavailable)?;
         if !mode.is_ok_and(|value| value.eq_ignore_ascii_case("wal")) {
             return Err(GateError::Store);
         }
-        Ok(())
+        crate::store::authority::register(&self.db, (file.dev(), file.ino()))
+            .map_err(|_| GateError::Unavailable)
     }
 
     pub(crate) fn list_read(&self) -> Result<ListRead<'_>, GateError> {

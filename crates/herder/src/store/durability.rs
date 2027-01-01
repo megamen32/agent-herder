@@ -41,11 +41,15 @@ pub(crate) fn aside<T>(wait: impl FnOnce() -> T) -> T {
 pub(crate) fn reach_disk(database: &Path) -> io::Result<()> {
     #[cfg(test)]
     REACHED.with(|reached| reached.set(reached.get() + 1));
+    super::authority::check_durable(database)?;
     match File::open(log_path(database)) {
         Ok(log) => aside(|| log.sync_data()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
-    }
+    }?;
+    // A missing log only proves durability if the original connection still
+    // names its files. Otherwise it may have committed to an unlinked WAL.
+    super::authority::check_durable(database)
 }
 
 #[cfg(test)]
