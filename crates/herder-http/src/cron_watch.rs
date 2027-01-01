@@ -15,8 +15,8 @@ fn alarm(project: &str, recipient: &str, scope: &str, outage: Outage) -> (String
             format!("herder-cron-stalled:{scope}:{since_ms}"),
             "есть просроченные расписания, но за пять минут не принят ни один запуск. Причина отказа — в диагностике автоматизации и журнале Herder.",
         ),
-        Outage::Unreadable { since_ms } => (
-            format!("herder-cron-unreadable:{scope}:{since_ms}"),
+        Outage::Unreadable { written_ms } => (
+            format!("herder-cron-unreadable:{scope}:{written_ms}"),
             "хранилище расписаний не читается пять минут, поэтому неизвестно, идут ли запуски. Причина — в журнале сторожа.",
         ),
     };
@@ -45,8 +45,13 @@ struct Watched {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outage {
-    NoAdmission { since_ms: u64 },
-    Unreadable { since_ms: u64 },
+    NoAdmission {
+        since_ms: u64,
+    },
+    /// Named by the store's last write, which an observer restart keeps.
+    Unreadable {
+        written_ms: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,27 +64,27 @@ const LOOK_MS: u64 = 10_000;
 /// A store nobody can read is also a scheduler that cannot start anything.
 const UNREADABLE_MS: u64 = 5 * 60 * 1000;
 
-/// `health` is `None` when the store could not be read.
-fn step(watched: Watched, now: u64, health: Option<CronHealth>) -> (Watched, Step) {
+/// `Err` is a store that could not be read, with the time of its last write.
+fn step(watched: Watched, now: u64, health: Result<CronHealth, u64>) -> (Watched, Step) {
     let unreadable_since = health
-        .is_none()
+        .is_err()
         .then(|| watched.unreadable_since.unwrap_or(now));
     let watched = Watched {
         unreadable_since,
         ..watched
     };
     let outage = match health {
-        Some(CronHealth::Stalled { since_ms }) => Some(Outage::NoAdmission { since_ms }),
-        None => unreadable_since
+        Ok(CronHealth::Stalled { since_ms }) => Some(Outage::NoAdmission { since_ms }),
+        Err(written_ms) => unreadable_since
             .filter(|since| now.saturating_sub(*since) >= UNREADABLE_MS)
-            .map(|since_ms| Outage::Unreadable { since_ms }),
+            .map(|_| Outage::Unreadable { written_ms }),
         _ => None,
     };
     let step = match outage {
         Some(outage) if watched.acknowledged != Some(outage) => Step::Alarm(outage),
         _ => Step::Wait {
             ms: match health {
-                Some(CronHealth::BeforeDeadline { deadline_ms }) => {
+                Ok(CronHealth::BeforeDeadline { deadline_ms }) => {
                     deadline_ms.saturating_sub(now).min(LOOK_MS)
                 }
                 _ => LOOK_MS,
@@ -87,6 +92,16 @@ fn step(watched: Watched, now: u64, health: Option<CronHealth>) -> (Watched, Ste
         },
     };
     (watched, step)
+}
+
+/// Zero when even the file's time cannot be read.
+fn last_write_ms(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .and_then(|age| u64::try_from(age.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 pub async fn run(path: &Path, scope: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -123,10 +138,10 @@ pub async fn run(path: &Path, scope: &str) -> Result<(), Box<dyn std::error::Err
     loop {
         let age = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let now = u64::try_from(age.as_millis())?;
-        let health = watch
-            .health_at(now)
-            .map_err(|error| eprintln!("cron watch cannot read {scope}: {error}"))
-            .ok();
+        let health = watch.health_at(now).map_err(|error| {
+            eprintln!("cron watch cannot read {scope}: {error}");
+            last_write_ms(path)
+        });
         let (next, decision) = step(watched, now, health);
         watched = next;
         let outage = match decision {
@@ -170,8 +185,8 @@ mod tests {
         unreadable_since: None,
     };
 
-    fn stalled(since_ms: u64) -> Option<CronHealth> {
-        Some(CronHealth::Stalled { since_ms })
+    fn stalled(since_ms: u64) -> Result<CronHealth, u64> {
+        Ok(CronHealth::Stalled { since_ms })
     }
 
     #[test]
@@ -191,29 +206,30 @@ mod tests {
 
     #[test]
     fn the_observer_wakes_at_the_deadline_and_otherwise_every_ten_seconds() {
-        let near = Some(CronHealth::BeforeDeadline { deadline_ms: 1_300 });
-        let far = Some(CronHealth::BeforeDeadline {
+        let near = Ok(CronHealth::BeforeDeadline { deadline_ms: 1_300 });
+        let far = Ok(CronHealth::BeforeDeadline {
             deadline_ms: 90_000,
         });
         assert_eq!(step(SEEN, 1_000, near).1, Step::Wait { ms: 300 });
         assert_eq!(step(SEEN, 1_000, far).1, Step::Wait { ms: 10_000 });
         assert_eq!(
-            step(SEEN, 1_000, Some(CronHealth::NoSchedule)).1,
+            step(SEEN, 1_000, Ok(CronHealth::NoSchedule)).1,
             Step::Wait { ms: 10_000 }
         );
     }
 
     #[test]
     fn a_store_unreadable_for_five_minutes_alarms_and_a_good_read_resets_it() {
-        let (first, wait) = step(SEEN, 1_000, None);
+        let (first, wait) = step(SEEN, 1_000, Err(7));
         assert_eq!(wait, Step::Wait { ms: 10_000 });
         assert_eq!(first.unreadable_since, Some(1_000));
-        assert_eq!(step(first, 300_999, None).1, Step::Wait { ms: 10_000 });
-        assert_eq!(
-            step(first, 301_000, None).1,
-            Step::Alarm(Outage::Unreadable { since_ms: 1_000 })
-        );
-        let read = step(first, 200_000, Some(CronHealth::NoSchedule)).0;
+        assert_eq!(step(first, 300_999, Err(7)).1, Step::Wait { ms: 10_000 });
+        let outage = Step::Alarm(Outage::Unreadable { written_ms: 7 });
+        assert_eq!(step(first, 301_000, Err(7)).1, outage);
+        // A restarted observer sees the same outage, so the alarm keeps its key.
+        let restarted = step(SEEN, 900_000, Err(7)).0;
+        assert_eq!(step(restarted, 1_200_000, Err(7)).1, outage);
+        let read = step(first, 200_000, Ok(CronHealth::NoSchedule)).0;
         assert_eq!(read.unreadable_since, None);
     }
 
@@ -232,7 +248,7 @@ mod tests {
         );
         assert_ne!(key, alarm("fixture", "bot", "owner-1", at(124)).0);
         assert_ne!(key, alarm("fixture", "bot", "owner-2", at(123)).0);
-        let blind = Outage::Unreadable { since_ms: 123 };
+        let blind = Outage::Unreadable { written_ms: 123 };
         assert_ne!(key, alarm("fixture", "bot", "owner-1", blind).0);
     }
 }
