@@ -497,29 +497,29 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
   const params=new URLSearchParams({scope,status:listStatusFilter,host:listSettings.hostId||"",folder:listSettings.cwd,project:listSettings.project,harness:listSettings.harness,sort:listSettings.sort,includeFinished:listSettings.showAll?"1":"0",search:sessionSearch,startedBy:sessionSearch.trim()?"":listSettings.startedBy??"mine"});
   for(const pin of sessionPins.pins)params.append("pin",pin);
   const query=params.toString();
-  const question=React.useRef(query);
-  question.current=query;
-  const storedList=useStoredList<ChatPage>(viewCache,copyScope,query,viewCacheSettings.hours>0);
-  const chatPageRef=React.useRef<{key:string;page:ChatPage}|undefined>(undefined);
+  const question=React.useRef(query), listScope=React.useRef(copyScope);
+  question.current=query;listScope.current=copyScope;
+  const storedList=useStoredList<ChatPage>(viewCache,copyScope,query,viewCacheSettings.hours>0,cacheEpoch);
+  const chatPageRef=React.useRef<{key:string;scope:string;page:ChatPage}|undefined>(undefined);
   const requestNumber=React.useRef(0);
   const pendingKey=React.useRef<string|undefined>(undefined);
   const sessionsLastReadRef = React.useRef(0);
   const loadSessions = React.useCallback(async (append=false):Promise<boolean> => {
-    const key=question.current;
-    const previous=chatPageRef.current?.key===key?chatPageRef.current.page:undefined;
-    if(pendingKey.current===key || append && !previous?.nextCursor)return false;
-    pendingKey.current=key;
+    const key=question.current, requestedScope=listScope.current, pending=JSON.stringify([requestedScope,key]);
+    const previous=chatPageRef.current?.key===key&&chatPageRef.current.scope===requestedScope?chatPageRef.current.page:undefined;
+    if(pendingKey.current===pending || append && !previous?.nextCursor)return false;
+    pendingKey.current=pending;
     const id=++requestNumber.current;
     sessionsLastReadRef.current=Date.now();
     setSessionsRefreshing(true);
-    const current=()=>question.current===key&&requestNumber.current===id;
+    const current=()=>question.current===key&&requestNumber.current===id&&listScope.current===requestedScope;
     const read=async(limit:number,cursor?:string):Promise<ChatPage>=>{const query=new URLSearchParams(key);query.set("limit",String(limit));if(cursor)query.set("cursor",cursor);try{return await api<ChatPage>("/api/fleet/chats?"+query);}catch(error){if(!current())throw error;return api<ChatPage>("/api/sessions?panel=1&"+query);}};
     try {
       const answer=append?await read(SESSION_LIST_WINDOW,previous!.nextCursor!):await readSessionListWindow(previous?.sessions.length??0,read,current);
       if(!current()||!answer)return false;
       const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[draftKey(keyOf(row),row.hostId),row])).values()] : answer.sessions;
-      chatPageRef.current={key,page:{...answer,sessions:rows}};
-      setChatPage(chatPageRef.current.page);
+      chatPageRef.current={key,scope:requestedScope,page:{...answer,sessions:rows}};
+      setChatPage(chatPageRef.current.page);if(requestedScope&&!answer.warming&&!answer.partial)void viewCache.put(requestedScope,['chat-list',key],cacheableChatPage(chatPageRef.current.page));
       setSessions(rows);
       setChatError("");
       setListSettings(current=>nextListSettings(current,answer));
@@ -531,13 +531,12 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
       if(question.current===key && requestNumber.current===id){setChatError(`Не удалось обновить список чатов. ${readProblem(error)}`.trim());setLoading(false);}
       return false;
     } finally {if(requestNumber.current===id){pendingKey.current=undefined;setSessionsRefreshing(false);}}
-  },[]);
+  },[viewCache]);
   React.useEffect(()=>{
     const timer=setTimeout(()=>{void loadSessions();},100);
     const refresh=setInterval(()=>{if(!document.hidden)void loadSessions();},SESSION_LIST_REFRESH_MS);
     return ()=>{clearTimeout(timer);clearInterval(refresh);};
-  },[query,loadSessions]);
-  React.useEffect(()=>{if(copyScope&&chatPage&&!chatPage.warming&&!chatPage.partial&&chatPageRef.current?.key===query)void viewCache.put(copyScope,['chat-list',query],cacheableChatPage(chatPage));},[copyScope,query,chatPage,cacheEpoch]);
+  },[query,copyScope,loadSessions]);
   const loadMoreSessions=()=>loadSessions(true);
   const {jobs, jobsLoading, jobsError, cancelWarnings, cancellingJobIds, loadJobs, cancelJob, activeJobsCount} = useJobs(api);
 
@@ -808,7 +807,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
   },[turnFocusKey,currentLocalTranscript,linkedTurnId,localTranscriptLoading,readLocalTranscript]);
   const {autopilotSession, autopilotSessionSaving, autopilotSessionError, toggleAutopilotSession, inheritAutopilotSession, refreshAutopilotSession,
     sessionAutostart, sessionAutostartSaving, sessionAutostartError, toggleSessionAutostart, inheritSessionAutostart, refreshSessionAutostart} = useSessionAutomation(api, activeSession);
-  const freshPage=chatPageRef.current?.key===query&&!(chatPage?.warming&&storedList)?chatPage:undefined, currentPage=freshPage??storedList?.value;
+  const freshPage=chatPageRef.current?.key===query&&chatPageRef.current.scope===copyScope&&!(chatPage?.warming&&storedList)?chatPage:undefined, currentPage=freshPage??storedList?.value;
   const listOptions=chatPage?.options??{hosts:[],cwds:[],projects:[],harnesses:[]};
   const effectiveListSettings=currentPage?.applied??chatFilters(params,listOptions);
   const visibleSessionEntries=React.useMemo(()=>{
@@ -1444,7 +1443,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
       onNew={() => { goTo("chat"); void openCreateSession(); }}
       onMenu={() => setChatMenuOpen((value) => !value)} />
     {chatMenuOpen && <div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close" aria-label="Закрыть меню" title="Закрыть меню" onClick={() => setChatMenuOpen(false)}>×</button>{chatMenuContent}</div>}
-    {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={listStillComing(currentPage)} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={(!freshPage&&storedList?storedCopyLabel(storedList.savedAt):"") || directory.error || (currentPage?.partial?"Показаны чаты машин, которые на связи.":"") ||(directory.pending?"Обновляю названия чатов…":directory.stale?"Показан сохранённый список, свежий подтягивается.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading&&!currentPage} refreshing={sessionsRefreshing && (!loading||!!currentPage)} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
+    {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={listStillComing(currentPage)} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{if(cachedDetails)setDetails(null);void viewCache.clear().then(()=>setCacheEpoch(n=>n+1));}} directoryStatus={(!freshPage&&storedList?storedCopyLabel(storedList.savedAt):"") || directory.error || (currentPage?.partial?"Показаны чаты машин, которые на связи.":"") ||(directory.pending?"Обновляю названия чатов…":directory.stale?"Показан сохранённый список, свежий подтягивается.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading&&!currentPage} refreshing={sessionsRefreshing && (!loading||!!currentPage)} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
       activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={openListed} />}
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
 {showSearch && <PageFrame section="search"><RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} /></PageFrame>}

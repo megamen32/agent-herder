@@ -175,7 +175,7 @@ export class SessionViewCache {
   const key=this.key(scope,address),time=this.now();
   await this.store.commit({key,scope,json,bytes,savedAt:time,accessedAt:time},this.settings(),time);
  });}
- retain(scope:string){return this.run(async()=>this.store.retain?.(scope));}
+ retain(scope:string){return this.run(async()=>{await this.store.retain?.(scope);return true;});}
  prune(){return this.run(async()=>this.store.commit(undefined,this.settings(),this.now()));}
  clear(){return this.run(()=>this.store.clear());}
 }
@@ -199,12 +199,12 @@ export function useCacheIdentity(cache:SessionViewCache){
  useEffect(()=>{
   // No cached view is readable until the current owner SSO scope is verified.
   cache.authorize('');
-  let current:CacheIdentity|undefined,request:AbortController|undefined;
+  let current:CacheIdentity|undefined,request:AbortController|undefined,retainedScope="";
   const notify=(scope:string)=>{
    try { localStorage.setItem(identityNotice,scope); } catch { /* no cross-tab signal */ }
   };
   const drop=()=>{
-   cache.authorize('');current=undefined;setIdentity(undefined);revise(n=>n+1);
+   cache.authorize('');current=undefined;retainedScope='';setIdentity(undefined);revise(n=>n+1);
   };
   const read=async()=>{
    request?.abort();const run=request=new AbortController();
@@ -216,10 +216,11 @@ export function useCacheIdentity(cache:SessionViewCache){
     }
     const next=response.ok?parseCacheIdentity(await response.json()):undefined;
     if(!next||run.signal.aborted)return;
-    if(current?.scope===next.scope&&current.localHostId===next.localHostId)return;
-    if(current)drop();
-    void cache.retain(next.scope);
-    cache.authorize(next.scope);current=next;setIdentity(next);notify(next.scope);
+    if(current?.scope!==next.scope||current.localHostId!==next.localHostId){
+     if(current)drop();
+     cache.authorize(next.scope);current=next;setIdentity(next);notify(next.scope);
+    }
+    if(retainedScope!==next.scope&&await cache.retain(next.scope)&&!run.signal.aborted)retainedScope=next.scope;
    }catch{ /* Network or IndexedDB failure does not stop live reads. */ }
   };
   const visible=()=>{if(!document.hidden)void read();};
@@ -238,13 +239,13 @@ export function useCacheIdentity(cache:SessionViewCache){
  return {identity,generation};
 }
 
-export function useStoredList<T>(cache:SessionViewCache,scope:string,key:string,enabled:boolean){
- const [copy,setCopy]=useState<(StoredCopy<T>&{scope:string;key:string})>();
+export function useStoredList<T>(cache:SessionViewCache,scope:string,key:string,enabled:boolean,generation:number){
+ const [copy,setCopy]=useState<(StoredCopy<T>&{scope:string;key:string;generation:number})>();
  useEffect(()=>{
   if(!enabled||!scope)return;
   let active=true;
-  void cache.get<T>(scope,['chat-list',key]).then(row=>{if(active)setCopy(row&&{...row,scope,key});});
+  void cache.get<T>(scope,['chat-list',key]).then(row=>{if(active)setCopy(row&&{...row,scope,key,generation});});
   return ()=>{active=false;};
- },[cache,scope,key,enabled]);
- return enabled&&copy?.scope===scope&&copy.key===key?copy:undefined;
+ },[cache,scope,key,enabled,generation]);
+ return enabled&&copy?.scope===scope&&copy.key===key&&copy.generation===generation?copy:undefined;
 }

@@ -232,5 +232,7 @@ export function useReadingAnchor(scroll:React.RefObject<HTMLDivElement|null>,tar
   if(anchor)box.scrollTop+=anchor.getBoundingClientRect().top-box.getBoundingClientRect().top-point.offset;
   else box.scrollTop=point.top;
  },[target,revision,scroll]);
+ // A metadata-only commit can leave the visible transcript unchanged. Never reuse that snapshot on a later update.
+ React.useLayoutEffect(()=>{saved.current=undefined;});
  return capture;
 }

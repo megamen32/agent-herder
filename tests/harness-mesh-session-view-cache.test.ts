@@ -41,3 +41,14 @@ it('evicts the least recently opened view, not the oldest saved copy', async()=>
 });
 
 it('does not expose a stored copy before cache identity authorization',async()=>{const f=fixture();f.rows.set(JSON.stringify(['owner','44','codex','same']),{key:JSON.stringify(['owner','44','codex','same']),scope:'owner',savedAt:1000,accessedAt:1000,bytes:18,json:'{"text":"private"}'});const pending=new SessionViewCache({read:async k=>f.rows.get(k),commit:async()=>{},clear:async()=>{}},()=>defaultViewCacheSettings,()=>1000);expect(await pending.get('owner',address)).toBeUndefined();pending.authorize('owner');expect((await pending.get<any>('owner',address))?.value.text).toBe('private');});
+
+it('reports whether pruning another account completed, including a retry after a transient failure', async()=>{
+ let attempts=0;
+ const cache=new SessionViewCache({
+  read:async()=>undefined,commit:async()=>{},clear:async()=>{},
+  retain:async()=>{if(++attempts===1)throw new Error('transaction aborted');},
+ },()=>defaultViewCacheSettings);
+ expect(await cache.retain('owner')).toBeUndefined();
+ expect(await cache.retain('owner')).toBe(true);
+ expect(attempts).toBe(2);
+});

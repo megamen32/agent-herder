@@ -12,7 +12,8 @@ const link='/'+ '#/session/'+encodeURIComponent(`${harness}:${id}`)+'?hostId='+h
 const session={id,harness,hostId,title:'Stored chat title',cwd:'/fixture',status:'idle',lastActivity:'2026-12-30T20:00:00Z',messageCount:50};
 const messages=Array.from({length:50},(_,i)=>({id:`msg-${i}`,role:i%2?'user':'assistant',parts:[{type:'text',text:`Stored message ${i}`}]}));
 const options={hosts:[{hostId,label:hostId}],cwds:['/fixture'],harnesses:[harness],projects:[]};
-let delayed=false,denied=false;
+const originalScope='a'.repeat(64), anotherScope='b'.repeat(64);
+let delayed=false,denied=false,scope=originalScope;
 const serve=async context=>{
  await context.route('**/*',async route=>{
   const url=new URL(route.request().url()),resource=url.pathname;
@@ -20,7 +21,7 @@ const serve=async context=>{
   if(resource==='/'||resource==='/unfinished')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
   if(resource.startsWith('/assets/'))return route.fulfill({path:path.join(root,resource)});
   const send=(json,status=200)=>route.fulfill({json,status}).catch(()=>{});
-  if(resource==='/api/fleet/cache-identity')return denied?send({},401):send({scope:'a'.repeat(64),localHostId:hostId});
+  if(resource==='/api/fleet/cache-identity')return denied?send({},401):send({scope,localHostId:hostId});
   const slow=delayed;
   if(slow&&(/\/api\/(fleet\/(hosts|inventory|chats)|sessions|progress|session-reference)/.test(resource)))
    await new Promise(resolve=>setTimeout(resolve,20000));
@@ -49,13 +50,12 @@ const context=await browser.newContext({viewport:{width:1363,height:820}});
 const page=await context.newPage();
 page.on('pageerror',error=>console.error('page error:',error.message));
 const tasks=target=>target.frameLocator('iframe[title="Общий список дел"]');
-const seen=(target,{root,token})=>target.evaluate(({root,token})=>new Promise(resolve=>{
- const poll=()=>{
-  if(document.querySelector(root)?.textContent?.includes(token))resolve(Math.round(performance.now()-window.fixtureShellReady));
-  else requestAnimationFrame(poll);
- };
- poll();
-}),{root,token});
+const seen=async(target,{root,token})=>{
+ const result=await target.waitForFunction(({root,token})=>{
+  if(document.querySelector(root)?.textContent?.includes(token))return {ms:Math.round(performance.now()-window.fixtureShellReady)};
+ },{root,token},{timeout:50000});
+ return (await result.jsonValue()).ms;
+};
 try {
  await context.addInitScript(()=>{
   window.fixtureShellReady=0;
@@ -115,7 +115,26 @@ try {
   assert.ok(Math.abs((await top())-before)<2,'refresh moved the reading anchor');
   assert.equal(await chat.getByText('Сохранённая копия',{exact:false}).count(),0);
   await unknown.getByText('Этой сессии в пастухе уже нет',{exact:true}).waitFor({timeout:26000});
-  denied=true;
+  await Promise.all([chatPage.close(),boardPage.close(),unknown.close()]);
+  const signedInAsAnother=await context.newPage();
+  scope=anotherScope;
+  await signedInAsAnother.goto(origin+link);
+  await signedInAsAnother.waitForFunction(()=>localStorage.getItem('agent-herder.cache-account')==='b'.repeat(64));
+  await signedInAsAnother.waitForFunction(()=>new Promise(resolve=>{
+   const request=indexedDB.open('agent-herder-session-views');
+   request.onsuccess=()=>{const db=request.result,read=db.transaction('views').objectStore('views').getAllKeys();read.onsuccess=()=>{db.close();resolve(read.result.every(key=>JSON.parse(key)[0]==='b'.repeat(64)));};};
+  }));
+  assert.equal(await signedInAsAnother.locator('.cached-view-notice').count(),0);
+  assert.equal(await signedInAsAnother.getByText('Stored message 18',{exact:true}).count(),0);
+  delayed=false;
+  await signedInAsAnother.reload();
+  await signedInAsAnother.locator('.message-column').getByText('Stored message 0',{exact:true}).waitFor();
+  await signedInAsAnother.waitForFunction(()=>new Promise(resolve=>{
+   const request=indexedDB.open('agent-herder-session-views');
+   request.onsuccess=()=>{const db=request.result,read=db.transaction('views').objectStore('views').count();read.onsuccess=()=>{db.close();resolve(read.result>0);};};
+  }));
+  await signedInAsAnother.close();
+  delayed=true;denied=true;
   const visitor=await context.newPage();
   await visitor.goto(origin+link);
   await visitor.waitForFunction(()=>new Promise(resolve=>{
