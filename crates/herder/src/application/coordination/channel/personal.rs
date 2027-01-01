@@ -7,6 +7,7 @@ use super::model::{Channel, Entry};
 use super::parse::render_entry;
 use super::session::canonical;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonalLine {
@@ -38,6 +39,25 @@ pub fn legacy(current: Option<&Goal>, line: GoalLine) -> Option<Goal> {
     let mut goal = next_goal(current, line)?;
     goal.id = Some(format!("{LEGACY}{}", goal.from));
     Some(goal)
+}
+
+/// A line written by hand names only its member. Without a slot of its own it
+/// means that member's one open goal; between several nothing is guessed.
+pub fn by_hand(goals: &BTreeMap<String, Goal>, line: GoalLine) -> Option<(String, Goal)> {
+    if !goals.contains_key(&line.from) && line.text.is_none() {
+        let mut open = goals
+            .iter()
+            .filter(|(_, goal)| goal.from == line.from && goal.state.open());
+        if let (Some((key, known)), None) = (open.next(), open.next()) {
+            let mut goal = next_goal(Some(known), line)?;
+            goal.id = known.id.clone();
+            goal.mark = known.mark.clone();
+            return Some((key.clone(), goal));
+        }
+        return None;
+    }
+    let from = line.from.clone();
+    legacy(goals.get(&from), line).map(|goal| (from, goal))
 }
 
 pub fn next(current: Option<&Goal>, mut line: PersonalLine) -> Option<Goal> {

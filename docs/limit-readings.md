@@ -36,6 +36,8 @@ GLM and MiniMax are read with every key in OpenCode's table `credential`; the on
 
 `discover_model_quotas` with `account` answers from this (without it, `accountUse` holds the same in brief for every named account, because ChatGPT keeps an old tool list for days and drops arguments that are new): projects, sessions, models, how the work was started, refusals and the share of the week. That share is worked out from API prices: 1 % of the week of the 20x plan is $22.1 of GPT-6.3 Astra or $10.3 of GPT-6.2 Sol (measured 28.12.2026, 29 steps); other models are counted like Astra and named in `notes`.
 
+Расход Claude Web по проектам и тредам: [как читать и что менять](claude-web-usage.md).
+
 ## Подписки GLM в OpenCode
 
 OpenCode не перебирает сохранённые ключи одного провайдера по остатку. Не меняйте
