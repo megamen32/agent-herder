@@ -27,7 +27,10 @@ fn routing_and_receipts() {
 use serde_json::json;
 #[test]
 fn history() {
-    let mut t = Topic::default();
+    let mut t = Topic {
+        place: Place { private: true, ..Default::default() },
+        ..Default::default()
+    };
     let page = json!({"messages":[{"id":"1","role":"user","text":"hello"},{"id":"2","role":"assistant","text":"draft"}],"ended_message_ids":[]});
     assert_eq!(
         changes(&t, &page, false, false, None).unwrap(),
