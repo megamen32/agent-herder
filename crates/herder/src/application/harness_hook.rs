@@ -261,8 +261,7 @@ async fn invoke(
 }
 
 fn account(input: &Value, place: Option<&str>, profile: Profile) -> io::Result<Value> {
-    let (Some(place), Some(cwd), Some(store)) =
-        (place, input["cwd"].as_str(), ChannelStore::from_env())
+    let (Some(cwd), Some(store)) = (input["cwd"].as_str(), ChannelStore::from_env())
     else {
         return Ok(json!({}));
     };
@@ -283,26 +282,25 @@ fn account(input: &Value, place: Option<&str>, profile: Profile) -> io::Result<V
     Ok(account_answer(
         &models,
         &allowed::paths(&folder.to_string_lossy()),
-        place,
+        place.unwrap_or_default(),
     ))
 }
 
 fn account_answer(models: &worker_models::WorkerModels, paths: &[PathBuf], place: &str) -> Value {
-    let Some(refusal) = allowed::refusal(models, paths, place, None) else {
+    let Some(refusal) = allowed::start_refusal(models, paths, place, None) else {
         return json!({});
     };
-    let reason = if refusal.allowed.is_empty() {
-        format!(
-            "Проект «{}» не работает с аккаунтом {}.",
-            refusal.project, refusal.account
-        )
-    } else {
-        format!(
+    let reason = match &refusal {
+        allowed::StartRefusal::Unknown { project } => format!(
+            "Не удалось определить аккаунт для проекта «{project}» с ограничением на аккаунты."
+        ),
+        allowed::StartRefusal::Known(refusal) if refusal.allowed.is_empty() => format!(
+            "Проект «{}» не работает с аккаунтом {}.", refusal.project, refusal.account
+        ),
+        allowed::StartRefusal::Known(refusal) => format!(
             "Проект «{}» работает только с аккаунтом {}, а здесь {}.",
-            refusal.project,
-            refusal.allowed.join(", "),
-            refusal.account
-        )
+            refusal.project, refusal.allowed.join(", "), refusal.account
+        ),
     };
     json!({"decision":"block","reason":format!("{reason} Запустите задачу с разрешённым аккаунтом. ({})", refusal.text())})
 }

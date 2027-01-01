@@ -1,5 +1,22 @@
 use super::*;
 impl BoundedFreshRootCreate for AhapOpenCode {
+    fn default_create_folder(&self) -> Option<String> {
+        self.workspace().to_str().map(str::to_owned)
+    }
+
+    fn account_create_models(&self) -> Vec<String> {
+        let capabilities = self.capabilities();
+        if !self.mutation_ready() || !self.client.supports("listModels")
+            || !(capabilities["modelAtCreate"] == true
+                || self.client.supports("createSessionWithOptions"))
+        {
+            return Vec::new();
+        }
+        self.client.call("listModels", json!({})).ok()
+            .and_then(|listed| serde_json::from_value(listed).ok())
+            .unwrap_or_default()
+    }
+
     fn supports_child_create(&self) -> bool {
         (self.capabilities()["createInsideSession"] == true || self.capabilities()["createFromSession"] == true)
             && self.client.supports("createSession")
