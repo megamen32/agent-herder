@@ -29,6 +29,23 @@ class AffectedCrates(unittest.TestCase):
     def test_ci_workflow_change_runs_every_crate(self):
         self.assertEqual(len(m.affected([".github/workflows/fleet-session.yml"], DEPS)), 4)
 
+    def test_model_figure_data_and_schema_run_existing_herder_unit_tests(self):
+        for path in (
+            "crates/herder/model-figures/example--v1.json",
+            "crates/herder/build.rs",
+            "crates/herder/src/application/coordination/model_figures.rs",
+            "crates/herder/src/application/coordination/model_figures/export.rs",
+        ):
+            self.assertIn("herder", m.affected([path], DEPS))
+        root = Path(__file__).resolve().parents[2]
+        workflows = root / ".github/workflows"
+        fleet = (workflows / "fleet-session.yml").read_text()
+        fast = fleet.split("  rust-fast:\n", 1)[1]
+        self.assertIn('cargo test --locked --manifest-path "$m" --lib --bins', fast)
+        self.assertIn('cargo test --locked --manifest-path "$m" $lib --bins', fast)
+        self.assertFalse((workflows / "model-figures.yml").exists(),
+                         "model validation already runs in the herder library lane")
+
     def test_prefix_is_not_substring(self):
         self.assertEqual(m.affected(["crates/herder-extra/x.rs"], DEPS), [])
 
