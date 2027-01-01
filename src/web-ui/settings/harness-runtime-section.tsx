@@ -27,6 +27,8 @@ import React from "react";
 export interface HarnessRuntimeHarnessView {
   id: string;
   name: string | null;
+  browserPolling?: boolean;
+  promptPolling?: boolean;
   availability?: "active" | "not_installed" | "unavailable" | null;
   pollingEnabled: boolean;
   pollingOverride: boolean | null;
@@ -74,7 +76,6 @@ export function environmentState(harness: Pick<HarnessRuntimeHarnessView, 'hooks
   };
 }
 
-const BROWSER_HARNESSES = new Set(["chatgpt", "zai"]);
 
 export async function loadHarnessRuntime(): Promise<HarnessRuntimeView> {
   const response = await fetch("/api/harness-runtime", { headers: { "content-type": "application/json" } });
@@ -97,9 +98,9 @@ async function saveHarnessRuntime(change: Record<string, unknown>): Promise<Harn
 }
 
 /** What one harness is, in the words of the table. */
-export function harnessKindText(id: string): string {
-  if (id === "chatgpt" || id === "zai") return "браузерный чат: пассивно через intercept hook, пуллинг — по желанию";
-  return "хук-плагин: харнесс сам подключается к BezHarness";
+export function harnessKindText(harness?: HarnessRuntimeHarnessView): string {
+  if (harness?.browserPolling === true) return "браузерный чат: пассивно через intercept hook, пуллинг — по желанию";
+  return "среда BezHarness";
 }
 
 /** The state of the site polling, in one line. */
@@ -113,6 +114,17 @@ export function pollingStateText(view: HarnessRuntimeView | null): string {
 /** The loading, the saving and the notices of the runtime switches. */
 function useHarnessRuntimeView() {
   const [view, setView] = React.useState<HarnessRuntimeView | null>(null);
+  const [declared, setDeclared] = React.useState<Map<string, {pollHistory?: boolean; promptPolling?: boolean}>>(new Map());
+  React.useEffect(() => {
+    const request = new AbortController();
+    void fetch("/api/adapters", {signal: request.signal}).then(response => response.ok ? response.json() : null)
+      .then(data => {
+        if (!request.signal.aborted && Array.isArray(data?.adapters)) {
+          setDeclared(new Map(data.adapters.map((row: {id: string; capabilities?: {pollHistory?: boolean; promptPolling?: boolean}}) => [row.id, row.capabilities ?? {}])));
+        }
+      }).catch(() => { /* Keep runtime settings available when discovery is unavailable. */ });
+    return () => request.abort();
+  }, []);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
@@ -143,7 +155,11 @@ function useHarnessRuntimeView() {
     }
   }, [reload]);
 
-  return { view, busy, error, notice, reload, apply };
+  return { view: view && {...view, harnesses: view.harnesses.map(row => ({
+    ...row,
+    browserPolling: declared.get(row.id)?.pollHistory === true,
+    promptPolling: declared.get(row.id)?.promptPolling === true,
+  }))}, busy, error, notice, reload, apply };
 }
 
 /** The harness page link: /harnesses?h=<id>. */
@@ -192,43 +208,15 @@ export function useHarnessFocus(): [string | null, (next: string | null) => void
   return [focus, open];
 }
 
-/** The requests one harness makes, in its current state. */
+/** Request descriptions are platform-neutral; the adapter owns its endpoints. */
 function harnessRequestLines(harness: HarnessRuntimeHarnessView): string[] {
-  if (BROWSER_HARNESSES.has(harness.id)) {
-    const site = harness.id === "chatgpt" ? "ChatGPT" : "Z.ai";
-    const listPath = harness.id === "chatgpt" ? "/backend-api/conversations" : "/api/v1/chats";
-    const historyPath = harness.id === "chatgpt"
-      ? "/api/auth/session и /backend-api/conversations/{id}"
-      : "/api/v1/chats/{id} и /api/v1/chats/{id}/messages/batch";
-    if (harness.pollingEnabled) {
-      return [
-        `Список чатов (${listPath}) — фоновый опрос сайта, несколько запросов в минуту.`,
-        `Прогрев истории до ${harness.prewarmLimit} чатов — чтение недавних разговоров (${historyPath}).`,
-        "Перехват ответов самой страницы (intercept hook) работает одновременно и бесплатен.",
-        harness.id === "chatgpt"
-          ? "Снапшоты модальных диалогов («продолжить в чате») — локальные CDP-чтения страницы, не запросы к сайту."
-          : "Отправка сообщений — только ваши действия и автопилот.",
-      ];
-    }
-    return [
-      `Ноль фоновых запросов к сайту: список чатов читается из перехваченных ответов самой страницы (intercept hook, ${listPath}) и накопленного инвентаря на диске.`,
-      `Чтение истории одного чата (${historyPath}) — только когда ход закончился: отпечаток хода и команда /pilot.`,
-      "Отправка сообщений — только ваши действия и автопилот (автопродолжение приостановленного хода ждёт включения пуллинга).",
-      harness.id === "chatgpt"
-        ? "Снапшоты модальных диалогов — локальные CDP-чтения страницы, не запросы к сайту; свой переключатель выше."
-        : `Автопилот ${site} видит окончания ходов через intercept hook (статус последнего запуска в ответах сайта) и работает без пуллинга.`,
-      harness.id === "chatgpt"
-        ? "Байесовский бэкофф 429: каждый ответ 429 увеличивает безопасный интервал (до 32 минут), пока не успокоится."
-        : "При включении пуллинга запросы списка идут с бэкоффом 429, как у ChatGPT.",
-    ];
-  }
-  return [
-    "Хук-харнесс сам подключается к BezHarness: фоновых запросов к сайту нет.",
-    "Отправка сообщений в сессию — по вашим действиям и автопилоту.",
-  ];
+  if (!harness.browserPolling) return ["Подключение и фоновое чтение определяются возможностями среды."];
+  return harness.pollingEnabled
+    ? ["Список чатов обновляется в фоне.", `Прогрев истории: до \${harness.prewarmLimit} чатов.`]
+    : ["Фоновый опрос сайта приостановлен. Явное открытие и отправка остаются доступны."];
 }
 
-const overrideMark = (value: boolean | number | null): string => (value === null || value === undefined ? "" : " · переопределено");
+const overrideMark = (value: boolean | number | null): string => (value == null ? "" : " · переопределено");
 
 export function HarnessRuntimeSection(): React.ReactElement {
   const [focus, open] = useHarnessFocus();
@@ -383,10 +371,10 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
               <tr key={harness.id}>
                 <td>
                   <a className="herder-settings-harness-link" href={harnessPageHref(harness.id)} title={`Страница настроек ${harness.id}`}>{harness.name ?? harness.id}</a>
-                  <span className="herder-settings-action">{harness.id} · {harnessKindText(harness.id)}</span>
+                  <span className="herder-settings-action">{harness.id} · {harnessKindText(harness)}</span>
                 </td>
                 <td>
-                  {BROWSER_HARNESSES.has(harness.id) ? (
+                  {harness.browserPolling === true ? (
                     <button
                       type="button"
                       className="herder-settings-button"
@@ -400,12 +388,12 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
                   )}
                 </td>
                 <td>
-                  {harness.id === "chatgpt" ? (
+                  {harness.promptPolling === true ? (
                     <button
                       type="button"
                       className="herder-settings-button"
                       disabled={busy}
-                      onClick={() => { void changeHarness(harness.id, "promptPollingEnabled", !harness.promptPollingEnabled, `Опрос диалогов ChatGPT: ${harness.promptPollingEnabled ? "выключен" : "включён"}.`); }}
+                      onClick={() => { void changeHarness(harness.id, "promptPollingEnabled", !harness.promptPollingEnabled, `Опрос диалогов: ${harness.promptPollingEnabled ? "выключен" : "включён"}.`); }}
                     >
                       {harness.promptPollingEnabled ? "Опрос: включён" : "Опрос: выключен"}{overrideMark(harness.promptPollingOverride)}
                     </button>
@@ -414,7 +402,7 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
                   )}
                 </td>
                 <td>
-                  {BROWSER_HARNESSES.has(harness.id) ? (
+                  {harness.browserPolling === true ? (
                     <span className="herder-settings-hint">
                       {harness.prewarmLimit} чатов{overrideMark(harness.prewarmLimitOverride)}
                       {harness.inventory ? ` · инвентарь: ${harness.inventory.chats}` : ""}
@@ -452,7 +440,7 @@ function HarnessDetail({ harnessId, open }: { harnessId: string; open: (next: st
   const [prewarmDraft, setPrewarmDraft] = React.useState<string | null>(null);
 
   const harness = view?.harnesses.find((item) => item.id === harnessId);
-  const browser = BROWSER_HARNESSES.has(harnessId);
+  const browser = harness?.browserPolling === true;
 
   const change = async (field: string, value: boolean | number, note: string): Promise<void> => {
     await apply({ harnesses: { [harnessId]: { [field]: value } } }, note);
@@ -491,7 +479,7 @@ function HarnessDetail({ harnessId, open }: { harnessId: string; open: (next: st
       <section className="herder-settings-block" aria-label="Харнесс">
         <h2>{harness?.name ?? harnessId}</h2>
         <p className="herder-settings-state-line" role="status">
-          {harnessId} · {harnessKindText(harnessId)}
+          {harnessId} · {harnessKindText(harness)}
           {view ? ` · пуллинг сайта: ${harness?.pollingEnabled ? "включён" : "приостановлен"} (общий переключатель: ${view.pollingEnabled ? "включён" : "выключен"})` : ""}
         </p>
         {browser ? (
@@ -525,13 +513,13 @@ function HarnessDetail({ harnessId, open }: { harnessId: string; open: (next: st
               </button>
               <button type="button" className="herder-settings-button" disabled={busy} onClick={() => { void reload(); }}>Обновить</button>
             </div>
-            {harnessId === "chatgpt" ? (
+            {harness?.promptPolling === true ? (
               <div className="herder-settings-actions">
                 <button
                   type="button"
                   className="herder-settings-button"
                   disabled={busy || !harness}
-                  onClick={() => { if (harness) void change("promptPollingEnabled", !harness.promptPollingEnabled, `Опрос модальных диалогов ChatGPT: ${harness.promptPollingEnabled ? "выключен" : "включён"}. Локальные CDP-снапшоты, не запросы к сайту.`); }}
+                  onClick={() => { if (harness) void change("promptPollingEnabled", !harness.promptPollingEnabled, `Опрос модальных диалогов: ${harness.promptPollingEnabled ? "выключен" : "включён"}. Локальные CDP-снапшоты, не запросы к сайту.`); }}
                 >
                   {harness?.promptPollingEnabled ? "Опрос диалогов: включён" : "Опрос диалогов: выключен"}{overrideMark(harness?.promptPollingOverride ?? null)}
                 </button>

@@ -23,8 +23,8 @@ export type SessionQuickFilterCounts = {
 /** Короткая подпись среды. */
 export function harnessLabel(harness: string): string {
   const known: Record<string, string> = {
-    codex: "Codex", zcode: "ZCode", opencode: "OpenCode", "minimax-code": "MiniMax Code", chatgpt: "ChatGPT",
-    zai: "Z.ai", "browser-chat": "Старые чаты браузера", hermes: "Hermes", fastagent: "Fast Agent", qoder: "Qoder",
+    codex: "Codex", zcode: "ZCode", opencode: "OpenCode", chatgpt: "ChatGPT",
+    zai: "Z.ai", hermes: "Hermes", fastagent: "Fast Agent", qoder: "Qoder",
     claude: "Claude", "claude-web": "Claude Web", "codex-cloud": "Codex Cloud",
   };
   return known[harness] || harness;

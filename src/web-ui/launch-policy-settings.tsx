@@ -1,3 +1,4 @@
+import { validAdapterId } from "./adapter-preferences.js";
 import { INCIDENT_EXECUTION, normalizeIncidentExecution, type HealthExecutionProfile } from "../health-remediation.js";
 import * as React from "react";
 
@@ -11,7 +12,7 @@ export type ProjectLaunchRoute = {
   /** Model ids this project must never run on. A denial always wins. */
   deniedModels?: string[];
   /** Priority order for quota switching, referencing existing native models. */
-  fallbackModels?: Partial<Record<"opencode" | "zcode", string[]>>;
+  fallbackModels?: Record<string, string[]>;
   /**
    * The identifier of the AI profile this project uses.
    *
@@ -26,12 +27,12 @@ export type LaunchPolicy = {
   allowedHarnesses: string[];
   preferredHarness: string;
   models: Record<string, string>;
-  fallbackModels?: Partial<Record<"opencode" | "zcode", string[]>>;
+  fallbackModels?: Record<string, string[]>;
   incidentExecution?: HealthExecutionProfile;
   projectRoutes?: Record<string, ProjectLaunchRoute>;
 };
 
-export type LaunchRuntimeOption = { id: string; name: string; active: boolean };
+export type LaunchRuntimeOption = { id: string; name: string; active: boolean; capabilities?: {quotaWait?: boolean; quotaFallback?: boolean} | null };
 
 /** The top-level parts of the launch policy document an editor may own. */
 export type LaunchPolicyField = "allowedHarnesses" | "preferredHarness" | "models" | "incidentExecution" | "projectRoutes";
@@ -46,12 +47,9 @@ export const LAUNCH_POLICY_FIELDS: readonly LaunchPolicyField[] = [
 
 export const DEFAULT_LAUNCH_POLICY: LaunchPolicy = {
   version: 1,
-  allowedHarnesses: ["codex", "zcode"],
-  preferredHarness: "codex",
-  models: {
-    codex: "gpt-6.1-sol",
-    zcode: "account:zai-individual-coding-plan/GLM-5.3-Flash$high",
-  },
+  allowedHarnesses: [],
+  preferredHarness: "",
+  models: {},
 };
 
 /** The document identity of a policy that was never saved. */
@@ -64,7 +62,6 @@ export const FALLBACK_LABELS: Record<string, string> = {
   claude: "Claude Code",
   qoder: "Qoder",
   hermes: "Hermes",
-  "fast-agent": "Fast Agent",
   chatgpt: "ChatGPT",
 };
 
@@ -117,7 +114,7 @@ export function updateProjectRouteModel(route: ProjectLaunchRoute, harness: stri
 export function removeProjectRouteHarness(route: ProjectLaunchRoute, harness: string): ProjectLaunchRoute {
   const updated = updateProjectRouteModel(route, harness, "");
   const fallbackModels = { ...route.fallbackModels };
-  if (harness === "opencode" || harness === "zcode") delete fallbackModels[harness];
+  delete fallbackModels[harness];
   return { ...updated, harnesses: route.harnesses.filter((item) => item !== harness),
     ...(route.fallbackModels === undefined ? {} : { fallbackModels }) };
 }
@@ -162,7 +159,7 @@ function parseModelPriorities(value: unknown): ProjectLaunchRoute["fallbackModel
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Порядок моделей имеет неверный формат");
   const result: NonNullable<ProjectLaunchRoute["fallbackModels"]> = {};
   for (const [harness, models] of Object.entries(value)) {
-    if ((harness !== "opencode" && harness !== "zcode") || !Array.isArray(models) || models.length > 8
+    if (!validAdapterId(harness) || !Array.isArray(models) || models.length > 8
       || !models.every((model) => typeof model === "string" && model.length > 0 && model.length <= 256 && !/[\u0000-\u0020\u007f]/u.test(model))) {
       throw new Error("Порядок моделей имеет неверный формат");
     }
@@ -390,7 +387,7 @@ export function sameProjectRoute(left?: ProjectLaunchRoute, right?: ProjectLaunc
   if (!sameStringMap(left.models, right.models)) return false;
   if (!sameStringList(left.allowedModels, right.allowedModels)) return false;
   if (!sameStringList(left.deniedModels, right.deniedModels)) return false;
-  for (const harness of ["opencode", "zcode"] as const) {
+  for (const harness of new Set([...Object.keys(left?.fallbackModels ?? {}), ...Object.keys(right?.fallbackModels ?? {})])) {
     if (!sameStringList(left.fallbackModels?.[harness], right.fallbackModels?.[harness])) return false;
     if ((left.fallbackModels?.[harness] === undefined) !== (right.fallbackModels?.[harness] === undefined)) return false;
   }
@@ -409,7 +406,7 @@ export function sameProjectRoute(left?: ProjectLaunchRoute, right?: ProjectLaunc
  * route change made elsewhere, and the other way round. The model map is
  * compared per harness, so two harnesses do not conflict with each other.
  */
-export type ProjectRoutePart = "harnesses" | "aliases" | "allowedModels" | "deniedModels" | "profileId" | `model:${string}` | `fallback:${"opencode" | "zcode"}`;
+export type ProjectRoutePart = "harnesses" | "aliases" | "allowedModels" | "deniedModels" | "profileId" | `model:${string}` | `fallback:${string}`;
 
 export function changedProjectRouteParts(
   left?: ProjectLaunchRoute,
@@ -423,7 +420,7 @@ export function changedProjectRouteParts(
       parts.add("allowedModels");
       parts.add("deniedModels");
       parts.add("profileId");
-      for (const harness of ["opencode", "zcode"] as const) if (left?.fallbackModels?.[harness] !== undefined || right?.fallbackModels?.[harness] !== undefined) parts.add(`fallback:${harness}`);
+      for (const harness of new Set([...Object.keys(left?.fallbackModels ?? {}), ...Object.keys(right?.fallbackModels ?? {})])) if (left?.fallbackModels?.[harness] !== undefined || right?.fallbackModels?.[harness] !== undefined) parts.add(`fallback:${harness}`);
       for (const harness of new Set([...Object.keys(left?.models ?? {}), ...Object.keys(right?.models ?? {})])) {
         parts.add(`model:${harness}`);
       }
@@ -436,7 +433,7 @@ export function changedProjectRouteParts(
   if (!sameStringList(left.allowedModels, right.allowedModels)) parts.add("allowedModels");
   if (!sameStringList(left.deniedModels, right.deniedModels)) parts.add("deniedModels");
   if ((left.profileId ?? undefined) !== (right.profileId ?? undefined)) parts.add("profileId");
-  for (const harness of ["opencode", "zcode"] as const) {
+  for (const harness of new Set([...Object.keys(left?.fallbackModels ?? {}), ...Object.keys(right?.fallbackModels ?? {})])) {
     if (!sameStringList(left.fallbackModels?.[harness], right.fallbackModels?.[harness])
       || (left.fallbackModels?.[harness] === undefined) !== (right.fallbackModels?.[harness] === undefined)) parts.add(`fallback:${harness}`);
   }
@@ -485,7 +482,7 @@ export function mergeProjectRouteParts(
     switch (part) {
       case "fallback:opencode":
       case "fallback:zcode": {
-        const harness = part.slice("fallback:".length) as "opencode" | "zcode";
+        const harness = part.slice("fallback:".length);
         const next = { ...merged.fallbackModels };
         const models = draft.fallbackModels?.[harness];
         if (models === undefined) delete next[harness];
@@ -722,9 +719,9 @@ export function useRuntimeModels() {
     let cancelled = false;
     void (async () => {
       try {
-        const result = await requestJson<{ adapters?: Array<{ id: string; name: string; active: boolean }> }>("/api/adapters");
+        const result = await requestJson<{ adapters?: LaunchRuntimeOption[] }>("/api/adapters");
         if (cancelled) return;
-        setRuntimes((result.adapters ?? []).filter((item) => item.active).map(({ id, name, active: isActive }) => ({ id, name, active: isActive })));
+        setRuntimes((result.adapters ?? []).filter((item) => item.active));
       } catch {
         if (!cancelled) setRuntimes([]);
       }
@@ -864,7 +861,7 @@ export function LaunchPolicySettings({ onOpenProjects }: { onOpenProjects?: () =
   const displayedHarnesses = [...new Set([
     ...runtimes.map(({ id }) => id),
     ...policy.allowedHarnesses,
-    policy.preferredHarness,
+    ...(policy.preferredHarness ? [policy.preferredHarness] : []),
   ])];
   const optionsForSelect = policy.allowedHarnesses.length > 0 ? policy.allowedHarnesses : displayedHarnesses;
   const projectRoutes = Object.entries(policy.projectRoutes ?? {}).sort(([left], [right]) => left.localeCompare(right));
@@ -901,7 +898,7 @@ export function LaunchPolicySettings({ onOpenProjects }: { onOpenProjects?: () =
         <label className="launch-policy-field"><span>Среда локального маршрута BezHarness</span>
           <select aria-label="Среда локального маршрута BezHarness" value={policy.incidentExecution?.runtime ?? ""} onChange={() => {
             draft.edit({ ...policy, incidentExecution: { ...INCIDENT_EXECUTION } }, "incidentExecution");
-          }}><option value="" disabled>Выберите среду</option><option value="opencode">OpenCode</option></select>
+          }}><option value="" disabled>Выберите среду</option><option value={INCIDENT_EXECUTION.runtime}>{labelFor(INCIDENT_EXECUTION.runtime, known)}</option></select>
         </label>
         <label className="launch-policy-field"><span>Модель локального маршрута BezHarness</span>
           <input type="text" maxLength={256} list={INCIDENT_MODEL_LIST_ID} value={policy.incidentExecution?.model ?? ""}

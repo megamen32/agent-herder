@@ -1,6 +1,6 @@
 import {chatFilters} from "../chat-filters.js";
 import type {ChatPage} from "../web/chat-query.js";
-import { latestHistoryHarnesses, shouldLoadOlder } from "../core/history/older-history.js";
+import { shouldLoadOlder } from "../core/history/older-history.js";
 import { detailQuery, resolveDetailHost, verifiedDetailAttributes } from './session-detail-identity.js';
 import {type AutocontinueHarness} from "./autocontinue-harnesses.js";
 import * as React from "react";
@@ -20,7 +20,7 @@ import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-pe
 import { ComposerStack, useCreateSession, splitKey, outboxStatusUrl, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, sameAttachmentOwner, uploadComposerAttachments, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { pausesDetailPolling } from "./session-error-text.js";
-import { AutomationSettingsDialog, useAutomationSettings, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
+import { AutomationSettingsDialog, useAutomationSettings, type AutopilotHarness } from "./harness-automation-settings.js";
 import "./tokens.css"; import "./styles.css"; import "./statistics-page.css"; import "./jobs-schedule.css";
 import "./codex-theme.css";
 import "./interface-polish.css";
@@ -65,7 +65,7 @@ import "./session-inspector.css";
 import "./composer-goal.css";
 import "./navigation.css"; import "./design.css";
 type SessionMessage = SessionMessageView;
-type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
+type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> & {quotaWait?: boolean; quotaFallback?: boolean} | null };
 type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
 const api = createApi();
 const keyOf = sessionKey;
@@ -353,7 +353,9 @@ function App() {
   const [permissionModeRead, setPermissionModeRead] = React.useState<PermissionModeRead>();
   const [permissionModeLoading, setPermissionModeLoading] = React.useState(false);
   const permissionModeReadOwner = React.useRef<string | undefined>(undefined);
-  const automation = useAutomationSettings(api);
+  const [harnessAdapters, setHarnessAdapters] = React.useState<CabinetAdapter[]>([]);
+  const {recoverableHarnesses, quotaAdapters, fallbackHarnesses} = React.useMemo(() => ({recoverableHarnesses: harnessAdapters.filter(row => row.capabilities?.recover === true).map(row => row.id), quotaAdapters: harnessAdapters.filter(row => row.capabilities?.quotaWait === true).map(row => ({id: row.id, fallback: row.capabilities?.quotaFallback === true})), fallbackHarnesses: harnessAdapters.filter(row => row.capabilities?.quotaFallback === true).map(row => row.id)}), [harnessAdapters]);
+  const automation = useAutomationSettings(api, recoverableHarnesses);
   const {autopilotPolicyDraft, runtimeSettingsDraft, loadAutopilotPolicy, loadRuntimeModels} = automation;
   const [autopilotOverview, setAutopilotOverview] = React.useState<{ global: boolean; harnesses: string[]; sessions: Array<{ harness: string; sessionId: string }> }>({ global: false, harnesses: [], sessions: [] });
   const autopilotOnByKey = React.useMemo(() => {
@@ -452,7 +454,7 @@ function App() {
   const [stopError, setStopError] = React.useState<string>();
   const creation = useCreateSession(api);
   const {showCreateSession, setShowCreateSession} = creation;
-  const [harnessAdapters, setHarnessAdapters] = React.useState<CabinetAdapter[]>([]); const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === (activeKey && splitKey(activeKey).harness))?.capabilities;
+  const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === (activeKey && splitKey(activeKey).harness))?.capabilities;
   const [modelMenuOpen, setModelMenuOpen] = React.useState(false);
   const [modelOptions, setModelOptions] = React.useState<string[]>([]);
   const [modelOptionsLoading, setModelOptionsLoading] = React.useState(false);
@@ -745,15 +747,13 @@ function App() {
     }
   }, [activeSession?.hostId, activeSession?.harness, activeSession?.id, showInspector]);
   React.useEffect(() => { void refreshPermissionModeState(); }, [refreshPermissionModeState]);
-  // Факты работы сессии нужны только правой панели: пока её нет, панель их не читает.
   const sessionFacts = useSessionFacts(activeSession, showInspector, details?.messages.length ?? 0);
-  // Машины флота для блока рабочего места: подпись машины и её точный идентификатор.
   const workTargetHosts = React.useMemo(() => directory.hosts.map((host) => ({ hostId: host.hostId, label: host.label })), [directory.hosts]);
-  // Модель, с которой уйдёт следующий ответ: выбранная пользователем иначе
+  // Модель для следующего ответа: выбранная пользователем или
   // текущая нативная. Пока выбранная не совпала с нативной, это видно по подписи.
   const composerModel = selectedModel ?? activeSession?.model;
   const composerModelPending = Boolean(selectedModel && activeSession?.model && selectedModel !== activeSession.model);
-  const localTranscriptAddress=React.useMemo<MeshAddress|undefined>(()=>localTranscriptAddressFor(directory.localHostId,activeSession,remoteSelection),[activeSession?.harness,activeSession?.id,activeSession?.remote,directory.localHostId,remoteSelection]);
+  const localTranscriptAddress=React.useMemo<MeshAddress|undefined>(()=>localTranscriptAddressFor(directory.localHostId,activeSession && detailsVerified && sameLocalDetail(details,directory.localHostId,activeSession.harness,activeSession.id) && details.history?.source === "herder-session-messages" ? activeSession : undefined,remoteSelection),[detailsVerified,details?.session,details?.history?.source,activeSession?.harness,activeSession?.id,activeSession?.remote,directory.localHostId,remoteSelection]);
   const sessionHistoryKnownEmpty = Boolean(detailsVerified && detailsFullVerified && !cachedDetails && activeSession && details
     && details.session?.id === activeSession.id && details.session?.harness === activeSession.harness
     && details.messages.length === 0 && details.history?.complete === true && details.history.source !== "unavailable");
@@ -770,7 +770,7 @@ function App() {
     const owns=()=>owner.isCurrent(token);
     setLocalTranscriptError("");setLocalTranscriptLoading(true);
     try{
-      const response=await fetchIntegratorTranscriptPage({address,expectedHostId:address.hostId,cursor,latest:latestHistoryHarnesses.has(address.harness)});
+      const response=await fetchIntegratorTranscriptPage({address,expectedHostId:address.hostId,cursor,latest:true});
       if(!owns())return;
       if(response.transcript.order==="latest" && (cursor || update==="refresh"))rememberPosition(update==="refresh");
       setLocalTranscript(current=>mergeTranscriptPageIfCurrent(current,response.transcript,owner,token,update));
@@ -784,7 +784,7 @@ function App() {
     void readLocalTranscript();
     return()=>localTranscriptOwnerRef.current?.cancel(localTranscriptKey);
   },[localTranscriptKey,readLocalTranscript,sessionHistoryKnownEmpty]);
-  useHistoryUpdates(localTranscriptAddress&&latestHistoryHarnesses.has(localTranscriptAddress.harness)?localTranscriptKey:"",
+  useHistoryUpdates(localTranscriptKey,
     detailsVerified&&!cachedDetails&&details&&details.session?.id===localTranscriptAddress?.nativeSessionId&&details.session?.harness===localTranscriptAddress?.harness
       ? details.messages.at(-1)?.id??"" : undefined,
     !!currentLocalTranscript&&!localTranscriptLoading,()=>void readLocalTranscript(undefined,"refresh"));
@@ -807,7 +807,7 @@ function App() {
     }
   },[turnFocusKey,currentLocalTranscript,linkedTurnId,localTranscriptLoading,readLocalTranscript]);
   const {autopilotSession, autopilotSessionSaving, autopilotSessionError, toggleAutopilotSession, inheritAutopilotSession, refreshAutopilotSession,
-    sessionAutostart, sessionAutostartSaving, sessionAutostartError, toggleSessionAutostart, inheritSessionAutostart, refreshSessionAutostart} = useSessionAutomation(api, activeSession, nativeCapabilities?.autopilot === true);
+    sessionAutostart, sessionAutostartSaving, sessionAutostartError, toggleSessionAutostart, inheritSessionAutostart, refreshSessionAutostart} = useSessionAutomation(api, activeSession, nativeCapabilities);
   const currentPage=chatPageRef.current?.key===query?chatPage:undefined;
   const listOptions=chatPage?.options??{hosts:[],cwds:[],projects:[],harnesses:[]};
   const effectiveListSettings=currentPage?.applied??chatFilters(params,listOptions);
@@ -833,7 +833,7 @@ function App() {
   const saveAutopilotPolicy = () => automation.saveAutopilotPolicy(activeSession ? refreshAutopilotSession : undefined);
   const toggleContinuationHarness = (harness: AutocontinueHarness) => automation.toggleContinuationHarness(harness, activeSession?.harness === harness ? refreshSessionAutostart : undefined);
   React.useEffect(() => { if (automationSettings) void loadRuntimeModels(); }, [automationSettings, loadRuntimeModels]);
-  const toggleGlobalContinuation = () => automation.toggleGlobalContinuation(activeSession && AUTOCONTINUE_HARNESSES.has(activeSession.harness) ? refreshSessionAutostart : undefined);
+  const toggleGlobalContinuation = () => automation.toggleGlobalContinuation(activeSession && nativeCapabilities?.recover === true ? refreshSessionAutostart : undefined);
   const openCreateSession = () => {
     void creation.prepare(sessions, selectedCreationHostId, listSettings.cwd);
     setShowJobs(false);
@@ -1362,7 +1362,7 @@ function App() {
   };
 
   const activeHarnessSupportsAutopilot = !activeSession || nativeCapabilities?.autopilot === true;
-  const activeHarnessSupportsAutocontinue = !activeSession || AUTOCONTINUE_HARNESSES.has(activeSession.harness);
+  const activeHarnessSupportsAutocontinue = !activeSession || nativeCapabilities?.recover === true;
   const activeAutopilotEnabled = activeSession
     ? (autopilotSession?.enabled ?? false)
     : Boolean(autopilotPolicyDraft?.enabled);
@@ -1461,7 +1461,7 @@ function App() {
         && ["unavailable","unknown-draft"].includes(details?.history?.source||"")
         && <ChatRead failure={details?.history?.source==='unknown-draft'?'Отправка первого сообщения не подтверждена.':'История чата недоступна.'} retry={()=>activeKey && void loadDetails(activeKey)}/>}
       <ChatHeader data={{showCreateSession, activeSession, showSessionList, loading, detailsLoading, detailsHydrating, setListSettings, setMobileView, setLayoutField, SHOW_DEBUG_TIMINGS, sessionsTimingMs, activeKey, latestTimingMs, hydrateTimingMs, remoteSelection, workTargetHosts, directory, layout, chatMenuContent, loadSessions, loadDetails, dedicatedSection, showInspector, setSessionSettingsReturn, setShowInspector}} />
-      {automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, autopilotHarnesses: new Set(harnessAdapters.filter(adapter => adapter.capabilities?.autopilot === true).map(adapter => adapter.id)), settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
+      {automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, quotaAdapters, fallbackHarnesses, autopilotHarnesses: new Set(harnessAdapters.filter(adapter => adapter.capabilities?.autopilot === true).map(adapter => adapter.id)), settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
       {!!details?.children?.length && <details className="subagents-panel"><summary>Субагенты <span>{details.children.length}</span></summary><div className="subagents-list">{details.children.map((child) => <button className="subagent-row" key={keyOf(child)} onClick={() => { selectSession(keyOf(child)); setMobileView("chat"); }}><span className={`status-dot status-${statusClass(child.status)}`} /><span><strong>{child.title || child.id}</strong><small>{typeof child.meta?.agentRole === "string" ? child.meta.agentRole : statusLabel(child.status)} · {child.id}</small></span></button>)}</div></details>}
       {!showCreateSession && <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
         onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlderLocalPage();}}>
@@ -1511,7 +1511,7 @@ function App() {
         changeSessionModel, appendVoiceTranscript, stopError, stopSending, supportsSteer, canOfferSendMode, clickSendButton
       }} />}
     </section>}
-    {!dedicatedSection && activeKey && showInspector && !showCreateSession && <SessionInspector data={{activeKey, activeSession, sessionSettingsReturn, closeSessionInspector, sessionAutostart, sessionAutostartSaving, sessionAutostartError, inheritSessionAutostart, toggleSessionAutostart, autopilotSession, autopilotSessionSaving, autopilotSessionError, autopilotPolicyDraft, inheritAutopilotSession, toggleAutopilotSession, permissionModeLoading, permissionModeRead, refreshPermissionModeState, sessionFacts, selectedModel, details, remoteSelection, detailAttributes, detailsVerified, cachedDetails, visualizationUrl, sending, runAction, detailsError}} />}
+    {!dedicatedSection && activeKey && showInspector && !showCreateSession && <SessionInspector data={{nativeCapabilities, activeKey, activeSession, sessionSettingsReturn, closeSessionInspector, sessionAutostart, sessionAutostartSaving, sessionAutostartError, inheritSessionAutostart, toggleSessionAutostart, autopilotSession, autopilotSessionSaving, autopilotSessionError, autopilotPolicyDraft, inheritAutopilotSession, toggleAutopilotSession, permissionModeLoading, permissionModeRead, refreshPermissionModeState, sessionFacts, selectedModel, details, remoteSelection, detailAttributes, detailsVerified, cachedDetails, visualizationUrl, sending, runAction, detailsError}} />}
   </main>;
 }
 

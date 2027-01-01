@@ -16,7 +16,7 @@ test('ordinary forms and shared items keep their option descriptions',()=>{
  assert.deepEqual(pendingQuestions(cards),cards);
 });
 test('every source is listed in the common shape; duplicates and resolved rows are not',()=>{
- const cards=['workflow','codex','claude','goal','opencode','human_request'].map(s=>card(s));
+ const cards=['workflow','codex','claude','goal','opencode','human_request','fixture-adapter'].map(s=>card(s));
  assert.deepEqual(pendingQuestions(cards),cards);
  assert.deepEqual(pendingQuestions([cards[0],{...cards[0],title:'other'}]),[]);
  assert.deepEqual(pendingQuestions([{...cards[0],status:'resolved'},{...cards[0],id:'https://evil'}]),[]);

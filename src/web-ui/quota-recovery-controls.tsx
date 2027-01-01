@@ -1,6 +1,6 @@
 import * as React from "react";
 
-export type QuotaRecoverySession = { harness: string; id: string; cwd: string };
+export type QuotaRecoverySession = { harness: string; id: string; cwd: string; fallback?: boolean };
 export type WaitForQuotaSource = "session" | "harness" | "global" | "default" | string;
 export type WaitForQuotaSettings = {
   waitForQuota: boolean;
@@ -10,12 +10,8 @@ export type WaitForQuotaSettings = {
   waitForQuotaSource: WaitForQuotaSource;
   waitForQuotaOverride?: boolean | null;
 };
-export const QUOTA_RECOVERY_HARNESSES = ["opencode", "zcode", "codex"] as const;
-const HARNESS_LABELS: Record<(typeof QUOTA_RECOVERY_HARNESSES)[number], string> = {
-  opencode: "OpenCode",
-  zcode: "ZCode",
-  codex: "Codex",
-};
+export type QuotaAdapter = { id: string; fallback: boolean };
+const NO_QUOTA_ADAPTERS: readonly QuotaAdapter[] = [];
 
 export type QuotaRecoveryMode = "off" | "fallback" | "wait" | "fallback-then-wait";
 export function quotaRecoveryMode(wait: boolean, fallback: boolean): QuotaRecoveryMode {
@@ -37,8 +33,8 @@ function ModelSwitchToggle({ setting, label, disabled, onChange }: {
       disabled={disabled} onChange={event => onChange(event.target.checked)} />
   </label>;
 }
-function modeOptions(codex = false) {
-  return <><option value="off">Выключено</option>{!codex && <option value="fallback">Переключиться на запасную модель</option>}<option value="wait">Ждать квоту исходной модели</option>{!codex && <option value="fallback-then-wait">Запасные модели, затем ждать исходную</option>}</>;
+function modeOptions(waitOnly = false) {
+  return <><option value="off">Выключено</option>{!waitOnly && <option value="fallback">Переключиться на запасную модель</option>}<option value="wait">Ждать квоту исходной модели</option>{!waitOnly && <option value="fallback-then-wait">Запасные модели, затем ждать исходную</option>}</>;
 }
 
 export type WaitForQuotaScope =
@@ -111,7 +107,7 @@ function sourceLabel(source: WaitForQuotaSource): string {
  * The caller mounts one copy without a session for global/harness switches and
  * another with the selected session for its independent override.
  */
-export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySession }) {
+export function QuotaRecoveryControls({ session, adapters = NO_QUOTA_ADAPTERS }: { session?: QuotaRecoverySession; adapters?: readonly QuotaAdapter[] }) {
   const [globalSetting, setGlobalSetting] = React.useState<WaitForQuotaSettings>();
   const [harnessSettings, setHarnessSettings] = React.useState<Partial<Record<string, WaitForQuotaSettings>>>({});
   const [sessionSetting, setSessionSetting] = React.useState<WaitForQuotaSettings>();
@@ -128,17 +124,17 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
       } else {
         const [global, ...harnessResults] = await Promise.all([
           readWaitForQuota({ kind: "global" }),
-          ...QUOTA_RECOVERY_HARNESSES.map((harness) => readWaitForQuota({ kind: "harness", harness })),
+          ...adapters.map(({id: harness}) => readWaitForQuota({ kind: "harness", harness })),
         ]);
         setGlobalSetting(global);
-        setHarnessSettings(Object.fromEntries(QUOTA_RECOVERY_HARNESSES.map((harness, index) => [harness, harnessResults[index]!] as const)));
+        setHarnessSettings(Object.fromEntries(adapters.map(({id: harness}, index) => [harness, harnessResults[index]!] as const)));
       }
     } catch {
       setError("Не удалось загрузить настройку ожидания квоты. Попробуйте обновить её ещё раз.");
     } finally {
       setLoading(false);
     }
-  }, [session?.harness, session?.id, session?.cwd]);
+  }, [session?.harness, session?.id, session?.cwd, adapters]);
 
   React.useEffect(() => { void refreshSettings(); }, [refreshSettings]);
 
@@ -166,15 +162,15 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
       <legend>Восстановление после квоты</legend>
       <p className="settings-help">{UNKNOWN_QUOTA_HELP}</p>
       {setting && <>
-        {session.harness !== "codex" && <ModelSwitchToggle setting={setting} label="Автопереключение моделей текущей сессии" disabled={Boolean(saving)}
+        {session.fallback === true && <ModelSwitchToggle setting={setting} label="Автопереключение моделей текущей сессии" disabled={Boolean(saving)}
           onChange={enabled => void save({ kind: "session", session }, "session", setting.waitForQuota, enabled)} />}
         <label className="launch-policy-field"><span>Поведение при исчерпании квоты</span>
           <select aria-label="Политика квоты для текущей сессии" disabled={Boolean(saving)}
-            value={quotaRecoveryMode(setting.waitForQuota, session.harness === "codex" ? false : setting.fallbackForQuota === true)}
+            value={quotaRecoveryMode(setting.waitForQuota, session.fallback !== true ? false : setting.fallbackForQuota === true)}
             onChange={event => { const flags = quotaRecoveryModeFlags(event.target.value as QuotaRecoveryMode); void save({kind:"session",session},"session",flags.waitForQuota,flags.fallbackForQuota); }}>
-            {modeOptions(session.harness === "codex")}
+            {modeOptions(session.fallback !== true)}
           </select></label>
-        {session.harness === "codex" && <p className="settings-help">Codex: ожидание исходной модели. Независимая квота запасных моделей не подтверждена.</p>}
+        {session.fallback !== true && <p className="settings-help">Ожидание исходной модели. Независимая квота запасных моделей не подтверждена.</p>}
         <label className="runtime-toggle-setting timeout-setting">
           <span><strong>Продолжить эту сессию после восстановления квоты</strong>
             <small>Сейчас {setting.waitForQuota ? "включено" : "выключено"}; значение берётся из настройки: {sourceLabel(setting.waitForQuotaSource)}.</small>
@@ -209,20 +205,20 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
       </select><small>Codex использует только ожидание; список приоритетов хранится отдельно и не включает политику.</small>
     </label>}
     <div className="harness-automation-list" aria-label="Ожидание квоты по средам">
-      {QUOTA_RECOVERY_HARNESSES.map((harness) => {
+      {adapters.map(({id: harness, fallback}) => {
         const setting = harnessSettings[harness];
-        return <section className="harness-setting-row" key={harness} aria-label={`Ожидание квоты · ${HARNESS_LABELS[harness]}`}>
-          <div><strong>{HARNESS_LABELS[harness]}</strong><small>{setting ? `Переключение: ${setting.fallbackForQuota ? "включено" : "выключено"} · ожидание квоты: ${setting.waitForQuota ? "включено" : "выключено"}` : "Не загружено"}</small>
+        return <section className="harness-setting-row" key={harness} aria-label={`Ожидание квоты · ${harness}`}>
+          <div><strong>{harness}</strong><small>{setting ? `Переключение: ${setting.fallbackForQuota ? "включено" : "выключено"} · ожидание квоты: ${setting.waitForQuota ? "включено" : "выключено"}` : "Не загружено"}</small>
             {setting && (typeof setting.waitForQuotaOverride === "boolean" || typeof setting.fallbackForQuotaOverride === "boolean") && <button type="button" className="inherit-button" disabled={Boolean(saving)}
               onClick={() => void save({ kind: "harness", harness }, harness, null, null)}>Использовать общую настройку</button>}
           </div>
-          {setting && harness !== "codex" && <ModelSwitchToggle setting={setting} label={`Автопереключение моделей · ${HARNESS_LABELS[harness]}`} disabled={Boolean(saving)}
+          {setting && fallback && <ModelSwitchToggle setting={setting} label={`Автопереключение моделей · ${harness}`} disabled={Boolean(saving)}
             onChange={enabled => void save({ kind: "harness", harness }, harness, setting.waitForQuota, enabled)} />}
-          <label className="launch-policy-field"><span className="sr-only">Политика квоты · {HARNESS_LABELS[harness]}</span>
-            <select aria-label={`Политика квоты · ${HARNESS_LABELS[harness]}`} disabled={!setting || Boolean(saving)}
-              value={setting ? quotaRecoveryMode(setting.waitForQuota, harness === "codex" ? false : setting.fallbackForQuota === true) : "off"}
+          <label className="launch-policy-field"><span className="sr-only">Политика квоты · {harness}</span>
+            <select aria-label={`Политика квоты · ${harness}`} disabled={!setting || Boolean(saving)}
+              value={setting ? quotaRecoveryMode(setting.waitForQuota, !fallback ? false : setting.fallbackForQuota === true) : "off"}
               onChange={event => { const flags=quotaRecoveryModeFlags(event.target.value as QuotaRecoveryMode); void save({kind:"harness",harness},harness,flags.waitForQuota,flags.fallbackForQuota); }}>
-              {modeOptions(harness === "codex")}
+              {modeOptions(!fallback)}
             </select>
           </label>
         </section>;

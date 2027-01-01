@@ -12,6 +12,8 @@ const session = { id: sessionId, hostId, harness, title: "Declaration fixture", 
 const api = `/api/sessions/${harness}/${sessionId}`;
 const browser = await chromium.launch({ executablePath: process.env.HERDER_FIXTURE_CHROMIUM });
 try {
+  const screenshots = process.env.HERDER_FIXTURE_SCREENSHOTS;
+  if (screenshots) await fs.mkdir(screenshots, {recursive: true});
   for (const [queueProcessing, serviceTier] of [[true, false], [false, true]]) {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const unexpected = [], queueReads = [], tierReads = [];
@@ -79,6 +81,7 @@ try {
         assert.deepEqual(tierReads, []);
       }
       assert.deepEqual(unexpected, []);
+      if (screenshots) await page.screenshot({path: path.join(screenshots, queueProcessing ? "queue.png" : "response-mode.png")});
       console.log(`${harness}: queue button=${await resume.count()}, response-mode control=${await tier.count()}`);
     } finally {
       await page.context().close();

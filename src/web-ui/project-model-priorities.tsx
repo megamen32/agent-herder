@@ -170,23 +170,26 @@ export function projectsLoadNotice(error: string): string {
 }
 
 /** Priority references only: the model catalog and project permissions stay authoritative. */
-export function ProjectModelPriorities({ project, route, policy, catalog, disabled, onChange }: {
+export function ProjectModelPriorities({ project, route, policy, catalog, fallbackHarnesses, disabled, onChange }: {
   project: string;
   route: ProjectLaunchRoute;
   policy: LaunchPolicy;
   catalog: Record<string, string[]>;
+  fallbackHarnesses: ReadonlySet<string>;
   disabled?: boolean;
   onChange: (route: ProjectLaunchRoute) => void;
 }) {
+  const harnesses = route.harnesses.filter(harness => fallbackHarnesses.has(harness));
+  if (!harnesses.length) return null;
   return <section className="projects-field" aria-label={`Автопереключение моделей проекта ${project}`}>
     <strong>Приоритет моделей при исчерпании квоты</strong>
     <p className="settings-help">Включатель находится в «Автопродолжение → Автопереключение моделей». Здесь задаётся порядок уже доступных моделей. Разрешения проекта действуют на каждую попытку; новая модель в реестре не создаётся.</p>
-    {route.harnesses.filter((harness): harness is "opencode" | "zcode" => harness === "opencode" || harness === "zcode").map(harness => {
+    {harnesses.map(harness => {
       const override = route.fallbackModels?.[harness];
       const inherited = override === undefined;
       const models = override ?? policy.fallbackModels?.[harness] ?? [];
       const available = [...new Set([...(catalog[harness] ?? []), ...(route.allowedModels ?? [])])]
-        .filter(model => isRecoveryModelReference(model, harness) && !routeModelViolation(route, model) && !models.includes(model));
+        .filter(model => isRecoveryModelReference(model) && !routeModelViolation(route, model) && !models.includes(model));
       const change = (next?: string[]) => {
         const fallbackModels = { ...route.fallbackModels };
         if (next === undefined) delete fallbackModels[harness];
@@ -195,7 +198,7 @@ export function ProjectModelPriorities({ project, route, policy, catalog, disabl
         onChange({ ...route, fallbackModels });
       };
       return <div key={harness}>
-        <label className="runtime-toggle-setting"><span>{harness === "opencode" ? "OpenCode" : "ZCode"}: использовать общий порядок</span>
+        <label className="runtime-toggle-setting"><span>{harness}: использовать общий порядок</span>
           <input type="checkbox" checked={inherited} disabled={disabled} aria-label={`Общий порядок моделей ${harness} проекта ${project}`}
             onChange={event => change(event.target.checked ? undefined : [...models])} />
         </label>

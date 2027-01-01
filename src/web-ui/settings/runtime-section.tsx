@@ -69,7 +69,7 @@ export function sessionsOf(body: unknown): number {
 }
 
 export function RuntimeSection(): React.ReactElement {
-  const [harness, setHarness] = React.useState("opencode");
+  const [harness, setHarness] = React.useState("");
   const [models, setModels] = React.useState<RuntimeModels | null>(null);
   const [fleet, setFleet] = React.useState<RuntimeFleet | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -148,7 +148,7 @@ export function RuntimeSection(): React.ReactElement {
           <input
             value={harness}
             onChange={(event) => setHarness(event.target.value)}
-            placeholder="opencode"
+            placeholder="Идентификатор среды"
             aria-label="Среда исполнения для каталога моделей"
           />
         </label>

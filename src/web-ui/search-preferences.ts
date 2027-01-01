@@ -1,3 +1,5 @@
+import { validAdapterId } from "./adapter-preferences.js";
+
 export type SearchHarness = string;
 
 export type SessionSearchPreferences = { query: string };
@@ -49,7 +51,7 @@ function validDate(value: unknown): string {
 
 function normalizeHarnesses(value: unknown): SearchHarness[] | null {
   if (!Array.isArray(value)) return null;
-  return [...new Set(value.filter((item): item is SearchHarness => typeof item === "string" && item.length <= 128 && item.trim() === item && item !== ""))];
+  return [...new Set(value.filter(validAdapterId))];
 }
 
 export function readSessionSearchPreferences(storage: Storage): SessionSearchPreferences {

@@ -1,5 +1,5 @@
 /** Префиксы провайдера в имени модели: `anthropic.MiniMax-…` → `MiniMax-…`. */
-const PROVIDER_PREFIXES = new Set(["anthropic", "openai", "google", "meta", "minimax", "deepseek", "qwen", "zai", "mistral", "xai"]);
+const PROVIDER_PREFIXES = /^(anthropic|openai|google|meta|minimax|deepseek|qwen|zai|mistral|xai)$/i;
 
 /** Подпись модели для чипа: короткое имя без префикса провайдера. */
 export const shortModelLabel = (model?: string): string => {
@@ -8,7 +8,7 @@ export const shortModelLabel = (model?: string): string => {
   const tail = trimmed.split("/").pop() || trimmed;
   const [head, ...rest] = tail.split(".");
   // точку режем только у известного провайдера: в самой модели точки значимы (M3.1, gpt-6.1)
-  return rest.length && PROVIDER_PREFIXES.has(head.toLowerCase()) ? rest.join(".") : tail;
+  return rest.length && PROVIDER_PREFIXES.test(head) ? rest.join(".") : tail;
 };
 
 /**
