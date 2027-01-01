@@ -48,3 +48,18 @@ def test_the_job_that_packs_the_release_waits_for_nothing_that_a_push_skips():
     # GitHub skips a job without a status function when any job before it was skipped:
     # main then has no release-binaries and no server can install it.
     assert ancestors_only_for_pull_requests(WORKFLOW.read_text(), "rust-core") == []
+
+
+def test_full_http_lane_executes_the_whole_crate():
+    text = WORKFLOW.read_text()
+    job = text.split("\n  rust-core-tests:\n", 1)[1].split("\n  rust-fast:\n", 1)[0]
+    commands = [line.strip() for line in job.splitlines()
+                if "cargo test" in line and "crates/herder-http/Cargo.toml" in line]
+    # The explicit ignored test needs its built bootstrap and remains separate;
+    # all ordinary integration, library and binary tests share one invocation.
+    ordinary = [line for line in commands if "--ignored" not in line]
+    assert ordinary == [
+        "run: umask 077; cargo test --locked --manifest-path crates/herder-http/Cargo.toml"
+    ]
+    assert len(commands) == 2
+    assert "timeout-minutes: 30" in job
