@@ -250,6 +250,19 @@ native execution key. A same-source resume therefore observes the original
 decisions, including a later recorded failure. An uncertain native receipt
 returns `exec_reconcile_required`.
 
+A script can opt a read or otherwise safe-to-repeat command into one
+replacement attempt with `exec({ argv: [...], onCut: "repeat" })`. Herder
+first checks the original receipt. A completed command is not repeated, and a
+command with a still-visible supervisor or recorded process is not repeated.
+If the supervisor was lost and the recorded processes are gone, Herder saves
+the original attempt and prepares a replacement with a separate durable
+execution key. Restarting again does not grant another attempt. This option
+does not apply to ordinary command failures, timeouts or explicit STOP. If
+cleanup cannot confirm an execution's outcome, a workflow finishing
+automatically can fail with an error without reporting the process as stopped
+or freeing its reserved process slot. Explicit STOP still waits for evidence
+that the process has stopped.
+
 For a run that has already admitted native work, changing the source with
 `source: "latest"` or requesting `rerun` is refused with
 `exec_idempotency_conflict`. Start a new run explicitly when a new execution is

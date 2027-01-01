@@ -25,15 +25,15 @@ fn open_goals_come_first_and_closed_ones_on_request() {
 
 #[test]
 fn page_quotes_what_agents_wrote() {
-    let text = goals_text("t", "L", &topic(), false, &Listing::default());
+    let text = goals_text("t", "L", &topic(), false, &Listing::default(), 0);
     for part in [
-        "new [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
+        "new (legacy:new) [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
         "To do, 1 left:\n> [in_progress] x\n> [cancelled] y\n",
         "Closed: 1. With them: L/goals?all=1",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default()).contains("(no open goals)"));
+    assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default(), 0).contains("(no open goals)"));
 }
 
 #[test]
@@ -42,8 +42,35 @@ fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
     for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
         let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
         let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
-        let got = answered(&channel, line, Some(&answer), 0);
+        let got = answered(&channel, line, Some(&answer), None, 0);
         assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
+    }
+}
+
+#[test]
+fn an_answer_for_a_previous_brief_is_not_applied() {
+    let version = hand_out::brief_revision("do", Some("old check"));
+    for planned in ["", r#","level":"goal""#, r#","until":"after the move""#] {
+        let file = format!(r#"{{"type":"task","id":"a","from":"lead","assignee":"w1","state":"active","size":"S","text":"do","check":"new check","note":"previous progress"{planned}}}"#);
+        let channel = fold(&file);
+        for outcome in [hand_out::Ended::Done, hand_out::Ended::Lost] {
+            let answer = hand_out::Answer { outcome, result: "proof for the old check".into(), again: 0, gpt_refused: false, until: None };
+            let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
+            let line = answered(&channel, line, Some(&answer), Some(&version), 0);
+            let updated = fold(&format!("{file}\n{}", super::super::channel::render_entry(&super::super::channel::Entry::Task(line))));
+            let task = &updated.tasks["a"];
+            assert_eq!(task.goal.check.as_deref(), Some("new check"));
+            assert_eq!(task.size, Some(Size::S));
+            if outcome == hand_out::Ended::Lost {
+                assert_eq!(task.goal.state, GoalState::Blocked, "{planned}");
+                assert_eq!(task.assignee.as_deref(), Some("lead"));
+                assert!(task.goal.note.as_deref().unwrap().contains("may still be at it"));
+            } else {
+                assert_eq!(task.goal.state, GoalState::Open, "{planned}");
+                assert_eq!(task.goal.note.as_deref(), Some("previous progress"));
+                assert_eq!(task.assignee, None);
+            }
+        }
     }
 }
 
@@ -55,7 +82,7 @@ fn a_quota_answer_frees_the_item_until_the_reset_unless_somebody_else_has_it() {
     for (holder, freed) in [("herder-hands-r0", true), ("dot", false)] {
         let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S","state":"active","assignee":"{holder}","at":"1970-01-01T00:00:00Z"}}"#) + "\n";
         let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
-        let line = answered(&fold(&file), line, Some(&answer), 0);
+        let line = answered(&fold(&file), line, Some(&answer), None, 0);
         assert_eq!((line.goal.state.is_some(), line.due.is_some(), line.assignee.is_some()), (freed, freed, freed));
         if !freed { continue }
         let channel = fold(&(file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n"));
@@ -74,7 +101,7 @@ fn a_gpt_refusal_is_kept_on_planned_items_too() {
             let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","state":"active","assignee":"{holder}",{planned}}}"#) + "\n";
             let answer = hand_out::Answer { outcome: hand_out::Ended::Done, result: "why".into(), again: 0, gpt_refused: refused, until: None };
             let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
-            let line = answered(&fold(&file), line, Some(&answer), 0);
+            let line = answered(&fold(&file), line, Some(&answer), None, 0);
             let channel = fold(&(file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n"));
             assert_eq!(channel.tasks["a"].without_gpt, kept, "{planned} {refused} {holder}");
         }
@@ -99,7 +126,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     assert_eq!(json!(before.away), json!([{"instance": "oc", "model": "zai/glm"}]), "the places to move to at once");
     let answer = hand_out::Answer { outcome: hand_out::Ended::Refused, result: "cyber_policy".into(), again: 0, gpt_refused: true, until: None };
     let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
-    let line = answered(&fold(&file), line, Some(&answer), 0);
+    let line = answered(&fold(&file), line, Some(&answer), None, 0);
     let reread = file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n";
     let after = starts(&reread);
     assert_eq!(after.len(), 1, "the item is free again: {reread}");
@@ -153,7 +180,7 @@ fn items_that_need_somebody_come_first() {
     assert_eq!(areas_json("t", &channel), [json!({"topic": "t", "member": "dot", "areas": ["*"]})]);
     let item = task_json(&channel, "t", &channel.tasks["pay"], 0);
     assert_eq!((&item["needsOwner"], &item["state"]), (&json!(true), &json!("open")));
-    let page = goals_text("t", "L", &channel, false, &Listing::default());
+    let page = goals_text("t", "L", &channel, false, &Listing::default(), 0);
     for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {
         assert!(page.contains(part), "{part}: {page}");
     }
@@ -181,8 +208,64 @@ fn follow_is_read_as_a_value_or_as_its_word() {
         (json!(""), Err("invalid_arguments")),
         (json!(1), Err("invalid_arguments")),
     ] {
-        let read = decode::<SetArgs>(json!({"me": "a", "follow": follow}));
-        assert_eq!(read.map(|args| args.follow), expected, "{follow}");
+        let read = refusal::arguments::<SetArgs>(json!({"me": "a", "follow": follow}))
+            .map(|args| args.follow)
+            .map_err(|refusal| refusal.code);
+        assert_eq!(read, expected, "{follow}");
     }
-    assert_eq!(decode::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
+    assert_eq!(refusal::arguments::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let invoke = |mark: Option<&str>, n, tool, mut args: Value| {
+        let ctx = Context {
+            now_ms: 0, at: format!("t{n}"), new_id: format!("m-{n}"), new_key: "test".into(),
+            via: "test".into(), session: None, mark: mark.map(str::to_owned),
+            public_base: "https://herder.example".into(), harnesses: Default::default,
+        };
+        args["topic"] = json!("p");
+        args["me"] = json!("dot");
+        super::super::mailbox::call(&store, tool, args, &ctx).unwrap()
+    };
+    let set = |mark, n, args| invoke(mark, n, "goal_set", args);
+    let list = |n| invoke(None, n, "goal_list", json!({}));
+    let first = set(Some("one"), 1, json!({"text":"first"}));
+    let second = set(Some("two"), 2, json!({"text":"second"}));
+    let one = &first["goal"]["id"];
+    let two = &second["goal"]["id"];
+    assert!(one.is_string() && two.is_string() && one != two, "{first} {second}");
+    assert_eq!(second["otherActive"][0]["id"], *one);
+    assert_eq!(second["otherActive"][0]["since"], "t1");
+    assert_eq!(second["otherActive"][0]["close"]["goalId"], *one);
+    assert_eq!(list(3)["goals"].as_array().unwrap().len(), 2);
+
+    let ambiguous = set(None, 4, json!({"state":"done"}));
+    assert_eq!(ambiguous["code"], "ambiguous_goal");
+    let candidates = ambiguous["candidates"].as_array().unwrap();
+    assert!(candidates.iter().any(|goal| goal["id"] == *one));
+    assert!(candidates.iter().any(|goal| goal["id"] == *two));
+    assert_eq!(list(5)["goals"].as_array().unwrap().len(), 2);
+
+    let repeat = set(Some("one"), 6, json!({"text":"first","note":"more proof"}));
+    assert_eq!(repeat["goal"]["id"], *one);
+    assert_eq!(repeat["goal"]["note"], "more proof");
+    assert_eq!(list(7)["goals"].as_array().unwrap().len(), 2);
+    let other = set(Some("three"), 8, json!({"text":"first"}));
+    let three = &other["goal"]["id"];
+    assert!(three.is_string() && three != one, "same text, different chat: {other}");
+    assert_eq!(set(Some("two"), 9, json!({"state":"done"}))["goal"]["id"], *two);
+    assert_eq!(set(Some("one"), 10, json!({"state":"done"}))["goal"]["id"], *one);
+    assert_eq!(set(None, 11, json!({"state":"done"}))["goal"]["id"], *three);
+    assert_eq!(list(12)["goals"], json!([]));
+    let retry = set(Some("one"), 13, json!({"text":"first"}));
+    assert_eq!(retry["goal"]["id"], *one);
+    assert_eq!(retry["goal"]["state"], "done");
+
+    let new = set(Some("one"), 14, json!({"text":"next"}));
+    assert_eq!(set(None, 15, json!({"goalId":new["goal"]["id"],"state":"cancelled"}))["goal"]["state"], "cancelled");
+    assert_eq!(list(16)["goals"], json!([]));
 }

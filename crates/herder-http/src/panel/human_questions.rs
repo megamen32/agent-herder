@@ -5,6 +5,8 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}}
 use serde::Deserialize;
 use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
+mod turns;
+mod why;
 mod forms;
 mod common;
 pub(crate) mod shared;
@@ -46,14 +48,15 @@ async fn within<T>(work: impl std::future::Future<Output = T>, limit: std::time:
 /// `failed_sources`; `sources` lists every source asked.
 async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Error> {
     let sources = panel.sources();
+    let gate = &turns::gate();
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
-        within(source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten()
+        turns::read(gate,limit,||source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone())).await
     }));
     let codex = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Codex)).map(|source| async move {
-        (source,within(source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten())
+        (source,turns::read(gate,limit,||source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone())).await)
     }));
     let claude = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Claude)).map(|source| async move {
-        (source,within(source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten())
+        (source,turns::read(gate,limit,||source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone())).await)
     }));
     let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
     let goals=async {within(panel.call("goal_list",json!({"brief":false})),limit).await.and_then(Result::ok)};
@@ -109,26 +112,22 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
     for (source,result) in sources.iter().zip(ordinary) {
         let name=format!("human_request:{}:{}",source.host,source.instance);
         asked.insert(name.clone());
-        failed.insert(name.clone());
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
-        let Some(rows)=data["questions"].as_array() else {continue};
-        let mut partial=data["partial"]==true;
-        for row in rows {
-            if let Some(item)=ordinary_row(row) {insert(item,&name);} else {partial=true;}
+        let (rows,mut said)=why::rows(result.as_ref());
+        for row in &rows {
+            if let Some(item)=ordinary_row(row) {insert(item,&name);} else {said=Some(why::UNREADABLE_ROW.into());}
         }
-        if !partial {failed.remove(&name);}
+        why::note(&name,said.as_deref());
+        if said.is_some() {failed.insert(name);}
     }
     for (source,result) in codex {
         let name=format!("codex:{}:{}",source.host,source.instance);
         asked.insert(name.clone());
-        failed.insert(name.clone());
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
-        let Some(rows)=data["questions"].as_array() else {continue};
-        let mut partial=data["partial"]==true;
-        for row in rows {
-            if let Some(item)=codex_row(row) {insert(item,&name);} else {partial=true;}
+        let (rows,mut said)=why::rows(result.as_ref());
+        for row in &rows {
+            if let Some(item)=codex_row(row) {insert(item,&name);} else {said=Some(why::UNREADABLE_ROW.into());}
         }
-        if !partial {failed.remove(&name);}
+        why::note(&name,said.as_deref());
+        if said.is_some() {failed.insert(name);}
     }
     // Reject duplicate Claude question IDs rather than silently choosing a
     // different owner source. The native ID binds the registered target.
@@ -138,18 +137,16 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         let host=&source.host;
         let name=format!("claude:{host}:{}",source.instance);
         asked.insert(name.clone());
-        failed.insert(name.clone());
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
-        let Some(rows)=data["questions"].as_array() else {continue};
-        let mut partial=data["partial"]==true;
-        for row in rows {
+        let (rows,mut said)=why::rows(result.as_ref());
+        for row in &rows {
             if let Some(mut item)=claude_row(row,host) {
                 item["origin"]=json!(name);
                 let id=item["id"].as_str().unwrap().to_owned();
-                if claude_items.insert(id.clone(),item).is_some() {ambiguous.insert(id);partial=true;}
-            } else {partial=true;}
+                if claude_items.insert(id.clone(),item).is_some() {ambiguous.insert(id);said=Some("the same question from two sources".into());}
+            } else {said=Some(why::UNREADABLE_ROW.into());}
         }
-        if !partial {failed.remove(&name);}
+        why::note(&name,said.as_deref());
+        if said.is_some() {failed.insert(name);}
     }
     for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item,"claude");}}
     // Dot pickers come from reads herder already made: a local memory, never a
@@ -207,6 +204,9 @@ fn ordinary_row(row:&Value)->Option<Value> {
     if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
     if user {item["question"]=json!(row["question"].as_str()?);}
     if row["delivery"]=="unconfirmed" {item["delivery"]=json!("unconfirmed");}
+    if user && read_only && row["reply_in_chat"]==true && row["delivery"]!="unconfirmed" {
+        item["reply_in_chat"]=json!(true);
+    }
     if !read_only {
         let options=row["options"].as_array().map_or(&[][..],Vec::as_slice);
         if options.len()>herder::application::human_request::choices::MAX_OPTIONS
@@ -409,6 +409,13 @@ mod tests {
         let hidden=ordinary_row(&secret).unwrap();
         assert_eq!(hidden["read_only"],true);
         assert!(!hidden.to_string().contains("PRIVATE"));
+        assert!(hidden.get("reply_in_chat").is_none());
+        let mut plain=user.clone();
+        plain["read_only"]=json!(true);
+        plain["reply_in_chat"]=json!(true);
+        assert_eq!(ordinary_row(&plain).unwrap()["reply_in_chat"],true);
+        plain["delivery"]=json!("unconfirmed");
+        assert!(ordinary_row(&plain).unwrap().get("reply_in_chat").is_none());
         let too_many=json!(["1","2","3","4","5","6","7"].map(|l|json!({"label":l})));
         let mut filed=user.clone();
         filed["read_only"]=json!(true);
@@ -530,7 +537,7 @@ mod claude_http_tests {
         let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base=format!("http://{}",listener.local_addr().unwrap());
-        let server=tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap()});
+        let server=tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false,false)).await.unwrap()});
         let client=reqwest::Client::builder().no_proxy().build().unwrap();
         let read=||client.get(format!("{base}/api/human-questions"));
         let listing=read().send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();

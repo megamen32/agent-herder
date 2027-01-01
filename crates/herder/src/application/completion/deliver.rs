@@ -54,12 +54,7 @@ pub fn deliver_due_if<S: OutboxStore>(
     mut send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
     mut note: impl FnMut(String),
 ) -> usize {
-    let timeout = std::env::var("HERDER_CALLBACK_FAILURE_MINUTES")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(5)
-        .saturating_mul(60_000);
+    let timeout = failure_timeout();
     let Ok(Ok(ready)) = store.look(|writer| super::routes::ready_records(writer.connection(), now())) else {
         return 0;
     };
@@ -156,6 +151,15 @@ pub fn deliver_due_if<S: OutboxStore>(
     sent
 }
 
+pub(super) fn failure_timeout() -> u64 {
+    std::env::var("HERDER_CALLBACK_FAILURE_MINUTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(5)
+        .saturating_mul(60_000)
+}
+
 /// The log line for a failed overdue-notice pass, if it is worth one. A busy write
 /// gate is not a failure: the pass simply runs again on the next tick.
 pub(super) fn overdue_notice_failure(
@@ -172,7 +176,7 @@ pub(super) fn overdue_notice_failure(
     }
 }
 
-fn notice_event_id(item: &OutboxItem) -> String {
+pub(super) fn notice_event_id(item: &OutboxItem) -> String {
     format!("delivery-failure:{}", item.request_key)
 }
 
@@ -183,11 +187,14 @@ pub(super) fn overdue_notice_items(
     now: u64,
     timeout: u64,
 ) -> Result<Vec<OutboxItem>, OutboxError> {
+    let Some(cutoff) = super::index::notice_cutoff(now, timeout) else {
+        return Ok(Vec::new());
+    };
     let mut statement = connection
-        .prepare(super::index::LIVE_ROWS)
+        .prepare(super::index::OVERDUE_ROWS)
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let rows = statement
-        .query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+        .query_map([super::index::time_bound(cutoff)], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let mut overdue = Vec::new();
     for row in rows {
@@ -250,9 +257,13 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
         )
         .optional()
         .ok()?;
-    let record=match decode_record(key,&raw?) {
+    Some(status_value(key, &raw?))
+}
+
+fn status_value(key: &str, raw: &str) -> Value {
+    let record=match decode_record(key,raw) {
         Ok(record)=>record,
-        Err(reason)=>return Some(json!({"state":"unknown","finished":false,"last_error":reason,"reason":reason})),
+        Err(reason)=>return json!({"state":"unknown","finished":false,"last_error":reason,"reason":reason}),
     };
     let last = record.attempt_log.last();
     let state = if !record.finished && record.bundle_missing { "unknown" } else { callback_state(
@@ -288,7 +299,24 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
     if let Some(last) = record.attempt_log.last() {
         value["last_attempt"] = json!({"started_at": last.started_at, "finished_at": last.finished_at, "outcome": last.outcome, "error": last.error});
     }
-    Some(value)
+    value
+}
+
+/// Bounded scope-prefiltered unsettled receipt scan. Binding rows alone are
+/// not authority: authorize both endpoints before projecting any receipt.
+pub fn pending_callback_rows(
+    connection: &rusqlite::Connection, principal: &str, node: &str, instance: &str,
+    generation: &str, limit: u32,
+) -> rusqlite::Result<(Vec<Value>, bool)> {
+    let mut statement = connection.prepare(super::index::WAIT_ROWS)?;
+    let rows = statement.query_map(rusqlite::params![principal, node, instance, generation, limit], |row| {
+        let key: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        Ok(status_value(&key, &raw))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let incomplete: bool = connection.query_row(super::index::WAIT_INCOMPLETE,
+        rusqlite::params![principal, node, instance, generation], |r| r.get(0))?;
+    Ok((rows, !incomplete))
 }
 
 /// Delivery records for a child whose session has already been authorized.
@@ -296,15 +324,15 @@ pub fn outbox_for_child(
     connection: &rusqlite::Connection,
     child: &str,
 ) -> rusqlite::Result<Vec<Value>> {
-    let mut statement = connection.prepare(super::index::CHILD_KEYS)?;
-    let keys = statement.query_map([child], |row| {
-        row.get::<_, String>(0)
-    })?;
-    let mut result = Vec::new();
-    for key in keys {
-        if let Some(status) = outbox_status(connection, &key?) {
-            result.push(status);
-        }
-    }
-    Ok(result)
+    let mut statement = connection.prepare(super::index::CHILD_ROWS)?;
+    statement.query_map([child], |row| {
+        let key: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        Ok(status_value(&key, &raw))
+    })?.collect()
+}
+
+#[test]
+fn status_projection_keeps_invalid_record_evidence() {
+    assert_eq!(status_value("key", "{")["last_error"], "callback_record_invalid");
 }

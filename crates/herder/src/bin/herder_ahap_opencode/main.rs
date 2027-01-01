@@ -37,6 +37,7 @@ const METHODS: &[&str] = &[
     "respondPermission",
     "setPermissions",
     "getSessionMessages",
+    "observeTurn",
     "getFirstUserMessage",
     "getNativeMessageLinkage",
     "getTranscript",
@@ -45,6 +46,7 @@ const METHODS: &[&str] = &[
     "listModels",
     "listExtensions",
     "applyExtension",
+    "applySkillSwitch",
     "createSession",
     "sendMessage",
     "stopSession",
@@ -359,6 +361,22 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
                 Err(ExtensionReadError::Unavailable) => Err(FAILED),
             };
         }
+        "applySkillSwitch" => {
+            let options: wire::SkillSwitchOptions = serde_json::from_value(opts).map_err(|_| BAD)?;
+            let results = extension_set::apply_skill_switch(peer, &options.changes).await
+                .map_err(|code| Fault {
+                    message: code,
+                    data: Some(json!({"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":code})),
+                    ..FAILED
+                })?;
+            let rows = options.changes.into_iter().zip(results).map(|(change, result)| {
+                match result {
+                    Ok(receipt) => json!({"name":change.name,"receipt":receipt}),
+                    Err(code) => json!({"name":change.name,"code":code}),
+                }
+            }).collect();
+            return Ok(Value::Array(rows));
+        }
         "applyExtension" => {
             let change = serde_json::from_value(opts).map_err(|_| BAD)?;
             return match extension_set::apply(peer, &change).await {
@@ -412,6 +430,14 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
             Err(_) if reader.confirms_missing_session(id).await => Ok(Value::Null),
             Err(_) => Err(FAILED),
         },
+        "observeTurn" => {
+            let evidence = reader.read_workflow_evidence(&addr, c.params.turn_id.as_deref()).await;
+            serde_json::to_value(wire::ObserveTurnResult {
+                session_id: id.into(),
+                turn_id: c.params.turn_id.clone(),
+                observation: evidence.observation(c.params.last_message_id.as_deref()),
+            }).map_err(|_| FAILED)
+        }
         "getRawTranscript" => match reader.raw_transcript(&addr).await {
             Ok((bytes, _)) => archive(&bytes, format!("{}{path}", peer.endpoint().as_str().trim_end_matches('/'))),
             Err(_) => Ok(Value::Null),

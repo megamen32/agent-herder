@@ -29,6 +29,9 @@ fn select(events: BTreeSet<PathBuf>, backstop: BTreeSet<PathBuf>, periodic: bool
 }
 
 pub fn spawn(state: PathBuf) {
+    if let Some(dir) = store::path(&state).parent() {
+        crate::adapters::claude::spawn_usage(dir.to_path_buf());
+    }
     tokio::spawn(async move {
         sleep(START_AFTER).await;
         let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
