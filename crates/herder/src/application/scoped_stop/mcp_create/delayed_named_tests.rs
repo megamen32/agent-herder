@@ -296,7 +296,7 @@ async fn named_start_must_resolve_an_account_in_every_harness() {
     let principal = PrincipalId("fixture-owner".into());
     let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: principal.clone() }), None);
     for harness in harnesses {
-        for (can_bind_model, changes_policy) in [(false, false), (true, false), (true, true)] {
+        for (can_bind_model, during_catalog) in [(false, "none"), (true, "none"), (true, "policy"), (true, "unreadable"), (true, "stop")] {
             std::fs::write(&config, rules.to_string()).unwrap();
             let (_root, path, gate) = v4_fixture();
             drop(gate);
@@ -320,6 +320,12 @@ async fn named_start_must_resolve_an_account_in_every_harness() {
             let mut changed_rules = rules.clone();
             changed_rules["projects"]["restricted"]["onlyAccounts"] = json!(["gpt/unavailable"]);
             let path = config.clone();
+            let stop_identity = identity.clone();
+            let stop_grants = vec![Grant {
+                principal: principal.clone(),
+                action: Action::Write,
+                resource: PrivateResource::Resource("humanstop:global".into()),
+            }];
             // A real unrelated authority operation must be able to acquire the
             // gate while the adapter is still obtaining its model catalog.
             let catalog_probe = Box::new(move || {
@@ -327,8 +333,15 @@ async fn named_start_must_resolve_an_account_in_every_harness() {
                 let other = independent_write.lock_bounded(std::time::Duration::ZERO);
                 assert!(other.is_ok(), "a catalog read must not hold the canonical write gate");
                 drop(other);
-                if changes_policy {
-                    std::fs::write(&path, changed_rules.to_string()).unwrap();
+                match during_catalog {
+                    "policy" => std::fs::write(&path, changed_rules.to_string()).unwrap(),
+                    "unreadable" => std::fs::write(&path, "{").unwrap(),
+                    "stop" => {
+                        independent_write.stop(
+                            &stop_identity, &stop_grants, "global", "fixture owner stop", "now",
+                        ).unwrap();
+                    }
+                    _ => {}
                 }
             });
             let native = Arc::new(FixtureNative { instance, creates: AtomicUsize::new(0), refuse: false, models, catalog_probe: Some(catalog_probe) });
@@ -344,8 +357,12 @@ async fn named_start_must_resolve_an_account_in_every_harness() {
                 app.call(&identity, request(cwd)).await.unwrap().structured_content.unwrap()
             };
             let reply = start(&project).await;
-            if changes_policy {
-                assert_eq!((&reply["code"], &reply["effect"]), (&json!("create_not_sent"), &json!("none")), "{harness}: {reply}");
+            if during_catalog != "none" {
+                if during_catalog == "stop" {
+                    assert!(reply.get("session_ref").is_none(), "{harness}: {reply}");
+                } else {
+                    assert_eq!((&reply["code"], &reply["effect"]), (&json!("create_not_sent"), &json!("none")), "{harness}: {reply}");
+                }
                 assert_eq!(native.creates.load(Ordering::SeqCst), 0);
                 assert_eq!(catalog_reads.load(Ordering::SeqCst), 1);
                 continue;
