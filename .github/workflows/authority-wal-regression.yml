@@ -1,0 +1,39 @@
+name: Authority WAL deletion regression
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'crates/herder/src/store/**'
+      - 'crates/herder/src/application/scoped_stop/**'
+      - 'crates/herder/tests/launcher_scoped_profile/**'
+      - '.github/workflows/authority-wal-regression.yml'
+
+permissions:
+  contents: read
+
+# The normal PR checks can be routed to a later integration batch. On a
+# draft, give this real-process regression one GitHub machine immediately.
+# Ready PRs run it in the affected-herder lane instead.
+jobs:
+  draft-regression:
+    if: github.event.pull_request.draft == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/herder -> ../../target-rust-core
+          shared-key: rust-core-tests
+          save-if: false
+      - name: Retain acknowledged writes after WAL unlink and restart
+        run: |
+          umask 077
+          cargo test --locked --manifest-path crates/herder/Cargo.toml --test launcher_scoped_profile authority_wal_recovery::unlinked_wal_preserves_subsequent_authority_writes_after_restart -- --exact --nocapture
