@@ -288,8 +288,6 @@ async fn exercise(harness: Harness, scheduled: bool) {
         .unwrap()
         .contains(TOPIC));
 
-    let list = cabinet.tool("workflow_list", json!({})).await;
-    assert!(list["workflows"].is_array(), "{list}");
     let source = if scheduled {
         "export const on = {cron: '* * * * *'}; async function main() { return 42; }"
     } else {
@@ -301,8 +299,20 @@ async fn exercise(harness: Harness, scheduled: bool) {
             json!({"name":WORKFLOW,"source":source,"keep_days":0}),
         )
         .await;
+    // The browser uses REST, not MCP, to load the workflow definitions.
+    let list = cabinet.get_json("/api/workflows").await;
+    assert!(
+        list["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|workflow| workflow["name"] == WORKFLOW),
+        "{list}"
+    );
     if !scheduled {
-        cabinet.tool("workflow_run", json!({"name":WORKFLOW})).await;
+        cabinet
+            .tool("workflow_run", json!({"name":WORKFLOW,"args":{}}))
+            .await;
     }
     let deadline = Instant::now() + Duration::from_secs(if scheduled { 75 } else { 15 });
     loop {
