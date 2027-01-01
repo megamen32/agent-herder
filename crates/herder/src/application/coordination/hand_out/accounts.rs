@@ -1,4 +1,6 @@
 use super::{Place, Task, WorkerModels};
+#[cfg(any(unix, test))]
+use crate::application::automation_jobs::{JobRecord, JobState};
 use crate::workflows::JournalValue;
 use super::pace::Pace;
 use crate::application::coordination::quota_targets::Targets;
@@ -117,13 +119,50 @@ pub(in crate::application::coordination) fn refused<'a>(
     result
 }
 
+#[cfg(any(unix, test))]
+pub(crate) fn has_sign_in_fault(run: &Value) -> bool {
+    run["dispatch"]
+        .as_object()
+        .into_iter()
+        .flat_map(|rows| rows.values())
+        .any(signin::fault)
+}
+
 /// Recheck the next step of a hand-out route before making a new session.
-#[cfg(unix)]
-pub(crate) fn sign_in_paused(run: &Value, instance: &str, model: Option<&str>, now_ms: u64) -> bool {
-    // The usual route has never seen an auth fault; do not read settings for it.
-    if !run["dispatch"].as_object().into_iter().flat_map(|rows| rows.values()).any(signin::fault) { return false; }
-    let models = super::super::channel_store::ChannelStore::from_env().map_or_else(WorkerModels::default, |store| super::super::worker_models::file::read(&store).0);
-    refused(std::iter::once(run), &models, now_ms).iter().any(|r| r.auth_scope.as_ref().is_some_and(|scope| scope.holds(Some(&models), instance, model)))
+#[cfg(any(unix, test))]
+pub(crate) fn sign_in_paused(
+    run: &Value,
+    models: &WorkerModels,
+    instance: &str,
+    model: Option<&str>,
+    now_ms: u64,
+) -> bool {
+    let mut events = Vec::new();
+    signin::collect(&mut events, run, models);
+    signin::fold(events, now_ms).iter().any(|refusal| {
+        refusal
+            .auth_scope
+            .as_ref()
+            .is_some_and(|scope| scope.holds(Some(models), instance, model))
+    })
+}
+
+/// Read engine evidence, not the arbitrary result returned by a completed workflow.
+#[cfg(any(unix, test))]
+fn refusal_snapshot(job: &JobRecord) -> Option<&Value> {
+    if job.kind != "workflow" {
+        return None;
+    }
+    let terminal_snapshot = || {
+        job.metadata
+            .as_ref()
+            .filter(|saved| saved["dispatch"].is_object() && saved["journal"].is_object())
+    };
+    match job.state {
+        JobState::Completed => terminal_snapshot(),
+        _ if job.state.terminal() => terminal_snapshot().or(job.result.as_ref()),
+        _ => job.result.as_ref(),
+    }
 }
 
 /// The last ask of an item in the live runs.
@@ -203,7 +242,7 @@ impl Slots {
     ) -> std::io::Result<&[Refused]> {
         if let Some(jobs) = jobs {
             let live = jobs.live()?;
-            let runs = live.iter().filter(|job| job.kind == "workflow").filter_map(|job| job.result.as_ref());
+            let runs = live.iter().filter_map(|job| refusal_snapshot(job));
             self.refused = refused(runs, models, u64::try_from(now).unwrap_or_default());
             self.credential_models = self.refused.iter().any(|r| r.auth_scope.is_some()).then(|| models.clone());
         }
@@ -602,12 +641,75 @@ mod auth_lifecycle_tests {
         run["journal"]["unanswered"] = json!({"ok":true,"value":"done"});
         assert!(refused(std::iter::once(&run), &WorkerModels::default(), 300).is_empty());
     }
+
+    #[test]
+    fn a_completed_workflow_reopens_credentials_only_from_its_engine_journal() {
+        let failed = json!({"dispatch":{
+            "fault":{"instance":"worker","model":"p/a","failure_kind":"sign_in","failed_at":200}
+        }});
+        let mut job = JobRecord {
+            id: "fixture".into(),
+            kind: "workflow".into(),
+            request_key: "fixture".into(),
+            state: JobState::Completed,
+            created_at_ms: 100,
+            updated_at_ms: 300,
+            owner_session_id: None,
+            progress: 100,
+            status_message: None,
+            result: None,
+            metadata: None,
+            error: None,
+        };
+        let pauses = |job: &JobRecord| {
+            let runs = std::iter::once(&failed).chain(refusal_snapshot(job));
+            !refused(runs, &WorkerModels::default(), 300).is_empty()
+        };
+        for (dispatched_at, answer, expected_pause) in [
+            (100, json!({"ok":true,"value":"old answer"}), true),
+            (220, json!({"ok":false,"error":"still refused"}), true),
+            (220, json!({"ok":true,"value":"recovered"}), false),
+        ] {
+            let snapshot = json!({"dispatch":{
+                "ask":{"instance":"worker","model":"p/b","dispatched_at":dispatched_at}
+            },"journal":{"ask":answer}});
+            job.result = Some(snapshot.clone());
+            job.metadata = None;
+            assert!(pauses(&job), "guest output is not recovery evidence");
+            job.result = Some(json!("workflow output"));
+            job.metadata = Some(snapshot);
+            assert_eq!(pauses(&job), expected_pause);
+        }
+    }
 }
 
 #[cfg(test)]
 mod credential_scope_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn route_pause_uses_supplied_credential_settings() {
+        let models: WorkerModels = serde_json::from_value(json!({"accountPlaces":{
+            "provider/one":["fixture/p","alternate/q"]
+        }})).unwrap();
+        let mut run = json!({"dispatch":{
+            "skip":{"instance":"fixture","model":"p/a","failure_kind":"sign_in_paused","failed_at":100}
+        }});
+        assert!(!has_sign_in_fault(&run));
+        run["dispatch"]["fault"] = json!({
+            "instance":"fixture","model":"p/a","failure_kind":"sign_in","failed_at":200
+        });
+        assert!(has_sign_in_fault(&run));
+        for (settings, instance, model, now, paused) in [
+            (&models, "alternate", "q/a", 300, true),
+            (&models, "alternate", "q/a", 200 + REFUSED_MS, false),
+            (&models, "alternate", "r/a", 300, false),
+            (&WorkerModels::default(), "alternate", "q/a", 300, false),
+        ] {
+            assert_eq!(sign_in_paused(&run, settings, instance, Some(model), now), paused);
+        }
+    }
 
     #[test]
     fn one_account_pause_covers_its_other_places_but_not_another_credential() {

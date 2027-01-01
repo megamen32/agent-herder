@@ -14,7 +14,7 @@ mod ladder;
 mod pace;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
-#[cfg(unix)] pub(crate) use accounts::sign_in_paused;
+#[cfg(unix)] pub(crate) use accounts::{has_sign_in_fault, sign_in_paused};
 #[cfg(test)] #[path = "hand_out/signin_tests.rs"] mod signin_tests;
 
 mod pr;

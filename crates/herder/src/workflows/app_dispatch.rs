@@ -106,14 +106,28 @@ impl WorkflowApplication {
         let model = args["model"].as_str();
         let asked_model = model.filter(|_| !role_session && (is_codex || remote_instance.is_some() || bound));
         #[cfg(unix)]
-        if !mutating && !role_session && archive_policy::item(original).is_some()
-            && current["create_request"].is_null() && current["session_ref"].is_null()
-            && current["dispatched"] != true && !super::ask_accepted::reconcile::armed(current)
-            && crate::application::coordination::hand_out::sign_in_paused(&saved_result, instance, model, unix_ms())
+        if !mutating
+            && !role_session
+            && archive_policy::item(original).is_some()
+            && current["create_request"].is_null()
+            && current["session_ref"].is_null()
+            && current["dispatched"] != true
+            && !super::ask_accepted::reconcile::armed(current)
+            && crate::application::coordination::hand_out::has_sign_in_fault(&saved_result)
         {
-            // Skip a new ask only. An earlier create/send receipt is never abandoned.
-            unsent(workflows_core::provider_error::SIGN_IN_PAUSED);
-            return;
+            use crate::application::coordination::{
+                channel_store::ChannelStore, hand_out, worker_models,
+            };
+
+            // A route without an auth fault does not need to read settings.
+            let models = ChannelStore::from_env()
+                .map(|store| worker_models::file::read(&store).0)
+                .unwrap_or_default();
+            if hand_out::sign_in_paused(&saved_result, &models, instance, model, unix_ms()) {
+                // Skip a new ask only. An earlier create/send receipt is never abandoned.
+                unsent(workflows_core::provider_error::SIGN_IN_PAUSED);
+                return;
+            }
         }
 
         // An existing create or send has to be read back, never discarded because a
