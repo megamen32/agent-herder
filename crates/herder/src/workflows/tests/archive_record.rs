@@ -54,7 +54,7 @@ async fn an_answered_one_off_chat_is_archived_whatever_its_listed_status_says() 
             "child_instance": "pro", "harness": "chatgpt", "dispatched_at": asked,
             "turn_id": "ask"});
         if *answered {
-            journal[&key] = json!({"ok": true, "value": "kind"});
+            journal[&key] = json!({"settlement": {"order": index, "result": {"ok": true, "value": "kind", "rev": 2, "issued_rev": 1}}});
         }
         rows.push(json!({"session_ref": session, "status": status, "lastActivity": last}));
     }
@@ -70,4 +70,26 @@ async fn an_answered_one_off_chat_is_archived_whatever_its_listed_status_says() 
     let mut archived = listing.archived.lock().unwrap().clone();
     archived.sort();
     assert_eq!(archived, ["session:idle-unreadable", "session:no-tab", "session:stale-running"]);
+}
+
+/// A short run starts, ends and leaves the live store between two sweeps; its chat must still be known.
+#[tokio::test]
+async fn a_run_that_left_the_live_store_between_two_sweeps_is_still_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
+    let mut cache = Cache::default();
+    cache.load(&app).unwrap();
+
+    // A run as the store keeps it once it has moved: only in the history file.
+    let job = app.jobs.start("workflow", "short-run", None).unwrap();
+    let mut finished = app.jobs.get(&job.id).unwrap().unwrap();
+    finished.id = "job-moved".into();
+    finished.state = JobState::Completed;
+    finished.metadata = Some(json!({"dispatch": {"0:agent.ask": {"session_ref": "session:short", "created_child": true}}}));
+    let mut line = serde_json::to_vec(&finished).unwrap();
+    line.push(b'\n');
+    std::fs::write(app.jobs.history_path(), line).unwrap();
+
+    cache.load(&app).unwrap();
+    assert!(cache.knows("session:short"));
 }

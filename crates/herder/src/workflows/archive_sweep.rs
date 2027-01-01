@@ -1,6 +1,7 @@
 //! Rebuild ownership from durable dispatches. Only a changed, quiet session needs a history check.
 use super::archive_policy::{ItemState, at_rest, chat_state, item, listed_is_stale, owner_wrote, should_archive, wait_minutes};
 use super::*;
+use workflows_core::journal::JournalValue;
 use crate::application::coordination::{channel::GoalState, channel_store::ChannelStore, worker_models};
 
 pub(super) struct Sweep {
@@ -11,10 +12,9 @@ pub(super) struct Sweep {
 
 #[derive(Default)]
 pub(super) struct Cache {
-    loaded: bool,
+    /// Runs changed before this moment are already in `children`.
+    read_to: u64,
     children: BTreeMap<String, Child>,
-    /// Runs last seen at work. One that has left the live jobs is read once more for its end.
-    working: std::collections::BTreeSet<String>,
     checked: BTreeMap<String, (String, i64)>,
     activity: BTreeMap<String, (i64, bool)>,
 }
@@ -66,25 +66,7 @@ impl Sweep {
             }
             let reader = app.clone();
             let Ok(Ok(mut cache)) = tokio::task::spawn_blocking(move || {
-                if !cache.loaded {
-                    for job in reader.jobs.newest(Newest::Updated, usize::MAX, |job| {
-                        job.kind == "workflow" && reader.owns_job(job) && snapshot(job).is_some()
-                    })? {
-                        cache.record(&reader, &job);
-                    }
-                    cache.loaded = true;
-                } else {
-                    let mut ended = std::mem::take(&mut cache.working);
-                    for job in reader.jobs.live()? {
-                        ended.remove(&job.id);
-                        cache.record(&reader, &job);
-                    }
-                    for id in ended {
-                        if let Some(job) = reader.jobs.get(&id)? {
-                            cache.record(&reader, &job);
-                        }
-                    }
-                }
+                cache.load(&reader)?;
                 if !cache.children.is_empty() {
                     cache.activity = activity(&reader).unwrap_or_default();
                 }
@@ -111,7 +93,34 @@ fn snapshot(job: &JobRecord) -> Option<&Value> {
     saved["dispatch"].is_object().then_some(saved)
 }
 
+/// Whether the saved journal entry of an ask holds an answer, in any of its saved shapes.
+fn said_ok(entry: &Value) -> bool {
+    <JournalValue as serde::Deserialize>::deserialize(entry).is_ok_and(|said| said.is_ok())
+}
+
 impl Cache {
+    /// Reads the runs changed since the last load, also those that already moved to the history.
+    pub(super) fn load(&mut self, app: &WorkflowApplication) -> std::io::Result<()> {
+        let started = unix_ms();
+        let since = self.read_to.saturating_sub(60_000);
+        for job in app.jobs.newest_in_time(
+            Newest::Updated,
+            usize::MAX,
+            |_, updated| updated >= since,
+            true,
+            |job: &JobRecord| job.kind == "workflow" && app.owns_job(job) && snapshot(job).is_some(),
+        )? {
+            self.record(app, &job);
+        }
+        self.read_to = started;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn knows(&self, session: &str) -> bool {
+        self.children.contains_key(session)
+    }
+
     pub(super) fn record(&mut self, app: &WorkflowApplication, job: &JobRecord) {
         if job.kind != "workflow" || !app.owns_job(job) {
             return;
@@ -121,9 +130,6 @@ impl Cache {
             return;
         };
         let ended = job.state.terminal();
-        if !ended {
-            self.working.insert(job.id.clone());
-        }
         for (key, d) in rows {
             let Some(session) = d["session_ref"].as_str() else {
                 continue;
@@ -140,7 +146,7 @@ impl Cache {
                 continue;
             }
             let over = ended || saved["journal"].get(key).is_some_and(|said| !said.is_null());
-            let answered = saved["journal"][key]["ok"] == true;
+            let answered = said_ok(&saved["journal"][key]);
             let ask = format!("{}:{key}", job.id);
             // The same ask went on in another chat, for example with the next model.
             for (other, child) in &mut self.children {
@@ -421,6 +427,18 @@ mod tests {
         row["status"] = json!("unknown");
         assert_eq!(due_activity(&row, 61_000, 1), None);
         assert_eq!(due_activity(&json!({"status":"idle"}), 61_000, 1), None);
+    }
+
+    #[test]
+    fn an_answer_is_read_from_every_saved_journal_shape() {
+        for (entry, answered) in [
+            (json!({"settlement": {"order": 1, "result": {"ok": true, "value": "kind", "rev": 2, "issued_rev": 1}}}), true),
+            (json!({"ok": true, "value": null}), true),
+            (json!({"settlement": {"order": 1, "result": {"ok": false, "error": "refused", "rev": 2, "issued_rev": 1}}}), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(said_ok(&entry), answered, "{entry}");
+        }
     }
 }
 
