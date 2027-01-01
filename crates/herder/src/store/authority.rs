@@ -5,6 +5,9 @@ use super::Writer;
 mod usage;
 #[path = "authority_wal.rs"]
 mod wal;
+#[cfg(test)]
+#[path = "authority_wal_files_test.rs"]
+mod wal_files_test;
 use rusqlite::{Connection, Error, OpenFlags, Result};
 use std::{
     collections::{HashMap, VecDeque},
