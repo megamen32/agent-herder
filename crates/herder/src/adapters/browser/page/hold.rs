@@ -60,7 +60,7 @@ pub(super) fn turn_over(items: &[Value], chat: &str, since_ms: u64, now_ms: u64)
     of_send("answer").any(|event| event["data"]["complete"] == true) || of_send("silent").next().is_some() || now_ms >= done_at.saturating_add(END_GRACE_MS)
 }
 
-pub(super) fn is_held(browser: &str, tab: u64) -> bool {
+pub(in crate::adapters::browser) fn is_held(browser: &str, tab: u64) -> bool {
     held().lock().is_ok_and(|map| map.contains_key(&(browser.to_owned(), tab)))
 }
 

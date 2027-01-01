@@ -537,7 +537,7 @@ mod claude_http_tests {
         let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base=format!("http://{}",listener.local_addr().unwrap());
-        let server=tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap()});
+        let server=tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false,false)).await.unwrap()});
         let client=reqwest::Client::builder().no_proxy().build().unwrap();
         let read=||client.get(format!("{base}/api/human-questions"));
         let listing=read().send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();

@@ -30,7 +30,7 @@ async fn label_http_exact_host_restart_and_no_native_rename(){
     let serve=|panel:Panel,store:PathBuf| async move {
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base=format!("http://{}/api/sessions/label",listener.local_addr().unwrap());
-        let router=crate::panel::routes(panel,None,false,false).layer(axum::Extension(labels::LabelDirectory(store)));
+        let router=crate::panel::routes(panel,None,false,false,false).layer(axum::Extension(labels::LabelDirectory(store)));
         let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap()});
         (base,task)
     };

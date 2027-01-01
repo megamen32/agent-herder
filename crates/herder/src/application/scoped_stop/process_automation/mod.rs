@@ -37,6 +37,7 @@ mod helpers;
 mod launch;
 mod port;
 mod prepare;
+mod projection;
 mod reconcile;
 mod state;
 mod status;
