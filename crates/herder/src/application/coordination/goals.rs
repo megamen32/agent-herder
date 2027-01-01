@@ -369,8 +369,15 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let change = hand_out::change(task, answer, now_ms);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
+    // The unchecked draft is herder's own recheck timer. A lost worker's
+    // safety pause or a provider's quota hold is not a check wait.
+    let due_for_hand_out = if change.due.is_some() {
+        answer.outcome == hand_out::Ended::Unchecked
+    } else {
+        line.due_for_hand_out
+    };
     let due = change.due.or(line.due);
-    TaskLine { size: change.size, assignee: change.assignee, due, trial, tries: change.tries, without_gpt, goal, ..line }
+    TaskLine { size: change.size, assignee: change.assignee, due, due_for_hand_out, trial, tries: change.tries, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
