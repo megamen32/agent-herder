@@ -146,6 +146,19 @@ fn only_an_unscoped_enable_or_disable_fans_out() {
 }
 
 #[test]
+fn the_callback_fleet_view_requires_an_unbound_owner_and_the_exact_read() {
+    let args = json!({"scope":"callback_waits"});
+    assert!(callback_waits_request("session_list",args.as_object().unwrap(),true));
+    assert!(!callback_waits_request("session_list",args.as_object().unwrap(),false));
+    for args in [
+        json!({"scope":"callback_waits","instance_ref":"other"}),
+        json!({"scope":"all"}), json!({"scope":"callback_waits","parent":"other"}),
+    ] {
+        assert!(!callback_waits_request("session_list",args.as_object().unwrap(),true));
+    }
+}
+
+#[test]
 fn session_list_fills_missing_starters_without_guessing_on_older_peers() {
     let mut peer = other("b", &[("old", 9)]);
     peer.sessions.push(json!({"id":"known","startedBy":{"by":"agent","reason":"workflow"}}));

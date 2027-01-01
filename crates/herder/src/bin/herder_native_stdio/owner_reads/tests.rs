@@ -288,3 +288,101 @@ fn link_export_reads_only_the_connected_web_instance() {
     }));
     assert_eq!(receipt["messages"],2);
 }
+
+
+#[test]
+fn callback_wait_graph_uses_persisted_authorized_receipts() {
+    use herder::{
+        application::completion::{Admission, CompletionCore, ParentSinkError},
+        domain::completion::ChildCompletion,
+    };
+    let f = Fixture::new();
+    let instance = &f.policy.instance;
+    f.create("alice", "child", instance, "native-child");
+    f.create("alice", "parent", instance, "native-parent");
+    f.create("alice", "empty", instance, "native-empty");
+    f.create("bob", "foreign", instance, "native-foreign");
+    let other_instance = InstanceRef {
+        node: instance.node.clone(),
+        instance_id: "other-instance".into(),
+    };
+    f.create("alice", "other-instance", &other_instance, "native-other");
+    let mut core = CompletionCore::new(Writer::open_file(&f.policy.db).unwrap(), || 100);
+    let mut event = |id: &str, child: &str, parent: &str| {
+        let event = ChildCompletion {
+            event_id: id.into(),
+            child: SessionRef(child.into()),
+            parent: Some(SessionRef(parent.into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        assert_eq!(
+            core.accept_payload(&event, json!({"message":"fictional-private-payload"})).unwrap(),
+            Admission::Accepted
+        );
+        event
+    };
+    event("queued", "child", "parent");
+    let sending = event("sent", "child", "parent");
+    let delivered = event("acked", "child", "parent");
+    let failed = event("failed", "child", "parent");
+    let unknown = event("unknown", "child", "claude-web:session_fixture");
+    event("foreign", "child", "foreign");
+    event("wrong-instance", "child", "other-instance");
+    event("missing", "child", "unregistered");
+    // Preserve the actual cycle as two edges when both endpoints are verified.
+    event("reverse", "parent", "child");
+    drop(event);
+    let _sending_lease = core.acquire_lease(&sending, 10).unwrap();
+    let done = core.acquire_lease(&delivered, 10).unwrap();
+    assert!(core.complete(&delivered, done, None).unwrap());
+    let refused = core.acquire_lease(&failed, 10).unwrap();
+    assert!(core.complete(&failed, refused, Some(json!({"outcome":"closed","message":"fixture-private-error"}))).unwrap());
+    let ambiguous = core.acquire_lease(&unknown, 10).unwrap();
+    assert!(core.release(&unknown, ambiguous, &ParentSinkError::unknown("cloud_send_failed")).unwrap());
+
+    let status = |reference: &str, native_id: &str| {
+        payload(f.invoke(
+            catalog::Request::Session(catalog::Session::Status {
+                session_ref: reference.into(),
+                include_limit: Some(true),
+            }),
+            |method, args| {
+                assert_eq!(method, "getSession");
+                assert_eq!(args["id"], native_id);
+                Ok(json!({"id":native_id,"status":"idle","meta":{}}))
+            },
+        ))
+    };
+    let child = status("child", "native-child");
+    // Preserve the old status receipts; the new graph discloses only verified
+    // endpoints and coarse delivery state, never raw receipt/error/payload.
+    assert_eq!(child["callbacks"].as_array().unwrap().len(), 8);
+    assert_eq!(child["callback_wait_graph"], json!({
+        "scope":"authorized_child_instance",
+        "complete":false,
+        "edges":[{"waiter":"parent","target":"child","queued":1,"in_flight":1}]
+    }));
+    assert_eq!(status("parent", "native-parent")["callback_wait_graph"], json!({
+        "scope":"authorized_child_instance","complete":true,
+        "edges":[{"waiter":"child","target":"parent","queued":1,"in_flight":0}]
+    }));
+    assert_eq!(status("empty", "native-empty")["callback_wait_graph"], json!({
+        "scope":"authorized_child_instance","complete":true,"edges":[]
+    }));
+    // The global map asks the owner read facade once, without native
+    // inventory/status probes. Settled-only and unregistered endpoints are
+    // not returned; the response carries no callback payload.
+    let listing = payload(f.invoke(catalog::dispatch("session_list", json!({
+        "scope":"callback_waits"
+    })).unwrap().request, |_, _| panic!("callback listing must not call native harness")));
+    assert_eq!(listing["sessions"], json!([
+        {"session_ref":"child","callback_wait_graph":child["callback_wait_graph"]},
+        // The global graph joins three bounded sources. If any source is incomplete,
+        // none of its returned rows may certify the combined graph as complete.
+        {"session_ref":"parent","callback_wait_graph":{"scope":"authorized_child_instance",
+            "complete":false,"edges":[{"waiter":"child","target":"parent","queued":1,"in_flight":0}]}}
+    ]));
+    assert_eq!(listing["complete"], false);
+    assert!(!listing.to_string().contains("foreign"));
+}

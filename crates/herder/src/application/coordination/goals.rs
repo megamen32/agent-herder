@@ -124,6 +124,8 @@ struct ListArgs {
     /// The page «Сколько стоили дела» asks what each model did with the items.
     #[serde(default)]
     results: bool,
+    #[serde(default)]
+    wait_questions: bool,
 }
 
 #[cfg(unix)]
@@ -564,7 +566,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         "goal_list" => {
             let args: ListArgs = refusal::arguments(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
-            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.answer.is_some();
+            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.answer.is_some() || args.wait_questions;
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
                 return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
                     .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()))
@@ -654,11 +656,19 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut areas = Vec::new();
             let mut closed = 0;
             let mut told = Vec::new();
+            let mut question_rows = Vec::new();
+            let mut questions_complete = true;
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
                 if let Some(me) = args.me.as_deref().filter(|_| picked.is_some()) {
                     told.extend(super::goal_tree::tell_once(store, topic, me, &channel));
+                }
+                if args.wait_questions {
+                    let (rows, complete) = super::wait_questions::project(topic, &channel, ctx.now_ms);
+                    question_rows.extend(rows);
+                    questions_complete &= complete;
+                    questions_complete &= super::wait_questions::newest(&mut question_rows);
                 }
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
@@ -676,6 +686,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }));
             }
             let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
+            if args.wait_questions {
+                list["waitQuestions"] = json!(question_rows);
+                list["waitQuestionsComplete"] = json!(questions_complete);
+            }
             if let Some(lines) = told.pop() {
                 list["tree"] = json!(lines);
             }

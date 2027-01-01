@@ -13,6 +13,19 @@ pub(in super::super) async fn native_opencode_registered_list(
     reader: OpenCodeSessionReader,
     refresh: impl FnOnce(BTreeSet<String>) -> tokio::task::JoinHandle<ActiveSync>,
 ) -> Option<CallToolResult> {
+    if let Some(result) = callback_status::scope_list(identity, policy, &policy.instance, request) {
+        let mut labels = BTreeMap::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(750);
+        for (index,(reference,address)) in wait_labels::targets(&result,identity,policy,&policy.instance).into_iter().enumerate() {
+            let read = tokio::time::timeout_at(deadline,reader.get_session(&address,format!("herder-wait-label-{index}"))).await;
+            let Ok(Ok(session)) = read else {break};
+            if session.address == address {
+                let row = json!({"id":address.native_session_id,"title":session.title,"cwd":session.directory});
+                labels.insert(reference.clone(),wait_labels::metadata_label(&reference,&address.native_session_id,&row));
+            }
+        }
+        return Some(wait_labels::attach(result,&labels));
+    }
     let catalog::Request::Sessions(catalog::Sessions::List {
         project_ref,
         node_ref,

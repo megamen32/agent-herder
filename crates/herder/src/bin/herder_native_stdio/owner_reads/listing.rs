@@ -374,6 +374,22 @@ pub(in super::super) fn codex_registered_list(
     policy: &OwnerPolicy,
     reader: &std::sync::Mutex<herder::adapters::codex::read::CodexReader>,
 ) -> Option<CallToolResult> {
+    if let Some(result) = callback_status::scope_list(identity, policy, &policy.instance, request) {
+        let targets = wait_labels::targets(&result,identity,policy,&policy.instance);
+        let mut labels = BTreeMap::new();
+        // Optional titles must not hold up the actual graph behind a busy reader.
+        if !targets.is_empty() && let Ok(mut reader) = reader.try_lock()
+            && !reader.connection_unavailable() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+            for (reference,address) in targets {
+                if std::time::Instant::now() >= deadline {break}
+                if let Some(row) = reader.registered_thread_label(&address.native_session_id,deadline) {
+                    labels.insert(reference.clone(),wait_labels::metadata_label(&reference,&address.native_session_id,&row));
+                }
+            }
+        }
+        return Some(wait_labels::attach(result,&labels));
+    }
     let catalog::Request::Sessions(catalog::Sessions::List {
         project_ref,
         node_ref,
