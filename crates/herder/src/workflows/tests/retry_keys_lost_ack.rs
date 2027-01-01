@@ -589,7 +589,8 @@ impl ApplicationPort for MissingReceiptChat {
                             let answered = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms() as i64)
                                 .unwrap().to_rfc3339();
                             state.rows.push(json!({"role":"assistant","id":"new-answer","text":r#"{"outcome":"done","result":"the original worker finished","checked":"no_code"}"#,
-                                "timestamp":answered,"phase":"stop","nativeParentMessageId":"new-prompt"}));
+                                "timestamp":answered,"phase":"stop","nativeParentMessageId":"new-prompt",
+                                "endTurn":true,"completionStatus":"finished_successfully"}));
                         }
                     }
                     let ended = if state.sent.is_empty() || matches!(self.case, EvidenceCase::PendingAnswer | EvidenceCase::LateRead) { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };

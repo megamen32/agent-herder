@@ -161,16 +161,12 @@ fn remote_answer_bound(
     {
         return Ok(None);
     }
-    // OpenCode's message view exports the native finish reason, not the
-    // browser endTurn flag. Require a matching parent or a finished legacy
-    // row in the already-validated prompt window of an idle session.
-    let opencode_stop = observed_prompt.is_some_and(|prompt| {
-        message["phase"] == "stop" && (message["nativeParentMessageId"] == prompt
-            || message["nativeParentMessageId"].is_null() && state == "idle"
-                && message["created"].as_u64().zip(message["completed"].as_u64())
-                    .is_some_and(|(created, completed)| completed >= created))
-    });
-    let reply_ended = opencode_stop || message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
+    // An observed admission is not a successful completion. The adapter
+    // supplies explicit completion evidence; a raw phase/parent is not enough.
+    if observed_prompt.is_some() && message["completionStatus"] == "failed" {
+        return Ok(None);
+    }
+    let reply_ended = message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
         || message["id"].as_str().is_some_and(|id| {
             messages["page"]["ended_message_ids"].as_array().is_some_and(|ids| ids.iter().any(|ended| ended == id))
         });

@@ -143,8 +143,17 @@ fn message(row: &Value) -> Reply {
     if let (Some(p), Some(m)) = (row["model"]["providerID"].as_str(), row["model"]["id"].as_str()) {
         out["model"] = json!(format!("{p}/{m}"))
     }
-    if let Some(t) = row["time"]["created"].as_i64().and_then(chrono::DateTime::from_timestamp_millis) {
+    let time = if source["time"].is_object() { &source["time"] } else { &row["time"] };
+    if let Some(t) = time["created"].as_i64().and_then(chrono::DateTime::from_timestamp_millis) {
         out["timestamp"] = json!(t.to_rfc3339())
+    }
+    if role == "assistant" && out["phase"] == "stop" && source["error"].is_null()
+        && row["error"].is_null()
+        && time["created"].as_i64().zip(time["completed"].as_i64())
+            .is_some_and(|(created, completed)| created >= 0 && completed >= created && completed > 0)
+    {
+        out["endTurn"] = json!(true);
+        out["completionStatus"] = json!("finished_successfully");
     }
     serde_json::from_value::<wire::SessionMessageView>(out.clone()).map_err(|_| FAILED)?;
     Ok(out)
