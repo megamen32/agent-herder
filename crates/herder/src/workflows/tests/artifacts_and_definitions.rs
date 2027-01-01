@@ -456,6 +456,28 @@ fn definition_crud_keeps_exact_revisions_and_separate_automations() {
 }
 
 #[test]
+fn a_workflow_that_ships_switched_off_waits_for_the_page() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+    let source = "export const on = { cron: '0 7 * * 0', enabled: false };\nexport default async function main() { return 'ok'; }";
+    let saved = repository.save_source("weekly", source, None).unwrap();
+    let automation = repository.list_automations(Some("weekly")).unwrap().remove(0);
+    assert!(!automation.enabled);
+    assert_eq!(automation.next_fire_at_ms, None);
+    // The page switches it on; the next text of the same workflow leaves that choice alone.
+    repository.set_automation(&automation.automation_ref, automation.revision, true).unwrap();
+    repository.save_source("weekly", &format!("{source}\n// next text"), Some(saved.revision)).unwrap();
+    let again = repository.list_automations(Some("weekly")).unwrap().remove(0);
+    assert!(again.enabled);
+    assert!(again.next_fire_at_ms.is_some());
+    // Without the mark a new schedule starts switched on, as before.
+    repository
+        .save_source("hourly", "export const on = { cron: '0 * * * *' };\nexport default async function main() { return 'ok'; }", None)
+        .unwrap();
+    assert!(repository.list_automations(Some("hourly")).unwrap()[0].enabled);
+}
+
+#[test]
 fn cron_automation_claim_survives_restart_and_fires_once() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("workflows.json");
