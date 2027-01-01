@@ -391,6 +391,9 @@ pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &C
     if matches!(name, "project_memory_read" | "project_memory_write") {
         return super::project_memory::call(name, args, ctx);
     }
+    if name == "goal_list" && args == json!({"itemQuestions":true}) {
+        return super::goal_item_questions::read(store, ctx.now_ms).map_err(|e| io(e).into());
+    }
     let _ = mailbox_address::settle_topic(store, name, &mut args);
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);

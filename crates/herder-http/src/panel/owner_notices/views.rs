@@ -49,7 +49,7 @@ pub(crate) fn seconds(value: &Value) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
-fn row_token(row: &Value) -> Option<String> {
+pub(super) fn row_token(row: &Value) -> Option<String> {
     let (host, harness, id) = (text(row, "hostId")?, text(row, "harness")?, text(row, "id")?);
     Some(session_token(&host, &harness, &id))
 }
@@ -115,21 +115,24 @@ pub(crate) fn session_views(rows: &[Value], asking: &[String]) -> Vec<SessionVie
             let session = row_token(row)?;
             let status = row["status"].as_str().unwrap_or("unknown");
             let unfinished_children = busy_parents.contains(child_key(row).as_str());
-            let ended = matches!(status, "idle" | "error");
-            let last_end = seconds(&row["lastActivity"]).filter(|_| ended).map(|at| TurnEnd {
-                turn: at.to_string(),
+            let native = row.pointer("/meta/nativeLastTurn").unwrap_or(&row["nativeLastTurn"]);
+            let failed = matches!(status, "error" | "failed") || matches!(native["status"].as_str(), Some("error" | "failed"));
+            let ended = matches!(status, "idle" | "error" | "failed")
+                && !matches!(native["status"].as_str(), Some("running" | "interrupted" | "cancelled"));
+            let last_end = seconds(&native["completedAt"]).or_else(|| seconds(&row["lastActivity"])).filter(|_| ended).map(|at| TurnEnd {
+                turn: text(native, "turnId").unwrap_or_else(|| at.to_string()),
                 ended_at: at,
-                error: (status == "error").then(|| error_text(row)),
+                error: failed.then(|| text(native, "errorMessage").unwrap_or_else(|| error_text(row))),
                 last_answer: last_answer(row),
             });
             Some(SessionView {
                 open_question: status == "needs_input" || asking.contains(&session),
                 session,
-                instance: text(row, "instance").or_else(|| text(row, "harness")).unwrap_or_default(),
+                instance: ["instanceId", "instance", "harness"].iter().find_map(|k| text(row, k)).unwrap_or_default(),
                 title: text(row, "title").unwrap_or_default(),
                 project: project(row),
                 whose: whose(row),
-                stopped_by_owner: status == "stopped"
+                stopped_by_owner: status == "stopped" || native["cancelledByUser"] == true
                     || row.pointer("/meta/humanStopHeld") == Some(&Value::Bool(true)),
                 last_end,
                 turn_running: status == "running",
@@ -192,7 +195,10 @@ pub(crate) fn question_notice(question: &Value, rows: &[Value], facts: &Question
         .or_else(|| row.and_then(|r| text(r, "title")))
         .or_else(|| text(question, "question"))
         .unwrap_or_else(|| "Вопрос агента".to_owned());
-    let body = question["fields"][0]["question"].as_str().or_else(|| question["question"].as_str()).unwrap_or("");
+    let secret = question["kind"] == "secret";
+    let body = if secret { "" } else {
+        question["fields"][0]["question"].as_str().or_else(|| question["question"].as_str()).unwrap_or("")
+    };
     let (ring_at, marked) = match ring {
         Ring::At { time, marked } => (Some(time), marked),
         Ring::Never => (None, false),
@@ -203,12 +209,12 @@ pub(crate) fn question_notice(question: &Value, rows: &[Value], facts: &Question
         id,
         kind: Kind::Question,
         session: question_token(question),
-        title: first_line(&title, TITLE_CHARS),
+        title: if secret { "Пастух".into() } else { first_line(&title, TITLE_CHARS) },
         text: if marked { format!("{UNKNOWN_MARK}. {line}") } else { line },
         at: facts.asked_at,
         state: State::Open,
         whose: facts.whose.unwrap_or(Whose::Unknown),
-        project: text(question, "project").or_else(|| row.and_then(project)),
+        project: (!secret).then(|| text(question, "project").or_else(|| row.and_then(project))).flatten(),
         ring_at,
         options: vec![],
         chosen: None,
@@ -244,7 +250,11 @@ mod tests {
         held["meta"] = json!({"humanStopHeld":true});
         let mut failed = row("e", "error", "owner", "terminal");
         failed["error"] = json!("quota");
+        let mut native = row("native", "idle", "owner", "web_panel");
+        native["instanceId"] = json!("claude-web");
+        native["meta"]["nativeLastTurn"] = json!({"turnId":"t","completedAt":"2026-12-29T06:58:00Z","status":"failed","errorMessage":"Overloaded"});
         let rows = vec![
+            native,
             row("p", "idle", "owner", "terminal"),
             child,
             row("run", "running", "owner", "terminal"),
@@ -267,6 +277,12 @@ mod tests {
         assert_eq!(by("e").last_end.and_then(|e| e.error), Some("quota".into()), "an error carries its text");
         assert_eq!(by("u").whose, Whose::Unknown, "unknown stays unknown");
         assert!(by("ask").open_question, "an open inbox question");
+        let native = by("native");
+        assert_eq!(native.instance, "claude-web");
+        let end = native.last_end.unwrap();
+        assert_eq!(end.turn, "t");
+        assert_eq!(Some(end.ended_at), seconds(&json!("2026-12-29T06:58:00Z")));
+        assert_eq!(end.error.as_deref(), Some("Overloaded"));
     }
 
     #[test]

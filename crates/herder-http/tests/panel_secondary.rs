@@ -279,6 +279,8 @@ async fn the_job_list_costs_what_it_shows(client: &reqwest::Client, origin: &str
 
 #[path="fixtures/owner_questions.rs"]
 mod owner_questions;
+#[path = "fixtures/notices_idle.rs"]
+mod notices_idle;
 async fn api(
     State(mode): State<Arc<AtomicU8>>,
     uri: axum::http::Uri,

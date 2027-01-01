@@ -7,10 +7,9 @@
 use herder::application::owner_notices::look::share;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use std::sync::Mutex;
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The loop looks every 20 s: a page finds its last look.
 pub(super) const PAGE_SECONDS: i64 = 45;
@@ -23,9 +22,9 @@ static ON: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 thread_local! { static ON: AtomicBool = const { AtomicBool::new(false) }; }
 #[cfg(not(test))]
-fn on() -> bool { ON.load(Ordering::Relaxed) }
+pub(super) fn enabled() -> bool { ON.load(Ordering::Relaxed) }
 #[cfg(test)]
-fn on() -> bool { ON.with(|o| o.load(Ordering::Relaxed)) }
+pub(super) fn enabled() -> bool { ON.with(|o| o.load(Ordering::Relaxed)) }
 struct Kept {
     host: String,
     at: i64,
@@ -34,6 +33,11 @@ struct Kept {
     seen: BTreeMap<String, i64>,
 }
 static SHARED: Mutex<Option<Kept>> = Mutex::new(None);
+static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(super) async fn serialize_refresh() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    if enabled() { Some(REFRESH.lock().await) } else { None }
+}
 
 /// Questions of the sources that failed now, as they were last seen. Returns
 /// when each listed question was last shown by its source.
@@ -66,7 +70,7 @@ pub(crate) fn turn_on() {
 }
 
 pub(super) fn get(host: &str, now: i64, age: i64) -> Option<Value> {
-    if !on() {
+    if !enabled() {
         return None;
     }
     let guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -76,7 +80,7 @@ pub(super) fn get(host: &str, now: i64, age: i64) -> Option<Value> {
 }
 
 pub(super) fn put(host: &str, now: i64, mut value: Value) -> Value {
-    if on() {
+    if enabled() {
         let mut guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let old = guard.take().filter(|kept| kept.host == host);
         let (old, seen) = old.map_or((Value::Null, BTreeMap::new()), |kept| (kept.value, kept.seen));
@@ -117,6 +121,10 @@ where
     if let Some(value) = get(host, now, age) {
         return Ok(value);
     }
+    let _refresh = serialize_refresh().await;
+    if let Some(value) = get(host, now, age) {
+        return Ok(value);
+    }
     Ok(put(host, now, read().await?))
 }
 
@@ -124,7 +132,7 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// An idle minute: the loop looks every 20 s and one open page every
     /// 15 s. Without sharing each look is a full read; with it they share.

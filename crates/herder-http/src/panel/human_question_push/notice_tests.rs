@@ -37,9 +37,13 @@ impl ApplicationPort for Owner {
                     Some(CallToolResult::structured(json!({"session_ref":"session:f","complete":true,"owner":{
                         "instance_ref":"fixture-instance","node_ref":"h","harness":"codex","native_session_id":native_session_id}})))
                 }
-                catalog::Request::Deliver(request) => {
+                catalog::Request::Deliver(request @ catalog::Deliver::Session { .. }) => {
                     self.delivered.lock().unwrap().push(format!("{request:?}"));
                     Some(CallToolResult::structured(json!({"outcome":"confirmed"})))
+                }
+                catalog::Request::Deliver(catalog::Deliver::Receipt { request_key, .. }) => {
+                    let found = self.delivered.lock().unwrap().iter().any(|d| d.contains(&request_key));
+                    Some(CallToolResult::structured(json!({"complete":true,"found":found,"state":"confirmed"})))
                 }
                 _ => Some(CallToolResult::structured(json!({}))),
             }
@@ -224,7 +228,7 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     }
     let other: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":1})).await.unwrap().json().await.unwrap();
     assert_eq!(other["status"], "already_closed");
-    let delivered: BTreeSet<String> = owner.delivered.lock().unwrap().iter().cloned().collect();
+    let delivered = owner.delivered.lock().unwrap().clone();
     assert_eq!(delivered.len(), 1, "one delivery, one request key: {delivered:?}");
     assert!(delivered.iter().all(|d| d.contains("Release it now.") && d.contains(&format!("{end_id}:0"))), "{delivered:?}");
 

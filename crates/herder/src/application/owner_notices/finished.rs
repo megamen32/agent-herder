@@ -72,6 +72,7 @@ pub fn owner_session_finished(
     let busy = view.turn_running || view.open_question || view.unfinished_children || view.waiting;
     if !settings.finished
         || end.ended_at < herder_started_at
+        || now.saturating_sub(end.ended_at) > super::store::KEEP_SECONDS
         || view.stopped_by_owner
         || view.whose == Whose::Agent
         || settings.silent_instance(&view.instance)
@@ -93,8 +94,12 @@ pub fn owner_session_finished(
         .and_then(|e| e.summary.as_deref())
         .map(|s| first_line(s, LINE_CHARS));
     let text = match (summary.filter(|s| !s.is_empty()), end.error.as_deref()) {
-        (Some(summary), _) => summary,
-        (None, Some(error)) => first_line(&format!("{ENDED_BY_ERROR}: {error}"), LINE_CHARS),
+        (summary, Some(error)) => {
+            let why = summary.as_deref().unwrap_or(error).trim();
+            if why.is_empty() { ENDED_BY_ERROR.to_owned() }
+            else { first_line(&format!("{ENDED_BY_ERROR}: {why}"), LINE_CHARS) }
+        }
+        (Some(summary), None) => summary,
         (None, None) => first_line(&end.last_answer, LINE_CHARS),
     };
     let id = notice_id(&view.session, &end.turn);
@@ -166,6 +171,8 @@ mod tests {
                 "finished:session:a:t1 rings=None text=Merged the PR.".into()),
             ("stopped by the owner never", with(|v| v.stopped_by_owner = true), s.clone(), 0, after, "nothing".into()),
             ("a turn that ended before herder started never", view(Whose::Owner), s.clone(), 1001, after, "nothing".into()),
+            ("older than the send ledger cannot be published again", view(Whose::Owner), s.clone(), 0,
+                1000 + super::super::store::KEEP_SECONDS + 1, "nothing".into()),
             ("a further turn runs", with(|v| v.turn_running = true), s.clone(), 0, after, "nothing".into()),
             ("an open question", with(|v| v.open_question = true), s.clone(), 0, after, "nothing".into()),
             ("unfinished children", with(|v| v.unfinished_children = true), s.clone(), 0, after, "nothing".into()),
@@ -210,5 +217,10 @@ mod tests {
         assert_eq!(n.options, extra.options);
         assert_eq!(n.project.as_deref(), Some("agent-herder"));
         assert_eq!((n.title.as_str(), n.at), ("Release review", 1000));
+        let mut error = view(Whose::Owner);
+        error.last_end.as_mut().unwrap().error = Some("failed".into());
+        let Finished::Notice(n) = owner_session_finished(&error, &Settings::default(), 0, Some(&extra), 2000)
+            else { panic!("an error notice") };
+        assert_eq!(n.text, "Закончилась с ошибкой: PR merged, release is next.");
     }
 }

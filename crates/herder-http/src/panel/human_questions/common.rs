@@ -1,4 +1,5 @@
 use super::*;
+use herder::application::owner_notices::model::{TITLE_CHARS, first_line};
 use sha2::{Digest, Sha256};
 type Answers = BTreeMap<String, Vec<String>>;
 
@@ -15,9 +16,12 @@ pub(super) fn goal(task: &Value) -> Option<Value> {
     let topic = task["topic"].as_str()?;
     let item = task["id"].as_str()?;
     let id = digest(json!([topic, item, ask, task["at"]]));
+    let title = [task["title"].as_str(), task["text"].as_str(), Some(topic)]
+        .into_iter().flatten().map(|t| first_line(t, TITLE_CHARS))
+        .find(|t| !t.is_empty()).unwrap_or_default();
     Some(
-        json!({"id":format!("goal:{id}"),"source":"goal","title":task["text"].as_str().unwrap_or(topic),
-        "kind":"user","status":"pending","read_only":false,"question":text,"options":ask["options"],
+        json!({"id":format!("goal:{id}"),"source":"goal","title":title,
+        "kind":"user","status":"pending","read_only":false,"project":topic,"question":text,"options":ask["options"],
         "asked_at":task["at"],"reminder":task["remind"]==true,"_topic":topic,"_item":item}),
     )
 }
@@ -129,7 +133,15 @@ pub(super) async fn reply(
     State(panel): State<Panel>,
     Json(input): Json<Reply>,
 ) -> Result<Json<Value>, Error> {
+    // A snapshot read started before the answer must not put the question
+    // back in the inbox after we remove it.
+    let _refresh = shared::serialize_refresh().await;
     let status = super::answer(&panel, &input.id, input.answers).await;
+    if let Some(scope) = input.id.strip_prefix("opencode:").and_then(|id| id.split(':').next()) {
+        for source in panel.sources().iter().filter(|s| digest(json!([s.host,s.instance])) == scope) {
+            source.forms_cache.lock().await.forget_forms();
+        }
+    }
     match &status {
         Ok("answered" | "already_closed") => super::shared::close(&input.id),
         _ => super::shared::stale(),
@@ -150,7 +162,7 @@ pub(crate) async fn answer(
     // Serialize competing phone/web replies through the fresh source read.
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
-    let data = snapshot(panel, std::time::Duration::from_secs(super::SOURCE_SECONDS)).await?;
+    let data = snapshot(panel, std::time::Duration::from_secs(super::SOURCE_SECONDS), None).await?;
     let Some(row) = data["questions"]
         .as_array()
         .unwrap()

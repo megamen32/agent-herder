@@ -146,8 +146,8 @@ impl Store {
         rows.collect()
     }
     fn claim(&self,owner:&str,endpoint:&str,id:&str,time:i64)->rusqlite::Result<bool>{
-        // Atomic per-device per-question claim. Ambiguous network results may
-        // retry after a minute; the service worker tag collapses duplicates.
+        // Atomic per-device per-question claim. An explicit rejection can be
+        // retried. The notice store fences an ambiguous result before sending.
         // Only a question first seen after the device subscribed is due.
         let n=self.0.execute("INSERT INTO question_push_delivery(owner,endpoint,question_id,last_attempt)
           SELECT ?1,?2,?3,?4 FROM question_push_seen s
@@ -168,6 +168,7 @@ impl Store {
         Ok(())
     }
     /// First sighting of each question (0: waited before anyone listened).
+    #[cfg(test)]
     fn seen(&self,owner:&str)->rusqlite::Result<std::collections::BTreeMap<String,i64>>{
         let mut stmt=self.0.prepare("SELECT question_id,first_seen FROM question_push_seen WHERE owner=?1")?;
         let rows=stmt.query_map(params![owner],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -223,6 +224,10 @@ impl Store {
     }
     fn accepted(&self,owner:&str,endpoint:&str,id:&str)->rusqlite::Result<()>{
         self.0.execute("UPDATE question_push_delivery SET accepted=1 WHERE owner=?1 AND endpoint=?2 AND question_id=?3",
+            params![owner,endpoint,id])?;Ok(())
+    }
+    fn fence_uncertain(&self,owner:&str,endpoint:&str,id:&str)->rusqlite::Result<()>{
+        self.0.execute("UPDATE question_push_delivery SET accepted=2 WHERE owner=?1 AND endpoint=?2 AND question_id=?3",
             params![owner,endpoint,id])?;Ok(())
     }
     fn defer(&self,owner:&str,endpoint:&str,id:&str,seconds:i64)->rusqlite::Result<()>{
@@ -321,6 +326,9 @@ fn private_file(path:&Path)->bool{
 #[cfg(not(unix))]
 fn private_file(_: &Path)->bool{false}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PushOutcome { Accepted, Rejected, Unknown }
+
 impl Push {
     fn open(owner:String,dir:PathBuf,subject:String,relaying:bool)->Option<Self>{
         if owner.is_empty() || !protected(&dir){return None;}
@@ -356,32 +364,38 @@ impl Push {
         Some(request)
     }
     async fn deliver(&self,sub:&Subscription,id:&str,payload:&Value)->bool {
-        let Some(request)=self.build(sub,id,payload)else{return false;};
+        self.send(sub,id,payload).await == PushOutcome::Accepted
+    }
+    async fn send(&self,sub:&Subscription,id:&str,payload:&Value)->PushOutcome {
+        let Some(request)=self.build(sub,id,payload)else{return PushOutcome::Rejected;};
         #[cfg(test)]
         let mut request=request;
         #[cfg(test)]
         if let Some(base)=&self.service{
-            let Ok(uri)=format!("{base}{}",request.uri().path()).parse() else{return false;};
+            let Ok(uri)=format!("{base}{}",request.uri().path()).parse() else{return PushOutcome::Rejected;};
             *request.uri_mut()=uri;
         }
-        let Ok(request)=reqwest::Request::try_from(request)else{return false;};
-        let response=self.http.execute(request).await;
+        let Ok(request)=reqwest::Request::try_from(request)else{return PushOutcome::Rejected;};
+        let response=match self.http.execute(request).await {
+            Err(e) if e.is_connect() => return PushOutcome::Rejected,
+            Err(_) => {
+                eprintln!("owner notices: Web Push receipt lost for notice {}; not repeating an unconfirmed send", topic(id));
+                return PushOutcome::Unknown;
+            }
+            Ok(response) => response,
+        };
         // Never log a capability URL or response body. Permanent expiration
         // removes only the exact owner endpoint; transient results stay due.
-        if let Ok(response)=response{
-            if let Ok(store)=self.store.lock(){
-                if response.status().is_success(){let _=store.accepted(&self.owner,&sub.endpoint,id);}
-                else if matches!(response.status().as_u16(),404|410){let _=store.remove(&self.owner,&sub.endpoint);}
-                else if matches!(response.status().as_u16(),429|503){
-                    if let Some(seconds)=response.headers().get("retry-after").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<i64>().ok()){
-                        let _=store.defer(&self.owner,&sub.endpoint,id,seconds);
-                    }
+        if let Ok(store)=self.store.lock(){
+            if response.status().is_success(){let _=store.accepted(&self.owner,&sub.endpoint,id);}
+            else if matches!(response.status().as_u16(),404|410){let _=store.remove(&self.owner,&sub.endpoint);}
+            else if matches!(response.status().as_u16(),429|503){
+                if let Some(seconds)=response.headers().get("retry-after").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<i64>().ok()){
+                    let _=store.defer(&self.owner,&sub.endpoint,id,seconds);
                 }
-
             }
-            return response.status().is_success();
         }
-        false
+        if response.status().is_success() { PushOutcome::Accepted } else { PushOutcome::Rejected }
     }
     /// Pass due subscription changes on to Notice Place, one at a time.
     async fn relay(&self,http:&reqwest::Client,target:&relay::Target){
@@ -415,9 +429,7 @@ impl Push {
         }
         // The notice source decides what rings and when; this channel sends.
         if let Some(n)=owner{
-            let seen=self.store.lock().ok().and_then(|store|store.seen(&self.owner).ok()).unwrap_or_default();
-            let sessions=n.rows(panel,&value,now()).await;
-            n.look(&value,&sessions,&|id|seen.get(id).copied(),now());
+            n.look_live(panel,&value,now()).await;
             n.complete_texts(panel).await;
             let inbox:std::collections::BTreeMap<String,Value>=notices.into_iter().collect();
             channel::deliver(self,n,&subs,&inbox,now()).await;
@@ -429,7 +441,12 @@ impl Push {
             for sub in &subs{
                 if sent>=MAX_BATCH{return;}
                 let claimed=self.store.lock().ok().and_then(|store|store.claim(&self.owner,&sub.endpoint,id,now()).ok()).unwrap_or(false);
-                if claimed{sent+=1;self.deliver(sub,id,payload).await;}
+                if claimed {
+                    sent += 1;
+                    if self.send(sub,id,payload).await == PushOutcome::Unknown {
+                        if let Ok(store)=self.store.lock(){let _=store.fence_uncertain(&self.owner,&sub.endpoint,id);}
+                    }
+                }
             }
         }
     }

@@ -16,6 +16,8 @@ pub mod first_answer;
 pub mod first_facts;
 pub mod goals;
 #[cfg(unix)]
+mod goal_item_questions;
+#[cfg(unix)]
 mod wait_questions;
 mod goal_tree;
 mod goal_brief;

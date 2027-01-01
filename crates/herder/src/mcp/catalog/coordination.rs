@@ -453,6 +453,8 @@ pub(super) struct GoalList {
     results: Option<bool>,
     /// Newest unanswered mailbox questions: first line only; waitQuestionsComplete is false if bounded output omits rows or recipients.
     wait_questions: Option<bool>,
+    /// Only pending shared-item questions across topics, without the goal board.
+    item_questions: Option<bool>,
     /// Bounded resource queue graph via authorized status read.
     wait_resources: Option<bool>,
 }

@@ -62,7 +62,10 @@ impl Store {
             return Ok(false);
         }
         self.data.notices.push(notice);
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.data.notices.pop();
+            return Err(e);
+        }
         Ok(true)
     }
     /// Answered on any device, or gone from its source: no longer open.
@@ -95,31 +98,38 @@ impl Store {
     /// The owner chose an option: returns it the first time only, so it is
     /// delivered into the session once.
     pub fn choose(&mut self, id: &str, index: usize) -> io::Result<Option<Choice>> {
-        let chosen = match self.data.notices.iter_mut().find(|n| n.id == id) {
-            Some(n) if n.chosen.is_none() && index < n.options.len() => {
-                n.chosen = Some(index);
-                n.state = State::Answered;
-                Some(n.options[index].clone())
-            }
-            _ => None,
+        let Some(position) = self.data.notices.iter().position(|n| n.id == id && n.kind == Kind::Finished
+            && n.state == State::Open && n.chosen.is_none() && index < n.options.len()) else {
+            return Ok(None);
         };
-        if chosen.is_some() {
-            self.save()?;
+        let notice = &mut self.data.notices[position];
+        let choice = notice.options[index].clone();
+        notice.chosen = Some(index);
+        notice.state = State::Answered;
+        if let Err(e) = self.save() {
+            let notice = &mut self.data.notices[position];
+            notice.chosen = None;
+            notice.state = State::Open;
+            return Err(e);
         }
-        Ok(chosen)
+        Ok(Some(choice))
     }
     /// Take a send before it goes out. False: it went out already.
     pub fn claim(&mut self, sent_key: &str) -> io::Result<bool> {
         if !self.data.sent.insert(sent_key.to_owned()) {
             return Ok(false);
         }
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.data.sent.remove(sent_key);
+            return Err(e);
+        }
         Ok(true)
     }
     /// The send failed: give it back, the next look tries again.
     pub fn release(&mut self, sent_key: &str) -> io::Result<()> {
-        if self.data.sent.remove(sent_key) {
-            self.save()?;
+        if self.data.sent.remove(sent_key) && let Err(e) = self.save() {
+            self.data.sent.insert(sent_key.to_owned());
+            return Err(e);
         }
         Ok(())
     }
@@ -160,7 +170,14 @@ impl Store {
         let tmp = self.path.with_extension("tmp");
         let bytes = serde_json::to_vec(&self.data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut file = fs::File::create(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(tmp, &self.path)

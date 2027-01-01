@@ -45,11 +45,12 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
     } catch { setSaid(s => ({...s, [n.id]: "Не получилось сохранить, попробуйте ещё раз."})); }
     await refresh();
   };
+  const delivered = "Отправлено в сессию.";
   const choose = async (n: Notice, index: number) => {
     setSaid(s => ({...s, [n.id]: "Отправляю…"}));
     try {
       const r = await post("/api/owner-notices/choose", {id: n.id, index});
-      setSaid(s => ({...s, [n.id]: r.status === "answered" ? "Отправлено в сессию." : r.status === "already_closed" ? "Уже отвечено." : "Не подтвердилось, проверьте сессию."}));
+      setSaid(s => ({...s, [n.id]: r.status === "answered" ? delivered : r.status === "already_closed" ? "Уже отвечено." : "Не подтвердилось, проверьте сессию."}));
     } catch { setSaid(s => ({...s, [n.id]: "Не подтвердилось, проверьте сессию перед повтором."})); }
     await refresh();
   };
@@ -62,8 +63,13 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
     <p className="question-text">{n.text}</p>
     {link(n.target) && <a className="quiet-button" href={link(n.target)}>Открыть сессию</a>}
     {buttons && n.options.length > 0 && <div className="question-taps">{n.options.map((o, i) =>
-      <button type="button" key={i} className="question-tap" disabled={n.chosen != null} onClick={() => void choose(n, i)}>
-        <span>{o.label}</span><small>{o.text}</small></button>)}</div>}
+      n.chosen == null
+        ? <button type="button" key={i} className="question-tap" onClick={() => void choose(n, i)}>
+            <span>{o.label}</span><small>{o.text}</small></button>
+        : n.chosen === i && said[n.id] !== delivered
+          ? <button type="button" key={i} className="question-tap" onClick={() => void choose(n, i)}>
+              Проверить доставку</button>
+          : null)}</div>}
     {n.chosen != null && <p role="status">Выбрано: {n.options[n.chosen]?.label}</p>}
     {said[n.id] && <p role="status">{said[n.id]}</p>}
   </article>;

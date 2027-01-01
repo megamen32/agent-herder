@@ -7,7 +7,7 @@ use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
 mod turns;
 mod why;
-mod forms;
+pub(super) mod forms;
 mod common;
 pub(crate) mod shared;
 use common::{digest,project};
@@ -46,7 +46,7 @@ async fn within<T>(work: impl std::future::Future<Output = T>, limit: std::time:
 /// Read each current owner instance once; no fanout across all its sessions.
 /// Every row carries `origin`: its source key, the same name as in
 /// `failed_sources`; `sources` lists every source asked.
-async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Error> {
+async fn snapshot(panel: &Panel, limit: std::time::Duration, cached_at: Option<i64>) -> Result<Value, Error> {
     let sources = panel.sources();
     let gate = &turns::gate();
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
@@ -59,12 +59,12 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         (source,turns::read(gate,limit,||source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone())).await)
     }));
     let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
-    let goals=async {within(panel.call("goal_list",json!({"brief":false})),limit).await.and_then(Result::ok)};
+    let goals=async {within(panel.call("goal_list",json!({"itemQuestions":true})),limit).await.and_then(Result::ok)};
     let web_registered=sources.iter().any(|s|s.harness=="claude" && (s.instance=="claude-web" || s.host=="claude-web"));
     let web=async {
         if web_registered {within(herder::adapters::claude::web_questions(),limit).await.unwrap_or((vec![],true))} else {(vec![],false)}
     };
-    let (ordinary,workflows,codex,claude,goals,forms,(web_rows,web_failed)) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources),web);
+    let (ordinary,workflows,codex,claude,goals,forms,(web_rows,web_failed)) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources,cached_at),web);
     for source in sources.iter() { deliver_kept(source); }
     let mut failed=BTreeSet::<String>::new();
     let mut asked=BTreeSet::<String>::from(["workflow".to_owned(),"goal".to_owned()]);
@@ -108,6 +108,7 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
     for row in covered.into_values(){insert(row,"workflow");}
     if let Some(tasks)=goals.as_ref().and_then(|v|v["tasks"].as_array()) {
         for row in tasks.iter().filter_map(common::goal){insert(row,"goal");}
+        if goals.as_ref().is_some_and(|v| v["complete"] == false) {failed.insert("goal".into());}
     } else {failed.insert("goal".into());}
     for (source,result) in sources.iter().zip(ordinary) {
         let name=format!("human_request:{}:{}",source.host,source.instance);
@@ -166,7 +167,7 @@ pub(super) async fn pending(panel:&Panel)->Result<Value,Error>{pending_within(pa
 async fn pending_within(panel:&Panel,age:i64)->Result<Value,Error>{
     let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     shared::through(&panel.host,now,age,||async{
-        let mut data=snapshot(panel,std::time::Duration::from_secs(SOURCE_SECONDS)).await?;
+        let mut data=snapshot(panel,std::time::Duration::from_secs(SOURCE_SECONDS),shared::enabled().then_some(now)).await?;
         for row in data["questions"].as_array_mut().unwrap(){project(row);}
         Ok::<Value,Error>(data)
     }).await
