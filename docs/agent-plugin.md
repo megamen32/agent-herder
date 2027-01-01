@@ -27,6 +27,11 @@ The shapes are a copy of BezHands' `found_key_shapes.json`; change them there. T
 `$TMPDIR/agent-herder-found-keys.json` on macOS. Neither location is used for logs or the panel.
 Then a tool call with an old mark is refused and says to read the place again. In doubt the text stays visible.
 
+Herder's `session_messages` read and `session_export` native snapshot also use this store. The
+archived file, inline bytes, digest and archive checksum describe the masked snapshot, not the
+original transcript. If the mark store is unavailable, these reads still hide recognized keys,
+but without a mark that works in commands; retry after restoring `$XDG_RUNTIME_DIR`.
+
 OpenCode 2 has a plugin of its own, one file without anything around it: copy
 `integrations/opencode/agent-herder-keys.js` to `~/.config/opencode/plugins/`. It asks the running herder the same
 questions and hides keys in failed calls and in scripts of code mode too. The path of the
@@ -144,3 +149,41 @@ Claude Code — 9 999. В разделе частей хуков можно в
   [prefers a plugin's server](https://code.claude.com/docs/en/mcp.md) to a claude.ai connector with the same address:
   a server without a sign-in would hide the one that works.
 - No skills inside: every edit of a skill would switch the hooks off in Codex until somebody confirms them again.
+
+## Сверка списка незавершённых дел Claude Code
+
+Раньше `/api/unfinished` и список целей по отдельности заново читали до 300
+свежих Claude JSONL. В сохранённой трассе server-100 один поток `herder-http`
+открыл ровно 300 разных Claude JSONL за один проход. Это соответствует
+обходу `adapters/unfinished/claude.rs`; не все остальные чтения Claude
+(например, учёт токенов, который уже хранит смещения) относятся к этому обходу.
+
+Теперь оба списка используют один кэш. Claude Code сообщает через уже
+установленный плагин о `Stop` и успешных `PostToolUse` для `TodoWrite`,
+`TaskCreate` и `TaskUpdate`. Хук оставляет отметку с путём, не читает историю и
+не меняет ответ плагина. При следующем обновлении списка Herder проверяет только
+отмеченные файлы. Без плагина, после пропущенного хука или после переноса файла
+список поправит сверка: она проверяет метаданные, а содержимое читает только у
+изменившихся или новых файлов в окне из 300 последних. Первый запрос после
+старта собирает исходное состояние. Фоновых обходов не добавлено.
+
+Стартовый интервал сверки — 5 минут, вместо обхода при каждом обновлении
+минутного кэша списка. Меняется без рестарта в существующем
+\`harness-runtime-settings.json\` (обычно
+\`~/.local/state/agent-herder/autopilot-live/harness-runtime-settings.json\`):
+
+\`\`\`json
+{ "claudeTranscriptReconcile": { "periodSeconds": 300 } }
+\`\`\`
+
+Допустимы 60–3600 секунд. Herder проверяет срок при обновлении списка: если
+список никто не читает, сверка не запускается. В панели владельца
+\`GET /api/diagnostics/claude-reconcile\` показывает последний проход, а журнал
+пишет строку \`claude_transcript_reconcile\` на каждый проход. \`missed_changes\` —
+сколько файлов в рабочем окне добавилось, изменилось или исчезло без обновления
+по хуку. Это счётчик файлов, не строк JSONL и не вызовов инструментов; один файл
+с несколькими правками считается один раз. При первом проходе и при ошибке
+значение \`null\`, не ноль. Рядом видны \`event_changes\`, \`transcripts_read\` и
+\`bytes_read\`. Если сверка регулярно находит пропуски, сначала проверьте
+наличие плагина в активных профилях, затем при необходимости сократите интервал.
+Если пропусков нет, а сверка дорога, интервал можно увеличить.

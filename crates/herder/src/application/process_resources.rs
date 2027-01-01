@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod declaration_tests;
+mod build_lease;
 mod declarations;
 mod declare;
 mod snapshot;
@@ -31,12 +32,13 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 pub struct ProcessResourceApplication {
     config: ProcessRuntimeConfig,
+    build_book: PathBuf,
     /// Where a taken resource is announced; unit tests never write to the real mailbox.
     channels: Option<ChannelStore>,
 }
@@ -46,7 +48,7 @@ impl ProcessResourceApplication {
     pub fn new(config: ProcessRuntimeConfig) -> io::Result<Self> {
         config.validate()?;
         let channels = if cfg!(test) { None } else { ChannelStore::from_env() };
-        Ok(Self { config, channels })
+        Ok(Self { config, channels, build_book: build_lease::book_path() })
     }
 
     fn administrator(&self, identity: &ConnectionIdentity) -> io::Result<PrincipalId> {
