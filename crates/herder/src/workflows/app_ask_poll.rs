@@ -422,7 +422,8 @@ impl WorkflowApplication {
             }
             if !observed_only && super::remote_poll::hand_out_worker_gone(&status, &dispatch, &observed) {
                 application.finish_ask_failure(&id, &source, &journal, &call,
-                    "Worker process exited without an answer", false, Some(&dispatch), false, true);
+                    "Worker process exited without an answer", false, Some(&dispatch),
+                    super::app_ask_fail::StartFailureEvidence::Unknown, true);
                 application.finish_host_operation(&inflight_key);
                 return;
             }

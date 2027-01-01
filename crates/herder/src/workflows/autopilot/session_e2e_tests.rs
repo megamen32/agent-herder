@@ -445,11 +445,13 @@ fn command_run_reaches_done(page_size: usize) {
     assert!(summarizer.is_empty() && leader.is_empty(), "every scripted ask was asked");
     assert!(!herder.lose_deliver_answer.load(Ordering::SeqCst), "the lost answer was reached");
 
-    // The two corrections: the first carries the owner preamble, the second is the plain text; the lost
+    // Both corrections carry the task, and the first adds the owner preamble; the lost
     // answer is repeated with the same key and is not a second message.
     let delivered = herder.delivered.lock().unwrap().clone();
     let texts: Vec<&str> = delivered.iter().map(|(_, _, text)| text.as_str()).collect();
-    assert_eq!(texts, vec![prompts::correction_text(true, "продолжай").as_str(), "продолжай"]);
+    let task = COMMAND.split_once('\n').map(|(_, task)| task);
+    let expected = [true, false].map(|first| prompts::correction_text_with_task(first, "продолжай", task));
+    assert_eq!(texts, expected.each_ref().map(String::as_str));
     let keys: Vec<&String> = delivered.iter().map(|(_, key, _)| key).collect();
     assert_eq!(keys.len(), 2, "one accepted message per correction, no duplicate");
     assert_ne!(keys[0], keys[1]);

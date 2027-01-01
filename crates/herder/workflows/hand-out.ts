@@ -346,6 +346,7 @@ export function keptPlaces(route: any[], judged: any[]): any[] {
 
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.
 export default async function main(args: { takeMs?: number; quietMs?: number; lookMs?: number } = {}) {
+  const takeMs = args.takeMs ?? 30 * 60_000;
   const call = (tool: string, args: unknown): Promise<any> => retry(5, async (attempt) => {
     if (attempt > 1) await sleep(30000);
     return herder(tool, args as Record<string, unknown>);
@@ -446,7 +447,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         }
         return { ...result, dotActionExport: exported.id, dotSession: chosen.pick.session };
       };
-      const watch = { topic, id: start.id, member, givenMs, letterTopic: chosen.pick.topic, letterSeq: sent.post?.seq, takeMs: args.takeMs, quietMs: args.quietMs };
+      const watch = { topic, id: start.id, member, givenMs, letterTopic: chosen.pick.topic, letterSeq: sent.post?.seq, takeMs, quietMs: args.quietMs };
       for (;;) {
         await sleep(args.lookMs ?? 60000);
         const seen = (await call("goal_list", { watch: { ...watch, reminded } })).watch;
