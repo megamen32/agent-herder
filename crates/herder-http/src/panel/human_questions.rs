@@ -5,6 +5,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}}
 use serde::Deserialize;
 use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
+mod turns;
 mod why;
 mod forms;
 mod common;
@@ -47,14 +48,15 @@ async fn within<T>(work: impl std::future::Future<Output = T>, limit: std::time:
 /// `failed_sources`; `sources` lists every source asked.
 async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Error> {
     let sources = panel.sources();
+    let gate = &turns::gate();
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
-        within(source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten()
+        turns::read(gate,limit,||source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone())).await
     }));
     let codex = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Codex)).map(|source| async move {
-        (source,within(source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten())
+        (source,turns::read(gate,limit,||source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone())).await)
     }));
     let claude = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Claude)).map(|source| async move {
-        (source,within(source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten())
+        (source,turns::read(gate,limit,||source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone())).await)
     }));
     let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
     let goals=async {within(panel.call("goal_list",json!({"brief":false})),limit).await.and_then(Result::ok)};
@@ -535,7 +537,7 @@ mod claude_http_tests {
         let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base=format!("http://{}",listener.local_addr().unwrap());
-        let server=tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap()});
+        let server=tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false,false)).await.unwrap()});
         let client=reqwest::Client::builder().no_proxy().build().unwrap();
         let read=||client.get(format!("{base}/api/human-questions"));
         let listing=read().send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();

@@ -297,6 +297,9 @@ impl JobRegistry {
         }.map_err(invalid_store)?;
         file.write_all(&bytes)?;
         fs::rename(temporary, &self.path)?;
+        if let Some(next) = &index {
+            super::workflow_changes::published(cache.index.as_ref(), next);
+        }
         if let (Some(old), Some(next)) = (cache.index.take(), index.as_ref()) {
             next.supersede(&self.path, &old, &mut cache.pending);
         }

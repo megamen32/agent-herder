@@ -40,17 +40,17 @@ fn the_account_and_model_of_the_recipient_decide() {
 }
 
 #[test]
-fn only_what_a_project_bans_it_must_know() {
+fn a_project_with_bans_requires_both_a_model_and_an_account_identity() {
     let models = models();
     let stranger = facts(&models, "stranger", Some("zcode:session_1"), None);
     assert_eq!(stranger, Facts { member: "stranger".into(), account: None, model: None, service: None, session: Some("zcode:session_1".into()) });
     assert_eq!(judge(&project(&models, "free"), &stranger), Verdict::Allowed);
-    assert_eq!(judge(&project(&models, "dotless"), &stranger), Verdict::Unknown(vec!["model"]));
+    assert_eq!(judge(&project(&models, "dotless"), &stranger), Verdict::Unknown(vec!["account", "model"]));
     assert_eq!(judge(&project(&models, "films"), &stranger), Verdict::Unknown(vec!["account", "model"]));
     // The harness of a session names an account too.
     let side = facts(&models, "r-123", Some("codex-side:99"), None);
     assert_eq!(side.account.as_deref(), Some("codex/side"));
-    assert_eq!(judge(&project(&models, "one"), &side), Verdict::Allowed);
+    assert_eq!(judge(&project(&models, "one"), &side), Verdict::Unknown(vec!["model"]));
     // A rule that names the service of a member wants its account: a service the rules name not passes.
     let mut glm = models.clone();
     glm.projects.insert("glm".into(), serde_json::from_value(json!({"folder": "/srv/glm", "exceptAccounts": ["glm/glm-pro"]})).unwrap());
@@ -184,10 +184,6 @@ fn a_letter_to_everyone_is_named_once_as_the_whole_topic() {
     assert_eq!(verdict, Verdict::Everyone { members: 4, banned: 2, unknown: 1 });
     let words = reason(&verdict, &everyone);
     assert!(words.starts_with("a letter that names nobody can be read by all 4 members of films: 2 on an account or model your projects do not take, 1 of an account or model herder does not know; "), "{words}");
-    // One row to repair: what the projects need to know, and how many readers lack it.
-    assert_eq!(unknown(&films, &verdict), Some((vec!["account", "model"], Some(1))));
-    assert_eq!(unknown(&films, &Verdict::Unknown(vec!["model"])), Some((vec!["model"], None)), "a named member: what it lacks");
-    assert_eq!(unknown(&films, &Verdict::Banned { project: "films".into(), model: false }), None, "known and banned is nothing to repair");
     // When everyone else may read it, nothing is held.
     let allowed = [facts(&models, "astra-pro100", None, None)];
     assert_eq!(audience("films", &films, &allowed), None);

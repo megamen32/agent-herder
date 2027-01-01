@@ -37,6 +37,7 @@ pub(super) fn answer<E>(
     window: Window,
     store: Option<Store>,
     native: &impl Fn(&str, Value) -> Result<Value, E>,
+    search_metadata: &impl Fn(&Corpus) -> ReadResult<SearchMetadata>,
 ) -> ReadResult<Value> {
     let started = Instant::now();
     let limit = history::result_limit(&input.query, input.limit)?;
@@ -59,10 +60,12 @@ pub(super) fn answer<E>(
     // The list of a web account costs no page and tells when every session lived. Without it more
     // sessions stay unknown, and a search by project, which needs it, fails below.
     let listed = if !from_store && (input.project.is_some() || profile(&policy.harness).web_inventory) {
-        observe(&corpus, native)
+        search_metadata(&corpus)
     } else {
-        Ok(BTreeMap::new())
+        Ok(SearchMetadata { rows: BTreeMap::new(), complete: true })
     };
+    let metadata_incomplete = listed.as_ref().is_ok_and(|metadata| !metadata.complete);
+    let listed = listed.map(|metadata| metadata.rows);
     let elsewhere = elsewhere(listed.as_ref().ok(), window);
     let mut history = match own {
         Some(history) => history,
@@ -97,7 +100,7 @@ pub(super) fn answer<E>(
     let found = history::pick(&history.entries, query.as_ref());
     let exact_ms = started.elapsed().as_millis();
     let mut value = page(&found, &history, &references, &policy.harness, limit);
-    describe(&mut value, &history, window, source, corpus.truncated, failure);
+    describe(&mut value, &history, window, source, corpus.truncated, failure, metadata_incomplete);
     value["mode"] = json!(input.mode);
     value["authorized_sessions"] = json!(corpus.sessions.len());
     let started = Instant::now();
@@ -186,9 +189,15 @@ fn page(found: &[Found], history: &History, references: &BTreeMap<&str, &Session
 
 /// Pure: what the answer covers, and what it could not see. Herder may have read only a part of any
 /// chat, so an answer from its index is never complete.
-fn describe(value: &mut Value, history: &History, window: Window, source: Source, truncated: bool, failure: Option<&str>) {
+fn describe(
+    value: &mut Value, history: &History, window: Window, source: Source, truncated: bool,
+    failure: Option<&str>, metadata_incomplete: bool,
+) {
     let from_store = source == Source::Store;
     let mut limitations = Vec::new();
+    if metadata_incomplete {
+        limitations.push(SEARCH_METADATA_LIMITATION.to_owned());
+    }
     if let Some(code) = failure {
         limitations.push(format!("The harness's own history could not be read ({code}); only messages herder has read were searched."));
     }
@@ -446,7 +455,7 @@ mod tests {
             (History { unread: 2, reading: 1, ..whole() }, Source::Account, false, None, false, 2),
         ] {
             let mut value = json!({"has_more":false});
-            describe(&mut value, &history, window, source, truncated, failure);
+            describe(&mut value, &history, window, source, truncated, failure, false);
             assert_eq!(value["complete"], complete, "{value}");
             assert_eq!(value["limitations"].as_array().unwrap().len(), notes, "{value}");
         }

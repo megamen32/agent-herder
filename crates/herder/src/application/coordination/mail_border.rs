@@ -100,17 +100,21 @@ pub fn judge(projects: &[(&str, &Project)], facts: &Facts) -> Verdict {
             return Verdict::Banned { project: (*topic).into(), model: true };
         }
     }
+    if !projects.iter().any(|(_, project)| bans(project)) {
+        return Verdict::Allowed;
+    }
+    // A recorded standalone provider is a known service identity unless a
+    // project distinguishes accounts within that service.
+    let matches_service = |service: &str| projects.iter().any(|(_, project)| {
+        project.only_accounts.iter().chain(&project.except_accounts)
+            .any(|name| allowed::service(name) == service)
+    });
     let mut missing = Vec::new();
-    for (_, project) in projects {
-        // A project that bans no account does not need to know one; nor one whose rules name another service than the member's.
-        let names = |service: &str| project.only_accounts.iter().chain(&project.except_accounts).any(|name| allowed::service(name) == service);
-        let account = !project.only_accounts.is_empty() || !project.except_accounts.is_empty();
-        if account && facts.account.is_none() && facts.service.as_deref().is_none_or(names) && !missing.contains(&"account") {
-            missing.push("account");
-        }
-        if !project.without.is_empty() && facts.model.is_none() && !missing.contains(&"model") {
-            missing.push("model");
-        }
+    if facts.account.is_none() && facts.service.as_deref().is_none_or(matches_service) {
+        missing.push("account");
+    }
+    if facts.model.is_none() {
+        missing.push("model");
     }
     if missing.is_empty() { Verdict::Allowed } else { Verdict::Unknown(missing) }
 }
@@ -148,22 +152,6 @@ pub fn audience(topic: &str, projects: &[(&str, &Project)], readers: &[Facts]) -
         Facts { member: format!("*{topic}"), account: None, model: None, service: None, session: None },
         Verdict::Everyone { members: readers.len(), banned, unknown },
     ))
-}
-
-/// What a held recipient lacks that herder should know: what the settings do
-/// not tell, and for a letter to everyone how many readers that is. `None`
-/// when the account and the model were known, and banned.
-fn unknown(projects: &[(&str, &Project)], verdict: &Verdict) -> Option<(Vec<&'static str>, Option<usize>)> {
-    let nobody = Facts { member: String::new(), account: None, model: None, service: None, session: None };
-    match verdict {
-        Verdict::Unknown(missing) => Some((missing.clone(), None)),
-        // One row for a letter to everyone: what the projects need to know, and how many readers lack it.
-        Verdict::Everyone { unknown: count @ 1.., .. } => match judge(projects, &nobody) {
-            Verdict::Unknown(needed) => Some((needed, Some(*count))),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// Whether the topic shows `me` working in its project: a goal of its own in
@@ -246,11 +234,16 @@ fn found(
     }))
 }
 
+#[derive(Default)]
+struct Named {
+    recipients: Vec<(Option<String>, Facts, Verdict)>,
+    /// The broadcast warning is summarized by topic, but the journal needs
+    /// one repairable identity for each reader with missing facts.
+    unknown_readers: Vec<(Facts, Vec<&'static str>)>,
+}
+
 /// Whom a call reaches, with the name it used and what the sender's projects
-/// say. A letter reaches every `to`, or, when it names nobody, everyone else
-/// in the topic, who can read it. An item reaches those herder writes to
-/// about it: its assignee, those who follow it, its author. A name that
-/// reaches no member now is left as it is, for whoever joins later.
+/// say. Unresolved addresses need consent too, including roles without holders.
 fn named(
     store: &ChannelStore,
     models: &WorkerModels,
@@ -258,44 +251,54 @@ fn named(
     name: &str,
     args: &Value,
     ctx: &Context,
-) -> io::Result<Vec<(Option<String>, Facts, Verdict)>> {
+) -> io::Result<Named> {
     let topic = match name {
         "goal_set" => goals::pick_topic(args["topic"].as_str(), args["cwd"].as_str()).map_err(io::Error::other)?,
         _ => args["topic"].as_str().map(str::to_owned)
             .or_else(|| args["cwd"].as_str().and_then(topic_for_workspace)),
     };
     let channel = topic.as_deref().and_then(|topic| store.topic_path(topic)).map(|path| store.read(&path)).transpose()?;
-    let (Some(topic), Some(channel)) = (topic, channel) else { return Ok(Vec::new()) };
-    // A name that reaches no member now waits for whoever joins later: it goes out as it is.
-    let one = |to: Option<String>, found: Option<(Facts, Verdict)>| match found {
-        Some((facts, verdict)) => (to, facts, verdict),
-        None => (to.clone(), Facts { member: to.unwrap_or_default(), account: None, model: None, service: None, session: None }, Verdict::Allowed),
+    let (Some(topic), Some(channel)) = (topic, channel) else { return Ok(Named::default()) };
+    let one = |to: Option<String>, label: &str, found: Option<(Facts, Verdict)>| {
+        let (facts, verdict) = found.unwrap_or_else(|| {
+            let facts = Facts { member: label.into(), account: None, model: None, service: None, session: None };
+            let verdict = judge(projects, &facts);
+            (facts, verdict)
+        });
+        (to, facts, verdict)
     };
     let mut all = Vec::new();
-    let mut reached = Vec::new();
+    let mut named = Named::default();
     if name == "goal_set" {
         // Herder's letters about the item are written by the call itself: the decision is made once more here, on the topic as it is now.
-        let Ok(item) = super::refusal::arguments::<goals::SetArgs>(args.clone()) else { return Ok(Vec::new()) };
+        let Ok(item) = super::refusal::arguments::<goals::SetArgs>(args.clone()) else { return Ok(named) };
         if !item.shared() {
-            return Ok(Vec::new());
+            return Ok(named);
         }
         let decision = goals::item_decision(store, &channel, &topic, &item, ctx).map_err(io::Error::other)?;
         for to in decision.reached.iter().filter(|to| to.as_str() != item.me()) {
-            reached.push(one(None, found(store, &channel, models, projects, &mut all, to)?));
+            named.recipients.push(one(None, to, found(store, &channel, models, projects, &mut all, to)?));
         }
-        return Ok(reached);
+        return Ok(named);
     }
     let addressed = args["to"].as_array().is_some_and(|list| !list.is_empty());
     for to in args["to"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        reached.push(one(Some(to.to_owned()), found(store, &channel, models, projects, &mut all, to)?));
+        named.recipients.push(one(Some(to.to_owned()), to, found(store, &channel, models, projects, &mut all, to)?));
     }
     // A letter that names nobody lies open to everyone else in the topic (`mailbox_read`).
     let me = super::mailbox_marks::without_code(args["me"].as_str().unwrap_or_default()).trim();
-    let readers = channel.members.values().filter(|member| member.from != me).map(|member| known(models, &channel, &member.from)).collect::<Vec<_>>();
-    if !addressed && let Some((facts, verdict)) = audience(&topic, projects, &readers) {
-        reached.push((None, facts, verdict));
+    if !addressed {
+        let readers = channel.members.values().filter(|member| member.from != me)
+            .map(|member| known(models, &channel, &member.from)).collect::<Vec<_>>();
+        if let Some((facts, verdict)) = audience(&topic, projects, &readers) {
+            named.recipients.push((None, facts, verdict));
+            named.unknown_readers = readers.into_iter().filter_map(|reader| match judge(projects, &reader) {
+                Verdict::Unknown(missing) => Some((reader, missing)),
+                _ => None,
+            }).collect();
+        }
     }
-    Ok(reached)
+    Ok(named)
 }
 
 /// What the border held back. Nobody gets the call when `none` is set.
@@ -319,8 +322,9 @@ impl Border {
         if self.item {
             return format!("owner_consent_needed: nothing is changed, since herder would write to {}. {ASK}", why.join("; "));
         }
-        let others = if self.none { "" } else { "; the others got it" };
-        format!("owner_consent_needed: not sent to {}{others}. {ASK}", why.join("; "))
+        let partial = if self.none { "" } else { "; the others got it" };
+        let retry = if self.none { "" } else { " On retry, address only the held recipients and use a fresh nonce." };
+        format!("owner_consent_needed: not sent to {}{partial}. {ASK}{retry}", why.join("; "))
     }
 
     /// The answer when nothing goes out.
@@ -392,7 +396,8 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
     }
     let mut border = Border { item: name == "goal_set", ..Border::default() };
     let (mut kept, mut allowed) = (Vec::new(), 0);
-    for (to, facts, verdict) in named(store, &models, &projects, name, args, ctx)? {
+    let Named { recipients, unknown_readers } = named(store, &models, &projects, name, args, ctx)?;
+    for (to, facts, verdict) in recipients {
         if verdict == Verdict::Allowed {
             allowed += 1;
             kept.extend(to);
@@ -407,14 +412,18 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
     let (now_ms, names) = (super::now_ms(), projects.iter().map(|(topic, _)| *topic).collect::<Vec<_>>());
     for (facts, verdict) in &border.held {
         crate::qlog!("mail border held a letter to {}: {} ({} from {me}, sent: {})", facts.member, reason(verdict, facts), name, said.is_some());
-        if let Some((missing, readers)) = unknown(&projects, verdict) {
-            journal(store, json!({
-                "at": super::timestamp(now_ms), "atMs": now_ms, "me": me, "tool": name, "topic": args["topic"],
-                "member": facts.member,
-                "harness": facts.session.as_deref().and_then(|session| session.split_once(':')).map(|(harness, _)| harness),
-                "session": facts.session, "missing": missing, "unknownMembers": readers, "projects": names, "sent": said.is_some(),
-            }));
-        }
+    }
+    let unknown = border.held.iter().filter_map(|(facts, verdict)| match verdict {
+        Verdict::Unknown(missing) => Some((facts, missing)),
+        _ => None,
+    });
+    for (facts, missing) in unknown.chain(unknown_readers.iter().map(|(facts, missing)| (facts, missing))) {
+        journal(store, json!({
+            "at": super::timestamp(now_ms), "atMs": now_ms, "me": me, "tool": name, "topic": args["topic"],
+            "member": facts.member,
+            "harness": facts.session.as_deref().and_then(|session| session.split_once(':')).map(|(harness, _)| harness),
+            "session": facts.session, "missing": missing, "projects": names, "sent": said.is_some(),
+        }));
     }
     let Some(said) = said else {
         if args.get("to").is_some() {
@@ -428,7 +437,7 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
     let quote = |words: &str| format!("The owner said: «{said}»\n{words}");
     if name == "mailbox_post" || args["text"].is_string() {
         args["text"] = json!(quote(args["text"].as_str().unwrap_or_default()));
-    } else if args["note"].is_string() {
+    } else {
         args["note"] = json!(quote(args["note"].as_str().unwrap_or_default()));
     }
     Ok(None)

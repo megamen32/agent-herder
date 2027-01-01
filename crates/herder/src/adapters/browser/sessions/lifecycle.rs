@@ -301,7 +301,14 @@ impl Sessions {
         }
         let local = drafts.iter().map(|d| {
             let id = config.provider.public_draft(d);
-            let mut row = observed::session(config, &id, &d.title, local_activity(d), d.remote_id.as_deref());
+            let native_title = d.remote_id.as_ref()
+                .and_then(|remote| chats.get(remote))
+                .and_then(|seen| seen.title.as_deref());
+            let title = native_title.map_or_else(
+                || d.title.clone(),
+                |title| crate::domain::session_title::session_title(Some(title), Some(&d.title), &id),
+            );
+            let mut row = observed::session(config, &id, &title, local_activity(d), d.remote_id.as_deref());
             declare_draft_attachment(config, &id, d, &mut row);
             row
         });

@@ -136,7 +136,17 @@ fn morning_using_reads(
                     journal.insert(call.key.clone(), JournalValue::Err { ok: false, error: "refused: source_unavailable".into(), rev: 0, issued_rev: 0 });
                     continue;
                 }
-                ("herder", Some("goal_list")) => json!({"tasks": tasks}),
+                ("herder", Some("goal_list")) => {
+                    assert_eq!(call.args["args"]["all"], true);
+                    json!({"tasks": tasks})
+                }
+                // The last completed memory tidy run is read in full for its projects, not as a replacement lookup.
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "memory-tidy-daily" => {
+                    let query = &call.args["args"];
+                    assert_eq!(query["state"], "completed");
+                    assert_eq!(query["limit"], 1);
+                    json!({"runs": []})
+                }
                 ("herder", Some("workflow_runs")) if call.args["args"]["name"].is_string() => {
                     let query = &call.args["args"];
                     assert_eq!(query["view"], "summary");
@@ -226,11 +236,17 @@ fn a_good_morning_runs_in_the_engine_and_is_filed_under_its_moscow_day() {
 fn an_item_is_stale_after_a_day_without_a_change() {
     let at = 1_798_437_600_000;
     let (result, ..) = morning(at, &json!([
-        {"id": "old", "from": "a", "state": "open", "at": iso(at - DAY)},
+        {"id": "old", "from": "a", "state": "open", "standing": "free", "at": iso(at - DAY), "after": ["closed"]},
         {"id": "fresh", "from": "a", "state": "open", "at": iso(at - DAY + 1)},
         {"id": "closed", "from": "a", "state": "done", "at": iso(at - 9 * DAY)},
+        {"id": "waiting-for-input", "from": "a", "state": "open", "standing": "after", "at": iso(at - 2 * DAY)},
+        {"id": "scheduled", "from": "a", "state": "open", "standing": "later", "at": iso(at - 2 * DAY)},
+        {"id": "just-released", "from": "a", "state": "open", "standing": "free", "at": iso(at - 2 * DAY), "after": [" CLOSED-NOW "]},
+        {"id": "closed-now", "from": "a", "state": "cancelled", "at": iso(at - DAY + 1)},
+        {"id": "stale-active", "from": "a", "state": "active", "standing": "free", "at": iso(at - DAY), "after": ["closed-now"]},
     ]), false);
-    assert_eq!(result["faults"], json!({"stale": "1 unchanged for 24h: old"}), "{result}");
+    assert_eq!(result["metrics"]["stale"], 2, "{result}");
+    assert_eq!(result["faults"], json!({"stale": "2 unchanged for 24h: old, stale-active"}), "{result}");
 }
 
 // Letter 285 of 28.12.2026 made repair work of a wait, of a failure that a newer run had replaced and of a one-off.

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 type Trigger = crate::mcp::catalog::WorkflowTrigger;
 type Save<'a> = dyn Fn(&str, &str, u64, Option<Vec<Trigger>>) -> io::Result<WorkflowDefinition> + 'a;
 
-/// Every workflow file of `crates/herder/workflows`, as compiled into this binary.
+/// Release workflows compiled into this binary, including recipes embedded in Rust.
 const RELEASE_WORKFLOWS: &[(&str, &str)] = &[
     ("account-move", include_str!("../../../workflows/account-move.ts")),
     ("bezbrowser-chat", include_str!("../../../workflows/bezbrowser-chat.ts")),
@@ -24,9 +24,12 @@ const RELEASE_WORKFLOWS: &[(&str, &str)] = &[
     ("lead-branch-debt", include_str!("../../../workflows/lead-branch-debt.ts")),
     ("lead-sessions-stalled", include_str!("../../../workflows/lead-sessions-stalled.ts")),
     ("limit-handover", include_str!("../../../workflows/limit-handover.ts")),
+    #[cfg(unix)]
+    (super::super::memory_tidy::NAME, super::super::memory_tidy::SOURCE),
     ("merge-green", include_str!("../../../workflows/merge-green.ts")),
     ("nightly-live-path", include_str!("../../../workflows/nightly-live-path.ts")),
     ("np-repair", include_str!("../../../workflows/np-repair.ts")),
+    ("unfinished-review", include_str!("../../../workflows/unfinished-review.ts")),
     ("worktree-sweep", include_str!("../../../workflows/worktree-sweep.ts")),
 ];
 
@@ -176,14 +179,17 @@ mod tests {
     }
 
     #[test]
-    fn every_workflow_file_is_compiled_and_its_text_is_in_the_history() {
+    fn every_release_recipe_is_compiled_and_its_text_is_in_the_history() {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows");
-        let mut files = fs::read_dir(&directory).unwrap()
+        let mut expected = fs::read_dir(&directory).unwrap()
             .filter_map(|entry| entry.ok()?.path().file_name()?.to_str()?.strip_suffix(".ts").map(str::to_owned))
             .collect::<Vec<_>>();
-        files.sort();
+        // This recipe is embedded next to its Unix-only Rust host operations.
+        #[cfg(unix)]
+        expected.push(crate::workflows::memory_tidy::NAME.to_owned());
+        expected.sort();
         let compiled = RELEASE_WORKFLOWS.iter().map(|(name, _)| (*name).to_owned()).collect::<Vec<_>>();
-        assert_eq!(compiled, files, "RELEASE_WORKFLOWS lists every workflows/*.ts file");
+        assert_eq!(compiled, expected, "RELEASE_WORKFLOWS lists file-backed and embedded recipes");
         let history = compiled_history();
         for (name, source) in RELEASE_WORKFLOWS {
             let hash = release_source_hash(source);

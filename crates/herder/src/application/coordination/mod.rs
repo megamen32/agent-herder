@@ -15,6 +15,8 @@ pub mod coordinator;
 pub mod first_answer;
 pub mod first_facts;
 pub mod goals;
+#[cfg(unix)]
+mod wait_questions;
 mod goal_tree;
 mod goal_brief;
 pub mod hand_out;
@@ -61,6 +63,8 @@ pub mod memory_files;
 mod memory_format;
 #[cfg(unix)]
 mod memory_fs;
+#[cfg(unix)]
+pub(crate) mod memory_tidy;
 #[cfg(unix)]
 pub mod memory_import;
 pub mod memory_record;

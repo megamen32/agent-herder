@@ -165,15 +165,33 @@ fn of_several_recipients_the_allowed_ones_get_it_and_the_answer_names_the_others
     assert_eq!(posts(&mail.store, "worker").len(), 1);
 }
 
-/// A `to` that reaches no member now is nobody's to hold: it waits for whoever joins later.
+/// A recipient without a current member record needs consent, too.
 #[test]
-fn a_to_that_reaches_no_member_now_is_left_for_whoever_joins_later() {
+fn a_recipient_who_has_not_joined_is_unknown() {
     let mail = mail(settings());
     let mut both = letter("astra-pro100");
-    both["to"] = json!(["later-worker", "astra-maha"]);
+    both["to"] = json!(["later-worker", "astra-maha", "astra-pro100"]);
     let answer = call(&mail.store, "mailbox_post", both);
-    assert_eq!((answer["refused"][0]["to"].as_str(), answer["post"]["to"].clone()), (Some("astra-maha"), json!(["later-worker"])), "{answer}");
-    assert_eq!(posts(&mail.store, "worker").len(), 1);
+    assert_eq!(answer["refused"][0]["to"], "later-worker", "{answer}");
+    assert_eq!(answer["refused"][1]["to"], "astra-maha", "{answer}");
+    assert_eq!(answer["post"]["to"], json!(["astra-pro100"]), "{answer}");
+    let rows = journal(&mail.store);
+    assert_eq!(rows[0]["member"], "later-worker");
+    assert_eq!(rows[0]["missing"], json!(["account", "model"]));
+}
+
+/// A banned project asks even if it only bans accounts and the model is missing.
+#[test]
+fn an_account_only_ban_still_requires_a_known_model() {
+    let mut models = settings();
+    models["projects"]["films"].as_object_mut().unwrap().remove("without");
+    models["accountPlaces"]["gpt/pro100"].as_array_mut().unwrap().push(json!("stranger"));
+    let mail = mail(models);
+    let answer = call(&mail.store, "mailbox_post", letter("stranger"));
+    assert_eq!(answer["code"], "owner_consent_needed", "{answer}");
+    assert_eq!(answer["refused"][0]["reason"], "herder does not know the model of stranger");
+    assert!(posts(&mail.store, "worker").is_empty());
+    assert_eq!(journal(&mail.store)[0]["missing"], json!(["model"]));
 }
 
 /// A letter that names nobody lies open to everyone else in the topic: it is held while one of them may
@@ -192,7 +210,9 @@ fn a_letter_that_names_nobody_is_judged_by_everyone_who_can_read_it() {
     assert!(posts(&mail.store, "worker").is_empty());
     let rows = journal(&mail.store);
     assert_eq!(rows.len(), 1, "one row for the whole topic: {rows:?}");
-    assert_eq!((rows[0]["member"].as_str(), rows[0]["unknownMembers"].clone(), rows[0]["missing"].clone()), (Some("*films"), json!(1), json!(["account", "model"])), "{rows:?}");
+    assert_eq!(rows[0]["member"], "stranger", "{rows:?}");
+    assert_eq!(rows[0]["session"], "zcode:sess_1", "{rows:?}");
+    assert_eq!(rows[0]["missing"], json!(["account", "model"]), "{rows:?}");
     reply["to"] = json!(["astra-pro100"]);
     assert_ne!(call(&mail.store, "mailbox_post", reply.clone())["code"], "owner_consent_needed");
     reply.as_object_mut().unwrap().remove("to");

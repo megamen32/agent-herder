@@ -42,6 +42,9 @@ pub use decide::{
     decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
     key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
 };
+/// Internal provenance for directed reports that are only read in the mailbox.
+pub(crate) const READ_ONLY_REPORT_VIA: &str = "mailbox-only";
+
 pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
 pub use follow::follow_hint;
 pub use gather::About;

@@ -33,7 +33,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "wait_register",
         tool: "wait",
         action: Some("register"),
-        description: "Register a durable wake: session dependencies await the running turn or, if idle, the next turn (explicit turn bindings join that turn); end your turn.",
+        description: "Register a durable wake: an idle session waits for its next turn, not its last completed turn; a running session waits for that turn. Given the exact turn ID, pass it in kind.binding.turns with kind.kind=sessions; end your turn.",
         read_only: false,
     },
     Flat {
@@ -159,7 +159,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_post",
         tool: "mailbox_post",
         action: None,
-        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Answer a letter: replyTo its number, or no call at all: a line `Answer <topic>#<number>: …` as the last words of your turn. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes lists members herder will try to wake; delivery is not confirmed. asleep lists those it cannot wake and why. With bans in your project (pass cwd), a letter to a banned or unknown account or model is held; ownerSaid carries the owner's word and lets it go.",
+        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Answer a letter: replyTo its number, or no call at all: a line `Answer <topic>#<number>: …` as the last words of your turn. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes with wakeStatus=requested lists wake attempts, not delivery; a failed or unconfirmed wake is reported to the sender. asleep lists those it cannot wake and why. With project bans (pass cwd), held mail needs ownerSaid.",
         read_only: false,
     },
     Flat {
@@ -194,7 +194,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_list",
         tool: "goal_list",
         action: None,
-        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it; models: who to give it to by its size, the first choice first; a branch of the plan tree has need, reason and children counts, an item under one its path of ids; brief:true gives branches only, id one item), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
+        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it; models: who to give it to by its size, the first choice first; a branch of the plan tree has need, reason and children counts, an item under one its path of ids), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
         read_only: true,
     },
     Flat {
