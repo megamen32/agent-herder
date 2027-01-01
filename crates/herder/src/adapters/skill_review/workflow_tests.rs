@@ -73,6 +73,10 @@ fn wait_or_defer_without_sending_a_mutation() {
         |task: Value| workflow_step(json!({"step":"resume","stored":stored,"task":task})).unwrap();
     assert_eq!(resume(Value::Null)["question"], first["question"]);
     assert_eq!(resume(json!({"id":id,"answer":APPLY}))["action"], "wait");
+    let changed = json!({"id":id,"answered":{"answer":APPLY,"text":"a changed question"}});
+    assert_eq!(resume(changed.clone())["action"], "wait");
+    assert!(workflow_step(json!({"step":"finish","now":100,"stored":stored,
+        "task":changed,"receipts":[]})).is_err());
     assert_eq!(
         resume(
             json!({"id":"different","answered":{"answer":APPLY,"text":first["question"]["question"]["text"]}})
