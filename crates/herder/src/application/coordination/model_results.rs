@@ -113,6 +113,9 @@ pub struct Row {
     pub sessions: Vec<String>,
     pub started_ms: u64,
     pub has_all_sessions: bool,
+    /// Export only actual models whose effort survived the native observation.
+    #[serde(skip)]
+    pub(super) known_effort: bool,
 }
 
 const CUT_WORDS: [&str; 12] = [
@@ -242,6 +245,8 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
                 sessions: sessions.into_iter().collect(),
                 started_ms: asks[0].at_ms,
                 has_all_sessions: asks.iter().all(|ask| ask.session.is_some()),
+                known_effort: asks.iter().all(|ask| ask.actual_model.as_deref()
+                    .is_none_or(super::model_figures::known_effort)),
             });
         }
     }

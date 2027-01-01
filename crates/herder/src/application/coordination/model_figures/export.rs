@@ -28,8 +28,16 @@ type Group = (Effort, Size, Kind);
 
 fn stats(report: &Value) -> BTreeMap<&str, (Option<u64>, Option<f64>)> {
     let mut result = BTreeMap::new();
+    // An update can return useful partial numbers. Require the explicit
+    // empty issue list and complete branch receipts before contributing costs.
+    if !report["issues"].as_array().is_some_and(|issues| issues.is_empty()) {
+        return result;
+    }
     for job in report["jobs"].as_array().into_iter().flatten() {
         for branch in job["branches"].as_array().into_iter().flatten() {
+            if !branch["missing"].as_array().is_some_and(|missing| missing.is_empty()) {
+                continue;
+            }
             let Some(session) = branch["session"].as_str() else {
                 continue;
             };
@@ -87,7 +95,7 @@ pub(in crate::application::coordination) fn previews(
     let usage = stats(report);
     let from_ms = report["fromUtc"].as_u64().and_then(|seconds| seconds.checked_mul(1000));
     let mut groups = BTreeMap::<(String, String), BTreeMap<Group, Totals>>::new();
-    for row in rows.iter().filter(|r| r.outcome != Outcome::Cut) {
+    for row in rows.iter().filter(|r| r.outcome != Outcome::Cut && r.known_effort) {
         let id = logical_id(&row.model);
         let Some((provider, model, effort)) = public_model(catalog, &id) else {
             continue;
@@ -192,10 +200,11 @@ mod tests {
             sessions: vec!["in-window".into()],
             started_ms: 1_000,
             has_all_sessions: true,
+            known_effort: true,
         };
-        let report = json!({"fromUtc": 1, "jobs":[{"branches":[
-            {"session":"in-window","percentOfWeek":0.5,"models":{"m":{"tokens":[100]}}},
-            {"session":"partial","percentOfWeek":0.1,"models":{"m":{"tokens":[10]}}}
+        let report = json!({"fromUtc": 1, "issues":[], "jobs":[{"branches":[
+            {"session":"in-window","missing":[],"percentOfWeek":0.5,"models":{"m":{"tokens":[100]}}},
+            {"session":"partial","missing":[],"percentOfWeek":0.1,"models":{"m":{"tokens":[10]}}}
         ]}]});
         let mut rows = vec![row.clone(); 5];
         rows.extend(vec![Row {
@@ -222,6 +231,52 @@ mod tests {
     }
 
     #[test]
+    fn model_figures_actual_effort_and_usage_completeness() {
+        use crate::application::coordination::model_results::{attempts, Dispatch, End, Said, Sized};
+        let sample = |actual: Option<&str>, report: &Value| {
+            let asks: Vec<_> = (0..5).map(|n| Dispatch {
+                run: format!("r{n}"), topic: "p".into(), item: format!("i{n}"),
+                model: "opencodex/gpt-6.1-terra#high".into(),
+                actual_model: actual.map(str::to_owned), at_ms: 1000,
+                answered_ms: Some(61000), session: Some(format!("s{n}")),
+                said: Said::Done, end: End::Done,
+            }).collect();
+            let sizes: Vec<_> = (0..5).map(|n| Sized {
+                kind: Kind::Other, topic: "p".into(), item: format!("i{n}"),
+                at_ms: 0, size: Size::M,
+            }).collect();
+            let rows = attempts(&asks, &sizes);
+            assert_eq!(rows.len(), 5);
+            serde_json::to_value(previews(&rows, report, &json!({}), "2027-01-01", "test-1234", str::to_owned)).unwrap()
+        };
+        let branches: Vec<_> = (0..5).map(|n| json!({
+            "session":format!("s{n}"),"missing":[],"percentOfWeek":0.5,"models":{"m":{"tokens":[100]}}
+        })).collect();
+        let complete = json!({"fromUtc":0,"issues":[],"jobs":[{"branches":branches}]});
+        assert_eq!(sample(Some("opencodex/gpt-6.1-terra"), &complete), json!([]));
+        let value = sample(Some("opencodex/gpt-6.1-terra#high"), &complete);
+        let row = &value[0]["file"]["sources"][0]["rows"][0];
+        assert_eq!((row["effort"].as_str(), row["tokens"].as_u64()), (Some("high"), Some(100)));
+        let value = sample(Some("opencodex/gpt-6.1-terra#default"), &complete);
+        assert_eq!(value[0]["file"]["sources"][0]["rows"][0]["effort"], "default");
+        let mut partial = complete.clone();
+        partial["issues"] = json!(["partial: more records pending"]);
+        let mut absent = complete.clone();
+        absent.as_object_mut().unwrap().remove("issues");
+        let mut missing = complete;
+        for branch in missing["jobs"][0]["branches"].as_array_mut().unwrap() {
+            branch["missing"] = json!(["missing usage"]);
+        }
+        for report in [&partial, &absent, &missing] {
+            let value = sample(Some("opencodex/gpt-6.1-terra#high"), report);
+            let row = &value[0]["file"]["sources"][0]["rows"][0];
+            assert_eq!((row["samples"].as_u64(), row["seconds"].as_u64()), (Some(5), Some(60)));
+            assert_eq!(row["tokens"], Value::Null);
+            assert_eq!(row["limit_share"], Value::Null);
+        }
+    }
+
+    #[test]
     fn local_fixture_exports_only_public_aggregates_and_passes_the_repository_validator() {
         let row = Row {
             model: "opencodex/gpt-6-luna-max".into(),
@@ -232,6 +287,7 @@ mod tests {
             sessions: vec!["private-session".into()],
             started_ms: 0,
             has_all_sessions: true,
+            known_effort: true,
         };
         let mut rows = vec![row.clone(); 5];
         rows.extend(vec![
@@ -241,8 +297,8 @@ mod tests {
             };
             5
         ]);
-        let report = json!({"fromUtc": 0, "jobs":[{"title":"private project","branches":[
-            {"session":"private-session","percentOfWeek":0.5,"models":{"m":{"tokens":[10,20,30,40]}}}
+        let report = json!({"fromUtc": 0, "issues":[], "jobs":[{"title":"private project","branches":[
+            {"session":"private-session","missing":[],"percentOfWeek":0.5,"models":{"m":{"tokens":[10,20,30,40]}}}
         ]}]});
         let previews = previews(
             &rows,

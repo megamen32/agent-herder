@@ -38,6 +38,23 @@ fn schema_permitted_session_model_is_passed_through_verbatim() {
 }
 
 #[test]
+fn model_figures_native_assistant_keeps_explicit_variant_only() {
+    for (variant, expected) in [
+        (serde_json::Value::Null, "opencodex/gpt-6.1-terra"),
+        (serde_json::json!("high"), "opencodex/gpt-6.1-terra#high"),
+        (serde_json::json!("default"), "opencodex/gpt-6.1-terra#default"),
+        (serde_json::json!("private label"), "opencodex/gpt-6.1-terra"),
+    ] {
+        let mut value: Value = serde_json::from_str(LIVE_MESSAGES_BODY).unwrap();
+        value["data"][1]["model"]["variant"] = variant;
+        let wire = parse_message_list(value, "ses_d7e975706ffetqpb6G4f6umJiO").unwrap();
+        let assistant = wire.data.into_iter().filter_map(project_message)
+            .find(|message| message.role == "assistant").unwrap();
+        assert_eq!(assistant.model.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn live_v251_assistant_row_carries_no_parentid_so_projection_is_null() {
     let wire = parse_message_list(serde_json::from_str(LIVE_MESSAGES_BODY).unwrap(), "ses_d7e975706ffetqpb6G4f6umJiO").unwrap();
     let projected: Vec<_> = wire.data.into_iter().filter_map(project_message).collect();

@@ -106,13 +106,23 @@ impl From<Option<&str>> for Kind {
 pub(super) fn model_parts(id: &str) -> Option<(&str, &str, Effort)> {
     let (provider, id) = id.split_once('/')?;
     let (model, effort) = if let Some((base, effort)) = id.split_once('#') {
-        (base, Effort::parse(effort)?)
+        (base, if effort == "default" { Effort::Default } else { Effort::parse(effort)? })
     } else {
         id.rsplit_once('-')
             .and_then(|(base, effort)| Some((base, Effort::parse(effort)?)))
             .unwrap_or((id, Effort::Default))
     };
     (identifier(provider) && identifier(model)).then_some((provider, model, effort))
+}
+
+/// A native actual model may omit the chosen variant. Bare identity is not
+/// evidence of default effort. Account qualifiers do not encode effort.
+pub(super) fn known_effort(id: &str) -> bool {
+    let id = id.rsplit('/').next().unwrap_or(id);
+    if let Some((_, value)) = id.split_once('#') {
+        return value == "default" || Effort::parse(value).is_some();
+    }
+    id.rsplit_once('-').is_some_and(|(_, value)| Effort::parse(value).is_some())
 }
 
 fn identifier(s: &str) -> bool {
