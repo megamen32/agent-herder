@@ -343,10 +343,49 @@ async fn process_graph_only_reads_configured_current_owner_and_exact_terminal_ev
     let fixture = Fixture::new();
     let native = Native::new();
     let app = application(&fixture, native.clone(), true);
-    let first = call(&app, fixture.create("graph-read-only", vec![])).await;
+    // The local path admitted at creation is an alias for the original cwd.
+    // Once the process is live, retargeting the alias must not erase the wait.
+    let alias = fixture.root.join("cwd-alias");
+    let other = fixture.root.join("other-cwd");
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&fixture.root, &alias).unwrap();
+    let mut request = fixture.create("graph-read-only", vec![]);
+    let catalog::Automation::Create {
+        rule: catalog::AutomationRule::ProcessCompletion {
+            execution: catalog::ProcessExecution::Start { cwd, .. },
+            ..
+        },
+        ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *cwd = alias.display().to_string();
+    let first = call(&app, request).await;
     let execution = reference(&first, "execution_ref");
     let rule = reference(&first, "rule_ref");
     fixture.execution_until(&execution, |s| s.confirmed_live).await;
+    {
+        let c = Connection::open(&fixture.db).unwrap();
+        let raw: String = c.query_row(
+            "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+            rusqlite::params!["automation:process-completion:alice", format!("rule:{rule}")],
+            |r| r.get(0),
+        ).unwrap();
+        let legacy: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(legacy.as_object().unwrap().len(), 9);
+        assert!(legacy.get("admitted_cwd").is_none());
+        let companion: String = c.query_row(
+            "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+            rusqlite::params!["automation:process-completion:alice", format!("cwd-binding:{rule}")],
+            |r| r.get(0),
+        ).unwrap();
+        let proof: Value = serde_json::from_str(&companion).unwrap();
+        assert_eq!(proof["cwd"], fixture.root.display().to_string());
+        assert_eq!(proof["execution_ref"], execution);
+    }
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
     let running = app.armed_process_waits(&identity("alice")).unwrap();
     assert_eq!(running["scope"], "authorized_process_waits");
     assert_eq!(running["complete"], true);
@@ -361,6 +400,30 @@ async fn process_graph_only_reads_configured_current_owner_and_exact_terminal_ev
     assert_eq!(denied["complete"], false);
     assert_eq!(denied["external_waits"], json!([]));
     assert!(!denied.to_string().contains(&execution));
+
+    // A companion with a wrong execution payload is not a new grant. The
+    // canonical alias cannot justify the projected edge when its proof fails.
+    {
+        let metadata = fs::metadata(&fixture.gate).unwrap();
+        let _gate = acquire_pinned(&fixture.gate, metadata.dev(), metadata.ino()).unwrap();
+        let mut writer = Writer::open_file(&fixture.db).unwrap();
+        let scope = "automation:process-completion:alice";
+        let key = format!("cwd-binding:{rule}");
+        let (revision, raw) = writer.get_setting_versioned(scope, &key).unwrap().unwrap();
+        let mut proof: Value = serde_json::from_str(&raw).unwrap();
+        proof["payload_hash"] = json!("wrong");
+        assert!(writer.compare_and_set_setting(scope, &key, revision, &proof.to_string(), "now").unwrap());
+        drop(writer);
+        drop(_gate);
+        let invalid = app.armed_process_waits(&identity("alice")).unwrap();
+        assert_eq!(invalid["complete"], false);
+        assert_eq!(invalid["external_waits"], json!([]));
+        let metadata = fs::metadata(&fixture.gate).unwrap();
+        let _gate = acquire_pinned(&fixture.gate, metadata.dev(), metadata.ino()).unwrap();
+        let mut writer = Writer::open_file(&fixture.db).unwrap();
+        let (revision, _) = writer.get_setting_versioned(scope, &key).unwrap().unwrap();
+        assert!(writer.compare_and_set_setting(scope, &key, revision, &raw, "now").unwrap());
+    }
 
     // Create a genuine foreign-instance canonical binding in this fixture.
     // The local configured application must not project its process rule.

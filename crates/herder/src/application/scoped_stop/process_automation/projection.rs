@@ -23,8 +23,9 @@ impl ProcessAutomationApplication {
         let db = reader.connection();
         db.execute_batch("BEGIN").map_err(|_| "store_unavailable")?;
         let mut statement = db.prepare(
-            "SELECT r.setting_key,r.value_json,s.value_json FROM settings r
+            "SELECT r.setting_key,r.value_json,s.value_json,b.value_json FROM settings r
              LEFT JOIN settings s ON s.scope=r.scope AND s.setting_key='state:'||substr(r.setting_key,6)
+             LEFT JOIN settings b ON b.scope=r.scope AND b.setting_key='cwd-binding:'||substr(r.setting_key,6)
              WHERE r.scope=?1 AND substr(r.setting_key,1,5)='rule:'
              ORDER BY r.updated_at DESC,r.setting_key LIMIT ?2",
         ).map_err(|_| "store_unavailable")?;
@@ -44,10 +45,11 @@ impl ProcessAutomationApplication {
                 break;
             }
             seen += 1;
-            let (Ok(key), Ok(raw), Ok(Some(state_raw))) = (
+            let (Ok(key), Ok(raw), Ok(Some(state_raw)), Ok(binding_raw)) = (
                 row.get::<_, String>(0),
                 row.get::<_, String>(1),
                 row.get::<_, Option<String>>(2),
+                row.get::<_, Option<String>>(3),
             ) else {
                 complete = false;
                 continue;
@@ -92,7 +94,7 @@ impl ProcessAutomationApplication {
             // This is the same current grant policy as authorized_rule, and
             // unlike the callback facade it requires both read and write.
             let session = SessionRef(rule.session_ref.clone());
-            let Ok(grants) = self.grants(identity, &session) else {
+            let Ok(grants) = self.grants_with_snapshot(identity, &session, Some(db)) else {
                 complete = false;
                 continue;
             };
@@ -152,12 +154,26 @@ impl ProcessAutomationApplication {
                 continue;
             };
             let record = &snapshot.record;
+            let binding = match binding_raw {
+                None => None,
+                Some(raw_binding) => {
+                    let Ok(binding) = serde_json::from_str::<CwdBinding>(&raw_binding) else {
+                        complete = false;
+                        continue;
+                    };
+                    if !binding.matches(&rule, &raw, record) {
+                        complete = false;
+                        continue;
+                    }
+                    Some(binding)
+                }
+            };
             if record.principal_ref != principal
                 || record.session_ref != rule.session_ref
                 || record.execution_ref != rule.execution_ref
                 || record.request_key != rule.request_key
                 || record.node_ref != self.config.node_ref
-                || !matches_request(&rule, record, &self.config)
+                || !matches_request(&rule, record, &self.config, binding.as_ref())
             {
                 complete = false;
                 continue;
@@ -208,6 +224,7 @@ fn matches_request(
     rule: &ProcessRule,
     record: &process::ExecutionRecord,
     config: &ProcessRuntimeConfig,
+    binding: Option<&CwdBinding>,
 ) -> bool {
     match (&rule.execution, &record.request) {
         (
@@ -221,7 +238,10 @@ fn matches_request(
             process::ExecutionRequest::Start(spec),
         ) => {
             spec.argv == *argv
-                && local_cwd_matches(cwd, &spec.cwd)
+                && binding.map_or_else(
+                    || local_cwd_matches(cwd, &spec.cwd),
+                    |admitted| admitted.cwd == spec.cwd,
+                )
                 && spec.deadline_unix_ms == *deadline_unix_ms
                 && spec.stop_grace_ms == stop_grace_ms.unwrap_or(2000)
                 && spec.scratch == *scratch
