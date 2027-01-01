@@ -48,7 +48,10 @@ it("the page model section compares remaining tokens, leaving rate prose inside 
   const html = renderToStaticMarkup(<ModelLimitSection subscriptions={subscriptions} accounts={[{ ...account, accountId: "fixture:first", title: "Первый" }]} />).replace(/<!-- -->/g, "");
   const visible = html.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, "");
   expect(visible.match(/class="limit-left-fill" style="width:[^"]+"/g)).toEqual([100,50,25].map(width => `class="limit-left-fill" style="width:${width}%"`));
-  expect(visible.match(/≈ \d+ дел[оа]?/g)).toEqual(["≈ 21 дело", "≈ 2 дела"]);
+  const labels = [...visible.matchAll(/class="limit-left-label"><span>([^<]+)<\/span><b>([^<]+)<\/b>/g)];
+  expect(labels.map(([, model, label]) => [model, label.split(" · ")[1] ?? null])).toEqual([
+    ["GPT-6.2 Sol", "≈ 21 дело"], ["GPT-6.3 Astra", "≈ 2 дела"], ["Claude Opus 5.6", null],
+  ]);
   expect(visible).toContain("Нет оценки"); expect(visible).not.toContain("1 % недели"); expect(visible).not.toContain("За те же токены");
   expect(html).toContain("1 % недели = 74 млн токенов"); expect(html).toContain("Подробности");
   expect(html.match(/>Первый</g)).toHaveLength(1);

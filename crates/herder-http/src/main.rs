@@ -499,6 +499,11 @@ async fn serve_http<S: ServerHandler + 'static>(
             .with_allowed_hosts([host])
             .with_allowed_origins([origin.clone()]),
     );
+    if let Some(store) = herder::application::coordination::channel_store::ChannelStore::from_env() {
+        tokio::spawn(herder::application::coordination::worker_models::coding_rating::maintain(
+            store.root().to_owned(),
+        ));
+    }
     let mut routes = Router::new()
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
