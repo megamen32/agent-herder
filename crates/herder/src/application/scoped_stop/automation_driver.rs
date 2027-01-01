@@ -69,6 +69,7 @@ pub trait AutomationTick: Send + Sync + 'static {
         Box::pin(std::future::pending())
     }
 
+    /// Handle one ready wake. Scenario tests may inject a wake here directly.
     fn tick_on_wake<'a>(&'a self, _identity: &'a ConnectionIdentity) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
@@ -166,13 +167,43 @@ fn has_room(admitted: usize) -> bool {
 /// One owner and its tick in flight. A replacement waits in `pending` until the tick ends.
 struct Slot {
     owner: AutomationOwner,
-    running: Option<tokio::task::JoinHandle<()>>,
+    running: Option<Running>,
     pending: Option<AutomationOwner>,
+    periodic_pending: bool,
+}
+
+struct Running {
+    task: tokio::task::JoinHandle<()>,
+    reactive: bool,
 }
 
 impl Slot {
     fn new(owner: AutomationOwner) -> Self {
-        Self { owner, running: None, pending: None }
+        Self {
+            owner,
+            running: None,
+            pending: None,
+            periodic_pending: false,
+        }
+    }
+
+    fn start_periodic(&mut self) -> bool {
+        self.periodic_pending = false;
+        if let Some(next) = self.pending.take() {
+            self.owner = next;
+        }
+        let modules: Vec<_> = self.owner.modules.iter().filter_map(Weak::upgrade).collect();
+        if modules.is_empty() {
+            return false;
+        }
+        let identity = self.owner.identity.clone();
+        let task = tokio::spawn(async move {
+            for module in modules {
+                module.tick(&identity).await;
+            }
+        });
+        self.running = Some(Running { task, reactive: false });
+        true
     }
 }
 
@@ -198,9 +229,9 @@ enum Event {
 async fn next_event(slots: &mut [Slot]) -> Event {
     let events = FuturesUnordered::<BoxFuture<'_, Event>>::new();
     for (index, slot) in slots.iter_mut().enumerate() {
-        if let Some(task) = &mut slot.running {
+        if let Some(running) = &mut slot.running {
             events.push(Box::pin(async move {
-                let _ = task.await;
+                let _ = (&mut running.task).await;
                 Event::Finished(index)
             }));
         } else {
@@ -239,16 +270,19 @@ fn run(
                         Event::Finished(index) => {
                             let slot = &mut slots[index];
                             slot.running = None;
-                            if let Some(next) = slot.pending.take() {
+                            if slot.periodic_pending {
+                                slot.start_periodic();
+                            } else if let Some(next) = slot.pending.take() {
                                 slot.owner = next;
                             }
                         }
                         Event::Ready(index, module) => {
                             let slot = &mut slots[index];
                             let identity = slot.owner.identity.clone();
-                            slot.running = Some(tokio::spawn(async move {
+                            let task = tokio::spawn(async move {
                                 module.tick_on_wake(&identity).await;
-                            }));
+                            });
+                            slot.running = Some(Running { task, reactive: true });
                         }
                     }
                     continue;
@@ -261,29 +295,17 @@ fn run(
             }
             let mut alive = false;
             for slot in &mut slots {
-                if slot.running.as_ref().is_some_and(|task| !task.is_finished()) {
+                if let Some(running) = slot.running.as_ref().filter(|run| !run.task.is_finished()) {
+                    // Coalesce missed periodic ticks while a reactive pass owns
+                    // the slot. A slow periodic pass itself still uses Skip.
+                    slot.periodic_pending |= running.reactive;
                     alive = true;
                     continue;
                 }
                 if let Some(done) = slot.running.take() {
-                    let _ = done.await;
+                    let _ = done.task.await;
                 }
-                if let Some(next) = slot.pending.take() {
-                    slot.owner = next;
-                }
-                let owner = &slot.owner;
-                let running = &mut slot.running;
-                let modules: Vec<_> = owner.modules.iter().filter_map(Weak::upgrade).collect();
-                if modules.is_empty() {
-                    continue;
-                }
-                alive = true;
-                let identity = owner.identity.clone();
-                *running = Some(tokio::spawn(async move {
-                    for module in modules {
-                        module.tick(&identity).await;
-                    }
-                }));
+                alive |= slot.start_periodic();
             }
             if !alive && incoming.is_none() {
                 break;
@@ -291,7 +313,7 @@ fn run(
         }
         for slot in slots {
             if let Some(tick) = slot.running {
-                let _ = tick.await;
+                let _ = tick.task.await;
             }
         }
     })
@@ -387,6 +409,7 @@ mod tests {
     struct EventTick {
         wake: Notify,
         ran: Notify,
+        finish: Option<Notify>,
     }
 
     impl AutomationTick for EventTick {
@@ -399,7 +422,12 @@ mod tests {
         }
 
         fn tick_on_wake<'a>(&'a self, _: &'a ConnectionIdentity) -> BoxFuture<'a, ()> {
-            Box::pin(async { self.ran.notify_one() })
+            Box::pin(async {
+                self.ran.notify_one();
+                if let Some(finish) = &self.finish {
+                    finish.notified().await;
+                }
+            })
         }
     }
 
@@ -420,6 +448,39 @@ mod tests {
         assert_eq!(periodic.ticks.load(Ordering::Relaxed), 1);
         driver.abort();
         assert!(driver.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missed_periodic_tick_runs_before_the_next_store_wake() {
+        let periodic = Arc::new(CountingTick::default());
+        let reactive = Arc::new(EventTick {
+            finish: Some(Notify::new()),
+            ..EventTick::default()
+        });
+        let owner = AutomationOwner::new(
+            ConnectionIdentity::new(Caller::Unknown, None),
+            vec![periodic.clone(), reactive.clone()],
+        );
+        let (stop, stopped) = oneshot::channel();
+        let driver = start_until_shutdown(vec![owner], async {
+            let _ = stopped.await;
+        })
+        .unwrap();
+        periodic.ticked.notified().await;
+        reactive.wake.notify_one();
+        reactive.ran.notified().await;
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        reactive.wake.notify_one();
+        reactive.finish.as_ref().unwrap().notify_one();
+        tokio::time::timeout(Duration::from_secs(1), reactive.ran.notified())
+            .await
+            .expect("queued reactive work must still run before the next timer tick");
+        assert_eq!(periodic.ticks.load(Ordering::Relaxed), 2);
+
+        stop.send(()).unwrap();
+        reactive.finish.as_ref().unwrap().notify_one();
+        driver.await.unwrap();
     }
 
     #[tokio::test]

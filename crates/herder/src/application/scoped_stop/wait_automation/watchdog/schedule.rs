@@ -31,21 +31,12 @@ struct Deadlines {
     due: Option<u64>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Pass {
-    Full,
-    Ready,
-    Sleep,
+fn needs_full_pass(deadline: u64, now: u64, change: Option<Wake>) -> bool {
+    now >= deadline || matches!(change, Some(Wake::Roster))
 }
 
-fn pass(state: &Deadlines, now: u64, change: Option<Wake>) -> Pass {
-    if now >= state.full || matches!(change, Some(Wake::Roster)) {
-        Pass::Full
-    } else if change.is_some() || state.due.is_some_and(|due| now >= due) {
-        Pass::Ready
-    } else {
-        Pass::Sleep
-    }
+fn next_full_pass(now: u64, interval: u64, healthy: bool) -> u64 {
+    now.saturating_add(if healthy { interval } else { RETRY_SECS })
 }
 
 pub(super) struct Next {
@@ -143,7 +134,7 @@ impl Schedule {
         }
     }
 
-    pub(super) fn begin(&self, db: &Path, now: u64) -> bool {
+    pub(super) fn begin(&self, db: &Path, now: u64) {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let driver = slot.get_or_insert_with(|| Driver {
             watch: Watch::new(),
@@ -161,23 +152,10 @@ impl Schedule {
             driver.watch.watcher = None;
             driver.watch.dirs.clear();
         }
-        let action = pass(&driver.deadlines, now, change);
-        if action != Pass::Sleep {
-            driver.last_pass = Some(tokio::time::Instant::now());
-        }
-        match action {
-            Pass::Full => {
-                driver.watch.attach(db);
-                let delay = if driver.watch.healthy {
-                    driver.interval
-                } else {
-                    RETRY_SECS
-                };
-                driver.deadlines.full = now.saturating_add(delay);
-                true
-            }
-            Pass::Ready => true,
-            Pass::Sleep => false,
+        driver.last_pass = Some(tokio::time::Instant::now());
+        if needs_full_pass(driver.deadlines.full, now, change) {
+            driver.watch.attach(db);
+            driver.deadlines.full = next_full_pass(now, driver.interval, driver.watch.healthy);
         }
     }
 
@@ -248,23 +226,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_store_hint_or_a_deadline_runs_a_pass() {
-        let schedule = Deadlines {
-            full: 310,
-            due: Some(20),
-        };
-        assert_eq!(pass(&Deadlines::default(), 10, None), Pass::Full);
-        assert_eq!(pass(&schedule, 10, None), Pass::Sleep);
-        assert_eq!(
-            pass(&schedule, 10, Some(Wake::Changed(HashSet::new()))),
-            Pass::Ready
-        );
-        assert_eq!(pass(&schedule, 10, Some(Wake::Roster)), Pass::Full);
-        assert_eq!(pass(&schedule, 20, None), Pass::Ready);
-        assert_eq!(
-            pass(&schedule, 310, Some(Wake::Changed(HashSet::new()))),
-            Pass::Full
-        );
+    fn only_startup_a_lost_watch_or_the_backstop_needs_a_full_pass() {
+        assert!(needs_full_pass(0, 10, None));
+        assert!(!needs_full_pass(310, 10, None));
+        assert!(!needs_full_pass(
+            310,
+            10,
+            Some(Wake::Changed(HashSet::new()))
+        ));
+        assert!(needs_full_pass(310, 10, Some(Wake::Roster)));
+        assert!(needs_full_pass(310, 310, None));
+    }
+
+    #[test]
+    fn the_backstop_returns_to_its_configured_interval_after_watch_recovery() {
+        let fallback = next_full_pass(10, 300, false);
+        assert_eq!(fallback, 12);
+        assert_eq!(next_full_pass(fallback, 300, true), 312);
+        assert_eq!(next_full_pass(u64::MAX, 300, true), u64::MAX);
     }
 
     #[test]

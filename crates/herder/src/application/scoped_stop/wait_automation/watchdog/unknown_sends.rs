@@ -186,6 +186,19 @@ fn due(
     (chosen, next)
 }
 
+fn retry_at(now: u64, delay: Duration) -> u64 {
+    now.saturating_add(delay.as_secs())
+        .saturating_add(u64::from(delay.subsec_nanos() != 0))
+}
+
+#[test]
+fn a_positive_fractional_retry_does_not_schedule_an_immediate_pass() {
+    assert_eq!(retry_at(10, Duration::ZERO), 10);
+    assert_eq!(retry_at(10, Duration::from_nanos(1)), 11);
+    assert_eq!(retry_at(10, Duration::from_secs(1)), 11);
+    assert_eq!(retry_at(10, Duration::from_millis(1001)), 12);
+}
+
 #[test]
 fn a_task_is_reconciled_again_only_after_the_retry_period() {
     let now = Instant::now();
@@ -263,7 +276,7 @@ impl WaitAutomationApplication {
             });
         }
         let grace = grace.map_err(|_| "store_unavailable")?;
-        let retry = retry.map(|delay| now.saturating_add(delay.as_secs()));
+        let retry = retry.map(|delay| retry_at(schedule::now(), delay));
         Ok(grace.into_iter().chain(retry).min())
     }
 }

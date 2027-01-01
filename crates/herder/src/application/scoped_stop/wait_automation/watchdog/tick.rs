@@ -113,9 +113,7 @@ impl TickLog {
 impl WaitAutomationApplication {
     pub(in super::super) async fn tick_watchdog(&self, identity: &ConnectionIdentity) {
         let started = schedule::now();
-        if !self.watchdog_schedule.begin(&self.authority.db, started) {
-            return;
-        }
+        self.watchdog_schedule.begin(&self.authority.db, started);
         let mut next = schedule::Next::new(started);
         match self.reconcile_unknown_sends(identity, started) {
             Ok(due) => next.include(due),
