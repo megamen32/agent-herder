@@ -94,15 +94,13 @@ impl OwnerCoordination {
             // A border that cannot be asked stops no mail: the log says so.
             let border = mail_border::ask(&channels, &name, &mut args, &context).unwrap_or_else(|error| {
                 herder::qlog!("mail border could not be asked, the call goes on: {error}");
-                None
+                mail_border::Check::Clear
             });
-            if let Some(border) = border.as_ref().filter(|border| border.none()) {
-                return Ok(border.warning());
+            if let Some(warning) = border.refusal() {
+                return Ok(warning);
             }
             let mut result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
-            if let Some(border) = border {
-                border.merge(&mut result);
-            }
+            border.merge(&mut result);
             if name == "goal_list" {
                 for item in result["start"].as_array().into_iter().flatten() {
                     let local = item["route"].as_array().into_iter().flatten()
