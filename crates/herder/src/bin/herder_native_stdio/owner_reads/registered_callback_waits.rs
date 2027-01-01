@@ -12,6 +12,11 @@ use herder::application::{
 mod projection;
 use projection::{Registration, Resolved, MAX_REGISTRATIONS};
 
+// A generous independent history budget avoids letting already consumed turns
+// occupy the 256 active slots. If history exceeds it, report incomplete
+// instead of silently claiming no later active registrations.
+const MAX_HISTORY_SCAN: usize = MAX_REGISTRATIONS * 16;
+
 // Same owner/node/instance/generation and exact canonical setting scope
 // as existing callback discovery. Stream the already-scoped history, bounding
 // only candidates whose delivery key has not yet been admitted.
@@ -27,7 +32,7 @@ const REGISTERED_ROWS: &str = r#"
     WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4
       AND s.scope=json_array('cloud-completion',b.session_ref)
       AND s.scope >= '["cloud-completion",' AND s.scope < '["cloud-completion"-'
-    ORDER BY b.session_ref,s.setting_key
+    ORDER BY b.session_ref,s.setting_key LIMIT ?5
 "#;
 
 const RECURRING_HINT: &str = r#"
@@ -68,7 +73,8 @@ fn read_for_scope(
                 principal,
                 instance.node.0,
                 instance.instance_id,
-                generation
+                generation,
+                (MAX_HISTORY_SCAN + 1) as u32
             ],
             |row| {
                 Ok((
@@ -87,7 +93,11 @@ fn read_for_scope(
     )?;
     let mut complete = !recurring;
     let mut rows = Vec::new();
-    for record in raw {
+    for (scanned, record) in raw.enumerate() {
+        if scanned == MAX_HISTORY_SCAN {
+            complete = false;
+            break;
+        }
         let (child, native, key, value, readiness) = record?;
         let Ok(callback) = serde_json::from_str::<CloudCompletion>(&value) else {
             complete = false;
@@ -310,6 +320,29 @@ mod tests {
         let result = inspect(&db);
         assert!(result.complete);
         assert_eq!(result.rows.iter().map(|r| r.turn.as_str()).collect::<Vec<_>>(), ["z-active"]);
+    }
+
+    #[test]
+    fn settled_registry_history_has_an_independent_scan_ceiling() {
+        let db = fixture();
+        // Keep all rows settled so the active budget never terminates this scan.
+        for n in 0..MAX_HISTORY_SCAN+1 {
+            if n == MAX_HISTORY_SCAN {
+                let exact = inspect(&db);
+                assert!(exact.rows.is_empty());
+                assert!(exact.complete);
+            }
+            let turn = format!("history-{n:05}");
+            register(&db, "child", &turn, &turn);
+            let key = outbox_key("child", &turn);
+            let record = json!({"item":{"child":"child","parent":"parent","event_id":turn,
+                "request_key":key,"payload":{}},"attempts":0,"finished":true,"ready_at":1,"receipt":null});
+            db.execute("INSERT INTO settings VALUES('completion-outbox-v1',?1,?2)",
+                params![key, record.to_string()]).unwrap();
+        }
+        let result = inspect(&db);
+        assert!(result.rows.is_empty());
+        assert!(!result.complete);
     }
 
     #[test]
