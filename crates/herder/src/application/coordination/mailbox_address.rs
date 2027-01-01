@@ -337,7 +337,7 @@ pub fn address_rows(topics: &[(String, Channel)], here: &str, channel: &Channel,
         .collect()
 }
 
-fn load_all(store: &ChannelStore, topics: &[String]) -> io::Result<Vec<(String, Channel)>> {
+pub(super) fn load_all(store: &ChannelStore, topics: &[String]) -> io::Result<Vec<(String, Channel)>> {
     topics
         .iter()
         .filter_map(|topic| store.topic_path(topic).map(|path| (topic.clone(), path)))

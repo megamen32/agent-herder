@@ -34,7 +34,12 @@ pub(super) fn uses_qualified_after(channel: &Channel) -> bool {
 }
 
 pub fn scope(topic: &str, channel: &mut Channel, plan: &Arc<Plan>) {
-    if uses_qualified_after(channel) {
+    scope_for(topic, channel, plan, &[]);
+}
+
+/// Include proposed prerequisites before the change is written to the topic.
+pub(super) fn scope_for(topic: &str, channel: &mut Channel, plan: &Arc<Plan>, proposed: &[String]) {
+    if uses_qualified_after(channel) || proposed.iter().any(|id| id.contains('/')) {
         channel.scope = Some(Scope::new(topic, plan.clone(), channel));
     }
 }
@@ -102,5 +107,7 @@ mod tests {
         assert!(!uses_qualified_after(&b));
         scope("b", &mut b, &snapshot(&[]));
         assert!(b.scope.is_none());
+        scope_for("b", &mut b, &snapshot(&[]), &["other/x".to_owned()]);
+        assert!(b.scope.is_some());
     }
 }

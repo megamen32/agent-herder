@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as React from "react";
 import { SessionInspectBlock, machineLabel, modelRows, subagentStatusLabel } from "../src/web-ui/session-work-target.js";
+import { editorLabel } from "../src/web-ui/file-editor-fact.js";
 import { machineName } from "../src/web-ui/session-sidebar.js";
 
 describe("session inspector block", () => {
   const facts = {
+    identity: { sessionId: "fixture-session", harness: "codex", hostId: "fixture-host" },
     model: { native: "gpt-6.1-sol" },
     lastAction: { label: "Работа с git", tool: "shell" },
     files: [{ path: "src/web/server.ts", operation: "Изменение файлов" }],
@@ -31,6 +33,26 @@ describe("session inspector block", () => {
     const html = renderToStaticMarkup(React.createElement(SessionInspectBlock, { facts }));
     expect(html).toContain("Работа с git");
     expect(html).toContain("src/web/server.ts");
+  });
+
+  it("offers an exact file-editor lookup instead of claiming a mentioned file was changed", () => {
+    const html = renderToStaticMarkup(React.createElement(SessionInspectBlock, {
+      facts, session: { id: "fixture-session", harness: "codex", hostId: "fixture-host" },
+    }));
+    expect(html).toContain("Проверить редактора");
+    expect(html).not.toContain("Последний редактор: агент");
+    const stale = renderToStaticMarkup(React.createElement(SessionInspectBlock, {
+      facts, session: { id: "fixture-session", harness: "codex", hostId: "other-host" },
+    }));
+    expect(stale).not.toContain("Проверить редактора");
+  });
+
+  it("distinguishes recorded author, recorded session edit and unknown editor", () => {
+    expect(editorLabel({ path: "a", lastEditor: { kind: "commit", author: "Fixture agent", commit: "a".repeat(40), at: "t" } }))
+      .toBe("По Git: Fixture agent · aaaaaaaa");
+    expect(editorLabel({ path: "a", lastEditor: { kind: "session", sessionId: "fixture", proof: "recorded_edit_matches_current_bytes", at: "t" } }))
+      .toContain("Правка этой сессии подтверждена");
+    expect(editorLabel({ path: "a", lastEditor: { kind: "unknown" } })).toBe("Последний редактор неизвестен");
   });
 
   it("says plainly when nothing is known", () => {
