@@ -588,12 +588,16 @@ mod observed_prompt_tests {
         partial["page"]["messages"][3]["nativeParentMessageId"] = json!("other");
         assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None));
         partial["page"]["messages"][3]["nativeParentMessageId"] = json!("observed");
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None),
+            "raw stop plus parent does not establish a completed answer");
+        partial["page"]["messages"][3]["endTurn"] = json!(true);
+        partial["page"]["messages"][3]["completionStatus"] = json!("failed");
+        partial["page"]["ended_message_ids"] = json!(["right"]);
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None),
+            "an explicit failed reply does not become a successful answer");
+        partial["page"]["messages"][3]["completionStatus"] = json!("finished_successfully");
+        partial["page"]["ended_message_ids"] = json!([]);
         assert_eq!(remote_observed_answer(&status,&partial,None,"observed").unwrap().unwrap().message_id, "right");
-        partial["page"]["messages"][3]["nativeParentMessageId"] = Value::Null;
-        partial["page"]["messages"][3]["created"] = json!(1000);
-        partial["page"]["messages"][3]["completed"] = json!(1100);
-        assert_eq!(remote_observed_answer(&status,&partial,None,"observed").unwrap().unwrap().message_id, "right");
-        assert_eq!(remote_observed_answer(&json!({"status":"running"}),&partial,None,"observed"),Ok(None));
         let mut duplicate = page.clone();
         duplicate["page"]["messages"][4]["id"]=json!("observed");
         assert_eq!(remote_observed_answer(&status,&duplicate,None,"observed"),Ok(None));
