@@ -69,14 +69,14 @@ mod tests {
 
     fn user(id: &str, created: f64) -> OpenCodeMessage {
         OpenCodeMessage {
-            id: id.into(), parent_id: None, model: None, role: "user".into(), text: "work".into(), created,
+            id: id.into(), parent_id: None, input_message_ids: None, execution_turn_id: None, model: None, role: "user".into(), text: "work".into(), created,
             completed: None, partial: None, phase: None, running_tool: false, activity: created, error: None,
         }
     }
 
     fn reply(id: &str, parent: &str, created: f64, completed: Option<f64>) -> OpenCodeMessage {
         OpenCodeMessage {
-            id: id.into(), parent_id: Some(parent.into()), model: None, role: "assistant".into(), text: format!("answer {id}"),
+            id: id.into(), parent_id: Some(parent.into()), input_message_ids: None, execution_turn_id: None, model: None, role: "assistant".into(), text: format!("answer {id}"),
             created, completed, partial: completed.map(|_| false), phase: completed.map(|_| "stop"),
             running_tool: false, activity: completed.unwrap_or(created), error: None,
         }
