@@ -163,7 +163,10 @@ fn remote_answer_bound(
     }
     // An observed admission is not a successful completion. The adapter
     // supplies explicit completion evidence; a raw phase/parent is not enough.
-    if observed_prompt.is_some() && message["completionStatus"] == "failed" {
+    if observed_prompt.is_some_and(|prompt| {
+        message["completionStatus"] == "failed"
+            || message["nativeParentMessageId"].as_str().is_some_and(|parent| parent != prompt)
+    }) {
         return Ok(None);
     }
     let reply_ended = message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
