@@ -171,7 +171,7 @@ async fn a_slow_commit_invalidates_the_settled_store_revision_when_it_becomes_vi
     )
     .await
     .expect("the WAL hint did not settle");
-    assert!(matches!(wake, Wake::Changed(paths) if paths.contains(&path)), "{wake:?}");
+    assert!(matches!(&wake, Wake::Changed(paths) if paths.contains(&path)), "{wake:?}");
     assert!(!writer.is_finished(), "the filesystem hint should settle before fsync returns");
     let settled = signal.revision(&path).expect("the settled watcher has a revision");
     assert!(settled > initial);
