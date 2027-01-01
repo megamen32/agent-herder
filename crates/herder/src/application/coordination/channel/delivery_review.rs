@@ -343,6 +343,72 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn review_regression_unavailable_model_warns_but_does_not_block_proved_owner_delivery() {
+        let c = fold(r#"{"type":"task","id":"a","from":"coord","text":"Owner: «Read report»","gain":"owner","state":"open","note":"No rollout: report only\nCheck passed on delivered path: read report","deliveryReview":{"status":"asked"}}"#);
+        let task = &c.tasks["a"];
+        let (line, child) = resolved(&c, task, Review::Unavailable);
+        assert!(child.is_none());
+        let clock = Clock { now_ms: 0, at: "2026-12-31T12:00:00Z", new_id: "proof" };
+        let decided = decide_task(&c, "agent-herder", line, &clock).unwrap().task;
+        assert_eq!(decided.goal.state, GoalState::Done);
+        let note = decided.goal.note.as_deref().unwrap();
+        assert!(note.contains("coverage is unverified"));
+        assert!(!note.contains("Scope covered:"));
+        assert!(proved(Gain::Owner, None, note));
+        assert!(!pending(&decided));
+    }
+
+    #[test]
+    fn review_regression_changed_check_reuses_original_owner_words() {
+        let mut c = fold(r#"{"type":"task","id":"a","from":"coord","text":"Ordinary title","gain":"owner","check":"old check","ownerSaid":"The owner's full request"}"#);
+        let clock = Clock { now_ms: 0, at: "2026-12-31T12:00:00Z", new_id: "proof" };
+        let close = |proof: &str| TaskLine {
+            id: "a".into(),
+            goal: GoalLine { from: "coord".into(), state: Some(GoalState::Done),
+                note: Some(format!("No rollout: report only\nCheck passed on delivered path: {proof}")), ..GoalLine::default() },
+            ..TaskLine::default()
+        };
+        let queued = decide_task(&c, "agent-herder", close("old"), &clock).unwrap().task;
+        assert!(queued.owner_said.is_none());
+        assert_eq!(queued.delivery_review, Some(Review::Queued));
+        c.tasks.insert("a".into(), queued);
+        let changed = TaskLine { id: "a".into(), goal: GoalLine { from: "owner".into(), check: Some("new check".into()), ..GoalLine::default() }, ..TaskLine::default() };
+        let edited = decide_task(&c, "agent-herder", changed, &clock).unwrap().task;
+        assert!(edited.delivery_review.is_none());
+        c.tasks.insert("a".into(), edited);
+        let queued_again = decide_task(&c, "agent-herder", close("new"), &clock).unwrap().task;
+        assert_eq!(queued_again.delivery_review, Some(Review::Queued));
+        assert!(prompt(&queued_again).unwrap().contains("The owner's full request"));
+        assert!(prompt(&queued_again).unwrap().contains("new check"));
+    }
+
+    #[test]
+    fn review_regression_inherited_owner_gain_is_checked_again_when_verdict_arrives() {
+        let initial = r#"{"type":"task","id":"root","from":"owner","text":"parent","gain":"upkeep"}
+{"type":"task","id":"a","from":"coord","text":"Owner: «Do this»","parent":"root","state":"open","note":"Tests passed","deliveryReview":{"status":"asked"}}"#;
+        let old = fold(initial);
+        let c = fold(&format!("{initial}\n{}", r#"{"type":"task","id":"root","from":"owner","gain":"owner"}"#));
+        let task = &c.tasks["a"];
+        assert_eq!(task, &old.tasks["a"]);
+        assert_eq!(super::super::tree::gain(&c, task), Gain::Owner);
+        let clock = Clock { now_ms: 0, at: "2026-12-31T12:00:00Z", new_id: "proof" };
+        let verdict = Review::Checked { covered: "Scope compared".into(), missing: "".into() };
+        let (line, child) = resolved(&c, task, verdict.clone());
+        assert!(child.is_none());
+        let decided = decide_task(&c, "agent-herder", line, &clock).unwrap().task;
+        assert_eq!(decided.goal.state, GoalState::Open);
+        assert!(!pending(&decided));
+
+        // If the original report already contained actual acceptance evidence,
+        // promoting the parent does not force the worker to prove it twice.
+        let mut proved_channel = c.clone();
+        let proved_task = proved_channel.tasks.get_mut("a").unwrap();
+        proved_task.goal.note = Some("No rollout: report only\nCheck passed on delivered path: read report".into());
+        let (line, _) = resolved(&proved_channel, &proved_channel.tasks["a"], verdict);
+        assert_eq!(decide_task(&proved_channel, "agent-herder", line, &clock).unwrap().task.goal.state, GoalState::Done);
+    }
+
+    #[test]
     fn queue_preserves_owner_words_consumed_by_the_result_note() {
         let c = fold(r#"{"type":"task","id":"a","from":"coord","text":"Ordinary title","gain":"owner","ownerSaid":"The owner's full request"}"#);
         let clock = Clock { now_ms: 0, at: "2026-12-31T12:00:00Z", new_id: "proof" };
