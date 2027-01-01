@@ -119,11 +119,6 @@ fn delivery_lookup(receipt: &Value, session_ref: &str, key: &str) -> DeliveryLoo
     DeliveryLookup::Pending
 }
 
-fn confirmed_response(result: &Value) -> bool {
-    matches!(result["outcome"].as_str(), Some("confirmed" | "delivered"))
-        && result.get("turn_failure").is_none()
-}
-
 /// Reserve the option, then check the durable delivery before submitting the
 /// same key again. An in-flight send leaves the notice open for confirmation.
 async fn choose(State(state): State<Notified>, Json(body): Json<Choose>) -> Result<Json<Value>, Error> {
@@ -148,32 +143,28 @@ async fn choose(State(state): State<Notified>, Json(body): Json<Choose>) -> Resu
     let (panel, target) = state.panel.target(&harness, Some(host.as_str()), &id).await?;
     let session_ref = target["session_ref"].as_str().ok_or_else(|| error(StatusCode::CONFLICT, "no_session"))?;
     let key = format!("{}:{}", body.id, body.index);
-    let known = if retry {
-        let receipt = panel.call("deliver_receipt", json!({"session_ref":session_ref,"request_key":key})).await?;
-        match delivery_lookup(&receipt, session_ref, &key) {
-            DeliveryLookup::Missing => None,
-            DeliveryLookup::Confirmed => Some(receipt),
-            DeliveryLookup::Pending => return Ok(Json(json!({"ok":false,"status":"pending"}))),
-        }
+    let read_receipt = || panel.call("deliver_receipt", json!({"session_ref":session_ref,"request_key":key}));
+    let mut receipt = if retry {
+        Some(read_receipt().await?)
     } else {
         None
     };
-    let result = if let Some(receipt) = known {
-        receipt
-    } else {
-        let result = panel.call("deliver_message", json!({
+    if receipt.as_ref().is_none_or(|r| delivery_lookup(r, session_ref, &key) == DeliveryLookup::Missing) {
+        panel.call("deliver_message", json!({
             "session_ref": session_ref,
             "message": choice.text,
             "request_key": key,
             "mode": "queue",
         })).await?;
-        if !confirmed_response(&result) {
-            return Ok(Json(json!({"ok":false,"status":"pending"})));
-        }
-        result
+        // A send may report "confirmed" for admission alone. Only the exact
+        // durable receipt can confirm delivery, even on the first attempt.
+        receipt = Some(read_receipt().await?);
+    }
+    let Some(receipt) = receipt.filter(|r| delivery_lookup(r, session_ref, &key) == DeliveryLookup::Confirmed) else {
+        return Ok(Json(json!({"ok":false,"status":"pending"})));
     };
     lock(&notices.store).settle(&body.id, NoticeState::Answered).map_err(|_| unavailable())?;
-    Ok(Json(json!({"ok":true,"status":"answered","receipt":result})))
+    Ok(Json(json!({"ok":true,"status":"answered","receipt":receipt})))
 }
 
 #[cfg(test)]
@@ -203,15 +194,14 @@ mod choice_tests {
     }
 
     #[test]
-    fn only_a_confirmed_send_can_close_the_notice() {
-        for (result, expected) in [
-            (json!({"outcome":"confirmed"}), true),
-            (json!({"outcome":"delivered"}), true),
-            (json!({"outcome":"admitted"}), false),
-            (json!({"outcome":"confirmed","turn_failure":{"reason":"delivery_failed"}}), false),
-            (json!({}), false),
+    fn a_send_response_is_not_a_receipt() {
+        for result in [
+            json!({"outcome":"confirmed","native_id":"admission"}),
+            json!({"outcome":"delivered"}),
+            json!({"outcome":"admitted"}),
+            json!({}),
         ] {
-            assert_eq!(confirmed_response(&result), expected, "{result}");
+            assert_eq!(delivery_lookup(&result, "s", "k"), DeliveryLookup::Pending, "{result}");
         }
     }
 }

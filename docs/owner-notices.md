@@ -53,9 +53,10 @@ the notice; an unavailable authority is logged and does not stop notices.
   «Подсказывать, как продолжить сессию»: the summary replaces the line, the
   options stand on the page. Without it the notice goes out plain; it never
   waits longer than `extra_wait_seconds` (default 0). The first tap reserves
-  the option on disk. Admission alone does not close the notice: delivery
-  must be confirmed. «Проверить доставку» checks the receipt and submits the
-  same option only if its stable request key is still unused.
+  the option on disk. A successful send response can mean only admission.
+  The notice closes only when the durable receipt for that session and
+  request key confirms delivery. «Проверить доставку» checks the receipt
+  before resubmitting and sends the same option only if the key is still unused.
 
 ## Channels (`fanout.rs`)
 
