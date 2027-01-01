@@ -348,16 +348,16 @@ mod tests {
             .map(|item| {
                 assert_eq!(item.topic, topic);
                 assert_eq!(item.path.as_path(), path);
-                (item.task.id, item.wait.map(|wait| (wait.stage, wait.start)))
+                (item.task.id, item.wait.map(|wait| (wait.stage, wait.is_delivery())))
             })
             .collect();
 
         assert_eq!(
             actual,
             BTreeMap::from([
-                ("dependency".into(), Some((Stage::Unknown, true))),
-                ("historical".into(), Some((Stage::Unknown, false))),
-                ("repair".into(), Some((Stage::Repair, false))),
+                ("dependency".into(), Some((Stage::Unknown, false))),
+                ("historical".into(), Some((Stage::Unknown, true))),
+                ("repair".into(), Some((Stage::Repair, true))),
                 ("review".into(), None),
             ]),
         );
