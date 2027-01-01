@@ -2,8 +2,14 @@ import { describe, expect, it } from "vitest";
 import { scheduledTaskName, visibleScheduledHistory } from "../src/web-ui/scheduled-tasks.js";
 
 describe("scheduled task labels", () => {
+  it("shows a named chat, then falls back to the task description", () => {
+    const task = { sessionTitle: " Отчёт за неделю ", message: " Продолжить сверку ", state: "waiting" };
+    expect(scheduledTaskName(task)).toBe("Отчёт за неделю");
+    expect(scheduledTaskName({ ...task, sessionTitle: "  " })).toBe("Продолжить сверку");
+  });
+
   it("uses the task's action when its message is empty", () => {
-    expect(scheduledTaskName({ message: "  ", state: "waiting" })).toBe("Продолжить задачу");
+    expect(scheduledTaskName({ sessionTitle: null, message: "  " })).toBe("Продолжить задачу");
   });
 
   it("keeps the ten most recently completed scheduled tasks", () => {

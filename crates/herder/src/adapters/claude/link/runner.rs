@@ -140,12 +140,13 @@ pub(in crate::adapters::claude) async fn run(
     dirs: Vec<PathBuf>,
     id: &str,
 ) -> Value {
-    let home = Path::new("/home/roomhacker");
-    if fs::metadata(home).ok().map(|m| m.uid()) != fs::metadata("/proc/self").ok().map(|m| m.uid())
+    let home = std::env::home_dir().unwrap_or_default();
+    if fs::metadata(&home).ok().map(|m| m.uid()) != fs::metadata("/proc/self").ok().map(|m| m.uid())
     {
-        return json!({"code":"claude_export_requires_roomhacker"});
+        return json!({"code":"claude_export_requires_home"});
     }
-    start(api, dirs, id, &home.join("claude-export"))
+    let root = home.join("claude-export");
+    start(api, dirs, id, &root)
         .await
         .unwrap_or_else(|_| json!({"code":"claude_export_storage_error"}))
 }

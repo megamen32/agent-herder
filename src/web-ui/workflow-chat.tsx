@@ -1,8 +1,6 @@
 import * as React from "react";
-import { createWorkflowClient, type WorkflowExecution } from "./workflow-api.js";
+import { executionFromGraph, type WorkflowExecution } from "./workflow-api.js";
 import { WorkflowRunTrace } from "./workflow-screen.js";
-
-const client = createWorkflowClient();
 
 export function workflowChatCommand(text: string): { runId?: string } | undefined {
   const [command, id, extra] = text.trim().split(/\s+/);
@@ -11,21 +9,29 @@ export function workflowChatCommand(text: string): { runId?: string } | undefine
 }
 
 export function WorkflowChatResult({ runId, onClose }: { runId?: string; onClose: () => void }) {
-  const [result, setResult] = React.useState<WorkflowExecution | string>();
+  const [result, setResult] = React.useState<WorkflowExecution>();
+  const [warning, setWarning] = React.useState<string>();
   React.useEffect(() => {
     if (!runId) return;
-    let active = true;
-    void client.inspectRun(runId).then(
-      execution => { if (active) setResult(execution); },
-      error => { if (active) setResult(error instanceof Error ? error.message : String(error)); },
-    );
-    return () => { active = false; };
+    const stream = new EventSource(`/api/workflow-runs/${encodeURIComponent(runId)}/graph/stream`);
+    stream.onmessage = ({ data }) => {
+      try {
+        setResult(executionFromGraph(runId, JSON.parse(data)));
+        setWarning(undefined);
+      } catch {
+        setWarning("Не удалось прочитать обновление графа.");
+      }
+    };
+    stream.onerror = () => setWarning(stream.readyState === EventSource.CLOSED
+      ? "Граф недоступен. Проверьте ID запуска и вход в пастуха."
+      : "Связь прервалась. Жду новых данных…");
+    return () => stream.close();
   }, [runId]);
   return <section className="workflow-chat-result" aria-label="Граф запуска в чате">
     <button type="button" className="quiet-button" onClick={onClose}>Закрыть граф</button>
     {!runId ? <p>Введите <code>/workflow ID</code>. ID запуска указан на странице «Процессы».</p>
-      : typeof result === "string" ? <p role="alert">Не удалось загрузить запуск: {result}</p>
-      : result ? <><h3>{result.workflowName || result.id}</h3><WorkflowRunTrace execution={result} /></>
-      : <p role="status">Загружаю граф запуска…</p>}
+      : <>{warning && <p role="status">{warning}{result && " Показан последний полученный граф."}</p>}
+        {result ? <><h3>{result.workflowName || result.id}</h3><WorkflowRunTrace execution={result} /></>
+          : !warning && <p role="status">Загружаю граф запуска…</p>}</>}
   </section>;
 }

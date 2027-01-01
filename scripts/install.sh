@@ -11,7 +11,8 @@
 #
 # --start-local works without any harness; install only the provider CLI or AHAP adapter you use.
 # It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
-# and the links `current` and `previous`; optional --start-local uses a separate persistent owner
+# and the links `current` and `previous`. On build-enabled Linux hosts it also synchronizes
+# managed build wrappers in the user's bin folders. Optional --start-local uses a separate persistent owner
 # directory. It never starts, stops or restarts any existing service.
 set -eu
 umask 077
@@ -34,6 +35,19 @@ point() {
         python3 -c 'import os,sys; os.replace(sys.argv[1],sys.argv[2])' "$home/.$1.$$" "$home/$1"
     else
         mv -T "$home/.$1.$$" "$home/$1"
+    fi
+}
+
+sync_build_lease() {
+    [ "$system" = Linux-x86_64 ] || return 0
+    keeper=$home/current/build-keeper/install.sh
+    if [ -f "$keeper" ]; then
+        if ! bash "$keeper" deploy "$(cat "$home/current/SOURCE_SHA")"; then
+            echo "install.sh: warning: build lease was not synchronized" >&2
+        fi
+    elif [ -f "$HOME/.local/share/agent-herder/build-lease/active/install.sh" ]; then
+        bash "$HOME/.local/share/agent-herder/build-lease/active/install.sh" remove ||
+            echo "install.sh: warning: build lease wrappers were not removed" >&2
     fi
 }
 
@@ -78,6 +92,7 @@ main() {
             fail "previous version is missing or incomplete; installed version is unchanged"
         point current "$back"
         point previous "$now"
+        sync_build_lease
         echo "Agent Herder: back to ${back#releases/}. Restart herder-http to use it."
         return
     fi
@@ -154,6 +169,7 @@ sys.exit(0 if len(payload) <= 512 and len(parts) == 2
         echo "Agent Herder $version ($channel) is in $home/current."
         [ -z "$now" ] || echo "It replaced ${now#releases/}; restart herder-http to use it, or run install.sh --rollback."
     fi
+    sync_build_lease
     if [ -n "$autostart" ]; then
         [ -f "$home/current/platform_service.py" ] || fail "this release predates --autostart; install the current release first"
         command -v python3 >/dev/null || fail "python3 is required for --autostart"

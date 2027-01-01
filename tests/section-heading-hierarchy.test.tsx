@@ -30,6 +30,18 @@ describe("heading hierarchy for BezHarness admin sections", () => {
 });
 
 describe("background jobs and statistics hook decisions", () => {
+  it("keeps a job visible (without another stop action) while cancellation is pending", () => {
+    const updatedAt = "2026-12-26T12:00:00Z";
+    const markup = renderToStaticMarkup(<JobsView jobs={[{
+      id: "waiting-for-stop", kind: "workflow", state: "cancelling", createdAt: updatedAt, updatedAt,
+      resultRef: "fixture", statusMessage: "Готовлю отчёт",
+    }]} loading={false} cancellingJobIds={new Set()} onRefresh={noOp} onCancel={noOp} />);
+    expect(markup).toContain("<strong>Готовлю отчёт</strong>");
+    expect(markup).toContain(">Останавливается</span>");
+    expect(markup).not.toContain(">Остановить</button>");
+    expect(markup).not.toContain("Сейчас ничего не выполняется.");
+  });
+
   it("counts active and failed background operations exactly as the existing view", async () => {
     const {backgroundJobSummary}=await import("../src/web-ui/scheduled-tasks.js");
     const states=["queued","running","waiting","cancelling","completed","failed","cancelled","interrupted"] as const;

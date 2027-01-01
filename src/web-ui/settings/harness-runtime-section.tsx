@@ -50,6 +50,7 @@ export interface HarnessRuntimeView {
   changedBy?: string;
   reason?: string;
   harnesses: HarnessRuntimeHarnessView[];
+  mail?: { judge?: { enabled?: boolean; timeout_seconds?: number; hold_seconds?: number } };
 }
 
 /** The harnesses whose sessions live on a site the herder can watch. */
@@ -267,6 +268,19 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
     <div className="herder-settings-content">
       {error ? <p className="herder-settings-error" role="alert">{error}</p> : null}
       {notice ? <p className="herder-settings-notice" role="status">{notice}</p> : null}
+      <section className="herder-settings-block" aria-label="Судья важных писем">
+        <h2>Судья важных писем</h2>
+        <p className="herder-settings-hint">Меняется сразу, без перезапуска. Выключено — важные письма будят адресата напрямую.</p>
+        <label className="switch-label">
+          <span>{view?.mail?.judge?.enabled === false ? "Выключен" : "Включён"}</span>
+          <input type="checkbox" role="switch" className="switch"
+            checked={view?.mail?.judge?.enabled !== false}
+            disabled={busy || !view}
+            aria-label="Судья важных писем"
+            onChange={() => void apply({ mail: { judge: { enabled: view?.mail?.judge?.enabled === false } } },
+              view?.mail?.judge?.enabled === false ? "Судья важных писем включён без перезапуска." : "Судья важных писем выключен: важные письма будят сразу.")} />
+        </label>
+      </section>
 
       <ul className="rows environments">
         {view?.harnesses.map(harness => {
@@ -424,7 +438,7 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
           </tbody>
         </table>
         <p className="herder-settings-hint">
-          Общий переключатель находится в разделе «События». Здесь можно изменить настройки отдельной среды.
+          Общий переключатель находится на странице «Расширения», в подробностях хуков. Здесь — настройки отдельной среды.
         </p>
       </section>
       </details>
