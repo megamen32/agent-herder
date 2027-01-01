@@ -1,9 +1,10 @@
 //! FastAgent as a coding worker: the shared durable runner starts one `go` per turn.
 use crate::adapters::claude::worker::{
-    Driver, Outcome, TASK, ended, now, prompt, record_process, serve_driver, supervise, uuid,
+    ended, now, prompt, record_process, serve_driver, supervise, Driver, Outcome, TASK,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     env,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -11,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+mod capture;
 
 pub const HARNESS: &str = "fast-agent";
 
@@ -28,17 +31,7 @@ pub fn serve() -> io::Result<()> {
         home: "FAST_AGENT_HOME",
         default_model: "responses.gpt-6.3-astra?reasoning=low",
         punctuation: b"._-:?=&/+",
-        resume_error: |row| {
-            if !row["nativeId"].is_string() {
-                Some(
-                    "Interrupted before FastAgent confirmed a native session; task was not replayed",
-                )
-            } else if row["process"].is_null() {
-                Some("FastAgent process identity unavailable; cannot safely resume")
-            } else {
-                None
-            }
-        },
+        resume_error: capture::prepare_resume,
         execute,
     };
     serve_driver(&driver, "", None)
@@ -46,8 +39,12 @@ pub fn serve() -> io::Result<()> {
 
 fn native_id(trace: &Value, previous: Option<&str>) -> Option<String> {
     let id = trace["session_id"].as_str()?;
-    (!id.is_empty()
-        && !id.starts_with('-')
+    (id.len() <= 128
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        // These are selectors in the CLI, not exact session identities.
+        && id != "latest"
+        && !id.bytes().all(|b| b.is_ascii_digit())
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
@@ -100,10 +97,16 @@ fn failure(stderr: &str) -> Outcome {
         })
         .collect::<Vec<_>>();
     lines.reverse();
-    Outcome::Failed(if lines.is_empty() {
+    let text: String = lines.join("\n").chars().take(1024).collect();
+    let first = text.lines().next().unwrap_or_default();
+    Outcome::Failed(if text.is_empty() {
         "FastAgent returned no answer".into()
+    } else if first.strip_prefix("Error: ").unwrap_or(first) == crate::error::FAST_AGENT_INTERRUPTED
+    {
+        // Only durable recovery may publish this reason, not the CLI's stderr.
+        format!("FastAgent CLI reported: {text}")
     } else {
-        lines.join("\n").chars().take(1024).collect()
+        text
     })
 }
 
@@ -188,6 +191,30 @@ fn load(path: &Path) -> io::Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
+fn turn_prompt(row: &Value) -> Cow<'_, str> {
+    let brief = prompt(row, true);
+    if row["resumed"] != true {
+        return brief.into();
+    }
+    // A native session can be created before the first prompt is checkpointed.
+    // Carry the brief as context, not as a request to repeat its effects.
+    format!(
+        "{} Inspect the existing worktree and receipts before repeating any action.\n\nOriginal brief:\n{brief}",
+        prompt(row, false)
+    )
+    .into()
+}
+
+#[test]
+fn a_resumed_first_turn_keeps_its_brief_even_before_native_history_exists() {
+    let mut row = json!({"messages":[{"text":"do the work"}]});
+    assert_eq!(turn_prompt(&row), "do the work");
+    row["resumed"] = json!(true);
+    let continuation = turn_prompt(&row);
+    assert!(continuation.starts_with("Your turn was cut off"));
+    assert!(continuation.ends_with("Original brief:\ndo the work"));
+}
+
 fn execute(
     dir: &Path,
     row: &mut Value,
@@ -199,17 +226,29 @@ fn execute(
         return Ok(Outcome::Stopped);
     }
     let home = PathBuf::from(env::var_os("FAST_AGENT_HOME").unwrap());
+    let previous = native_id(&json!({"session_id":row["nativeId"]}), None);
+    if row["nativeId"].is_string()
+        && previous
+            .as_deref()
+            .and_then(|id| capture::verified_session(&home, id))
+            .is_none()
+    {
+        return Ok(Outcome::Failed(
+            "FastAgent native session unavailable for explicit resume".into(),
+        ));
+    }
+    let previous = previous.as_deref();
+    let capture = capture::begin(dir, row)?;
     let cwd = row["info"]["cwd"].as_str().unwrap();
     let spec = row["info"]["model"].as_str().unwrap();
-    let previous = row["nativeId"].as_str();
-    let text = prompt(row, false);
+    let text = turn_prompt(row);
     // Non-JSON prompt files are templates with role and resource delimiters.
     let prompt = tempfile::Builder::new().suffix(".json").tempfile_in(dir)?;
     serde_json::to_writer(
         prompt.as_file(),
         &json!({"messages":[{"role":"user","content":{"type":"text","text":text}}]}),
     )?;
-    let trajectory = dir.join(format!("trajectory-{}.json", uuid()?));
+    let trajectory = capture.path().join("trajectory.json");
     let mut stdout = tempfile::tempfile_in(dir)?;
     let mut stderr = tempfile::tempfile_in(dir)?;
     let mut cmd = Command::new(env::var_os("FAST_AGENT_BIN").unwrap());
@@ -228,6 +267,9 @@ fn execute(
             "--trajectory-output",
         ])
         .arg(&trajectory)
+        .arg("--atif2-output")
+        .arg(capture.path().join(capture::ATIF))
+        .arg("--atif2-exclude-tool-errors")
         .arg("--prompt-file")
         .arg(prompt.path());
     if let Some(id) = previous {
@@ -245,10 +287,9 @@ fn execute(
     let mut answer = String::new();
     stdout.read_to_string(&mut answer)?;
     let trace = load(&trajectory).unwrap_or_default();
-    let _ = fs::remove_file(trajectory);
     let native = native_id(&trace, previous).and_then(|id| {
-        let session = load(&home.join("sessions").join(&id).join("session.json")).ok()?;
-        (session["session_id"] == id).then_some((id, session))
+        let session = capture::verified_session(&home, &id)?;
+        Some((id, session))
     });
     let verified = native.is_some();
     if let Some((id, session)) = native {
@@ -268,6 +309,9 @@ fn execute(
         return Ok(Outcome::Stopped);
     }
     if ended(Outcome::Unknown, status) == Outcome::Cut {
+        // If only the CLI was hit and the helper still exits normally, retain
+        // the same evidence a killed helper would leave on disk.
+        let _ = capture.keep();
         return Ok(Outcome::Cut);
     }
     if !status.success() || answer.trim().is_empty() {
@@ -291,10 +335,20 @@ fn execute(
 
 #[test]
 fn reject_cross_session_or_unsafe_ids() {
-    for id in ["", "../evil", "-x", "different"] {
-        assert!(native_id(&json!({"session_id":id}), Some("native-one")).is_none());
+    for id in ["", "../evil", "-x", "latest", "__latest__", "1"] {
+        assert!(native_id(&json!({"session_id":id}), None).is_none());
     }
+    assert!(native_id(&json!({"session_id":"native-two"}), Some("native-one")).is_none());
+    assert_eq!(
+        native_id(&json!({"session_id":"native-one"}), None).as_deref(),
+        Some("native-one")
+    );
     assert_eq!(failure("429 Too Many Requests"), Outcome::Quota(None));
+    let interrupted = crate::error::FAST_AGENT_INTERRUPTED;
+    assert_eq!(
+        failure(interrupted),
+        Outcome::Failed(format!("FastAgent CLI reported: {interrupted}"))
+    );
     assert_eq!(
         failure("api_key=private\ncrash"),
         Outcome::Failed("[redacted]\ncrash".into())

@@ -3,6 +3,11 @@ use crate::domain::adapter::{BrowserSendDiagnostic, SendMode};
 use serde::Serialize;
 use serde_json::Value;
 
+/// A durable FastAgent turn is no longer live, but has no verified native
+/// session to resume. Keep the existing wire text for rows from older runners.
+pub(crate) const FAST_AGENT_INTERRUPTED: &str =
+    "Interrupted before FastAgent confirmed a native session; task was not replayed";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {

@@ -95,6 +95,33 @@ fn a_quota_answer_frees_the_item_until_the_reset_unless_somebody_else_has_it() {
 }
 
 #[test]
+fn a_confirmed_fast_agent_interruption_releases_the_item_without_spending_a_try() {
+    let file = r#"{"type":"task","id":"a","from":"lead","text":"do","size":"S","state":"active","assignee":"herder-hands-r","tries":2,"at":"1970-01-01T00:00:00Z"}"#;
+    let interrupt = crate::error::FAST_AGENT_INTERRUPTED;
+    for (result, released) in [
+        (format!("Error: {interrupt}\nPlaces tried:\n- FastAgent: {interrupt}"), true),
+        (format!("some other failure: {interrupt}"), false),
+    ] {
+        let answer = hand_out::Answer { outcome: hand_out::Ended::Lost, result, again: 0, gpt_refused: false, until: None };
+        let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"herder-hands-r"})).unwrap();
+        let line = answered(&fold(file), line, Some(&answer), None, 0);
+        let entry = super::super::channel::render_entry(&super::super::channel::Entry::Task(line));
+        let channel = fold(&format!("{file}\n{entry}"));
+        let task = &channel.tasks["a"];
+        assert_eq!(task.tries, if released { 2 } else { 3 });
+        if released {
+            assert_eq!(task.goal.state, GoalState::Open);
+            assert_eq!(task.assignee, None);
+            assert!(task.due.is_none());
+            assert!(task.goal.note.as_deref().unwrap().contains("existing worktree"));
+        } else {
+            assert_eq!(task.goal.state, GoalState::Blocked);
+            assert_eq!(task.assignee.as_deref(), Some("lead"));
+        }
+    }
+}
+
+#[test]
 fn a_gpt_refusal_is_kept_on_planned_items_too() {
     for planned in [r#""level":"goal""#, r#""until":"after the move""#] {
         for (refused, holder, kept) in [(true, "herder-hands-r0", true), (false, "herder-hands-r0", false), (true, "dot", false)] {

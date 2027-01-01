@@ -55,7 +55,10 @@ impl WorkflowApplication {
         &self, id: &str, source: &str, journal: &Journal, call: &PendingCall,
         error: &str, allow_retry: bool, expected: Option<&Value>, proven_unsent: bool,
     ) {
-        let allow_retry = allow_retry && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
+        // The hand-out frees the item without charging a try. Do not have this
+        // ask also move it to another worker under the interrupted receipt.
+        let allow_retry = allow_retry && error != crate::error::FAST_AGENT_INTERRUPTED
+            && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
         let class = classify(error);
         let now = unix_ms();
         // A start or delivery refused at admission sent nothing: wait regardless of the retry cap.

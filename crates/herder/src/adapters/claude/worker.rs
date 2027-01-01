@@ -19,7 +19,7 @@ use recovery::{follow, follow_dir, mark_unknown, reconcile, snapshot};
 use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
 pub(in crate::adapters) use turn::{Outcome, ended, prompt, record_process, supervise};
-type ResumeError = fn(&Value) -> Option<&'static str>;
+type ResumeError = fn(&Path, &mut Value) -> Option<&'static str>;
 /// What differs between the command line workers that share this runner.
 pub(in crate::adapters) struct Driver {
     pub harness: &'static str,
@@ -28,7 +28,7 @@ pub(in crate::adapters) struct Driver {
     pub default_model: &'static str,
     /// Characters of a model name besides letters and digits.
     pub punctuation: &'static [u8],
-    /// Why a cut turn must not be resumed, if so.
+    /// Recover adapter-specific evidence on a cut turn, or say why it cannot resume.
     pub resume_error: ResumeError,
     /// Run one turn: session folder, its row, permission mode, question channel.
     pub execute: fn(&Path, &mut Value, &str, Option<super::owner_ipc::ChildChannel>) -> io::Result<Outcome>,
@@ -38,7 +38,7 @@ const CLAUDE: Driver = Driver {
     home: "CLAUDE_CONFIG_DIR",
     default_model: "sonnet",
     punctuation: b"._-:",
-    resume_error: |_| None,
+    resume_error: |_, _| None,
     execute: turn::execute,
 };
 
@@ -71,7 +71,7 @@ fn read(dir: &Path) -> io::Result<Value> {
     // Whole file at once: serde_json reads an unbuffered File byte by byte.
     Ok(serde_json::from_slice(&fs::read(dir.join("session"))?)?)
 }
-fn atomic(path: &Path, value: &Value) -> io::Result<()> {
+pub(in crate::adapters) fn atomic(path: &Path, value: &Value) -> io::Result<()> {
     let tmp = path.with_extension(uuid()?);
     let mut file = File::create_new(&tmp)?;
     serde_json::to_writer(&mut file, value)?;

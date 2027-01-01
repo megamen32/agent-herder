@@ -80,7 +80,7 @@ impl WorkflowCompletionReader for AhapWorkflowReader {
             },
             TurnState::Failed => AskObservation {
                 terminal_turn: true,
-                outcome: Err("AHAP child turn failed or stopped".into()),
+                outcome: Err(terminal_failure(&session).into()),
                 ..AskObservation::default()
             },
             TurnState::Completed => {
@@ -93,6 +93,42 @@ impl WorkflowCompletionReader for AhapWorkflowReader {
                 completed_observation(messages, &prompt, last_message)
             }
         }
+    }
+}
+
+fn terminal_failure(session: &Value) -> &'static str {
+    if session["harness"] == "fast-agent"
+        && session["failure"] == crate::error::FAST_AGENT_INTERRUPTED
+    {
+        crate::error::FAST_AGENT_INTERRUPTED
+    } else {
+        "AHAP child turn failed or stopped"
+    }
+}
+
+#[test]
+fn only_the_fast_agent_interrupt_reason_is_preserved() {
+    for (harness, failure, expected) in [
+        (
+            "fast-agent",
+            crate::error::FAST_AGENT_INTERRUPTED,
+            crate::error::FAST_AGENT_INTERRUPTED,
+        ),
+        (
+            "fast-agent",
+            "provider failed",
+            "AHAP child turn failed or stopped",
+        ),
+        (
+            "other",
+            crate::error::FAST_AGENT_INTERRUPTED,
+            "AHAP child turn failed or stopped",
+        ),
+    ] {
+        assert_eq!(
+            terminal_failure(&json!({"harness":harness,"failure":failure})),
+            expected
+        );
     }
 }
 

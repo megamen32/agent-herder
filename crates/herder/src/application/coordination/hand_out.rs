@@ -373,6 +373,14 @@ pub struct Answer {
     pub until: Option<i64>,
 }
 
+impl Answer {
+    pub(super) fn interrupted(&self) -> bool {
+        let line = self.result.lines().next().unwrap_or_default();
+        self.outcome == Ended::Lost
+            && line.strip_prefix("Error: ").unwrap_or(line) == crate::error::FAST_AGENT_INTERRUPTED
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
     pub state: GoalState,
@@ -414,6 +422,10 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None, tries: None },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None, tries: None },
         (Ended::NotDone, None) => again("Not finished by the strongest models", None),
+        (Ended::Lost, _) if answer.interrupted() => Change {
+            due: Some(String::new()),
+            ..free("FastAgent was interrupted. Continue from the existing worktree, branch or PR; check what already happened before repeating any action.".into())
+        },
         (Ended::Lost, _) => again("The worker did not answer; look for its branch or PR first and go on from there", time(now_ms + LOST_PAUSE_MS)),
         (Ended::Broken, _) => again("Its draft PR does not pass; go on in that PR, repair what is red, and mark it ready when its narrow tests pass", Some(String::new())),
         // No place answered, so it says nothing about the item and is not counted.

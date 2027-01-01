@@ -181,8 +181,12 @@ if not resumed:
         native.mkdir(parents=True)
         (native/'session.json').write_text(json.dumps({'session_id': sid}))
         if '--atif2-output' in args:
-            journal = pathlib.Path(arg('--atif2-output')).with_name('turn.atif-e.jsonl')
-            journal.write_text(json.dumps({'type': 'header'}) + '\n' + json.dumps({
+            output = pathlib.Path(arg('--atif2-output'))
+            assert output.parent.stat().st_mode & 0o077 == 0
+            journal = output.with_name(output.name.removesuffix('.atif.jsonl') + '.atif-e.jsonl')
+            journal.write_text(json.dumps({
+                'type': 'meta', 'meta': {'document_type': 'events', 'schema_version': 'ATIF-v2.0'}
+            }) + '\n' + json.dumps({
                 'type': 'event', 'session_id': sid,
                 'event': {'session': {'extensions': {'ai.fast-agent': {'producer': {'name': 'fast-agent'}}}}}
             }) + '\n')
@@ -212,43 +216,65 @@ print(json.dumps({'outcome': 'done', 'result': 'fixture resumed the original run
         }
         let channels = f.root.join("channels");
         fs::create_dir(&channels).unwrap();
-        fs::write(channels.join("worker-models.json"), json!({
-            "sizes":{"S":["Fast"]},
-            "places":{"Fast":{"instance":"fast-agent-local","model":"fixture-model"}}
-        }).to_string()).unwrap();
+        fs::write(
+            channels.join("worker-models.json"),
+            json!({
+                "sizes":{"S":["Fast"]},
+                "places":{"Fast":{"instance":"fast-agent-local","model":"fixture-model"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let mut owner = start_owner(&f);
         let mut call = |method, args| call_opencode_fixture(&mut owner.0, method, args);
-        let filed = call("goal_set", json!({
-            "me":"lead","topic":"plan","cwd":f.root,"id":"one","text":"fixture item","size":"S","state":"open"
-        }));
+        let filed = call(
+            "goal_set",
+            json!({
+                "me":"lead","topic":"plan","cwd":f.root,"id":"one","text":"fixture item","size":"S","state":"open"
+            }),
+        );
         assert_eq!(filed["task"]["state"], "open", "{filed}");
-        let saved = call("workflow_save", json!({
-            "name":"hand-out","source":include_str!("../../workflows/hand-out.ts"),"triggers":[]
-        }));
+        let saved = call(
+            "workflow_save",
+            json!({
+                "name":"hand-out","source":include_str!("../../workflows/hand-out.ts"),"triggers":[]
+            }),
+        );
         assert_eq!(saved["workflow"]["name"], "hand-out", "{saved}");
         let started = call("workflow_run", json!({"name":"hand-out","args":"{}"}));
-        let id = started["run_id"].as_str().unwrap_or_else(|| panic!("{started}"));
+        let id = started["run_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{started}"));
 
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let job = WorkflowApplication::read_job(&f.db, id).unwrap().unwrap();
-            let admitted = job.result.as_ref().and_then(|r| r["dispatch"].as_object())
+            let admitted = job
+                .result
+                .as_ref()
+                .and_then(|r| r["dispatch"].as_object())
                 .is_some_and(|calls| calls.values().any(|call| call["turn_id"].is_string()));
             if admitted && f.root.join("ready").exists() {
                 break;
             }
-            assert!(Instant::now() < deadline, "the native turn never started: {job:?}");
+            assert!(
+                Instant::now() < deadline,
+                "the native turn never started: {job:?}"
+            );
             std::thread::sleep(Duration::from_millis(25));
         }
         stop_opencode_fixture_owner(owner);
         fs::write(f.root.join("cut"), "").unwrap();
         let mut owner = start_owner(&f);
         let mut call = |method, args| call_opencode_fixture(&mut owner.0, method, args);
-        let awaited = call("wait_await", json!({
-            "target":{"kind":"workflow_run","run_id":id},"timeout_ms":20000
-        }));
+        let awaited = call(
+            "wait_await",
+            json!({
+                "target":{"kind":"workflow_run","run_id":id},"timeout_ms":20000
+            }),
+        );
         assert_eq!(awaited["run_state"], "completed", "{awaited}");
-        let list = call("goal_list", json!({"topic":"plan","all":true,"start":100}));
+        let list = call("goal_list", json!({"topic":"plan","all":true}));
         let item = &list["tasks"][0];
         let calls = fs::read_to_string(f.root.join("turns")).unwrap();
         if confirmed {
@@ -256,15 +282,25 @@ print(json.dumps({'outcome': 'done', 'result': 'fixture resumed the original run
             assert_eq!(calls, "sent\nresumed\n");
         } else {
             assert_eq!(item["state"], "open", "{item}");
-            assert_eq!(list["start"][0]["id"], "one", "{list}");
-            assert!(list["start"][0]["prompt"].as_str().unwrap().contains("existing worktree"), "{list}");
+            let ready = call("goal_list", json!({"topic":"plan","start":100}));
+            assert_eq!(ready["start"][0]["id"], "one", "{ready}");
+            assert!(
+                ready["start"][0]["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .contains("existing worktree"),
+                "{ready}"
+            );
             assert_eq!(calls, "sent\n");
         }
         let trail = fs::read_to_string(channels.join("topics/plan.jsonl")).unwrap();
-        assert!(!trail.lines().any(|line| {
-            let row: Value = serde_json::from_str(line).unwrap();
-            row["id"] == "one" && row["tries"].as_u64().is_some_and(|tries| tries > 0)
-        }), "{trail}");
+        assert!(
+            !trail.lines().any(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["id"] == "one" && row["tries"].as_u64().is_some_and(|tries| tries > 0)
+            }),
+            "{trail}"
+        );
         stop_opencode_fixture_owner(owner);
     }
 }

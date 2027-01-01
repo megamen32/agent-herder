@@ -32,7 +32,11 @@ For a different home, set `FAST_AGENT_HOME` on the job-cost reader as well. Use 
 }}
 ```
 
-`session_create` selects the model (default: Astra low). `deliver_message` returns admission; follow status and messages for completion. The detached helper writes receipts and usage under `herder-workers/<Herder ID>` and resumes only the verified native session under `sessions/<FastAgent ID>`. Reuse the input ID to check admission. After an interruption of the helper or a kill of the CLI, Herder waits until both are gone. A cut first turn fails without replay because the native ID is unconfirmed. Later turns can continue once under the same receipt and native ID. If the outcome is unknown, inspect history before issuing a fresh instruction. Quota failures allow hand-out fallback.
+`session_create` selects the model (default: Astra low). `deliver_message` returns admission; follow status and messages for completion. Reuse the input ID to check admission. The detached helper writes receipts and usage under `herder-workers/<Herder ID>`.
+
+A service restart can kill both the turn helper and its CLI, before FastAgent writes the final trajectory. FastAgent 0.11.8 or newer writes a session start record to its ATIF v2 event journal before processing the prompt. Herder reads that record from the interrupted turn's private capture and verifies it against `sessions/<FastAgent ID>/session.json`. Once the old process is gone, it can resume even the first turn under the original Herder receipt, with the same native ID and the original brief for context. It never picks the latest native session or another run's capture.
+
+A confirmed interruption with no verified session reopens a hand-out item without using a try or imposing a retry delay. The next worker is told to inspect the existing worktree, branch or PR. If the process state cannot be verified, inspect history before issuing a fresh instruction. Ordinary failures and quota outcomes keep their existing handling. ATIF captures can contain prompts and tool data: the per-generation directory is private and is removed on normal completion, or when recovery replaces a cut generation.
 
 On Linux, a detached helper owns one turn. Before publishing a stop or a completed result, it kills and reaps that turn's local CLI descendants, including commands that started their own process group or session. This cleanup does not stop jobs submitted to an external service or cover a `SIGKILL` of the helper itself.
 

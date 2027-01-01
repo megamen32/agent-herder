@@ -330,7 +330,7 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
     let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
-    let worker_lost = answer.outcome == hand_out::Ended::Lost;
+    let worker_lost = answer.outcome == hand_out::Ended::Lost && !answer.interrupted();
     // The edit can also land after the worker replied (for example during PR checks).
     // Compare under the topic lock; never save the old answer or count it as a failed try.
     if expected.is_some_and(|version| {
