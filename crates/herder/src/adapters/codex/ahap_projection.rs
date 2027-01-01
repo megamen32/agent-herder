@@ -5,7 +5,7 @@ use super::{
     read::{CodexReadError, CodexReader},
 };
 use crate::adapters::{
-    ahap_contract::ItemPage,
+    ahap_contract::{ItemPage, ObserveTurnResult},
     ahap_dispatch::{Call, Fault, Profile, stdio},
 };
 use serde_json::{Value, json};
@@ -60,6 +60,7 @@ const METHODS: &[&str] = &[
     "getSession",
     "listSessions",
     "getSessionMessages",
+    "observeTurn",
     "getCodexHistoryPage",
     "listModels",
     "readModelCatalog",
@@ -134,6 +135,18 @@ fn invoke(r: &mut CodexReader, host: &str, call: &Call, owner: &mut lifecycle::O
             reconcile(observed, archive.as_ref(), host)
         }
         "getSessionMessages" => Ok(log(r)?.map_or(Value::Null, |l| tail(&l.messages, limit.min(50)))),
+        "observeTurn" => {
+            let observation = r.observe_workflow_turn(
+                id,
+                p.turn_id.as_deref(),
+                p.last_message_id.as_deref(),
+            );
+            serde_json::to_value(ObserveTurnResult {
+                session_id: id.into(),
+                turn_id: p.turn_id.clone(),
+                observation,
+            }).map_err(|_| BAD)
+        }
         "getCodexHistoryPage" => {
             let end = match source(p.cursor.as_deref())? {
                 Source::Rollout(n) => Some(n),

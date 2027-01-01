@@ -247,6 +247,7 @@ pub(crate) struct Fleet<H> {
     owners: Vec<Owner>,
     /// The session that launched this herder, if one did, is its caller.
     launched: bool,
+    mail_events: bool,
     questions:Option<crate::panel::human_question_mcp::Questions>,
     extension_fleet: Arc<crate::fleet_api::Fleet>,
 }
@@ -255,7 +256,12 @@ impl<H> Fleet<H> {
     pub(crate) fn new(own: Arc<H>, primary: (&str, &str), launched: bool, readers: &[crate::preflight::Reader],questions:Option<crate::panel::human_question_mcp::Questions>, extension_fleet: Arc<crate::fleet_api::Fleet>) -> Self {
         let mut owners: Vec<Owner> = readers.iter().map(|(node, id, ..)| (node.clone(), id.clone())).collect();
         owners.push((primary.0.into(), primary.1.into()));
-        Self { own, owners, launched, questions, extension_fleet }
+        Self { own, owners, launched, questions, extension_fleet, mail_events: false }
+    }
+
+    pub(crate) fn with_mail_events(mut self, enabled: bool) -> Self {
+        self.mail_events = enabled;
+        self
     }
 }
 
@@ -284,6 +290,10 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
     }
     fn get_info(&self) -> ServerConfig {
         let mut info=self.own.get_info();
+        if self.mail_events {
+            info.capabilities.extensions.get_or_insert_with(Default::default)
+                .insert(crate::mail_event_stream::EXTENSION.into(), Default::default());
+        }
         if self.questions.is_some() {
             if let Some(resources)=info.capabilities.resources.as_mut(){resources.subscribe=Some(true);}
         }
