@@ -161,3 +161,19 @@ fn incomplete_coverage_blocks_automatic_choice_but_not_explicit_owner_or_live_ho
         }
     );
 }
+
+#[test]
+fn runtime_settings_default_on_and_allow_project_opt_out() {
+    for (mail, active, shopping) in [
+        (json!(null), true, true),
+        (json!({}), true, true),
+        (json!({"main_session":{}}), true, true),
+        (json!({"main_session":{"off":["shop"]}}), true, false),
+        (json!({"main_session":{"on":true,"off":["elsewhere"]}}), true, true),
+        (json!({"main_session":{"on":false}}), false, false),
+    ] {
+        let settings = Settings::from_document(&json!({"mail":mail}));
+        assert_eq!(settings.active(), active, "{mail}");
+        assert_eq!(settings.enabled("shop"), shopping, "{mail}");
+    }
+}
