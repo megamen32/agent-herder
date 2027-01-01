@@ -77,8 +77,8 @@ async function applyProposals(proposals: Proposal[]): Promise<string[]> {
   const failed: string[] = [];
   for (const proposal of proposals) {
     const change = proposal.do === "off"
-      ? { change: "disable", kind: "skill", name: proposal.skills[0] }
-      : { change: "project_only", kind: "skill", name: proposal.skills[0], project: proposal.project };
+      ? { change: "disable", kind: "skill", names: proposal.skills }
+      : { change: "project_only", kind: "skill", names: proposal.skills, project: proposal.project };
     try {
       await herder("extension_set", { ...change, proposal_id: proposal.id });
     } catch (error) {
