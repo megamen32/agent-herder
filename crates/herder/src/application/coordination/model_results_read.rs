@@ -5,7 +5,7 @@
 
 use super::channel::Size;
 use super::channel_store::ChannelStore;
-use super::model_results::{Dispatch, Said, Sized, attempts, dispatches};
+use super::model_results::{Dispatch, Said, Sized, attempts, dispatches, finished_medium_costs, table_with_costs};
 #[path = "model_result_costs.rs"]
 mod costs;
 use crate::application::automation_jobs::{JobRecord, JobRegistry};
@@ -164,9 +164,20 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         costs.attribute_legacy_ask(ask);
     }
     let rows = attempts(&asks, &sizes);
-    let routes = crate::adapters::worker_usage::Routes::read();
-    let cells = super::model_results::table_with_costs(&rows, |session, model| {
+    let routes = std::cell::OnceCell::new();
+    let price = |session: &str, model: &str| {
+        let routes = routes.get_or_init(crate::adapters::worker_usage::Routes::read);
         costs.price(session, model, &routes.resolve(model).1)
-    }).cells;
-    json!({"cells": cells, "issues": issues})
+    };
+    let medium = report["fromUtc"].as_u64().and_then(|seconds| seconds.checked_mul(1000))
+        .map(|from_ms| {
+            let prices = crate::adapters::worker_usage::load(&store.root().join("worker-prices.json"));
+            finished_medium_costs(&rows, from_ms, &prices, &price)
+        })
+        .unwrap_or_default();
+    json!({
+        "cells": table_with_costs(&rows, &price).cells,
+        "finishedMediumUsd": medium,
+        "issues": issues,
+    })
 }

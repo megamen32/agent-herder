@@ -88,7 +88,7 @@ impl PageConnection {
         else {
             return Err(CdpError::Protocol);
         };
-        if *tab != expected {
+        if *tab != expected || hold::is_held(browser_id, *tab) || lease.user.shared() {
             return Err(CdpError::Protocol);
         }
         let closed = call_mcp_blocking(

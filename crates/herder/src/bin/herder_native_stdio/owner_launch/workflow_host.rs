@@ -41,21 +41,10 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
         turn_id: Option<&str>,
         last_message_id: Option<&str>,
     ) -> herder::workflows::AskObservation {
-        use herder::workflows::{AskObservation, codex_ask_observation};
-
         let Ok(mut reader) = self.messages.try_lock() else {
-            return AskObservation::default();
+            return herder::workflows::AskObservation::default();
         };
-        let result = reader
-            .read_workflow_turn(native_session_id, turn_id)
-            .map_err(herder::workflows::workflow_read_error);
-        match result {
-            Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
-            Err(error) => AskObservation {
-                read_error: Some(error),
-                ..AskObservation::default()
-            },
-        }
+        reader.observe_workflow_turn(native_session_id, turn_id, last_message_id)
     }
 }
 #[cfg(test)]

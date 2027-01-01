@@ -33,6 +33,19 @@ impl Mail {
         mail
     }
 
+    /// `old` last moved its item more than a day ago, so its subscription has
+    /// expired even though the member and session remain known.
+    fn idle() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path().join("mail"));
+        let mail = Self { _dir: dir, store, now_ms: Context::now("t".into()).unwrap().now_ms };
+        for (topic, me) in [("t", "asker"), ("t", "old")] {
+            mail.call(-48, "mailbox_join", json!({"topic":topic,"me":me,"session":format!("session:{me}")}));
+        }
+        mail.call(-25, "goal_set", json!({"topic":"items","me":"old","id":"fix","text":"fix it","state":"active"}));
+        mail
+    }
+
     fn call(&self, hours: i64, name: &str, args: Value) -> Value {
         let mut ctx = Context::now("mcp:test".into()).unwrap();
         ctx.now_ms = self.now_ms + hours * HOUR_MS;
@@ -129,6 +142,16 @@ async fn nobody_leads_so_the_finished_session_is_woken() {
     let mail = Mail::new();
     mail.close();
     mail.letter("question", "which port?", None);
+    assert_eq!(sessions(&mail.woken("PASS").await), ["session:old"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_session_unsubscribes_after_a_day_but_keeps_questions_reachable() {
+    let mail = Mail::idle();
+    mail.letter("report", "routine progress", None);
+    assert!(mail.woken("PASS").await.is_empty(), "a report must not wake an expired subscription");
+
+    mail.letter("question", "only old knows this", None);
     assert_eq!(sessions(&mail.woken("PASS").await), ["session:old"]);
 }
 

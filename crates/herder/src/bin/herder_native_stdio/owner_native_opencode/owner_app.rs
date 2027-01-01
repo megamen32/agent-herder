@@ -95,9 +95,13 @@ impl OwnerApp {
                 }
             };
             if after.time.updated != session.time.updated {
+                let callback_wait_graph = super::super::owner_reads::callback_wait_graph(
+                    identity, &self.policy, &self.instance, &canonical.0, &callbacks,
+                );
                 return CallToolResult::structured(json!({
                     "session_ref": canonical.0,
                     "callbacks": callbacks,
+                    "callback_wait_graph": callback_wait_graph,
                     "status": "running",
                     "complete": false,
                     "source": {"kind":"native-session-resource","bounded":true,"changedDuringRead":true}
@@ -114,9 +118,13 @@ impl OwnerApp {
             .unwrap_or(("", ""));
         let interface_quota =
             herder::application::interface_quota::snapshot(provider, model, None, None).await;
+        let callback_wait_graph = super::super::owner_reads::callback_wait_graph(
+            identity, &self.policy, &self.instance, &canonical.0, &callbacks,
+        );
         CallToolResult::structured(json!({
             "session_ref": canonical.0,
             "callbacks": callbacks,
+            "callback_wait_graph": callback_wait_graph,
             "status": status,
             "native_session_id": address.native_session_id,
             "lastActivityAt": session.time.updated as i64,

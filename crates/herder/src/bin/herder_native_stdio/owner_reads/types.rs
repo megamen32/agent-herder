@@ -32,6 +32,14 @@ impl From<BTreeMap<String, Value>> for ListObservation {
     fn from(rows: BTreeMap<String, Value>) -> Self { Self::Rows(rows) }
 }
 
+pub(super) struct SearchMetadata {
+    pub(super) rows: BTreeMap<String, Value>,
+    pub(super) complete: bool,
+}
+
+pub(super) const SEARCH_METADATA_LIMITATION: &str =
+    "Some authorized sessions have no metadata observation; title and project matches may be incomplete.";
+
 pub(in super::super) struct Corpus {
     pub(in super::super) sessions: Vec<(SessionRef, SessionAddress)>,
     pub(in super::super) truncated: bool,
