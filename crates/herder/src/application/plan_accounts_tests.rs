@@ -410,3 +410,74 @@ fn balance_status_class_only_accepts_explicit_aliases() {
         assert_eq!(is_insufficient_balance(status), expected);
     }
 }
+
+#[test]
+fn wal_probe_refreshes_connection_fields_and_attributes_in_place_snapshot_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("storage.sqlite");
+    let writer = Connection::open(&file).unwrap();
+    writer.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE provider_connections (id TEXT, test_status TEXT, priority INTEGER,
+            provider TEXT, is_active INTEGER, email TEXT, name TEXT);
+         CREATE TABLE quota_snapshots (id INTEGER PRIMARY KEY, provider TEXT, connection_id TEXT,
+            window_key TEXT, remaining_percentage REAL, is_exhausted INTEGER, next_reset_at TEXT, created_at TEXT);
+         CREATE TABLE call_logs (id INTEGER PRIMARY KEY);
+         INSERT INTO provider_connections VALUES
+            ('a', 'active', 1, 'glm', 1, '', 'old@example.com'),
+            ('b', 'active', 2, 'glm', 1, '', '');
+         INSERT INTO quota_snapshots VALUES (1, 'glm', 'a', 'session', 90, 0, NULL, '2026-12-30');",
+    ).unwrap();
+    let memo = Memo::new("test");
+    let now = Instant::now();
+    let period = Duration::from_secs(60);
+    let read = |s| read_store(&memo, &file, "glm", period, now + Duration::from_secs(s)).unwrap();
+    let key = format!("glm:{}", backend_id("omni", "a"));
+    assert_eq!(read(0).0[0].id, "a");
+    assert_eq!(
+        read(0).2.get(&key).map(String::as_str),
+        Some("old@example.com")
+    );
+    writer
+        .execute_batch("UPDATE provider_connections SET name='new@example.com' WHERE id='a'")
+        .unwrap();
+    assert_eq!(
+        read(1).2.get(&key).map(String::as_str),
+        Some("new@example.com")
+    );
+    writer
+        .execute_batch("UPDATE provider_connections SET email='direct@example.com' WHERE id='a'")
+        .unwrap();
+    assert_eq!(
+        read(2).2.get(&key).map(String::as_str),
+        Some("direct@example.com")
+    );
+    writer
+        .execute_batch("UPDATE provider_connections SET priority=3 WHERE id='a'")
+        .unwrap();
+    assert_eq!(read(3).0[0].id, "b");
+    writer
+        .execute_batch("UPDATE provider_connections SET test_status='auth' WHERE id='a'")
+        .unwrap();
+    assert_eq!(read(4).0[1].status.as_deref(), Some("auth"));
+
+    writer
+        .execute_batch("UPDATE quota_snapshots SET remaining_percentage=25 WHERE id=1")
+        .unwrap();
+    for seconds in 5..64 {
+        writer
+            .execute_batch("INSERT INTO call_logs DEFAULT VALUES")
+            .unwrap();
+        assert_eq!(read(seconds).1[0].remaining_percent, Some(90.0));
+    }
+    writer
+        .execute_batch("INSERT INTO call_logs DEFAULT VALUES")
+        .unwrap();
+    assert_eq!(read(64).1[0].remaining_percent, Some(25.0));
+    assert_eq!(memo.reconcile_changes(), 1);
+    writer
+        .execute_batch("INSERT INTO call_logs DEFAULT VALUES")
+        .unwrap();
+    assert_eq!(read(65).1[0].remaining_percent, Some(25.0));
+    assert_eq!(memo.reconcile_changes(), 1);
+}
