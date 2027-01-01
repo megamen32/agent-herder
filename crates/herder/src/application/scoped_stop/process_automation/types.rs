@@ -12,10 +12,39 @@ pub(super) struct ProcessRule {
     pub(super) execution: catalog::ProcessExecution,
     pub(super) bindings: Vec<catalog::ProcessLeaseBinding>,
     pub(super) wake_message: String,
-    /// Canonical local Start cwd observed in the immutable prepared record.
-    /// Older rules omit it and retain the conservative legacy projection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) admitted_cwd: Option<std::path::PathBuf>,
+}
+
+/// Local Start proof stored beside (not inside) the immutable legacy rule.
+/// Previous binaries ignore this key and continue decoding identical rules.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CwdBinding {
+    pub(super) version: u8,
+    pub(super) rule_ref: String,
+    pub(super) execution_ref: String,
+    pub(super) rule_hash: String,
+    pub(super) payload_hash: String,
+    pub(super) cwd: std::path::PathBuf,
+}
+
+impl CwdBinding {
+    pub(super) fn rule_hash(raw: &str) -> String {
+        hex(&Sha256::digest(raw.as_bytes()))
+    }
+
+    pub(super) fn matches(
+        &self,
+        rule: &ProcessRule,
+        raw: &str,
+        record: &process::ExecutionRecord,
+    ) -> bool {
+        self.version == 1
+            && self.rule_ref == rule.rule_ref
+            && self.execution_ref == rule.execution_ref
+            && self.rule_hash == Self::rule_hash(raw)
+            && self.payload_hash == record.payload_hash
+            && matches!(&record.request, process::ExecutionRequest::Start(spec) if self.cwd == spec.cwd)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
