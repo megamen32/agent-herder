@@ -10,6 +10,8 @@ mod snapshot;
 
 use herder::domain::address::{InstanceRef, SessionRef};
 use rusqlite::{params, Connection};
+use serde_json::{Map, Value, json};
+
 /// True only for one consistent native-create or native-registration proof.
 /// Both paths retain the pinned authority, exact principal, immutable mapping
 /// and sealed HumanStop checks; registration is not a native-create claim.
@@ -41,6 +43,31 @@ pub struct OwnerPolicy {
     pub(crate) semantic_profile: Option<std::path::PathBuf>,
     pub existing_sessions: Vec<herder::application::scoped_stop::enroll::ExistingSessionApproval>,
 }
+
+/// Keep discovery compact without dropping the creation flag the panel needs.
+fn summarize_capabilities(capabilities: &Value) -> (Option<usize>, Map<String, Value>) {
+    let methods = capabilities.get("methods");
+    let declared = methods.and_then(Value::as_array);
+    let create = match methods {
+        Some(_) => Some(declared.is_some_and(|methods| methods.iter().any(|v| v == "createSession"))),
+        None => capabilities.get("create").and_then(Value::as_bool),
+    };
+
+    let mut projected = Map::new();
+    if let Some(create) = create {
+        projected.insert("create".into(), Value::Bool(create));
+    }
+    for key in ["browserFeatures", "controlCapabilities"] {
+        if let Some(flags) = capabilities.get(key).filter(|flags| flags.is_object()) {
+            projected.insert(key.into(), flags.clone());
+        }
+    }
+    if let Some(protocol) = capabilities.get("nativeProtocol") {
+        projected.insert("nativeProtocol".into(), protocol.clone());
+    }
+    (declared.map(Vec::len), projected)
+}
+
 impl OwnerPolicy {
     /// Inventory of this launch profile is visible only to its configured principal.
     pub(super) fn discover_instance(
@@ -55,7 +82,6 @@ impl OwnerPolicy {
             mcp::catalog::{Discover, Request},
         };
         use rmcp::model::CallToolResult;
-        use serde_json::json;
 
         let Request::Discover(discovery @ (Discover::Nodes {} | Discover::Instances { .. })) =
             request
@@ -78,34 +104,12 @@ impl OwnerPolicy {
                     let mut row = json!({"instance_ref":self.instance.instance_id,
                         "node_ref":self.instance.node.0,"harness":self.harness});
                     if let Some(capabilities) = capabilities {
-                        if let Some(methods) =
-                            capabilities.get("methods").and_then(serde_json::Value::as_array)
-                        {
-                            row["methods_count"] = json!(methods.len());
+                        let (methods_count, projected) = summarize_capabilities(capabilities);
+                        if let Some(count) = methods_count {
+                            row["methods_count"] = json!(count);
                         }
-                        // The panel reads attachment flags from
-                        // capabilities.controlCapabilities; the rest of the
-                        // blob (methods, delivery modes) stays behind. The short
-                        // nativeProtocol name stays too.
-                        let browser_features = capabilities
-                            .get("browserFeatures")
-                            .filter(|flags| flags.is_object());
-                        let control = capabilities
-                            .get("controlCapabilities")
-                            .filter(|flags| flags.is_object());
-                        let protocol = capabilities.get("nativeProtocol");
-                        if browser_features.is_some() || control.is_some() || protocol.is_some() {
-                            let mut projected = serde_json::Map::new();
-                            if let Some(protocol) = protocol {
-                                projected.insert("nativeProtocol".into(), protocol.clone());
-                            }
-                            if let Some(flags) = browser_features {
-                                projected.insert("browserFeatures".into(), flags.clone());
-                            }
-                            if let Some(flags) = control {
-                                projected.insert("controlCapabilities".into(), flags.clone());
-                            }
-                            row["capabilities"] = serde_json::Value::Object(projected);
+                        if !projected.is_empty() {
+                            row["capabilities"] = Value::Object(projected);
                         }
                     }
                     if let Some(runner) = runner {
@@ -347,6 +351,37 @@ impl herder::application::scoped_stop::create_prompt::FreshSessionGrantPolicy fo
 mod tests {
     use super::*;
     use herder::domain::address::NodeRef;
+
+    #[test]
+    fn compact_discovery_projects_create_from_the_handshake() {
+        for (caps, count, expected) in [
+            (
+                json!({"methods":["getSession","createSession"],"deliveryModes":["queue"],
+                    "nativeProtocol":"v2","controlCapabilities":{"imageInput":true},
+                    "browserFeatures":{"tabs":true}}),
+                Some(2),
+                json!({"create":true,"nativeProtocol":"v2","controlCapabilities":{"imageInput":true},
+                    "browserFeatures":{"tabs":true}}),
+            ),
+            (
+                json!({"methods":["getSession"],"create":true}),
+                Some(1),
+                json!({"create":false}),
+            ),
+            (
+                json!({"methods":null,"create":true}),
+                None,
+                json!({"create":false}),
+            ),
+            (json!({"create":true}), None, json!({"create":true})),
+            (json!({}), None, json!({})),
+        ] {
+            let (actual_count, projected) = summarize_capabilities(&caps);
+            assert_eq!(actual_count, count, "{caps}");
+            assert_eq!(Value::Object(projected), expected, "{caps}");
+        }
+    }
+
     #[test]
     fn member_grants_keep_exact_principal_session_and_action() {
         use herder::auth::identity::{Action, Grant, PrincipalId, PrivateResource};

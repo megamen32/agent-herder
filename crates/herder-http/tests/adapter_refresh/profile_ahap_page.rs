@@ -69,6 +69,7 @@ async fn profile_only_ahap_adapter_creates_sends_answers_and_stops_on_owner_page
     let create = response(client.post(format!("{base}/api/fleet/create")).json(&json!({
         "inputId":"create-from-page","harness":harness,"hostId":host,"name":"Fixture Chat","cwd":root
     })), 201).await;
+    assert_eq!(create["inputId"], "create-from-page", "{create}");
     assert_eq!(create["state"], "created", "{create}");
     assert_eq!(
         create["address"],
