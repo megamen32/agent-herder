@@ -52,6 +52,24 @@ pub fn carried<'a>(channel: &Channel, letters: Vec<&'a Post>) -> Vec<&'a Post> {
     let item = |post: &Post| post.about.as_ref().filter(|_| gathers(post)).map(|about| (task_key(&about.item), about.open));
     let newest: BTreeMap<String, u64> = letters.iter().filter_map(|post| Some((item(post)?.0, post.seq))).collect();
     let runs = |key: &str| channel.tasks.get(key).is_some_and(|task| task.goal.state == GoalState::Active);
+    let withdrawn: Vec<(String, &Post)> = letters.iter().filter_map(|post| {
+        let id = super::super::hand_out_member::went_on(post)?;
+        Some((task_key(&id), *post))
+    }).collect();
+    let mut withdrawn_letters = BTreeSet::new();
+    for offer in &letters {
+        let Some(id) = super::super::hand_out_member::offered_item(offer) else { continue };
+        let key = task_key(&id);
+        let note = withdrawn.iter().find(|(note_key, note)| {
+            note_key == &key && note.seq > offer.seq && note.to == offer.to && !offer.to.is_empty()
+        });
+        if runs(&key) || note.is_some() {
+            withdrawn_letters.insert(offer.seq);
+            if let Some((_, note)) = note {
+                withdrawn_letters.insert(note.seq);
+            }
+        }
+    }
     let late: Vec<_> = channel
         .posts
         .iter()

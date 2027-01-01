@@ -132,3 +132,16 @@ fn the_newest_letter_of_an_item_is_kept_and_the_order_stays() {
     let seqs: Vec<u64> = carried(&channel, letters).iter().map(|post| post.seq).collect();
     assert_eq!(seqs, [2, 3, 4]);
 }
+
+
+#[test]
+fn carried_leaves_out_an_offer_and_its_note_when_the_item_went_elsewhere() {
+    let channel = channel(&[
+        r#"{"from":"herder-hands-a","to":["dot"],"text":"Fix\n\nHow to answer: when you start, goal_set {\"topic\":\"plan\",\"me\":\"dot\",\"id\":\"item-a\",\"state\":\"active\"}. When you end."}"#,
+        r#"{"from":"herder-hands-a","to":["dot"],"tag":"log","text":"The item item-a went on to another worker; you need not answer it."}"#,
+        r#"{"from":"lead","to":["dot"],"tag":"important","text":"Keep this useful letter."}"#,
+    ]);
+    let letters: Vec<&Post> = channel.posts.iter().collect();
+    let seqs: Vec<u64> = carried(&channel, letters).iter().map(|post| post.seq).collect();
+    assert_eq!(seqs, [3]);
+}
