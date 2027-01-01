@@ -2,7 +2,7 @@
 //! from the log of the proxy, whatever the route says today.
 use herder::application::{
     limit_history::{Sources, pass},
-    limit_rates::build_at,
+    limit_rates::{build_at, stored},
 };
 use rusqlite::{Connection, params};
 use serde_json::json;
@@ -49,4 +49,13 @@ fn an_old_week_and_its_requests_find_their_account_and_give_a_rate() {
     // Kept: the next look in the same quarter of an hour calculates nothing.
     let again = build_at(&path, dir.path(), &plans, &prices, T + 301 * MIN);
     assert_eq!(again.accounts, out.accounts);
+    // The immediate MCP read must not continue publishing a fit after a
+    // current provider receipt changes the named account's tariff.
+    let current = stored(dir.path(), &plans);
+    assert!(!current[0]["models"].as_array().unwrap().is_empty());
+    let mut changed = plans;
+    changed[0]["accounts"][0]["plan_type"] = json!("prolite");
+    let after = stored(dir.path(), &changed);
+    assert_eq!(after[0]["models"], json!([]));
+    assert!(after[0]["rateNote"].as_str().is_some_and(|note| !note.is_empty()));
 }

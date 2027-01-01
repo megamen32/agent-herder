@@ -116,6 +116,40 @@ fn old_fit_cannot_be_reused_even_if_nothing_changed() {
     assert!(!usable_fit(&old, &row));
     old.result["rateReadingPolicy"] = json!(1);
     old.result["fitPlan"] = json!("prolite");
+    old.result["name"] = json!("example");
     assert!(usable_fit(&old, &row));
+    assert!(!usable_fit(&old, &Row { name: Some("other".into()), ..row.clone() }));
+    assert!(!usable_fit(&old, &Row { name: None, ..row.clone() }));
     assert!(!usable_fit(&old, &Row { plan: Some("pro".into()), ..row }));
+}
+
+#[test]
+fn a_named_rate_cannot_survive_an_unverified_current_tariff() {
+    let previous = json!({"accountId":"codex:example", "rateReadingPolicy": READING_POLICY,
+        "verifiedPlanRequired":true, "steps":53, "outsideUse":0.1, "models":[{"ratio":1.07}]});
+    let unread = json!([{"provider":"codex","accounts":[{"backend_id":"fixture","windows":[]}]}]);
+    let shown = with_unread(vec![], &json!([previous.clone()]), &unread);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["models"], json!([]));
+    assert!(shown[0]["rateNote"].as_str().is_some_and(|note| !note.is_empty()));
+    let fresh = json!([{"provider":"codex","accounts":[{"backend_id":"fixture",
+        "plan_type":"another-plan","windows":[{"window":"weekly","used_percent":1}]}]}]);
+    assert!(with_unread(vec![], &json!([previous]), &fresh).is_empty());
+}
+
+
+#[test]
+fn stored_rates_use_the_current_verified_account_and_tariff() {
+    let row = Row { provider:"codex".into(), id:"fixture".into(), name:Some("example".into()), plan:Some("prolite".into()) };
+    let fit = StoredFit {
+        account: row.account(), calculated_ms:NOW, from_ms:0, days:7, steps:53,
+        result:json!({"name":"example","rateReadingPolicy":READING_POLICY,"fitPlan":"prolite","models":[{"ratio":1.07}]})
+    };
+    assert!(usable_stored_fit(&fit, std::slice::from_ref(&row)));
+    assert!(!usable_stored_fit(&fit, &[]));
+    assert!(!usable_stored_fit(&fit, &[Row { plan:Some("another-plan".into()), ..row.clone() }]));
+    assert!(!usable_stored_fit(&fit, &[Row { plan:None, ..row.clone() }]));
+    assert!(!usable_stored_fit(&fit, &[Row { name:None, ..row.clone() }]));
+    assert!(!usable_stored_fit(&fit, &[Row { name:Some("other".into()), ..row.clone() }]));
+    assert!(!usable_stored_fit(&fit, &[row.clone(), row]));
 }

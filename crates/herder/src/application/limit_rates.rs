@@ -64,7 +64,8 @@ struct Row {
 
 impl Row {
     fn needs_verified_plan(&self) -> bool {
-        self.provider == "codex" && self.name.is_some()
+        // known_name only attributes GPT weeks to a named account.
+        self.name.is_some()
     }
 
     /// As in the history.
@@ -128,7 +129,8 @@ fn current_policy(result: &Value) -> bool {
 }
 
 fn usable_fit(fit: &StoredFit, row: &Row) -> bool {
-    current_policy(&fit.result) && (!row.needs_verified_plan() || fit.result["fitPlan"].as_str() == row.plan.as_deref())
+    current_policy(&fit.result) && fit.result["name"].as_str() == row.name.as_deref()
+        && (!row.needs_verified_plan() || fit.result["fitPlan"].as_str() == row.plan.as_deref())
 }
 
 /// The first period with enough steps, else the longest.
@@ -288,6 +290,7 @@ fn short(fit: &StoredFit) -> Value {
     let at = chrono::DateTime::from_timestamp_millis(fit.calculated_ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     json!({"account": fit.result["name"].as_str().unwrap_or(&fit.account), "steps": fit.steps, "days": fit.days, "calculatedAt": at,
         "rateReadingPolicy": fit.result["rateReadingPolicy"], "rateNote": fit.result["rateNote"],
+        "verifiedPlanRequired": fit.result["name"].is_string(),
         "outsideUse": fit.result["outsideUse"], "unpriced": fit.result["unpriced"], "models": fit.result["models"]})
 }
 
@@ -359,21 +362,60 @@ pub fn build_at(path: &Path, home: &Path, plans: &Value, prices: &Value, now_ms:
 pub fn with_unread(mut shown: Vec<Value>, before: &Value, plans: &Value) -> Vec<Value> {
     let read = |id: &str| {
         plans.as_array().into_iter().flatten().any(|plan| {
-            id.split(':').next() == plan["provider"].as_str() && plan["windows"].as_array().is_some_and(|w| !w.is_empty())
+            let measured = |row: &Value| row["windows"].as_array().is_some_and(|w| !w.is_empty());
+            id.split(':').next() == plan["provider"].as_str()
+                && (measured(plan) || plan["accounts"].as_array().into_iter().flatten().any(measured))
         })
     };
     let lost = before.as_array().into_iter().flatten().filter(|row| {
         current_policy(row) && row["accountId"].as_str().is_some_and(|id| !read(id))
             && shown.iter().all(|now| now["accountId"] != row["accountId"])
     });
-    let lost: Vec<_> = lost.cloned().collect();
+    let lost: Vec<_> = lost.cloned().map(|mut row| {
+        if row["verifiedPlanRequired"] == true {
+            without_verified_rate(&mut row);
+        }
+        row
+    }).collect();
     shown.extend(lost);
     shown
 }
 
-/// The newest calculations, without a new one: this answer never waits.
-pub fn stored(state_dir: &Path) -> Vec<Value> {
-    limit_history::latest_fits(&limit_history::path(state_dir)).unwrap_or_default().iter().filter(|fit| current_policy(&fit.result)).map(short).collect()
+/// A previous measurement is not evidence for an unread or changed tariff.
+fn without_verified_rate(row: &mut Value) {
+    row["models"] = json!([]);
+    row["steps"] = json!(0);
+    row["outsideUse"] = json!(0);
+    row["timeline"] = json!([]);
+    row["unpriced"] = json!([]);
+    row["rateNote"] = json!("Текущий тариф или аккаунт не подтверждён для этого расчёта: ставки и отношения не измерены.");
+}
+
+/// The same verification rule for the non-recalculating MCP result. Check
+/// the latest provider receipt, not only the version of the stored formula.
+fn usable_stored_fit(fit: &StoredFit, rows: &[Row]) -> bool {
+    let mut matching = rows.iter().filter(|row| row.account() == fit.account);
+    let first = matching.next();
+    let named = fit.result["name"].is_string() || first.is_some_and(Row::needs_verified_plan);
+    current_policy(&fit.result) && matching.next().is_none() && (!named
+        || first.is_some_and(|row| {
+            row.needs_verified_plan() && row.plan.is_some() && usable_fit(fit, row)
+        }))
+}
+
+/// The newest calculations, without a new one: this answer never waits for a fit.
+pub fn stored(state_dir: &Path, plans: &Value) -> Vec<Value> {
+    let path = limit_history::path(state_dir);
+    let rows = rows(plans, &limit_history::names_in(&path));
+    limit_history::latest_fits(&path).unwrap_or_default().iter()
+        .filter(|fit| current_policy(&fit.result))
+        .map(|fit| {
+            let mut row = short(fit);
+            if !usable_stored_fit(fit, &rows) {
+                without_verified_rate(&mut row);
+            }
+            row
+        }).collect()
 }
 
 #[cfg(test)]
