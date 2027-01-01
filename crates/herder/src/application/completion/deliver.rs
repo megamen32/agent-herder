@@ -54,12 +54,7 @@ pub fn deliver_due_if<S: OutboxStore>(
     mut send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
     mut note: impl FnMut(String),
 ) -> usize {
-    let timeout = std::env::var("HERDER_CALLBACK_FAILURE_MINUTES")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(5)
-        .saturating_mul(60_000);
+    let timeout = failure_timeout();
     let Ok(Ok(ready)) = store.look(|writer| super::routes::ready_records(writer.connection(), now())) else {
         return 0;
     };
@@ -156,6 +151,15 @@ pub fn deliver_due_if<S: OutboxStore>(
     sent
 }
 
+pub(super) fn failure_timeout() -> u64 {
+    std::env::var("HERDER_CALLBACK_FAILURE_MINUTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(5)
+        .saturating_mul(60_000)
+}
+
 /// The log line for a failed overdue-notice pass, if it is worth one. A busy write
 /// gate is not a failure: the pass simply runs again on the next tick.
 pub(super) fn overdue_notice_failure(
@@ -172,7 +176,7 @@ pub(super) fn overdue_notice_failure(
     }
 }
 
-fn notice_event_id(item: &OutboxItem) -> String {
+pub(super) fn notice_event_id(item: &OutboxItem) -> String {
     format!("delivery-failure:{}", item.request_key)
 }
 

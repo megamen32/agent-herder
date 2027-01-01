@@ -108,3 +108,5 @@ npx vitest run tests/chatgpt-adapter.test.ts
 ## Архив
 
 `session_archive` убирает чат из списка и на самом chatgpt.com (`PATCH backend-api/conversation/<id>`, `is_archived`), а не только в herder. Раннер запоминает просьбу файлом рядом с черновиками и выполняет по одной раз в 15 секунд в уже открытой вкладке; после 429 ждёт от 10 минут, с удвоением. Перед новым сообщением в архивный чат раннер сначала возвращает его. Чаты, которые открыл не herder, на сайте не меняются. Код: [site_archive.rs](../crates/herder/src/adapters/browser/sessions/site_archive.rs), проверка: `tests/native/chatgpt_archive_smoke.py`.
+
+Чаты расписаний herder убирает сам через несколько минут после ответа. Статус в списке для этого не нужен: чат без вкладки числится «unknown», а уже ответивший может годами числиться «running», поэтому для таких строк решает запись самого запуска ([archive_sweep.rs](../crates/herder/src/workflows/archive_sweep.rs)).
