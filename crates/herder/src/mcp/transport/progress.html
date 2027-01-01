@@ -4,7 +4,7 @@
 <style>
 :root{color-scheme:light dark;--limb:light-dark(#a9a196,#5e564e);--panel:light-dark(#fff,#24211e);--ink:light-dark(#171513,#f1ede7);--dim:light-dark(#625c54,#aca49a);--line:light-dark(#d3cec6,#3d3833);--hot:light-dark(#c8371e,#ff7358);--bad:var(--hot);--ok:light-dark(#1d7a49,#7fcf9f);--wait:light-dark(#8a5a00,#efbf6a)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
-*{box-sizing:border-box;min-width:0}
+*{box-sizing:border-box;min-width:0;overflow-wrap:anywhere}
 body{margin:0;background:transparent;color:var(--ink);font:16px/1.45 var(--font-sans,system-ui),sans-serif;overflow-x:clip}
 main{max-width:1180px;margin:auto;padding:14px 12px 18px}
 header{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:end;justify-content:space-between;margin-bottom:16px}
@@ -17,7 +17,7 @@ ul{list-style:none;margin:0;padding:0;background:var(--panel);border:1px solid v
 li{padding:13px 16px;border-top:1px solid var(--line)}li:first-child{border-top:0}
 .top{display:flex;flex-wrap:wrap;gap:2px 12px;justify-content:space-between}
 b{font-weight:700;overflow-wrap:anywhere}.what{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
-.what.two{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.item-detail{margin:4px 0 0}.item-detail summary{font:inherit;font-size:14px;min-height:0;padding:4px 0;color:var(--dim)}.item-detail p,.more .detail{white-space:pre-wrap}
 ol{display:grid;grid-template-columns:repeat(4,1fr);list-style:none;margin:12px 0 2px;padding:0;font-size:13px;color:var(--dim)}
 ol li{border:0;padding:12px 4px 0 0;position:relative}
 ol li::before{content:"";position:absolute;top:3px;left:0;right:0;height:4px;background:var(--line)}
@@ -51,8 +51,8 @@ button:disabled{cursor:default;opacity:.4}.picked,.picked:disabled{background:va
 .gauge{margin-top:8px;font-size:13px;color:var(--dim)}.gauge .what{font-size:13px}
 .bar{position:relative;height:6px;margin:9px 6px 5px 0;border-radius:3px;background:var(--line)}.bar i{position:absolute;inset:0 auto 0 0;border-radius:3px;background:var(--ok)}
 .bar::after{content:"";position:absolute;top:-3px;left:var(--at);width:12px;height:12px;margin-left:-4px;border-radius:50%;background:var(--ok);border:2px solid var(--panel)}
-.ends{display:flex;justify-content:space-between;gap:12px}.ends span:first-child{white-space:nowrap}.ends span:last-child{text-align:right}
-.dots,.legend{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.dots .mark{margin:0}.legend{gap:6px 16px;font-size:14px;color:var(--dim);margin:0 0 12px}.legend span{display:inline-flex;gap:6px;align-items:center}.legend .mark{margin:0}
+.ends{display:flex;justify-content:space-between;gap:12px}.ends>span{min-width:0}.ends span:last-child{text-align:right}
+.dots,.legend{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.dots .mark{margin:0}.legend{gap:6px 16px;font-size:14px;color:var(--dim);margin:0 0 12px}.legend span{display:inline-flex;gap:6px;align-items:center}.legend .mark{margin:0}.legend-count{border:0;background:transparent;color:inherit;font:inherit;display:inline-flex;gap:6px;align-items:center;padding:3px 4px;cursor:pointer;border-radius:5px}.legend-count:hover,.legend-count:focus-visible{background:var(--panel);color:var(--ink)}.legend-count[aria-pressed=false]{opacity:.56;text-decoration:line-through}.legend-count[aria-pressed=false] .mark{animation:none}
 .open>.gauge .two{display:block}.gauge b{color:var(--ink)}
 .more{margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
 .leaf{display:flex;gap:8px;align-items:flex-start;width:100%;min-height:28px;padding:3px 4px;border:0;background:none;text-align:left;font-size:14px;line-height:1.35}.leaf .warn{flex:none}
@@ -64,18 +64,19 @@ button:disabled{cursor:default;opacity:.4}.picked,.picked:disabled{background:va
 .twigs>li:first-child::before{top:var(--y)}.twigs .twigs>li:first-child::before{top:-6px}.twigs .twigs{margin-left:11px}
 .limbs>li:last-child::before,.twigs>li:last-child::before{bottom:auto;height:var(--y)}.twigs .twigs>li:only-child::before{height:calc(var(--y) + 6px)}
 @media (max-width:759px){
-.down .limbs{--x:0px;--y:32px;--w:16px;margin-left:14px}.down .limbs>li{padding:12px 0 0 18px}.down .limbs>li>.twigs{display:none;margin:0 0 0 14px;padding-top:8px}.down .limbs>li.open>.twigs{display:block}.down .limbs>li.open>.twigs>li:first-child::before{top:-8px}
+.down .limbs{--x:0px;--y:32px;--w:16px;margin-left:14px}.down .limbs>li{padding:12px 0 0 18px}.down .limbs>li>.twigs{display:none;margin:0 0 0 14px;padding-top:8px}.down .limbs>li:is(.open,.has-work)>.twigs{display:block}.down .limbs>li:is(.open,.has-work)>.twigs>li:first-child::before{top:-8px}
 .leaf{min-height:44px;padding-top:11px}.twigs{--y:21px}.all{min-height:44px}}
 @media (min-width:760px){
-.down{display:grid;grid-template-columns:minmax(210px,260px) 1fr;align-items:start}.down.bare{display:block}
-.down .limbs{--x:16px;--y:50%;--w:18px}.down .limbs>li{display:grid;grid-template-columns:minmax(230px,330px) 1fr;align-items:center;padding:7px 0 7px 34px}
-.down .goal{--stub:60px;margin-top:7px}.down .limbs>li:first-child::before{top:min(50%,67px)}.down .limbs>li:only-child::before{display:none}.down:has(.limbs>li:only-child){align-items:center}.down:has(.limbs>li:only-child)>.down .goal{--stub:50%}
-.down:not(.bare)>.goal::after,.down .limbs>li>.knot:not(:last-child)::after{content:"";position:absolute;left:100%;top:var(--stub,50%);width:18px;border-top:2px solid var(--limb)}
+.down{display:grid;grid-template-columns:minmax(210px,260px) minmax(0,1fr);align-items:start}.down.bare{display:block}
+.down .limbs{--x:16px;--y:50%;--w:18px}.down .limbs>li{display:grid;grid-template-columns:minmax(230px,330px) minmax(0,1fr);align-items:center;padding:7px 0 7px 34px}
+.down .goal{margin-top:7px}.down .limbs{position:relative}.down .limbs>li:first-child::before{top:min(50%,67px)}.down .limbs>li:only-child::before{display:none}.down:has(.limbs>li:only-child){align-items:center}
+.down .limbs::before,.down .limbs>li>.twigs::before{content:"";position:absolute;top:67px;left:0;width:18px;border-top:2px solid var(--limb)}
+.down .limbs:has(>li:only-child)::before{top:50%}.down .limbs>li>.twigs::before{top:50%;left:-16px;width:16px}
 .down .limbs>li>.twigs{margin-left:16px}.down .dots .rest,.down .dots:not(:has(.did)){display:none}}
-/* В ряд: цель сверху, направления столбцами; не поместились — ряд листается вбок. */
-.row{overflow-x:auto;padding:0 2px 10px}.row .goal{position:sticky;left:0;right:0;width:min(420px,100%);margin:0 auto}
-.row .limbs{display:flex;width:max-content;min-width:100%;padding:0;margin-top:22px}
-.row .limbs>li{flex:1 0 198px;width:198px;padding:22px 5px 0}
+/* В ряд: цель сверху, направления столбцами; не поместились — переносятся. */
+.row{overflow-x:visible;padding:0 2px 10px}.row .goal{position:sticky;left:0;right:0;width:min(420px,100%);margin:0 auto}
+.row .limbs{display:flex;flex-wrap:wrap;width:100%;min-width:0;padding:0;margin-top:22px}
+.row .limbs>li{flex:1 1 198px;min-width:0;width:auto;padding:22px 5px 0}
 .row .limbs>li::before{left:0;right:0;top:0;bottom:auto;height:0;border-left:0;border-top:2px solid var(--limb)}
 .row .limbs>li:first-child::before{left:50%}.row .limbs>li:last-child::before{right:50%}
 .row .limbs>li::after,.row:not(.bare)>.goal::after{content:"";position:absolute;left:50%;top:0;width:0;height:22px;border-top:0;border-left:2px solid var(--limb)}.row:not(.bare)>.goal::after{top:100%;height:24px}
@@ -93,6 +94,7 @@ main.wide{max-width:none}.plan>.top{align-items:center;margin:24px 0 8px}.plan h
 <select id="project" aria-label="Проект"><option value="">Все проекты</option></select></header>
 <p id="problem" class="warn" role="status"></p>
 <div class="views modes" id="modes" role="group" aria-label="Что показать"><button type="button" data-mode="">Дела</button><button type="button" data-mode="waits">Кто кого ждёт</button></div>
+<div id="filters" class="legend" role="group" aria-label="Показывать состояния"></div>
 <div id="board"></div>
 <section id="done"><button id="showDone" type="button">Показать готовое за сегодня</button><p class="dim" id="doneSaid" role="status"></p><div id="doneList"></div></section>
 </main>
@@ -130,7 +132,16 @@ function plural(n, one, few, many) {
 }
 /* Рядом с вопросом владельцу стоит только русское пояснение: описания для исполнителей английские. */
 const about = r => [r.topic, /[а-яё]/i.test(r.what || "") ? r.what : /[а-яё]/i.test(r.title || "") ? "" : r.id, "ждёт " + r.age].filter(Boolean).join(" · ");
-const itemLabel = t => t.title ? { title: t.title, what: "" } : { what: firstLine(t.text) };
+const hasHolder = t => !!(t.assignee || t.session_id);
+const isLimb = t => !!(t.level || t.need || ["branch", "decide"].includes(t.standing));
+function itemLabel(t) {
+  const full = String(t.text || "").trim();
+  const line = String(t.title || "").trim() || (full.replace(/^\s*(Goal|Цель):\s*/i, "").split("\n").find(x => x.trim()) || "").trim();
+  const split = /^(.*[а-яё].*?[.!?])\s+(?=[A-Z][a-z]+\b)/i.exec(line);
+  const title = split?.[1] || line;
+  const detail = [split && t.title ? line : "", full && full.replace(/^(Goal|Цель):\s*/i, "") !== title ? full : ""].filter(Boolean).join("\n");
+  return { ...(t.title ? { title, what: "" } : { what: title }), detail };
+}
 const blockedText = t => ({
   follower: "Разбирает агент, который следит за делом. С вас ничего не нужно.",
   planner: "Разбирает планировщик направления. С вас ничего не нужно.",
@@ -152,11 +163,12 @@ function view(tasks, waiting, running, failed, now, project) {
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
   const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id)), byKey = keyed(all);
   const serves = t => { const up = arr(t.path).at(-1); return up ? titleOf(byKey.get(keyOf(t.topic, up))) || up : ""; };
-  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
+  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), kind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
   const out = { asks: [], answered: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
-    const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
-    const dealt = held || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
+    const active = statusOf(t) === "в работе";
+    const held = active && String(t.assignee || "").startsWith(HANDS);
+    const dealt = active || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
     if (!out.topics.includes(t.topic)) out.topics.push(t.topic);
     if (project && t.topic !== project) continue;
     if (t.standing === "closed") continue;
@@ -168,16 +180,18 @@ function view(tasks, waiting, running, failed, now, project) {
       continue;
     }
     /* Ветки плана показаны в «Плане»; вопрос ветки остаётся в «Ждёт вашего решения», работа планировщика — в «Сейчас в работе». */
-    if ((t.level || t.need || ["branch", "decide"].includes(t.standing)) && !t.question?.text && !(held && asks.has(t.topic + "/" + t.id))) continue;
-    if (!dealt && t.state !== "blocked") {
+    if (isLimb(t) && !t.question?.text && !active) continue;
+    if (t.state === "active" && !hasHolder(t) && !t.needsOwner) {
+      out.rest.push({ ...row(t), why: "исполнителя нет" });
+    } else if (!dealt && t.state !== "blocked") {
       const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
       if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
-    } else if (held && !t.needsOwner) {
-      const ask = asks.get(t.topic + "/" + t.id);
+    } else if (active && !t.needsOwner) {
+      const ask = held && asks.get(t.topic + "/" + t.id);
       const fresh = now - Date.parse(t.at) < 5 * 60000;
-      const [step, said, warn] = ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
+      const [step, said, warn] = !held ? [null, "", false] : ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
         : following ? [2, "", false] : fresh ? [0, "", false] : [2, "запуск не найден, похоже, оборвался", true];
-      out.work.push({ ...row(t), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
+      out.work.push({ ...row(t), who: [held ? "herder" : t.assignee, t.session_id].filter(Boolean).join(" · "), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
     } else if (t.needsOwner && t.question?.text) out.asks.push({ ...row(t), question: t.question.text, options: arr(t.question.options) });
     else if (t.needsOwner) out.stuck.push({ ...row(t), why: "разбирает координатор проекта" });
     else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
@@ -195,22 +209,23 @@ function view(tasks, waiting, running, failed, now, project) {
 /* План: цель, направления под ней, дела и их части на любой глубине. */
 const keyOf = (topic, id) => topic + "/" + String(id || "").trim().toLowerCase();
 const keyed = tasks => new Map(arr(tasks).map(t => [keyOf(t.topic, t.id), t]));
-const titleOf = t => t ? String(t.title || "").trim() || firstLine(t.text) : "";
+const titleOf = t => { const label = t && itemLabel(t); return label?.title || label?.what || ""; };
 const dateOf = due => { const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(due || "")); return m ? m[3] + "." + m[2] + "." + m[1] : ""; };
 const NEED = { owner: "ждёт вас", decide: "решается следующий шаг", moving: "движется", closed: "цель достигнута" };
 const later = t => dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено";
 function statusOf(t) {
   if (t.blockedHandler) return t.blockedHandler.kind === "owner" ? "ждёт вас" : "застряло";
+  if (t.needsOwner || t.need === "owner") return "ждёт вас";
+  if (t.state === "blocked") return "застряло";
+  if (t.state === "active") return hasHolder(t) ? "в работе" : "в очереди";
   if (t.need === "later") return later(t);
   if (t.need) return t.state === "cancelled" ? "остановлено" : NEED[t.need] || NEED.moving;
-  if (t.needsOwner) return "ждёт вас";
-  if (t.state === "blocked") return "застряло";
   if (t.state === "done") return "готово";
   if (t.standing === "later") return later(t);
-  return t.state === "active" ? "в работе" : "в очереди";
+  return "в очереди";
 }
-/* Сначала ждёт владельца, потом застрявшее, потом то, что движется, потом отложенное. */
-const RANK = { "ждёт вас": 0, "решается следующий шаг": 1, "застряло": 1, "движется": 2, "в работе": 2, "в очереди": 2 };
+/* Сначала реальная работа, затем дела, которым нужно внимание. */
+const RANK = { "ждёт вас": 0, "решается следующий шаг": 1, "застряло": 1, "движется": 2, "в работе": -1, "в очереди": 4 };
 const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") ? 3 : 4;
 function measureText(m) {
   if (!m || !["what", "start", "now", "target"].some(k => m[k])) return "";
@@ -235,13 +250,13 @@ function gauge(m) {
   const [a, b, c] = [m.start, m.now, m.target].map(numberOf);
   const same = a && b && c && a.share === c.share && b.share === c.share && a.value !== c.value;
   const at = same ? Math.min(1, Math.max(0, (b.value - a.value) / (c.value - a.value))) : null;
-  return { what: String(m.what || "").trim(), start: brief(m.start), now: brief(m.now), target: brief(m.target), at };
+  return { what: String(m.what || "").trim(), start: brief(m.start), now: String(m.now || "").trim(), target: brief(m.target), at };
 }
 const KIND = { "ждёт вас": "ask", "застряло": "stuck", "решается следующий шаг": "think", "движется": "active", "в работе": "active", "готово": "done", "цель достигнута": "done" };
 const kindOf = status => KIND[status] || (status.startsWith("отложено") || status === "остановлено" ? "later" : "open");
 const WORDS = { ask: "ждёт вас", stuck: "застряло", active: "в работе", open: "в очереди", later: "отложено", done: "готово" };
 /* Дела под веткой на любой глубине; сами направления не дела. */
-const itemsOf = n => n.kids.flatMap(k => [...(k.limb ? [] : [k]), ...itemsOf(k)]);
+const itemsOf = n => n.kids.flatMap(k => [...(k.limb || k.context ? [] : [k]), ...itemsOf(k)]);
 const doneOf = n => n.done + n.kids.reduce((sum, k) => sum + doneOf(k), 0);
 /* Точка на каждое дело: сперва готовые, потом живые в порядке важности. */
 function dotsOf(n) {
@@ -249,9 +264,33 @@ function dotsOf(n) {
   return { did, rest: Object.keys(WORDS).filter(k => k !== "done").flatMap(k => kinds.filter(x => x === k)) };
 }
 const viewOf = (chosen, width) => ["row", "down"].includes(chosen) ? chosen : width < 760 ? "down" : "row";
-function legendOf(n) {
-  const { did, rest } = dotsOf(n);
-  return Object.entries(WORDS).map(([kind, word]) => ({ kind, word, count: kind === "done" ? did : rest.filter(k => k === kind).length })).filter(x => x.count);
+const stateKind = kind => kind === "think" ? "open" : kind;
+function readHidden(text) {
+  try { return new Set(arr(JSON.parse(text)).filter(k => Object.hasOwn(WORDS, k))); } catch { return new Set(); }
+}
+function filterPlan(roots, hidden) {
+  const filter = n => {
+    const kids = n.kids.map(filter).filter(Boolean).sort((a, b) => a.rank - b.rank);
+    const done = hidden.has("done") ? 0 : n.done;
+    const context = hidden.has(stateKind(n.kind));
+    if (!kids.length && !done && (context || (n.status === "движется" && (n.kids.length || n.done)))) return null;
+    return { ...n, kids, done, context, counts: hidden.size ? "" : n.counts, rank: Math.min(context ? Infinity : rankOf(n.status), ...kids.map(k => k.rank)) };
+  };
+  return arr(roots).map(filter).filter(Boolean).sort((a, b) => a.rank - b.rank);
+}
+function filterRows(v, hidden) {
+  const shown = r => !hidden.has(r.kind);
+  return { ...v, asks: v.asks.filter(shown), answered: v.answered.filter(shown), work: v.work.filter(shown),
+    stuck: v.stuck.filter(shown), queue: v.queue.filter(shown), rest: v.rest.filter(shown) };
+}
+function legendCounts(tasks, project, rows, roots) {
+  const counts = { ask: 0, stuck: 0, active: rows.work.length, open: 0, later: 0, done: arr(roots).reduce((n, r) => n + doneOf(r), 0) };
+  for (const t of arr(tasks)) {
+    if ((project && t.topic !== project) || t.standing === "closed") continue;
+    const status = statusOf(t), kind = stateKind(kindOf(status));
+    if (kind !== "active" && (!isLimb(t) || ["ask", "stuck", "later"].includes(kind))) counts[kind]++;
+  }
+  return counts;
 }
 function countsText(c) {
   if (!c) return "";
@@ -278,8 +317,8 @@ function plan(tasks, project) {
   const node = t => {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
-    return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: rankOf(status), branch: !!(t.level || t.need || kids.length),
-      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
+    return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: Math.min(rankOf(status), ...kids.map(k => k.rank)), branch: !!(t.level || t.need || kids.length),
+      limb: isLimb(t), detail: itemLabel(t).detail, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
@@ -295,7 +334,8 @@ function settle(v, picks) {
 function headline(v) {
   const parts = v.asks.length ? [plural(v.asks.length, "решение", "решения", "решений") + " за вами"] : [];
   parts.push(plural(v.work.length, "дело", "дела", "дел") + " в работе");
-  if (v.queue.length) parts.push(v.queue.length + " в очереди");
+  const queued = v.queue.filter(r => r.kind === "open").length;
+  if (queued) parts.push(queued + " в очереди");
   if (v.stuck.length) parts.push(plural(v.stuck.length, "застряло", "застряли", "застряли"));
   return parts.join(", ");
 }
@@ -322,7 +362,7 @@ function dataOf(result) {
   try { return JSON.parse(text); } catch { return { message: text }; }
 }
 /* Список дел читается за секунду, запуски десятки секунд: показываем после каждого шага. */
-async function pass(list, runs, show) { await list(); show(); await runs(); show(); }
+async function pass(list, runs, show, paired = false) { await list(); if (!paired) show(); await runs(); show(); }
 /* pure:end */
 </script>
 <script>
@@ -353,7 +393,7 @@ const paint = context => {
   }
 };
 const HEARD = {
-  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); waits = p.arguments?.view === "waits"; if (!waits) chosenView = String(p.arguments?.view || chosenView); draw(); if (waits) refresh(); },
+  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); waits = p.arguments?.view === "waits"; if (typeof p.arguments?.hidden === "string") hidden = readHidden(p.arguments.hidden); if (!waits) chosenView = String(p.arguments?.view || chosenView); draw(); if (waits) refresh(); },
   "ui/notifications/host-context-changed": paint,
 };
 window.addEventListener("message", event => {
@@ -378,9 +418,9 @@ const call = async (name, args) => { const r = await ask("tools/call", { name, a
 
 const line = (r, right) => {
   const li = el("li"), top = el("div", "top");
-  top.append(el("b", "", r.title || (r.plain ? r.what || "Дело без названия" : r.id || r.name)), el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
+  top.append(el("b", "", r.title || r.what || r.id || r.name || "Дело без названия"), el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
   li.append(top);
-  if (r.what && !r.plain) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
+  if (r.detail && !r.plain) { const d = el("details", "item-detail"); d.append(el("summary", "", "Подробнее"), el("p", "what", r.detail)); li.append(d); }
   if (r.serves && !r.plain) li.append(el("p", "dim", "Для: " + r.serves));
   return li;
 };
@@ -477,7 +517,7 @@ const sayTo = n => {
 const mark = (kind, more = "") => { const m = el("span", "mark k-" + kind + more); m.setAttribute("aria-hidden", "true"); return m; };
 const gaugeOf = g => {
   const box = el("div", "gauge"), ends = el("div", "ends"), now = el("span");
-  if (g.what) { const w = el("div", "what two", g.what); w.title = g.what; box.append(w); }
+  if (g.what) { const w = el("div", "what", g.what); w.title = g.what; box.append(w); }
   if (g.at !== null) { const bar = el("div", "bar"), done = el("i"); bar.style.setProperty("--at", g.at * 100 + "%"); done.style.width = g.at * 100 + "%"; bar.append(done); box.append(bar); }
   now.append("сейчас ", el("b", "", g.now || g.start || "не считали"));
   /* Полоска идёт от начала к цели, поэтому начало подписано. */
@@ -493,8 +533,10 @@ const toggles = (button, key, apply) => {
 };
 /* Узел цели или направления: картинка сразу, слова по нажатию. */
 const knot = (n, cls, onOpen = () => {}) => {
-  const box = el("div", "knot k-" + n.kind + cls), face = el("button", "face"), more = el("div", "more"), { did, rest } = dotsOf(n);
-  face.append(mark(n.kind), el("b", "", n.title), el("span", "sr", n.status));
+  const box = el("div", "knot" + (n.context ? "" : " k-" + n.kind) + cls), face = el("button", "face"), more = el("div", "more"), { did, rest } = dotsOf(n);
+  if (!n.context) face.append(mark(n.kind));
+  face.append(el("b", "", n.title || n.id));
+  if (!n.context) face.append(el("span", "sr", n.status));
   box.append(face);
   if (n.gauge) box.append(gaugeOf(n.gauge));
   if (cls !== " goal" && did + rest.length) {
@@ -503,7 +545,8 @@ const knot = (n, cls, onOpen = () => {}) => {
     if (did > 24) dots.append(el("span", "dim did", "+" + (did - 24)));
     rest.forEach(kind => dots.append(mark(kind, " rest"))); box.append(dots);
   }
-  [n.status[0].toUpperCase() + n.status.slice(1) + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => more.append(el("p", "what", text)));
+  [!n.context && n.status + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note, n.detail].filter(Boolean)
+    .forEach(text => more.append(el("p", "what detail", text)));
   more.append(sayTo(n)); box.append(more);
   toggles(face, n.key, open => { more.hidden = !open; box.classList.toggle("open", open); onOpen(open); });
   return box;
@@ -512,11 +555,14 @@ const SHOWN = 6;
 const twigs = (key, kids) => {
   const ul = el("ul", "twigs"), rest = [];
   kids.forEach((k, i) => {
-    const li = el("li"), face = el("button", "leaf"), note = el("p", "what", k.status + (k.note ? ". " + k.note : ""));
-    face.append(mark(k.kind), el("span", "", k.title), el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
+    const li = el("li"), face = el("button", "leaf"), note = el("div", "more");
+    if (!k.context) face.append(mark(k.kind));
+    face.append(el("span", "", k.title || k.id));
+    if (!k.context) face.append(el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
+    [!k.context && k.status, k.measure, k.note, k.detail].filter(Boolean).forEach(text => note.append(el("p", "what detail", text)));
     toggles(face, k.key, open => { note.hidden = !open; });
     li.append(face, note); if (k.kids.length) li.append(twigs(k.key, k.kids));
-    if (i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
+    if (k.rank >= 0 && i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
     ul.append(li);
   });
   if (rest.length) {
@@ -528,7 +574,7 @@ const twigs = (key, kids) => {
 };
 const treeOf = root => {
   const tree = el("div", "tree " + planView() + (root.kids.length ? "" : " bare")), limbs = el("ul", "limbs");
-  root.kids.forEach(k => { const li = el("li"); li.append(knot(k, "", open => li.classList.toggle("open", open))); if (k.kids.length) li.append(twigs(k.key, k.kids)); limbs.append(li); });
+  root.kids.forEach(k => { const li = el("li", k.rank < 0 ? "has-work" : ""); li.append(knot(k, "", open => li.classList.toggle("open", open))); if (k.kids.length) li.append(twigs(k.key, k.kids)); limbs.append(li); });
   tree.append(knot(root, " goal")); if (root.kids.length) tree.append(limbs);
   return tree;
 };
@@ -546,11 +592,30 @@ const viewsOf = () => {
 };
 const tellHome = () => { if (home) notify("herder/plan", { topic: project, view: chosenView, waits }); };
 window.matchMedia("(min-width:760px)").addEventListener("change", () => draw());
+let hidden = new Set();
+try { hidden = readHidden(localStorage.getItem("progress-hidden-states")); } catch { /* рамка без хранилища */ }
+const filtersOf = counts => {
+  const bar = $("filters"), focused = document.activeElement?.dataset.state;
+  bar.replaceChildren(...["active", "open", "later", "done", "stuck", "ask"].map(kind => {
+    const b = el("button", "legend-count"); b.type = "button"; b.dataset.state = kind;
+    b.setAttribute("aria-pressed", String(!hidden.has(kind)));
+    b.append(mark(kind), WORDS[kind] + " " + counts[kind]);
+    return b;
+  }));
+  if (Object.hasOwn(WORDS, focused)) bar.querySelector('[data-state="' + focused + '"]')?.focus({ preventScroll: true });
+};
+$("filters").addEventListener("click", e => {
+  const kind = e.target.closest("button")?.dataset.state;
+  if (!kind) return;
+  if (!hidden.delete(kind)) hidden.add(kind);
+  if (home) notify("herder/progress-filters", { hidden: [...hidden] });
+  try { localStorage.setItem("progress-hidden-states", JSON.stringify([...hidden])); } catch { /* выбор действует до перезагрузки */ }
+  draw();
+});
 const planned = (box, nodes) => arr(nodes).forEach((n, i) => {
-  const part = el("section", "plan"), legend = el("div", "legend"), top = el("div", "top");
-  legendOf(n).forEach(x => { const s = el("span"); s.append(mark(x.kind), x.word + " " + x.count); legend.append(s); });
+  const part = el("section", "plan"), top = el("div", "top");
   top.append(el("h2", "", project ? "План" : "План: " + n.topic)); if (!i) top.append(viewsOf());
-  part.append(top, legend, treeOf(n)); box.append(part);
+  part.append(top, treeOf(n)); box.append(part);
 });
 const opened = new Set();
 const folded = (box, title, rows, draw) => {
@@ -563,9 +628,11 @@ const folded = (box, title, rows, draw) => {
 function draw() {
   /* Пока владелец пишет ответ, доска стоит: иначе поле потеряет курсор. */
   if (!got.tasks || ($("board").contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
-  const v = settle(view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project), picks);
+  const seen = settle(view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project), picks);
+  const roots = plan(got.tasks, project), v = filterRows(seen, hidden);
+  filtersOf(legendCounts(got.tasks, project, seen, roots));
   document.querySelectorAll("#modes button").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.mode === "waits") === waits)));
-  $("done").hidden = waits;
+  $("done").hidden = waits || hidden.has("done");
   $("head").textContent = headline(v);
   const pick = $("project"), names = [...new Set([...v.topics, ...(project ? [project] : [])])].sort();
   if (pick.dataset.names !== names.join()) {
@@ -578,10 +645,10 @@ function draw() {
   const noRuns = !got.waiting;
   section(box, "Ждёт вашего решения", v.asks, decide);
   section(box, "Вы ответили", v.answered, told);
-  planned(box, plan(got.tasks, project));
+  planned(box, filterPlan(roots, hidden));
   section(box, "Сейчас в работе", v.work, r => {
-    const li = line(r, [r.topic, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
-    if (!noRuns) {
+    const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
+    if (!noRuns && r.step !== null) {
       li.append(track(r));
       if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));
       if (r.pr) li.append(link(r.pr));
@@ -590,7 +657,8 @@ function draw() {
   }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
   section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
   const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
-  folded(box, "В очереди", v.queue, waiting);
+  folded(box, "В очереди", v.queue.filter(r => r.kind === "open"), waiting);
+  folded(box, "Отложено", v.queue.filter(r => r.kind === "later"), waiting);
   folded(box, "Агенты ведут сами", v.rest, waiting);
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
   section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
@@ -607,24 +675,43 @@ function fresh() {
 /* «Кто кого ждёт» рисует waits.html; места карточек считаются, когда они уже на странице. */
 function drawMap(box, v) {
   const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
-  const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now()), project);
+  const map = filteredWaitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks, got.questions, got.resources, got.externalWaits), project, hidden);
   $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
+  if (got.callbacksComplete !== true) $("head").textContent += " · callback: неполные данные";
+  if (got.resourcesComplete !== true) $("head").textContent += " · ресурсы: неполные данные";
+  if (got.questionsComplete !== true) $("head").textContent += " · вопросы: неполные данные";
   const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
-  const slid = [...$("board").querySelectorAll(".map")].map(x => x.scrollLeft);
+  const board = $("board"), active = document.activeElement;
+  const focusKey = board.contains(active) ? active.dataset.waitFocus : null;
+  const slid = [...board.querySelectorAll(".map")].map(x => x.scrollLeft);
+  const chainsScrolled = board.querySelector(".wait-chains")?.scrollTop || 0;
   document.querySelector("main").classList.add("wide");
-  $("board").replaceChildren(box); place();
-  $("board").querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
+  board.replaceChildren(box); place();
+  board.querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
+  const chainList = board.querySelector(".wait-chains");
+  if (chainList) chainList.scrollTop = chainsScrolled;
+  if (focusKey) [...board.querySelectorAll("[data-wait-focus]")]
+    .find(x => x.dataset.waitFocus === focusKey)?.focus({preventScroll:true});
   fresh();
 }
 function mode(on) { waits = on; tellHome(); draw(); if (on) refresh(); }
 $("modes").addEventListener("click", e => { const b = e.target.closest("button"); if (b) mode(b.dataset.mode === "waits"); });
-async function read(name, tool, input, take) {
+async function read(name, tool, input, take, waitSnapshot = got) {
   try {
     const { failed, data } = await call(tool, input);
     if (failed) throw new Error(data?.message || data?.code || "отказ");
     got[name] = arr(data?.[take]); delete bad[name];
-    if (tool === "goal_list") everywhere = arr(data.topics);
-  } catch (e) { bad[name] = e.message; }
+    if (tool === "goal_list") {
+      everywhere = arr(data.topics);
+      waitSnapshot.questions = arr(data.waitQuestions);
+      waitSnapshot.questionsComplete = data.waitQuestionsComplete === true;
+      waitSnapshot.resources = arr(data.waitResources);
+      waitSnapshot.resourcesComplete = data.waitResourcesComplete === true;
+    }
+  } catch (e) {
+    bad[name] = e.message;
+    if (tool === "goal_list") { waitSnapshot.questions = []; waitSnapshot.questionsComplete = false; waitSnapshot.resources = []; waitSnapshot.resourcesComplete = false; }
+  }
 }
 async function findHosts() {
   try {
@@ -648,8 +735,10 @@ let busy = false, again;
 async function refresh() {
   if (busy || document.hidden) return;
   busy = true;
+  const paired = waits, waitSnapshot = {};
   const list = async () => {
-    await read("tasks", "goal_list", { brief: false }, "tasks");
+    await read("tasks", "goal_list", paired ? { brief: false, waitQuestions:true, waitResources:true } : { brief: false }, "tasks", waitSnapshot);
+    if (paired && bad.tasks) await read("tasks", "goal_list", { brief: false }, "tasks", waitSnapshot);
     if (!bad.tasks) stamp = Date.now();
     else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
   };
@@ -657,7 +746,11 @@ async function refresh() {
     delete bad.runs;
     if (!hosts) await findHosts();
     await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
-    if (waits) await runs("merges", 1, { name: "merge-green", state: "completed" });
+    if (paired) {
+      await runs("merges", 1, { name: "merge-green", state: "completed" });
+      await readCallbacks(waitSnapshot, call);
+      Object.assign(got, waitSnapshot);
+    }
   };
   const show = () => {
     const why = Object.values(bad)[0] || "";
@@ -665,7 +758,7 @@ async function refresh() {
     $("problem").title = why;
     draw();
   };
-  try { await pass(list, slow, show); } finally { busy = false; }
+  try { await pass(list, slow, show, paired); } finally { busy = false; }
   /* Отказ пастуха длится секунды: спрашиваем снова раньше, чем через минуту. */
   if (Object.values(bad)[0]) { clearTimeout(again); again = setTimeout(refresh, 15000); }
 }
