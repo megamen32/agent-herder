@@ -1,5 +1,5 @@
 //! Rebuild ownership from durable dispatches. Only a changed, quiet session needs a history check.
-use super::archive_policy::{ItemState, at_rest, chat_state, held_stays, item, listed_is_stale, owner_wrote, should_archive, wait_minutes};
+use super::archive_policy::{ItemState, at_rest, chat_state, finished, held_stays, item, listed_is_stale, owner_wrote, should_archive, wait_minutes};
 use super::*;
 use workflows_core::journal::JournalValue;
 use crate::application::coordination::{channel::GoalState, channel_store::ChannelStore, worker_models};
@@ -252,8 +252,7 @@ impl Cache {
                     let legacy = child.item.is_none() && child.dispatch.get("hand_out_item").is_none();
                     let one_answer = !legacy && child.item.is_none();
                     let held = row["human_stop"]["held"] == true;
-                    // A spent chat that its run stopped is over like an answered one.
-                    let finished = child.answered || (held && one_answer && child.over);
+                    let finished = finished(child.answered, held, child.over, one_answer);
                     let by_record = !legacy && listed_is_stale(&row["status"], finished);
                     let wait = wait_minutes(ItemState::NotHandedOut, minutes);
                     let Some(moved) = (if by_record {

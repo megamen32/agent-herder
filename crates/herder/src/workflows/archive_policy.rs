@@ -52,6 +52,12 @@ pub fn held_stays(held: bool, over: bool, one_answer: bool) -> bool {
     held && !(over && one_answer)
 }
 
+/// Nothing more is coming from this chat: its ask got the answer, or it is a spent one-answer chat
+/// that its run stopped.
+pub fn finished(answered: bool, held: bool, over: bool, one_answer: bool) -> bool {
+    answered || (held && over && one_answer)
+}
+
 /// Archive only a quiet, idle workflow-owned session after its configured grace period.
 pub fn should_archive(
     state: ItemState,
@@ -81,6 +87,19 @@ mod tests {
             (false, true, true, false),
         ] {
             assert_eq!(held_stays(held, over, one_answer), stays, "{held} {over} {one_answer}");
+        }
+    }
+
+    #[test]
+    fn a_chat_is_finished_when_answered_or_stopped_and_spent() {
+        for (answered, held, over, one_answer, expected) in [
+            (true, false, false, false, true),
+            (false, true, true, true, true),
+            (false, false, true, true, false),
+            (false, true, false, true, false),
+            (false, true, true, false, false),
+        ] {
+            assert_eq!(finished(answered, held, over, one_answer), expected, "{answered} {held} {over} {one_answer}");
         }
     }
 
