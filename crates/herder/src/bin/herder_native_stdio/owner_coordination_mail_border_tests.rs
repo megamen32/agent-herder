@@ -86,6 +86,38 @@ fn item_of(store: &ChannelStore, id: &str) -> Task {
     fold(&std::fs::read_to_string(store.topic_path("films").unwrap()).unwrap()).tasks[id].clone()
 }
 
+/// A reply without explicit addresses has exactly one recipient: the
+/// author of the parent letter, not every member of the topic.
+#[test]
+fn an_implicit_reply_screens_only_the_exact_visible_parent_author() {
+    let mail = mail(settings());
+    let parent = direct(&mail.store, "mailbox_post", json!({
+        "topic":"films", "me":"astra-pro100", "text":"is the review ready?"
+    }));
+    let seq = parent["post"]["seq"].as_u64().unwrap();
+    let answer = |seq| json!({
+        "topic":"films", "me":"worker", "cwd":"/srv/films/src",
+        "text":"review ready", "replyTo":seq
+    });
+    let sent = call(&mail.store, "mailbox_post", answer(seq));
+    assert_eq!(sent["post"]["to"], json!(["astra-pro100"]), "{sent}");
+    assert_eq!(posts(&mail.store, "worker"), ["review ready"]);
+    let seen = |me| call(&mail.store, "mailbox_read", json!({"topic":"films","me":me,"all":true}));
+    assert!(seen("astra-pro100")["posts"].as_array().unwrap().iter().any(|post| post["text"] == "review ready"));
+    assert!(!seen("sonnet-own")["posts"].as_array().unwrap().iter().any(|post| post["text"] == "review ready"));
+
+    let banned = direct(&mail.store, "mailbox_post", json!({
+        "topic":"films", "me":"sonnet-own", "text":"please review"
+    }));
+    let held = call(&mail.store, "mailbox_post", answer(banned["post"]["seq"].as_u64().unwrap()));
+    assert_eq!(held["code"], "owner_consent_needed", "{held}");
+    assert_eq!(held["refused"].as_array().unwrap().len(), 1, "{held}");
+    assert_eq!(held["refused"][0]["to"], "sonnet-own", "{held}");
+    let missing = call(&mail.store, "mailbox_post", answer(u64::MAX));
+    assert_eq!(missing["code"], "reply_to_unknown", "{missing}");
+    assert_eq!(posts(&mail.store, "worker"), ["review ready"]);
+}
+
 #[test]
 fn a_letter_to_a_forbidden_account_is_not_sent_and_asks_for_the_owner() {
     let mail = mail(settings());
@@ -375,9 +407,11 @@ fn mail_uses_the_project_the_sender_is_working_in_not_all_their_projects() {
     }));
     direct(&mail.store, "mailbox_join", json!({"topic": "films", "me": "coordinator"}));
     let filed = direct(&mail.store, "goal_set", json!({
-        "topic": "films", "me": "coordinator", "state": "open", "text": "cut the trailer", "check": "it is cut"
+        "topic": "films", "me": "coordinator", "state": "open", "text": "cut the trailer", "check": "it is cut",
+        "assignee": "astra-pro100"
     }));
     assert!(filed["task"]["id"].is_string(), "{filed}");
+    assert_eq!(filed["task"]["assignee"], "astra-pro100", "{filed}");
     for topic in ["free", "general"] {
         direct(&mail.store, "mailbox_join", json!({"topic": topic, "me": "sonnet-own"}));
     }
