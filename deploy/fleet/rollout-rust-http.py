@@ -688,17 +688,21 @@ def sync_build_lease(root: Path, sha: str) -> str | None:
     installed = Path.home() / ".local/share/agent-herder/build-lease/active/install.sh"
     try:
         # Rollback and direct invocations can use scripts from a different checkout.
-        policy = subprocess.check_output([*git, "ls-tree", sha, "--", f"{keeper}/machines.json"], timeout=5)
-        if not policy:
+        helpers = ("build_lease_cargo.py", "build_lease_remote.py")
+        files = subprocess.check_output(
+            [*git, "ls-tree", "--name-only", sha, "--", f"{keeper}/machines.json",
+             *(f"{keeper}/{helper}" for helper in helpers)],
+            timeout=5, text=True,
+        ).splitlines()
+        if f"{keeper}/machines.json" not in files:
             if installed.is_file():
                 subprocess.run(["bash", str(installed), "remove"], timeout=15, check=True, stdout=sys.stderr)
             return None
+        names = ["install.sh", "build_lease.py", "build_lease_disk.py", "machines.json"]
+        # Older rollback targets may not ship these helpers.
+        names.extend(helper for helper in helpers if f"{keeper}/{helper}" in files)
         with tempfile.TemporaryDirectory(prefix="herder-build-lease-") as folder:
-            modules = ["install.sh", "build_lease.py", "build_lease_disk.py", "machines.json"]
-            # Earlier releases remain valid rollback targets without the overflow module.
-            if subprocess.check_output([*git, "ls-tree", sha, "--", f"{keeper}/build_lease_remote.py"], timeout=5):
-                modules.append("build_lease_remote.py")
-            for name in modules:
+            for name in names:
                 blob = subprocess.check_output([*git, "show", f"{sha}:{keeper}/{name}"], timeout=5)
                 (Path(folder) / name).write_bytes(blob)
             subprocess.run(["bash", str(Path(folder) / "install.sh"), "deploy", sha],
