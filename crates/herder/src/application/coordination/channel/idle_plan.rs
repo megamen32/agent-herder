@@ -25,6 +25,7 @@ pub(super) fn candidates<'a>(channel: &'a Channel, direction: &Task, now_ms: i64
         || direction.lead.is_some()
         || direction.assignee.is_some()
         || direction.remind
+        || direction.needs_owner
         || direction.question.is_some()
         || recently_decided
         || tree::need(channel, direction, now_ms) != tree::Need::Moving
@@ -45,9 +46,14 @@ pub(super) fn candidates<'a>(channel: &'a Channel, direction: &Task, now_ms: i64
         pending.extend(tree::children(channel, task));
         if task.goal.state == GoalState::Open
             && !task.remind
+            && task.goal.from != "owner"
             && !task.needs_owner
             && task.question.is_none()
             && task.assignee.is_none()
+            // This is the existing hand-out's explicit generic-order hold.
+            // A named condition or different real date is not ours to hurry.
+            && task.until.as_deref().is_some_and(|until| until.trim() == "its direction picks it")
+            && super::remind::has_no_named_review_date(task)
             && waits_for_time(task, now_ms)
             && unmet(channel, task).is_empty()
         {
@@ -123,6 +129,8 @@ impl Review<'_> {
                 task.size.is_none()
                     && task.assignee.is_none()
                     && !task.remind
+                    && !task.needs_owner
+                    && task.lead.is_none()
                     && task.question.is_none()
                     && standing(channel, task, now_ms) == Standing::Free
             })
@@ -132,8 +140,8 @@ impl Review<'_> {
             r#"{id}: review put-off work in the shared list "{topic}" — places are free.
 
 Use goal_list to check the current state before changing any item. Use goal_set with topic "{topic}" and your member name (the active assignee of {id}). Do not write code or open PRs.
-- Look at the put-off items below {id}. Start up to ten whose only reason for waiting was order, time or priority: set state "open", size ("S", "M" or "L"), assignee "", until "", and due "". Set an absolute cwd if the topic has no folder.
-- Close work that is already done only with proof in note. Join duplicates under one canonical item and record its id on each duplicate. Leave alone work that waits for the owner, a named outside event or a real date; if unsure, do not release it.
+- Look at the listed put-off items below {id}; do not reopen other items. Recheck that each has no owner reminder, owner question, lead, assignee, unmet dependency or named wait. Start up to ten whose only reason for waiting was order, time or priority: set state "open", size ("S", "M" or "L"), assignee "", until "", and due "". Set an absolute cwd if the topic has no folder.
+- Close listed work that is already done only with proof in note. Join listed duplicates under one canonical item and record its id on each duplicate. Leave alone work that waits for the owner, a named outside event, a quota or a real date; if unsure, do not release it.
 - Also size the free, unassigned items without a size anywhere in this topic: set size ("S", "M" or "L"), and an absolute cwd if the topic has no folder. Do not assign them or change their state.
 - Answer outcome done with the decision in result, or not_done with the reason.
 "#

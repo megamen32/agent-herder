@@ -21,6 +21,13 @@ fn day_after(now_ms: i64, days: i64) -> String {
     format!("{}T07:00:00Z", day.format("%Y-%m-%d"))
 }
 
+/// Only the ordinary default look-again date is eligible for an early
+/// review. A different or unreadable explicit date is kept for its day.
+pub(super) fn has_no_named_review_date(task: &Task) -> bool {
+    task.due.as_deref().is_none_or(|due| task.goal.at.as_deref().and_then(parse_due)
+        .is_some_and(|at| due == day_after(at, PUT_OFF_DAYS)))
+}
+
 /// The owner put it off and its day has come.
 pub(super) fn come(task: &Task, now_ms: i64) -> bool {
     task.remind && task.goal.state == GoalState::Open && !waits_for_time(task, now_ms)
