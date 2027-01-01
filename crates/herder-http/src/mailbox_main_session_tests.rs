@@ -193,3 +193,33 @@ async fn a_main_notice_rides_one_ordinary_wake_and_never_its_own_turn() {
         .contains("main session of project shop"));
     assert!(sent.iter().all(|args| args["mode"] == "current"));
 }
+
+
+#[test]
+fn two_same_owner_sources_require_known_empty_competitor_before_automatic_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let ctx = Context::now("test".into()).unwrap();
+    let mut row = owner_row("fixture-session", "opaque-fixture", "project", Value::Null);
+    row["lastActivity"] = json!(ctx.now_ms - 1);
+    let known = page_observation(&page(vec![row]), "node", "instance", false, |_| None);
+    assert!(known.complete);
+    assert_eq!(known.rows.len(), 1);
+    let failed = page_observation(&Value::Null, "second-node", "second-instance", false, |_| None);
+    assert!(!failed.complete && failed.rows.is_empty());
+    let mut overflow = page(vec![]);
+    overflow["complete"] = json!(false);
+    assert!(!page_observation(&overflow,"second-node","second-instance",false,|_|None).complete);
+    let empty = page_observation(&page(vec![]),"second-node","second-instance",false,|_|None);
+    assert!(empty.complete && empty.rows.is_empty());
+
+    let topics = vec![("shop".into(), Channel::default())];
+    let candidates = main_session::candidates(&known.rows,&topics,ctx.now_ms);
+    let complete = coverage([&known,&failed]);
+    assert!(!complete);
+    assert_eq!(main_session::apply_with_coverage(&store,"shop",&candidates,ctx.now_ms,&ctx.at,&ctx.new_id,complete).unwrap(), main_session::Decision::Keep);
+    assert!(store.read(&store.topic_path("shop").unwrap()).unwrap().addresses.is_empty());
+    let complete = coverage([&known,&empty]);
+    assert!(complete);
+    assert!(matches!(main_session::apply_with_coverage(&store,"shop",&candidates,ctx.now_ms,&ctx.at,&ctx.new_id,complete).unwrap(), main_session::Decision::Assign{explicit:false,..}));
+}

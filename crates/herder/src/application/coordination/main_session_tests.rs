@@ -122,3 +122,20 @@ fn owner_message_rank_and_override_require_real_new_owner_text() {
         matches!(decide(&live, &candidates_for(&[a,b]), NOW), Decision::Assign { session, explicit: true, .. } if session == "session-b")
     );
 }
+
+
+#[test]
+fn incomplete_coverage_blocks_automatic_choice_but_not_explicit_owner_or_live_holder() {
+    let mut a = row("session-a", By::Owner, "shop");
+    let empty = Channel::default();
+    let candidates_a = candidates(&[a.clone()], &topics(empty.clone()), NOW);
+    assert_eq!(decide_with_coverage(&empty,&candidates_a,NOW,false),Decision::Keep);
+    a.owner = owner_activity(&page("/main", NOW-1));
+    let live = fold(&format!(r#"{{"type":"address","from":"other","name":"coordinator","kind":"role","holder":"other","untilMs":{},"atMs":{}}}"#, NOW+TERM_MS, NOW-10));
+    let explicit = candidates(&[a],&topics(live.clone()),NOW);
+    assert!(matches!(decide_with_coverage(&live,&explicit,NOW,false), Decision::Assign { explicit:true,.. }));
+    let channel = fold(&format!(r#"{{"type":"join","from":"other","session":"session-holder"}}
+{{"type":"address","from":"other","name":"coordinator","kind":"role","holder":"other","untilMs":{},"atMs":{}}}"#, NOW+1000, NOW-10));
+    let holder = candidates(&[row("session-holder",By::Owner,"shop")],&topics(channel.clone()),NOW);
+    assert_eq!(decide_with_coverage(&channel,&holder,NOW,false),Decision::Renew{member:"other".into()});
+}
