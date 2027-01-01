@@ -343,10 +343,30 @@ async fn process_graph_only_reads_configured_current_owner_and_exact_terminal_ev
     let fixture = Fixture::new();
     let native = Native::new();
     let app = application(&fixture, native.clone(), true);
-    let first = call(&app, fixture.create("graph-read-only", vec![])).await;
+    // The local path admitted at creation is an alias for the original cwd.
+    // Once the process is live, retargeting the alias must not erase the wait.
+    let alias = fixture.root.join("cwd-alias");
+    let other = fixture.root.join("other-cwd");
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&fixture.root, &alias).unwrap();
+    let mut request = fixture.create("graph-read-only", vec![]);
+    let catalog::Automation::Create {
+        rule: catalog::AutomationRule::ProcessCompletion {
+            execution: catalog::ProcessExecution::Start { cwd, .. },
+            ..
+        },
+        ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *cwd = alias.display().to_string();
+    let first = call(&app, request).await;
     let execution = reference(&first, "execution_ref");
     let rule = reference(&first, "rule_ref");
     fixture.execution_until(&execution, |s| s.confirmed_live).await;
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
     let running = app.armed_process_waits(&identity("alice")).unwrap();
     assert_eq!(running["scope"], "authorized_process_waits");
     assert_eq!(running["complete"], true);

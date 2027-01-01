@@ -1,7 +1,10 @@
 use super::*;
 
 impl ProcessAutomationApplication {
-    pub(super) fn prepare(&self, rule: &ProcessRule) -> Result<(), &'static str> {
+    pub(super) fn prepare(
+        &self,
+        rule: &ProcessRule,
+    ) -> Result<Option<std::path::PathBuf>, &'static str> {
         match &rule.execution {
             catalog::ProcessExecution::Start {
                 argv,
@@ -122,7 +125,10 @@ impl ProcessAutomationApplication {
             .record;
         crate::application::process_evidence::capture_source(&self.store, &record)
             .map_err(|_| "source_evidence_unavailable")?;
-        Ok(())
+        Ok(match record.request {
+            process::ExecutionRequest::Start(spec) => Some(spec.cwd),
+            _ => None,
+        })
     }
     pub(super) fn authorized_rule(
         &self,

@@ -12,6 +12,10 @@ pub(super) struct ProcessRule {
     pub(super) execution: catalog::ProcessExecution,
     pub(super) bindings: Vec<catalog::ProcessLeaseBinding>,
     pub(super) wake_message: String,
+    /// Canonical local Start cwd observed in the immutable prepared record.
+    /// Older rules omit it and retain the conservative legacy projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) admitted_cwd: Option<std::path::PathBuf>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

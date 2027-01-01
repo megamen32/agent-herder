@@ -92,7 +92,7 @@ impl ProcessAutomationApplication {
             // This is the same current grant policy as authorized_rule, and
             // unlike the callback facade it requires both read and write.
             let session = SessionRef(rule.session_ref.clone());
-            let Ok(grants) = self.grants(identity, &session) else {
+            let Ok(grants) = self.grants_with_snapshot(identity, &session, Some(db)) else {
                 complete = false;
                 continue;
             };
@@ -221,7 +221,10 @@ fn matches_request(
             process::ExecutionRequest::Start(spec),
         ) => {
             spec.argv == *argv
-                && local_cwd_matches(cwd, &spec.cwd)
+                && rule.admitted_cwd.as_ref().map_or_else(
+                    || local_cwd_matches(cwd, &spec.cwd),
+                    |admitted| admitted == &spec.cwd,
+                )
                 && spec.deadline_unix_ms == *deadline_unix_ms
                 && spec.stop_grace_ms == stop_grace_ms.unwrap_or(2000)
                 && spec.scratch == *scratch
