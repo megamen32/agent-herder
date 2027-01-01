@@ -22,10 +22,11 @@ pub struct Fleet {
 pub(super) type Params = HashMap<String, String>;
 pub(super) type ApiError = (StatusCode, Json<Value>);
 pub(super) fn invalid(reason: &'static str) -> ApiError {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"reason":reason,"error":reason})),
-    )
+    let mut body = json!({"reason":reason,"error":reason});
+    if let Some(message) = herder::application::fleet::compat::message(reason) {
+        body["message"] = json!(message);
+    }
+    (StatusCode::BAD_REQUEST, Json(body))
 }
 
 pub(super) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, ApiError> {

@@ -132,7 +132,9 @@ def fetch_ci_bundle(args, sha, run_id, folder):
             return "CI binaries could not be unpacked"
         if (inp / "bin" / "SOURCE_SHA").read_text().strip() != sha:
             return "CI binaries belong to another commit"
-        release_channel.pack(inp / "bin", inp / "web", "v0.0.0-scan", sha, out)
+        marker = inp / "bin" / "VERSION"
+        version = marker.read_text().strip() if marker.is_file() else "v0.0.0-scan"
+        release_channel.pack(inp / "bin", inp / "web", version, sha, out)
         return out / release_channel.bundle_name()
     except (RuntimeError, OSError, ValueError) as error:
         return f"CI package unavailable: {type(error).__name__}"

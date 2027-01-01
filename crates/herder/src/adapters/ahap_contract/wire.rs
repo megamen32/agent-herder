@@ -34,8 +34,10 @@ pub enum Version {
     V01,
 }
 choices!(DeliveryMode, "lowercase", Queue, Sync, Steer, Start);
-dto!(InitializeParams { ahap_version: Version, harness: String; });
-dto!(InitializeResult { harness:String, capabilities:Capabilities; name:String });
+dto!(InitializeParams { ahap_version:Version, harness:String;
+    protocol_version:String, build_version:String, capabilities:Object });
+dto!(InitializeResult { harness:String, capabilities:Capabilities;
+    name:String, protocol_version:String, build_version:String });
 fn method_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let names = Vec::<String>::deserialize(d)?;
     let mut seen = std::collections::HashSet::new();

@@ -17,7 +17,7 @@ impl Relay {
         name: Option<&str>,
     ) -> Result<Value, &'static str> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientInfo":{"name":"agent-herder-fleet","version":env!("CARGO_PKG_VERSION")}, "io.modelcontextprotocol/clientCapabilities":{}});
+        params["_meta"] = crate::application::fleet::compat::mcp_metadata("2026-07-28");
         let mut request = self
             .client
             .post(descriptor.endpoint.clone())
@@ -163,7 +163,7 @@ impl Relay {
             .header("Gptadmin-Connection-Binding", descriptor.binding.clone())
             .json(&json!({"jsonrpc":"2.0","id":id,"method":"subscriptions/listen","params":{
                 "notifications":{"resourceSubscriptions":[uri]},
-                "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientInfo":{"name":"agent-herder-fleet","version":env!("CARGO_PKG_VERSION")}, "io.modelcontextprotocol/clientCapabilities":{}}
+                "_meta":crate::application::fleet::compat::mcp_metadata("2026-07-28")
             }})).send().await.map_err(|_| "gptadmin_unavailable")?;
         if !response.status().is_success() {
             return Err(match response.status().as_u16() {
@@ -355,7 +355,7 @@ impl Relay {
         let session = {
             let mut lock = self.initialized.lock().await;
             if lock.is_none() {
-                let (_,sid)=self.rpc("initialize",json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"agent-herder-fleet","version":"1"},"capabilities":{}}),None).await?;
+                let (_,sid)=self.rpc("initialize",json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"agent-herder-fleet","version":crate::VERSION},"capabilities":{}}),None).await?;
                 self.rpc("notifications/initialized", json!({}), sid.as_ref())
                     .await?;
                 *lock = Some(sid);

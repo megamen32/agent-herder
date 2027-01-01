@@ -72,7 +72,7 @@ impl CodexControl {
             json!({
                 "clientInfo": {
                     "name": "agent-herder-native",
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "version": crate::VERSION,
                 },
                 // Required by this app-server version to expose experimentalApi
                 // methods such as thread/items/list used for read-only receipt lookup.

@@ -28,7 +28,7 @@ fn probe_tool() -> Tool {
 impl ServerHandler for WireProbe {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("herder-wire-probe", env!("CARGO_PKG_VERSION")),
+            Implementation::new("herder-wire-probe", herder::VERSION),
         )
     }
 

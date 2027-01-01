@@ -87,6 +87,9 @@ fn main() -> Result<(), &'static str> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if herder::version_cli::print_if_requested() {
+        return Ok(());
+    }
     if herder::process::worker_cli::is_local_worker_invocation() {
         herder::process::worker_cli::worker_main();
         return Ok(());
@@ -635,7 +638,8 @@ async fn serve_http<S: ServerHandler + 'static>(
     let protected = if address.ip().is_loopback() {
         protected.route(
             "/health",
-            axum::routing::get(|| async { axum::Json(serde_json::json!({"ok":true})) }),
+            axum::routing::get(|| async { axum::Json(serde_json::json!({"ok":true,"version":herder::VERSION,
+                "fleetProtocol":herder::application::fleet::compat::VERSION})) }),
         )
     } else {
         protected

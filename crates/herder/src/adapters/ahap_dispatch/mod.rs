@@ -1,6 +1,6 @@
 //! Adapter-side AHAP. Profiles are partial, including for TS-required operations.
 use super::ahap_contract::{
-    ControlResult, Effect, EventBatch, MethodSpec, Params, by_name, may_retry,
+    ControlResult, Effect, EventBatch, MethodSpec, Params, by_name, may_retry, negotiation,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -153,7 +153,8 @@ impl<'a> Profile<'a> {
             caps["quotaWait"] = json!(true);
             caps["quotaRetry429"] = json!(true);
         }
-        json!({"harness":self.harness,"name":self.harness,"capabilities":caps})
+        json!({"harness":self.harness,"name":self.harness,"capabilities":caps,
+            "protocolVersion":negotiation::VERSION,"buildVersion":crate::VERSION})
     }
 
     fn call(&self, name: &str, params: Value) -> Result<Call, Fault> {
@@ -174,11 +175,23 @@ impl<'a> Profile<'a> {
             "initialize"
                 if phase != Phase::New
                     || params["harness"] != self.harness
-                    || params["ahapVersion"] != "0.1" =>
+                    || params["ahapVersion"] != negotiation::LEGACY_VERSION =>
             {
                 Err(PARAMS)
             }
-            "initialize" => Ok(Action::Initialized(self.initialize_result())),
+            "initialize" => {
+                use crate::compatibility::Compatibility::{UpdateLocal, UpdateRemote};
+                let code = match negotiation::compatible(params["protocolVersion"].as_str()) {
+                    UpdateLocal => Some(negotiation::UPDATE_ADAPTER),
+                    UpdateRemote => Some(negotiation::UPDATE_CLIENT),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    Err(fault(code, negotiation::refusal(code).expect("known version refusal")))
+                } else {
+                    Ok(Action::Initialized(self.initialize_result()))
+                }
+            }
             _ if phase == Phase::New => Err(INVALID),
             "shutdown" if params == json!({}) => Ok(Action::Shutdown),
             "shutdown" => Err(PARAMS),

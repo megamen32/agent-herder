@@ -70,8 +70,17 @@ async fn answer(bytes: &[u8], allowed: &BTreeSet<String>, dispatch: &Dispatch, c
     if !wire::admits(&inbound.peer, allowed) {
         return Err("meshd_peer_not_allowed");
     }
+    use super::super::compat;
     if inbound.tool == wire::PING {
-        return Ok(serde_json::json!({"service": wire::SERVICE}));
+        return Ok(serde_json::json!({"service":wire::SERVICE,(compat::FIELD):compat::advertisement()}));
     }
-    calls.answer(&inbound.peer, inbound.tool, inbound.arguments, dispatch, DISPATCH_DEADLINE).await
+    if let Some(code) = compat::incoming_refusal(&inbound.tool, inbound.protocol_version.as_deref()) {
+        return Err(code);
+    }
+    let discovery = inbound.tool == "discover_instances";
+    let mut reply = calls.answer(&inbound.peer, inbound.tool, inbound.arguments, dispatch, DISPATCH_DEADLINE).await?;
+    if discovery {
+        compat::describe_instances(&mut reply);
+    }
+    Ok(reply)
 }

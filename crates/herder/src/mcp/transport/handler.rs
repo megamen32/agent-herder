@@ -160,6 +160,14 @@ impl ServerHandler for NativeServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         check_metadata(&ctx)?;
+        use crate::application::fleet::compat;
+        if let Some(peer) = ctx.meta.get(compat::META)
+            && let Some(code) = compat::incoming_refusal(&request.name, peer["protocolVersion"].as_str())
+        {
+            return Ok(CallToolResult::structured_error(json!({
+                "code":code,"effect":"none","message":compat::message(code)
+            })).into());
+        }
         let mut server = self.clone();
         if matches!(server.identity.caller(), Caller::Principal(_))
             && let Some(parent) = ctx
@@ -269,7 +277,13 @@ impl ServerHandler for NativeServer {
                 _ = ctx.ct.cancelled(), if read => return Err(ErrorData::internal_error("Read cancelled", None)),
                 result = server.call_application_with_method(application, parsed, Some(request.name.as_ref())) => result,
             };
-            if let Some(result) = result {
+            if let Some(mut result) = result {
+                if request.name == "discover_instances"
+                    && result.is_error != Some(true)
+                    && let Some(content) = result.structured_content.as_mut()
+                {
+                    compat::describe_instances(content);
+                }
                 if interactive
                     && let Some(content) = result.structured_content.as_ref()
                     && content["status"] == "input_required"

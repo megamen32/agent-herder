@@ -61,6 +61,12 @@ def previous_release(tag, published):
     return max(older, key=parse_version, default="")
 
 
+def last_numbered(tags, *, before=None, stable_only=False):
+    versions = ((key, tag) for tag in tags if (key := parse_version(tag)))
+    return max(((key, tag) for key, tag in versions if (not before or key < parse_version(before))
+                and (not stable_only or key[3] == float("inf"))), default=((), ""))[1]
+
+
 def cap_notes(text, limit=100_000):
     """GitHub refuses release notes over 125000 characters; keep whole lines from the top."""
     if len(text) <= limit:
@@ -98,7 +104,11 @@ def release(tag, published):
     if error:
         raise SystemExit(f"::error::{error}")
     prerelease = parse_version(tag)[3] != float("inf")
-    print(f"version={tag}\nprerelease={str(prerelease).lower()}\nprevious={previous_release(tag, published)}")
+    previous = previous_release(tag, published)
+    stable = last_numbered(published, before=tag, stable_only=True)
+    notes_base = stable or previous or last_numbered(published, before=tag)
+    print(f"version={tag}\nprerelease={str(prerelease).lower()}\nprevious={previous}")
+    print(f"notes_base={notes_base}\nprevious_stable={stable}")
 
 
 def sha256(path):
@@ -107,9 +117,13 @@ def sha256(path):
 
 def pack(binaries, web, version, sha, out, *, target=TARGET):
     name = bundle_name(target, sha)
+    for directory in (binaries, web):
+        marker = directory / "VERSION"
+        if marker.is_file() and marker.read_text().strip() != version:
+            raise ValueError(f"{marker}: does not identify build {version}")
     root = out / "agent-herder"
     (root / "bin").mkdir(parents=True)
-    for source in sorted(p for p in binaries.iterdir() if p.name not in ("SOURCE_SHA", "SHA256SUMS")):
+    for source in sorted(p for p in binaries.iterdir() if p.name not in ("SOURCE_SHA", "SHA256SUMS", "VERSION")):
         destination = root / "bin" / source.name
         if source.name == "typescript" and source.is_dir():
             shutil.copytree(source, destination)
@@ -128,6 +142,7 @@ def pack(binaries, web, version, sha, out, *, target=TARGET):
         for member in ("install.sh", "build_lease.py", "build_lease_disk.py", "machines.json"):
             shutil.copy(repo / "deploy/build-keeper" / member, build_keeper / member)
     (root / "VERSION").write_text(version + "\n")
+    (root / "web-static" / "VERSION").write_text(version + "\n")
     (root / "SOURCE_SHA").write_text(sha + "\n")
     (root / "TARGET").write_text(target + "\n")
     bundle = out / name

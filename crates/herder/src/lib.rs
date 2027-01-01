@@ -1,7 +1,6 @@
 //! Shared building blocks for the Herder daemon.
 
-/// What this binary calls itself to MCP clients: the release tag or `dev-<commit>` that CI put
-/// into the build, the crate version for a local build.
+/// The product version. CI embeds the same number in the binaries and release artifacts.
 pub const VERSION: &str = build_version(option_env!("HERDER_RELEASE_VERSION"), env!("CARGO_PKG_VERSION"));
 
 const fn build_version(release: Option<&'static str>, package: &'static str) -> &'static str {
@@ -15,12 +14,14 @@ const fn build_version(release: Option<&'static str>, package: &'static str) -> 
 mod version_tests {
     #[test]
     fn a_ci_build_reports_its_release() {
-        assert_eq!(super::build_version(Some("v0.3.0"), "0.1.0"), "v0.3.0");
+        assert_eq!(super::build_version(Some("0.3.0-dev.42+g01234567"), "0.3.0"), "0.3.0-dev.42+g01234567");
         assert_eq!(super::build_version(Some(""), "0.1.0"), "0.1.0");
         assert_eq!(super::build_version(None, "0.1.0"), "0.1.0");
     }
 }
 
+pub mod compatibility;
+pub mod version_cli;
 pub(crate) mod child_env;
 pub mod owner_profile_list;
 pub mod owner_profile_merge;

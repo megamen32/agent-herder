@@ -140,6 +140,12 @@ impl Peer {
             .map_err(|_| "fleet_read_deadline")?
     }
     pub(super) async fn metadata(&self) -> Result<Value, &'static str> {
+        let row = self.advertised_metadata().await?;
+        instance_access(&row)?;
+        Ok(row)
+    }
+
+    pub(super) async fn advertised_metadata(&self) -> Result<Value, &'static str> {
         let response = self
             .read("discover_instances", json!({"node_ref":self.host}))
             .await?;
@@ -156,9 +162,26 @@ impl Peer {
         if matching.next().is_some() {
             return Err("native_owner_identity_mismatch");
         }
-        if row["availability"] == "unavailable" {
-            return Err("owner_adapter_unavailable");
-        }
         Ok(row.clone())
     }
+}
+
+pub(super) fn instance_access(row: &Value) -> Result<(), &'static str> {
+    use herder::application::fleet::compat;
+    if let Some(code) = compat::outgoing_refusal(row[compat::FIELD]["protocolVersion"].as_str()) {
+        Err(code)
+    } else if row["availability"] == "unavailable" {
+        Err("owner_adapter_unavailable")
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_rows_are_usable_and_only_the_incompatible_instance_is_refused() {
+    assert_eq!(instance_access(&json!({"availability":"unavailable"})), Err("owner_adapter_unavailable"));
+    assert_eq!(instance_access(&json!({"herder":{"protocolVersion":"2.0"}})), Err("fleet_protocol_update_local"));
+    assert_eq!(instance_access(&json!({"herder":{"protocolVersion":"1.0"}})), Ok(()));
+    assert_eq!(instance_access(&json!({})), Ok(()));
 }

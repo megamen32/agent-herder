@@ -34,12 +34,11 @@ impl OwnerHttp {
     pub async fn call(&self, name: &'static str, args: Value) -> Result<Value, &'static str> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
         let version = "2026-07-28";
+        let meta = super::compat::mcp_metadata(version);
         let response=self.client.post(self.endpoint.clone())
             .header(ACCEPT,"application/json, text/event-stream")
             .header("MCP-Protocol-Version",version).header("Mcp-Method","tools/call").header("Mcp-Name",name)
-            .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args,"_meta":{
-                "io.modelcontextprotocol/protocolVersion":version,"io.modelcontextprotocol/clientCapabilities":{},
-                "io.modelcontextprotocol/clientInfo":{"name":"agent-herder-fleet","version":"1"}}}}))
+            .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args,"_meta":meta}}))
             .send().await.map_err(|_|"fleet_owner_unavailable")?;
         if !response.status().is_success() {
             return Err(match response.status().as_u16() {
@@ -64,6 +63,8 @@ impl OwnerHttp {
         if result["isError"] == true {
             return Err(match result["structuredContent"]["code"].as_str() {
                 Some("unauthorized" | "permission_denied") => "fleet_permission_denied",
+                Some(super::compat::UPDATE_LOCAL) => super::compat::UPDATE_LOCAL,
+                Some(super::compat::UPDATE_REMOTE) => super::compat::UPDATE_REMOTE,
                 Some("human_stop_active") => "human_stop_active",
                 Some("key_conflict" | "idempotency_conflict" | "request_key_conflict") => {
                     "request_key_conflict"

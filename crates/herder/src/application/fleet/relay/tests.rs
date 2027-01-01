@@ -434,7 +434,7 @@ async fn workflow_adapter_exercises_real_http_discovery_list_read_and_wake() {
                 assert!(headers.contains("mcp-protocol-version: 2026-07-28\r\n"));
                 assert_eq!(
                     request["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["version"],
-                    env!("CARGO_PKG_VERSION")
+                    crate::VERSION
                 );
                 if step == 4 {
                     assert_eq!(method, "subscriptions/listen");

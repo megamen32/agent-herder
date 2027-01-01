@@ -1,4 +1,5 @@
 //! Browser projections of registered sessions returned by protected owner profiles.
+pub mod compat;
 pub mod owner_http;
 pub mod meshd;
 pub mod relay;

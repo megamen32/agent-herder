@@ -9,6 +9,9 @@ use std::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if herder::version_cli::print_if_requested() {
+        return Ok(());
+    }
     let mut args = std::env::args().skip(1);
     let config_path = match args.next() {
         Some(flag) if flag == "--contract" && args.next().is_none() => {
@@ -45,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let method = request["method"].as_str().unwrap_or("");
         let response = match method {
             "initialize" => {
-                json!({"result":{"protocolVersion":core::protocol_version(request["params"]["protocolVersion"].as_str()),"capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"herder-ahap-mcp","version":"0.1.0"}}})
+                core::initialize(&request["params"])
             }
             "ping" => json!({"result":{}}),
             "tools/list" => {
@@ -103,7 +106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         let client = &clients[&a.instance_id];
-                        adapters.push(json!({"instance_id":a.instance_id,"harness":a.harness,"capabilities":*client.capabilities()}));
+                        let mut row = client.advertisement();
+                        row["instance_id"] = json!(a.instance_id);
+                        row["harness"] = json!(a.harness);
+                        adapters.push(row);
                     }
                     writeln!(
                         stdout,
@@ -142,7 +148,10 @@ fn error_text(error: &AhapError) -> String {
         AhapError::OutcomeUnknown | AhapError::BrowserSendUnconfirmed(_) => {
             "OutcomeUnknown: operation may have happened; verify before retrying".into()
         }
-        AhapError::Initialization { .. } => "adapter initialization failed".into(),
+        AhapError::Initialization { cause, .. } => match cause.as_ref() {
+            AhapError::NotSubmitted(message) => message.clone(),
+            _ => "adapter initialization failed".into(),
+        },
         other => format!("AHAP error: {other:?}"),
     }
 }

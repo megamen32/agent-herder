@@ -137,11 +137,14 @@ jobs:
     needs: [scope, routing, architecture, rust-fast]
     if: ${{ !inputs.recovery-head && (!cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off') && (!inputs.integration || (needs.routing.result == 'success' && needs.architecture.result == 'success' && needs.rust-fast.result == 'success'))) }}
     name: Web UI release build
+    env:
+      RELEASE_TAG: ${{ inputs.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -149,7 +152,9 @@ jobs:
           cache: npm
       - run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
       - run: npm ci --ignore-scripts
-      - run: npx vite build --config vite.config.ts
+      - run: |
+          npx vite build --config vite.config.ts
+          python3 scripts/herder_version.py build --tag "$RELEASE_TAG" > dist/web-static/VERSION
       - uses: actions/upload-artifact@v4
         with:
           name: web-static
@@ -179,13 +184,14 @@ jobs:
             files: herder-rollout
           - part: herder
             manifest: crates/herder/Cargo.toml
-            files: herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap
+            files: herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap herder_ahap_mcp
     env:
-      HERDER_RELEASE_VERSION: ${{ inputs.version || (contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && format('dev-{0}', github.sha)) || '' }}
+      RELEASE_TAG: ${{ inputs.version }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
         with:
@@ -199,9 +205,14 @@ jobs:
       - name: Release build of the deployed binaries
         shell: bash
         run: |
+          HERDER_RELEASE_VERSION="$(python3 scripts/herder_version.py build --tag "$RELEASE_TAG")"
+          export HERDER_RELEASE_VERSION
           bins=(); for f in ${{ matrix.files }}; do bins+=(--bin "$f"); done
           cargo build --locked --release --manifest-path "${{ matrix.manifest }}" "${bins[@]}"
           mkdir part && cd target-rust-core/release && cp ${{ matrix.files }} ../../part/
+          if [ "${{ matrix.part }}" = herder-http ]; then
+            printf '%s\n' "$HERDER_RELEASE_VERSION" > ../../part/VERSION
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: release-part-${{ matrix.part }}
@@ -216,10 +227,11 @@ jobs:
     name: Rust core release build and external door (herder-http)
     needs: rust-core-build
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -237,19 +249,28 @@ jobs:
             --binary target-rust-core/release/herder-http \
             --bootstrap target-rust-core/release/ahap-owner-bootstrap \
             --report "$RUNNER_TEMP/mcp-external-blackbox.json"
+      - name: Check last release against this build in both directions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/check_release_pair.sh target-rust-core/release
       # The rollout packs these files instead of compiling on the server (docs/dev-release.md).
       - name: Pack the deployed binaries with their hashes
         shell: bash
         run: |
           mkdir release-binaries
           cd target-rust-core/release
-          cp herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap herder-rollout ahap-owner-bootstrap ../../release-binaries/
+          version="$(cat VERSION)"
+          for name in herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap herder_ahap_mcp ahap-owner-bootstrap; do
+            test "$(./"$name" --version)" = "$version"
+          done
+          cp VERSION herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap herder_ahap_mcp herder-rollout ahap-owner-bootstrap ../../release-binaries/
           cd ../../release-binaries
           npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
           compiler="$RUNNER_TEMP/ts/node_modules/typescript"
           python3 "$GITHUB_WORKSPACE/deploy/fleet/workflow_compiler.py" "$compiler" typescript
           git rev-parse HEAD > SOURCE_SHA
-          sha256sum herder* ahap-owner-bootstrap typescript/*.txt typescript/package.json typescript/lib/* > SHA256SUMS
+          sha256sum VERSION herder* ahap-owner-bootstrap typescript/*.txt typescript/package.json typescript/lib/* > SHA256SUMS
           tar --zstd -cf ../release-binaries.tar.zst *
       - uses: actions/upload-artifact@v4
         with:

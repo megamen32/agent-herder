@@ -43,6 +43,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use super::ahap_contract::negotiation;
+
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub enum AhapError {
@@ -307,6 +309,13 @@ fn rpc(
             if !valid {
                 return Err(protocol_failure(s, method));
             }
+            if method == "initialize"
+                && let Some(message) = object["error"]["code"].as_i64()
+                    .and_then(|code| i32::try_from(code).ok())
+                    .and_then(negotiation::refusal)
+            {
+                return Err(AhapError::NotSubmitted(message.into()));
+            }
             return Err(if safe_read(method) {
                 AhapError::Read(ReadFailure::remote_of(&object["error"], method, &read_failure::subject(&s.instance, &params)))
             } else if let Some(failure) = admitted_turn_failed(method, &object["error"]) {
@@ -419,7 +428,7 @@ impl AhapClient {
             .current_dir(&config.cwd)
             .env_clear()
             .envs(env::forwarded(&config.env, env::current))
-            .env("AHAP_VERSION", "0.1")
+            .env("AHAP_VERSION", negotiation::LEGACY_VERSION)
             .env("AHAP_HARNESS", &config.harness)
             .env("AHAP_ROLE", "adapter")
             .stdin(Stdio::piped())
@@ -485,14 +494,23 @@ impl AhapClient {
         let init = rpc(
             &mut state,
             "initialize",
-            json!({"harness":config.harness,"ahapVersion":"0.1"}),
+            negotiation::initialize(&config.harness, crate::VERSION),
             deadline.saturating_duration_since(Instant::now()),
             &config.harness,
         )
-        .map_err(|cause| AhapError::Initialization {
-            phase: "initialize",
-            cause: Box::new(cause),
+        .map_err(|cause| {
+            if let AhapError::NotSubmitted(message) = &cause {
+                crate::qlog!("[agent-herder] AHAP {}: {message}", config.instance_id);
+            }
+            AhapError::Initialization { phase: "initialize", cause: Box::new(cause) }
         })?;
+        if let Err(code) = negotiation::verify_reply(&init) {
+            let message = negotiation::refusal(code).expect("known version refusal");
+            crate::qlog!("[agent-herder] AHAP {}: {message}", config.instance_id);
+            return Err(AhapError::Initialization {
+                phase: "protocol version", cause: Box::new(AhapError::NotSubmitted(message.into())),
+            });
+        }
         if init.get("harness").and_then(Value::as_str) != Some(config.harness.as_str()) {
             return Err(AhapError::Protocol);
         }
@@ -558,6 +576,8 @@ impl AhapClient {
             concurrent_reads: init.pointer("/capabilities/concurrentReads")
                 == Some(&Value::Bool(true)),
             capabilities: Arc::new(init["capabilities"].clone()),
+            protocol_version: init["protocolVersion"].as_str().map(str::to_owned),
+            build_version: init["buildVersion"].as_str().map(str::to_owned),
             methods,
             side,
             listed: Arc::default(),
@@ -644,6 +664,12 @@ impl AhapClient {
     /// the one of the runner in place now.
     pub fn capabilities(&self) -> Arc<Value> {
         self.live().capabilities.clone()
+    }
+    /// One snapshot; reconnect may have replaced both the process and its declaration.
+    pub fn advertisement(&self) -> Value {
+        let live = self.live();
+        json!({"protocolVersion":live.protocol_version,"buildVersion":live.build_version,
+            "capabilities":*live.capabilities})
     }
     pub fn supports(&self, method: &str) -> bool {
         self.live().methods.contains(method)

@@ -103,6 +103,7 @@ jobs:
           python3 -m unittest discover -s deploy/build-keeper -p "test_build_*.py"
           python3 -m unittest discover -s deploy/pg-virtualenv
           python3 -m unittest discover -s tests/native -p test_release_channel.py
+          python3 -m unittest discover -s tests/native -p test_versioning.py
           python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py
           python3 -m unittest discover -s tests/native -p test_install_local.py
           python3 -m unittest discover -s tests/native -p test_platform_service.py
@@ -131,11 +132,9 @@ jobs:
           set -euo pipefail
           SOURCE_SHA="$(git rev-parse HEAD)"
           test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
-          export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
           args=(--source-sha "$SOURCE_SHA" --target "$TARGET" --web-dir dist/web-static
             --output "$RUNNER_TEMP/macos-release-$TARGET")
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            export HERDER_RELEASE_VERSION="$GITHUB_REF_NAME"
             args+=(--version "$GITHUB_REF_NAME")
           fi
           if [ "$ARCHIVE" != true ]; then args+=(--check-only); fi
@@ -157,10 +156,12 @@ jobs:
           set -euo pipefail
           SOURCE_SHA="$(git rev-parse HEAD)"
           test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
-          export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
+          version_tag=""
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            export HERDER_RELEASE_VERSION="$GITHUB_REF_NAME"
+            version_tag="$GITHUB_REF_NAME"
           fi
+          HERDER_RELEASE_VERSION="$(python3 scripts/herder_version.py build --tag "$version_tag")"
+          export HERDER_RELEASE_VERSION
           # An actual failing platform test prevents the artifact handoff.
           if [ "$NATIVE_HERDER" = "true" ]; then
             time cargo test --profile "$PROFILE" --locked --target "$TARGET" --manifest-path crates/herder/Cargo.toml --test process_supervision

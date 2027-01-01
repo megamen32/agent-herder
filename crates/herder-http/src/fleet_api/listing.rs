@@ -1,6 +1,7 @@
 //! Host and inventory listing over the fleet peers.
 
 use super::*;
+use herder::application::fleet::compat;
 
 /// An unfinished listing with nothing more to ask for. A further page is no gap, and
 /// neither are chats of the harness that were never registered with herder.
@@ -68,8 +69,8 @@ pub(super) async fn directory(
         }
         let peer = peer.clone();
         tasks.spawn(async move {
-            let meta = peer.metadata().await;
-            let list = if inventory && meta.is_ok() {
+            let meta = peer.advertised_metadata().await;
+            let list = if inventory && meta.as_ref().is_ok_and(|row| super::peer::instance_access(row).is_ok()) {
                 Some(
                     peer.read(
                         "session_list",
@@ -86,6 +87,7 @@ pub(super) async fn directory(
     #[derive(Default)]
     struct Host {
         live: bool,
+        herder: Option<Value>,
         reason: Option<&'static str>,
         create: Vec<String>,
         unavailable: Vec<String>,
@@ -97,7 +99,12 @@ pub(super) async fn directory(
         let (idx, meta, list) = next.map_err(|_| invalid("fleet_reader_failed"))?;
         let peer = &peers[idx];
         let host = groups.entry(peer.host.clone()).or_default();
-        let meta = match meta {
+        if let Ok(meta) = &meta
+            && (host.herder.is_none() || meta[compat::FIELD].is_object())
+        {
+            host.herder = Some(compat::display(&meta[compat::FIELD]));
+        }
+        let meta = match meta.and_then(|row| super::peer::instance_access(&row).map(|()| row)) {
             Ok(v) => v,
             Err(reason) => {
                 host.reason = Some(reason);
@@ -162,6 +169,9 @@ pub(super) async fn directory(
         complete &= host.live;
         let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else{"ready"},
             "createHarnesses":host.create,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
+        if let Some(info) = host.herder {
+            row["herder"] = info;
+        }
         if let Some(reason) = host.reason {
             row["reason"] = json!(reason);
         }
@@ -188,9 +198,10 @@ pub(super) async fn directory(
     }
     let scope = browser_scope(&fleet.profile, &fleet.principal);
     Ok(Json(if inventory {
-        json!({"hosts":hosts,"pages":pages,"scopeKey":scope})
+        json!({"hosts":hosts,"pages":pages,"scopeKey":scope,"localVersion":herder::VERSION})
     } else {
-        json!({"hosts":hosts,"complete":complete,"scopeKey":scope,"defaultHostId":fleet.local_host,"sessionReadSupported":true})
+        json!({"hosts":hosts,"complete":complete,"scopeKey":scope,"defaultHostId":fleet.local_host,
+            "sessionReadSupported":true,"localVersion":herder::VERSION})
     }))
 }
 

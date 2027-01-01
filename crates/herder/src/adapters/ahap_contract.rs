@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 mod wire;
 pub use wire::*;
+pub mod negotiation;
 pub mod readonly_permission;
 
 // Describe what senders emit, not the wider set tolerated by Serde readers.
@@ -24,13 +25,14 @@ pub fn contract_document() -> Value {
         (m.name.to_owned(), json!({"tool":m.tool,"required":m.requirement==Requirement::Required,
             "effect":effect,"retryable":may_retry(m.name),"params":m.params_schema(),"result":m.result_schema()}))
     }).collect();
-    json!({"ahapVersion":Version::V01,"methods":methods,
+    json!({"ahapVersion":negotiation::VERSION,"methods":methods,
         "initialize":{"params":schema::<InitializeParams>(),"result":schema::<InitializeResult>()},
         "shutdown":{"params":schema::<Empty>(),"result":schema::<()>()},
         "event":schema::<HarnessEvent>(),"error":schema::<RpcError>(),
         "errorCodes":{"parse":error_code::PARSE,"invalidRequest":error_code::INVALID_REQUEST,
             "unsupported":error_code::METHOD_NOT_FOUND,"invalidParams":error_code::INVALID_PARAMS,
-            "internal":error_code::INTERNAL,"adapter":error_code::ADAPTER,"frameTooLarge":error_code::FRAME_TOO_LARGE}})
+            "internal":error_code::INTERNAL,"adapter":error_code::ADAPTER,"frameTooLarge":error_code::FRAME_TOO_LARGE,
+            "updateHerder":negotiation::UPDATE_CLIENT,"updateAdapter":negotiation::UPDATE_ADAPTER}})
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
