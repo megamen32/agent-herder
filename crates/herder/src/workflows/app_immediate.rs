@@ -150,6 +150,9 @@ impl WorkflowApplication {
                 if memory_tidy::handles(tool) {
                     return self.memory_tidy(run_id, tool, input).await;
                 }
+                if claude_daily_analysis::handles(tool) {
+                    return self.normalize_daily_analysis(run_id, input).await;
+                }
                 if tool == "goal_list" && input["start"].is_number() {
                     input["runId"] = Value::String(run_id.to_owned());
                 }

@@ -108,6 +108,7 @@ mod app_record;
 mod app_immediate;
 #[cfg(unix)]
 mod memory_tidy;
+mod claude_daily_analysis;
 
 mod app_answer;
 mod hand_out_revision;

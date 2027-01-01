@@ -18,6 +18,7 @@ mod handover;
 mod handover_branch;
 mod hand_out_nonce;
 mod daily_check;
+mod claude_daily_analysis;
 mod journal_store;
 mod hand_out_route;
 #[cfg(unix)]
