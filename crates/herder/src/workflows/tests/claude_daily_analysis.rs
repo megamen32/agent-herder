@@ -106,6 +106,7 @@ fn run(planner_fails: bool, gpt_fails: bool, letter_conflict: bool) -> Run {
                     } else {
                         panic!("unexpected ask prompt: {prompt}");
                     }
+                    continue;
                 }
                 other => panic!("{other:?}: {}", call.args),
             };
