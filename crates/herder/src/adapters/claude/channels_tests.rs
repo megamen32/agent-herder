@@ -117,7 +117,8 @@ fn reply(path: &str) -> Option<Value> {
         _ if of(ROOM, "/timeline?limit=100") => json!({"data":[
             {"id":note(ROOM, "Two"),"created_at":"2","body":"reply","has_thread":true},
             {"id":note(ROOM, "One"),"created_at":"1","body":"ask","author_account_id":"user_1"}]}),
-        _ if of(FAR, "/timeline?limit=100") => json!({"data":[]}),
+        _ if of(FAR, "/timeline?limit=100") => json!({"data":[
+            {"id":note(FAR, "Two"),"created_at":"2","body":"far reply","has_thread":true}]}),
         _ if path == "/v1/code/sessions/cse_01R/events?limit=100&sort_order=desc" => json!({"data":[
             {"payload":{"type":"result","is_error":true,"api_error":"usage_limit_reached","api_error_status":429}},
             {"created_at":"2026-12-26T03:25:30Z","payload":{"type":"rate_limit_event","rate_limit_info":{
@@ -185,14 +186,23 @@ async fn everything_an_account_holds_is_listed_and_read() {
     };
     let list = ask("listSessions", json!({})).await.unwrap();
     let find = |id: &str| list.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap_or_else(|| panic!("{id}: {list}"));
-    let two = note(ROOM, "Two");
-    for (id, parent) in [("session_01A", PROJECT), ("session_01B", PROJECT), (two.as_str(), ROOM)] {
+    let near_thread = note(ROOM, "Two");
+    let far_thread = note(FAR, "Two");
+    for (id, parent) in [
+        ("session_01A", PROJECT),
+        ("session_01B", PROJECT),
+        (near_thread.as_str(), ROOM),
+        (far_thread.as_str(), FAR),
+    ] {
         assert_eq!(find(id)["parentThreadId"], parent);
     }
     for id in [PROJECT, ROOM, FAR, "session_01Own"] {
         assert_eq!(find(id)["parentThreadId"], Value::Null);
     }
-    assert_eq!(list.as_array().unwrap().len(), 7, "{list}");
+    for id in [ROOM, FAR] {
+        assert_eq!(find(id)["meta"]["kind"], "duet");
+    }
+    assert_eq!(list.as_array().unwrap().len(), 8, "{list}");
     assert_eq!(find("session_01Own")["meta"]["createdAt"], "2026-12-12T07:00:00Z");
 
     assert_eq!(ask("getSession", json!({"id":ROOM})).await.unwrap()["meta"]["sessionId"], "session_01R");
@@ -201,6 +211,7 @@ async fn everything_an_account_holds_is_listed_and_read() {
         rows.as_array().unwrap().iter().map(|row| row["text"].as_str().unwrap().to_owned()).collect()
     };
     assert_eq!(texts(ask("getSessionMessages", json!({"id":ROOM,"limit":10})).await.unwrap()), ["ask", "reply"]);
+    assert_eq!(texts(ask("getSessionMessages", json!({"id":FAR,"limit":10})).await.unwrap()), ["far reply"]);
     // The tail of a session is read without walking through all of it.
     let tail = ask("getSessionMessages", json!({"id":"session_01Long","limit":2})).await.unwrap();
     let times: Vec<_> = tail.as_array().unwrap().iter().map(|row| row["timestamp"].clone()).collect();

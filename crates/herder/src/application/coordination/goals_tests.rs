@@ -42,8 +42,35 @@ fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
     for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
         let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
         let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
-        let got = answered(&channel, line, Some(&answer), 0);
+        let got = answered(&channel, line, Some(&answer), None, 0);
         assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
+    }
+}
+
+#[test]
+fn an_answer_for_a_previous_brief_is_not_applied() {
+    let version = hand_out::brief_revision("do", Some("old check"));
+    for planned in ["", r#","level":"goal""#, r#","until":"after the move""#] {
+        let file = format!(r#"{{"type":"task","id":"a","from":"lead","assignee":"w1","state":"active","size":"S","text":"do","check":"new check","note":"previous progress"{planned}}}"#);
+        let channel = fold(&file);
+        for outcome in [hand_out::Ended::Done, hand_out::Ended::Lost] {
+            let answer = hand_out::Answer { outcome, result: "proof for the old check".into(), again: 0, gpt_refused: false, until: None };
+            let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
+            let line = answered(&channel, line, Some(&answer), Some(&version), 0);
+            let updated = fold(&format!("{file}\n{}", super::super::channel::render_entry(&super::super::channel::Entry::Task(line))));
+            let task = &updated.tasks["a"];
+            assert_eq!(task.goal.check.as_deref(), Some("new check"));
+            assert_eq!(task.size, Some(Size::S));
+            if outcome == hand_out::Ended::Lost {
+                assert_eq!(task.goal.state, GoalState::Blocked, "{planned}");
+                assert_eq!(task.assignee.as_deref(), Some("lead"));
+                assert!(task.goal.note.as_deref().unwrap().contains("may still be at it"));
+            } else {
+                assert_eq!(task.goal.state, GoalState::Open, "{planned}");
+                assert_eq!(task.goal.note.as_deref(), Some("previous progress"));
+                assert_eq!(task.assignee, None);
+            }
+        }
     }
 }
 
@@ -55,7 +82,7 @@ fn a_quota_answer_frees_the_item_until_the_reset_unless_somebody_else_has_it() {
     for (holder, freed) in [("herder-hands-r0", true), ("dot", false)] {
         let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S","state":"active","assignee":"{holder}","at":"1970-01-01T00:00:00Z"}}"#) + "\n";
         let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
-        let line = answered(&fold(&file), line, Some(&answer), 0);
+        let line = answered(&fold(&file), line, Some(&answer), None, 0);
         assert_eq!((line.goal.state.is_some(), line.due.is_some(), line.assignee.is_some()), (freed, freed, freed));
         if !freed { continue }
         let channel = fold(&(file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n"));
@@ -74,7 +101,7 @@ fn a_gpt_refusal_is_kept_on_planned_items_too() {
             let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","state":"active","assignee":"{holder}",{planned}}}"#) + "\n";
             let answer = hand_out::Answer { outcome: hand_out::Ended::Done, result: "why".into(), again: 0, gpt_refused: refused, until: None };
             let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
-            let line = answered(&fold(&file), line, Some(&answer), 0);
+            let line = answered(&fold(&file), line, Some(&answer), None, 0);
             let channel = fold(&(file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n"));
             assert_eq!(channel.tasks["a"].without_gpt, kept, "{planned} {refused} {holder}");
         }
@@ -99,7 +126,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     assert_eq!(json!(before.away), json!([{"instance": "oc", "model": "zai/glm"}]), "the places to move to at once");
     let answer = hand_out::Answer { outcome: hand_out::Ended::Refused, result: "cyber_policy".into(), again: 0, gpt_refused: true, until: None };
     let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
-    let line = answered(&fold(&file), line, Some(&answer), 0);
+    let line = answered(&fold(&file), line, Some(&answer), None, 0);
     let reread = file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n";
     let after = starts(&reread);
     assert_eq!(after.len(), 1, "the item is free again: {reread}");
@@ -241,4 +268,47 @@ fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
     let new = set(Some("one"), 14, json!({"text":"next"}));
     assert_eq!(set(None, 15, json!({"goalId":new["goal"]["id"],"state":"cancelled"}))["goal"]["state"], "cancelled");
     assert_eq!(list(16)["goals"], json!([]));
+}
+
+
+#[cfg(unix)]
+#[test]
+fn recent_board_keeps_personal_goal_ids_and_thread_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let now = 1_798_745_000_000_i64;
+    let invoke = |mark: Option<&str>, n, age: i64, tool, mut args: Value| {
+        let at = now - age;
+        let ctx = Context {
+            now_ms: at,
+            at: chrono::DateTime::from_timestamp_millis(at).unwrap().to_rfc3339(),
+            new_id: format!("m-{n}"), new_key: "test".into(),
+            via: "test".into(), session: None, mark: mark.map(str::to_owned),
+            public_base: "https://herder.example".into(), harnesses: Default::default,
+        };
+        args["topic"] = json!("p");
+        args["me"] = json!("dot");
+        super::super::mailbox::call(&store, tool, args, &ctx).unwrap()
+    };
+    let old = invoke(Some("private-old"), 1, 25 * 3600000, "goal_set",
+        json!({"text":"old","state":"done"}));
+    let recent = invoke(Some("private-recent"), 2, 3600000, "goal_set",
+        json!({"text":"recent","state":"done","note":"PR proof"}));
+    let a = invoke(Some("private-one"), 3, 0, "goal_set", json!({"text":"first"}));
+    let b = invoke(Some("private-two"), 4, 0, "goal_set", json!({"text":"second"}));
+    let list = invoke(None, 5, 0, "goal_list", json!({"recentGoals":true}));
+    let rows = list["goals"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let lookup = |answer: &Value| rows.iter().find(|row| row["id"] == answer["goal"]["id"]);
+    let one = lookup(&a).unwrap();
+    let two = lookup(&b).unwrap();
+    assert_ne!(one["thread"], two["thread"]);
+    assert_eq!(one["thread"].as_str().unwrap().len(), 64);
+    assert!(!list.to_string().contains("private-one"));
+    assert_eq!(lookup(&recent).unwrap()["note"], "PR proof");
+    assert!(lookup(&old).is_none());
+    let plain = invoke(None, 6, 0, "goal_list", json!({}));
+    assert_eq!(plain["goals"].as_array().unwrap().len(), 2);
+    let all = invoke(None, 7, 0, "goal_list", json!({"all":true,"recentGoals":true}));
+    assert_eq!(all["goals"].as_array().unwrap().len(), 4);
 }

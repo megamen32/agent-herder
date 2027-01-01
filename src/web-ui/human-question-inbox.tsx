@@ -70,7 +70,7 @@ export function HumanQuestionInbox({request}: {request: Request}) {
       const link=web ?? (session?.hostId && session.harness && session.nativeSessionId
         ? "/"+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined);
       return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={turn.id}>
-        <div className="question-source">{names[q.source]}{session ? ` · ${session.hostId}` : ""}</div>
+        <div className="question-source">{names[q.source]}</div>
         {q.title && <h3>{q.title}</h3>}
         {link && !web && <a className="quiet-button" href={link}>Открыть чат</a>}
         {q.source==="chatgpt_dot" && q.url && <a className="quiet-button" href={q.url} target="_blank" rel="noreferrer">Ответить в Dot</a>}

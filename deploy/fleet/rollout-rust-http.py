@@ -14,6 +14,7 @@ import shlex
 import re
 import runpy
 import subprocess
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -23,6 +24,7 @@ sys.path.insert(0, str(ROOT / "deploy/fleet"))
 import fcntl
 import main_guard, post_rollout_check, invoker_identity, profile_swap, shared_resource, owner_list
 import http_process_pair as pair
+import workflow_compiler
 import browser_runner_rollout as runners
 CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 release_state, require_unchanged = CHECK["release_state"], CHECK["require_unchanged"]
@@ -58,6 +60,7 @@ def candidate(catalog: Path, sha: str) -> tuple[Path, dict[str, object]]:
         raise ValueError("rust_candidate_revision_invalid")
     release = (catalog / "releases" / sha).resolve(strict=True)
     manifest = json.loads((release / "rust-runtime.json").read_text())
+    workflow_compiler.check_compiler(release, manifest.get("workflow_compiler"))
     binary = release / "herder-http"
     if (manifest.get("runtime") != "rust-http" or manifest.get("source_sha") != sha
             or digest(binary) != manifest.get("binary_sha256")):
@@ -222,6 +225,12 @@ def rollback_quiescence_action(quiesced: bool, stop_attempted: bool, candidate_s
     if quiesced:
         return "restore"
     return "confirm_previous_stop" if stop_attempted else "unchanged"
+
+
+def starts_what_ran(recovery: str, cancelled: bool, unchanged: bool) -> bool:
+    """Pure: a stop that could not be confirmed, before anything on disk changed, ends with the
+    version that ran started again, unless somebody answered no."""
+    return recovery == "confirm_previous_stop" and unchanged and not cancelled
 
 
 def canonical_origin(value: str) -> str:
@@ -635,36 +644,65 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
             request_stop_decision(args.unit, old_port, error, "восстановить предыдущий релиз")
             require_unchanged(state, observed)
 
-        if not quiesced:
-            approve_restore(failure)
         try:
-            if recovery == "stop_candidate":
-                stop_attempted = False
-                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+            if not quiesced:
+                approve_restore(failure)
+            try:
+                if recovery == "stop_candidate":
+                    stop_attempted = False
+                    quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+                else:
+                    confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                approve_restore(error)
+                if recovery == "stop_candidate" and not stop_attempted:
+                    quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+                else:
+                    confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+            require_unchanged(state, observed)
+            if old_dropin is None:
+                state["dropin"].unlink(missing_ok=True)
             else:
-                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            approve_restore(error)
-            if recovery == "stop_candidate" and not stop_attempted:
-                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+                write_atomic(state["dropin"], old_dropin, 0o600)
+            write_atomic(state["config"], old_config)
+            owner_list.restore_change(list_change)
+            if old_link is not None:
+                temporary_link = catalog / f".current-rollback-{os.getpid()}"
+                temporary_link.symlink_to(old_link)
+                os.replace(temporary_link, state["current"])
             else:
-                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
-        require_unchanged(state, observed)
-        if old_dropin is None:
-            state["dropin"].unlink(missing_ok=True)
-        else:
-            write_atomic(state["dropin"], old_dropin, 0o600)
-        write_atomic(state["config"], old_config)
-        owner_list.restore_change(list_change)
-        if old_link is not None:
-            temporary_link = catalog / f".current-rollback-{os.getpid()}"
-            temporary_link.symlink_to(old_link)
-            os.replace(temporary_link, state["current"])
-        else:
-            state["current"].unlink(missing_ok=True)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
+                state["current"].unlink(missing_ok=True)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
+        except Exception as blocked:
+            cancelled = isinstance(blocked, StopDecision) and blocked.args[1] == "cancelled"
+            if starts_what_ran(recovery, cancelled, release_state(state) == previous):
+                subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
+            raise
         raise
+
+def sync_build_lease(root: Path, sha: str) -> str | None:
+    """An optional post-rollout step, including when the old rollout command started us."""
+    git = ["git", "-C", str(root)]
+    keeper = "deploy/build-keeper"
+    installed = Path.home() / ".local/share/agent-herder/build-lease/active/install.sh"
+    try:
+        # Rollback and direct invocations can use scripts from a different checkout.
+        policy = subprocess.check_output([*git, "ls-tree", sha, "--", f"{keeper}/machines.json"], timeout=5)
+        if not policy:
+            if installed.is_file():
+                subprocess.run(["bash", str(installed), "remove"], timeout=15, check=True, stdout=sys.stderr)
+            return None
+        with tempfile.TemporaryDirectory(prefix="herder-build-lease-") as folder:
+            for name in ("install.sh", "build_lease.py", "build_lease_disk.py", "machines.json"):
+                blob = subprocess.check_output([*git, "show", f"{sha}:{keeper}/{name}"], timeout=5)
+                (Path(folder) / name).write_bytes(blob)
+            subprocess.run(["bash", str(Path(folder) / "install.sh"), "deploy", sha],
+                           timeout=15, check=True, stdout=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"build lease was not synchronized: {error}"
+    return None
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -728,6 +766,10 @@ def main() -> int:
         config_sha, link_sha, _ = observe_live_revision(catalog, args.unit, running_sha=running_sha)
         main_guard.reconcile_live(config_sha, link_sha, running_sha)
         result = same_revision(args) if args.same_revision_config else post_rollout_check.guard(apply(args, lock), args, lambda a: apply(a, lock), mcp_ready, active_generation)
+        if result.get("state") == "completed" and not args.same_revision_config:
+            if warning := sync_build_lease(ROOT, args.sha):
+                print(f"warning: {warning}", file=sys.stderr)
+                result["build_lease_warning"] = warning
         print(json.dumps(result, sort_keys=True))
     return 0
 
