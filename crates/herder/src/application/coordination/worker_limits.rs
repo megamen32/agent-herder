@@ -613,7 +613,12 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
     // Account identities outlive the quota measurements used to rank peers.
     let plans = models.account_plans.clone();
     let plan = |alias: &str, model: &str| inputs::defaults(model_plan(model))[plans.get(alias)?].as_f64();
-    let models = ranked(models, if inputs::fresh(&file, 900) { &limits } else { &Value::Null }, now, plan);
+    let ranking_limits = if inputs::fresh(&file, 900) { &limits } else { &Value::Null };
+    let mut models = ranked(models, ranking_limits, now, plan);
+    if !models.model_capabilities.is_empty() {
+        let ratings = super::worker_models::coding_rating::read(&root, &models);
+        super::worker_models::unlimited::rank(&mut models, ranking_limits, |place| ratings.score(place));
+    }
     (models, limits, targets)
 }
 

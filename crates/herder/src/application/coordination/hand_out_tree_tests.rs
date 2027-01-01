@@ -65,29 +65,53 @@ fn only_leaf_starts_and_cancellation_is_reversible() {
 }
 
 #[test]
-fn an_explicitly_unlimited_fitting_place_precedes_limited_places_for_every_size() {
-    let configured: WorkerModels = serde_json::from_value(serde_json::json!({
-        "sizes": {"S": ["Limited", "Unlimited"], "M": ["Limited", "Unlimited"], "L": ["Limited", "Unlimited"]},
+fn hand_out_prefers_fitting_unlimited_models_by_rating_at_every_size() {
+    let order = json!(["Quota", "First", "Second", "Tie", "Unrated", "Claimed", "Blocked"]);
+    let mut models = worker_models::tidy(serde_json::from_value(json!({
+        "sizes": {"S": order, "M": order, "L": order},
         "places": {
-            "Limited": {"instance": "limited", "model": "provider/limited"},
-            "Unlimited": {"instance": "unlimited", "model": "provider/unlimited"},
-            "Unfit": {"instance": "unfit", "model": "provider/unfit"}
+            "First": {"instance": "i", "model": "vendor/a"},
+            "Second": {"instance": "i", "model": "vendor/b"},
+            "Tie": {"instance": "i", "model": "vendor/c"},
+            "Unrated": {"instance": "i", "model": "vendor/d"},
+            "Claimed": {"instance": "i", "model": "vendor/e"},
+            "Unlisted": {"instance": "i", "model": "vendor/f"},
+            "Blocked": {"instance": "i", "model": "vendor/g"},
+            "Quota": {"instance": "i", "model": "vendor/h"}
         },
-        "modelCapabilities": {"Unlimited": {"quota": "unlimited"}},
-        "projects": {"p": {"folder": "/srv/p"}}
-    })).unwrap();
-    let ranked = worker_models::ranked(
-        worker_models::tidy(configured),
-        &serde_json::json!({"provider/limited": {"remainingPercent": 50}}),
-        0,
-        |_, _| None,
-    );
-    for size in [Size::S, Size::M, Size::L] {
-        let names = worker_models::for_item(&ranked, "p", size);
-        let route = worker_models::project_route(&ranked, "p", &names);
-        assert_eq!(route.first().and_then(|place| place.model.as_deref()), Some("provider/unlimited"));
-        assert!(!route.iter().any(|place| place.instance == "unfit"));
+        "modelCapabilities": {
+            "First": {"quota": "unlimited"},
+            "Second": {"quota": "unlimited"},
+            "Tie": {"quota": "unlimited"},
+            "Unrated": {"quota": "unlimited"},
+            "Claimed": {"quota": "unlimited"},
+            "Unlisted": {"quota": "unlimited"},
+            "Blocked": {"quota": "unlimited"}
+        },
+        "projects": {"p": {"folder": "/srv/p", "without": ["Blocked"]}}
+    })).unwrap());
+    worker_models::unlimited::rank(&mut models, &json!({"vendor/e": {"remainingPercent": 50}}), |name| match name {
+        "First" => Some(70.),
+        "Second" | "Tie" => Some(85.),
+        "Claimed" | "Unlisted" | "Blocked" | "Quota" => Some(99.),
+        _ => None,
+    });
+    let started = |size| {
+        let file = item("job", &format!(r#", "size":"{size}""#));
+        startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut Slots::default())
+    };
+    for size in ["S", "M", "L"] {
+        let batch = started(size);
+        let route = batch[0].route.iter().filter_map(|place| place.model.as_deref()).collect::<Vec<_>>();
+        assert_eq!(route, ["vendor/b", "vendor/c", "vendor/a", "vendor/d", "vendor/h", "vendor/e"], "{size}");
     }
+
+    // An explicit measurement ladder must not jump ahead of the same fitting models.
+    models.ladder = Some(serde_json::from_value(json!({"measure": true, "models": [["Quota"]]})).unwrap());
+    let file = item("job", r#", "size":"M""#);
+    let batch = startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut Slots::default());
+    let measured = batch[0].steps.iter().map(|step| step[0].model.as_deref().unwrap()).collect::<Vec<_>>();
+    assert_eq!(measured, ["vendor/b", "vendor/c", "vendor/a", "vendor/d", "vendor/h"]);
 }
 
 #[test]

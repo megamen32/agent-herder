@@ -180,7 +180,7 @@ pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size)
     let mut names = worker_models::for_item_kind(models, topic, size, task.kind.as_deref());
     let gpt = |name: &String| models.places.get(name).is_some_and(|place| worker_models::gpt(models, place));
     names.retain(|name| !task.without_gpt || !gpt(name));
-    worker_models::prioritize_unlimited(models, &mut names);
+    worker_models::unlimited::prioritize(models, &mut names);
     names
 }
 

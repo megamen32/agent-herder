@@ -96,12 +96,20 @@ pub(super) fn steps_for(models: &WorkerModels, topic: &str, task: &Task, expand:
     } else {
         BTreeSet::new()
     };
-    climb(models, ladder, size, |name| {
+    let mut path = climb(models, ladder, size, |name| {
         takes(name)
             && models.places.get(name).is_some_and(|place| place.members.is_empty())
             && (eligible.iter().any(|allowed| allowed == name)
                 || (!permitted.is_empty() && model_key(models, name).is_some_and(|key| permitted.contains(&key))))
-    })
+    });
+    if !path.is_empty() {
+        // The workflow walks ladder steps before its fallback route. Put the
+        // fitting unlimited models there too, without promoting unlisted efforts.
+        let first = eligible.into_iter().filter(|name| worker_models::unlimited::is_model(models, name)).collect::<Vec<_>>();
+        path.retain(|name| !first.contains(name));
+        return first.into_iter().chain(path).collect();
+    }
+    path
 }
 
 /// The names an item of this size goes through, one after the other until it is solved.
