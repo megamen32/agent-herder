@@ -9,7 +9,7 @@ test('one item per open fault, independent probes and a letter even on recovery'
   const tasks: any[] = [], letters: any[] = [], saved = new Map();
   vi.stubGlobal('now', async () => time);
   vi.stubGlobal('state', { get: (k: string) => saved.get(k), set: (k: string,v: any) => saved.set(k,v) });
-  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '{"failed":{},"unconfirmed":0}' : '100'}));
+  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? argv[5].includes('mail-border') ? '{"count":0,"members":[]}' : '{"failed":{},"unconfirmed":0}' : '100'}));
   vi.stubGlobal('sleep', async () => null);
   const allHosts = ['server-100','server-44','server-88','local'];
   const mesh = vi.fn(async (_:string,tool:string,args:any) => ({state:'done',host_status:
@@ -248,11 +248,18 @@ test.each([2,20])('read partial cost pages before judging (%i)',async pending=>{
   expect(letters[0].includes('still partial')).toBe(stuck);
 });
 
+test('a letter held for a member herder knows no account or model of is counted and filed', async () => {
+  const {report} = await regressionMorning({border:2});
+  expect(report.metrics.mailBorder).toBe(2);
+  expect(report.faults.mailBorder).toBe('mailBorder: 2 letters to a member whose account or model herder does not know: stranger (2)');
+  expect((await regressionMorning({border:0})).report.faults.mailBorder).toBeUndefined();
+});
+
 // Calls the real workflow entry point; all I/O, sleeps and writes are synthetic.
-async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[],lines,costJobs,costSettings,mesh,page,instances,nightlyRuns}: {
+async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[],lines,costJobs,costSettings,mesh,page,instances,nightlyRuns,border=0}: {
   page?:()=>any,
   at?:number,items?:any[],failed?:any[],recovery?:any[],lines?:string[],costJobs?:any[],costSettings?:any,mesh?:(tool:string,args:any)=>any,
-  instances?:any[],nightlyRuns?:(args:any)=>any[]
+  instances?:any[],nightlyRuns?:(args:any)=>any, border?:number
 } = {}) {
   const letters:string[] = [], calls:any[] = [];
   vi.stubGlobal('now',async()=>at);
@@ -260,6 +267,7 @@ async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[
   vi.stubGlobal('sleep',async()=>null);
   vi.stubGlobal('exec',async ({argv}:any)=>{
     if (argv[0]==='ps') return {exitCode:0,stdout:'2 1024 3600'};
+    if (argv.length===7 && argv[5].includes('mail-border')) return {exitCode:0,stdout:JSON.stringify({count:border,members:border?[['stranger',border]]:[]})};
     if (argv.length!==7) return {exitCode:0,stdout:'100'};
     if (!lines) return {exitCode:0,stdout:'{"failed":{},"unconfirmed":0,"malformed":0}'};
     const script = argv[5].replace("root.glob('*.jsonl')",'[root]').replace("path.open(errors='replace')",'sys.stdin').replace('assert root.is_dir()','');

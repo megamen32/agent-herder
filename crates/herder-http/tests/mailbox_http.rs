@@ -234,6 +234,7 @@ async fn a_goal_is_seen_by_project_name_without_a_letter() {
     std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
     let (status, text) = get(&format!("{link}/goals"), &[]).await;
     assert_eq!(status, 200);
+    // The page names each goal by its id: several may belong to one member.
     let blocked = format!("opencode-1 ({goal_id}) [blocked]");
     for part in [
         blocked.as_str(),

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::adapters::chatgpt::{
     autopilot_loop::{self, Action, Event, MAX_CORRECTIONS, Phase, State, review_event},
-    autopilot_review::{OWNER_STOP_REFUSED, Verdict, parse_verdict, review_context},
+    autopilot_review::{OWNER_STOP_REFUSED, Verdict, parse_verdict},
     autopilot_turn::{Status, Turn, classify_turn},
     passive::ConversationSnapshot,
 };
@@ -465,9 +465,12 @@ fn observe_turn(
 }
 
 /// Pure: the leader's review of the run's last result.
-fn ask_leader(run: &Run, hint: Option<&str>, goal: &str, result_id: String) -> Effect {
+fn ask_leader(run: &Run, hint: Option<&str>, goal: &str, original_task: Option<&str>, result_id: String) -> Effect {
     let sent: Vec<_> = run.state.corrections.iter().filter(|c| c.confirmed).map(|c| c.text.as_str()).collect();
-    let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, &run.human, MAX_CORRECTIONS.saturating_sub(run.state.correction_count), run.declared.as_ref(), run.facts.as_ref());
+    let prompt = crate::adapters::chatgpt::autopilot_review::review_context_with_task(
+        Some(goal), Some(&run.result), &sent, hint, &run.human,
+        MAX_CORRECTIONS.saturating_sub(run.state.correction_count), run.declared.as_ref(), run.facts.as_ref(), original_task,
+    );
     let prompt = if run.state.owner_stop_refused { format!("{OWNER_STOP_REFUSED}\n\n{prompt}") } else { prompt };
     Effect::AskLeader { result_id, session: run.reservation.leader.clone(), prompt }
 }
@@ -490,7 +493,8 @@ fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Opti
             let goal = run.goal.get_or_insert(goal).clone();
             run.state.last_progress_at = at;
             let hint = chat.active.as_ref().unwrap().start.hint.as_deref();
-            Some(vec![ask_leader(run, hint, &goal, result_id)])
+            let original_task = chat.active.as_ref().and_then(|active| active.start.task());
+            Some(vec![ask_leader(run, hint, &goal, original_task.as_deref(), result_id)])
         }
         Effect::AskLeader { result_id, .. } => Some(match parse_verdict(&body) {
             Ok(verdict) => {
@@ -549,10 +553,12 @@ pub(super) fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
             let start = &chat.active.as_ref().unwrap().start;
             // The goal does not change during a run: once it is known, the result goes straight to the leader.
             if let Some(goal) = run.goal.clone() {
-                return vec![ask_leader(run, start.hint.as_deref(), &goal, result_id)];
+                let original_task = start.task();
+                return vec![ask_leader(run, start.hint.as_deref(), &goal, original_task.as_deref(), result_id)];
             }
             let owner = (!run.human.is_empty()).then(|| run.human.join("\n"));
-            let prompt = prompts::goal_prompt(&start.preceding, start.hint.as_deref(), owner.as_deref(), &run.result);
+            let original_task = start.task();
+            let prompt = prompts::goal_prompt(&start.preceding, start.hint.as_deref(), owner.as_deref(), &run.result, original_task.as_deref());
             vec![Effect::AskSummarizer {
                 session: run.reservation.summarizer.clone(),
                 result_id,
@@ -563,8 +569,10 @@ pub(super) fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
             // The first correction of the run names the owner as the one who gave the task; `state.corrections`
             // keeps the plain text, so the leader's list of sent corrections never shows the preamble.
             let first = run.state.corrections.len() == 1;
-            let opening = chat.active.as_ref().and_then(|a| text_runs::opening(&a.start));
-            let text = text_runs::followup(opening, &prompts::correction_text(first, &text));
+            let active = chat.active.as_ref();
+            let opening = active.and_then(|a| text_runs::opening(&a.start));
+            let original_task = active.and_then(|a| a.start.task());
+            let text = text_runs::followup(opening, &prompts::correction_text_with_task(first, &text, original_task.as_deref()));
             vec![Effect::SendCorrection { text, delivery_key }]
         }
         Action::NotifyPaused { reason } => {

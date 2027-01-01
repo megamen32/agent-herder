@@ -37,6 +37,36 @@ pub(super) trait Dispatcher {
     async fn finish(&mut self) -> io::Result<()>;
 }
 
+// A status poll has no work for the page, even when a caller omitted the background flag.
+fn tab_asker(method: &str, params: &Value) -> read_gap::Asker {
+    match method {
+        "watchdogObserve" | "listSessions" | "getSession" => read_gap::Asker::Background,
+        _ => read_gap::Asker::of(params),
+    }
+}
+
+#[test]
+fn status_polls_do_not_extend_the_tab_lifetime() {
+    use read_gap::Asker::*;
+    for (method, background, expected) in [
+        ("watchdogObserve", false, Background),
+        ("getSession", false, Background),
+        ("listSessions", false, Background),
+        ("getSessionMessages", true, Background),
+        ("getSessionMessages", false, Requested),
+        ("sendMessage", false, Requested),
+    ] {
+        assert_eq!(tab_asker(method, &json!({"background": background})), expected, "{method}");
+    }
+}
+
+impl Runner {
+    fn maintains_tabs(&self) -> bool {
+        !cfg!(test) && self.ready && self.config.provider == super::super::Provider::ChatGpt
+            && self.config.browser_id.is_some() && self.config.bezbrowser.is_some()
+    }
+}
+
 impl Dispatcher for Runner {
     type Busy = Config;
     fn busy(&self) -> Config {
@@ -65,9 +95,12 @@ impl Dispatcher for Runner {
         let started = Instant::now();
         // A chat refused a moment ago is refused again at once (see `read_refusals`): the poll that repeats it every ~2 s costs nothing.
         if method == "getSessionMessages" && super::read_refusals::recently_refused(params) {
+            crate::adapters::chatgpt::diag_emit(&super::outcome_line::tagged(
+                "chatgpt read refused reason=recent_plain_read_unavailable".into(), params,
+            ));
             return Err(RpcError::Unavailable);
         }
-        let asker = read_gap::Asker::of(params);
+        let asker = tab_asker(method, params);
         let mark = |step| super::outcome_line::write_step(method, step).inspect(|line| crate::adapters::chatgpt::diag_emit(line));
         mark("begins");
         // On the heap: the future of a call is large, and a stack that holds copies of it overflows.
@@ -75,7 +108,6 @@ impl Dispatcher for Runner {
         mark("ends");
         if method == "getSessionMessages" { super::read_refusals::note(params, matches!(result, Err(RpcError::Unavailable))); }
         if matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions") {
-            super::super::tab_room::sweep_idle_if_due(&self.config).await;
             super::super::sessions::site_archive::sweep_if_due(&self.config, self.sessions.as_mut()).await;
         }
         if let Some(line) = super::outcome_line::of(method, &result) {
@@ -89,7 +121,7 @@ impl Dispatcher for Runner {
         Runner::tab_ask(self, id).await
     }
     fn restless(&self) -> bool {
-        !self.closing.active() && self.sessions.as_ref().map_or(self.reopen.is_some(), |sessions| sessions.tools_run() || sessions.text_runs_wait())
+        !self.closing.active() && (self.maintains_tabs() || self.sessions.as_ref().map_or(self.reopen.is_some(), |sessions| sessions.tools_run() || sessions.text_runs_wait()))
     }
     async fn tick(&mut self) {
         if self.closing.active() { return; }
@@ -100,6 +132,10 @@ impl Dispatcher for Runner {
             if let Err(error) = result {
                 let _ = Box::pin(self.recover_anchor(error)).await;
             }
+        }
+        if self.maintains_tabs() {
+            // Keep the sweep's page-probe state out of the server loop's future.
+            Box::pin(super::super::tab_room::sweep_idle_if_due(&self.config)).await;
         }
     }
     async fn finish(&mut self) -> io::Result<()> {
@@ -124,7 +160,7 @@ pub(super) fn busy_read(config: &Config, method: &str, params: &Value) -> Option
         // A draft is described by the store, so a create that is still confirming does not hide the others.
         "getSession" => Some(super::session_id(params).and_then(|id| Sessions::listed_row(config, id).map_or_else(|| Sessions::local_row(config, id), Ok))),
         "watchdogObserve" => Some(super::watchdog::while_busy(params)),
-        "getSessionMessages" | "getArchiveObservation" => Some(Err(RpcError::Busy)),
+        "getSessionMessages" | "getArchiveObservation" | "getRawTranscript" => Some(Err(RpcError::Busy)),
         _ => None,
     }
 }
@@ -175,7 +211,7 @@ struct Call {
 
 /// The reads that may wait: a user's send, a create or any other write goes before them in the queue.
 fn background_read(method: &str) -> bool {
-    matches!(method, "getSessionMessages" | "getArchiveObservation" | "watchdogObserve" | "listSessions" | "getSession")
+    matches!(method, "getSessionMessages" | "getArchiveObservation" | "getRawTranscript" | "watchdogObserve" | "listSessions" | "getSession")
 }
 
 /// Nothing moves over these: a shutdown answers the calls before it, a start comes before the calls behind it.
@@ -189,9 +225,11 @@ fn next_index(queue: &VecDeque<Call>) -> usize {
     queue.iter().position(|call| !background_read(&call.method)).filter(|&at| !fixed(&queue[at].method)).unwrap_or(0)
 }
 
-/// Pure: a read that is already queued with the same parameters is not queued twice.
+/// Pure: avoid queuing identical browser work, but don't refuse a second
+/// archive observation: it reads the captured stream without claiming a tab.
 fn duplicate_read(queue: &VecDeque<Call>, call: &Call) -> bool {
-    background_read(&call.method) && queue.iter().any(|queued| queued.method == call.method && queued.params == call.params)
+    call.method != "getArchiveObservation" && background_read(&call.method)
+        && queue.iter().any(|queued| queued.method == call.method && queued.params == call.params)
 }
 
 #[cfg(test)]
@@ -478,6 +516,41 @@ pub(in crate::adapters::browser) async fn serve(
 ) -> io::Result<()> {
     let mut runner = Runner { config, initialized: false, ready: false, sessions: None, reopen: None, closing: Default::default() };
     serve_with(&mut runner, input, output, GRACE).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn identical_queued_archive_reads_reply_to_both_requests() {
+    struct Fake;
+    impl Dispatcher for Fake {
+        type Busy = ();
+        fn busy(&self) -> Self::Busy {}
+        async fn answer_while_busy(_: &(), _: &str, _: &Value) -> Option<Result<Value, RpcError>> {
+            None
+        }
+        async fn dispatch(&mut self, method: &str, _: &Value) -> Result<Value, RpcError> {
+            if method == "sendMessage" {
+                // The in-memory input is exhausted before virtual time is advanced.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Ok(json!(method))
+        }
+        async fn tab_ask(&self, _: &Value) -> Value { Value::Null }
+        async fn finish(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    let input = ["sendMessage", "getArchiveObservation", "getArchiveObservation"]
+        .into_iter()
+        .enumerate()
+        .map(|(id, method)| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":{"id":"chat"}})))
+        .collect::<String>();
+    let mut replies = Vec::new();
+    serve_with(&mut Fake, tokio::io::BufReader::new(input.as_bytes()), &mut replies, GRACE).await.unwrap();
+    let replies: Vec<Value> = String::from_utf8(replies).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    for id in [1, 2] {
+        let reply = replies.iter().find(|row| row["id"] == json!(id)).unwrap();
+        assert_eq!(reply["result"], "getArchiveObservation", "{reply}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
