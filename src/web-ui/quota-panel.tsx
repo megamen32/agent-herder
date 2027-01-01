@@ -3,7 +3,7 @@
 import React from "react";
 import { createPortal } from "react-dom";
 import "./model-results.css";
-import { ModelFiguresExport, type FigurePreview } from "./model-figures-export";
+import { ModelFiguresExport, type FigurePreview } from "./model-figures-export.js";
 import { LimitBar, share, type LimitWindow } from "./quota-bar.js";
 import { QuotaTargetControls, type QuotaRequest } from "./quota-target.js";
 import { AccountOwner, accountMail, useAccountNames, type AccountName } from "./codex-quota-settings.js";
