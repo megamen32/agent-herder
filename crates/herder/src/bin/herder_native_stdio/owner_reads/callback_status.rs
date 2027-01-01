@@ -126,7 +126,9 @@ pub(super) fn scope_list(
         return Some(error("unsupported_scope"));
     }
     let Ok(db) = super::read_store(policy) else { return Some(error("scope_unavailable")); };
-    let Ok(receipts) = herder::application::completion::pending_callback_rows(&db, (MAX_WAIT_RECEIPTS + 1) as u32)
+    let Ok((receipts, scan_complete)) = herder::application::completion::pending_callback_rows(
+        &db, &policy.principal.0, &instance.node.0, &instance.instance_id, &policy.generation,
+        (MAX_WAIT_RECEIPTS + 1) as u32)
         else { return Some(error("scope_unavailable")); };
     // Pending, registered and armed sources share the same checked owner read
     // snapshot. Failed optional sources make the graph incomplete, not empty.
@@ -134,7 +136,8 @@ pub(super) fn scope_list(
     let mut grants = std::collections::BTreeMap::new();
     let mut may_read = |reference: &str| *grants.entry(reference.to_owned())
         .or_insert_with(|| authorize(identity, policy, instance, &SessionRef(reference.to_owned())).is_ok());
-    let pending = scoped_listing(&receipts, &mut may_read);
+    let mut pending = scoped_listing(&receipts, &mut may_read);
+    if !scan_complete { pending["complete"] = json!(false); }
     let already_queued = pending_wait_pairs(&pending);
     let armed = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone())
         .map_err(|_| "scope_unavailable")
@@ -448,4 +451,44 @@ fn owner_wait_map_keeps_only_typed_external_fields_without_synthetic_sessions() 
         {"waiter":"owner","kind":"workflow_run","target_ref":"run"}]));
     assert!(!merged.to_string().contains("private"));
     assert!(!merged.to_string().contains("forbidden"));
+}
+
+#[test]
+fn scoped_listing_keeps_owned_receipt_after_foreign_history_and_marks_corruption() {
+    use herder::application::completion::outbox_key;
+    let f = super::tests::Fixture::new();
+    let instance = &f.policy.instance;
+    f.create("alice", "child", instance, "native-child");
+    f.create("alice", "parent", instance, "native-parent");
+    f.create("bob", "foreign", instance, "native-foreign");
+    let mut writer = Writer::open_file(&f.policy.db).unwrap();
+    let mut put = |child: &str, parent: &str, turn: &str, ready: u64| {
+        let key = outbox_key(child, turn);
+        let row = json!({"item":{"child":child,"parent":parent,"event_id":turn,"request_key":key,"payload":{}},
+            "attempts":0,"ready_at":ready,"finished":false});
+        writer.put_setting_once("completion-outbox-v1", &key, &row.to_string(), "now").unwrap();
+    };
+    for i in 0..MAX_WAIT_RECEIPTS+1 {
+        put("foreign", "parent", &format!("foreign-{i}"), 0);
+    }
+    put("child", "parent", "visible", 10);
+    drop(put);
+    drop(writer);
+    let listing = || super::tests::payload(f.invoke(catalog::dispatch("session_list", json!({
+        "scope":"callback_waits"
+    })).unwrap().request, |_, _| panic!("listing must not probe native harness")));
+    let expected = json!([{"waiter":"parent","target":"child","queued":1,"in_flight":0}]);
+    let result = listing();
+    assert_eq!(result["sessions"][0]["session_ref"], "child");
+    assert_eq!(result["sessions"][0]["callback_wait_graph"]["edges"], expected);
+    assert_eq!(result["complete"], true);
+    assert!(!result.to_string().contains("foreign"));
+    // The unknown child of a broken row cannot prove a complete snapshot.
+    let mut writer = Writer::open_file(&f.policy.db).unwrap();
+    writer.put_setting_once("completion-outbox-v1", "corrupt", "{", "now").unwrap();
+    drop(writer);
+    let result = listing();
+    assert_eq!(result["complete"], false);
+    assert_eq!(result["sessions"][0]["callback_wait_graph"]["edges"], expected);
+    assert!(!result.to_string().contains("corrupt"));
 }

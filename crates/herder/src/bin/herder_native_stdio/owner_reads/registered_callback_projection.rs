@@ -28,7 +28,6 @@ const MAX_PARENTS: usize = 32;
 pub(super) fn project(
     rows: &[Registration],
     complete: bool,
-    host: &str,
     harness: &str,
     mut child_grant: impl FnMut(&str) -> Option<Resolved>,
     mut parent_grant: impl FnMut(&str) -> Option<Resolved>,
@@ -70,8 +69,8 @@ pub(super) fn project(
             || row.turn.is_empty()
             || row.turn.len() > 512
             || row.turn.chars().any(char::is_control)
-            || row.parent_host != host
             || row.parent_harness != harness
+            || !herder::application::claude_web_parent::owns_cloud_host(harness, &row.parent_host)
             || conflicts.contains(&key)
         {
             complete = false;
@@ -132,7 +131,7 @@ mod tests {
             child: child.into(),
             child_native: format!("native-{child}"),
             parent_native: parent.into(),
-            parent_host: "host".into(),
+            parent_host: "claude-web".into(),
             parent_harness: "claude".into(),
             turn: turn.into(),
         }
@@ -197,7 +196,7 @@ mod tests {
         rows.push(wrong_target);
         rows.push(row("c", "p", "conflict"));
         rows.push(row("c", "p2", "conflict"));
-        let (edges, complete) = project(&rows, true, "host", "claude", child, parent);
+        let (edges, complete) = project(&rows, true, "claude", child, parent);
         assert_eq!(
             edges,
             vec![
@@ -219,14 +218,13 @@ mod tests {
         let rows = (0..MAX_REGISTRATIONS + 1)
             .map(|i| row("c", "p", &format!("turn-{i}")))
             .collect::<Vec<_>>();
-        let (edges, complete) = project(&rows, true, "host", "claude", child, parent);
+        let (edges, complete) = project(&rows, true, "claude", child, parent);
         assert_eq!(edges.len(), MAX_REGISTRATIONS);
         assert!(!complete);
         assert_eq!(
             project(
                 &[row("c", "p", "turn")],
                 false,
-                "host",
                 "claude",
                 child,
                 parent
@@ -238,7 +236,6 @@ mod tests {
             project(
                 &[row("c", "p", "turn")],
                 true,
-                "host",
                 "claude",
                 child,
                 parent
