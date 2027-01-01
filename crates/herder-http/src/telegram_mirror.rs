@@ -519,7 +519,7 @@ where
                 }
                 for (id, text) in plan.rows {
                     if !t.place.private && let Some(row) = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id && r["role"] == "user")) {
-                        t.advance_group_user(id, row["text"].as_str().unwrap_or_default());
+                        t.advance_group_user(id, row["text"].as_str().unwrap_or_default(), s.letters);
                         store.update(&t)?;
                         continue;
                     }
