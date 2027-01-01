@@ -296,3 +296,39 @@ fn goal_list_questions_keep_each_unanswered_member_and_report_truncation() {
     assert_eq!(truncated["waitQuestionsComplete"],false);
     assert_eq!(truncated["waitQuestions"].as_array().unwrap().len(),200);
 }
+
+#[test]
+fn goal_list_watch_default_keeps_late_take_and_hands_back_at_thirty_minutes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let task_path = store.topic_path("watch-plan").unwrap();
+    let mail_path = store.topic_path("watch-mail").unwrap();
+    std::fs::create_dir_all(task_path.parent().unwrap()).unwrap();
+    std::fs::write(&task_path, concat!(
+        r#"{"type":"task","id":"a","from":"lead","text":"Work","assignee":"pro100-dot","state":"open","at":"1970-01-01T00:00:00Z"}"#, "\n",
+    )).unwrap();
+    let letter = concat!(
+        r#"{"from":"herder-hands-r","to":["pro100-dot"],"text":"Work","at":"1970-01-01T00:00:00Z"}"#, "\n",
+    );
+    let unrelated = concat!(
+        r#"{"from":"pro100-dot","replyTo":7,"text":"Another item","at":"1970-01-01T00:20:00Z"}"#, "\n",
+    );
+    std::fs::write(&mail_path, format!("{letter}{unrelated}")).unwrap();
+    let watch = |minute: i64| {
+        let mut context = ctx("member-window");
+        context.now_ms = minute * 60_000;
+        call(&store, "goal_list", json!({"watch":{
+            "topic":"watch-plan","id":"a","member":"pro100-dot","givenMs":0,
+            "letterTopic":"watch-mail","letterSeq":1
+        }}), &context).unwrap()["watch"].clone()
+    };
+    assert_eq!(watch(20)["step"], "wait");
+    assert_eq!(watch(29)["step"], "wait");
+    assert_eq!(watch(30)["step"], "back");
+    assert_eq!(watch(30)["note"], "pro100-dot did not take it within 30 minutes.");
+    let accepted = concat!(
+        r#"{"from":"pro100-dot","replyTo":1,"text":"On it","at":"1970-01-01T00:20:00Z"}"#, "\n",
+    );
+    std::fs::write(&mail_path, format!("{letter}{unrelated}{accepted}")).unwrap();
+    assert_eq!(watch(32)["step"], "wait", "a valid take at twenty minutes survives the original thirty-minute deadline");
+}
