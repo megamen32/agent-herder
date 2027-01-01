@@ -110,14 +110,23 @@ def pack(binaries, web, version, sha, out, *, target=TARGET):
     root = out / "agent-herder"
     (root / "bin").mkdir(parents=True)
     for source in sorted(p for p in binaries.iterdir() if p.name not in ("SOURCE_SHA", "SHA256SUMS")):
-        shutil.copy(source, root / "bin" / source.name)
-        (root / "bin" / source.name).chmod(0o755)
+        destination = root / "bin" / source.name
+        if source.name == "typescript" and source.is_dir():
+            shutil.copytree(source, destination)
+        else:
+            shutil.copy(source, destination)
+            destination.chmod(0o755)
     shutil.copytree(web, root / "web-static")
     repo = Path(__file__).resolve().parents[1]
     shutil.copy(repo / "LICENSE", root / "LICENSE")
     shutil.copy(repo / "scripts/install.sh", root / "install.sh")
     shutil.copy(repo / "scripts/start-local.py", root / "start-local.py")
     shutil.copy(repo / "scripts/platform_service.py", root / "platform_service.py")
+    if target == TARGET:
+        build_keeper = root / "build-keeper"
+        build_keeper.mkdir()
+        for member in ("install.sh", "build_lease.py", "machines.json"):
+            shutil.copy(repo / "deploy/build-keeper" / member, build_keeper / member)
     (root / "VERSION").write_text(version + "\n")
     (root / "SOURCE_SHA").write_text(sha + "\n")
     (root / "TARGET").write_text(target + "\n")

@@ -27,7 +27,7 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
             let options: Vec<_> = q["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             Some(json!({
                 "id":format!("workflow:{run_id}:{question_id}"),"kind":"user","question":text,
-                "source":"workflow","status":"pending","read_only":false,"title":run["metadata"]["workflow_name"].as_str().unwrap_or(run_id),
+                "source":"workflow","status":"pending","read_only":false,"title":run["metadata"]["workflow_name"],
                 "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true,"_key":q["form_key"],
                 "asked_at":q["created_at"]
             }))
@@ -537,7 +537,7 @@ mod claude_http_tests {
         let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base=format!("http://{}",listener.local_addr().unwrap());
-        let server=tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap()});
+        let server=tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false,false)).await.unwrap()});
         let client=reqwest::Client::builder().no_proxy().build().unwrap();
         let read=||client.get(format!("{base}/api/human-questions"));
         let listing=read().send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();

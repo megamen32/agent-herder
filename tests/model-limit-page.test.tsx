@@ -41,13 +41,17 @@ it("the shared page rows keep a real zero distinct from invalid and missing esti
 
 it("the page model section compares remaining tokens, leaving rate prose inside closed details", () => {
   const subscriptions: Subscription[] = [
-    { id: "first", accountId: "fixture:first", title: "Первый", known: true, windows: [], left: [{ model: "gpt-6.2-sol", tokens: 80e6 }, { model: "gpt-6.3-astra", tokens: 40e6 }] },
+    { id: "first", accountId: "fixture:first", title: "Первый", known: true, windows: [], left: [{ model: "gpt-6.2-sol", tokens: 80e6, items: 21 }, { model: "gpt-6.3-astra", tokens: 40e6, items: 2 }] },
     { id: "second", accountId: "fixture:second", title: "Второй", known: true, windows: [], left: [{ model: "claude-opus-5-6", tokens: 20e6 }] },
     { id: "third", accountId: "fixture:third", title: "Третий", known: true, windows: [] },
   ];
   const html = renderToStaticMarkup(<ModelLimitSection subscriptions={subscriptions} accounts={[{ ...account, accountId: "fixture:first", title: "Первый" }]} />).replace(/<!-- -->/g, "");
   const visible = html.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, "");
   expect(visible.match(/class="limit-left-fill" style="width:[^"]+"/g)).toEqual([100,50,25].map(width => `class="limit-left-fill" style="width:${width}%"`));
+  const labels = [...visible.matchAll(/class="limit-left-label"><span>([^<]+)<\/span><b>([^<]+)<\/b>/g)];
+  expect(labels.map(([, model, label]) => [model, label.split(" · ")[1] ?? null])).toEqual([
+    ["GPT-6.2 Sol", "≈ 21 дело"], ["GPT-6.3 Astra", "≈ 2 дела"], ["Claude Opus 5.6", null],
+  ]);
   expect(visible).toContain("Нет оценки"); expect(visible).not.toContain("1 % недели"); expect(visible).not.toContain("За те же токены");
   expect(html).toContain("1 % недели = 74 млн токенов"); expect(html).toContain("Подробности");
   expect(html.match(/>Первый</g)).toHaveLength(1);
