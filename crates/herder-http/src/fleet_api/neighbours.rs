@@ -67,3 +67,37 @@ fn the_snapshot_answers_listings_of_one_instance_and_nothing_else() {
     let scope = json!({"scope":"callback_waits","instance_ref":"a"});
     assert!(!snapshot_answers("session_list", &scope), "callback wait reads must go to the actual scoped owner, never the ordinary inventory cache");
 }
+
+
+#[cfg(test)]
+#[tokio::test]
+async fn incomplete_discovery_keeps_available_graph_but_never_marks_it_complete() {
+    use herder::application::fleet::meshd::neighbours::Call;
+    let call: Call = Arc::new(|key, tool, _| Box::pin(async move {
+        if key == "silent" {
+            return Err("meshd_send_failed");
+        }
+        if tool == "discover_instances" {
+            return Ok(json!({"instances":[{"node_ref":"remote","instance_ref":"one","harness":"codex"}]}));
+        }
+        if tool == "session_list" {
+            return Ok(json!({"scope":"authorized_callback_waits","complete":true,
+                "process_waits_complete":true,"next_cursor":null,"external_waits":[],
+                "sessions":[{"session_ref":"child","callback_wait_graph":{
+                    "scope":"authorized_child_instance","complete":true,
+                    "edges":[{"target":"child","waiter":"parent","queued":1,"in_flight":0}]}}]}));
+        }
+        Err("unsupported")
+    }));
+    for (keys, expected_complete) in [
+        (vec!["available".to_owned()], true),
+        (vec!["available".to_owned(), "silent".to_owned()], false),
+    ] {
+        let neighbours = Neighbours::new("local", keys, call.clone());
+        let (peers, coverage) = peers_from(&neighbours, neighbours.everyone().await);
+        assert_eq!(peers.len(), 1);
+        let graph = super::fleet::callback_waits_from_discovery(peers, coverage).await;
+        assert_eq!(graph["complete"], expected_complete);
+        assert_eq!(graph["sessions"][0]["callback_wait_graph"]["edges"][0]["waiter"], "parent");
+    }
+}
