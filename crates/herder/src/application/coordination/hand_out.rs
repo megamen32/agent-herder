@@ -13,6 +13,8 @@ mod accounts;
 mod ladder;
 mod pace;
 mod route;
+mod restart;
+pub(super) use restart::restart_interruption;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
@@ -398,15 +400,6 @@ const RUNS: u32 = 3;
 const LOST_PAUSE_MS: i64 = 30 * 60_000;
 /// No place compiled the draft; it is tried again after this.
 const NO_BUILDS_PAUSE_MS: i64 = 6 * 3_600_000;
-
-/// The first line is the host's terminal error, not the route's diagnostic history.
-pub(super) fn restart_interruption(answer: &Answer) -> bool {
-    answer.outcome == Ended::Lost && matches!(
-        answer.result.lines().next().map(|line| line.strip_prefix("Error: ").unwrap_or(line)),
-        Some("Interrupted before FastAgent confirmed a native session; task was not replayed"
-            | "FastAgent was interrupted and could not restart the worker")
-    )
-}
 
 /// Closed, given to stronger models or a fresh worker, and after `RUNS` back to whoever filed it.
 pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {

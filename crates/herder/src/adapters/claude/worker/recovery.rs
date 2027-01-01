@@ -169,13 +169,15 @@ fn reconcile_with(
                         follow_dir(dir);
                         return Ok(row);
                     },
-                    Err(SpawnFailure::BeforeSpawn(_))=>"failed",
+                    Err(SpawnFailure::BeforeSpawn(_))=>{
+                        if let Some(reason) = interruption_failure {
+                            row["info"]["failure"] = json!(reason);
+                        }
+                        "failed"
+                    },
                 }
             }
         };
-        if status == "failed" && let Some(reason) = interruption_failure {
-            row["info"]["failure"] = json!(reason);
-        }
         row["info"]["status"] = json!(status);
         row["info"]["nativeLastTurn"]["status"] =
             json!(if stopped { "interrupted" } else { "failed" });

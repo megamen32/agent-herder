@@ -1,9 +1,9 @@
 //! FastAgent as a coding worker: the shared durable runner starts one `go` per turn.
 use crate::adapters::claude::worker::{
-    Driver, Outcome, TASK, atomic, ended, now, record_process, recovery_attempts, serve_driver,
-    supervise, uuid,
+    atomic, ended, now, record_process, recovery_attempts, serve_driver, supervise, uuid, Driver,
+    Outcome, TASK,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     env,
     fs::{self, File},
@@ -35,7 +35,7 @@ pub fn serve() -> io::Result<()> {
         home: "FAST_AGENT_HOME",
         default_model: "responses.gpt-6.3-astra?reasoning=low",
         punctuation: b"._-:?=&/+",
-        interruption_failure: Some("FastAgent was interrupted and could not restart the worker"),
+        interruption_failure: Some(crate::error::FAST_AGENT_RESTART_UNAVAILABLE),
         execute,
     };
     serve_driver(&driver, "", None)
@@ -326,12 +326,23 @@ fn execute_cli(dir: &Path, row: &mut Value) -> io::Result<Outcome> {
     let host = session::hostname();
     let started = chrono::Utc::now();
     let mut last_scan = None;
-    let mut child = cmd
+    let mut child = match cmd
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
-        .spawn()?;
+        .spawn()
+    {
+        Ok(child) => child,
+        // A recovery generation never started a CLI; this exact boundary
+        // is not a failure of a running worker.
+        Err(_) if attempt != 0 => {
+            return Ok(Outcome::Failed(
+                crate::error::FAST_AGENT_RESTART_UNAVAILABLE.into(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     record_process(dir, row, &mut child)?;
     let pid = child.id();
     let mut discover = |force| {
