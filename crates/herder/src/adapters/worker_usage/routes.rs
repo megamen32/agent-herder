@@ -5,6 +5,31 @@ use crate::application::coordination::worker_models::{WorkerModels, pick};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Translate local provider namespaces to the vendor namespace used by public
+/// model catalogs. This does not resolve or modify the model version.
+pub(crate) fn catalog_provider(provider: &str) -> &str {
+    match provider {
+        "opencodex" | "codex" | "ocx" => "openai",
+        "claude-code" | "claude" => "anthropic",
+        "zai-coding-plan" | "zhipuai-coding-plan" | "zhipuai" | "zhipu" | "zai" | "glm" => "z-ai",
+        "minimax-coding-plan" => "minimax",
+        other => other,
+    }
+}
+
+#[test]
+fn catalog_provider_preserves_unrelated_namespaces() {
+    for (provider, vendor) in [
+        ("opencodex", "openai"),
+        ("claude-code", "anthropic"),
+        ("zhipuai-coding-plan", "z-ai"),
+        ("minimax-coding-plan", "minimax"),
+        ("another", "another"),
+    ] {
+        assert_eq!(catalog_provider(provider), vendor);
+    }
+}
+
 #[test]
 fn pins_and_prices_follow_model_id() {
     let config = json!({"providers":{"opencodex":{"models":{"night":{"modelID":"main/gpt-6.3-astra"},"side":{"modelID":"p4a08eb/gpt-6.3-astra"}}}}});
@@ -61,6 +86,7 @@ fn a_distinct_provider_key_keeps_its_named_account_in_quota_reads() {
     })).unwrap();
     let selected = routes.reachable(&plan, "zhipuai-coding-plan/zhipu/glm-5.3-flash", &BTreeMap::new(), &settings);
     assert_eq!(selected["accounts"][0]["backend_id"], "zhipu");
+    assert_eq!(selected["accounts"][0]["quota_target_id"], "key-pinned");
     assert_eq!(selected["accounts"][0]["windows"][0]["used_percent"], 10);
     let absent = routes.reachable(&json!({"provider":"glm"}), "zhipuai-coding-plan/zhipu/glm-5.3-flash", &BTreeMap::new(), &settings);
     assert_eq!(absent["accounts"][0]["backend_id"], "zhipu");
@@ -244,6 +270,9 @@ impl Routes {
             let found = plan["accounts"].as_array().and_then(|rows| rows.iter().find(is_key))
                 .or_else(|| Some(plan).filter(is_key));
             let mut row = found.cloned().unwrap_or_else(|| json!({}));
+            if let Some(source) = found {
+                row["quota_target_id"] = json!(source["backend_id"].as_str().unwrap_or_else(|| model_plan(model)));
+            }
             row["backend_id"] = json!(alias);
             return json!({"provider":plan["provider"], "accounts":[row]});
         }
@@ -285,6 +314,9 @@ impl Routes {
             // Do not fall back to the primary account when a pinned read failed.
             let mut row = found.cloned().unwrap_or_else(|| json!({}));
             row["plan_type"] = json!(found.map(|_| target));
+            if let Some(source) = found {
+                row["quota_target_id"] = json!(source["backend_id"].as_str().unwrap_or_else(|| model_plan(model)));
+            }
             row["backend_id"] = json!(alias);
             result["windows"] = Value::Null;
             result["pool"] = Value::Null;

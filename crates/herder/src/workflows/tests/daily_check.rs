@@ -6,11 +6,19 @@ fn iso(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-// What the system PATH of exec offers: no python3.11 of its own. The letters are read since a time.
-fn python(argv: &[Value]) -> &'static str {
+// What the system PATH of exec offers: no python3.11 of its own. The letters are read since a time;
+// `border` is what the mail border journal counts.
+fn python(argv: &[Value], border: usize) -> String {
     assert_eq!((&argv[0], &argv[1]), (&json!("bash"), &json!("-c")), "{argv:?}");
     assert!(argv[2].as_str().unwrap().contains("~/.local/bin/python3.11"), "{argv:?}");
-    if argv.len() == 7 { r#"{"failed":{"cloud_session_archived":2},"unconfirmed":9}"# } else { "88" }
+    if argv.len() != 7 {
+        return "88".into();
+    }
+    // The journal of what the mail border could not tell; then the wake lines.
+    if argv[5].as_str().unwrap().contains("mail-border") {
+        return format!(r#"{{"count":{border},"members":{}}}"#, if border == 0 { "[]".into() } else { format!(r#"[["stranger",{border}]]"#) });
+    }
+    r#"{"failed":{"cloud_session_archived":2},"unconfirmed":9}"#.into()
 }
 
 fn failed(id: &str, name: &str, at: i64) -> Value {
@@ -23,15 +31,17 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
 }
 
 fn morning_with_archive(at: i64, tasks: &Value, refused: bool, archive: &Value) -> (Value, Value, String) {
-    morning_using_reads(at, tasks, refused, archive, None)
+    morning_using_reads(at, tasks, refused, archive, None, 0)
 }
 
+// `border` is what the mail border journal counts.
 fn morning_using_reads(
     at: i64,
     tasks: &Value,
     refused: bool,
     archive: &Value,
     store: Option<(&WorkflowApplication, &Path, &str)>,
+    border: usize,
 ) -> (Value, Value, String) {
     let source = compile_workflow(include_str!("../../../workflows/daily-check.ts")).unwrap();
     let (mut journal, mut letter, mut saved) = (Journal::new(), Value::Null, String::new());
@@ -67,7 +77,7 @@ fn morning_using_reads(
                 ("exec", _) => {
                     let argv = call.args["argv"].as_array().unwrap();
                     assert_eq!(call.args["timeoutMs"], Value::Null, "a busy engine starts a process late: {argv:?}");
-                    let stdout = if argv[0] == "ps" { "2.5 1024 3600" } else { python(argv) };
+                    let stdout = if argv[0] == "ps" { "2.5 1024 3600".to_owned() } else { python(argv, border) };
                     json!({"exitCode": 0, "stdout": stdout, "truncated": false})
                 }
                 ("sleep", _) => Value::Null,
@@ -130,7 +140,17 @@ fn morning_using_reads(
                     journal.insert(call.key.clone(), JournalValue::Err { ok: false, error: "refused: source_unavailable".into(), rev: 0, issued_rev: 0 });
                     continue;
                 }
-                ("herder", Some("goal_list")) => json!({"tasks": tasks}),
+                ("herder", Some("goal_list")) => {
+                    assert_eq!(call.args["args"]["all"], true);
+                    json!({"tasks": tasks})
+                }
+                // The last completed memory tidy run is read in full for its projects, not as a replacement lookup.
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "memory-tidy-daily" => {
+                    let query = &call.args["args"];
+                    assert_eq!(query["state"], "completed");
+                    assert_eq!(query["limit"], 1);
+                    json!({"runs": []})
+                }
                 ("herder", Some("workflow_runs")) if call.args["args"]["name"].is_string() => {
                     let query = &call.args["args"];
                     assert_eq!(query["view"], "summary");
@@ -192,7 +212,7 @@ fn daily_check_run_file_stays_under_one_megabyte_with_large_reads() {
     let job = app.jobs.start("workflow", "daily-check:record-size", None).unwrap();
     let tasks = json!([{"id":"test","state":"done","text":"z".repeat(600_000)}]);
     let archive = json!({"host_id": "archive", "ok": true, "state": "ok"});
-    let (result, _, _) = morning_using_reads(1_798_437_600_000, &tasks, true, &archive, Some((&app, &database, &job.id)));
+    let (result, _, _) = morning_using_reads(1_798_437_600_000, &tasks, true, &archive, Some((&app, &database, &job.id)), 0);
     assert_eq!(result["metrics"]["failed"], 4);
     let bytes = check_size(&database, &job.id);
     eprintln!("daily-check run file: {bytes} bytes");
@@ -221,11 +241,17 @@ fn a_good_morning_runs_in_the_engine_and_is_filed_under_its_moscow_day() {
 fn an_item_is_stale_after_a_day_without_a_change() {
     let at = 1_798_437_600_000;
     let (result, ..) = morning(at, &json!([
-        {"id": "old", "from": "a", "state": "open", "at": iso(at - DAY)},
+        {"id": "old", "from": "a", "state": "open", "standing": "free", "at": iso(at - DAY), "after": ["closed"]},
         {"id": "fresh", "from": "a", "state": "open", "at": iso(at - DAY + 1)},
         {"id": "closed", "from": "a", "state": "done", "at": iso(at - 9 * DAY)},
+        {"id": "waiting-for-input", "from": "a", "state": "open", "standing": "after", "at": iso(at - 2 * DAY)},
+        {"id": "scheduled", "from": "a", "state": "open", "standing": "later", "at": iso(at - 2 * DAY)},
+        {"id": "just-released", "from": "a", "state": "open", "standing": "free", "at": iso(at - 2 * DAY), "after": [" CLOSED-NOW "]},
+        {"id": "closed-now", "from": "a", "state": "cancelled", "at": iso(at - DAY + 1)},
+        {"id": "stale-active", "from": "a", "state": "active", "standing": "free", "at": iso(at - DAY), "after": ["closed-now"]},
     ]), false);
-    assert_eq!(result["faults"], json!({"stale": "1 unchanged for 24h: old"}), "{result}");
+    assert_eq!(result["metrics"]["stale"], 2, "{result}");
+    assert_eq!(result["faults"], json!({"stale": "2 unchanged for 24h: old, stale-active"}), "{result}");
 }
 
 // Letter 285 of 28.12.2026 made repair work of a wait, of a failure that a newer run had replaced and of a one-off.
@@ -259,7 +285,6 @@ fn an_archive_answer_filled_to_the_limit_is_a_note_not_a_fault() {
     assert!(text.contains("GrepMesh found enough and skipped oversized bodies on archive (Hit limit reached; oversized bodies not searched)"), "{text}");
 }
 
-// A deadline stops the search before the answer is full: oversized bodies were never looked at,
 // so the host stays a fault and the note still says what is missing.
 #[test]
 fn an_archive_search_that_ran_out_of_time_stays_a_fault() {
@@ -268,4 +293,16 @@ fn an_archive_search_that_ran_out_of_time_stays_a_fault() {
         &json!({"host_id": "archive", "ok": false, "state": "partial", "error": "Global cloud text deadline; oversized bodies not searched"}));
     assert_eq!(result["faults"]["meshFailures"], "meshFailures: archive (Global cloud text deadline; oversized bodies not searched)");
     assert!(letter["text"].as_str().unwrap().contains("GrepMesh out of time on archive (Global cloud text deadline; oversized bodies not searched)"), "{letter}");
+}
+
+// A member herder knows no account or model of is herder's own fault: counted and filed, gone when a repair ends the cases.
+#[test]
+fn a_letter_held_for_an_unknown_member_is_counted_and_filed() {
+    let at = 1_798_437_600_000;
+    let archive = json!({"host_id": "archive", "ok": true, "state": "ok"});
+    let (result, letter, _) = morning_using_reads(at, &json!([]), false, &archive, None, 2);
+    assert_eq!(result["faults"], json!({"mailBorder": "mailBorder: 2 letters to a member whose account or model herder does not know: stranger (2)"}), "{result}");
+    assert!(letter["text"].as_str().unwrap().contains("mailBorder: 2 (yesterday —)"), "{letter}");
+    let (repaired, _, _) = morning_using_reads(at, &json!([]), false, &archive, None, 0);
+    assert_eq!(repaired["faults"], json!({}), "{repaired}");
 }

@@ -129,6 +129,48 @@ fn a_late_answer_does_not_touch_an_item_the_hand_out_took_back() {
 }
 
 #[test]
+fn the_next_mailed_member_keeps_the_offer_when_the_previous_one_answers_late() {
+    let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "one", None) });
+    let give = |file: &str, member: &str| {
+        let mut offer = line(member, "x", Some(GoalState::Open));
+        offer.assignee = Some(member.into());
+        offer.goal.at = Some("1970-01-01T00:00:00Z".into());
+        after(file, offer)
+    };
+    let (file, _) = after(&file, line("herder-hands-r", "x", Some(GoalState::Active)));
+    let (file, _) = give(&file, "first");
+    let (file, _) = after(&file, TaskLine {
+        assignee: Some("herder-hands-r".into()),
+        ..line("herder-hands-r", "x", Some(GoalState::Active))
+    });
+    let (file, offered) = give(&file, "second");
+    assert_eq!(offered.task.assignee.as_deref(), Some("second"));
+    assert_eq!(offered.asked, None, "only the workflow sends the offer");
+    // Reload from the journal, including after the ordinary one-hour offer
+    // window: a letter reply could have taken the job without setting active.
+    let channel = fold(&file);
+    let clock = Clock { now_ms: ANSWER_MS + 1, ..CLOCK };
+    for late in [
+        line("first", "x", Some(GoalState::Active)),
+        line("first", "x", Some(GoalState::Blocked)),
+        done("first", "x"),
+    ] {
+        let late = decide_task(&channel, "roadmap", late, &clock).unwrap();
+        assert_eq!((late.held_by.as_deref(), late.line), (Some("second"), None));
+        assert_eq!(late.task.goal.state, GoalState::Open);
+    }
+    let (_, taken) = after(&file, line("second", "x", Some(GoalState::Active)));
+    assert_eq!(taken.task.assignee.as_deref(), Some("second"));
+    assert_eq!(taken.task.goal.state, GoalState::Active);
+    let (file, handed_back) = after(&file, TaskLine {
+        assignee: Some("herder-hands-r".into()),
+        ..line("herder-hands-r", "x", Some(GoalState::Active))
+    });
+    assert_eq!(handed_back.task.assignee.as_deref(), Some("herder-hands-r"));
+    assert_eq!(fold(&file).tasks["x"], handed_back.task);
+}
+
+#[test]
 fn filing_the_same_words_twice_keeps_the_work_and_reopens_a_closed_item() {
     let (file, new) = after("", filed("chat", "one", None));
     let (file, _) = after(&file, line("a", &new.task.id, Some(GoalState::Active)));
@@ -240,9 +282,10 @@ fn hand_written_items_fold() {
     assert!(channel.goals.is_empty(), "not a's own goal");
 }
 
-/// Done is a claim: whoever filed the item knows how to check it.
+/// The closing letter is a notice: id, the result with the PR, and the one way
+/// back. It assigns no checking task.
 #[test]
-fn an_item_closed_by_another_agent_goes_back_to_its_author_for_a_check() {
+fn an_item_closed_by_another_agent_tells_its_author_with_no_task() {
     let mut item = filed("chat", "admin is broken", None);
     item.goal.check = Some("the page opens".into());
     let (file, _) = after(TEAM, item);
@@ -252,7 +295,7 @@ fn an_item_closed_by_another_agent_goes_back_to_its_author_for_a_check() {
     let channel = fold(&file);
     let letter = channel.posts.last().unwrap();
     assert_eq!((letter.from.as_str(), letter.to.as_slice()), ("dot", ["chat".to_owned()].as_slice()));
-    for part in ["PR 1", "the page opens", "\"state\":\"open\"", "\"assignee\":\"dot\""] {
+    for part in ["PR 1", "the page opens", "check it yourself", "\"state\":\"open\"", "\"assignee\":\"dot\""] {
         assert!(letter.text.contains(part), "lacks {part}: {}", letter.text);
     }
     let (_, again) = after(&file, done("dot", &id));
@@ -270,6 +313,17 @@ fn an_author_who_closes_its_own_item_gets_no_letter() {
     let id = fold(&file).tasks.values().next().unwrap().id.clone();
     let letters = fold(&file).posts.len();
     assert_eq!(fold(&after(&file, done("chat", &id)).0).posts.len(), letters);
+}
+
+/// `reached` names everyone the change wrote to, as its letters name them.
+#[test]
+fn the_decision_names_everyone_the_change_wrote_to() {
+    let (file, asked) = after(TEAM, filed("chat", "admin is broken", None));
+    assert_eq!(asked.reached, ["dot"], "the member of the area is asked");
+    let id = fold(&file).tasks.values().next().unwrap().id.clone();
+    let (file, closed) = after(&file, done("dot", &id));
+    assert_eq!(closed.reached, ["chat"], "the author gets the letter for a check");
+    assert_eq!(after(&file, done("dot", &id)).1.reached, Vec::<String>::new(), "nothing is written, so nobody is reached");
 }
 
 #[test]

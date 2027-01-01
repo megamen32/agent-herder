@@ -68,6 +68,8 @@ fn filled(args: &Value, field: &str) -> bool {
 /// Pure: herder's own tool, called twice with the same arguments, does its work at most once.
 fn own_tool_repeats(tool: &str, args: &Value) -> bool {
     match tool {
+        #[cfg(unix)]
+        "memory_tidy_prepare" | "memory_tidy_apply" => true,
         "mailbox_post" => filled(args, "nonce"),
         "mailbox_join" => true,
         _ => catalog::dispatch(tool, args.clone())

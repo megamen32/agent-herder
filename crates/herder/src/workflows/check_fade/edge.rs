@@ -1,6 +1,6 @@
 use super::*;
 use crate::workflows::{PendingCall, WorkflowApplication};
-use futures_util::{stream, StreamExt};
+use futures_util::{future::BoxFuture, stream, StreamExt};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -41,11 +41,14 @@ pub(in crate::workflows) async fn run(
             // Always give never-read stops a turn. Retry ambiguous and unavailable reads
             // on a later day, rather than fabricating a negative observation.
             work.sort_by_key(|(_, s)| (s.last_lookup, s.seen));
-            let facts: Vec<_> = stream::iter(work.into_iter().take(32))
-                .map(|(key, stop)| async move { (key.clone(), follow(stop).await) })
-                .buffer_unordered(8)
-                .collect()
-                .await;
+            // Own each lookup in a Send future so the workflow executor can spawn
+            // this operation without a higher-ranked borrow from the ledger.
+            let lookups: Vec<BoxFuture<'static, Lookup>> = work
+                .into_iter()
+                .take(32)
+                .map(|(key, stop)| lookup(key.clone(), stop.clone()))
+                .collect();
+            let facts: Vec<_> = stream::iter(lookups).buffer_unordered(8).collect().await;
 
             // Do not write a stale copy over a merge-green scan (or an overlapping daily).
             for _ in 0..3 {
@@ -137,6 +140,10 @@ struct CheckRun {
 struct RunHead {
     workflow_id: u64,
     head_sha: String,
+}
+
+fn lookup(key: String, stop: Stop) -> BoxFuture<'static, Lookup> {
+    Box::pin(async move { (key, follow(&stop).await) })
 }
 
 async fn follow(stop: &Stop) -> Option<(Option<Green>, bool)> {
