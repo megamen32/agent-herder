@@ -81,6 +81,13 @@ pub fn visible(post: &Post, now_ms: i64) -> bool {
     post.expires_at_ms.is_none_or(|expires| expires > now_ms)
 }
 
+/// The mail convention, not an access check: names can be self-declared.
+pub fn visible_to(post: &Post, me: Option<&str>) -> bool {
+    post.audience.as_ref().is_none_or(|audience| {
+        me.is_some_and(|me| post.from == me || audience.iter().any(|member| member == me))
+    })
+}
+
 /// Letters for `me` that came after the last one `me` read or wrote.
 pub fn unread_for<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Post> {
     let seen = channel.read.get(me).copied().unwrap_or(0);
@@ -90,6 +97,7 @@ pub fn unread_for<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Po
         .iter()
         .filter(|post| {
             post.from != me
+                && visible_to(post, Some(me))
                 && visible(post, now_ms)
                 && (role_wait(channel, me, post.seq).is_some()
                     || (post.seq > seen && !given(post.seq) && !only_roles(channel, post, me)))
@@ -147,6 +155,18 @@ pub fn decide_post(
     at: &str,
     new_id: &str,
 ) -> Result<PostDecision, Code> {
+    decide_post_for(channel, input, None, now_ms, at, new_id)
+}
+
+/// Like `decide_post`, with the audience already decided at the mailbox boundary.
+pub(crate) fn decide_post_for(
+    channel: &Channel,
+    input: PostInput<'_>,
+    audience: Option<&[String]>,
+    now_ms: i64,
+    at: &str,
+    new_id: &str,
+) -> Result<PostDecision, Code> {
     let from = validate_member(input.from)?;
     if input.text.is_empty() {
         return Err("empty_text");
@@ -188,6 +208,7 @@ pub fn decide_post(
         kind: input.kind,
         tag: input.tag,
         to: input.to,
+        audience: audience.map(<[String]>::to_vec),
         reply_to: input.reply_to,
         text: input.text.into(),
         paths: input.paths,

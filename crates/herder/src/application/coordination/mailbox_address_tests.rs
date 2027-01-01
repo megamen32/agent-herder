@@ -145,6 +145,20 @@ fn a_letter_of_any_length_or_author_is_copied() {
 }
 
 #[test]
+fn a_scoped_role_copy_keeps_the_member_who_was_screened() {
+    let source = channel(&[r#"{"from":"sender","text":"letter","to":["coordinator@bezhands"],"audience":["old"]}"#]);
+    let target = channel(&[&holder_line("new", NOW + TERM)]);
+    let topics = [("bezhands".to_owned(), target.clone())];
+    let copy = forwards("agents", &source, &topics, NOW).remove(0);
+    let line = forward_outcome(&target, &copy, NOW, "at", "copy").line.unwrap();
+    let posted = channel(&[&line]);
+    let letter = &posted.posts[0];
+    assert!(super::super::channel::visible_to(letter, Some("old")));
+    assert!(!super::super::channel::visible_to(letter, Some("new")));
+    assert!(!super::super::channel::calls_for(&target, letter, "new"));
+}
+
+#[test]
 fn a_join_with_a_role_writes_the_role_and_says_how_it_went() {
     let fresh = channel(&[]);
     let extras = JoinExtras { role: Some("coordinator".into()), ..JoinExtras::default() };

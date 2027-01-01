@@ -99,7 +99,8 @@ impl OwnerCoordination {
             if let Some(border) = border.as_ref().filter(|border| border.none()) {
                 return Ok(border.warning());
             }
-            let mut result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            let audience = border.as_ref().and_then(mail_border::Border::audience);
+            let mut result = mailbox::call_with_audience(&channels, &name, args, &context, jobs.as_deref(), audience)?;
             if let Some(border) = border {
                 border.merge(&mut result);
             }

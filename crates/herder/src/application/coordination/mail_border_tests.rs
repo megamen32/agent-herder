@@ -188,3 +188,21 @@ fn a_letter_to_everyone_is_named_once_as_the_whole_topic() {
     let allowed = [facts(&models, "astra-pro100", None, None)];
     assert_eq!(audience("films", &films, &allowed), None);
 }
+
+#[test]
+fn readback_audience_pins_the_approved_members_not_the_addresses() {
+    let member = |name: &str| Facts {
+        member: name.into(),
+        account: None,
+        model: None,
+        service: None,
+        session: None,
+    };
+    let directed = [
+        (Some("cutter@films".into()), member("current-holder"), Verdict::Allowed),
+        (Some("stranger".into()), member("stranger"), Verdict::Unknown(vec!["account"])),
+    ];
+    assert_eq!(approved_audience(&directed, vec![], false), ["current-holder"]);
+    assert_eq!(approved_audience(&directed, vec![], true), ["current-holder", "stranger"]);
+    assert_eq!(approved_audience(&[], vec!["z".into(), "a".into(), "a".into()], false), ["a", "z"]);
+}
