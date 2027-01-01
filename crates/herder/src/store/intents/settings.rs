@@ -1,8 +1,10 @@
 //! Durable setting writes and reads with compare-and-set and one-shot admission.
 
+#[cfg(target_os = "linux")]
+use super::super::change_signal::{pulse, Topic};
 use super::super::Writer;
 use super::types::*;
-use rusqlite::{OptionalExtension, Result, TransactionBehavior, params};
+use rusqlite::{params, OptionalExtension, Result, TransactionBehavior};
 
 impl Writer {
     pub fn put_setting_once(
@@ -12,9 +14,23 @@ impl Writer {
         value: &str,
         now: &str,
     ) -> Result<SettingAdmission> {
-        if [scope, key, value, now]
-            .iter()
-            .any(|part| part.is_empty() || part.len() > 65536)
+        self.put_setting_once_with_companion(scope, key, value, now, None)
+    }
+
+    /// Keep a byte-identical legacy rule and its optional immutable proof in
+    /// one admission transaction. Proof-only or conflicting rows never admit
+    /// a new rule; a legacy exact replay may add its missing proof.
+    pub(crate) fn put_setting_once_with_companion(
+        &mut self,
+        scope: &str,
+        key: &str,
+        value: &str,
+        now: &str,
+        companion: Option<(&str, &str)>,
+    ) -> Result<SettingAdmission> {
+        let invalid = |part: &str| part.is_empty() || part.len() > 65536;
+        if [scope, key, value, now].into_iter().any(invalid)
+            || companion.is_some_and(|(k, v)| k == key || invalid(k) || invalid(v))
         {
             return Ok(SettingAdmission::Conflict);
         }
@@ -28,18 +44,53 @@ impl Writer {
                 |row| row.get(0),
             )
             .optional()?;
-        let result = match stored {
-            Some(ref existing) if existing == value => SettingAdmission::Existing,
-            Some(_) => SettingAdmission::Conflict,
-            None => {
+        if stored
+            .as_ref()
+            .is_some_and(|existing| existing.as_str() != value)
+        {
+            return Ok(SettingAdmission::Conflict);
+        }
+        let mut add_companion = false;
+        if let Some((companion_key, companion_value)) = companion {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+                    params![scope, companion_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing
+                .as_ref()
+                .is_some_and(|v| v.as_str() != companion_value || stored.is_none())
+            {
+                return Ok(SettingAdmission::Conflict);
+            }
+            add_companion = existing.is_none();
+            if add_companion {
                 tx.execute(
                     "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES (?1,?2,?3,1,?4)",
-                    params![scope, key, value, now],
+                    params![scope, companion_key, companion_value, now],
                 )?;
-                SettingAdmission::Stored
             }
+        }
+        let result = if stored.is_some() {
+            SettingAdmission::Existing
+        } else {
+            tx.execute(
+                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES (?1,?2,?3,1,?4)",
+                params![scope, key, value, now],
+            )?;
+            SettingAdmission::Stored
         };
         tx.commit()?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = add_companion;
+        #[cfg(target_os = "linux")]
+        if (matches!(result, SettingAdmission::Stored) || add_companion)
+            && let Some(topic) = Topic::for_setting(scope)
+        {
+            pulse::committed(&self.connection, topic);
+        }
         Ok(result)
     }
 
@@ -71,10 +122,15 @@ impl Writer {
         {
             return Ok(false);
         }
-        Ok(self.connection.execute(
+        let updated = self.connection.execute(
             "UPDATE settings SET value_json=?3,revision=revision+1,updated_at=?4 WHERE scope=?1 AND setting_key=?2 AND revision=?5",
             params![scope,key,value,now,expected_revision]
-        )? == 1)
+        )? == 1;
+        #[cfg(target_os = "linux")]
+        if updated && let Some(topic) = Topic::for_setting(scope) {
+            pulse::committed(&self.connection, topic);
+        }
+        Ok(updated)
     }
 
     /// A periodic note that the next look can make again. It does not wait for
@@ -84,7 +140,8 @@ impl Writer {
         // Inside a transaction its commit decides, and SQLite refuses the change.
         let alone = self.connection.is_autocommit();
         if alone {
-            self.connection.pragma_update(None, "synchronous", "NORMAL")?;
+            self.connection
+                .pragma_update(None, "synchronous", "NORMAL")?;
         }
         let saved = self.connection.execute(
             "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)

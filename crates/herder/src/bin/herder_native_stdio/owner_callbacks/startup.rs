@@ -4,23 +4,6 @@ pub(super) fn start(bindings: &Weak<Roster<BoundOwner>>) {
     if let Some(owners) = snapshot(bindings) {
         enable_wal(owners.iter().map(|b| b.as_ref()));
     }
-    let cloud_bindings = bindings.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let Some(owners) = snapshot(&cloud_bindings) else {
-                break;
-            };
-            // A restart can pick a different primary if an adapter is offline.
-            let mut authorities = std::collections::HashSet::new();
-            for owner in owners
-                .iter()
-                .filter(|owner| authorities.insert(&owner.policy.db))
-            {
-                owner.server.poll_codex_cloud().await;
-            }
-        }
-    });
 }
 
 /// Enables WAL once per authority database. A failure keeps the current

@@ -178,7 +178,7 @@ test.each([
 test("a failed hand-out names what every tried place answered", () => {
   const error = (tried?: string[]) => Object.assign(new Error("last"), { tried });
   expect(failure(error())).toBe("Error: last");
-  expect(failure(error(["i/a: last"]))).toBe("Error: last");
+  expect(failure(error(["i/a: last"]))).toBe("Error: last\nPlaces tried:\n- i/a: last");
   expect(failure(error(["i/a: refused", "i/b: last"]))).toBe("Error: last\nPlaces tried:\n- i/a: refused\n- i/b: last");
 });
 
@@ -386,7 +386,7 @@ test.each([
 });
 
 /** A route of one Dot, then a model; `looks` are what herder says of the item given to the Dot. */
-async function member(looks: any[], answers: any[] = [], fallback = true, failMissReceipt = false) {
+async function member(looks: any[], answers: any[] = [], over: Record<string, any> = {}, available = true, failMissReceipt = false) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("sleep", async (ms: number) => { time += ms; });
@@ -394,11 +394,11 @@ async function member(looks: any[], answers: any[] = [], fallback = true, failMi
   const calls: any[] = [];
   const asked: any[] = [];
   const start = [{ id: "a", topic: "p", me: "herder-hands-1", prompt: "do a", folder: "/srv/p",
-    route: [{ members: ["pro100-dot", "maha-dot"] }, ...(fallback ? [{ instance: "oc", model: "glm" }] : [])] }];
+    route: [{ members: ["pro100-dot", "maha-dot"] }, { instance: "oc", model: "glm" }], ...over }];
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     calls.push([tool, args]);
     if (tool === "goal_list" && args.start) return { start };
-    if (tool === "goal_list" && args.hand) return { hand: { seen: [{ id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }], pick: { id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }, letter: "Fix it\n\nHow to answer" } };
+    if (tool === "goal_list" && args.hand) return { hand: { seen: [{ id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }], pick: available ? { id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" } : null, letter: "Fix it\n\nHow to answer" } };
     if (tool === "goal_list" && args.watch) {
       const watch = looks.shift();
       return { watch, taken: watch.taken };
@@ -448,6 +448,7 @@ test("a Dot takes the item by one letter and closes it", async () => {
   expect(watch).toMatchObject({ member: "pro100-dot", givenMs: 0, letterTopic: "roadmap", letterSeq: 4 });
 });
 
+const memberOnly = { route: [{ members: ["pro100-dot", "maha-dot"] }] };
 const missed = { step: "miss", note: "pro100-dot did not take it within 10 minutes.", late: "went on" };
 
 test("a silent Dot gives the item back without counting an extra try before the model", async () => {
@@ -457,7 +458,7 @@ test("a silent Dot gives the item back without counting an extra try before the 
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
-  expect(calls.find(([, args]) => args.answer)?.[1].answer.again).toBe(0);
+  expect(calls.find(([tool, args]) => tool === "goal_set" && args.answer)?.[1].answer.again).toBe(0);
   const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
   expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", replyTo: 4, nonce: "dot-miss-4" }]]);
 });
@@ -465,13 +466,13 @@ test("a silent Dot gives the item back without counting an extra try before the 
 test("a failed miss receipt does not strand the item with the Dot", async () => {
   const warn = vi.fn(async (_message: string) => {});
   vi.stubGlobal("log", warn);
-  const { result, calls, asked } = await member([missed], [], false, true);
+  const { result, calls, asked } = await member([missed], [], memberOnly, true, true);
   expect(result[0].outcome).toBe("unsent");
   expect(asked).toEqual([]);
   const receipt = calls.findIndex(([tool, args]) => tool === "mailbox_post" && args.nonce === "dot-miss-4");
   expect(receipt).toBeGreaterThan(-1);
   expect(calls[receipt + 1]).toMatchObject(["goal_set", { state: "active", assignee: "herder-hands-1" }]);
-  expect(calls.find(([, args]) => args.answer)?.[1].answer).toMatchObject({ outcome: "unsent", again: 0 });
+  expect(calls.find(([tool, args]) => tool === "goal_set" && args.answer)?.[1].answer).toMatchObject({ outcome: "unsent", again: 0 });
   expect(warn).toHaveBeenCalledWith(expect.stringContaining("receipt unavailable"));
 });
 
@@ -483,14 +484,40 @@ test("taking a probe is recorded once before finishing; a stalled accepted offer
   const receipts = calls.filter(([tool, args]) => tool === "mailbox_post" && args.nonce === "dot-taken-4");
   expect(receipts).toHaveLength(1);
   expect(receipts[0][1].replyTo).toBe(4);
-  expect(calls.find(([, args]) => args.answer)?.[1].answer.again).toBe(1);
+  expect(calls.find(([tool, args]) => tool === "goal_set" && args.answer)?.[1].answer.again).toBe(1);
 });
 
 test("a missed letter on a member-only route reopens without a run", async () => {
-  const { result, calls, asked } = await member([missed], [], false);
+  const { result, calls, asked } = await member([missed], [], memberOnly);
   expect(asked).toEqual([]);
   expect(result[0].outcome).toBe("unsent");
-  expect(calls.find(([, args]) => args.answer)?.[1].answer).toMatchObject({ outcome: "unsent", again: 0 });
+  expect(calls.find(([tool, args]) => tool === "goal_set" && args.answer)?.[1].answer).toMatchObject({ outcome: "unsent", again: 0 });
+});
+
+test("a head member has first refusal even with a measurement ladder", async () => {
+  const ordinary = { instance: "oc", model: "glm" };
+  const lower = { instance: "oc", model: "low" }, higher = { instance: "oc", model: "high" };
+  const over = { route: [{ members: ["pro100-dot"] }, lower, higher, ordinary], steps: [[lower], [higher]] };
+  const yes = { outcome: "done", result: "checked" };
+  const finished = await member([{ step: "done", note: "member checked" }], [yes], over);
+  expect(finished.calls.some(([tool, args]) => tool === "mailbox_post" && args.tag === "important")).toBe(true);
+  expect(finished.asked).toHaveLength(0);
+  expect(finished.result).toMatchObject([{ id: "a", outcome: "done" }]);
+
+  const returned = await member([{ step: "back", note: "member unavailable", late: "went on" }], [yes], over);
+  expect(returned.asked.map(call => call.route.map((p: any) => p.model))).toEqual([["low"]]);
+  expect(returned.asked[0].prompt).toContain("member unavailable");
+  expect(returned.result).toMatchObject([{ id: "a", outcome: "done" }]);
+
+  const full = await member([], [yes], over, false);
+  expect(full.calls.some(([tool, args]) => tool === "goal_list" && args.hand)).toBe(true);
+  expect(full.asked.map(call => call.route.map((p: any) => p.model))).toEqual([["low"]]);
+  expect(full.asked[0].prompt).toContain("No member");
+
+  const no = { outcome: "not_done", result: "not finished" };
+  const last = await member([], [no, no, yes], over, false);
+  expect(last.asked.map(call => call.route.map((p: any) => p.model))).toEqual([["low"], ["high"], ["glm"]]);
+  expect(last.calls.filter(([tool, args]) => tool === "goal_list" && args.hand)).toHaveLength(2);
 });
 
 test("a Dot's pushed PR ends the item as well", async () => {

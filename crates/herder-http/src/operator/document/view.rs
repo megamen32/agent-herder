@@ -164,14 +164,14 @@ impl Document {
                     .into_iter()
                     .flat_map(|m| m.keys().map(String::as_str)),
             )
-            .chain(["AGENT_HERDER_CHAT_INTRO_TOKEN"])
+            .chain(["AGENT_HERDER_CHAT_INTRO_TOKEN", "BUILD_LEASE_ENABLED"])
             .collect();
         for k in keys {
             let v = self.effective(k, &env, &vault);
             let private = secret(k);
             let mut s = summary(v.as_ref(), private);
             s["kind"] = json!(if private { "secret" } else { "value" });
-            let applied = v.is_none()
+            let applied = k == "BUILD_LEASE_ENABLED" || v.is_none()
                 || std::env::var(k).ok().as_deref() == v.as_ref().and_then(Value::as_str);
             record(
                 "herder.env",
