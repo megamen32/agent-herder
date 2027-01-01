@@ -105,6 +105,29 @@ fn recovery_age_limit_is_an_hour_until_the_owner_changes_it() {
     }
 }
 #[test]
+fn changing_the_recovery_limit_remembers_the_old_exclusive_cutoff() {
+    let now = 10 * 60 * 60_000u64;
+    let original = defaults(&no_env);
+    let unchanged = remember_expired(original.clone(), 60, now);
+    assert_eq!(unchanged.recover_expired_before_ms, None);
+
+    let mut wider = original;
+    wider.recover_within_minutes = 90;
+    let wider = remember_expired(wider, 60, now);
+    assert_eq!(wider.recover_expired_before_ms, Some(now - 60 * 60_000));
+
+    let mut narrower = wider.clone();
+    narrower.recover_within_minutes = 15;
+    let narrower = remember_expired(narrower, 90, now + 60_000);
+    assert_eq!(narrower.recover_expired_before_ms, wider.recover_expired_before_ms);
+
+    let mut wider_again = narrower;
+    wider_again.recover_within_minutes = 120;
+    let wider_again = remember_expired(wider_again, 15, now + 2 * 60_000);
+    assert_eq!(wider_again.recover_expired_before_ms, Some(now + 2 * 60_000 - 15 * 60_000));
+}
+
+#[test]
 fn parse_json_table() {
     assert_eq!(parse_json(b""), Ok(json!({})));
     assert_eq!(parse_json(b"  \n"), Ok(json!({})));

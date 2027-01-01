@@ -13,6 +13,8 @@ pub(super) struct Autostart {
     #[serde(default = "recover_within_minutes_by_default")]
     recover_within_minutes: u64,
     #[serde(default)]
+    recover_expired_before_ms: Option<u64>,
+    #[serde(default)]
     wait_for_quota: bool,
     #[serde(default)]
     fallback_for_quota: bool,
@@ -109,6 +111,9 @@ impl Autostart {
     ) -> bool {
         self.enabled(harness, id)
             && now_ms.is_some_and(|now| boundary.worked_within(self.recover_within_minutes, now))
+            && boundary.last_work_at_ms.is_some_and(|at| {
+                self.recover_expired_before_ms.is_none_or(|cutoff| at >= cutoff)
+            })
             && boundary
                 .ancestors
                 .iter()
@@ -159,6 +164,31 @@ pub(super) fn quota_policy(profile: &RecoveryProfile, harness: &str) -> QuotaPol
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn an_expired_session_stays_old_after_the_limit_grows_until_new_work() {
+    let now = 10 * 60 * 60_000u64;
+    let cutoff = now - 60 * 60_000;
+    let settings: Autostart = serde_json::from_value(serde_json::json!({
+        "version": 8, "enabled": true, "recoverWithinMinutes": 90,
+        "recoverExpiredBeforeMs": cutoff, "sessions": []
+    })).unwrap();
+    let boundary = |work| RecoveryBoundary {
+        turn_id: "failed-turn".into(), input_item_id: "input".into(), cwd: "/fixture".into(),
+        provider: "opencode".into(), model: None, started_at_ms: now - 70 * 60_000,
+        last_work_at_ms: work, failure: RecoveryFailure::Retryable, ancestors: vec![],
+    };
+    for (work, expected) in [
+        (Some(cutoff - 1), false),
+        (Some(cutoff), true),
+        (Some(now - 59 * 60_000), true),
+        (Some(now), true),
+        (None, false),
+    ] {
+        assert_eq!(settings.admits("opencode", "fixture", &boundary(work), Some(now)), expected, "{work:?}");
+    }
+}
 
 #[cfg(test)]
 #[test]

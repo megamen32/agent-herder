@@ -73,6 +73,8 @@ pub struct File {
     pub recover_on_failure: bool,
     pub recover_on_disconnect: bool,
     pub recover_within_minutes: u64,
+    /// Work older than this cutoff had already expired when a limit changed.
+    pub recover_expired_before_ms: Option<u64>,
     pub watchdog_enabled: bool,
     pub watchdog_interval_seconds: u64,
     pub stalled_turn_minutes: u64,
@@ -195,6 +197,7 @@ pub fn defaults(env: Env) -> File {
             "AGENT_HERDER_UNFINISHED_RECOVER_WITHIN_MINUTES",
             DEFAULT_RECOVER_WITHIN_MINUTES,
         ),
+        recover_expired_before_ms: None,
         watchdog_enabled: env("AGENT_HERDER_UNFINISHED_WATCHDOG").as_deref() == Some("true"),
         watchdog_interval_seconds: number("AGENT_HERDER_UNFINISHED_WATCHDOG_INTERVAL_SECONDS", 10),
         stalled_turn_minutes: number("AGENT_HERDER_UNFINISHED_STALLED_TURN_MINUTES", 2),

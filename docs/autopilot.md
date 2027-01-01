@@ -193,7 +193,13 @@ watchdog settings are preserved.
 the session's last work: a human message or agent output. A failed recovery
 attempt is not work, so a session that keeps failing also ages out. The owner
 reads the setting before every start and before every send; no restart is needed.
-`PUT /api/session-autostart` with only this field changes it.
+`PUT /api/session-autostart` with only this field changes it. When that API
+changes the limit, it also remembers the old cutoff in the same settings file:
+a session whose last work was already older than the old limit stays on the
+board, even if the limit is widened. Work exactly on the former boundary
+remains eligible; new human or agent work after the cutoff permits recovery
+again. Change the limit through the page or API, not by replacing the file:
+a direct file edit cannot record the old cutoff.
 
 At most three attempts follow one piece of work: at once, then after 2 and 10
 minutes. A human message or agent output starts a new count. A refused account

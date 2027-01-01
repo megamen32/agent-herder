@@ -1,5 +1,15 @@
 use super::*;
 
+/// Preserve sessions which had already aged out when the owner changed the limit.
+/// The cutoff is exclusive: work exactly at the former limit remains eligible.
+pub fn remember_expired(mut file: File, previous_minutes: u64, now_ms: u64) -> File {
+    if file.recover_within_minutes != previous_minutes {
+        let cutoff = now_ms.saturating_sub(previous_minutes.saturating_mul(60_000));
+        file.recover_expired_before_ms = Some(file.recover_expired_before_ms.unwrap_or(0).max(cutoff));
+    }
+    file
+}
+
 pub fn set_global(mut file: File, options: &GlobalOptions) -> File {
     if let Some(value) = options.enabled {
         file.enabled = value;
