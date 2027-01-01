@@ -177,6 +177,80 @@ fn a_one_time_question_requires_the_exact_recorded_worker() {
 }
 
 #[test]
+fn a_screened_role_delivery_remains_addressed_to_its_approved_member() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"films", "me":"astra-pro100", "role":"coordinator"
+    }));
+    let sent = call(&mail.store, "mailbox_post", letter("coordinator"));
+    assert_eq!(sent["post"]["to"], json!(["astra-pro100"]), "{sent}");
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"films", "me":"astra-maha", "role":"coordinator", "ownerSaid":"fixture takeover"
+    }));
+    let channel = fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap());
+    let post = channel.posts.iter().find(|post| post.from == "worker" && post.text == "the list is ready").unwrap();
+    use herder::application::coordination::channel::calls_for;
+    assert!(calls_for(&channel, post, "astra-pro100"));
+    assert!(!calls_for(&channel, post, "astra-maha"));
+}
+
+#[test]
+fn a_screened_cross_project_role_delivery_pins_the_exact_member() {
+    use herder::application::coordination::{channel::calls_for, mailbox_address::{forwards, forward_outcome}};
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"free", "me":"astra-pro100", "role":"coordinator"
+    }));
+    let sent = call(&mail.store, "mailbox_post", letter("coordinator@free"));
+    assert!(sent["post"]["seq"].is_number(), "{sent}");
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"free", "me":"astra-maha", "role":"coordinator", "ownerSaid":"fixture takeover"
+    }));
+    let source = fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap());
+    let target = fold(&std::fs::read_to_string(mail.store.topic_path("free").unwrap()).unwrap());
+    let topics = [("free".to_owned(), target.clone())];
+    let copy = forwards("films", &source, &topics, 0).into_iter().find(|copy| copy.text.contains("the list is ready")).unwrap();
+    let line = forward_outcome(&target, &copy, 0, "at", "copy").line.unwrap();
+    let copied = fold(&line);
+    let post = &copied.posts[0];
+    assert_eq!(post.to, ["astra-pro100"]);
+    assert!(calls_for(&target, post, "astra-pro100"));
+    assert!(!calls_for(&target, post, "astra-maha"));
+}
+
+#[test]
+fn an_unheld_role_cannot_be_published_to_a_guessed_future_holder() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({"topic":"free","me":"astra-pro100"}));
+    let mut args = letter("coordinator@free");
+    args["ownerSaid"] = json!("fixture consent");
+    let answer = call(&mail.store, "mailbox_post", args);
+    assert_eq!(answer["sent"], false, "{answer}");
+    assert_eq!(answer["effect"], "none", "{answer}");
+    assert!(answer.get("post").is_none(), "{answer}");
+    assert!(posts(&mail.store, "worker").is_empty());
+}
+
+#[test]
+fn an_alias_is_not_evidence_of_the_senders_project() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"free", "me":"worker", "aliases":["alternate"]
+    }));
+    direct(&mail.store, "mailbox_join", json!({"topic":"free","me":"sonnet-own"}));
+    let filed = direct(&mail.store, "goal_set", json!({
+        "topic":"films","me":"worker","state":"open","text":"cut","check":"cut"
+    }));
+    assert!(filed["task"]["id"].is_string(), "{filed}");
+    let answer = call(&mail.store, "mailbox_post", json!({
+        "topic":"free", "me":"worker","text":"review ready","to":["sonnet-own"]
+    }));
+    assert_eq!(answer["code"], "owner_consent_needed", "{answer}");
+    assert_eq!(answer["refused"][0]["reason"], "project films does not use Claude Sonnet", "{answer}");
+    assert!(posts_in(&mail.store,"free","worker").is_empty());
+}
+
+#[test]
 fn a_letter_to_a_forbidden_account_is_not_sent_and_asks_for_the_owner() {
     let mail = mail(settings());
     let answer = call(&mail.store, "mailbox_post", letter("astra-maha"));

@@ -376,6 +376,43 @@ mod tests {
     }
 
     #[test]
+    fn screened_history_never_reaches_an_unapproved_fast_model() {
+        let channel = fold(&format!("{}\n{}\n{}\n{}",
+            r#"{"from":"b","text":"PUBLIC_VISIBLE_MARKER","to":["a"]}"#,
+            r#"{"from":"b","text":"OTHER_READER_SECRET_MARKER","to":["c"],"audience":["c"]}"#,
+            r#"{"from":"b","text":"NO_MODEL_CONSENT_MARKER","to":["a"],"audience":["a"]}"#,
+            TOPIC));
+        let question = channel.posts.last().unwrap();
+        let facts = Facts { items: vec![], said: vec![], code: vec![] };
+        let text = prompt(&channel, "t", "b", question, &facts, &[]);
+        assert!(text.contains("PUBLIC_VISIBLE_MARKER"), "{text}");
+        assert!(!text.contains("OTHER_READER_SECRET_MARKER"), "{text}");
+        assert!(!text.contains("NO_MODEL_CONSENT_MARKER"), "{text}");
+        let screened = TOPIC.replace(r#""tag":"question""#, r#""tag":"question","audience":["b"]"#);
+        assert!(wake(&screened).asks.is_empty(), "a screened question goes to its approved reader, not the fast model");
+    }
+
+    #[test]
+    fn a_fast_answer_is_visible_only_to_the_question_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path().join("mail"));
+        let path = store.topic_path("t").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, TOPIC).unwrap();
+        let channel = store.read(&path).unwrap();
+        let question = channel.posts.last().unwrap();
+        let first = FirstAnswer { name:"cheap".into(), models:vec![], folders:BTreeMap::new(), timeout_seconds:1 };
+        let ctx = Context::now("fixture".into()).unwrap();
+        send(&store, "t", &first, ("b", question), "PUBLIC_ANSWER_MARKER", &ctx).unwrap();
+        let channel = store.read(&path).unwrap();
+        let answer = channel.posts.last().unwrap();
+        assert!(answer.text.contains("PUBLIC_ANSWER_MARKER"));
+        assert_eq!(answer.audience, Some(vec!["a".into()]));
+        assert!(super::super::channel::visible_to(answer, Some("a")));
+        assert!(!super::super::channel::visible_to(answer, Some("c")));
+    }
+
+    #[test]
     fn all_but_a_marked_answer_is_a_pass() {
         assert_eq!(answer("ANSWER: 18787, from the notes\n"), Some("18787, from the notes"));
         for pass in ["PASS", "", "ANSWER:", "I think 18787", "Sure. ANSWER: 1"] {

@@ -230,10 +230,15 @@ mod tests {
     #[test]
     fn a_lead_does_not_get_a_copy_of_screened_mail() {
         let post = json!({"from":"writer","text":"screened","to":["old"],"tag":"important","audience":["old"]});
-        let channel = fold(&[boss_leads(), post].iter().map(Value::to_string).collect::<Vec<_>>().join("\n"));
+        let channel = topic(&[boss_leads(), post.clone()]);
         let (copies, all) = handed_over(&channel, None);
         assert!(copies.is_empty());
         assert!(!all);
+        let mut ordinary = post;
+        ordinary.as_object_mut().unwrap().remove("audience");
+        let (copies, all) = handed_over(&topic(&[boss_leads(), ordinary]), None);
+        assert_eq!(copies.len(), 1, "the lead must be reachable in the control fixture");
+        assert!(all);
     }
 
     #[test]
