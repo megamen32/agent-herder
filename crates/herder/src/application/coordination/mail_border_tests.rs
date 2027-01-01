@@ -114,23 +114,59 @@ fn the_words_name_the_account_without_a_slash_and_what_is_not_known() {
 fn working_in_a_project_shows_in_its_topic() {
     let joined = fold(r#"{"type":"join","from":"worker"}
 "#);
-    assert!(!works_in(&joined, "worker"), "a member that only joined works somewhere else");
-    assert!(!works_in(&joined, ""));
+    assert!(!works_in(&joined, "worker", 100), "membership alone is not work");
+    assert!(!works_in(&joined, "", 100));
     let item = |state: &str| fold(&format!(r#"{{"type":"task","id":"t1","from":"other","assignee":"worker","state":"{state}","text":"cut"}}"#));
-    assert!(works_in(&item("open"), "worker"), "an open item of its own");
-    assert!(!works_in(&item("done"), "worker"), "a finished item is no work in hand");
+    assert!(works_in(&item("open"), "worker", 100), "an assigned open item");
+    assert!(!works_in(&item("done"), "worker", 100), "a finished item is no work in hand");
+    let filed = fold(r#"{"type":"task","id":"t2","from":"worker","assignee":"other","state":"open","text":"cut"}
+"#);
+    assert!(!works_in(&filed, "worker", 100), "filing an item for somebody else is not work");
+    let role = fold(r#"{"type":"address","kind":"role","name":"coordinator","from":"worker","holder":"worker","untilMs":200}
+"#);
+    assert!(works_in(&role, "worker", 100), "a live role");
+    assert!(!works_in(&role, "worker", 200), "an expired role is not current work");
+    let alias = fold(r#"{"type":"address","kind":"alias","name":"alias","from":"worker","holder":"worker"}
+"#);
+    assert!(!works_in(&alias, "worker", 100), "an alias is not a role");
     let own = fold(r#"{"type":"goal","from":"worker","state":"active","text":"cut"}
-{"type":"task","id":"t2","from":"worker","state":"open","text":"cut"}
 "#);
-    assert!(works_in(&own, "worker"), "its goal and the item it filed");
+    assert!(works_in(&own, "worker", 100), "an active personal goal");
     let finished = fold(r#"{"type":"goal","from":"worker","state":"done","text":"cut"}
-{"type":"task","id":"t3","from":"worker","state":"cancelled","text":"cut"}
 "#);
-    assert!(!works_in(&finished, "worker"), "a finished goal and a dropped item are no work in hand either");
-    // A personal goal of its own stream is kept by its id, not under the member's name.
+    assert!(!works_in(&finished, "worker", 100), "a finished goal is no work in hand");
     let streamed = fold(r#"{"type":"personal_goal","id":"g-1","from":"worker","state":"active","text":"cut"}
 "#);
-    assert!(works_in(&streamed, "worker"), "a goal kept by its id is work in hand too");
+    assert!(works_in(&streamed, "worker", 100), "a personal goal kept by its id");
+}
+
+#[test]
+fn only_one_sender_project_is_known_and_the_working_folder_wins() {
+    let models = models();
+    let free = &models.projects["free"];
+    let films = &models.projects["films"];
+    let evidence = |free_folder, free_work, films_folder, films_work| [
+        ProjectEvidence { topic: "free", project: free, folder_matches: free_folder, works: free_work },
+        ProjectEvidence { topic: "films", project: films, folder_matches: films_folder, works: films_work },
+    ];
+    assert_eq!(choose_project(false, &[]), None);
+    assert_eq!(choose_project(false, &evidence(false, Some(true), false, Some(false))), Some(("free", free)));
+    assert_eq!(choose_project(false, &evidence(false, Some(true), false, Some(true))), None);
+    assert_eq!(choose_project(false, &evidence(false, Some(true), false, None)), None);
+    assert_eq!(choose_project(true, &evidence(false, Some(true), true, Some(false))), Some(("films", films)));
+    assert_eq!(choose_project(true, &evidence(true, None, true, None)), None);
+    assert_eq!(choose_project(true, &evidence(false, None, false, None)), None);
+}
+
+#[test]
+fn an_unknown_sender_project_adds_a_warning_to_the_receipt() {
+    let border = Border { project_unknown: true, ..Border::default() };
+    let mut result = json!({"post": {"id": "m-1"}});
+    assert!(!border.none());
+    border.merge(&mut result);
+    assert_eq!(result["mailBorderWarning"], UNKNOWN_PROJECT);
+    assert_eq!(result["post"]["id"], "m-1");
+    assert!(result.get("code").is_none());
 }
 
 #[test]
@@ -141,14 +177,14 @@ fn only_a_project_with_a_rule_bans_and_the_warning_names_everyone_held() {
         (facts(&models, "astra-maha", None, None), Verdict::Banned { project: "films".into(), model: false }),
         (facts(&models, "stranger", None, None), Verdict::Unknown(vec!["account", "model"])),
     ];
-    let warning = Border { held: held(), none: true, item: false }.warning();
+    let warning = Border { held: held(), none: true, item: false, ..Border::default() }.warning();
     assert_eq!((warning["sent"].as_bool(), warning["code"].as_str(), warning["effect"].as_str()), (Some(false), Some(CODE), Some("none")), "{warning}");
     let message = warning["message"].as_str().unwrap();
     assert!(message.starts_with("owner_consent_needed: not sent to astra-maha: project films does not take gpt maha; stranger: herder does not know the account or model of stranger."), "{message}");
     assert!(message.contains("Ask the owner first") && message.contains("ownerSaid") && !message.contains("the others got it"), "{message}");
     assert_eq!(warning["refused"][1]["reason"], "herder does not know the account or model of stranger");
     assert_eq!(warning["pass"]["ownerSaid"], "<what the owner said, in quotes, after you asked them>");
-    let part = Border { held: held(), none: false, item: false }.message();
+    let part = Border { held: held(), none: false, item: false, ..Border::default() }.message();
     assert!(part.contains("of stranger; the others got it.") && part.contains("Ask the owner first"), "{part}");
 }
 
@@ -157,7 +193,7 @@ fn only_a_project_with_a_rule_bans_and_the_warning_names_everyone_held() {
 fn a_held_item_changes_nothing_and_says_so() {
     let models = models();
     let held = vec![(facts(&models, "astra-maha", None, None), Verdict::Banned { project: "films".into(), model: false })];
-    let warning = Border { held, none: true, item: true }.warning();
+    let warning = Border { held, none: true, item: true, ..Border::default() }.warning();
     assert_eq!((warning["sent"].as_bool(), warning["effect"].as_str()), (Some(false), Some("none")), "{warning}");
     let message = warning["message"].as_str().unwrap();
     assert!(message.starts_with("owner_consent_needed: nothing is changed, since herder would write to astra-maha: project films does not take gpt maha.") && message.contains("Ask the owner first"), "{message}");

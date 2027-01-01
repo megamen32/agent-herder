@@ -3,15 +3,16 @@
 //! account or model, or one the settings say nothing about: not a letter of
 //! its own, nor herder's letter about an item it changes. The caller gets a
 //! warning that asks for the owner's word, and gets through with it
-//! (`ownerSaid`). What herder cannot tell is its own fault, so every such
-//! case is written to `mail-border.jsonl`. This keeps an agent from writing
-//! by itself; it is no protection. Herder's own hand-out jobs are outside it,
-//! on both sides. Pure decisions first; `ask` reads and writes.
+//! (`ownerSaid`). Unknown recipients are written to `mail-border.jsonl`.
+//! When the sender's project is unknown, the call continues with a warning
+//! and `mail-border-sender-project.jsonl` records it without a guessed project.
+//! This is an agreement, not protection. Herder's own hand-out jobs are
+//! outside it, on both sides. Pure decisions first; `ask` reads and writes.
 
 use super::{
     channel::{
         Channel,
-        address::{find_project, holder_of, parse_address},
+        address::{AddressKind, Standing, find_project, holder_of, parse_address, standing},
         fold, topic_for_workspace,
     },
     channel_store::ChannelStore,
@@ -25,6 +26,8 @@ use std::{fs::OpenOptions, io, io::Write, path::Path};
 
 pub const CODE: &str = "owner_consent_needed";
 const JOURNAL: &str = "mail-border.jsonl";
+const PROJECT_JOURNAL: &str = "mail-border-sender-project.jsonl";
+const UNKNOWN_PROJECT: &str = "Herder cannot determine the sender's project; the call continues without applying project bans. Supply the sender's working folder in cwd.";
 /// What the warning asks for, the same for every call.
 const ASK: &str = "This project bans that account or model, or herder cannot tell, which is its own fault and is written down. \
 Ask the owner first; with their word call again with ownerSaid set to what they said, in quotes. Herder writes the quote with what goes out.";
@@ -154,36 +157,79 @@ pub fn audience(topic: &str, projects: &[(&str, &Project)], readers: &[Facts]) -
     ))
 }
 
-/// Whether the topic shows `me` working in its project: a goal of its own in
-/// hand (kept under the member's name, or by its id since personal goals got
-/// their own streams), an open item it filed or does, or a role it holds. A
-/// member that only joined, wrote once or finished there works somewhere else.
-pub fn works_in(channel: &Channel, me: &str) -> bool {
+/// Current work in a project: an open personal goal, a live role or an
+/// assigned open item. Filing an item for somebody else is not working there.
+pub fn works_in(channel: &Channel, me: &str, now_ms: i64) -> bool {
     !me.is_empty()
         && (channel.goals.values().any(|goal| goal.from == me && goal.state.open())
-            || channel.addresses.values().any(|address| address.holder.as_deref() == Some(me))
+            || channel.addresses.values().any(|address| {
+                address.kind == AddressKind::Role && address.holder.as_deref() == Some(me)
+                    && standing(address, now_ms) == Standing::Live
+            })
             || channel.tasks.values().any(|task| {
-                task.goal.state.open() && (task.goal.from == me || task.assignee.as_deref() == Some(me))
+                task.goal.state.open() && task.assignee.as_deref() == Some(me)
             }))
 }
 
-/// Whether the call is made from inside the project: its folder holds `cwd`,
-/// or one of its topics shows `me` working there. A topic is folded only when
-/// its text names `me` at all.
-fn made_in(store: &ChannelStore, topic: &str, project: &Project, cwd: Option<&str>, me: &str) -> bool {
-    if cwd.is_some_and(|cwd| allowed::holds(topic, project, Path::new(cwd))) {
-        return true;
+struct ProjectEvidence<'a> {
+    topic: &'a str,
+    project: &'a Project,
+    folder_matches: bool,
+    /// None means a project's topics could not be read.
+    works: Option<bool>,
+}
+
+/// Prefer the explicit folder over activity; without one, an unreadable topic
+/// or more than one project with current work makes the project unknown.
+fn choose_project<'a>(folder_named: bool, evidence: &[ProjectEvidence<'a>]) -> Option<(&'a str, &'a Project)> {
+    let mut candidates = Vec::new();
+    for entry in evidence {
+        let matches = if folder_named { entry.folder_matches } else { entry.works? };
+        if matches {
+            candidates.push((entry.topic, entry.project));
+        }
     }
+    match candidates.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// Read the project's topics; a missing topic is empty, while an unreadable
+/// topic makes the sender's project unknown rather than inventing a match.
+fn made_in(store: &ChannelStore, topic: &str, project: &Project, me: &str, now_ms: i64) -> io::Result<bool> {
     if me.is_empty() {
-        return false;
+        return Ok(false);
     }
-    std::iter::once(topic)
-        .chain(project.parts.iter().map(String::as_str))
-        .filter_map(|name| store.topic_path(name))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter(|raw| raw.contains(&json!(me).to_string()))
-        .map(|raw| fold(&raw))
-        .any(|channel| works_in(&channel, me))
+    for name in std::iter::once(topic).chain(project.parts.iter().map(String::as_str)) {
+        let path = store.topic_path(name).ok_or_else(|| io::Error::other("invalid project topic"))?;
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if raw.contains(&json!(me).to_string()) && works_in(&fold(&raw), me, now_ms) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An explicit working folder wins. Without one, look for actual current work
+/// across all projects, including those without bans; never use the recipient's
+/// topic or a historical filing as proof of the sender's project.
+fn sender_project<'a>(
+    store: &ChannelStore, models: &'a WorkerModels, cwd: Option<&str>, me: &str, now_ms: i64,
+) -> Option<(&'a str, &'a Project)> {
+    let cwd = cwd.filter(|cwd| !cwd.trim().is_empty());
+    let evidence = models.projects.iter().map(|(topic, project)| {
+        let (folder_matches, works) = match cwd {
+            Some(cwd) => (allowed::holds(topic, project, Path::new(cwd)), None),
+            None => (false, made_in(store, topic, project, me, now_ms).ok()),
+        };
+        ProjectEvidence { topic, project, folder_matches, works }
+    }).collect::<Vec<_>>();
+    choose_project(cwd.is_some(), &evidence)
 }
 
 /// The channel of the project a `role@project` names. Every topic is read
@@ -308,6 +354,8 @@ pub struct Border {
     none: bool,
     /// Herder's letters are written by the call itself, so nothing else of it changed either.
     item: bool,
+    /// The call goes on with a warning when the sender's project is unknown.
+    project_unknown: bool,
 }
 
 impl Border {
@@ -340,16 +388,20 @@ impl Border {
 
     /// The call went out to the others: its receipt says who was left out.
     pub fn merge(&self, result: &mut Value) {
-        result["code"] = json!(CODE);
-        result["refused"] = json!(self.rows());
-        result["message"] = json!(self.message());
+        if self.project_unknown {
+            result["mailBorderWarning"] = json!(UNKNOWN_PROJECT);
+        } else {
+            result["code"] = json!(CODE);
+            result["refused"] = json!(self.rows());
+            result["message"] = json!(self.message());
+        }
     }
 }
 
 /// Appends one line to the journal of what herder could not tell. Best
 /// effort: a journal that cannot be written stops no mail.
-fn journal(store: &ChannelStore, line: Value) {
-    let written = OpenOptions::new().create(true).append(true).open(store.root().join(JOURNAL))
+fn journal(store: &ChannelStore, file: &str, line: Value) {
+    let written = OpenOptions::new().create(true).append(true).open(store.root().join(file))
         .and_then(|mut file| writeln!(file, "{line}"));
     if let Err(error) = written {
         crate::qlog!("mail_border: journal not written: {error}; {line}");
@@ -383,14 +435,18 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
     if hand_out::is_hands(&me) {
         return Ok(None);
     }
-    let projects: Vec<(&str, &Project)> = models.projects.iter()
-        .filter(|(_, project)| bans(project) && project.mail_asks_owner != Some(false))
-        .filter(|(topic, project)| made_in(store, topic, project, cwd.as_deref(), &me))
-        .map(|(topic, project)| (topic.as_str(), project))
-        .collect();
-    if projects.is_empty() {
+    let Some((topic, project)) = sender_project(store, &models, cwd.as_deref(), &me, ctx.now_ms) else {
+        crate::qlog!("mail border: {UNKNOWN_PROJECT} ({name} from {me})");
+        journal(store, PROJECT_JOURNAL, json!({
+            "at": ctx.at, "atMs": ctx.now_ms, "me": me, "tool": name, "topic": args["topic"],
+            "missing": ["sender_project"], "message": UNKNOWN_PROJECT,
+        }));
+        return Ok(Some(Border { project_unknown: true, ..Border::default() }));
+    };
+    if !bans(project) || project.mail_asks_owner == Some(false) {
         return Ok(None);
     }
+    let projects = [(topic, project)];
     if name == "mailbox_post" {
         mailbox_address::settle_topic(store, name, args)?;
     }
@@ -418,7 +474,7 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
         _ => None,
     });
     for (facts, missing) in unknown.chain(unknown_readers.iter().map(|(facts, missing)| (facts, missing))) {
-        journal(store, json!({
+        journal(store, JOURNAL, json!({
             "at": super::timestamp(now_ms), "atMs": now_ms, "me": me, "tool": name, "topic": args["topic"],
             "member": facts.member,
             "harness": facts.session.as_deref().and_then(|session| session.split_once(':')).map(|(harness, _)| harness),
