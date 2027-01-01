@@ -16,7 +16,10 @@ pub enum BackgroundCommands {
 impl BackgroundCommands {
     pub fn receipt(self) -> Value {
         match self {
-            Self::NoneObserved => json!({"state":"none_running_observed"}),
+            Self::NoneObserved => json!({
+                "state":"none_running_observed",
+                "limitation":"A result already being delivered may still wake the session; new background jobs are not blocked."
+            }),
             Self::StillRunning(count) => json!({
                 "state":"still_running","count":count,
                 "warning":"Background commands are still running and may wake this session."
@@ -103,5 +106,6 @@ mod tests {
             assert_eq!(receipt["warning"].is_string(), warning);
         }
         assert_eq!(BackgroundCommands::StillRunning(2).receipt()["count"], 2);
+        assert!(BackgroundCommands::NoneObserved.receipt()["limitation"].is_string());
     }
 }

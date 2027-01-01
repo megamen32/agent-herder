@@ -4,12 +4,13 @@
 import argparse
 import base64
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import subprocess
 import threading
 import time
 from urllib.request import Request, urlopen
@@ -88,8 +89,56 @@ def mcp(owner, name, ref, **options):
     return reply["structuredContent"]
 
 
+class HttpOwner:
+    def __init__(self, base):
+        self.base = base
+
+    def request(self, method, params):
+        request = Request(self.base + "/mcp", headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": MCP_META["io.modelcontextprotocol/protocolVersion"],
+            "Mcp-Method": method, "Mcp-Name": params["name"],
+        }, data=json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }).encode())
+        with urlopen(request, timeout=30) as response:
+            value = json.load(response)
+        require("result" in value, f"HTTP MCP request failed: {value}")
+        return value["result"]
+
+
+@contextmanager
+def http_owner(binary, profile, env, root):
+    log = root / "herder-http.log"
+    marker = "herder-http: listening on 127.0.0.1:"
+    with log.open("wb") as output, subprocess.Popen([
+        str(binary), "--listen", "127.0.0.1:0", "--trusted-owner-profile", str(profile),
+    ], env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=output) as child:
+        def ready():
+            lines = log.read_text(errors="replace").splitlines()
+            require(child.poll() is None, f"herder-http exited: {lines}")
+            return next((line[len(marker):].strip() for line in lines if line.startswith(marker)), None)
+
+        try:
+            port = wait_for("herder-http did not listen", ready, seconds=25)
+            require(port.isdecimal(), f"unexpected herder-http port: {port!r}")
+            yield HttpOwner(f"http://127.0.0.1:{port}")
+        except Exception:
+            print(log.read_text(errors="replace"), flush=True)
+            raise
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
 def owner_fixture(args, root, project, endpoint, env):
-    if not args.core:
+    if not (args.core or args.http):
         return nullcontext(None)
     gate, database = make_authority(root, args.schema_dir)
     profile = root / "profile.json"
@@ -100,6 +149,8 @@ def owner_fixture(args, root, project, endpoint, env):
                   "executable": "/usr/bin/true", "ahap_base_url": endpoint,
                   "ahap_env": {"AHAP_OPENCODE_PASSWORD": "fixture-only"}},
     }))
+    if args.http:
+        return http_owner(args.http, profile, env, root)
     return owner_client(args.core, profile, env)
 
 
@@ -134,7 +185,7 @@ def probe(endpoint, project, owner, requests, wakes, lock):
     for case in ("stop", "archive"):
         if owner:
             receipt = mcp(owner, case, refs[case])
-            require(receipt["background_commands"]["state"] == "none_running_observed",
+            require(receipt.get("background_commands", {}).get("state") == "none_running_observed",
                     f"{case} did not verify background cleanup: {receipt}")
             require(receipt.get("hold") == "active" if case == "stop"
                     else receipt.get("archived") is True, f"wrong receipt: {receipt}")
@@ -175,10 +226,13 @@ def probe(endpoint, project, owner, requests, wakes, lock):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opencode", type=Path, required=True)
-    parser.add_argument("--core", type=Path, help="Drive the Herder MCP tools, not just the native API")
+    herder = parser.add_mutually_exclusive_group()
+    herder.add_argument("--http", type=Path, help="Drive the real herder-http MCP endpoint")
+    herder.add_argument("--core", type=Path, help="Drive the Herder MCP tools over stdio")
     parser.add_argument("--schema-dir", type=Path)
     args = parser.parse_args()
-    require(bool(args.core) == bool(args.schema_dir), "--core requires --schema-dir and vice versa")
+    require(bool(args.core or args.http) == bool(args.schema_dir),
+            "--http or --core requires --schema-dir and vice versa")
     require(os.environ.get("HERDER_FIXTURE_PARENT_NET") not in (None, namespace())
             and {name for _, name in socket.if_nameindex()} == {"lo"}, "use tests/native/launch.py")
     os.umask(0o077)
@@ -199,7 +253,8 @@ def main():
         }))
         with opencode(args.opencode, project, endpoint, env, root / "opencode.log"):
             with owner_fixture(args, root, project, endpoint, env) as owner:
-                print("boundary: " + ("Herder MCP" if owner else "native API only"), flush=True)
+                print("boundary: " + ("herder-http MCP" if args.http else
+                                      "Herder stdio MCP" if owner else "native API only"), flush=True)
                 probe(endpoint, project, owner, requests, wakes, lock)
 
 
