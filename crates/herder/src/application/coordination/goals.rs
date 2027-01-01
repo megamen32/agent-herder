@@ -92,6 +92,7 @@ struct SetArgs {
     #[serde(default, deserialize_with = "yes_or_no")]
     follow: Option<bool>,
     answer: Option<hand_out::Answer>,
+    answer_revision: Option<String>,
 }
 
 #[cfg(unix)]
@@ -116,9 +117,15 @@ struct ListArgs {
     /// The hand-out asks which member of a place of the mail is free.
     hand: Option<HandArgs>,
     /// The hand-out asks what an item given to a member says now.
-    watch: Option<WatchArgs>,    /// The page «Сколько стоили дела» asks what each model did with the items.
+    watch: Option<WatchArgs>,
+    /// The hand-out asks whether an answer that says done without a PR must
+    /// be asked once more for it.
+    answer: Option<AnswerArgs>,
+    /// The page «Сколько стоили дела» asks what each model did with the items.
     #[serde(default)]
     results: bool,
+    #[serde(default)]
+    wait_questions: bool,
 }
 
 #[cfg(unix)]
@@ -149,6 +156,15 @@ struct WatchArgs {
     quiet_ms: Option<i64>,
     #[serde(default)]
     reminded: bool,
+}
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AnswerArgs {
+    outcome: hand_out::Ended,
+    result: String,
+    /// The address of the pull request, when the worker gave one.
+    pr: Option<String>,
 }
 
 /// The named topic, else the one of the working folder.
@@ -197,7 +213,7 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 #[cfg(unix)]
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
-        let names = hand_out::every_name(&hand_out::steps(models, topic, task), hand_out::names(models, topic, task, size));
+        let names = hand_out::every_name(models, &hand_out::steps(models, topic, task), hand_out::names(models, topic, task, size));
         let route = worker_models::project_route(models, topic, &names);
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
@@ -222,14 +238,33 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
 /// The answer of a started worker, as a change of its item. Only while the
 /// worker holds it: a repeated answer must not raise the size twice.
 #[cfg(unix)]
-fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>, now_ms: i64) -> TaskLine {
+fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>, expected: Option<&str>, now_ms: i64) -> TaskLine {
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
     let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
-    // An item put off `until` a condition is planned like a branch: the
-    // planner's answer is a decision about it, not its proof.
-    if super::channel::tree::branch(channel, task) || task.until.is_some() {
+    let worker_lost = answer.outcome == hand_out::Ended::Lost;
+    // The edit can also land after the worker replied (for example during PR checks).
+    // Compare under the topic lock; never save the old answer or count it as a failed try.
+    if expected.is_some_and(|version| {
+        version != hand_out::brief_revision(&task.goal.text, task.goal.check.as_deref())
+    }) {
+        if task.goal.state != GoalState::Active {
+            return line;
+        }
+        // A lost worker may still be running on the old brief. Ask the author to
+        // check before handing it out again rather than dropping the hold silently.
+        let (state, note, assignee) = if worker_lost {
+            (GoalState::Blocked, Some("The worker did not answer and may still be at it; check before starting it again.".into()), task.goal.from.clone())
+        } else {
+            (GoalState::Open, task.goal.note.clone(), String::new())
+        };
+        let goal = GoalLine { state: Some(state), note, ..line.goal };
+        return TaskLine { goal, assignee: Some(assignee), without_gpt, ..line };
+    }
+    // A planner's answer on a branch or an item put off `until` is a decision,
+    // not proof of work. A lost planner (no brief revision) keeps its normal retry.
+    if (!worker_lost || expected.is_none()) && (super::channel::tree::branch(channel, task) || task.until.is_some()) {
         let mut goal = line.goal;
         if task.goal.state == super::channel::GoalState::Active {
             goal.state = Some(super::channel::GoalState::Open);
@@ -448,7 +483,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
                         let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
-                        let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
+                        let line = answered(channel, line, args.answer.as_ref(), args.answer_revision.as_deref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => {
                                 let now = super::goal_tree::after(channel, &decision.task);
@@ -499,7 +534,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required".into());
             }
             let session = ctx.session.as_deref().map(canonical).or(own_session);
@@ -531,7 +566,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         "goal_list" => {
             let args: ListArgs = refusal::arguments(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
-            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
+            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.answer.is_some() || args.wait_questions;
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
                 return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
                     .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()))
@@ -570,6 +605,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     reminded: watch.reminded,
                     take_ms: watch.take_ms.unwrap_or(hand_out_member::TAKE_MS), quiet_ms: watch.quiet_ms.unwrap_or(hand_out_member::QUIET_MS) };
                 return Ok(json!({"watch": hand_out_member::step(channel.tasks.get(&key(&watch.id)), &letters, &given, ctx.now_ms)}));
+            }
+            if let Some(said) = args.answer {
+                return Ok(json!({"answer": hand_out::pr_ask(said.outcome, said.pr.as_deref(), &said.result)}));
             }
             let (models, _) = worker_models::file::read(store);
             let (models, limits) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {
@@ -618,11 +656,19 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut areas = Vec::new();
             let mut closed = 0;
             let mut told = Vec::new();
+            let mut question_rows = Vec::new();
+            let mut questions_complete = true;
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
                 if let Some(me) = args.me.as_deref().filter(|_| picked.is_some()) {
                     told.extend(super::goal_tree::tell_once(store, topic, me, &channel));
+                }
+                if args.wait_questions {
+                    let (rows, complete) = super::wait_questions::project(topic, &channel, ctx.now_ms);
+                    question_rows.extend(rows);
+                    questions_complete &= complete;
+                    questions_complete &= super::wait_questions::newest(&mut question_rows);
                 }
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
@@ -640,6 +686,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }));
             }
             let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
+            if args.wait_questions {
+                list["waitQuestions"] = json!(question_rows);
+                list["waitQuestionsComplete"] = json!(questions_complete);
+            }
             if let Some(lines) = told.pop() {
                 list["tree"] = json!(lines);
             }

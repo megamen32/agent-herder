@@ -6,6 +6,8 @@ pub(crate) enum AdapterStartup {
     Ready,
     NotInstalled,
     NeedsConfiguration,
+    ExecutableMissing,
+    ExecutableRefused,
 }
 
 #[derive(Clone)]
@@ -19,7 +21,8 @@ pub struct OpenedOwner {
     pub(crate) profile_path: Option<PathBuf>,
     pub(crate) owner_host_exec: bool,
     pub(crate) adapter_startup: Option<AdapterStartup>,
-    pub(crate) local_cabinet: bool,
+    /// Explicit personal-install marker from the validated owner profile.
+    pub local_cabinet: bool,
     pub codex_http_start: Option<herder::application::adapter_lease::Journal>,
     /// Fingerprint of the profile file as it was read (see owner_refresh::fingerprint).
     pub fingerprint: Option<String>,
@@ -50,8 +53,8 @@ impl OpenedOwner {
         }
     }
 
-    pub(crate) fn adapter_offline_at_launch(&self) -> bool {
-        matches!(self.adapter_startup, Some(AdapterStartup::NotInstalled | AdapterStartup::NeedsConfiguration))
+    pub fn adapter_offline_at_launch(&self) -> bool {
+        !matches!(self.adapter_startup, None | Some(AdapterStartup::Ready))
     }
 
     pub(super) fn with_fingerprint(mut self, fingerprint: Option<String>) -> Self {

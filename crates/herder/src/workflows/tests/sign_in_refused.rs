@@ -13,7 +13,7 @@ async fn a_refused_sign_in_reaches_the_workflow_with_its_place() {
         let application = retry_host(directory.path(), &child, Arc::new(RetryObservation { events: child.clone(), error, terminal: true }));
         let source = r#"async function main() {
   try { return await ask('do it', { route: [{ instance: 'test-instance', model: 'p/m' }] }); }
-  catch (error) { return { refused: error.signInRefused === true, place: error.signInRefused === true ? error.place : null, said: String(error) }; }
+  catch (error) { const fault = error as any; return { refused: fault.signInRefused === true, place: fault.signInRefused === true ? fault.place : null, said: String(error) }; }
 }"#;
         let run = application.start_run("workflow-refused".into(), source.into(), Value::Null).unwrap();
         let done = terminal_with_ticks(&application, &run.id).await;

@@ -90,6 +90,60 @@ fn owner_automation_key_is_durable_and_rejects_changed_rule_payload() -> Result<
 }
 
 #[test]
+fn companion_admission_preserves_legacy_rule_bytes_and_never_partially_commits() -> Result<()> {
+    let mut writer = Writer::temporary()?;
+    let scope = "automation:owner";
+    let rule = r#"{"version":1,"value":"legacy"}"#;
+    let key = "rule:one";
+    let companion = "cwd-binding:one";
+    assert_eq!(
+        writer.put_setting_once_with_companion(
+            scope, key, rule, "t1", Some((companion, "canonical")),
+        )?,
+        SettingAdmission::Stored,
+    );
+    assert_eq!(writer.get_setting(scope, key)?.as_deref(), Some(rule));
+    assert_eq!(writer.get_setting(scope, companion)?.as_deref(), Some("canonical"));
+    assert_eq!(
+        writer.put_setting_once(scope, key, rule, "legacy-replay")?,
+        SettingAdmission::Existing,
+    );
+    assert_eq!(
+        writer.put_setting_once_with_companion(
+            scope, key, rule, "t2", Some((companion, "different")),
+        )?,
+        SettingAdmission::Conflict,
+    );
+    assert_eq!(
+        writer.put_setting_once_with_companion(
+            scope, "rule:other", rule, "t3", Some((companion, "canonical")),
+        )?,
+        SettingAdmission::Conflict,
+    );
+    assert!(writer.get_setting(scope, "rule:other")?.is_none());
+    assert_eq!(
+        writer.put_setting_once(scope, "rule:legacy", rule, "t4")?,
+        SettingAdmission::Stored,
+    );
+    assert_eq!(
+        writer.put_setting_once_with_companion(
+            scope, "rule:legacy", "changed", "t5", Some(("cwd-binding:legacy", "proof")),
+        )?,
+        SettingAdmission::Conflict,
+    );
+    assert!(writer.get_setting(scope, "cwd-binding:legacy")?.is_none());
+    assert_eq!(
+        writer.put_setting_once_with_companion(
+            scope, "rule:legacy", rule, "t6", Some(("cwd-binding:legacy", "proof")),
+        )?,
+        SettingAdmission::Existing,
+    );
+    assert_eq!(writer.get_setting(scope, "rule:legacy")?.as_deref(), Some(rule));
+    assert_eq!(writer.list_settings(scope, "rule:")?.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn concurrent_duplicate_prepare_dispatches_once_and_unknown_is_not_replayed() -> Result<()> {
     use rusqlite::{Connection, functions::FunctionFlags};
     use std::sync::{

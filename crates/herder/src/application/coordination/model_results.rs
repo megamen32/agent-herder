@@ -108,6 +108,8 @@ pub struct Row {
     pub outcome: Outcome,
     pub minutes: Option<f64>,
     pub sessions: Vec<String>,
+    pub started_ms: u64,
+    pub has_all_sessions: bool,
 }
 
 const CUT_WORDS: [&str; 12] = [
@@ -233,6 +235,8 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
                 outcome,
                 minutes: last.answered_ms.map(|end| end.saturating_sub(asks[0].at_ms) as f64 / 60_000.),
                 sessions: sessions.into_iter().collect(),
+                started_ms: asks[0].at_ms,
+                has_all_sessions: asks.iter().all(|ask| ask.session.is_some()),
             });
         }
     }
@@ -303,6 +307,35 @@ pub fn tried(rows: &[Row]) -> BTreeMap<(String, Size), (u32, u32)> {
         *if row.outcome == Outcome::First { solved } else { failed } += 1;
     }
     found
+}
+
+/// Median API cost of successfully finished size M items, from the same
+/// observations as the model results table. An attempt must fit inside the
+/// usage report's time window and every chat needs a known cost.
+pub(super) fn finished_medium_costs(
+    rows: &[Row],
+    from_ms: u64,
+    prices: &Value,
+    cost: impl Fn(&str, &str) -> Option<f64>,
+) -> BTreeMap<String, f64> {
+    let mut by_model = BTreeMap::<_, Vec<_>>::new();
+    for row in rows.iter().filter(|r| r.size == Size::M && matches!(r.outcome, Outcome::First | Outcome::Repaired)) {
+        if row.started_ms < from_ms || !row.has_all_sessions || row.sessions.is_empty() {
+            continue;
+        }
+        let Some(usd) = row.sessions.iter().map(|session| cost(session, &row.model)).sum::<Option<f64>>() else { continue };
+        if !usd.is_finite() || usd <= 0. {
+            continue;
+        }
+        // Use the same versioned model ID as the measured token rates.
+        if let Some(id) = crate::adapters::worker_usage::model_id(prices, &row.model) {
+            by_model.entry(id.to_owned()).or_default().push(usd);
+        }
+    }
+    by_model.into_iter()
+        .filter(|(_, prices)| prices.len() >= 5)
+        .filter_map(|(model, prices)| Some((model, median(prices)?)))
+        .collect()
 }
 
 fn median(mut values: Vec<f64>) -> Option<f64> {
