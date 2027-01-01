@@ -106,3 +106,36 @@ test("a chat that answers nothing leaves the sessions unreviewed for the next ru
   expect(w.saved.get("read")).toBeUndefined();
   expect(answer.failed).toBeUndefined();
 });
+
+test("a healthy scan that clears the last rows cannot resurrect them when a later scan omits them", async () => {
+  const w = world();
+  await main({});
+  let listed = rows();
+  vi.stubGlobal("herder", async (name: string) => {
+    if (name === "session_list") return { sessions: listed };
+    if (name === "session_status") return status({ status: "completed", assistant: "Всё сделано." });
+    return {};
+  });
+  const healthy = await main({});
+  expect(healthy.left).toEqual([]);
+  listed = [];
+  const omitted = await main({});
+  expect(omitted.left).toEqual([]);
+  expect(w.prompts).toHaveLength(1);
+});
+
+test("a failed status read keeps its prior row, while an observed healthy row leaves", async () => {
+  const w = world();
+  await main({});
+  vi.stubGlobal("herder", async (name: string, args: any) => {
+    if (name === "session_list") return { sessions: rows() };
+    if (name === "session_status") {
+      if (args.session_ref === "ses_stuck") throw new Error("fixture unavailable");
+      return status({ status: "completed", assistant: "Всё сделано." });
+    }
+    return {};
+  });
+  const next = await main({});
+  expect(next.left.map((one: Left) => one.ref)).toEqual(["ses_stuck"]);
+  expect(w.prompts).toHaveLength(1);
+});
