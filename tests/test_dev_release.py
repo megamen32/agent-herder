@@ -74,6 +74,17 @@ class DevReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "rollback_current_revision_changed"):
                 MODULE.rollback_plan(args)
             self.assertEqual(MODULE.current_sha(catalog), blue)
+            matching = MODULE.parser().parse_args(["--catalog", raw, "rollback", "--expect-current", blue])
+            plan = MODULE.rollback_plan(matching)
+            command = MODULE.promote_command(matching, plan["rollbackTo"], plan["blue"])
+            self.assertEqual(command[command.index("--previous-sha") + 1], blue)
+            # A stale config file must not defeat the fence when the live
+            # selector changed, even if it still names the expected revision.
+            (catalog / "current").unlink()
+            (catalog / "current").symlink_to(catalog / "releases" / old)
+            with self.assertRaisesRegex(RuntimeError, "rollback_current_revision_changed"):
+                MODULE.rollback_plan(matching)
+            self.assertEqual(MODULE.current_sha(catalog), old)
 
     def test_status_does_not_call_rollback_release_green(self):
         with tempfile.TemporaryDirectory() as raw:

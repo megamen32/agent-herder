@@ -30,51 +30,141 @@ def atomic_json(path: Path, value: Any) -> None:
     os.replace(temporary, path)
 
 
+def valid_revision(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 40 and all(
+        char in "0123456789abcdef" for char in value
+    )
+
+
+def observed_revision(result: dict[str, Any]) -> str | None:
+    if result.get("returncode") != 0:
+        return None
+    try:
+        revision = json.loads(result["stdout"].strip().splitlines()[-1]).get("revision")
+    except (KeyError, IndexError, AttributeError, json.JSONDecodeError):
+        return None
+    return revision if valid_revision(revision) else None
+
+
+def recovery_action(previous: str, candidate: str, observed: str | None) -> str:
+    """Never use a stale rollback receipt against an unowned revision."""
+    if observed == previous:
+        return "verify_previous"
+    if observed == candidate:
+        return "rollback"
+    return "not_attempted"
+
+
+def validate_targets(document: Any) -> list[dict[str, Any]]:
+    targets = document.get("targets") if isinstance(document, dict) else None
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("dev_rollout_targets_missing")
+    names = set()
+    for target in targets:
+        if not isinstance(target, dict) or not isinstance(target.get("name"), str) or not target["name"]:
+            raise ValueError("dev_rollout_target_invalid")
+        if target["name"] in names:
+            raise ValueError("dev_rollout_target_duplicate")
+        names.add(target["name"])
+        for key in ("observe", "promote", "rollback", "verify"):
+            command = target.get(key)
+            if not isinstance(command, list) or not command or not all(isinstance(part, str) for part in command):
+                raise ValueError(f"dev_rollout_target_{key}_command_missing_or_invalid")
+            if key == "observe" and "{sha}" in command:
+                raise ValueError("dev_rollout_observe_must_read_current_revision")
+            if key in ("promote", "verify", "rollback") and "{sha}" not in command:
+                raise ValueError(f"dev_rollout_{key}_command_missing_revision_placeholder")
+    return targets
+
+
 def run(command: list[str], sha: str, require_revision: bool = True) -> dict[str, Any]:
-    if require_revision and not any(part == "{sha}" for part in command):
+    if require_revision and "{sha}" not in command:
         raise ValueError("dev_rollout_command_missing_revision_placeholder")
-    result = subprocess.run([sha if part == "{sha}" else part for part in command],
-                            text=True, capture_output=True, check=False)
+    try:
+        result = subprocess.run([sha if part == "{sha}" else part for part in command],
+                                text=True, capture_output=True, check=False)
+    except OSError:
+        # A missing executable is a failure of this target, not a reason to
+        # abandon the other targets. Do not copy its argv or error text.
+        return {"returncode": None, "stdout": "", "stderr": "",
+                "error": "dev_rollout_command_unavailable"}
     return {"returncode": result.returncode, "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
 
 
+def probe(command: list[str], sha: str, *, require_revision: bool = True) -> dict[str, Any]:
+    result = run(command, sha, require_revision=require_revision)
+    # These probes are read-only; persist only the revision evidence, not
+    # their raw stdout (which may contain private user-path diagnostics).
+    return {"returncode": result["returncode"], "revision": observed_revision(result)}
+
+
 def rollout(config: Path, sha: str, receipt_dir: Path) -> int:
-    document = json.loads(config.read_text())
-    targets = document.get("targets")
-    if not isinstance(targets, list) or not targets:
-        raise ValueError("dev_rollout_targets_missing")
-    if not isinstance(sha, str) or len(sha) != 40 or any(char not in "0123456789abcdef" for char in sha):
+    # Validate the entire configuration before any promotion. In particular,
+    # an old target file without the read-only observer is unsafe, not a
+    # reason to guess the old revision or invoke its current rollback receipt.
+    targets = validate_targets(json.loads(config.read_text()))
+    if not valid_revision(sha):
         raise ValueError("dev_rollout_revision_invalid")
     batch = {"revision": sha, "startedAt": int(time.time()), "state": "running", "targets": []}
     receipt = receipt_dir / f"{sha}.json"
     atomic_json(receipt, batch)
     failed = False
     for target in targets:
-        if not isinstance(target, dict) or not isinstance(target.get("name"), str):
-            raise ValueError("dev_rollout_target_invalid")
-        promote, rollback, verify = target.get("promote"), target.get("rollback"), target.get("verify")
-        if not all(isinstance(command, list) and command and all(isinstance(part, str) for part in command)
-                   for command in (promote, rollback, verify)):
-            raise ValueError("dev_rollout_target_commands_invalid")
-        entry: dict[str, Any] = {"name": target["name"], "state": "promoting"}
+        promote, rollback, verify, observe = (target[key] for key in ("promote", "rollback", "verify", "observe"))
+        entry: dict[str, Any] = {"name": target["name"], "state": "observing"}
         batch["targets"].append(entry)
+        entry["previousObserve"] = probe(observe, sha, require_revision=False)
+        previous = entry["previousObserve"]["revision"]
+        if previous is not None:
+            entry["previousRevision"] = previous
+            entry["previousVerify"] = probe(verify, previous)
+        if previous is None or entry.get("previousVerify", {}).get("revision") != previous:
+            failed = True
+            entry.update(state="failed", reason="previous_revision_unverified",
+                         rollbackState="not_attempted")
+            atomic_json(receipt, batch)
+            continue
+
+        entry["state"] = "promoting"
+        # Save the verified prior revision before allowing the target to change.
+        atomic_json(receipt, batch)
         entry["promote"] = run(promote, sha)
         if entry["promote"]["returncode"] == 0:
             entry["verify"] = run(verify, sha)
-        observed = None
-        if entry.get("verify", {}).get("returncode") == 0:
-            try:
-                observed = json.loads(entry["verify"]["stdout"].strip().splitlines()[-1]).get("revision")
-            except (IndexError, AttributeError, json.JSONDecodeError):
-                observed = None
-        if observed == sha:
-            entry["state"] = "completed"
-            entry["runningRevision"] = observed
+        if observed_revision(entry.get("verify", {})) == sha:
+            entry.update(state="completed", runningRevision=sha)
         else:
             failed = True
             entry["state"] = "failed"
-            entry["rollback"] = run(rollback, sha, require_revision=False)
-            entry["rollbackState"] = "completed" if entry["rollback"]["returncode"] == 0 else "failed"
+            entry["failedObserve"] = probe(observe, sha, require_revision=False)
+            observed = entry["failedObserve"]["revision"]
+            action = recovery_action(previous, sha, observed)
+            if action == "verify_previous":
+                # A failed preflight or an inner automatic rollback can
+                # leave the old release running; do not roll it back again.
+                entry["rollbackVerify"] = probe(verify, previous)
+                if entry["rollbackVerify"]["revision"] == previous:
+                    entry.update(rollbackState="not_needed", runningRevision=previous)
+                else:
+                    entry.update(rollbackState="failed", rollbackReason="previous_unverified")
+            elif action == "rollback":
+                # Only this candidate is ours to return. Retain the failed
+                # attempt before invoking the target's existing rollback.
+                entry["rollbackState"] = "restoring"
+                atomic_json(receipt, batch)
+                entry["rollback"] = run(rollback, sha)
+                entry["rollbackObserve"] = probe(observe, sha, require_revision=False)
+                if entry["rollbackObserve"]["revision"] == previous:
+                    entry["rollbackVerify"] = probe(verify, previous)
+                if (entry["rollback"]["returncode"] == 0
+                        and entry.get("rollbackVerify", {}).get("revision") == previous):
+                    entry.update(rollbackState="completed", runningRevision=previous)
+                else:
+                    entry.update(rollbackState="failed", rollbackReason="restore_unverified")
+            else:
+                entry.update(rollbackState="not_attempted",
+                             rollbackReason="running_revision_unknown" if observed is None
+                             else "unexpected_running_revision")
         atomic_json(receipt, batch)
     batch["state"] = "failed" if failed else "completed"
     batch["finishedAt"] = int(time.time())

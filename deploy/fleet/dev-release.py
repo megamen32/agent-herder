@@ -111,6 +111,14 @@ def rollback_plan(args: argparse.Namespace) -> dict[str, Any]:
     blue = config_sha(args.catalog) or current_sha(args.catalog)
     if not blue or len(blue) != 40:
         raise RuntimeError("rollback_current_revision_unknown")
+    expected = getattr(args, "expect_current", None)
+    if expected is not None:
+        if len(expected) != 40 or any(c not in "0123456789abcdef" for c in expected):
+            raise RuntimeError("rollback_expected_revision_invalid")
+        # This guard belongs before selecting the rollback receipt. Apply then
+        # carries this same blue into the existing --previous-sha CAS.
+        if blue != expected or current_sha(args.catalog) != expected:
+            raise RuntimeError("rollback_current_revision_changed")
     receipt_path = args.catalog / "ci-receipts" / f"{blue}.rust.json"
     if not receipt_path.is_file():
         raise RuntimeError("rust_rollout_receipt_missing")
@@ -195,6 +203,7 @@ def parser() -> argparse.ArgumentParser:
     green = sub.add_parser("green"); green.add_argument("--sha", required=True); green.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     promote = sub.add_parser("promote"); promote.add_argument("--sha", required=True); promote.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     rollback = sub.add_parser("rollback"); rollback.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
+    rollback.add_argument("--expect-current", metavar="SHA", help="Refuse rollback unless this candidate is still current")
     stop = sub.add_parser("stop"); stop.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     return root
 
