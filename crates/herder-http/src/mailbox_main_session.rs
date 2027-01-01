@@ -1,12 +1,12 @@
-//! Periodic, opt-in collection for the existing mailbox coordinator role.
+//! Periodic collection for the existing mailbox coordinator role.
 //! Only known registry rows from the same authenticated principal may enter.
 use super::*;
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use herder::application::{
     coordination::{
         channel::{
-            address::{find_project, COORDINATOR},
             Channel,
+            address::{COORDINATOR, find_project},
         },
         main_session::{self, SessionRow},
     },
@@ -38,7 +38,11 @@ fn valid_row(row: &Value, node: &str, instance: &str) -> bool {
         )
 }
 
-fn declared(row: &Value, node: &str) -> Option<String> {
+fn declared(
+    row: &Value,
+    node: &str,
+    local_home: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     let workspace = &row["workspace"];
     if row["workspace_source"] != "session_declaration" || workspace["node_ref"] != node {
         return None;
@@ -56,24 +60,36 @@ fn declared(row: &Value, node: &str) -> Option<String> {
     {
         return None;
     }
-    let project = workspace["project_ref"].as_str()?;
-    herder::application::coordination::channel::validate_topic(project).ok()?;
-    Some(project.to_owned())
+    if let Some(project) = workspace["project_ref"].as_str() {
+        if let Ok(name) = herder::application::coordination::channel::validate_topic(project) {
+            return Some(name.to_owned());
+        }
+        if std::path::Path::new(project).is_absolute()
+            && let Some(home) = local_home(project)
+        {
+            return Some(home);
+        }
+    }
+    local_home(path.to_str()?)
+}
+
+#[derive(Clone)]
+struct Observed {
+    row: SessionRow,
+    /// Owner words in the thread count for its project room.
+    transcript: String,
+    /// Only a native, exactly identified running turn can receive a standalone notice.
+    active_turn: Option<String>,
 }
 
 #[derive(Default)]
 struct SourceObservation {
-    rows: Vec<SessionRow>,
+    rows: Vec<Observed>,
     complete: bool,
 }
 
-fn coverage<'a>(sources: impl IntoIterator<Item = &'a SourceObservation>) -> bool {
-    sources.into_iter().all(|source| source.complete)
-}
-
-/// A source that cannot be read is not an empty project. A known Dot cannot
-/// be a competing source; malformed owner/instance identity or archive/stop
-/// evidence cannot prove that a page is complete.
+/// A page's coverage is diagnostic. Each row still needs exact scope,
+/// archive and stop evidence. Failure of another source is not a veto.
 fn page_observation(
     page: &Value,
     node: &str,
@@ -81,33 +97,29 @@ fn page_observation(
     dot: bool,
     local_home: impl Fn(&str) -> Option<String>,
 ) -> SourceObservation {
-    if dot {
-        return SourceObservation {
-            rows: vec![],
-            complete: true,
-        };
-    }
-    let complete = page["main_session_recent"] == true
-        && page["scope"] == "authorized_registered_sessions"
-        && page["complete"] == true
-        && page["main_session_recent_coverage"] == true
-        && page["next_cursor"].is_null()
-        && page["archive_warning"].is_null()
-        && page["sessions"].as_array().is_some_and(|rows| {
-            rows.iter().all(|row| {
-                scoped_row(row, node, instance)
-                    && (row["archived"].is_boolean() || row["native"]["archived"] == true)
-                    && row["human_stop"]["held"].is_boolean()
-            })
-        });
-    // Preserve the existing policy: no candidate from a partial page. The
-    // extra coverage bit prevents other pages from treating it as empty.
-    let rows = if complete {
-        page_rows(page, node, instance, false, local_home)
-    } else {
-        vec![]
-    };
+    let complete = dot
+        || page["complete"] == true
+            && page["main_session_recent_coverage"] == true
+            && page["next_cursor"].is_null()
+            && page["archive_warning"].is_null();
+    let rows = page_rows(page, node, instance, dot, local_home);
     SourceObservation { rows, complete }
+}
+
+fn project_room_home(row: &Value) -> Option<String> {
+    let meta = &row["native"]["meta"];
+    if meta["claudeWeb"] != true || meta["kind"] != "project" {
+        return None;
+    }
+    let repositories = meta["projectRepositories"].as_array()?;
+    match repositories.as_slice() {
+        [one] => herder::application::coordination::channel::topic_for_workspace(one.as_str()?),
+        [_, _, ..] => row["title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned),
+        [] => None,
+    }
 }
 
 fn page_rows(
@@ -116,13 +128,10 @@ fn page_rows(
     instance: &str,
     dot: bool,
     local_home: impl Fn(&str) -> Option<String>,
-) -> Vec<SessionRow> {
+) -> Vec<Observed> {
     if dot
         || page["main_session_recent"] != true
         || page["scope"] != "authorized_registered_sessions"
-        || page["complete"] != true
-        || page["main_session_recent_coverage"] != true
-        || !page["next_cursor"].is_null()
         || !page["archive_warning"].is_null()
     {
         return vec![];
@@ -135,12 +144,14 @@ fn page_rows(
         .filter(|row| valid_row(row, node, instance))
         .collect();
     let home = |row: &Value| {
-        declared(row, node).or_else(|| {
-            row["cwd"]
-                .as_str()
-                .filter(|path| !path.is_empty())
-                .and_then(&local_home)
-        })
+        declared(row, node, &local_home)
+            .or_else(|| project_room_home(row))
+            .or_else(|| {
+                row["cwd"]
+                    .as_str()
+                    .filter(|path| !path.is_empty())
+                    .and_then(&local_home)
+            })
     };
     let mut candidates = Vec::new();
     for row in &valid {
@@ -196,37 +207,37 @@ fn page_rows(
         let Some(session) = target["session_ref"].as_str() else {
             continue;
         };
-        candidates.push(SessionRow {
-            session: session.to_owned(),
-            by: By::Owner,
-            home: Some(home),
-            last_activity,
-            archived: false,
-            stopped: false,
-            excluded: false,
-            owner: None,
+        let Some(transcript) = row["session_ref"].as_str() else {
+            continue;
+        };
+        candidates.push(Observed {
+            row: SessionRow {
+                session: session.to_owned(),
+                by: By::Owner,
+                home: Some(home),
+                last_activity,
+                archived: false,
+                stopped: false,
+                excluded: false,
+                owner: None,
+            },
+            transcript: transcript.to_owned(),
+            active_turn: active_turn(target).map(str::to_owned),
         });
     }
     candidates
 }
 
-#[derive(Debug)]
-struct NoticeIntent {
-    session: String,
-    member: String,
-    starts_turn: bool,
-}
-fn notice(_topic: &str, decision: &main_session::Decision) -> Option<NoticeIntent> {
-    match decision {
-        main_session::Decision::Assign {
-            session, member, ..
-        } => Some(NoticeIntent {
-            session: session.clone(),
-            member: member.clone(),
-            starts_turn: false,
-        }),
-        _ => None,
+fn active_turn(row: &Value) -> Option<&str> {
+    if !matches!(
+        row["status"].as_str(),
+        Some("running" | "busy" | "working" | "in_progress")
+    ) {
+        return None;
     }
+    row["native"]["meta"]["activeTurnId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control))
 }
 
 async fn read(owner: &Owner, tool: &str, args: Value) -> Option<Value> {
@@ -293,12 +304,11 @@ async fn list(
         let projected = labels(std::mem::take(rows)).await;
         *rows = projected;
     }
-    let dot = matches!(owner.harness.as_str(), "chatgpt-dot" | "dot");
     let rows = page_observation(
         &page,
         &owner.instance.node.0,
         &owner.instance.instance_id,
-        dot,
+        false,
         |cwd| {
             if local_node != owner.instance.node.0 {
                 return None;
@@ -346,53 +356,63 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
     .buffer_unordered(4)
     .collect()
     .await;
-    // Every selected source is bound to the same primary principal. If a
-    // source's project coverage is unknown, withhold automatic choices for
-    // that principal, not unrelated owners that never entered this round.
-    let complete = coverage(sources.iter().map(|(_, observation)| observation))
-        && sources
-            .iter()
-            .map(|(owner, _)| &owner.instance)
-            .collect::<HashSet<_>>()
-            .len()
-            == sources.len();
-    let topics = topics(store);
-    let mut rows: Vec<(usize, SessionRow)> = sources
+    for (owner, source) in &sources {
+        if !source.complete {
+            herder::qlog!(
+                "main session source incomplete: {} / {}",
+                owner.instance.node.0,
+                owner.instance.instance_id
+            );
+        }
+    }
+    let mut rows: Vec<(usize, Observed)> = sources
         .iter()
         .enumerate()
         .flat_map(|(i, (_, source))| source.rows.iter().cloned().map(move |row| (i, row)))
         .collect();
-    rows.retain(|(_, row)| {
+    rows.retain(|(_, observation)| {
+        let row = &observation.row;
         row.last_activity <= ctx.now_ms
             && ctx.now_ms.saturating_sub(row.last_activity)
                 < herder::application::coordination::channel::TERM_MS
     });
+    if rows.is_empty() {
+        return;
+    }
+    let topics = {
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || topics(&store))
+            .await
+            .unwrap_or_default()
+    };
     // Duplicate session references from two different instances are ambiguous.
     let mut bindings = BTreeMap::<String, HashSet<usize>>::new();
-    for (i, row) in &rows {
-        bindings.entry(row.session.clone()).or_default().insert(*i);
+    for (i, observation) in &rows {
+        bindings
+            .entry(observation.row.session.clone())
+            .or_default()
+            .insert(*i);
     }
-    let complete = complete && bindings.values().all(|instances| instances.len() == 1);
-    rows.retain(|(_, row)| bindings[&row.session].len() == 1);
 
+    let mut projects: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    for (index, observation) in rows {
+        if let Some(topic) = observation
+            .row
+            .home
+            .as_deref()
+            .and_then(|home| find_project(&topics, home))
+            && settings.enabled(&topic)
+        {
+            projects
+                .entry(topic)
+                .or_default()
+                .push((index, observation));
+        }
+    }
     for (topic, channel) in &topics {
-        if !settings.enabled(topic) {
+        let Some(mut group) = projects.remove(topic) else {
             continue;
-        }
-        let mut group: Vec<_> = rows
-            .iter()
-            .filter(|(_, row)| {
-                row.home
-                    .as_deref()
-                    .and_then(|home| find_project(&topics, home))
-                    .as_deref()
-                    == Some(topic.as_str())
-            })
-            .cloned()
-            .collect();
-        if group.is_empty() {
-            continue;
-        }
+        };
         // Only competing candidates or a candidate competing against a held
         // role need a bounded owner-message read. Single empty role needs none.
         let holder = channel
@@ -401,22 +421,27 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
             .and_then(|role| role.holder.as_ref())
             .and_then(|id| channel.members.get(id))
             .and_then(|member| member.session.as_deref());
-        let distinct: HashSet<_> = group.iter().map(|(_, row)| row.session.as_str()).collect();
-        let compare = !complete
-            || distinct.len() > 1
-            || channel
-                .addresses
-                .get(COORDINATOR)
-                .is_some_and(|role| role.holder.is_some())
-                && distinct.iter().any(|session| Some(*session) != holder);
+        let distinct: HashSet<_> = group
+            .iter()
+            .map(|(_, observation)| observation.row.session.as_str())
+            .collect();
+        let compare = distinct.len() > 1
+            || channel.addresses.get(COORDINATOR).is_some_and(|role| {
+                !role.released.is_empty()
+                    || role.holder.is_some()
+                        && distinct.iter().any(|session| Some(*session) != holder)
+            });
         if compare {
             let reads: HashSet<_> = group
                 .iter()
-                .map(|(i, row)| (*i, row.session.clone()))
+                .map(|(i, observation)| (*i, observation.transcript.clone()))
                 .collect();
             let activities: BTreeMap<_, _> = stream::iter(reads.into_iter().map(|(i, session)| {
                 let owner = &sources[i].0;
                 async move {
+                    if owner.server.knows_session(&owner.instance, &session) != Some(true) {
+                        return (session, None);
+                    }
                     let page = read(
                         owner,
                         "session_messages",
@@ -430,8 +455,8 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
             .buffer_unordered(4)
             .collect()
             .await;
-            for (_, row) in &mut group {
-                row.owner = activities.get(&row.session).cloned().flatten();
+            for (_, observation) in &mut group {
+                observation.row.owner = activities.get(&observation.transcript).cloned().flatten();
             }
         }
         // Recheck the exact grant under the current set of owner servers, not a
@@ -448,7 +473,11 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
             .map(|owner| owner.instance.clone())
             .collect();
         let before_grants = group.len();
-        group.retain(|(i, row)| {
+        group.retain(|(i, observation)| {
+            let row = &observation.row;
+            if bindings[&row.session].len() != 1 {
+                return false;
+            }
             let original = &sources[*i].0;
             let Some(index) = unique(
                 current
@@ -462,11 +491,13 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
                 && known.server.same_principal_as(&current_primary)
                 && known.instance == original.instance
         });
-        let project_complete = complete
-            && observed_sources == current_sources
+        let project_complete = observed_sources == current_sources
             && primary.same_principal_as(&current_primary)
             && before_grants == group.len();
-        let eligible: Vec<_> = group.into_iter().map(|(_, row)| row).collect();
+        let eligible: Vec<_> = group
+            .iter()
+            .map(|(_, observation)| observation.row.clone())
+            .collect();
         let candidates = main_session::candidates(&eligible, &topics, ctx.now_ms);
         let Ok(write) = Context::now("main-session".into()) else {
             continue;
@@ -476,7 +507,12 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
         if !main_session::Settings::load().enabled(topic) {
             continue;
         }
-        if let Ok(decision) = main_session::apply_with_coverage(
+        if let Ok(main_session::Decision::Assign {
+            member,
+            session,
+            reason,
+            ..
+        }) = main_session::apply_with_coverage(
             store,
             topic,
             &candidates,
@@ -485,34 +521,42 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
             &write.new_id,
             project_complete,
         ) {
-            if let Some(intent) = notice(topic, &decision) {
-                // Source-only intent: do not deliver, enqueue a wake, or start a
-                // turn. The durable attachment to a later ordinary letter is
-                // a separate path and needs its own acceptance.
-                let _ = (&intent.session, intent.starts_turn);
-                if let main_session::Decision::Assign { reason, .. } = decision {
-                    herder::qlog!(
-                        "main session given topic={} member={} reason={}",
-                        topic,
-                        intent.member,
-                        reason
-                    );
-                }
+            herder::qlog!(
+                "main session given topic={} member={} reason={}",
+                topic,
+                member,
+                reason
+            );
+            if let Some((i, turn)) = group.iter().find_map(|(i, observation)| {
+                let turn = observation.active_turn.as_deref()?;
+                (canonical(&observation.row.session) == session).then_some((*i, turn))
+            }) {
+                let owner = &sources[i].0;
+                owners
+                    .deliver_main_notice_into_turn(store, topic, &session, turn, owner)
+                    .await;
             }
         }
     }
 }
 
+impl Owners {
+    /// Runs one complete pass through the same HTTP owner boundary as the waker.
+    pub async fn sweep_main_sessions(&self, store: &ChannelStore) {
+        let settings = tokio::task::spawn_blocking(main_session::Settings::load)
+            .await
+            .unwrap_or_default();
+        round(store, self, settings).await;
+    }
+}
+
 pub(super) fn spawn(store: ChannelStore, owners: Arc<Owners>) {
     tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let settings = tokio::task::spawn_blocking(main_session::Settings::load)
-                .await
-                .unwrap_or_default();
-            if settings.active() {
-                round(&store, &owners, settings).await;
-            }
-            tokio::time::sleep(INTERVAL).await;
+            ticks.tick().await;
+            owners.sweep_main_sessions(&store).await;
         }
     });
 }

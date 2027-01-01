@@ -3,18 +3,18 @@
 //! project checkout or declared workspace; exclusions are projected by adapters.
 use super::{
     channel::{
+        Channel, Entry, JoinDecision, Member, Outcome, Parsed,
         address::{
-            decide_role, find_project, renewal, standing, RoleRequest, Standing, COORDINATOR,
-            TERM_MS,
+            COORDINATOR, RoleRequest, Standing, TERM_MS, decide_role, find_project, renewal,
+            standing,
         },
         decide_join, key_hash, parse_line, render_entry,
         session::canonical,
-        validate_member, Channel, Entry, JoinDecision, Member, Outcome, Parsed,
+        validate_member,
     },
     channel_store::ChannelStore,
-    mailbox_notice::is_letter,
 };
-use crate::application::{session_children::activity_ms, started_by::By};
+use crate::application::started_by::By;
 use serde_json::Value;
 use std::{collections::BTreeMap, io};
 
@@ -33,23 +33,19 @@ pub struct SessionRow {
 
 #[derive(Clone, Debug)]
 pub struct OwnerActivity {
-    last_at: i64,
+    last_at: Option<i64>,
     main_at: Option<i64>,
 }
 
 /// Only the actual owner-message stream may be supplied. Delivered mailbox
 /// letters share its user role, so exclude them before looking at commands.
 pub fn owner_activity(page: &Value) -> Option<OwnerActivity> {
-    let rows = page["page"]["messages"]
-        .as_array()
-        .or_else(|| page["messages"].as_array())?;
-    let messages = rows.iter().filter_map(|row| {
-        let text = row["text"].as_str()?;
-        if row["role"] != "user" || is_letter(text.trim_start()) {
-            return None;
-        }
-        let at = i64::try_from(activity_ms(&row["timestamp"])?).ok()?;
-        Some((at, text.split_whitespace().next() == Some("/main")))
+    super::take::message_rows(page)?;
+    let messages = super::take::owner_messages(page).filter_map(|(at, text)| {
+        Some((
+            i64::try_from(at).ok()?,
+            text.split_whitespace().next() == Some("/main"),
+        ))
     });
     let mut last_at = None;
     let mut main_at = None;
@@ -59,10 +55,7 @@ pub fn owner_activity(page: &Value) -> Option<OwnerActivity> {
             main_at = Some(main_at.map_or(at, |last: i64| last.max(at)));
         }
     }
-    Some(OwnerActivity {
-        last_at: last_at?,
-        main_at,
-    })
+    Some(OwnerActivity { last_at, main_at })
 }
 
 #[derive(Clone, Debug)]
@@ -106,8 +99,11 @@ pub fn candidates(rows: &[SessionRow], topics: &[(String, Channel)], now: i64) -
         };
         out.entry((topic, session))
             .and_modify(|old| {
-                if candidate.last_activity > old.last_activity {
-                    *old = candidate.clone();
+                old.last_activity = old.last_activity.max(candidate.last_activity);
+                if let Some(activity) = &candidate.owner {
+                    let combined = old.owner.get_or_insert_with(|| activity.clone());
+                    combined.last_at = combined.last_at.max(activity.last_at);
+                    combined.main_at = combined.main_at.max(activity.main_at);
                 }
             })
             .or_insert(candidate);
@@ -209,19 +205,25 @@ pub fn decide_with_coverage(
         [] => Decision::Keep,
         [only] => assign(only, false, "only_active_owner_session"),
         many => {
-            // Missing or tied owner timestamps establish no winner.
-            let mut ranked: Vec<_> = many
-                .iter()
-                .filter_map(|item| Some((item.0.owner.as_ref()?.last_at, *item)))
-                .collect();
-            if ranked.len() != many.len() {
-                return Decision::Keep;
+            // A successful read with no owner messages ranks below a real
+            // message; a failed read or a tie cannot establish a winner.
+            let mut ranked = Vec::new();
+            for item in many {
+                let Some(activity) = &item.0.owner else {
+                    return Decision::Keep;
+                };
+                if let Some(at) = activity.last_at {
+                    ranked.push((at, *item));
+                }
             }
             ranked.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-            if ranked[0].0 > ranked[1].0 && ranked[0].0 <= now {
-                assign(ranked[0].1, false, "latest_owner_message")
-            } else {
-                Decision::Keep
+            match ranked.first() {
+                Some((at, item))
+                    if *at <= now && ranked.get(1).is_none_or(|(other, _)| other < at) =>
+                {
+                    assign(item, false, "latest_owner_message")
+                }
+                _ => Decision::Keep,
             }
         }
     }
@@ -361,33 +363,32 @@ pub fn apply_with_coverage(
 #[path = "main_session_tests.rs"]
 mod tests;
 
-/// Explicit opt-in; a missing or malformed setting cannot enable role effects.
-#[derive(Clone, Debug, Default)]
+/// Runtime switch for the default-on main-session sweep.
+#[derive(Clone, Debug)]
 pub struct Settings {
     on: bool,
     off: Vec<String>,
 }
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            on: true,
+            off: vec![],
+        }
+    }
+}
+
 impl Settings {
     pub fn from_document(document: &Value) -> Self {
         let section = &document["mail"]["main_session"];
-        if section["on"] != true {
-            return Self::default();
-        }
-        let off = match &section["off"] {
-            Value::Null => vec![],
-            Value::Array(values) => {
-                let Some(off) = values
-                    .iter()
-                    .map(|value| value.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return Self::default();
-                };
-                off
-            }
-            _ => return Self::default(),
-        };
-        Self { on: true, off }
+        let on = section["on"].as_bool().unwrap_or(true);
+        let off = section["off"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect();
+        Self { on, off }
     }
     pub fn active(&self) -> bool {
         self.on
@@ -400,10 +401,12 @@ impl Settings {
         let Some(path) = crate::workflows::autopilot::settings::document_path() else {
             return Self::default();
         };
-        crate::workflows::autopilot::settings::read_section(&path, "mail")
-            .ok()
-            .map_or_else(Self::default, |mail| {
-                Self::from_document(&serde_json::json!({"mail":mail}))
-            })
+        match crate::workflows::autopilot::settings::read_section(&path, "mail") {
+            Ok(mail) => Self::from_document(&serde_json::json!({"mail":mail})),
+            Err(error) => {
+                crate::qlog!("main session settings unreadable; using defaults: {error}");
+                Self::default()
+            }
+        }
     }
 }

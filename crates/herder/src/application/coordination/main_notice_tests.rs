@@ -1,6 +1,6 @@
 use super::*;
 use crate::application::coordination::{
-    channel::{due_wakes, TERM_MS},
+    channel::{TERM_MS, due_wakes},
     mailbox::{self, Context},
     mailbox_wake::{self, Scan},
     main_session::{self, SessionRow},
@@ -33,6 +33,31 @@ fn notice_attaches_once_to_existing_letter_and_never_creates_a_wake() {
     let channel = store.read(&path).unwrap();
     assert!(channel.posts.is_empty());
     assert!(due_wakes(&channel, ctx.now_ms + TERM_MS / 4).is_empty());
+    assert!(
+        into_turn(&store, topic, "opaque-fixture", "")
+            .unwrap()
+            .is_none()
+    );
+    let (steering, args) = into_turn(&store, topic, "opaque-fixture", "turn-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(args["mode"], "current");
+    assert_eq!(args["expected_turn"], "turn-1");
+    assert!(
+        args["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(crate::application::coordination::mailbox_notice::OPENING)
+    );
+    assert!(
+        into_turn(&store, topic, "opaque-fixture", "turn-2")
+            .unwrap()
+            .is_none()
+    );
+    // If the turn ended before delivery, fail without waking and attach the
+    // notice to the next existing letter instead.
+    settle(&store, topic, &steering, false).unwrap();
+    assert!(due_wakes(&store.read(&path).unwrap(), ctx.now_ms).is_empty());
     let member = channel.addresses["coordinator"].holder.clone().unwrap();
     mailbox::call(
         &store,
@@ -49,10 +74,12 @@ fn notice_attaches_once_to_existing_letter_and_never_creates_a_wake() {
     wrong["session_ref"] = json!("foreign-fixture");
     assert!(attach(&store, &wake, &mut wrong).unwrap().is_none());
     let claim = attach(&store, &wake, &mut args).unwrap().unwrap();
-    assert!(args["message"]
-        .as_str()
-        .unwrap()
-        .contains("main session of project shop"));
+    assert!(
+        args["message"]
+            .as_str()
+            .unwrap()
+            .contains("main session of project shop")
+    );
     assert_eq!(args["mode"], "current");
     let (mut replay, _) = mailbox_wake::delivery(&store, &wake, 0, &ctx).unwrap();
     assert_eq!(

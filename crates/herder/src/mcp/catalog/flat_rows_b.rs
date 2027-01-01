@@ -166,7 +166,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_list",
         tool: "mailbox_list",
         action: None,
-        description: "List mailbox topics: member counts, last letter, unread for me, coordinator@project (main session). mailbox_read help:true gives roster/ids.",
+        description: "List topics: members, last letter, unread. Main session of project X: write to coordinator@X. mailbox_read help:true gives roster/ids.",
         read_only: true,
     },
     Flat {

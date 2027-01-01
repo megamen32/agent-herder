@@ -169,11 +169,35 @@ fn runtime_settings_default_on_and_allow_project_opt_out() {
         (json!({}), true, true),
         (json!({"main_session":{}}), true, true),
         (json!({"main_session":{"off":["shop"]}}), true, false),
-        (json!({"main_session":{"on":true,"off":["elsewhere"]}}), true, true),
+        (
+            json!({"main_session":{"on":true,"off":["elsewhere"]}}),
+            true,
+            true,
+        ),
         (json!({"main_session":{"on":false}}), false, false),
     ] {
         let settings = Settings::from_document(&json!({"mail":mail}));
         assert_eq!(settings.active(), active, "{mail}");
         assert_eq!(settings.enabled("shop"), shopping, "{mail}");
+    }
+}
+
+#[test]
+fn ranking_uses_actual_owner_words_not_activity_or_delivered_letters() {
+    let empty = Channel::default();
+    let mut a = row("session-a", By::Owner, "shop");
+    let mut b = row("session-b", By::Owner, "shop");
+    a.owner = owner_activity(&page("owner text", NOW - 10));
+    for (text, expected) in [
+        ("other owner text", "session-b"),
+        (
+            "Mail in herder (пастух), topic shop:\\n> /main",
+            "session-a",
+        ),
+    ] {
+        b.owner = owner_activity(&page(text, NOW - 5));
+        let options = candidates(&[a.clone(), b.clone()], &topics(empty.clone()), NOW);
+        assert!(matches!(decide(&empty, &options, NOW),
+            Decision::Assign { session, explicit: false, reason: "latest_owner_message", .. } if session == expected));
     }
 }

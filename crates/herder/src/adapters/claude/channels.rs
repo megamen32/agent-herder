@@ -73,9 +73,19 @@ fn row(id: &str, title: &str, at: &Value, running: bool, meta: Value) -> Value {
 pub(super) fn channel_row(channel: &Value, running: bool) -> Option<Value> {
     let id = channel["id"].as_str().filter(|id| matches!(address(id), Some(Address::Channel(_))))?;
     let title = channel["name"].as_str().filter(|name| !name.trim().is_empty()).unwrap_or("Untitled channel");
-    Some(row(id, title, &channel["last_activity_at"], running, json!({"claudeWeb":true,
+    let mut meta = json!({"claudeWeb":true,
         "kind":if duet(channel) { "duet" } else { "project" },"createdAt":channel["created_at"],
-        "sessionId":session_id(&channel["channel_session_id"])})))
+        "sessionId":session_id(&channel["channel_session_id"])});
+    if !duet(channel) && let Some(sources) = channel["session_context"]["sources"].as_array() {
+        let repositories = sources.iter().map(|source| {
+            super::web::create::repo(source["url"].as_str()
+                .or_else(|| source["repository"].as_str()).or_else(|| source.as_str())?)
+        }).collect::<Option<BTreeSet<_>>>();
+        if let Some(repositories) = repositories {
+            meta["projectRepositories"] = json!(repositories);
+        }
+    }
+    Some(row(id, title, &channel["last_activity_at"], running, meta))
 }
 
 /// A thread without a session of its own is answered by its channel's one.

@@ -3,7 +3,7 @@
 //! it back, and so does an hour without a word from the owner. The chat itself
 //! is the record, so nothing is stored and nothing can be left behind.
 
-use super::mailbox_notice::OPENING;
+use super::mailbox_notice::is_letter;
 use crate::application::session_children::activity_ms;
 use serde_json::Value;
 
@@ -23,15 +23,24 @@ fn command(text: &str) -> Option<bool> {
     }
 }
 
+pub(super) fn message_rows(page: &Value) -> Option<&[Value]> {
+    page["page"]["messages"].as_array().or_else(|| page["messages"].as_array()).map(Vec::as_slice)
+}
+
+/// The same owner-message stream drives /take and /main.
+pub(super) fn owner_messages(page: &Value) -> impl Iterator<Item = (u64, &str)> {
+    let rows = message_rows(page);
+    rows.into_iter().flatten().filter_map(|row| {
+        let text = row["text"].as_str().filter(|text| row["role"] == "user" && !is_letter(text.trim_start()))?;
+        Some((activity_ms(&row["timestamp"])?, text))
+    })
+}
+
 /// Pure: whether the owner has the chat now, from the answer of
 /// `session_messages`. What herder brought there is not the owner's word; a
 /// page that cannot be read holds nothing back.
 pub fn taken(page: &Value, now_ms: u64) -> bool {
-    let rows = page["page"]["messages"].as_array().or_else(|| page["messages"].as_array());
-    let owner = rows.into_iter().flatten().filter_map(|row| {
-        let text = row["text"].as_str().filter(|text| row["role"] == "user" && !text.trim_start().starts_with(OPENING))?;
-        Some((activity_ms(&row["timestamp"])?, text))
-    });
+    let owner = owner_messages(page);
     let (held, said) = owner.fold((false, 0), |(held, before), (at, text)| {
         let still = held && at.saturating_sub(before) < HOLD_MS;
         (command(text).unwrap_or(still), at)

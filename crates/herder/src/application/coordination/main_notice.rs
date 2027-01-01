@@ -1,13 +1,13 @@
-//! Durable non-waking main-session notice attached to an existing letter.
+//! Durable main-session notice for an existing letter or an exact running turn.
 //! The caller must bind the ordinary delivery to the verified owner server
 //! first. This module does not resolve a session, create a letter or send it.
 use super::{
     channel::{
-        address::{standing, Standing, COORDINATOR},
+        Entry, Outcome,
+        address::{COORDINATOR, Standing, standing},
         main_notice::Event,
         render_entry,
         session::canonical,
-        Entry, Outcome,
     },
     channel_store::ChannelStore,
     mailbox_wake::TopicWake,
@@ -47,10 +47,55 @@ pub fn attach(
     let Some(message) = args["message"].as_str() else {
         return Ok(None);
     };
-    let Some(path) = store.topic_path(&due.topic) else {
+    let claim = reserve(store, &due.topic, session, Some((&due.wake.member, key)))?;
+    if claim.is_some() {
+        // Keep the existing opening marker (used to distinguish delivered
+        // letters from the owner's actual words).
+        args["message"] = Value::String(format!("{message}\\n\\n{}", body(&due.topic)));
+    }
+    Ok(claim)
+}
+
+/// No fallback to a wake: an exact expected turn pins the native handoff.
+/// No active turn identity means the intent stays for the first letter.
+pub fn into_turn(
+    store: &ChannelStore,
+    topic: &str,
+    session: &str,
+    turn: &str,
+) -> io::Result<Option<(Claim, Value)>> {
+    if turn.is_empty() || turn.len() > 4096 || turn.chars().any(char::is_control) {
+        return Ok(None);
+    }
+    Ok(reserve(store, topic, session, None)?.map(|claim| {
+        let args = serde_json::json!({
+            "session_ref":session,
+            "mode":"current",
+            "expected_turn":turn,
+            "request_key":claim.key,
+            "message":format!("{}{topic}:\\n\\n{}", super::mailbox_notice::OPENING, body(topic)),
+        });
+        (claim, args)
+    }))
+}
+
+fn body(topic: &str) -> String {
+    format!(
+        "You are the main session of project {topic}: letters to coordinator@{topic} come here; lead the project plan. To release the role, use mailbox_join with role coordinator and release:true. \\nГлавная сессия проекта {topic}: письма координатору приходят сюда, ведите план проекта. Отказ от роли: mailbox_join, role coordinator, release:true."
+    )
+}
+
+fn reserve(
+    store: &ChannelStore,
+    topic: &str,
+    session: &str,
+    ordinary: Option<(&str, &str)>,
+) -> io::Result<Option<Claim>> {
+    let Some(path) = store.topic_path(topic) else {
         return Ok(None);
     };
-    let claim = store.transact(&path, |channel| {
+    let now = super::now_ms();
+    store.transact(&path, |channel| {
         let no = || Outcome {
             line: None,
             result: None,
@@ -67,40 +112,46 @@ pub fn attach(
             .and_then(|member| member.session.as_deref());
         if notice.consumed
             || role.holder.as_deref() != Some(notice.member.as_str())
-            || standing(role, super::now_ms()) != Standing::Live
+            || standing(role, now) != Standing::Live
             || role.via.as_deref() != Some("herder")
-            || notice.member != due.wake.member
             || canonical(&notice.session) != canonical(session)
             || !bound.is_some_and(|bound| canonical(bound) == canonical(session))
-            || notice
-                .key
-                .as_deref()
-                .is_some_and(|reserved| reserved != key)
         {
             return no();
         }
+        let key = if let Some((member, key)) = ordinary {
+            if notice.member != member
+                || notice
+                    .key
+                    .as_deref()
+                    .is_some_and(|reserved| reserved != key)
+            {
+                return no();
+            }
+            key.to_owned()
+        } else {
+            // Only a fresh assignment attempts a standalone steer, never a
+            // retry with a different turn or with a different payload.
+            if notice.key.is_some() {
+                return no();
+            }
+            format!("mailbox-main-notice-{}", notice.id)
+        };
         let claim = Claim {
             id: notice.id.clone(),
-            key: key.into(),
+            key: key.clone(),
         };
         let line = notice.key.is_none().then(|| {
             render_entry(&Entry::MainNotice(Event::Claim {
                 id: claim.id.clone(),
-                key: claim.key.clone(),
+                key,
             }))
         });
         Outcome {
             line,
             result: Some(claim),
         }
-    })?;
-    if claim.is_some() {
-        // Keep the existing opening marker (used to distinguish delivered
-        // letters from the owner's actual words). No user data is read here.
-        args["message"] = Value::String(format!("{message}\n\nYou are the main session of project {0}: letters to coordinator@{0} come here; lead the project plan. To release the role, use mailbox_join with role coordinator and release:true. \nГлавная сессия проекта {0}: письма координатору приходят сюда, ведите план проекта. Отказ от роли: mailbox_join, role coordinator, release:true.",
-            due.topic));
-    }
-    Ok(claim)
+    })
 }
 
 /// Confirmed or unknown delivery consumes the intent. Only a definite

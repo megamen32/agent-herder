@@ -150,9 +150,30 @@ impl Owners {
         let claim = main_notice::attach(&store, &due, &mut args)
             .map_err(|_| "main_notice_storage_unavailable".to_owned())?;
         let Some(claim) = claim else { return self.deliver(args).await.map(drop); };
+        Self::send_main_notice(owner, &store, &due.topic, args, claim).await
+    }
+
+    pub(super) async fn deliver_main_notice_into_turn(
+        &self, store: &ChannelStore, topic: &str, session: &str, turn: &str, owner: &Owner,
+    ) {
+        use herder::application::coordination::{main_notice, main_session};
+        if main_session::Settings::load().enabled(topic)
+            && owner.server.same_principal_as(&self.primary.now())
+            && owner.server.knows_session(&owner.instance, session) == Some(true)
+            && let Ok(Some((claim, args))) = main_notice::into_turn(store, topic, session, turn)
+        {
+            let _ = Self::send_main_notice(owner, store, topic, args, claim).await;
+        }
+    }
+
+    async fn send_main_notice(
+        owner: &Owner, store: &ChannelStore, topic: &str, args: Value,
+        claim: herder::application::coordination::main_notice::Claim,
+    ) -> Result<(), String> {
+        use herder::application::coordination::main_notice;
         let outcome = Self::deliver_on(owner.server.clone(), args).await;
         let consumed = outcome.is_ok() || outcome.as_ref().is_err_and(|reason| reason == OUTCOME_UNKNOWN);
-        if main_notice::settle(&store, &due.topic, &claim, consumed).is_err() {
+        if main_notice::settle(store, topic, &claim, consumed).is_err() {
             // The durable reservation survives. An unknown send is not
             // retried under another key even if this receipt cannot be saved.
             herder::qlog!("main session notice receipt not recorded");

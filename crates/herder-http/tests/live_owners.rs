@@ -153,3 +153,67 @@ async fn a_fresh_chat_opens_under_a_claude_web_address_of_a_mail_member() {
     let made = owners.create_child(args).await.expect("the chat is known");
     assert_eq!(made["create"]["effect"], "confirmed", "{made}");
 }
+
+/// Real HTTP mailbox and real scopes, with a synthetic AHAP peer that records
+/// any attempted send. A fresh role is visible after one deterministic sweep.
+#[tokio::test(flavor = "multi_thread")]
+async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
+    use herder::application::coordination::{channel_store::ChannelStore, mailbox};
+    use herder::mcp::catalog;
+
+    let ctx = Context::now("test".into()).unwrap();
+    let adapter = CLAUDE_WEB
+        .replace("2026-11-29T10:00:00Z", &ctx.at)
+        .replace("else:raise Exception(m)", "elif m=='sendMessage':\n  from pathlib import Path\n  Path('unexpected-send').touch()\n  raise Exception('sweep must not start a turn')\n else:raise Exception(m)");
+    let (root, db, gate) = authority(&adapter);
+    let profile = owner_profile(root.path(), &db, &gate, "claude", "claude-web");
+    let owner = herder::local_owner::scoped_profile::open_http_owner(&profile).unwrap();
+    let live = Arc::new(herder::local_owner::owner_multi::build_http(vec![owner]).await.unwrap());
+    let own = live.readers().remove(0);
+    let topic = "main-session-fixture";
+    let args = json!({
+        "instance_ref":own.1,"native_session_id":"session_01ab","request_key":"main-fixture",
+        "workspace":{"node_ref":own.0,"path":"/work/main-session-fixture","project_ref":topic}
+    });
+    let answer = own.3.panel_call(catalog::dispatch("session_register", args).ok().unwrap()).await.unwrap();
+    assert_ne!(answer.is_error, Some(true), "{:?}", answer.structured_content);
+    let registered = answer.structured_content.unwrap()["session_ref"].as_str().unwrap().to_owned();
+    let home_session = registered.clone();
+    let owners = Owners::new(
+        (&own.0, &own.1, &own.2, Arc::new(own.3.clone()).into()),
+        Arc::new(move || live.readers()),
+    ).with_started_by_labels(Arc::new(move |mut rows| {
+        let session = home_session.clone();
+        Box::pin(async move {
+            for row in &mut rows {
+                if row["session_ref"].as_str() == Some(session.as_str()) {
+                    row["startedBy"] = json!({"by":"owner","reason":"owner_choice"});
+                }
+            }
+            rows
+        })
+    }));
+    let store = ChannelStore::new(root.path().join("channels"));
+    mailbox::call(&store, "mailbox_join", json!({"topic":topic,"me":"fixture"}), &ctx).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = herder_http::mailbox::router(store.clone());
+    let http = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    owners.sweep_main_sessions(&store).await;
+    let channel = store.read(&store.topic_path(topic).unwrap()).unwrap();
+    let role = &channel.addresses["coordinator"];
+    let member = &channel.members[role.holder.as_ref().unwrap()];
+    assert_eq!(member.session.as_deref(), Some(registered.as_str()));
+    assert_eq!(role.reason.as_deref(), Some("only_active_owner_session"));
+    assert!(channel.posts.is_empty());
+    assert!(herder::application::coordination::channel::due_wakes(&channel, ctx.now_ms + 21_600_000).is_empty());
+    assert!(!root.path().join("unexpected-send").exists());
+
+    let share = mailbox::call(&store, "mailbox_share", json!({"topic":topic}), &ctx).unwrap();
+    let link = share["link"].as_str().expect("public topic link");
+    let path = reqwest::Url::parse(link).unwrap();
+    let reply = reqwest::get(format!("{base}{}?{}", path.path(), path.query().unwrap_or_default())).await.unwrap();
+    assert!(reply.status().is_success());
+    http.abort();
+}

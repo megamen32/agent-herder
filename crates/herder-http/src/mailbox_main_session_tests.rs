@@ -26,7 +26,10 @@ fn incomplete_page_can_supply_scoped_rows_but_not_cross_instance_rows() {
         Value::Null,
     )]);
     list["complete"] = json!(false);
-    assert_eq!(page_rows(&list, "node", "instance", false, |_| None).len(), 1);
+    assert_eq!(
+        page_rows(&list, "node", "instance", false, |_| None).len(),
+        1
+    );
     list["complete"] = json!(true);
     assert!(page_rows(&list, "node", "different", false, |_| None).is_empty());
 }
@@ -39,43 +42,48 @@ fn only_known_project_room_receives_thread_candidate() {
     let list = page(vec![parent.clone(), thread.clone()]);
     let rows = page_rows(&list, "node", "instance", false, |_| None);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].session, "opaque-parent");
-    assert_eq!(rows[0].home.as_deref(), Some("shop"));
+    assert_eq!(rows[0].row.session, "opaque-parent");
+    assert_eq!(rows[0].row.home.as_deref(), Some("shop"));
     assert!(page_rows(&page(vec![thread]), "node", "instance", false, |_| None).is_empty());
     parent["workspace"] = Value::Null;
     let thread = owner_row("thread-a", "opaque-thread", "thread", json!("chan_a"));
-    assert!(page_rows(
-        &page(vec![parent, thread]),
-        "node",
-        "instance",
-        false,
-        |_| None
-    )
-    .is_empty());
+    assert!(
+        page_rows(
+            &page(vec![parent, thread]),
+            "node",
+            "instance",
+            false,
+            |_| None
+        )
+        .is_empty()
+    );
 }
 
 #[test]
-fn notice_intent_is_only_for_assignment_never_a_turn() {
-    let none = notice(
-        "shop",
-        &main_session::Decision::Renew {
-            member: "member".into(),
-        },
-    );
-    assert!(none.is_none());
-    let yes = notice(
-        "shop",
-        &main_session::Decision::Assign {
-            member: "member".into(),
-            session: "opaque-parent".into(),
-            explicit: false,
-            reason: "fixture",
-        },
-    )
-    .unwrap();
-    assert_eq!(yes.session, "opaque-parent");
-    assert_eq!(yes.member, "member");
-    assert!(!yes.starts_turn);
+fn repository_count_selects_the_room_home() {
+    let mut row = owner_row("chan_a", "opaque-parent", "project", Value::Null);
+    row["title"] = json!("My Project");
+    for (repos, want) in [
+        (json!([]), None),
+        (json!(["team/shop"]), Some("shop")),
+        (json!(["team/shop", "team/other"]), Some("My Project")),
+    ] {
+        row["native"]["meta"]["projectRepositories"] = repos;
+        assert_eq!(project_room_home(&row).as_deref(), want);
+    }
+}
+
+#[test]
+fn standalone_notice_requires_a_native_running_turn() {
+    for (status, id, expected) in [
+        ("idle", json!("turn"), None),
+        ("running", Value::Null, None),
+        ("running", json!(""), None),
+        ("running", json!("turn"), Some("turn")),
+    ] {
+        let row = json!({"status":status,"native":{"meta":{"activeTurnId":id}}});
+        assert_eq!(active_turn(&row), expected);
+    }
 }
 
 #[test]
@@ -168,14 +176,18 @@ async fn a_main_notice_rides_one_ordinary_wake_and_never_its_own_turn() {
     }
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 2);
-    assert!(sent[0]["message"]
-        .as_str()
-        .unwrap()
-        .contains("main session of project shop"));
-    assert!(!sent[1]["message"]
-        .as_str()
-        .unwrap()
-        .contains("main session of project shop"));
+    assert!(
+        sent[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("main session of project shop")
+    );
+    assert!(
+        !sent[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("main session of project shop")
+    );
     assert!(sent.iter().all(|args| args["mode"] == "current"));
 }
 
@@ -190,9 +202,25 @@ fn unavailable_instance_does_not_stop_a_known_candidate() {
     let unavailable = page_observation(&Value::Null, "another", "dead", false, |_| None);
     assert!(!unavailable.complete && unavailable.rows.is_empty());
     let topics = vec![("shop".into(), Channel::default())];
-    let candidates = main_session::candidates(&known.rows, &topics, ctx.now_ms);
+    let rows = known
+        .rows
+        .into_iter()
+        .map(|observation| observation.row)
+        .collect::<Vec<_>>();
+    let candidates = main_session::candidates(&rows, &topics, ctx.now_ms);
     assert!(matches!(
-        main_session::apply(&store, "shop", &candidates, ctx.now_ms, &ctx.at, &ctx.new_id).unwrap(),
-        main_session::Decision::Assign { explicit: false, .. }
+        main_session::apply(
+            &store,
+            "shop",
+            &candidates,
+            ctx.now_ms,
+            &ctx.at,
+            &ctx.new_id
+        )
+        .unwrap(),
+        main_session::Decision::Assign {
+            explicit: false,
+            ..
+        }
     ));
 }
