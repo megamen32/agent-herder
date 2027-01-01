@@ -568,6 +568,13 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
   }
   const results = await started;
-  try { await reviewExports(freshExports, args.reviewRoute ?? [{ retries: 2 }]); } catch (error) { await log(`dot review failed: ${String(error).slice(0, 180)}`); }
+  if (freshExports.length) {
+    try {
+      const route: AskStep[] = args.reviewRoute ?? await state.get("reviewRoute") ?? [{ retries: 2 }];
+      await reviewExports(freshExports, route);
+    } catch (error) {
+      await log(`dot review failed: ${String(error).slice(0, 180)}`);
+    }
+  }
   return results;
 }

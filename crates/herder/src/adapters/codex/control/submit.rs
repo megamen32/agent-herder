@@ -255,5 +255,5 @@ pub fn declared_capabilities() -> Value {
         "quotaProvider":"codex","stopHook":{"ingressId":crate::adapters::LEGACY_AUTOPILOT_INGRESS},
         "create":true,"createOptions":{"serviceTier":true,"reasoningEffort":true},
         "controlCapabilities": {"imageInput":true,"fileInput":false,"steer":true,"serviceTier":true,
-            "continueByMessage":true,"indexedSearch":true}})
+            "continueByMessage":true,"indexedSearch":true,"autopilot":true}})
 }

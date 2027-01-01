@@ -513,6 +513,34 @@ mod tests {
         ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("owner".into()) }), None)
     }
 
+    #[test]
+    fn native_codex_autopilot_survives_short_discovery() {
+        use herder::mcp::catalog::{Discover, Request};
+        let instance = InstanceRef {
+            node: herder::domain::address::NodeRef("node".into()),
+            instance_id: "one".into(),
+        };
+        let declared = herder::adapters::codex::control::declared_capabilities();
+        let reply = policy(&instance, "test-adapter")
+            .discover_instance(
+                &owner(),
+                &Request::Discover(Discover::Instances { node_ref: None }),
+                Some(&declared),
+                None,
+            )
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let path = "/instances/0/capabilities";
+        assert_eq!(
+            reply
+                .pointer(&format!("{path}/controlCapabilities/autopilot"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+        );
+        assert!(reply.pointer(&format!("{path}/stopHook")).is_none());
+    }
+
     /// SQLite steps that granting a list of `count` sessions takes.
     fn list_steps(harness: &str, count: usize) -> usize {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
