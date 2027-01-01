@@ -210,7 +210,7 @@ jobs:
           if-no-files-found: error
 
   rust-core:
-    if: ${{ !inputs.recovery-head && ((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')) }}
+    if: ${{ !cancelled() && needs.rust-core-build.result == 'success' && !inputs.recovery-head && ((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')) }}
     # The deployed binary is herder-http; nothing else in this workflow built it,
     # so a broken release build reached the server. This job must stay green.
     name: Rust core release build and external door (herder-http)
@@ -293,12 +293,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: TypeScript for the workflow compiler tests
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
-      - name: herder-http unit tests
+      - name: herder-http unit and all ordinary integration tests
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
-        run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --bin herder-http --test ui_api_routes
-      - name: Mailbox, second owner, and exact permission reply over HTTP
-        run: umask 077 && cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --test mailbox_http --test mailbox_events --test mailbox_reports --test mailbox_first --test mailbox_limit --test mailbox_finished --test turn_end --test lease_hold --test panel_secondary --test permission_respond_blackbox --test launcher --test owner_push_relay
+        run: umask 077; cargo test --locked --manifest-path crates/herder-http/Cargo.toml
       - name: Local cabinet without a harness and with each single harness
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
@@ -450,7 +448,7 @@ jobs:
               # `--lib` is an error for a crate that has only a binary.
               lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
               if [ "$c" = herder-http ]; then
-                (umask 077; cargo test --locked --manifest-path "$m" $lib --bins --test permission_respond_blackbox --test panel_chats)
+                (umask 077; cargo test --locked --manifest-path "$m" $lib --bins --test permission_respond_blackbox --test panel_chats --test telegram_mirror)
               elif [ "$c" = herder-rollout ]; then
                 cargo test --locked --manifest-path "$m"
               elif [ "$c" != herder ]; then
