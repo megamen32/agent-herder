@@ -91,7 +91,7 @@ impl JobRegistry {
     /// The newest `limit` jobs that `keep` accepts, finished ones included,
     /// newest first. Holds no other record of the history in memory.
     pub(crate) fn newest(&self, by: Newest, limit: usize, keep: impl Fn(&JobRecord) -> bool) -> io::Result<Vec<JobRecord>> {
-        self.newest_in_time(by, limit, |_, _| true, true, keep).map(|jobs| {
+        self.newest_in_time(by, limit, |_, _| true, true, Default::default(), keep).map(|jobs| {
             jobs.into_iter().map(|job| Arc::unwrap_or_clone(job)).collect()
         })
     }
@@ -103,12 +103,13 @@ impl JobRegistry {
         limit: usize,
         time_matches: impl Fn(u64, u64) -> bool,
         history: bool,
+        listed: super::archive::Listed<'_>,
         keep: impl Fn(&JobRecord) -> bool,
     ) -> io::Result<Vec<Arc<JobRecord>>> {
         let jobs = self.live()?;
         let live = jobs.iter().map(|job| job.id.as_str()).collect();
         let places = if history {
-            self.shared.archived.lock().map_err(lock_error)?.newest(&self.path, by, &live, &time_matches)?
+            self.shared.archived.lock().map_err(lock_error)?.newest(&self.path, by, &live, &time_matches, listed)?
         } else {
             None
         };

@@ -14,6 +14,10 @@ mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod caller;
+#[cfg(target_os = "linux")]
+mod cleanup_paths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cron_watch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
 mod hooks;
@@ -96,6 +100,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(result) = herder::cli::orphan_files::run(std::env::args_os().skip(1)) {
         return Ok(result?);
     }
+    #[cfg(target_os = "linux")]
+    if cleanup_paths::handle(std::env::args_os().nth(1).as_deref())? {
+        return Ok(());
+    }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
     let mut ownership = production::Ownership::default();
@@ -122,6 +130,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         return Ok(
             adapter_profile::serve(Path::new(path), flag == "--production-adapter-profile").await?,
         );
+    }
+    if let [_, flag, path, scope] = raw_args.as_slice()
+        && flag == "--watch-workflow-cron"
+    {
+        return cron_watch::run(Path::new(path), scope).await;
     }
     if let [_, flag, path] = raw_args.as_slice()
         && flag == "--check-workflow-store"
