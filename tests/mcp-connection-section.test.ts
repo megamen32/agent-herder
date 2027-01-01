@@ -34,6 +34,10 @@ describe("MCP address status", () => {
   it("does not claim public reachability when Herder uses the origin", () => {
     expect(addressStatusForPanel({ ...state, activeHttps: savedHttps.address })).toContain("Доступность из Интернета не проверена");
   });
+  it("reports the service-managed HTTPS origin even without a saved address", () => {
+    const managed = { editable: false, savedHttps: null, savedMesh: null, activeHttps: "https://managed.example/mcp" };
+    expect(addressStatusForPanel(managed)).toBe("Herder использует этот адрес для MCP. Доступность из Интернета не проверена.");
+  });
   it("does not treat a mesh setting as a public HTTPS endpoint", () => {
     expect(addressStatusForPanel({ ...state, savedHttps: null })).toContain("HTTPS-адрес для MCP не настроен");
   });

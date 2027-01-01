@@ -28,7 +28,7 @@ export function addressStatusForPanel(state: AddressSettings): string {
       ? "HTTPS-адрес сохранён, но ещё не применяется. Перезапустите Herder после настройки маршрута и входа владельца."
       : "Сохранённый HTTPS-адрес не применяется: этот запуск управляется настройками службы.";
   }
-  if (state.activeHttps) return "Этот адрес используется для входа MCP. Доступность из Интернета не проверена.";
+  if (state.activeHttps) return "Herder использует этот адрес для MCP. Доступность из Интернета не проверена.";
   return "Публичный HTTPS-адрес для MCP не настроен.";
 }
 

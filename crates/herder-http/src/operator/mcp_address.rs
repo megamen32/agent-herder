@@ -11,6 +11,29 @@ use crate::oauth::OAuthService;
 pub(super) const RECORD: &str = ".local/state/agent-herder/settings/mcp-address.json";
 pub(crate) const OPT_IN: &str = "AGENT_HERDER_MCP_ADDRESS_FROM_SETTINGS";
 
+#[derive(Clone, Copy)]
+pub(crate) struct Startup<'a> {
+    pub loopback: bool,
+    pub fixed_profiles: usize,
+    pub has_profile_list: bool,
+    pub insecure: bool,
+    pub auth_config_supplied: bool,
+    pub has_public_origin: bool,
+    pub opt_in: Option<&'a str>,
+}
+
+impl Startup<'_> {
+    pub(crate) fn editable(self) -> bool {
+        self.loopback
+            && self.fixed_profiles == 1
+            && !self.has_profile_list
+            && !self.insecure
+            && !self.auth_config_supplied
+            && !self.has_public_origin
+            && self.opt_in == Some("1")
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
@@ -99,7 +122,11 @@ impl Saved {
                     return Err("invalid saved HTTPS address");
                 }
                 let validated = validate(address).ok_or("invalid saved HTTPS address")?;
-                Ok(validated.address.trim_end_matches("/mcp").to_owned())
+                validated
+                    .address
+                    .strip_suffix("/mcp")
+                    .map(str::to_owned)
+                    .ok_or("invalid saved HTTPS address")
             })
             .transpose()
     }
@@ -168,16 +195,21 @@ async fn set_address(State(settings): State<Settings>, Json(input): Json<Address
     .map_err(|_| storage())?
 }
 
+// The resource is built from the HTTP origin for all auth configurations.
+fn active_https(resource: &str) -> Option<String> {
+    resource
+        .starts_with("https://")
+        .then(|| resource.to_owned())
+}
+
 pub(crate) fn routes(
     home: PathBuf,
     host: String,
     oauth: Arc<OAuthService>,
     editable: bool,
     local_cabinet: bool,
-    oauth_active: bool,
 ) -> Router {
-    let active_https = (oauth_active && oauth.resource().starts_with("https://"))
-        .then(|| oauth.resource().to_owned());
+    let active_https = active_https(oauth.resource());
     let routes = Router::new().route(
         "/api/settings/mcp-address",
         get(get_address).put(set_address),
@@ -201,6 +233,94 @@ pub(crate) fn routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_requires_explicit_opt_in_and_one_fixed_loopback_owner() {
+        let allowed = Startup {
+            loopback: true,
+            fixed_profiles: 1,
+            has_profile_list: false,
+            insecure: false,
+            auth_config_supplied: false,
+            has_public_origin: false,
+            opt_in: Some("1"),
+        };
+        assert!(allowed.editable());
+        for (case, input) in [
+            (
+                "public bind",
+                Startup {
+                    loopback: false,
+                    ..allowed
+                },
+            ),
+            (
+                "no owners",
+                Startup {
+                    fixed_profiles: 0,
+                    ..allowed
+                },
+            ),
+            (
+                "two owners",
+                Startup {
+                    fixed_profiles: 2,
+                    ..allowed
+                },
+            ),
+            (
+                "profile list",
+                Startup {
+                    has_profile_list: true,
+                    ..allowed
+                },
+            ),
+            (
+                "insecure mode",
+                Startup {
+                    insecure: true,
+                    ..allowed
+                },
+            ),
+            (
+                "external auth",
+                Startup {
+                    auth_config_supplied: true,
+                    ..allowed
+                },
+            ),
+            (
+                "explicit origin",
+                Startup {
+                    has_public_origin: true,
+                    ..allowed
+                },
+            ),
+            (
+                "no opt-in",
+                Startup {
+                    opt_in: None,
+                    ..allowed
+                },
+            ),
+            (
+                "invalid opt-in",
+                Startup {
+                    opt_in: Some("true"),
+                    ..allowed
+                },
+            ),
+        ] {
+            assert!(!input.editable(), "{case}");
+        }
+    }
+
+    #[test]
+    fn reports_an_active_https_resource_without_an_oauth_mode_flag() {
+        let https = "https://herder.example/mcp";
+        assert_eq!(active_https(https).as_deref(), Some(https));
+        assert_eq!(active_https("http://127.0.0.1:8080/mcp"), None);
+    }
 
     #[test]
     fn only_a_canonical_mcp_endpoint_or_herder_mesh_service_is_saved() {
@@ -283,6 +403,16 @@ mod tests {
         }
         .origin()
         .is_err());
+    }
+
+    #[test]
+    fn a_hostname_named_mcp_survives_removal_of_the_endpoint_path() {
+        let mut saved = Saved::default();
+        saved.apply(Address {
+            kind: Kind::Existing,
+            address: "https://mcp/mcp".into(),
+        });
+        assert_eq!(saved.origin(), Ok(Some("https://mcp".into())));
     }
 
     #[tokio::test]

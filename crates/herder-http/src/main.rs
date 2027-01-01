@@ -206,13 +206,17 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
         return Err("non-loopback mode none requires --insecure-no-auth".into());
     }
     let profile_paths = herder_http::profile_paths(&arg_refs)?;
-    let address_editable = address.ip().is_loopback()
-        && profile_paths.len() == 1
-        && profile_list.is_none()
-        && !insecure
-        && !auth_config_supplied
-        && public_origin.is_none()
-        && std::env::var(operator::mcp_address::OPT_IN).ok().as_deref() == Some("1");
+    let address_opt_in = std::env::var(operator::mcp_address::OPT_IN).ok();
+    let address_editable = operator::mcp_address::Startup {
+        loopback: address.ip().is_loopback(),
+        fixed_profiles: profile_paths.len(),
+        has_profile_list: profile_list.is_some(),
+        insecure,
+        auth_config_supplied,
+        has_public_origin: public_origin.is_some(),
+        opt_in: address_opt_in.as_deref(),
+    }
+    .editable();
     if address_editable {
         let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
         public_origin = operator::mcp_address::saved_origin(home)
@@ -540,7 +544,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             workflow_sso.clone(),
             fleet,
             operator::mcp_address::routes(
-                home, node.clone(), oauth.clone(), address_editable, local_workflow_rest, auth_mode == "oauth",
+                home, node.clone(), oauth.clone(), address_editable, local_workflow_rest,
             ),
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
