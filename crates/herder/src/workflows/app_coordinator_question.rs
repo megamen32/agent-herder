@@ -115,7 +115,7 @@ impl WorkflowApplication {
                     host,
                     "mailbox_read",
                     json!({
-                        "topic": topic, "cursor": cursor, "all": true, "help": true,
+                        "topic": topic, "me": args["me"], "cursor": cursor, "all": true, "help": true,
                     }),
                 )
                 .await

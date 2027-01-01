@@ -163,6 +163,29 @@ fn nonce_makes_a_repeated_link_write_once() {
 }
 
 #[test]
+fn an_implicit_reply_requires_one_visible_parent_and_pins_its_author() {
+    let parent = Post {
+        seq: 1, from: "author".into(), audience: Some(vec!["reader".into()]),
+        ..Post::default()
+    };
+    let mut channel = Channel::default();
+    channel.last_seq = 1;
+    channel.posts.push(parent.clone());
+    let mut reply = post("reader", "answer");
+    reply.reply_to = Some(1);
+    let PostDecision::Append { post: written, .. } = decide_post(&channel, reply, 0, "t", "reply").unwrap() else { panic!() };
+    assert_eq!(written.to, ["author"]);
+    assert_eq!(written.audience, Some(vec!["author".into()]));
+    assert_eq!(super::decide::reply_author(&channel, "stranger", 1, 0), Err("reply_to_unknown"));
+    assert_eq!(super::decide::reply_author(&channel, "reader", 2, 0), Err("reply_to_unknown"));
+    channel.posts[0].expires_at_ms = Some(0);
+    assert_eq!(super::decide::reply_author(&channel, "reader", 1, 0), Err("reply_to_unknown"));
+    channel.posts[0].expires_at_ms = None;
+    channel.posts.push(parent);
+    assert_eq!(super::decide::reply_author(&channel, "reader", 1, 0), Err("reply_to_unknown"));
+}
+
+#[test]
 fn post_rejections() {
     let ch = Channel::default();
     assert_eq!(

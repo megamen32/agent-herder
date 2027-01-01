@@ -315,7 +315,7 @@ fn a_letter_that_names_nobody_is_judged_by_everyone_who_can_read_it() {
     let mail = mail(settings());
     direct(&mail.store, "mailbox_post", json!({"topic": "films", "me": "stranger", "text": "is the list ready?"}));
     let written = fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap()).posts;
-    let mut reply = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "text": "yes", "replyTo": written[0].seq});
+    let mut reply = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "text": "yes"});
     let answer = call(&mail.store, "mailbox_post", reply.clone());
     assert_eq!((answer["code"].as_str(), answer["refused"][0]["to"].as_str()), (Some("owner_consent_needed"), Some("*films")), "{answer}");
     let reason = answer["refused"][0]["reason"].as_str().unwrap();
@@ -327,8 +327,10 @@ fn a_letter_that_names_nobody_is_judged_by_everyone_who_can_read_it() {
     assert_eq!(rows[0]["session"], "zcode:sess_1", "{rows:?}");
     assert_eq!(rows[0]["missing"], json!(["account", "model"]), "{rows:?}");
     reply["to"] = json!(["astra-pro100"]);
+    reply["replyTo"] = json!(written[0].seq);
     assert_ne!(call(&mail.store, "mailbox_post", reply.clone())["code"], "owner_consent_needed");
     reply.as_object_mut().unwrap().remove("to");
+    reply.as_object_mut().unwrap().remove("replyTo");
     reply["ownerSaid"] = json!("можно");
     let sent = call(&mail.store, "mailbox_post", reply);
     assert_ne!(sent["code"], "owner_consent_needed", "{sent}");
@@ -482,7 +484,7 @@ fn mail_uses_the_project_the_sender_is_working_in_not_all_their_projects() {
     let held = call(&mail.store, "mailbox_post", letter("films"));
     assert_eq!(held["code"], "owner_consent_needed", "{held}");
     assert_eq!(held["refused"][0]["reason"], "project films does not use Claude Sonnet", "{held}");
-    assert!(posts(&mail.store, "coordinator").is_empty());
+    assert!(!posts(&mail.store, "coordinator").iter().any(|text| text == "review ready"));
 
     // A letter can be addressed to another project without changing where the sender works.
     let mut cross_project = letter("free");

@@ -21,6 +21,10 @@ use super::{
     worker_models::{self, Project, WorkerModels, allowed},
 };
 use serde_json::{Value, json};
+use crate::application::automation_jobs::JobRegistry;
+
+#[path = "mail_border_run.rs"]
+mod run;
 use std::{fs::OpenOptions, io, io::Write, path::Path};
 
 pub const CODE: &str = "owner_consent_needed";
@@ -213,13 +217,13 @@ fn project_channel<'a>(
     store: &ChannelStore,
     project: &str,
     all: &'a mut Vec<(String, Channel)>,
-) -> io::Result<Option<&'a Channel>> {
+) -> io::Result<Option<(&'a str, &'a Channel)>> {
     if all.is_empty() {
         *all = mailbox_address::load_all(store, &store.topics()?)?;
     }
     let all: &[(String, Channel)] = all;
     let topic = find_project(all, project);
-    Ok(topic.and_then(|topic| all.iter().find(|(name, _)| *name == topic)).map(|(_, channel)| channel))
+    Ok(topic.and_then(|topic| all.iter().find(|(name, _)| *name == topic)).map(|(name, channel)| (name.as_str(), channel)))
 }
 
 /// The member a name reaches: the holder of a role or an alias, else the member of that id.
@@ -228,7 +232,10 @@ fn member(channel: &Channel, to: &str) -> Option<String> {
 }
 
 /// What the settings and the harness of a member of a topic know about it.
-fn known(models: &WorkerModels, channel: &Channel, member: &str) -> Facts {
+fn known(models: &WorkerModels, channel: &Channel, topic: &str, member: &str, jobs: Option<&JobRegistry>) -> Facts {
+    if run::ephemeral(member) {
+        return run::known(models, channel, topic, member, jobs);
+    }
     let session = channel.members.get(member).and_then(|member| member.session.as_deref());
     let record = session.and_then(crate::adapters::session_record::read);
     facts(models, member, session, record.as_deref())
@@ -242,12 +249,15 @@ fn found(
     models: &WorkerModels,
     projects: &[(&str, &Project)],
     all: &mut Vec<(String, Channel)>,
+    topic: &str,
     to: &str,
+    jobs: Option<&JobRegistry>,
 ) -> io::Result<Option<(Facts, Verdict)>> {
     let found = match parse_address(to) {
         Some((role, project)) => project_channel(store, &project, all)?
-            .and_then(|channel| member(channel, &role).map(|member| known(models, channel, &member))),
-        None => member(channel, to).map(|member| known(models, channel, &member)),
+            .and_then(|(topic, channel)| member(channel, &role).map(|member| known(models, channel, topic, &member, jobs))),
+        None if run::ephemeral(to) => Some(known(models, channel, topic, to, jobs)),
+        None => member(channel, to).map(|member| known(models, channel, topic, &member, jobs)),
     };
     Ok(found.map(|facts| {
         let verdict = judge(projects, &facts);
@@ -274,6 +284,7 @@ fn named(
     name: &str,
     args: &Value,
     ctx: &Context,
+    jobs: Option<&JobRegistry>,
 ) -> io::Result<Named> {
     let topic = match name {
         "goal_set" => goals::pick_topic(args["topic"].as_str(), args["cwd"].as_str()).map_err(io::Error::other)?,
@@ -300,19 +311,26 @@ fn named(
         }
         let decision = goals::item_decision(store, &channel, &topic, &item, ctx).map_err(io::Error::other)?;
         for to in decision.reached.iter().filter(|to| to.as_str() != item.me()) {
-            named.recipients.push(one(None, to, found(store, &channel, models, projects, &mut all, to)?));
+            named.recipients.push(one(None, to, found(store, &channel, models, projects, &mut all, &topic, to, jobs)?));
         }
         return Ok(named);
     }
     let addressed = args["to"].as_array().is_some_and(|list| !list.is_empty());
-    for to in args["to"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        named.recipients.push(one(Some(to.to_owned()), to, found(store, &channel, models, projects, &mut all, to)?));
-    }
-    // A letter that names nobody lies open to everyone else in the topic (`mailbox_read`).
     let me = super::mailbox_marks::without_code(args["me"].as_str().unwrap_or_default()).trim();
+    if !addressed && let Some(seq) = args["replyTo"].as_u64() {
+        let author = super::channel::reply_author(&channel, me, seq, ctx.now_ms).map_err(io::Error::other)?;
+        let facts = known(models, &channel, &topic, author, jobs);
+        let verdict = judge(projects, &facts);
+        named.recipients.push((Some(author.to_owned()), facts, verdict));
+        return Ok(named);
+    }
+    for to in args["to"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        named.recipients.push(one(Some(to.to_owned()), to, found(store, &channel, models, projects, &mut all, &topic, to, jobs)?));
+    }
+    // A letter with neither addresses nor a reply lies open to everyone else in the topic.
     if !addressed {
         let readers = channel.members.values().filter(|member| member.from != me)
-            .map(|member| known(models, &channel, &member.from)).collect::<Vec<_>>();
+            .map(|member| known(models, &channel, &topic, &member.from, jobs)).collect::<Vec<_>>();
         named.readers = readers.iter().map(|reader| reader.member.clone()).collect();
         if let Some((facts, verdict)) = audience(&topic, projects, &readers) {
             named.recipients.push((None, facts, verdict));
@@ -395,7 +413,7 @@ fn journal(store: &ChannelStore, line: Value) {
 /// Asks the border about a mailbox call. `args` lose what only the border
 /// reads (`ownerSaid`, and `cwd` of a letter): the quote goes with the words
 /// of the caller. `None`: the call goes on as it is.
-pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) -> io::Result<Option<Border>> {
+pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context, jobs: Option<&JobRegistry>) -> io::Result<Option<Border>> {
     if !matches!(name, "mailbox_post" | "goal_set") {
         return Ok(None);
     }
@@ -438,7 +456,7 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
     }
     let mut border = Border { item: name == "goal_set", unknown_sender, ..Border::default() };
     let (mut kept, mut allowed) = (Vec::new(), 0);
-    let Named { recipients, unknown_readers, readers } = named(store, &models, &projects, name, args, ctx)?;
+    let Named { recipients, unknown_readers, readers } = named(store, &models, &projects, name, args, ctx, jobs)?;
     // No outgoing mail from this goal change.
     if border.item && recipients.is_empty() {
         return Ok(None);

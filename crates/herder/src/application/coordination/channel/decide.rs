@@ -158,6 +158,17 @@ pub fn decide_post(
     decide_post_for(channel, input, None, now_ms, at, new_id)
 }
 
+/// A reply without an explicit recipient names the unique visible parent
+/// author, never the topic or a role that may have changed hands.
+pub(crate) fn reply_author<'a>(channel: &'a Channel, from: &str, seq: u64, now_ms: i64) -> Result<&'a str, Code> {
+    let mut matches = channel.posts.iter().filter(|post| post.seq == seq);
+    let parent = matches.next().ok_or("reply_to_unknown")?;
+    if matches.next().is_some() || !visible(parent, now_ms) || !visible_to(parent, Some(from)) {
+        return Err("reply_to_unknown");
+    }
+    validate_member(&parent.from).map_err(|_| "reply_to_unknown")
+}
+
 /// Like `decide_post`, with the audience already decided at the mailbox boundary.
 pub(crate) fn decide_post_for(
     channel: &Channel,
@@ -197,9 +208,22 @@ pub(crate) fn decide_post_for(
     {
         return Err("reply_to_unknown");
     }
-    for to in &input.to {
-        validate_member(to)?;
+    let implicit = if input.to.is_empty() {
+        input.reply_to.map(|seq| reply_author(channel, from, seq, now_ms)).transpose()?
+    } else {
+        None
+    };
+    if let Some(author) = implicit {
+        if audience.is_some_and(|readers| !readers.iter().any(|reader| reader == author)) {
+            return Err("reply_to_unknown");
+        }
     }
+    let to = implicit.map_or(input.to, |author| vec![author.to_owned()]);
+    for recipient in &to {
+        validate_member(recipient)?;
+    }
+    let audience = implicit.map(|author| vec![author.to_owned()])
+        .or_else(|| audience.map(<[String]>::to_vec));
     let mut post = Post {
         seq: 0,
         id: new_id.into(),
@@ -207,8 +231,8 @@ pub(crate) fn decide_post_for(
         from: from.into(),
         kind: input.kind,
         tag: input.tag,
-        to: input.to,
-        audience: audience.map(<[String]>::to_vec),
+        to,
+        audience,
         reply_to: input.reply_to,
         text: input.text.into(),
         paths: input.paths,
