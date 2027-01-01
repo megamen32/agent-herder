@@ -11,6 +11,8 @@ mod mcp;
 mod ops;
 mod registry;
 mod runs;
+mod workflow_changes;
+pub use workflow_changes::subscribe_workflow_changes;
 mod store_cache;
 mod types;
 
@@ -23,7 +25,7 @@ mod store_cache_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use archive::Newest;
+pub(crate) use archive::{Newest, may_be_archived};
 pub use listing::listed;
 pub use registry::JobRegistry;
 pub use types::{JobRecord, JobState};

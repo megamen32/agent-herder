@@ -198,6 +198,18 @@ def real(name):
     sys.exit(f"build lease: no {name} in PATH")
 
 
+def enabled():
+    """The herder setting is read at command time, so turning it off is immediate."""
+    path = os.environ.get("BUILD_LEASE_SETTINGS") or os.path.expanduser("~/.config/agent-herder/herder.env")
+    try:
+        with open(path) as stream:
+            values = [line.split("=", 1)[1].strip().strip('"').strip("'")
+                      for line in stream if "=" in line and line.split("=", 1)[0].strip() == "BUILD_LEASE_ENABLED"]
+    except OSError:
+        return True
+    return not values or values[-1].lower() not in {"0", "false", "no", "off"}
+
+
 def repository(folder):
     """(the folder of the repository, text of a worktree's .git file or None, has CI)"""
     at = folder
@@ -246,15 +258,6 @@ def born(pid):
             return f.read().rsplit(")", 1)[1].split()[19]
     except OSError:
         return None
-
-
-def announce(action, me, host):
-    """Shows the build in herder's list of shared resources. Only for the eye: nothing depends on it."""
-    herder = os.environ.get("BUILD_LEASE_HERDER") or os.path.expanduser("~/agents-projects/.fleet-candidate/current/herder-http")
-    body = {"resource": f"build:{host}/{me['place']}", "action": action, "session": f"build-{host}-{me['pid']}", "ttl": 180, "now": int(time.time()),
-            "id": f"build-{me['pid']}", "announce": False, "info": {"purpose": me["what"], "host": host, "pid": me["pid"]}}
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run([herder, "--named-lease"], input=json.dumps(body), text=True, capture_output=True, timeout=5)
 
 
 def wait(book, me, patience, ci):
@@ -342,12 +345,11 @@ def server():
     return free * setting("MEMORY", 1), total, stall
 
 
-def run(argv, env, book, me, host):
+def run(argv, env, book, me):
     """(exit code or None when it gave way to the server, what it took or None)"""
     own_group = subprocess.run(grouped(["true"]), env=env, capture_output=True).returncode == 0
     child, started = subprocess.Popen(grouped(argv) if own_group else argv, env=env, preexec_fn=end_with_parent), time.monotonic()
-    announce("acquire", me, host)
-    told, shown, most, last, folder, mine = started, started, 0, None, None, group("self")
+    told, most, last, folder, mine = started, 0, None, None, group("self")
     lacks, since, paused, ended = False, None, False, False
     while True:
         try:
@@ -366,8 +368,9 @@ def run(argv, env, book, me, host):
             told = now
             with book.open() as b:
                 for one in b["running"]:
-                    if one["pid"] == me["pid"]:
+                    if one["pid"] == me["pid"] and last is not None:
                         one["used"] = most
+                        one["used_cores"] = round(last["cpu"] / max(1, now - started), 1)
                 youngest = max(b["running"], key=lambda one: one["started"], default=me)["pid"] == me["pid"]
             since = (since or now) if lacks and youngest else None
             move = relief(lacks, youngest, now - since if since else 0, last["gb"] if last else 0) if apart else "go"
@@ -378,16 +381,13 @@ def run(argv, env, book, me, host):
                 paused = move == "pause"
                 signal_all(folder, signal.SIGSTOP if paused else signal.SIGCONT)
                 say("the server is out of memory, this build pauses" if paused else "the build goes on")
-        if now - shown >= 60:
-            shown = now
-            announce("renew", me, host)
     took = {"gb": round(most, 2), "cores": round(last["cpu"] / max(1, time.monotonic() - started), 1)} if last else None
     return None if ended else code if code >= 0 else 128 - code, took
 
 
 def main(name, args):
     tool, program = TOOLS[name], real(name)
-    if os.environ.get(HELD) or not heavy(tool, args):
+    if os.environ.get(HELD) or not enabled() or not heavy(tool, args):
         os.execv(program, [program, *args])
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
@@ -396,7 +396,7 @@ def main(name, args):
     book = Book(os.path.expanduser(os.environ.get("BUILD_LEASE_BOOK") or "~/.local/state/build-lease/book.json"))
     env = {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "CARGO_BUILD_JOBS": "8", "GOMAXPROCS": "8", **os.environ, HELD: "1"}
     compiled, code = build_of_run(name, tool, args), None
-    me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what}
+    me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what, "host": host}
     try:
         while code is None:
             with book.open() as b:
@@ -406,11 +406,10 @@ def main(name, args):
                     "Commit, push your branch, leave its PR a draft, say that nothing was compiled, and go on with your work."
                     if ci else "This project has no CI: do other work and run the same command again later."))
                 return 75
-            code, took = run([program, *(compiled or args)], env, book, me, host)
+            code, took = run([program, *(compiled or args)], env, book, me)
             with book.open() as b:
                 b["running"] = [one for one in b["running"] if one["pid"] != me["pid"]]
                 b["learned"] = learn(b["learned"], what, took) if took else b["learned"]
-            announce("release", me, host)
             if code is None:
                 say("ended for lack of memory on the server, not a fault of the build; it is in the queue again")
     except KeyboardInterrupt:

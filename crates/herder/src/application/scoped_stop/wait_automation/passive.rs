@@ -1,19 +1,10 @@
+use super::reconcile::decide::{next_check, NextCheck};
 use super::*;
 
 // Only skip work when the stored state and the delivery agree. In particular,
 // cancelled waits may still have an uncertain delivery that needs reconciliation.
 fn quiet(state: Result<(u64, WaitState)>, intent: Result<Option<String>>) -> bool {
-    let (Ok((_, state)), Ok(intent)) = (state, intent) else {
-        return false;
-    };
-    let intent = intent.as_deref();
-    match intent {
-        None => state.settled() && state.delivery_task.is_none(),
-        Some(phase @ ("confirmed" | "rejected")) => {
-            state.phase == phase && state.delivery_task.is_some() && state.completed_at.is_some()
-        }
-        _ => false,
-    }
+    next_check(state, intent) == NextCheck::NothingUntilChange
 }
 
 impl WaitAutomationApplication {
@@ -106,8 +97,8 @@ fn quiet_requires_a_finished_matching_delivery_or_an_inactive_wait() {
 
 #[test]
 fn tick_omits_finished_deliveries_but_keeps_unknown_and_missing_state() {
-    use WaitAutomationApplication as App;
     use rusqlite::params;
+    use WaitAutomationApplication as App;
     let mut store = Writer::temporary().unwrap();
     let scope = App::scope("p");
     let mut rule = super::resume_after::tests::timer();
