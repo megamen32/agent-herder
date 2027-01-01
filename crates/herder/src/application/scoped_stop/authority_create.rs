@@ -172,15 +172,10 @@ impl ScopedAuthority {
             }
             Some(address)
         } else { None };
-        // A child runs where its parent does; the first message is checked at
-        // the handoff as well, with the model it names.
-        let refused = self.account_refusal(instance, options.model.as_deref(), || match &parent {
-            Some(parent) => control.parent_place(parent),
-            None => SessionPlace { folder: options.cwd.clone(), model: None },
-        });
-        if let Some(reason) = refused {
-            return Ok(CreateResult::DefinitelyNotSent { reason });
-        }
+        let account_model = match self.create_account_model(control, options, parent.as_ref()) {
+            Ok(model) => model,
+            Err(reason) => return Ok(CreateResult::DefinitelyNotSent { reason }),
+        };
         let intent = NewCreateLineageIntent {
             intent_id: request.intent_id,
             task_id: request.task_id,
@@ -245,7 +240,13 @@ impl ScopedAuthority {
                 receipt.target
             })
         } else {
-            control.create_root_with_options(request.request_key, specification.text, options)
+            let selected = account_model.map(|model| CodexCreateOptions {
+                model: Some(model),
+                ..options.clone()
+            });
+            control.create_root_with_options(
+                request.request_key, specification.text, selected.as_ref().unwrap_or(options),
+            )
         };
         // Re-acquire the gate to commit the mapping of the created session.
         let (gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;

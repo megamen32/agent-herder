@@ -72,6 +72,43 @@ async fn an_answered_one_off_chat_is_archived_whatever_its_listed_status_says() 
     assert_eq!(archived, ["session:idle-unreadable", "session:no-tab", "session:stale-running"]);
 }
 
+/// The run stops a child whose ask failed, so the listing says "stopped by a human" of a chat nobody will ask again.
+#[tokio::test]
+async fn a_one_answer_chat_its_run_stopped_is_archived_and_other_held_chats_stay() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
+    let asked = NOW_MS - HOUR;
+    // (session, listed status, ask failed, work item)
+    let chats = [
+        ("session:failed-running", "running", true, None),
+        ("session:failed-unknown", "unknown", true, None),
+        ("session:stopped-mid-ask", "unknown", false, None),
+        ("session:stopped-work", "idle", true, Some(json!(["topic", "item"]))),
+    ];
+    let (mut dispatch, mut journal, mut rows) = (json!({}), json!({}), vec![]);
+    for (index, (session, status, failed, item)) in chats.iter().enumerate() {
+        let key = format!("{index}:agent.ask");
+        dispatch[&key] = json!({"session_ref": session, "created_child": true, "hand_out_item": item,
+            "child_instance": "pro", "harness": "chatgpt", "dispatched_at": asked, "turn_id": "ask"});
+        if *failed {
+            journal[&key] = json!({"settlement": {"order": index, "result": {"ok": false, "error": "wall clock limit", "rev": 2, "issued_rev": 1}}});
+        }
+        rows.push(json!({"session_ref": session, "status": status, "human_stop": {"held": true}}));
+    }
+    let job = app.jobs.start("workflow", "stopped-chats", None).unwrap();
+    app.jobs.update(&job.id, |job| job.result = Some(json!({"dispatch": dispatch, "journal": journal}))).unwrap();
+    let listing = Arc::new(Listing { rows, archived: Default::default() });
+    let _ = app.host.as_ref().unwrap().reads.set(listing.clone());
+
+    let mut cache = Cache::default();
+    cache.record(&app, &app.jobs.get(&job.id).unwrap().unwrap());
+    cache.sweep(&app, &ChannelStore::new(directory.path().join("channels")), NOW_MS, 60).await;
+
+    let mut archived = listing.archived.lock().unwrap().clone();
+    archived.sort();
+    assert_eq!(archived, ["session:failed-running", "session:failed-unknown"]);
+}
+
 /// A short run starts, ends and leaves the live store between two sweeps; its chat must still be known.
 #[tokio::test]
 async fn a_run_that_left_the_live_store_between_two_sweeps_is_still_read() {

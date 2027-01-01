@@ -370,12 +370,11 @@ async function pass(list, runs, show, paired = false) { await list(); if (!paire
 </script>
 <script>
 {
-const EVERY = 60000;
+const EVERY = 45000;
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const got = {}, bad = {};
 let home = false, waits = false, project = "", everywhere = [], stamp = 0, hosts = null;
-
 /* Мост MCP Apps (io.modelcontextprotocol/ui, 2026-01-26): JSON-RPC с чатом через postMessage. */
 let nextId = 1;
 const calls = new Map();
@@ -418,7 +417,6 @@ window.addEventListener("message", event => {
 });
 /* Отказ инструмента остаётся данными: в нём названы хозяева сценариев. */
 const call = async (name, args) => { const r = await ask("tools/call", { name, arguments: args }); return { failed: r?.isError === true, data: dataOf(r) }; };
-
 const line = (r, right) => {
   const li = el("li"), top = el("div", "top");
   top.append(el("b", "", r.title || r.what || r.id || r.name || "Дело без названия"), el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
@@ -648,21 +646,16 @@ function draw() {
   const noRuns = !got.waiting;
   section(box, "Ждёт вашего решения", v.asks, decide);
   section(box, "Вы ответили", v.answered, told);
+  const activityNow = activity(got.goals, got.tasks, Date.now());
+  const distinct = rows => rows.filter(r => !activityNow.mirrored.has(activityKey(r.topic, r.id)));
+  whoDoesWhat(box, activityNow, noRuns ? [] : seen.work, { el, track, link, folded, openChat: url => ask("ui/open-link", { url }).catch(() => {}) });
   planned(box, filterPlan(roots, hidden));
-  section(box, "Сейчас в работе", v.work, r => {
-    const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
-    if (!noRuns && r.step !== null) {
-      li.append(track(r));
-      if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));
-      if (r.pr) li.append(link(r.pr));
-    }
-    return li;
-  }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
-  section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
+  showWorking(box, distinct(v.work), noRuns, { section, line, el, track, link });
+  section(box, "Застряло", distinct(v.stuck), r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
   const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); if (r.deferral) li.append(el("p", "dim", r.deferral)); return li; };
   folded(box, "В очереди", v.queue.filter(r => r.kind === "open"), waiting);
   folded(box, "Отложено", v.queue.filter(r => r.kind === "later"), waiting);
-  folded(box, "Агенты ведут сами", v.rest, waiting);
+  folded(box, "Агенты ведут сами", distinct(v.rest), waiting);
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
   section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
   /* Каждая минута перерисовывает доску: ряд остаётся там, куда его пролистали. */
@@ -705,11 +698,9 @@ async function read(name, tool, input, take, waitSnapshot = got) {
     if (failed) throw new Error(data?.message || data?.code || "отказ");
     got[name] = arr(data?.[take]); delete bad[name];
     if (tool === "goal_list") {
-      everywhere = arr(data.topics);
-      waitSnapshot.questions = arr(data.waitQuestions);
-      waitSnapshot.questionsComplete = data.waitQuestionsComplete === true;
-      waitSnapshot.resources = arr(data.waitResources);
-      waitSnapshot.resourcesComplete = data.waitResourcesComplete === true;
+      everywhere = arr(data.topics); got.goals = arr(data.goals);
+      Object.assign(waitSnapshot, { questions: arr(data.waitQuestions), questionsComplete: data.waitQuestionsComplete === true,
+        resources: arr(data.waitResources), resourcesComplete: data.waitResourcesComplete === true });
     }
   } catch (e) {
     bad[name] = e.message;
@@ -734,26 +725,30 @@ async function runs(state, limit, more = {}) {
   }
   if (answered) got[state] = once(rows);
 }
-let busy = false, again;
+let busy = false, runsBusy = false, again;
 async function refresh() {
-  if (busy || document.hidden) return;
+  if (busy || document.hidden || (waits && runsBusy)) return;
   busy = true;
-  const paired = waits, waitSnapshot = {};
+  const paired = waits, waitSnapshot = {}, args = { brief: false, recentGoals: true };
   const list = async () => {
-    await read("tasks", "goal_list", paired ? { brief: false, waitQuestions:true, waitResources:true } : { brief: false }, "tasks", waitSnapshot);
-    if (paired && bad.tasks) await read("tasks", "goal_list", { brief: false }, "tasks", waitSnapshot);
+    await read("tasks", "goal_list", paired ? { ...args, waitQuestions: true, waitResources: true } : args, "tasks", waitSnapshot);
+    if (paired && bad.tasks) await read("tasks", "goal_list", args, "tasks", waitSnapshot);
     if (!bad.tasks) stamp = Date.now();
     else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
   };
   const slow = async () => {
-    delete bad.runs;
-    if (!hosts) await findHosts();
-    await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
-    if (paired) {
-      await runs("merges", 1, { name: "merge-green", state: "completed" });
-      await readCallbacks(waitSnapshot, call);
-      Object.assign(got, waitSnapshot);
-    }
+    if (runsBusy) return;
+    runsBusy = true;
+    try {
+      delete bad.runs;
+      if (!hosts) await findHosts();
+      await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
+      if (paired) {
+        await runs("merges", 1, { name: "merge-green", state: "completed" });
+        await readCallbacks(waitSnapshot, call);
+        Object.assign(got, waitSnapshot);
+      }
+    } finally { runsBusy = false; }
   };
   const show = () => {
     const why = Object.values(bad)[0] || "";
@@ -761,7 +756,8 @@ async function refresh() {
     $("problem").title = why;
     draw();
   };
-  try { await pass(list, slow, show, paired); } finally { busy = false; }
+  try { await pass(async () => { try { await list(); } finally { if (!paired) busy = false; } }, slow, show, paired); }
+  finally { if (paired) busy = false; }
   /* Отказ пастуха длится секунды: спрашиваем снова раньше, чем через минуту. */
   if (Object.values(bad)[0]) { clearTimeout(again); again = setTimeout(refresh, 15000); }
 }
@@ -782,7 +778,6 @@ $("showDone").addEventListener("click", async () => {
   $("doneSaid").textContent = missed.length ? "Не удалось прочитать: " + missed.join(", ") : rows.length ? "" : "Сегодня пока ничего не закрыто.";
   button.disabled = false; button.textContent = "Обновить готовое за сегодня";
 });
-let ticking;
 new ResizeObserver(() => { const { width, height } = document.querySelector("main").getBoundingClientRect(); notify("ui/notifications/size-changed", { width: Math.ceil(width), height: Math.ceil(height) }); }).observe(document.querySelector("main"));
 document.addEventListener("visibilitychange", refresh);
 (async () => {
@@ -793,7 +788,7 @@ document.addEventListener("visibilitychange", refresh);
     setTimeout(() => { if (!got.tasks && !bad.tasks) $("fresh").textContent = "Пастух отвечает дольше обычного. Дела появятся сами, обновлять страницу не нужно."; }, 8000);
     notify("ui/notifications/initialized");
   } catch { $("head").textContent = "Прогресс пастуха"; $("problem").textContent = "Этот чат не отвечает окошку. Откройте его в claude.ai или Claude Desktop."; return; }
-  ticking = setInterval(refresh, EVERY);
+  setInterval(refresh, EVERY);
   refresh();
 })();
 }
