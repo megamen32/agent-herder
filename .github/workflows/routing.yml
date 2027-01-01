@@ -75,6 +75,8 @@ jobs:
       - name: Exercise the limit handover across cron ticks
         if: steps.ts.outputs.run == 'true'
         run: node --experimental-strip-types --test tests/limit-handover.test.mjs
+      - name: Skill review saved workflow I/O regression
+        run: node --experimental-strip-types --test tests/skill-review-workflow-io.test.mjs
       - name: Exercise the progress window against a fake chat
         if: steps.ts.outputs.run == 'true'
         run: node --test tests/progress-window.test.mjs
