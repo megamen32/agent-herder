@@ -5,10 +5,10 @@
 //! sizes count a little.
 
 use crate::application::coordination::{
-    channel::Size,
-    worker_models::{Ladder, WorkerModels, pick},
+    channel::{Size, Task},
+    worker_models::{self, Ladder, WorkerModels, pick},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a result says about a higher or lower step, or another size, against one of its own.
 const BORROWED: f64 = 0.3;
@@ -73,6 +73,35 @@ fn efforts(own: &[Count], measure: bool) -> Vec<usize> {
     };
     path.dedup();
     path
+}
+
+/// Keep the provider, but ignore the account and a recognized effort suffix.
+fn model_key(models: &WorkerModels, name: &str) -> Option<String> {
+    let place = models.places.get(name).filter(|place| place.members.is_empty())?;
+    let id = pick::unqualified(models, place.model.as_deref()?);
+    let model = id.rsplit_once(['-', '#'])
+        .filter(|&(_, suffix)| matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+        .map_or(id.as_str(), |(base, _)| base);
+    Some(model.to_owned())
+}
+
+/// Measure only models named by the resolved size list. Exact-only mode keeps
+/// the existing routes for work already marked with a policy refusal.
+pub(super) fn steps_for(models: &WorkerModels, topic: &str, task: &Task, expand: bool) -> Vec<String> {
+    let Some((ladder, size)) = models.ladder.as_ref().zip(task.size).filter(|_| !task.urgent) else { return vec![] };
+    let eligible = super::names(models, topic, task, size);
+    let takes = |name: &str| worker_models::takes_kind(models, topic, task.kind.as_deref(), name);
+    let permitted: BTreeSet<_> = if expand && !task.without_gpt {
+        eligible.iter().filter(|name| takes(name.as_str())).filter_map(|name| model_key(models, name)).collect()
+    } else {
+        BTreeSet::new()
+    };
+    climb(models, ladder, size, |name| {
+        takes(name)
+            && models.places.get(name).is_some_and(|place| place.members.is_empty())
+            && (eligible.iter().any(|allowed| allowed == name)
+                || (!permitted.is_empty() && model_key(models, name).is_some_and(|key| permitted.contains(&key))))
+    })
 }
 
 /// The names an item of this size goes through, one after the other until it is solved.
