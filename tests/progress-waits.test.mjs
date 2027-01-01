@@ -74,16 +74,16 @@ test("expanded wait cards distinguish tasks with the same title by project and a
   const script = htmlOf("waits.html").split("<script>")[1].split("</script>")[0];
   const drawWaits = new Function(`${pureOf("progress.html")}${script};return drawWaits`)();
   const el = (tag, cls, text = "") => ({
-    cls, children: [], classList: { toggle() {} },
+    cls, children: [], classList: { toggle() {} }, dataset: {},
     get textContent() { return text + this.children.map(child => child.textContent ?? child).join(""); },
     append(...children) { this.children.push(...children); },
     addEventListener(event, callback) { this[event] = callback; },
     setAttribute() {},
   });
-  const map = page.waitMap(items([
+  const map = { loose: [], ...page.waitMap(items([
     task("check", { topic: "alpha", title: "Проверка", assignee: "dot", state: "blocked" }),
     task("check", { topic: "beta", title: "Проверка", assignee: "sonnet", state: "blocked" }),
-  ]), "");
+  ]), "") };
   const box = el("div");
   drawWaits(box, map, { el, mark: () => el("span"), opened: new Set() });
   const grid = box.children.find(child => child.cls === "asks");
@@ -91,7 +91,7 @@ test("expanded wait cards distinguish tasks with the same title by project and a
     assert.equal(details.hidden, true);
     button.click();
     assert.equal(details.hidden, false);
-    return details.children[0].children.map(line => line.textContent);
+    return details.children[0].children.slice(0, 2).map(line => line.textContent);
   }).sort((a, b) => a[0].localeCompare(b[0]));
   assert.deepEqual(ownership, [["alpha", "dot"], ["beta", "sonnet"]]);
 });

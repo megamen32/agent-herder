@@ -127,21 +127,7 @@ impl WorkflowApplication {
         // An expired first-letter retry reopens the item; it must not start another chat.
         let delivery_busy_expired = busy == Some(super::busy_retry::Busy::GiveUp)
             && error.starts_with("deliver failed: ");
-        let action = if !allow_retry || delivery_busy_expired {
-            "fail"
-        } else if next_at.is_some() {
-            "retry"
-        } else if busy.is_some() {
-            "fallback"
-        } else if error.starts_with("code: unsupported_model") {
-            "model_fallback"
-        } else if class != AskError::Permanent || error.starts_with("schema") || error.contains("account_not_allowed") {
-            // An account the project does not take says nothing about the next place.
-            "fallback"
-        } else {
-            "fail"
-        };
-        let class = match class {
+        let class_label = match class {
             _ if busy.is_some() => "busy",
             AskError::Transient => "transient",
             AskError::Quota => "quota",
@@ -198,7 +184,7 @@ impl WorkflowApplication {
         if saved.is_err() || !active {
             return;
         }
-        let action = if !allow_retry {
+        let action = if !allow_retry || delivery_busy_expired {
             "fail"
         } else if owner_create_refused {
             // A new refusal must not erase the unknown outcome of an earlier dispatch.

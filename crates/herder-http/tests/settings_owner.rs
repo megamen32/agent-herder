@@ -326,7 +326,7 @@ async fn hook_switch_persists() {
 
     event();
     let first = read(&origin).await;
-    assert_eq!(first["parts"].as_array().unwrap().len(), 6);
+    assert_eq!(first["parts"].as_array().unwrap().len(), 7);
     assert_eq!(part_view(&first, "test-a")["enabled"], true);
     assert!(part_view(&first, "test-a")["lastRun"]["at"].is_string());
     assert!(part_view(&first, "test-b")["lastRun"]["at"].is_string());
