@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 /// with a fake CLI and a private fixture root. A replacement must retain the
 /// original admitted turn, not adopt an unrelated session or repeat the item.
 #[test]
-fn fast_agent_hand_out_keeps_the_admitted_turn_across_worker_cut() {
+fn trusted_owner_other_ahap_types_fast_agent_hand_out_keeps_the_admitted_turn_across_worker_cut() {
     for case in ["lease", "marker", "worktree", "missing"] {
         let f = Fixture::new();
         f.migrate_v4();
