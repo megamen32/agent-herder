@@ -20,7 +20,7 @@ describe("heading hierarchy for BezHarness admin sections", () => {
     const jobs = shell.slice(shell.indexOf("function JobsView"));
     const schedule = renderToStaticMarkup(<ScheduledTasksPanel />);
     expect(jobs).not.toContain("<h2>");
-    expect(jobs).toMatch(/<section[^>]*aria-labelledby="background-jobs-title"[\s\S]*<h3 id="background-jobs-title">В фоне<\/h3>/);
+    expect(jobs).toMatch(/<section[^>]*aria-labelledby="background-jobs-title"[\s\S]*<h3 id="background-jobs-title">Идёт сейчас<\/h3>/);
     expect(schedule).toMatch(/<section[^>]*aria-labelledby="[^"]+"[\s\S]*<h3[^>]*>По расписанию<\/h3>/);
   });
   it("keeps one localized Workflows title in the shell", () => {
@@ -30,6 +30,13 @@ describe("heading hierarchy for BezHarness admin sections", () => {
 });
 
 describe("background jobs and statistics hook decisions", () => {
+  it("uses the task description when a scheduled task has no human title", async () => {
+    const {scheduledTaskTitle,backgroundJobTitle}=await import("../src/web-ui/scheduled-tasks.js");
+    expect(scheduledTaskTitle({sessionTitle:null, message:"Продолжить работу над отчётом", sessionId:"opaque-id"})).toBe("Продолжить работу над отчётом");
+    expect(scheduledTaskTitle({sessionTitle:"  ", message:"   ", sessionId:"opaque-id"})).toBe("Продолжить задачу");
+    expect(backgroundJobTitle({kind:"workflow",statusMessage:"workflow completed"})).toBe("Процесс завершён");
+    expect(backgroundJobTitle({kind:"export-job",statusMessage:undefined})).toBe("Выгрузка");
+  });
   it("counts active and failed background operations exactly as the existing view", async () => {
     const {backgroundJobSummary}=await import("../src/web-ui/scheduled-tasks.js");
     const states=["queued","running","waiting","cancelling","completed","failed","cancelled","interrupted"] as const;
@@ -59,11 +66,12 @@ it("displays completed days inclusively through thirty days, then months", () =>
       [day, "вчера"], [2*day, "2 дн"], [5*day, "5 дн"],
       [30*day, "30 дн"], [31*day, "1 мес"], [60*day, "2 мес"],
     ] as const;
-    const labels = [...cases.map(([age]) => new Date(now-age).toISOString()), "invalid"].map(updatedAt => {
+    const markup = [...cases.map(([age]) => new Date(now-age).toISOString()), "invalid"].map(updatedAt => {
       const markup = renderToStaticMarkup(<JobsView jobs={[{id:"fixture",kind:"fixture",state:"running",createdAt:updatedAt,updatedAt,resultRef:"fixture"}]} loading={false} cancellingJobIds={new Set()} onRefresh={noOp} onCancel={noOp} />);
-      return markup.match(/<time[^>]*>(.*?)<\/time>/)?.[1];
+      return markup;
     });
-    expect(labels).toEqual([...cases.map(([, label])=>label), ""]);
+    expect(markup.slice(0,-1).map((html,index)=>html.includes(cases[index][1]))).toEqual(cases.map(()=>true));
+    expect(markup.at(-1)).toContain("обновлено </div>");
   } finally { clock.mockRestore(); }
 });
 
