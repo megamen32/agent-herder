@@ -20,6 +20,8 @@ const options = {
   target: ts.ScriptTarget.ES2020,
   module: ts.ModuleKind.ESNext,
   lib: ['lib.es2020.d.ts'],
+  // Nothing from the machine: installed @types would let newer language in.
+  types: [],
   noEmit: true,
   skipLibCheck: true,
 };
@@ -118,16 +120,32 @@ process.stdout.write(ts.transpileModule(runnable, {
 "#;
 
 pub(super) fn typescript_module() -> Option<PathBuf> {
+    if let Some(bundle) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|directory| directory.join("typescript")))
+        .filter(|bundle| bundle.is_dir())
+    {
+        let path = bundle.join("lib/typescript.js");
+        return path.is_file().then_some(path);
+    }
     let configured = std::env::var_os("AGENT_HERDER_TYPESCRIPT_MODULE").map(PathBuf::from);
     let discovered = std::env::current_dir().ok().into_iter().flat_map(|dir| {
         dir.ancestors()
             .map(|ancestor| ancestor.join("node_modules/typescript/lib/typescript.js"))
             .collect::<Vec<_>>()
     });
-    configured
-        .into_iter()
-        .chain(discovered)
-        .find(|path| path.is_file())
+    first_present(configured.into_iter().chain(discovered), |path| {
+        path.is_file()
+    })
+}
+
+/// A stale override must not hide a compiler that is there.
+fn first_present(
+    candidates: impl Iterator<Item = PathBuf>,
+    present: impl Fn(&std::path::Path) -> bool,
+) -> Option<PathBuf> {
+    let mut candidates = candidates;
+    candidates.find(|path| present(path))
 }
 
 pub fn compile_workflow(source: &str) -> io::Result<String> {
@@ -137,7 +155,7 @@ pub fn compile_workflow(source: &str) -> io::Result<String> {
     let module = typescript_module().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "TypeScript compiler is unavailable: start herder from a checkout with node_modules/typescript or set AGENT_HERDER_TYPESCRIPT_MODULE",
+            "TypeScript compiler is unavailable: check the release bundle or, for a source build, set AGENT_HERDER_TYPESCRIPT_MODULE",
         )
     })?;
     let directory = tempfile::tempdir()?;
@@ -152,7 +170,13 @@ pub fn compile_workflow(source: &str) -> io::Result<String> {
         .arg(&source_path)
         .arg(&facade_path)
         .stdin(Stdio::null())
-        .output()?;
+        .output()
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not run Node for the workflow compiler: {error}"),
+            )
+        })?;
     if !output.status.success() {
         // The driver reports positions relative to its temporary directory: the author sees workflow.ts lines.
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -168,7 +192,6 @@ pub fn compile_workflow(source: &str) -> io::Result<String> {
     String::from_utf8(output.stdout)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
-
 
 fn preflight(source: &str) -> Option<&'static str> {
     for (needle, message) in [

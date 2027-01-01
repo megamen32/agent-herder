@@ -1,5 +1,6 @@
 import React from "react";
-import { LimitBar, type LimitMark } from "../quota-panel.js";
+import { CodingRatingLine, CodingRatingOverride, type CodingRating } from "./coding-rating.js";
+import { humanModelName, LimitBar, type LimitMark } from "../quota-panel.js";
 
 const endpoint = "/api/settings/worker-models";
 const titles = { S: "Рутина", M: "Понятная работа", L: "Сложная работа" };
@@ -15,18 +16,21 @@ type Project = { sizes: Lists; folder?: string; handOut?: boolean; planner?: boo
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
+  accountProviders?: Record<string, Record<string, string>>;
   accountPlaces?: Record<string, string[]>;
   accountParallel?: Record<string, number>;
-  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean;
+  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean; byMark?: boolean;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
+  codingRatingOverrides?: Record<string, number>;
+  ladder?: { measure?: boolean; models: string[][]; known?: Record<string, Record<string, [number, number]>> };
 };
-type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
-type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
+type Account = { unavailable?: Limit["accountUnavailable"]; name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
+type Limit = { accountUnavailable?: "auth" | "no_active_plan" | "insufficient_balance" | null; remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
-type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
+type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; coding?: CodingRating; change: (next: Models) => void };
 
 export function move(list: string[], from: number, to: number) {
   if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) return list;
@@ -62,11 +66,49 @@ export function strengthText({ rank, of, effort, ours }: Strength) {
   return `Сила: ${rank}-е место из ${of}` + (differs ? ` (замер на ${efforts[effort] ?? effort}, у нас ${efforts[ours] ?? ours})` : "");
 }
 
+type Meter = { fill?: number; text: string; tone?: LimitMark["tone"] };
+
+/** Strength as a bar on one scale for all rows: the first place fills it, the last one leaves almost nothing. */
+export function strengthMeter(strength?: Strength): Meter {
+  if (!strength || !(strength.of > 0)) return { text: "нет оценки" };
+  const { rank, of } = strength;
+  return { fill: Math.min(100, Math.max(1, Math.round((of - rank + 1) / of * 100))), text: `${rank}-е место` };
+}
+
+/** What is left of the limit as a bar, and for how many items the week lasts. */
+export function leftMeter(limit?: Limit): Meter {
+  if (!limit || !Number.isFinite(limit.remainingPercent)) return { text: "неизвестно", tone: "neutral" };
+  const fill = Math.min(100, Math.max(0, Math.round(limit.remainingPercent)));
+  const items = limit.window === "weekly" && limit.itemPercent ? limit.remainingPercent / limit.itemPercent : 0;
+  return {
+    fill, tone: fill <= 5 ? "red" : fill <= 20 ? "amber" : "neutral",
+    text: `${fill} %${limit.window === "session" ? " сессии" : ""}` +
+      (items >= 1 ? `, ≈ ${items.toLocaleString("ru", { maximumSignificantDigits: 2 }).replace(/\s/g, " ")} дел` : ""),
+  };
+}
+
+function MeterRow({ label, meter, full }: { label: string; meter: Meter; full: string }) {
+  return <span className={`model-meter tone-${meter.tone ?? "neutral"}`} role="img" aria-label={full} title={full}>
+    <span>{label}</span>
+    <span className={meter.fill === undefined ? "model-meter-track model-meter-none" : "model-meter-track"}>
+      {meter.fill !== undefined && <span className="limit-bar-fill" style={{ width: `${meter.fill}%` }} />}
+    </span>
+    <span>{meter.text}</span>
+  </span>;
+}
+
 const placeless = "Дела не получает: не указано, где запускать";
 
 /** True when a model has no place to run and no note that explains why. */
 export function needsPlace(models: Pick<Models, "places" | "notes">, name: string): boolean {
   return !Object.hasOwn(models.places, name) && !models.notes?.[name];
+}
+
+/** What a list calls a model: its short name with the version that its place runs, «GPT Sol» is «GPT-6.2 Sol». A name of the owner's own stays. */
+export function versionedName(models: Pick<Models, "places">, name: string): string {
+  const full = humanModelName(models.places[name]?.model ?? "");
+  const words = (text: string) => text.toLowerCase().split(/[\s-]+/);
+  return words(name).every(word => words(full).includes(word)) ? full : name;
 }
 
 /** Open the field where the place of a model is named, after it is drawn. */
@@ -79,7 +121,7 @@ function focusPlace(name: string) {
   });
 }
 
-export function Cards({ models, limits, strength = {}, change, project }: Props & { project?: string }) {
+export function Cards({ models, limits, strength = {}, coding, change, project }: Props & { project?: string }) {
   const own: Project | undefined = project === undefined ? undefined : models.projects[project] ?? { sizes: {} };
   const off = models.off ?? [];
   return <div className="worker-models-grid">{(Object.keys(titles) as Size[]).map(size => {
@@ -154,28 +196,33 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
             const target = rows.findIndex(row => event.clientY < row.getBoundingClientRect().bottom);
             reorder(index, target < 0 ? rows.length - 1 : target);
           }}>⠿</button>
-        <span>{index + 1}. {name}
-          {Object.hasOwn(models.places, name) ? <>
-            {limit && Number.isFinite(limit.remainingPercent) && <small>{limitText(limit)}</small>}
-            {strength[name] && <small>{strengthText(strength[name])}</small>}
-          </> : needsPlace(models, name) ? <small>{placeless} <button type="button" className="worker-place-set"
+        <span>{index + 1}. {versionedName(models, name)}
+          {Object.hasOwn(models.places, name) ? null : needsPlace(models, name) ? <small>{placeless} <button type="button" className="worker-place-set"
             onClick={() => { change({ ...models, places: { ...models.places, [name]: { instance: "" } } }); focusPlace(name); }}>Указать</button></small>
             : <small>{models.notes?.[name]}</small>}
         </span>
         <input type="checkbox" role="switch" aria-label={`${name} во всех списках`} title="Во всех списках"
           checked={!off.includes(name)} onChange={() => change({ ...models, off: toggle(off, name) })} />
         <details className="worker-options"><summary aria-label={`Действия: ${name}`}>⋯</summary>
+          {strength[name] && <small>{strengthText(strength[name])}</small>}
+          {limit && <small>{limitText(limit)}</small>}
           {index > 0 && <label><input type="checkbox" aria-label={`${name} наравне с предыдущей`}
             checked={positions[index] === positions[index - 1]} onChange={() => join(index)} />наравне с предыдущей</label>}
           <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(pack(groups.map(group => remove(group, name))))}>× Убрать</button>
         </details>
+        {Object.hasOwn(models.places, name) && <div className="model-meters">
+          <MeterRow label="Сила" meter={strengthMeter(strength[name])}
+            full={strength[name] ? strengthText(strength[name]) : "Силу этой модели ещё не измеряли"} />
+          {coding && <CodingRatingLine rating={coding} name={name} />}
+          {limit && <MeterRow label="Осталось" meter={leftMeter(limit)} full={limitText(limit)} />}
+        </div>}
       </li>;
       })}</ol>
-      {groups.some(group => group.length > 1) && <small>Из равных берётся та, чья подписка сильнее отстаёт по времени</small>}
+      {groups.some(group => group.length > 1) && <small>Из равных берётся та, чья подписка сильнее отстаёт по времени. Если все уже впереди него, решает порядок в списке</small>}
       <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
         onChange={event => update([...levels, event.target.value])}>
         <option value="" disabled>Добавить модель</option>
-        {choices.map(name => <option key={name}>{name}</option>)}
+        {choices.map(name => <option key={name} value={name}>{versionedName(models, name)}</option>)}
       </select>
     </div>;
   })}</div>;
@@ -198,7 +245,7 @@ export function accountRows(limits: Record<string, Limit>, limited: string[]): {
     const [alias, name] = key.includes("/") ? [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)] : ["", key];
     for (const [id, account] of Object.entries(limit.accounts ?? {})) {
       const row = seen.get(id) ?? { families: new Set<string>(), aliases: new Set<string>() };
-      row.account = account;
+      row.account = { ...account, unavailable: limit.accountUnavailable ?? row.account?.unavailable };
       if (name) row.families.add(name.split(" ")[0]);
       if (alias) row.aliases.add(alias);
       seen.set(id, row);
@@ -277,7 +324,10 @@ export function Editor(props: Props) {
   const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
   const all = { ...knownProjects, ...projects };
-  const accounts = accountRows(props.limits, Object.keys(models.accountParallel ?? {}));
+  const accounts = accountRows(props.limits, [
+    ...Object.keys(models.accountParallel ?? {}),
+    ...Object.keys(models.accounts ?? {}),
+  ]);
   return <>
     <Cards {...props} />
     {accounts.length > 0 && <section className="card">
@@ -289,7 +339,9 @@ export function Editor(props: Props) {
           {plan && <span>Тариф: {plan}</span>}
           {account?.weekLeft != null
             ? <LimitBar window={{ ...(account.weekMark ?? { usedPercent: 100 - account.weekLeft }), name: "Неделя", resetAt: account.weekReset }} />
-            : <span>Остаток неизвестен</span>}
+            : account?.unavailable ? <span>Не получает дела: {{
+              auth: "провайдер отклонил ключ", no_active_plan: "нет действующей подписки", insufficient_balance: "недостаточно средств",
+            }[account.unavailable]}</span> : <span>Остаток неизвестен</span>}
           <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
             aria-label={`Одновременно дел: ${title}`} defaultValue={models.accountParallel?.[id] ?? ""}
             onChange={event => {
@@ -312,6 +364,14 @@ export function Editor(props: Props) {
     </select></label>
     <label><input type="checkbox" role="switch" checked={models.planner !== false}
       onChange={event => change({ ...models, planner: event.target.checked })} /> Пастух сам ведёт план</label>
+    <label><input type="checkbox" role="switch" aria-label="Раздавать дела по отметке лимита" checked={models.byMark !== false}
+      onChange={event => change({ ...models, byMark: event.target.checked ? undefined : false })} /> Раздавать дела по отметке лимита</label>
+    <small>Чем дальше аккаунт отстаёт от отметки времени на неделе, тем больше дел идёт одновременно. За отметкой дела идут по одному, срочные начинаются сразу.</small>
+    {models.ladder && <>
+      <label><input type="checkbox" role="switch" aria-label="Измерять модели на делах" checked={!!models.ladder.measure}
+        onChange={event => change({ ...models, ladder: { ...models.ladder!, measure: event.target.checked } })} /> Измерять модели на делах</label>
+      <small>Дело начинает самая простая модель: сначала наименьшее усилие, потом наибольшее, на следующих делах середина. Выключено: дело сразу получает ступень, которая уже справлялась. Порядок: {models.ladder.models.map(efforts => efforts.join(" → ")).join(", ")}.</small>
+    </>}
     <h3>Проекты</h3>
     {Object.keys(all).map(name => {
       const project: Project = projects[name] ?? { sizes: {} };
@@ -346,12 +406,16 @@ export function Editor(props: Props) {
       </div>;
     })}
     <AddName label="Добавить проект" taken={all} create={name => change({ ...models, projects: { ...projects, [name]: { sizes: {} } } })} />
-    <label>Одновременно дел в проекте <input type="number" min="1" defaultValue={models.parallel ?? 5}
+    <label>{models.byMark === false ? "Одновременно дел в проекте" : "Одновременно дел на модели без лимита"} <input type="number" min="1" defaultValue={models.parallel ?? 5}
       onChange={event => { if (event.target.validity.valid && event.target.value) change({ ...models, parallel: event.target.valueAsNumber }); }}
       onBlur={event => { event.target.value = String(models.parallel ?? 5); }} /></label>
     <details><summary>Где запускать</summary>
       {Object.entries(places).map(([name, place]) => <div key={name} className="worker-line">
-        <strong>{name}</strong>
+        <strong>{versionedName(models, name)}</strong>
+        {props.coding && <CodingRatingLine rating={props.coding} name={name} />}
+        {props.coding?.places[name]?.model && <CodingRatingOverride name={name}
+          model={props.coding.places[name].model!} overrides={models.codingRatingOverrides}
+          onChange={codingRatingOverrides => change({ ...models, codingRatingOverrides })} />}
         {!place.members?.length && (["instance", "model"] as const).map(field => <label key={field}>{field === "instance" ? "Экземпляр" : "Модель"}
           <input id={field === "instance" ? `worker-place-${name}` : undefined} value={place[field] ?? ""} onChange={event => change({ ...models, places: {
             ...places, [name]: { ...place, [field]: event.target.value },
@@ -431,6 +495,7 @@ export function WorkerModelsSection() {
   const [models, setModels] = React.useState<Models>();
   const [limits, setLimits] = React.useState<Props["limits"]>({});
   const [strength, setStrength] = React.useState<Props["strength"]>({});
+  const [codingAnswer, setCodingAnswer] = React.useState<{ draft: Models; rating: CodingRating }>();
   const [problem, setProblem] = React.useState<string>();
   const [state, setState] = React.useState<State>("idle");
   const [save] = React.useState(() => autosave(async draft => {
@@ -447,14 +512,21 @@ export function WorkerModelsSection() {
   // Again after each save: another model in a place has another limit and strength.
   const settled = !!models && (state === "idle" || state === "saved");
   React.useEffect(() => {
-    if (!settled) return;
-    void fetch(`${endpoint}/limits`).then(async response => {
+    if (!settled || !models) return;
+    const controller = new AbortController();
+    const update = () => fetch(`${endpoint}/limits`, { signal: controller.signal }).then(async response => {
       if (!response.ok) return;
       const answer = await response.json();
+      if (controller.signal.aborted) return;
       setLimits(answer.limits ?? {});
       setStrength(answer.strength ?? {});
+      if (answer.codingRating) setCodingAnswer({ draft: models, rating: answer.codingRating });
     }).catch(() => {});
-  }, [settled]);
+    void update();
+    const timer = setInterval(() => void update(), 180_000);
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [models, settled]);
+  const coding = settled && codingAnswer?.draft === models ? codingAnswer?.rating : undefined;
   return <section className="worker-models" aria-label="Кому раздавать дела">
     <p className="hint">Сначала пастух пробует верхнюю модель. Перетащите её за ручку или нажмите ↑ и ↓. Изменения сохраняются автоматически.</p>
     <details><summary>Как выбирается модель</summary>
@@ -462,9 +534,11 @@ export function WorkerModelsSection() {
     <p>Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
     </details>
     {problem && (state === "idle" || state === "saved") && <p role="alert">{problem}</p>}
+    {coding?.problem && <p role="status">{coding.problem} {coding.date
+      ? `Показываем сохранённую копию от ${coding.date}.` : "Сохранённой копии пока нет."}</p>}
     {models && <>
       <SaveStatus state={state} retry={() => save(models)} />
-      <Editor knownProjects={knownProjects} models={models} limits={limits} strength={strength} change={next => { setModels(next); save(next); }} />
+      <Editor knownProjects={knownProjects} models={models} limits={limits} strength={strength} coding={coding} change={next => { setModels(next); save(next); }} />
     </>}
   </section>;
 }
@@ -484,14 +558,26 @@ export function halfText({ items, trouble, minutes }: Half) {
   return `законченных дел ${items}, с трудностями ${trouble} (${Math.round(trouble / items * 100)} %), обычно ${minutes} мин`;
 }
 
+/** The items that went without trouble as a bar: longer is better, and both halves share one scale. */
+export function halfMeter({ items, trouble }: Half): Meter {
+  if (!items) return { text: "дел пока нет" };
+  const fill = Math.round((items - trouble) / items * 100);
+  return { fill, text: `${fill} % гладко` };
+}
+
 export function Lessons({ lessons }: { lessons: Lesson[] }) {
   if (!lessons.length) return <p>Уроков пока нет.</p>;
   return <>{lessons.map(lesson => <div className="worker-card" key={lesson.key}>
     <strong>{lesson.source ?? lesson.key}</strong>
-    <small>{lesson.text ?? "Урок снят, новым делам его не дают."}</small>
-    <div>С уроком: {halfText(lesson.with)}</div>
-    <div>Без урока: {halfText(lesson.without)}</div>
+    <div className="model-meters">
+      <MeterRow label="С уроком" meter={halfMeter(lesson.with)} full={`С уроком: ${halfText(lesson.with)}`} />
+      <MeterRow label="Без урока" meter={halfMeter(lesson.without)} full={`Без урока: ${halfText(lesson.without)}`} />
+    </div>
     <div>{verdicts[lesson.verdict] ?? lesson.verdict}</div>
+    {lesson.text ? <details><summary>Подробности</summary>
+      <small>С уроком: {halfText(lesson.with)}</small><small>Без урока: {halfText(lesson.without)}</small>
+      <small>Текст урока для агента: {lesson.text}</small></details>
+      : <small>Урок снят, новым делам его не дают.</small>}
   </div>)}</>;
 }
 
@@ -509,7 +595,7 @@ export function LessonsSection() {
   }, []);
   return <section className="worker-models" aria-label="Опыт прошлых дел">
     <h2>Опыт прошлых дел</h2>
-    <p>Половина дел получает урок, половина идёт без него. Трудность значит, что исполнителя пришлось просить ещё раз или дело осталось недоделанным.</p>
+    <p>Половина дел получает урок, половина идёт без него. Длиннее полоска: больше дел прошло гладко, без повторных просьб.</p>
     {failed ? <p role="alert">Не удалось загрузить уроки.</p> : lessons && <Lessons lessons={lessons} />}
   </section>;
 }

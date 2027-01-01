@@ -1,0 +1,43 @@
+name: Shared rollout drill
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+    paths:
+      - 'deploy/shared-rollout/**'
+      - '.github/workflows/shared-rollout.yml'
+  pull_request:
+    paths:
+      - 'deploy/shared-rollout/**'
+      - '.github/workflows/shared-rollout.yml'
+
+concurrency:
+  group: shared-rollout-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    if: (github.event_name == 'push' || github.event.pull_request.head.repo.fork) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: deploy/shared-rollout
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tools and enable a lingering user manager on the disposable runner
+        run: |
+          rustc --version
+          docker compose version
+          timeout 30 docker pull busybox:1.37 >/dev/null
+          sudo loginctl enable-linger "$(id -un)"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: Decision tables
+        run: cargo test --locked --bin shared-rollout
+      - name: Drill rollback after a broken release, interrupted Compose recreate, and systemd StartLimit
+        run: cargo test --locked --test compose_drill --test folder_drill -- --ignored --nocapture

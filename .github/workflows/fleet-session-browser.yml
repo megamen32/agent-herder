@@ -8,7 +8,7 @@ on:
   # always reports and can be a required check. The relevance
   # decision is scripts/browser-fixture-needed.py, a pure function of the changed files.
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, closed]
   workflow_dispatch:
   schedule:
     - cron: '17 2 * * *'
@@ -19,13 +19,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-fleet-browser-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ${{ github.workflow }}-fleet-browser-${{ github.event_name == 'push' && github.sha || github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'full-ci' && github.run_id || 'active' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   native-recovery-browser:
     # The required check of main. One machine on purpose: when GitHub's queue is long, every extra job waits for a
     # machine again. The three lanes run at once (tests/native/browser_fixture_lanes.sh).
+    if: (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci'))) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')
     name: Browser fixture and ChatGPT recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -144,3 +145,12 @@ jobs:
           path: ${{ runner.temp }}/browser-fixture
           if-no-files-found: ignore
           retention-days: 7
+      - name: Remember which files passed
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/integration') && steps.needed.outputs.run == 'true' && steps.needed.outputs.permission_ui == 'true'
+        run: echo "TESTED_TREE=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_ENV" "$RUNNER_TEMP/tested-tree"
+      - uses: actions/upload-artifact@v4
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/integration') && steps.needed.outputs.run == 'true' && steps.needed.outputs.permission_ui == 'true'
+        with:
+          name: tested-browser-${{ env.TESTED_TREE }}
+          path: ${{ runner.temp }}/tested-tree
+          retention-days: 3

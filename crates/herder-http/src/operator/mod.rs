@@ -8,6 +8,7 @@ mod connections;
 mod diagnostics;
 pub(crate) use diagnostics::{LEASE_TOOL, local_lease_status};
 mod document;
+pub(crate) mod extensions;
 mod hooks;
 mod jobs;
 mod settings;
@@ -31,6 +32,7 @@ pub fn routes(
     server: Primary,
     harness: String,
     sso: Option<std::sync::Arc<crate::oauth::OAuthService>>,
+    fleet: std::sync::Arc<crate::fleet_api::Fleet>,
 ) -> Router {
     let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")
         .filter(|value| !value.is_empty())
@@ -42,18 +44,27 @@ pub fn routes(
             get(settings::get).put(settings::set),
         )
         .with_state(indexing_path)
-        .merge(Router::new().route("/api/settings/deepseek-pace", get(settings::pace_get).put(settings::pace_set))
-            .with_state(herder::adapters::deepseek::pace::settings(&home)))
-        .merge(worker_models::routes(ChannelStore::from_env()))
+        .merge(
+            Router::new()
+                .route(
+                    "/api/settings/deepseek-pace",
+                    get(settings::pace_get).put(settings::pace_set),
+                )
+                .with_state(herder::adapters::deepseek::pace::settings(&home)),
+        )
+        .merge(worker_models::routes(ChannelStore::from_env(), server.clone()))
         .merge(automation::routes(
             home.clone(),
             host.clone(),
             server.clone(),
             harness,
         ))
-        .merge(claude_signin::routes(herder::adapters::claude::signin::Signins::new(
-            herder::adapters::claude::signin::Settings::from_env(),
-        ), sso))
+        .merge(claude_signin::routes(
+            herder::adapters::claude::signin::Signins::new(
+                herder::adapters::claude::signin::Settings::from_env(),
+            ),
+            sso.clone(),
+        ))
         .merge(connection_settings::routes(home.clone(), host.clone()))
         .merge(hooks::routes(home.clone(), host.clone()))
         .merge(jobs::routes(home.clone(), host.clone(), server.clone()))
@@ -65,6 +76,7 @@ pub fn routes(
             server.clone(),
         ))
         .merge(diagnostics::routes(home, host, server))
+        .merge(extensions::routes(fleet, sso))
         .layer(middleware::from_fn(mutation_origin))
 }
 
@@ -91,7 +103,8 @@ async fn mutation_origin(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let requires_origin = path == "/api/settings"
         || path.starts_with("/api/settings/")
-        || path == "/api/mcp-connection";
+        || path == "/api/mcp-connection"
+        || path == "/api/extensions/switch";
     let native_runtime_write = path == "/api/harness-runtime"
         && !request.headers().contains_key(header::ORIGIN)
         && !request

@@ -28,7 +28,8 @@ fn rerun_numbers_come_from_the_result_and_then_from_the_metadata() {
 }
 
 impl WorkflowApplication {
-    /// What a resume needs (`result`) and what a reader needs (`metadata`) for a run.
+    /// Live replay uses the journal in `result`; terminal metadata holds it once
+    /// the result is replaced by the guest output.
     pub(super) fn snapshot(
         &self,
         id: &str,
@@ -58,7 +59,6 @@ impl WorkflowApplication {
         let cpu_ms = saved_metadata.and_then(|metadata| metadata["cpu_ms"].as_u64()).unwrap_or(0);
         let mut metadata = json!({
             "source": source,
-            "journal": journal,
             "dispatch": dispatch,
             "events": events,
             "args": args,
@@ -96,20 +96,16 @@ impl WorkflowApplication {
                         if call.kind != "exec" {
                             return call.clone();
                         }
-                        let hash = previous
+                        let saved_args = previous
                             .and_then(|result| result["pending"].as_array())
-                            .and_then(|calls| {
-                                calls.iter().find(|saved| {
-                                    saved["key"] == call.key && saved["kind"] == "exec"
-                                })
-                            })
-                            .and_then(|saved| saved["args"]["optionsHash"].as_str())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| native_exec::options_hash(&call.args));
+                            .and_then(|calls| calls.iter().find(|saved| {
+                                saved["key"] == call.key && saved["kind"] == "exec"
+                            }))
+                            .map(|saved| &saved["args"]);
                         PendingCall {
                             key: call.key.clone(),
                             kind: call.kind.clone(),
-                            args: json!({"optionsHash":hash}),
+                            args: native_exec::pending_exec_args(&call.args, saved_args),
                             issued_rev: call.issued_rev,
                         }
                     })
@@ -138,7 +134,10 @@ impl WorkflowApplication {
                 }
                 result
             }
-            None => Value::Null,
+            None => {
+                metadata["journal"] = json!(journal);
+                Value::Null
+            }
         };
         (result, metadata)
     }
@@ -186,6 +185,7 @@ impl WorkflowApplication {
             for key in [
                 "github",
                 "named_generations",
+                "hand_out_answers",
                 "worktree_identity",
                 "repair_worker",
                 "stable_ask_keys",
@@ -215,8 +215,11 @@ impl WorkflowApplication {
             if drain_ai {
                 // Retain the exact pre-effect call identity before cancellation
                 // clears pending calls. This evidence is host-authored.
+                let journal = metadata.get("journal")
+                    .or_else(|| job.result.as_ref()?.get("journal"))
+                    .unwrap_or(&Value::Null);
                 metadata["external_reconciliation"] = external_reconciliation_bindings(
-                    id, &metadata["journal"], job.result.as_ref()
+                    id, journal, job.result.as_ref()
                 );
             }
             if matches!(state, JobState::Completed | JobState::Failed)
@@ -228,6 +231,10 @@ impl WorkflowApplication {
                     result,
                     drain_ai,
                 });
+                // Until finalization, the live snapshot still drives cancellation.
+                if let Some(journal) = metadata.as_object_mut().and_then(|object| object.remove("journal")) {
+                    job.result.get_or_insert_with(|| json!({}))["journal"] = journal;
+                }
                 job.metadata = Some(metadata);
                 job.state = JobState::Cancelling;
                 job.status_message = Some(if drain_ai {

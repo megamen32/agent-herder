@@ -4,7 +4,7 @@ mod groups;
 mod notices;
 use crate::mailbox::Owners;
 use api::{Bot, NO_TOPIC};
-use herder::application::{coordination::channel::OUTCOME_UNKNOWN, session_mirror::*};
+use herder::application::{coordination::{channel::OUTCOME_UNKNOWN, channel_store::ChannelStore}, session_mirror::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -90,6 +90,12 @@ struct Pending {
     session: String,
     message: Value,
     started: bool,
+    #[serde(default)]
+    blocked: bool,
+    #[serde(default)]
+    transcript: Option<String>,
+    #[serde(default)]
+    transcript_echoed: bool,
 }
 struct Store {
     path: PathBuf,
@@ -130,10 +136,7 @@ impl Store {
 }
 
 pub fn spawn(owners: Owners) {
-    let Some(root) = std::env::var_os("AGENT_HERDER_CHANNEL_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|h| h.join(".local/state/agent-herder/channels")))
-    else {
+    let Some(root) = ChannelStore::from_env().map(|store| store.root().to_owned()) else {
         return;
     };
     let owners = Arc::new(owners);
@@ -223,19 +226,19 @@ where
                     .timeout(Duration::from_secs(65))
                     .build()
                     .map_err(|_| io::ErrorKind::Other)?,
+                channels: root.clone(),
             };
             let jobs = settings
                 .sessions
                 .iter()
                 .map(|x| worker(&bot, &store, settings, x, &call));
-            tokio::select! {v=poll(&bot,&store,settings,&call)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
+            tokio::select! {v=poll(&bot,&store,settings)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
         };
         tokio::select! {new=watch=>active=new,_=work=>{herder::qlog!("telegram mirror: worker stopped");sleep(Duration::from_secs(5)).await;}}
     }
 }
 
-async fn poll<F,R>(bot: &Bot, store: &Store, s: &Settings, call:&F) -> io::Result<()>
-where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
+async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
     let mut username = None;
     loop {
         let offset = store.get().received;
@@ -268,7 +271,7 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
             };
             let mut pending = None;
             if !place.private {
-                pending = groups::handle(bot,store,s,call,u,&mut username).await?;
+                pending = groups::handle(bot,store,s,u,&mut username).await?;
             } else if allowed(place, m, s.owner, Access::Closed)
                 && m["message_id"].is_i64()
                 && m["forum_topic_created"].is_null()
@@ -281,6 +284,9 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
                         session: x.session_ref.clone(),
                         message: m.clone(),
                         started: false,
+                        blocked: false,
+                        transcript: None,
+                        transcript_echoed: false,
                     });
                 } else {
                     let names = s
@@ -365,10 +371,11 @@ where
                     call("session_messages", json!({"session_ref":t.session_ref,"last":20})),
                 )
                 .await;
+                let read = matches!(page, Ok(Ok(_)));
                 if let Ok(Ok(v)) = page && let Some(native) = landed(t, &v["page"], body) {
                     return Ok(Some(native));
                 }
-                if !keep_looking(begun.elapsed()) {
+                if !keep_looking(begun.elapsed(), read) {
                     return Err(reason);
                 }
             }
@@ -407,16 +414,50 @@ where
     loop {
         let wake = store.wake.notified();
         if t.last.is_some()
-            && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key)
+            && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key && !p.blocked)
         {
+            let mut p = p;
             let m = &p.message;
             let id = m["message_id"].as_i64().unwrap();
-            let body = if t.place.private {message(&t,m)} else {groups::body(&t,m)};
+            let mut enriched = m.clone();
+            if api::has_transcription_media(m) {
+                let text = match p.transcript.clone() {
+                    Some(text) => Ok(text),
+                    None => bot.media_text(m).await.and_then(|text| text.ok_or_else(|| "Не удалось получить текст записи: попробуйте отправить её ещё раз.".to_owned())),
+                };
+                let text = match text {
+                    Ok(text) => text,
+                    Err(reason) => {
+                        store.save(|st| st.pending.retain(|item| item.id != p.id))?;
+                        let _ = bot.reply(t.place, &reason, Some(id)).await;
+                        continue;
+                    }
+                };
+                if p.transcript.is_none() {
+                    store.save(|st| {
+                        if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                            item.transcript = Some(text.clone());
+                        }
+                    })?;
+                    p.transcript = Some(text.clone());
+                }
+                enriched["transcript"] = json!(text);
+                if !p.transcript_echoed {
+                    store.save(|st| {
+                        if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                            item.transcript_echoed = true;
+                        }
+                    })?;
+                    let _ = bot.reply(t.place, &format!("Услышал: {text}"), Some(id)).await;
+                }
+            }
+            let body = if t.place.private {message(&t,&enriched)} else {groups::body(&t,&enriched)};
             let body = if body.is_empty() {"📎".to_owned()} else {body};
             let outcome = hand_over(bot, store, &t, &p, &body, call).await;
+            let unknown = matches!(&outcome, Err(e) if e == OUTCOME_UNKNOWN);
             let notice = match outcome {
                 Ok(native) => {
-                    t.record(Pair {
+                    t.record_delivery(Pair {
                         telegram: id,
                         text: native.is_none().then_some(body),
                         native,
@@ -434,14 +475,23 @@ where
                 Err(e) => Some(format!("Не отправлено: сессия отклонила запрос ({e}).")),
             };
             store.save(|st| {
-                st.pending.retain(|item| item.id != p.id);
+                if unknown {
+                    if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                        item.blocked = true;
+                    }
+                }
+                st.pending.retain(|item| item.id != p.id || unknown);
                 st.offset = st.pending.first().map_or(st.received, |p| p.id);
                 if let Some(topic) = st.topics.iter_mut().find(|v| v.session_ref == *key && v.place == t.place) {
                     *topic = t.clone();
                 }
             })?;
             if let Some(text) = notice {
-                let _ = bot.send(t.place, &text).await;
+                if !t.place.private || api::has_transcription_media(m) {
+                    let _ = bot.reply(t.place, &text, Some(id)).await;
+                } else {
+                    let _ = bot.send(t.place, &text).await;
+                }
             } else {
                 bot.react(t.place, id, "👌").await;
             }
@@ -458,27 +508,29 @@ where
                     break;
                 };
                 let page = &v["page"];
-                let Some(rows) = changes(&t, page, s.letters, last == 100, before.as_ref()) else {
+                crate::dot_questions::record(key, page);
+                let Some(plan) = plan_history(&t, page, s.letters, last == 100, before.as_ref()) else {
                     continue;
                 };
                 before = newest(page);
-                for (id, text) in rows {
+                if let Some(reset) = plan.reset {
+                    t = reset;
+                    store.update(&t)?;
+                }
+                for (id, text) in plan.rows {
                     if !t.place.private && let Some(row) = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id && r["role"] == "user")) {
-                        recognise(&mut t,&id,row["text"].as_str().unwrap_or_default());
-                        // A skipped mail letter between a question and its answer changes nothing.
-                        if !text.is_empty() || t.pairs.iter().any(|p| p.native.as_ref() == Some(&id)) {
-                            t.reply_to = t.pairs.iter().find(|p| p.native.as_ref() == Some(&id)).map(|p| p.telegram).filter(|id| *id > 0);
-                        }
-                        t.last=Some(id);
+                        t.advance_group_user(id, row["text"].as_str().unwrap_or_default());
                         store.update(&t)?;
                         continue;
                     }
                     if text.is_empty() {
-                        let row = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id));
-                        if let Some(text) = row.and_then(|row| row["text"].as_str()) {
-                            recognise(&mut t, &id, text);
+                        if t.place.private {
+                            let row = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id));
+                            if let Some(text) = row.and_then(|row| row["text"].as_str()) {
+                                recognise(&mut t, &id, text);
+                            }
                         }
-                    } else {
+                    } else if t.place.private || t.reply_to.is_some_and(|id| id > 0) {
                         let ids = match bot.reply(t.place, &text,t.reply_to).await {
                             Ok(ids) => ids,
                             Err(code @ (403 | NO_TOPIC)) if !t.place.private => {
@@ -493,6 +545,12 @@ where
                             }
                             // The owner stopped the bot: the message waits for them.
                             Err(403) => break,
+                            Err(400) if !t.place.private => {
+                                // The reply was refused, so the group may have
+                                // deleted its target. Do not carry it forward.
+                                t.reply_to = None;
+                                vec![]
+                            }
                             Err(code) => {
                                 herder::qlog!("telegram mirror: a message was refused with {code}, going on");
                                 vec![]

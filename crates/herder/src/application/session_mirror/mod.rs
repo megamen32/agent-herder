@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 mod format;
+mod history_plan;
 pub use format::chunks;
+pub use history_plan::{HistoryPlan, plan_history};
 
 #[derive(Deserialize, PartialEq, Clone)]
 pub struct Session {
@@ -76,6 +79,9 @@ pub struct Topic {
     pub session_ref: String,
     pub last: Option<String>,
     pub pairs: Vec<Pair>,
+    /// Confirmed group deliveries whose user rows have not been consumed yet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_group_anchors: BTreeSet<i64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Pair {
@@ -87,18 +93,45 @@ impl Topic {
     pub fn record(&mut self, p: Pair) {
         self.pairs.push(p);
         if self.pairs.len() > 500 {
-            self.pairs.remove(0);
+            let evicted = self.pairs.remove(0);
+            self.pending_group_anchors.remove(&evicted.telegram);
         }
+    }
+
+    pub fn record_delivery(&mut self, pair: Pair) {
+        if !self.place.private && pair.telegram > 0 && pair.native.is_some() {
+            self.pending_group_anchors.insert(pair.telegram);
+        }
+        self.record(pair);
+    }
+
+    pub fn advance_group_user(&mut self, id: String, text: &str) {
+        if !self.pairs.iter().any(|pair| pair.native.as_ref() == Some(&id)) {
+            recognise(self, &id, text);
+        }
+        self.reply_to = self.pairs.iter().find_map(|pair| {
+            (pair.native.as_ref() == Some(&id) && pair.telegram > 0).then_some(pair.telegram)
+        });
+        for pair in &self.pairs {
+            if pair.native.as_ref() == Some(&id) {
+                self.pending_group_anchors.remove(&pair.telegram);
+            }
+        }
+        self.last = Some(id);
     }
 }
 
 pub fn message(t: &Topic, m: &Value) -> String {
     let text = |v: &Value| {
-        v["text"]
-            .as_str()
-            .or(v["caption"].as_str())
-            .unwrap_or_default()
-            .to_owned()
+        let transcript = v["transcript"].as_str().unwrap_or_default();
+        let caption = v["caption"].as_str().unwrap_or_default();
+        if !caption.is_empty() && !transcript.is_empty() {
+            format!("{caption}\n{transcript}")
+        } else if !transcript.is_empty() {
+            transcript.to_owned()
+        } else {
+            v["text"].as_str().or((!caption.is_empty()).then_some(caption)).unwrap_or_default().to_owned()
+        }
     };
     let reply = &m["reply_to_message"];
     let body = text(m);
@@ -148,8 +181,9 @@ pub fn try_again(reason: &str, tries: u32) -> bool {
 }
 
 /// How long a message with an unknown outcome is looked for before the owner hears of it.
-pub fn keep_looking(elapsed: std::time::Duration) -> bool {
-    elapsed.as_secs() < 180
+/// A room that could not be read just now says nothing about the message, so it gets longer.
+pub fn keep_looking(elapsed: std::time::Duration, read: bool) -> bool {
+    elapsed.as_secs() < if read { 180 } else { 900 }
 }
 
 /// The row of a message whose receipt was lost: the first one after the cursor
@@ -189,10 +223,11 @@ pub fn changes(
         .iter()
         .position(|r| r["id"].as_str() == Some(last))
         .map(|i| i + 1);
-    let mut gap = start.is_none() && !last.is_empty();
-    if gap && !wide {
+    let missing_cursor = start.is_none() && !last.is_empty();
+    if missing_cursor && !wide {
         return None;
     }
+    let mut gap = missing_cursor && t.place.private;
     let mut out = vec![];
     let mut echoes: Vec<_> = t.pairs.iter().filter_map(|p| p.text.as_deref()).collect();
     for (at, row) in rows.iter().enumerate().skip(start.unwrap_or(0)) {
@@ -201,6 +236,11 @@ pub fn changes(
         };
         let text = row["text"].as_str().unwrap_or_default();
         let mut body = match row["role"].as_str() {
+            // An open question picker of a Dot is shown once, on the Questions page.
+            Some("assistant") if row["question"]["open"] == true => {
+                out.push((id.into(), String::new()));
+                continue;
+            }
             Some("assistant") => {
                 if !finished(page, row, at + 1 == rows.len(), before) {
                     break;

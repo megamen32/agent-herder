@@ -316,7 +316,9 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
             json!({"kind":"message","native_id":sent["nativeInputMessageId"]})
         );
         let mut status = Value::Null;
-        for _ in 0..750 {
+        // A turn that dies at once is resumed up to the crash-loop limit
+        // before it fails, so the fallback may take three settle windows.
+        for _ in 0..2500 {
             status = rpc("getSession", key.clone());
             if status["status"] != "running" {
                 break;
@@ -408,7 +410,17 @@ def ask():
     send({"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"toolu_q","input":{"questions":q}}})
     open("asked","w").close()
     time.sleep(60)
-if text.startswith("Your turn was cut off"): send({"type":"result","subtype":"success","is_error":False,"result":"","modelUsage":{},"origin":{"kind":"task-notification"}}); time.sleep(.3)
+if os.path.exists("die-now"):
+    os.kill(os.getppid(), signal.SIGKILL)
+    os._exit(1)
+if text.startswith("Your turn was cut off"):
+    if os.path.exists("resume-work") and not os.path.exists("resume-release"):
+        send({"type":"assistant"})
+        wait("resume-release")
+    send({"type":"result","subtype":"success","is_error":False,"result":"","modelUsage":{},"origin":{"kind":"task-notification"}}); time.sleep(.3)
+    if os.path.exists("hold-resume"):
+        send({"type":"assistant","session_id":sid,"message":{"id":"test-progress","role":"assistant","content":[{"type":"text","text":"working"}]}})
+        wait("second-release")
 if text=="works": open("begun","w").close(); wait("release")
 if text=="asks": ask()
 if text=="asks later": open("begun","w").close(); wait("release"); ask()
@@ -538,6 +550,9 @@ fn a_cut_turn_goes_on_without_being_asked_about() {
         assert_eq!(status, "idle", "owned {owned}");
     }
 }
+
+#[path = "claude_worker/recovery.rs"]
+mod recovery;
 
 /// A first turn killed before the CLI wrote its conversation used to be
 /// unresumable: `--resume` found nothing. It now starts the conversation over.

@@ -4,7 +4,7 @@ use super::*;
 fn planner_hands_the_next_item_to_a_worker() {
     let mut models = models();
     models.sizes.insert(Size::L, vec![worker_models::Level::One("GLM".into())]);
-    let starts = |file: &str| startable(configured, &fold(file), "p", &models, 4, 0, "r1", false, &[], &mut Slots::default());
+    let starts = |file: &str| startable(configured, &fold(file), "p", &models, 4, 0, "r1", &[], &mut Slots::default());
     let file = item("plan", r#", "level":"direction""#) + &item("old", r#", "parent":"plan","state":"done","note":"verified""#);
     let batch = starts(&file);
     assert_eq!(batch.len(), 1);
@@ -20,7 +20,7 @@ fn planner_lead_gets_one_hour_and_can_decide() {
     use crate::application::coordination::channel::{Clock, due_lines};
     let mut models = models();
     models.sizes.insert(Size::L, vec![worker_models::Level::One("GLM".into())]);
-    let starts = |file: &str, now, settings: &WorkerModels| startable(configured, &fold(file), "p", settings, 4, now, "r1", false, &[], &mut Slots::default());
+    let starts = |file: &str, now, settings: &WorkerModels| startable(configured, &fold(file), "p", settings, 4, now, "r1", &[], &mut Slots::default());
     let plan = item("d", r#", "level":"direction","lead":"coordinator@p","at":"1970-01-01""#);
     assert_eq!(starts(&plan, 0, &models).len(), 1);
     let held = plan + "{\"type\":\"address\",\"from\":\"a\",\"name\":\"coordinator\",\"kind\":\"role\",\"holder\":\"bob\",\"untilMs\":99999999,\"atMs\":0}\n";
@@ -51,7 +51,7 @@ fn planner_walk_large_topic() {
     let models = models();
     let start = std::time::Instant::now();
     assert!(due_lines(&c, "p", &clock).is_empty());
-    assert_eq!(startable(configured, &c, "p", &models, 4, 0, "r1", false, &[], &mut Slots::default()).len(), 4);
+    assert_eq!(startable(configured, &c, "p", &models, 4, 0, "r1", &[], &mut Slots::default()).len(), 4);
     eprintln!("planner walk: {:?}", start.elapsed());
 }
 
@@ -63,7 +63,6 @@ fn only_leaf_starts_and_cancellation_is_reversible() {
     assert!(ids(&cancelled,"p",4).is_empty());
     assert_eq!(ids(&(cancelled + r#"{"type":"task","from":"lead","id":"plan","state":"open"}"#),"p",4),["leaf"]);
 }
-
 
 #[test]
 fn an_explicitly_unlimited_fitting_place_precedes_limited_places_for_every_size() {
@@ -89,4 +88,20 @@ fn an_explicitly_unlimited_fitting_place_precedes_limited_places_for_every_size(
         assert_eq!(route.first().and_then(|place| place.model.as_deref()), Some("provider/unlimited"));
         assert!(!route.iter().any(|place| place.instance == "unfit"));
     }
+}
+
+#[test]
+fn what_a_free_member_takes_costs_the_project_no_number() {
+    let models: WorkerModels = serde_json::from_value(json!({"sizes":{"M":["Dot","GLM"]},"projects":{"p":{"folder":"/srv/p"}},
+        "places":{"Dot":{"members":["pro100-dot"]},"GLM":{"instance":"oc","model":"glm"}}})).unwrap();
+    let models = crate::application::coordination::worker_models::tidy(models);
+    let item = |id: &str, more: &str| format!("{{\"type\":\"task\",\"id\":\"{id}\",\"from\":\"lead\",\"text\":\"do\",\"size\":\"M\"{more}}}\n");
+    let file = item("held", r#","assignee":"pro100-dot","state":"active""#) + &item("a", "") + &item("b", "") + &item("c", "");
+    let ids = |room: usize| {
+        let mut slots = Slots::default();
+        slots.free_members(room);
+        startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut slots).len()
+    };
+    assert_eq!(ids(0), 1, "the held item of a member takes no number, one start is left");
+    assert_eq!(ids(2), 3, "two go to the member, one to the model");
 }

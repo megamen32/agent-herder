@@ -31,12 +31,13 @@ impl WorkflowApplication {
                 return;
             }
         };
-        let reconcile_create = || {
+        let reconcile_create = |error: &str| {
             // Named create is durable and idempotent on this unchanged name and cwd.
             let _ = self.jobs.update(&id, |job| {
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
-                    result["dispatch"][&call.key]["create_check_at"] =
-                        json!(unix_ms().saturating_add(5_000));
+                    let dispatch = &mut result["dispatch"][&call.key];
+                    dispatch["create_check_at"] = json!(unix_ms().saturating_add(5_000));
+                    dispatch["create_error"] = json!(error);
                 }
             });
         };
@@ -49,7 +50,8 @@ impl WorkflowApplication {
             .unwrap_or_default();
         // An explicit {questions: true} opts in without a leader; a declared
         // leader opts every structured-less ask in unless it opts out.
-        let questions = schema.is_none()
+        let coordinator_topic = args["coordinator_topic"].as_str().filter(|topic| !topic.trim().is_empty());
+        let questions = coordinator_topic.is_some() || schema.is_none()
             && (call.args["questions"] == true
                 || leader_config(
                     saved_job
@@ -70,10 +72,15 @@ impl WorkflowApplication {
         let remote_instance = args["instance"]
             .as_str()
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref);
-        let local = remote_instance.is_none().then(|| host.reader.harness());
-        let (harness, bound) = workflow_target(
-            local.map(|id| (id, manifest::caps(id))), args["harness"].as_str());
-        let is_codex = native_dispatch(harness, remote_instance.is_some());
+        let local = remote_instance.is_none().then(|| {
+            (host.reader.harness(), host.reader.model_at_create())
+        });
+        let (harness, bound) = workflow_target(local, args["harness"].as_str());
+        let is_codex = if remote_instance.is_some() {
+            native_dispatch(harness, true)
+        } else {
+            host.reader.local_native_workflow_turns(harness)
+        };
         if mutating && (!is_codex || remote_instance.is_some() || schema.is_some()) {
             fail("mutating ask requires a local Codex worker without schema corrections");
             return;
@@ -97,6 +104,22 @@ impl WorkflowApplication {
         let instance = remote_instance.unwrap_or(&host.instance_ref);
         let harness = harness.unwrap_or(if is_codex { manifest::DEFAULT } else { "" });
         let model = args["model"].as_str();
+        let asked_model = model.filter(|_| !role_session && (is_codex || remote_instance.is_some() || bound));
+        // An existing create or send has to be read back, never discarded because a
+        // different turn exhausted this place while the receipt was in flight.
+        if current["create_request"].is_null()
+            && current["session_ref"].is_null()
+            && current["dispatched"] != true
+            && let Some(at) = self.opencode_quota_skip(instance, asked_model, &id, &call.key, unix_ms())
+        {
+            unsent(&format!(
+                "{}: {} on {instance}; {}",
+                super::opencode_model_quota::EXHAUSTED,
+                model.unwrap_or_default(),
+                json!({"reset_at_ms": at})
+            ));
+            return;
+        }
         let cwd = args["cwd"]
             .as_str()
             .filter(|cwd| !cwd.is_empty())
@@ -129,10 +152,13 @@ impl WorkflowApplication {
         let mut prompt = original.to_owned();
         if let Some(session_ref) = prior_session {
             if reuse {
-                prompt = format!(
-                    "The previous turn ended with: {}. Continue the same task from where you stopped; do not restart; check git status first.",
-                    previous["last_error"].as_str().unwrap_or("route retry"),
-                );
+                // A proven-unsent busy retry is still the original turn, not a continuation.
+                if previous["retrying"] != "busy" || previous["dispatched"] == true {
+                    prompt = format!(
+                        "The previous turn ended with: {}. Continue the same task from where you stopped; do not restart; check git status first.",
+                        previous["last_error"].as_str().unwrap_or("route retry"),
+                    );
+                }
             } else {
                 let old_port = if previous["remote"] == true {
                     FLEET.get()
@@ -183,6 +209,11 @@ impl WorkflowApplication {
                 };
                 prompt.push_str(&super::handoff::note(work.as_ref(), last, super::handoff::clean));
             }
+        }
+        if let Some(revised) = current["revised_brief"].as_str() {
+            // A new generation of this ask stays in the same child. Its new
+            // brief supersedes the original instructions and any retry text.
+            prompt = revised.to_owned();
         }
         let inherited = if reuse { previous } else { &Value::Null };
         let existing = if current["session_ref"].is_string() {
@@ -257,7 +288,7 @@ impl WorkflowApplication {
                     .await
                     .and_then(|result| result.structured_content)
                 else {
-                    reconcile_create();
+                    reconcile_create("the create task gave no result");
                     return;
                 };
                 content = resolved;
@@ -269,7 +300,7 @@ impl WorkflowApplication {
                 if create_effect_is_none(&content) {
                     unsent(&error);
                 } else {
-                    reconcile_create();
+                    reconcile_create(&error);
                 }
                 return;
             };
@@ -299,6 +330,7 @@ impl WorkflowApplication {
                     dispatch["remote"] = json!(via_fleet);
                     dispatch["harness"] = json!(harness);
                     dispatch["model"] = json!(model);
+                    dispatch["asked_model"] = json!(asked_model);
                     dispatch["cwd"] = json!(cwd);
                     dispatch["started_at"] = json!(started_at);
                     dispatch["continued_from"] =
@@ -318,11 +350,14 @@ impl WorkflowApplication {
             fail(&error);
             return;
         }
-        if !is_codex && let Some(schema) = &schema {
+        if (!is_codex || coordinator_topic.is_some()) && let Some(schema) = &schema {
             prompt.push_str("\n\nAnswer with ONLY one JSON object matching this schema: ");
             prompt.push_str(&schema.to_string());
         }
         if questions {
+            if coordinator_topic.is_some() {
+                prompt.push_str("\n\nSend questions to the project coordinator only, using the following JSON instead of opening a question form or asking the owner.");
+            }
             prompt.push_str(QUESTION_PREAMBLE);
         }
         let settings = (is_codex && (effort.is_some() || schema.is_some())).then(|| {
@@ -330,7 +365,7 @@ impl WorkflowApplication {
                 model: None,
                 reasoning_effort: effort.clone(),
                 service_tier: None,
-                output_schema: schema.clone(),
+                output_schema: schema.clone().filter(|_| coordinator_topic.is_none()),
             }
         });
         let request_key = format!("{id}:{}:g{generation}", call.key);
@@ -366,8 +401,9 @@ impl WorkflowApplication {
         let now = unix_ms();
         let fields = json!({"dispatched":true,"dispatched_at":now,"last_activity_at":now,
             "delivery_key":request_key,"awaiting_receipt":true,"turn_id":null,
-            "last_message_id":inherited["last_message_id"],"effort":effort,"is_codex":is_codex,
+            "last_message_id":current.get("revised_brief").map_or(&inherited["last_message_id"], |_| &current["last_message_id"]),"effort":effort,"is_codex":is_codex,
             "schema_attempts":0,"schema_retries":schema_retries,"schema":schema,"questions":questions,
+            "coordinator_topic":coordinator_topic,
             "sent_prompt":super::sent_prompt::mark(&prompt, now)});
         let prompt_digest = digest(prompt.as_bytes());
         let deliver = catalog::Request::Deliver(catalog::Deliver::Session {
@@ -455,7 +491,7 @@ impl WorkflowApplication {
                 "deliver failed: {}",
                 result.structured_content.unwrap_or_default()
             );
-            if role_session && no_effect { unsent(&error); } else { fail(&error); }
+            if no_effect { unsent(&error); } else { fail(&error); }
             return;
         }
         let turn_id = native_delivery_id(&result);
@@ -480,13 +516,14 @@ impl WorkflowApplication {
                 dispatch["delivery_key"] = json!(request_key);
                 dispatch["awaiting_receipt"] = json!(needs_receipt);
                 dispatch["turn_id"] = json!(turn_id);
-                dispatch["last_message_id"] = inherited["last_message_id"].clone();
+                dispatch["last_message_id"] = fields["last_message_id"].clone();
                 dispatch["effort"] = json!(effort);
                 dispatch["is_codex"] = json!(is_codex);
                 dispatch["schema_attempts"] = json!(0);
                 dispatch["schema_retries"] = json!(schema_retries);
                 dispatch["schema"] = json!(schema);
                 dispatch["questions"] = json!(questions);
+                dispatch["coordinator_topic"] = json!(coordinator_topic);
             }
         });
         if !is_codex && effort.is_some() {

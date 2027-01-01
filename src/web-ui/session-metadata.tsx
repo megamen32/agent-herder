@@ -1,5 +1,7 @@
 import React from "react";
 import page from "../../crates/herder/src/mcp/transport/progress.html?raw";
+import activityPart from "../../crates/herder/src/mcp/transport/progress-activity.html?raw";
+import waitsPart from "../../crates/herder/src/mcp/transport/waits.html?raw";
 import "./app-crash.css";
 import "./unfinished-work.css";
 import "./progress-screen.css";
@@ -492,15 +494,17 @@ export type BoardStep =
   | { kind: "call"; id: number; url: string; init: RequestInit }
   | { kind: "open"; id: number; url: string }
   | { kind: "height"; height: number }
-  | { kind: "plan"; topic: string; view: string }
+  | { kind: "plan"; topic: string; view: string; waits: boolean }
+  | { kind: "filters"; hidden: string[] }
   | { kind: "none" };
 
 const PALETTE = { "--panel": "--surface-1", "--ink": "--text", "--dim": "--muted", "--line": "--border", "--hot": "--accent", "--bad": "--status-error", "--ok": "--status-done", "--wait": "--status-waiting" };
 
-/** Адрес плана проекта: `/unfinished?plan=<проект>`. */
-export function planAddress(href: string, topic: string): string {
+/** Адрес плана проекта: `/unfinished?plan=<проект>`; карта «кто кого ждёт»: `?view=waits`. */
+export function planAddress(href: string, topic: string, waits = false): string {
   const url = new URL(href);
   if (topic) url.searchParams.set("plan", topic); else url.searchParams.delete("plan");
+  if (waits) url.searchParams.set("view", "waits"); else url.searchParams.delete("view");
   return url.href;
 }
 
@@ -524,7 +528,10 @@ export function boardStep(message: BoardMessage, context: ReturnType<typeof boar
     const height = Number(params.height);
     return Number.isFinite(height) && height > 0 ? { kind: "height", height: Math.ceil(height) } : { kind: "none" };
   }
-  if (method === "herder/plan") return { kind: "plan", topic: String(params.topic ?? ""), view: String(params.view ?? "") };
+  if (method === "herder/plan") return { kind: "plan", topic: String(params.topic ?? ""), view: String(params.view ?? ""), waits: params.waits === true };
+  if (method === "herder/progress-filters" && Array.isArray(params.hidden)) {
+    return { kind: "filters", hidden: params.hidden.filter((value): value is string => typeof value === "string") };
+  }
   if (id === undefined || typeof method !== "string") return { kind: "none" };
   if (method === "ui/initialize") return { kind: "reply", id, result: {
     protocolVersion: params.protocolVersion, hostInfo: { name: "agent-herder", version: "1.0.0" },
@@ -555,16 +562,23 @@ export function ProgressScreen(): React.ReactElement {
       const step = boardStep(event.data as BoardMessage, readContext());
       if (step.kind === "height") setHeight(step.height);
       if (step.kind === "plan") {
-        history.replaceState(history.state, "", planAddress(window.location.href, step.topic));
+        history.replaceState(history.state, "", planAddress(window.location.href, step.topic, step.waits));
         // Рамка доски без своего хранилища: вид плана помнит страница.
         try { localStorage.setItem("herder-plan-view", step.view); } catch { /* запомнится до перезагрузки */ }
       }
+      if (step.kind === "filters") {
+        try { localStorage.setItem("herder-progress-hidden-states", JSON.stringify(step.hidden)); } catch { /* выбор действует до перезагрузки */ }
+      }
       if (step.kind === "reply") {
         send({ id: step.id, result: step.result });
-        const topic = new URLSearchParams(window.location.search).get("plan");
-        let view: string | null = null;
-        try { view = localStorage.getItem("herder-plan-view"); } catch { /* вид по ширине экрана */ }
-        if (topic || view) send({ method: "ui/notifications/tool-input", params: { arguments: { topic, view } } });
+        const asked = new URLSearchParams(window.location.search), topic = asked.get("plan");
+        let view: string | null = asked.get("view");
+        let hidden: string | null = null;
+        try {
+          view ??= localStorage.getItem("herder-plan-view");
+          hidden = localStorage.getItem("herder-progress-hidden-states");
+        } catch { /* вид по ширине экрана */ }
+        if (topic || view || hidden) send({ method: "ui/notifications/tool-input", params: { arguments: { topic, view, hidden } } });
       }
       if (step.kind === "refuse") refuse(step.id, step.message);
       if (step.kind === "open") { window.open(step.url, "_blank", "noopener"); send({ id: step.id, result: {} }); }
@@ -584,7 +598,7 @@ export function ProgressScreen(): React.ReactElement {
     repaint.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     window.addEventListener("message", hear);
     // Только теперь: доска здоровается сразу, и без слушателя её приветствие пропало бы.
-    if (frame.current) frame.current.srcdoc = page;
+    if (frame.current) frame.current.srcdoc = page + activityPart + waitsPart;
     return () => { window.removeEventListener("message", hear); repaint.disconnect(); };
   }, []);
   return <div className="progress-page">

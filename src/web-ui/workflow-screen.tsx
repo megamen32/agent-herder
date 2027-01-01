@@ -54,7 +54,7 @@ const titles: Record<string,string> = {
   'dots-hourly':'Ежечасная проверка Dots', 'dots-lead':'Координация Dots',
   'autopilot-discovery':'Поиск задач для автопилота', 'ci-repair':'Исправление ошибок сборки',
   'daily-check':'Ежедневная проверка', 'nightly-live-path':'Ночная проверка сервиса',
-  'worktree-sweep':'Уборка брошенных рабочих копий',
+  'worktree-sweep':'Уборка брошенных рабочих копий', 'unfinished-review':'Разбор брошенных сессий',
 };
 export const processTitle = (name:string) => Object.hasOwn(titles,name) ? titles[name] :
   /^acceptance-/.test(name) ? 'Проверка запуска' : name.replace(/[-_.][a-f\d]{8,}$/i,'').replace(/[-_.]+/g,' ') || 'Без названия';
@@ -75,6 +75,7 @@ const triggerText = ({trigger}:WorkflowAutomation) => trigger.kind==='cron' ? sc
 export const runReason = (error?:string) => {
   if (/trusted policy/.test(error ?? '')) return 'Команда отклонена: проверьте параметры запуска';
   if (/owner exited/.test(error ?? '')) return 'Исполнитель завершил работу раньше времени';
+  if (/effect_unconfirmed|requires reconciliation/.test(error ?? '')) return 'Связь оборвалась посреди шага, чем он закончился, неизвестно';
   if (/timeout|timed out/i.test(error ?? '')) return 'Время ожидания истекло';
   return error && /^[А-Яа-яЁё ,.!?]+$/.test(error) ? error : 'Не удалось завершить процесс';
 };
@@ -145,7 +146,7 @@ export function flowNodes(steps: WorkflowStep[], runStatus?: WorkflowRunStatus):
     ...body.map((step) => ({ id: step.id, kind: step.kind, title: step.session ? `${step.label} · ${step.session.label}` : step.label, status: step.status, current: false, href: step.session?.url })),
     { id: "flow:end", kind: "end" as const, title: !actual ? "Конец" : runStatus ? statusLabel[runStatus] : "", status: end, current: false },
   ];
-  const current = active ? nodes.findIndex((node) => ["running", "waiting", "pending"].includes(node.status)) : -1;
+  const current = active ? nodes.findIndex((node) => node.kind !== "end" && ["running", "waiting", "pending"].includes(node.status)) : -1;
   return nodes.map((node, index) => ({ ...node, current: index === current }));
 }
 
@@ -166,7 +167,7 @@ const flowStatusText = (node: FlowNode): string => node.kind === "end" || node.i
 
 function FlowGraph({ steps, runStatus, title }: { steps: WorkflowStep[]; runStatus?: WorkflowRunStatus; title: string }) {
   const layout = layoutFlow(flowNodes(steps, runStatus));
-  const markerId = `workflow-arrow-${runStatus ? "run" : "declared"}`;
+  const markerId = `workflow-arrow-${React.useId()}`;
   return <svg className="workflow-flow" viewBox={`0 0 ${layout.width} ${layout.height}`} width={layout.width} role="img" aria-label={`${title}: граф из ${layout.nodes.length} узлов`}>
     <defs><marker id={markerId} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" /></marker></defs>
     {layout.edges.map((edge) => <path key={`${edge.from}->${edge.to}`} className={`workflow-flow-edge${edge.done ? " done" : ""}`} d={edge.path} markerEnd={`url(#${markerId})`} />)}
@@ -203,6 +204,23 @@ function StepOutline({ title, steps, actual, runStatus, compact = false }: { tit
   </section>;
 }
 
+export function WorkflowRunTrace({ execution }: { execution: WorkflowExecution }) {
+  if (execution.inspectionLoading) return <p role="status">Загружаю инспекцию…</p>;
+  if (execution.inspectionErrors?.list) return <p role="alert">Не удалось загрузить запуск: {execution.inspectionErrors.list}</p>;
+  if (execution.inspectionErrors?.graph) return <p role="alert">Не удалось загрузить трассу: {execution.inspectionErrors.graph}</p>;
+  const current = flowNodes(execution.steps, execution.status).find(node => node.current);
+  return <>
+    {ACTIVE_RUN.includes(execution.status) && <p>Текущий шаг: {current?.title ?? "пока не записан"}</p>}
+    <StepOutline title="Трасса запуска" steps={execution.steps} actual runStatus={execution.status} compact />
+    {execution.childSessions && <section aria-label="Дочерние сессии">
+      <h4>Дочерние сессии ({execution.childSessions.length})</h4>
+      {execution.childSessions.length ? <ul>{execution.childSessions.map(child => <li key={child.reference}>
+        {child.url ? <a href={child.url}>{child.label}</a> : <code>{child.label}</code>}
+      </li>)}</ul> : <p>Этот запуск пока не создал дочерних сессий.</p>}
+    </section>}
+  </>;
+}
+
 export function WorkflowInspection({ definition, execution, onRetry, includeDeclared = true }: { definition?: WorkflowDefinition; execution?: WorkflowExecution; onRetry?: () => void; includeDeclared?: boolean }) {
   const declared = declaredSteps(definition);
   return <aside className="workflow-inspection" aria-label="Инспекция workflow">
@@ -210,12 +228,8 @@ export function WorkflowInspection({ definition, execution, onRetry, includeDecl
     <p className="workflow-inspection-note">Граф строится из известных операций TypeScript и фактической трассы. Неизвестный код остаётся обычным шагом кода; менять сценарий здесь нельзя.</p>
     {(definition?.graphError || execution?.inspectionErrors?.graph || execution?.inspectionErrors?.state || execution?.inspectionErrors?.list) && onRetry && <button type="button" onClick={onRetry}>Повторить инспекцию</button>}
     {includeDeclared && (definition?.graphError ? <p role="alert">Не удалось загрузить граф: {definition.graphError}</p> : <StepOutline title="Объявленный поток" steps={declared} actual={false} />)}
-    {execution?.inspectionLoading ? <p role="status">Загружаю инспекцию…</p>
-      : execution?.inspectionErrors?.list ? <p role="alert">Не удалось загрузить запуск: {execution.inspectionErrors.list}</p>
-      : <>
-    {execution?.inspectionErrors?.graph
-      ? <p role="alert">Не удалось загрузить трассу: {execution.inspectionErrors.graph}</p>
-      : <StepOutline title="Трасса запуска" steps={execution?.steps ?? []} actual runStatus={execution?.status} />}
+    {execution && <WorkflowRunTrace execution={execution} />}
+    {!execution?.inspectionLoading && !execution?.inspectionErrors?.list && <>
     {execution?.error && <div className="workflow-run-error" role="alert">{execution.error}</div>}
     <section className="workflow-state" aria-label="Состояние workflow только для чтения">
       <div className="workflow-step-heading"><h4>Сохранённые данные</h4><small>Текущее состояние процесса, секреты скрыты</small></div>
@@ -432,9 +446,8 @@ export function WorkflowWorkspace({
       <h3 className="section-title">{processTitle(inspectedExecution.workflowName)} · {statusLabel[inspectedExecution.status]}</h3>
       <p>{formatDate(inspectedExecution.startedAt)} · {duration(inspectedExecution)}</p>
       {inspectedExecution.error && <p className="wf-reason">{runReason(inspectedExecution.error)}</p>}
-      {inspectedExecution.inspectionLoading && <p role="status">Загружаю шаги…</p>}
-      <ol>{inspectedExecution.steps.map(step=><li key={step.id}>{stepTitle(step.label,step.kind)} · {FLOW_STATUS_TEXT[step.status]} {step.session && <a href={step.session.url}>Открыть чат</a>}</li>)}</ol>
-      <details><summary>Подробности</summary>{inspectedExecution.workflowName} · {inspectedExecution.id}<WorkflowInspection definition={definition?.name===inspectedExecution.workflowName?definition:undefined} execution={inspectedExecution} onRetry={onRetryInspection}/></details>
+      <p>В чате: <code>/workflow {inspectedExecution.id}</code></p>
+      <WorkflowInspection definition={definition?.name===inspectedExecution.workflowName?definition:undefined} execution={inspectedExecution} onRetry={onRetryInspection} includeDeclared={false}/>
     </section>}
     <div className={runOpen?'wf-list wf-behind':'wf-list'}>
     {section==='definitions' && !showScenario ? <section className="card">

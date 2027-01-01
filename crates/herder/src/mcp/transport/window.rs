@@ -6,9 +6,13 @@ use serde_json::{Value, json};
 
 pub const TOOL: &str = "progress_show";
 /// Clients may cache the page by its address: change the number with a page they must reload.
-pub const URI: &str = "ui://agent-herder/progress-4.html";
+pub const URI: &str = "ui://agent-herder/progress-7.html";
 pub const MIME: &str = "text/html;profile=mcp-app";
-pub const PAGE: &str = include_str!("progress.html");
+pub const PAGE: &str = concat!(
+    include_str!("progress.html"),
+    include_str!("progress-activity.html"),
+    include_str!("waits.html")
+);
 
 fn meta(value: Value) -> MetaObject {
     MetaObject(value.as_object().cloned().unwrap_or_default())

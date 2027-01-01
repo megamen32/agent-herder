@@ -132,19 +132,29 @@ export default async function main() {
   let previous: any, tasks: any[] | undefined, waiting: any[] = [];
   let costLines: string[] = [];
   await probe('baseline', 'state.get', async () => { previous = await state.get(yesterday); });
-  await probe('tools', 'tools/list over the MCP address of ~/.codex/config.toml', async (faults) => {
+  await probe('tools', 'tools/list over the MCP address of ~/.codex/config.toml', async (faults, told) => {
     const n = metrics.tools = Number(await python(tools));
-    if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
+    // #1887 deliberately consolidated the advertised catalogue from 89 to 63.
+    if (previous?.tools === 89 && n === 63) told.push('tools: expected catalogue consolidation (89 → 63, #1887)');
+    else if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
-  for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
+  for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic,all:true}, search_sessions:{query:me}})) {
     await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults, told) => {
       const start = Number(await now());
-      const result = parsed(await herder(name,args));
+      const select = name === 'goal_list' ? {tasks:[{
+        id:true, from:true, state:true, standing:true, at:true, note:true, due:true, needsOwner:true, after:true,
+      }]} as WorkflowReadSelection : {};
+      const result = parsed(await herder(name,args,{select}));
       const ms = metrics[name+'Ms'] = Number(await now()) - start;
       if (ms > 5000) faults[name] = `${name}: ${ms} ms (>5000)`;
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
-        const old = tasks!.filter(t => !['branch','decide','closed'].includes(t.standing) && t.at <= iso(since));
+        // The item clock does not advance when the last prerequisite closes.
+        const cutoff = iso(since);
+        const recentlyClosed = new Set<string>(result.tasks.filter((t:any) =>
+          ['done','cancelled'].includes(t.state) && t.at > cutoff).map((t:any) => t.id.trim().toLowerCase()));
+        const old = tasks!.filter(t => !['branch','decide','closed','after','later'].includes(t.standing)
+          && t.at <= cutoff && !(t.state === 'open' && t.after?.some((id:string) => recentlyClosed.has(id.trim().toLowerCase()))));
         waiting = old.filter(t => documentedWait(t,time));
         const stale = old.filter(t => !waiting.includes(t));
         metrics.stale = stale.length;
@@ -158,7 +168,10 @@ export default async function main() {
     const pending = (reason:string) => /partial: more records pending|не полностью|ещё не прочитан|расход предварительный/.test(reason);
     costLines = ['Job cost usage still partial after 20 reads; no outliers assessed.'];
     for (let read=0; read<20; read++) {
-      const report = parsed(await herder('session_list',{cost_days:7})).jobCosts;
+      const report = parsed(await herder('session_list',{cost_days:7},{select:{jobCosts:{
+        issues:true, weekCosts:true, jobs:[{missing:true}],
+        yesterday:[{root:true,title:true,apiUsd:true,models:true,missing:true}],
+      }}})).jobCosts;
       if (report?.issues?.some(pending) || [report?.jobs,report?.yesterday].some(rows =>
         rows?.some((job:any) => job.missing?.some(pending)))) continue;
       costLines = Array.isArray(report?.weekCosts)
@@ -173,23 +186,31 @@ export default async function main() {
     [metrics.cpuPercent, metrics.rssKiB, metrics.uptimeSec] = values;
   });
   const runs = async (args: any) => parsed(await herder('workflow_runs',{instance_ref:owner,...args})).runs;
+  const memory = (await runs({name:'memory-tidy-daily',state:'completed',limit:1}).catch(() => []))[0]?.result?.projects ?? {};
   await probe('runs', 'herder workflow_runs', async (faults) => {
-    // The engine caps each list at 500; frequent successful runs would hide failures.
-    const recent = [];
+    const recent: any[] = [];
     for (const state of ['failed','running','queued']) {
-      for (const r of await runs({state,limit:500})) if (r.updated_at_ms >= since) recent.push(r);
+      const updated_until_ms = state === 'failed' ? undefined : time-3600000;
+      recent.push(...await runs({state,limit:500,view:'summary',updated_since_ms:since,updated_until_ms}));
     }
-    const failed = recent.filter((r:any) => r.state === 'failed');
-    const stuck = recent.filter((r:any) => ['running','queued'].includes(r.state) && r.updated_at_ms <= time-3600000);
+    const monitored = recent.filter((r:any) => (r.metadata?.workflow_name ?? r.metadata?.workflow) !== 'memory-tidy-daily');
+    const failed = monitored.filter((r:any) => r.state === 'failed');
+    const stuck = monitored.filter((r:any) => ['running','queued'].includes(r.state) && r.updated_at_ms <= time-3600000);
     metrics.failed = failed.length;
     metrics.stuck = stuck.length;
-    const saved = new Set<string>(parsed(await herder('workflow_list',{instance_ref:owner})).workflows.map((w:any) => w.name));
+    const saved = new Set<string>(parsed(await herder('workflow_list',{instance_ref:owner},{select:{workflows:[{name:true}]}})).workflows.map((w:any) => w.name));
+    const nameOf = (r:any) => r.metadata.workflow_name ?? r.metadata.workflow;
+    const after = (r:any) => nameOf(r) === me ? r.updated_at_ms : r.created_at_ms;
+    const replacements = new Map<string,any[]>();
     for (const r of [...failed,...stuck]) {
-      const name = r.metadata.workflow_name ?? r.metadata.workflow;
+      const name = nameOf(r);
       if (name === 'nightly-live-path') continue;
-      const others = name === me && r.state === 'failed'
-        ? await runs({name,state:'completed',limit:1}) : await runs({name,limit:20});
-      if (superseded(r,name,others,saved)) continue;
+      if (r.state === 'failed' && !replacements.has(name)) {
+        const created_since_ms = 1 + Math.min(...failed.filter(x => nameOf(x) === name).map(after));
+        replacements.set(name, !saved.has(name) && name !== me && !name.startsWith('autopilot') ? [] :
+          await runs({name,limit:1,view:'summary',created_since_ms,newest_by_creation:true,...(name === me ? {state:'completed'} : {})}));
+      }
+      if (superseded(r,name,replacements.get(name) ?? [],saved)) continue;
       const kind = r.state === 'failed' ? 'failed' : 'stuck';
       faults[`${kind}-${name}`] = `${name}: ${kind}, run ${r.id}, inactive ${Math.floor((time-r.updated_at_ms)/60000)} min`;
     }
@@ -197,10 +218,10 @@ export default async function main() {
   // Consume the saved nightly verdict; never start a chat or repeat its steps.
   await probe('nightly', 'herder workflow_runs nightly-live-path', async (faults) => {
     // The cron night runs on one instance and manual trials on others: the newest pass of any of them counts.
-    const instances = parsed(await herder('discover_instances', {})).instances ?? [];
+    const instances = parsed(await herder('discover_instances', {}, {select:{instances:[{instance_ref:true}]}})).instances ?? [];
     const candidates: any[] = [];
     for (const i of instances)
-      for (const r of await runs({instance_ref:i.instance_ref,name:'nightly-live-path',limit:1}).catch(() => [])) candidates.push(r);
+      for (const r of await runs({instance_ref:i.instance_ref,name:'nightly-live-path',limit:1,view:'verdict',updated_since_ms:since}).catch(() => [])) candidates.push(r);
     const [last] = candidates.sort((a,b) => b.updated_at_ms - a.updated_at_ms);
     const check = last?.result?.check;
     metrics.nightlyOK = Number(last?.updated_at_ms >= since && check?.kind === 'ok');

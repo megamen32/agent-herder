@@ -91,12 +91,33 @@ impl JobRegistry {
     /// The newest `limit` jobs that `keep` accepts, finished ones included,
     /// newest first. Holds no other record of the history in memory.
     pub(crate) fn newest(&self, by: Newest, limit: usize, keep: impl Fn(&JobRecord) -> bool) -> io::Result<Vec<JobRecord>> {
+        self.newest_in_time(by, limit, |_, _| true, true, Default::default(), keep).map(|jobs| {
+            jobs.into_iter().map(|job| Arc::unwrap_or_clone(job)).collect()
+        })
+    }
+
+    /// Check time bounds against the history index before reading any run bodies.
+    pub(crate) fn newest_in_time(
+        &self,
+        by: Newest,
+        limit: usize,
+        time_matches: impl Fn(u64, u64) -> bool,
+        history: bool,
+        listed: super::archive::Listed<'_>,
+        keep: impl Fn(&JobRecord) -> bool,
+    ) -> io::Result<Vec<Arc<JobRecord>>> {
         let jobs = self.live()?;
         let live = jobs.iter().map(|job| job.id.as_str()).collect();
-        let places = self.shared.archived.lock().map_err(lock_error)?.newest(&self.path, by, &live)?;
-        let mut jobs = owned(jobs, &keep);
+        let places = if history {
+            self.shared.archived.lock().map_err(lock_error)?.newest(&self.path, by, &live, &time_matches, listed)?
+        } else {
+            None
+        };
+        let mut jobs: Vec<_> = jobs.into_iter()
+            .filter(|job| time_matches(job.created_at_ms, job.updated_at_ms) && keep(job))
+            .collect();
         if let Some(places) = places {
-            jobs.extend(places.read(limit, keep)?);
+            jobs.extend(places.read(limit, keep)?.into_iter().map(Arc::new));
         }
         jobs.sort_by_key(|job| std::cmp::Reverse(by.of(job.created_at_ms, job.updated_at_ms)));
         jobs.truncate(limit);

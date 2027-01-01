@@ -41,10 +41,12 @@ jobs:
           set -o pipefail
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/published"
           python3 scripts/release_channel.py release "$VERSION" < "$RUNNER_TEMP/published" | tee -a "$GITHUB_OUTPUT"
+          python3 scripts/check_replaced_code.py --expiry-only --version "$VERSION"
 
   full-ci:
     needs: check
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     uses: ./.github/workflows/fleet-session.yml
