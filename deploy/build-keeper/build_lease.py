@@ -15,6 +15,9 @@ fails in here is said and the command runs.
 """
 import contextlib, ctypes, fcntl, json, os, re, signal, subprocess, sys, time
 
+from pathlib import Path
+
+import build_lease_cargo as cargo_scratch
 import build_lease_disk as io_disk
 
 SCRIPT = re.compile(r"^(build|test|check|typecheck|e2e|bench|coverage)([:.-]|$)")
@@ -405,7 +408,20 @@ def main(name, args):
     book = Book(os.path.expanduser(os.environ.get("BUILD_LEASE_BOOK") or "~/.local/state/build-lease/book.json"))
     env = {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "CARGO_BUILD_JOBS": "8", "GOMAXPROCS": "8", **os.environ, HELD: "1"}
     compiled, code = build_of_run(name, tool, args), None
-    me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what}
+    me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what, "host": host}
+    at = command(tool, args)
+    scratch = (cargo_scratch.configured_root(folder, env) if
+               cargo_scratch.eligible(name, args[at] if at is not None else None, own(args), env, sys.platform)
+               else None)
+    if scratch:
+        try:
+            cargo_scratch.private_dir(Path(scratch), os.getuid())
+        except (OSError, ValueError) as exc:
+            say(f"using regular Cargo paths; disposable output is unavailable: {exc}")
+            scratch = None
+    build = [program, *(compiled or args)]
+    if scratch:
+        build = [sys.executable, cargo_scratch.__file__, scratch, *build]
     try:
         devices = None if setting("IO", 1) == 0 else {
             io_disk.device(path) for path in io_disk.outputs(name, program, compiled or args, os.getcwd(), env)
@@ -418,7 +434,13 @@ def main(name, args):
                     "Commit, push your branch, leave its PR a draft, say that nothing was compiled, and go on with your work."
                     if ci else "This project has no CI: do other work and run the same command again later."))
                 return 75
-            code, took = run([program, *(compiled or args)], env, book, me, host)
+            build_env = env
+            if scratch:
+                try:
+                    build_env = cargo_scratch.cache_env(Path(scratch), env)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    say(f"shared sccache unavailable; still using disposable output: {exc}")
+            code, took = run(build, build_env, book, me, host)
             with book.open() as b:
                 b["running"] = [one for one in b["running"] if one["pid"] != me["pid"]]
                 b["learned"] = learn(b["learned"], what, took) if took else b["learned"]

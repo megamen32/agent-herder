@@ -144,7 +144,7 @@ impl ApplicationPort for App {
                 ),
                 None => (
                     self.adapter.capabilities(),
-                    super::super::owner_policy::extensions::Source::Ahap(&self.adapter),
+                    super::super::owner_policy::extensions::Source::Ahap(&self.adapter, self.claude_hooks.as_ref()),
                 ),
             };
             if let Some(result) = super::super::owner_policy::extensions::call(

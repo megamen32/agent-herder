@@ -171,6 +171,9 @@ src/web-ui/session-activity-panel.tsx	<details className="inspector-section"><su
 src/web-ui/session-list-quick-filters.tsx	codex: "Codex", zcode: "ZCode", opencode: "OpenCode", "minimax-code": "MiniMax Code", chatgpt: "ChatGPT",
 src/web-ui/session-list-quick-filters.tsx	zai: "Z.ai", "browser-chat": "Старые чаты браузера", hermes: "Hermes", fastagent: "Fast Agent", qoder: "Qoder",
 src/web-ui/session-pins.ts	const harnessLabels: Record<string, string> = {codex:'Codex', zcode:'ZCode', opencode:'OpenCode', hermes:'Hermes', claude:'Claude', fastagent:'FastAgent', chatgpt:'ChatGPT', zai:'Z.ai', 'browser-chat':'Legacy browser chats', zed:'Zed'};
+src/web-ui/settings/extension-hooks.tsx	<strong>{place.machine} · {place.harness === "codex" ? "Codex" : "Claude Code"}{multiple ? ` · ${place.instance}` : ""}</strong>
+src/web-ui/settings/extension-hooks.tsx	const codex = harness === "codex";
+src/web-ui/settings/extension-hooks.tsx	place: place.machine + " · " + (place.harness === "codex" ? "Codex" : "Claude Code"),
 src/web-ui/settings/harness-runtime-section.tsx	const BROWSER_HARNESSES = new Set(["chatgpt", "zai"]);
 src/web-ui/settings/harness-runtime-section.tsx	const BROWSER_HARNESSES = new Set(["chatgpt", "zai"]);
 src/web-ui/settings/harness-runtime-section.tsx	const historyPath = harness.id === "chatgpt"
