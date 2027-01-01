@@ -1,7 +1,9 @@
 """Release channels: pure rules, then one pass of the real bundle through the real installer."""
+import configparser
 import hashlib
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -128,6 +130,27 @@ class Installer(unittest.TestCase):
             self.assertTrue(all("# Managed by Agent Herder: helper unit" in path.read_text()
                                 for path in helper_units.iterdir()))
             self.assertFalse(any("/tmp" in path.read_text() for path in helper_units.iterdir()))
+            # systemd 255 supports %h and %E, but not the newer %D.
+            # Exercise the installed command with a fictional watcher in
+            # both the default and custom user data directories.
+            watcher = configparser.ConfigParser(interpolation=None)
+            watcher_unit = helper_units / "herder-helper-own-links-watch.service"
+            self.assertNotIn("%D", watcher_unit.read_text())
+            watcher.read(watcher_unit)
+            command = [arg.replace("%h", str(tmp)).replace("%E", str(home / ".config"))
+                       for arg in shlex.split(watcher["Service"]["ExecStart"])]
+            for data_home in (None, tmp / "custom data"):
+                data = (data_home or tmp / ".local/share") / "agent-herder/helpers/own-links-watch"
+                data.mkdir(parents=True)
+                (data / "watch.py").write_text(
+                    "import pathlib, sys\nprint(pathlib.Path.cwd())\n"
+                    "print('fixture stderr', file=sys.stderr)\n")
+                watcher_env = {"PATH": os.environ["PATH"], "HOME": str(tmp)}
+                if data_home is not None:
+                    watcher_env["XDG_DATA_HOME"] = str(data_home)
+                subprocess.run(command, cwd=tmp, env=watcher_env, check=True, capture_output=True, text=True)
+                self.assertCountEqual((data / "watch.log").read_text().splitlines(),
+                                      [str(data), "fixture stderr"])
             self.assertIn("already installed", install())
 
             install("--channel", "dev")

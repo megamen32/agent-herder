@@ -116,6 +116,7 @@ def pack_helpers(repo, root):
         "deploy/limit-readings/pull.sh",
         "deploy/limit-readings/remote.py",
         "deploy/limit-watch/watch.py",
+        "deploy/own-links-watch/start.sh",
         "scripts/main_compiles_mail.py",
         "scripts/release_channel.py",
         "scripts/release_reliability.py",

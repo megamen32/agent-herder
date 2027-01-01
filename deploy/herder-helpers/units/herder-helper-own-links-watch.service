@@ -7,9 +7,7 @@ ConditionPathExists=%E/agent-herder/helpers/own-links-watch.env
 Type=simple
 UMask=0077
 EnvironmentFile=%E/agent-herder/helpers/own-links-watch.env
-ExecStart=/usr/bin/python3 "%D/agent-herder/helpers/own-links-watch/watch.py"
-WorkingDirectory=%D/agent-herder/helpers/own-links-watch
-StandardOutput=append:%D/agent-herder/helpers/own-links-watch/watch.log
+ExecStart=/bin/sh "%E/agent-herder/helpers/release/deploy/own-links-watch/start.sh" "%h"
 StandardError=inherit
 
 [Install]

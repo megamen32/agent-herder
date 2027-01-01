@@ -86,7 +86,10 @@ absolute destination followed by optional `--ssh` aliases; the cache sweeper
 always runs `preview`, not `apply`. For the link watcher, the private
 `watch.py` and its dependencies stay under
 `$XDG_DATA_HOME/agent-herder/helpers/own-links-watch/` (default
-`~/.local/share/agent-herder/helpers/own-links-watch/`). The bundle does not
+`~/.local/share/agent-herder/helpers/own-links-watch/`). The bundled
+launcher uses that same directory for the command, working directory and
+log, including on systemd releases before the shared-data specifier.
+The bundle does not
 contain them.
 
 To activate a configured helper during installation, run
