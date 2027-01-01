@@ -235,6 +235,14 @@ fn native_search_with_metadata(
 }
 
 pub(in super::super) fn error(code: &str) -> CallToolResult {
+    let category = match code {
+        "policy_unavailable:sqlite_busy" => Some("sqlite_busy"),
+        "policy_unavailable:sqlite_interrupted" => Some("sqlite_interrupted"),
+        "policy_unavailable:sqlite_storage" => Some("sqlite_storage"),
+        "policy_unavailable:sqlite_query_or_schema" => Some("sqlite_query_or_schema"),
+        _ => None,
+    };
+    let code = if category.is_some() { "policy_unavailable" } else { code };
     let (message, expected, correction) = match code {
         "unauthorized" => (
             "Нет доступа к этой сессии или экземпляру.",
@@ -307,8 +315,12 @@ pub(in super::super) fn error(code: &str) -> CallToolResult {
             "Проверьте capabilities и диагностику прежнего TypeScript adapter; отсутствующие данные не считаются полным результатом.",
         ),
     };
-    CallToolResult::structured_error(json!({"code":code,"effect":"none","message":message,
-        "expected":expected,"correction":correction}))
+    let mut reply = json!({"code":code,"effect":"none","message":message,
+        "expected":expected,"correction":correction});
+    if let Some(category) = category {
+        reply["error"] = json!(category);
+    }
+    CallToolResult::structured_error(reply)
 }
 
 /// Indexed reads remain available even while the native adapter is offline.
