@@ -12,8 +12,8 @@ use std::cmp::Reverse;
 mod accounts;
 mod ladder;
 mod pace;
-mod routes;
-pub(super) use routes::{every_name, route};
+mod route;
+pub(super) use route::{every_name, route_for};
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
@@ -242,7 +242,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let steps = if planner { vec![] } else { steps(models, topic, task) };
         let listed_steps = if planner { vec![] } else { ladder::steps_for(models, topic, task, false) };
         let refusal_names = (steps != listed_steps).then(|| every_name(models, &listed_steps, names.clone()));
-        let mut route = route(models, topic, task, &every_name(models, &steps, names));
+        let mut route = route_for(models, topic, task, &every_name(models, &steps, names));
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
@@ -251,7 +251,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if full && !by_member { return None; }
         slots.take(&route);
         let steps = steps.iter().map(|name| {
-            let places = worker_models::project_route(models, topic, std::slice::from_ref(name));
+            let places = route_for(models, topic, task, std::slice::from_ref(name));
             places.into_iter().filter(|place| route.contains(place)).collect::<Vec<_>>()
         }).filter(|places| !places.is_empty()).collect();
         planning |= planner;
@@ -316,7 +316,7 @@ pub(super) const LIST_PART: &str = " and do not change the shared list; that is 
 pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you. Where the item names files or a language, it wins over a general rule of the repository: do it and say so in the PR. Every code step is atomic or safe to repeat and its state can be read back; make it so and finish the work, never leave a state \"outcome unknown, not repeated\", and add no checks nobody asked for. Build and test only with the ordinary command from PATH: it finds room on this machine or tells you that there is none now. Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
 
 /// The worker ends with its PR (owner, 30.12): later breakage goes to a fresh one.
-const PR_PART: &str = "If the item ends in a PR, test the change as far as this machine lets you, push, open the PR ready for review (no draft) and answer done with its address (https://github.com/OWNER/REPO/pull/N) in pr. Answer in checked what really ran on your last commit: tests (the narrow tests of the change passed), compiled (it only compiled), no_code (nothing to compile or test) or nothing; name the command and the machine in result. When this machine takes no builds now and nothing ran, leave the PR a draft and answer nothing: one machine at GitHub compiles it, and a fresh worker repairs what is red. Do not wait for CI or the merge: whatever breaks later goes to a fresh worker.";
+const PR_PART: &str = "If the item ends in a PR, test the change as far as this machine lets you, push (where the repository has scripts/local-prepush.py, through it if you can: `python3 scripts/local-prepush.py --repo OWNER/REPO --branch BRANCH`), open the PR ready for review (no draft) and answer done with its address (https://github.com/OWNER/REPO/pull/N) in pr. Answer in checked what really ran on your last commit: tests (the narrow tests of the change passed), compiled (it only compiled), no_code (nothing to compile or test) or nothing; name the command and the machine in result. When this machine takes no builds now and nothing ran, leave the PR a draft and answer nothing: one machine at GitHub compiles it, and a fresh worker repairs what is red. Do not wait for CI or the merge: whatever breaks later goes to a fresh worker.";
 
 /// What the worker needs and nothing else.
 fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {

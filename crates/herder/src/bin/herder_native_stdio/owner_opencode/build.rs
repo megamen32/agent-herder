@@ -544,11 +544,17 @@ fn build(
         None
     };
     let workflow_engine = workflows.is_some();
+    let claude_hooks = (harness == herder::adapters::claude::HARNESS
+        && opened.owner.ahap_script.is_none() && opened.owner.ahap_base_url.is_none())
+        .then(|| herder::adapters::hook_profiles::inventory::ClaudeProfile::from_settings(
+            &opened.owner.code_home, &opened.owner.cwd, &opened.owner.ahap_env,
+        ));
     let app = Arc::new(App {
         models: super::super::owner_policy::models::Reader::new(model_source),
         native_queue,
         zcode_store,
         extension_files,
+        claude_hooks,
         registration_probe,
         authority: authority.clone(),
         instance: instance.clone(),

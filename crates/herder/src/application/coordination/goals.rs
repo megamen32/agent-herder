@@ -319,7 +319,7 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open() || task.native_only) {
         let names = hand_out::every_name(models, &hand_out::steps(models, topic, task), hand_out::names(models, topic, task, size));
-        let route = hand_out::route(models, topic, task, &names);
+        let route = hand_out::route_for(models, topic, task, &names);
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
         let route = match folder { Some(folder) => hand_out::in_folder(models, route, folder), None => route };
