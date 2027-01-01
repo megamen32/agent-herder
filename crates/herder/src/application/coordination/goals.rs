@@ -235,6 +235,17 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
     value
 }
 
+/// Once somebody takes a quota sleeper, its old reset no longer applies.
+#[cfg(unix)]
+fn clear_taken_quota_due(channel: &Channel, mut line: TaskLine) -> TaskLine {
+    if line.goal.state == Some(super::channel::GoalState::Active) && line.due.is_none()
+        && channel.tasks.get(&super::channel::task_key(&line.id)).and_then(hand_out::sleep_due).is_some()
+    {
+        line.due = Some(String::new());
+    }
+    line
+}
+
 /// The answer of a started worker, as a change of its item. Only while the
 /// worker holds it: a repeated answer must not raise the size twice.
 #[cfg(unix)]
@@ -483,6 +494,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
                         let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
+                        let line = clear_taken_quota_due(channel, line);
                         let line = answered(channel, line, args.answer.as_ref(), args.answer_revision.as_deref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => {

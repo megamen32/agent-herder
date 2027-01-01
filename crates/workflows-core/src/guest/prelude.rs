@@ -76,13 +76,16 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   let previous = null;
   let lastError;
   let resetsAt;
+  // A deadline belongs to the exact place that reported it, not to the last error.
+  const quotaResets = [];
+  let routeUnavailable = true;
   const guarded = options.onlyUnsent === true;
   // Every failure so far proven not sent (the engine says so): the caller may start it again.
   // `busy`: and the last place was given up because its node stayed busy.
   let everyUnsent = true;
   let lastBusy = false;
   const failed = () => Object.assign(new Error(lastError), guarded || everyUnsent ? {unsent:true} : {},
-    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried});
+    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt}, {tried, quotaResets, routeUnavailable});
   // What each place answered last, for whoever reports the failure.
   const tried = [];
   const legacyErrors = [];
@@ -103,6 +106,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           retries: step.retries ?? options.retries ?? null, backoff_ms: step.backoffMs ?? options.backoffMs ?? null,
           attempt, has_fallback: index + 1 < route.length, continue_key: previous,
           release_long_quota: options.releaseLongQuota === true,
+          ...(options.routeQuota === true ? {route_quota: true} : {}),
           ...(mutating ? { mutating: true } : {}),
           ...(options.session ? { session: options.session } : {})
         }, key);
@@ -111,7 +115,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
       } catch (error) {
         previous = key;
         lastError = String(error);
-        if (!lastError.startsWith("workflow_ask:")) everyUnsent = lastBusy = false;
+        if (!lastError.startsWith("workflow_ask:")) everyUnsent = lastBusy = routeUnavailable = false;
         if (lastError.startsWith("workflow_ask:")) {
           const failure = JSON.parse(lastError.slice("workflow_ask:".length));
           lastError = failure.error;
@@ -121,7 +125,12 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           if (failure.action !== "retry") tried.push(`${[step.instance, step.model].filter(Boolean).join("/") || "default"}: ${lastError}`);
           if (mutating) throw new Error(lastError);
           if (guarded && failure.unsent !== true) throw new Error(lastError);
+          const quota = failure.quota === true || (failure.action === "fallback" && Number.isSafeInteger(failure.resetsAt));
+          routeUnavailable = routeUnavailable && (quota || failure.unsent === true);
           if (failure.action === "retry") continue;
+          if (failure.action === "fallback" && quota && Number.isSafeInteger(failure.resetsAt)) {
+            quotaResets.push({place: step, until: failure.resetsAt});
+          }
           if (failure.action === "fail") throw failed();
           if (failure.action === "model_fallback" && !/^gpt-/i.test(route[index + 1]?.model ?? "")) throw failed();
         } else if (guarded) {

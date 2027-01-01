@@ -284,10 +284,14 @@ fn pools(
                 accounts[id]["weekLeft"] = json!((100. - used).max(0.));
                 accounts[id]["weekReset"] = w["reset_at"].clone();
                 accounts[id]["weekSpendAt"] = w["spend_at"].clone();
+                accounts[id]["weekSeenMs"] = json!(w["observed_ms"].as_i64().or_else(|| row["observed_ms"].as_i64()));
             }
             // A new start avoids an account that has nearly used its short window.
             if name == "session" {
                 accounts[id]["session"] = json!({"used": used, "resetAt": w["reset_at"].as_i64()});
+                if let Some(at) = w["observed_ms"].as_i64().or_else(|| row["observed_ms"].as_i64()) {
+                    accounts[id]["session"]["seenMs"] = json!(at);
+                }
             }
             let weight = settings
                 .plan_sizes
