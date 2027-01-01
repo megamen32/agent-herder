@@ -229,3 +229,24 @@ fn tries_the_next_direction_if_the_first_has_no_folder() {
     assert_eq!(starts[0].id, "runnable");
     assert_eq!(starts[0].folder, "/srv/other");
 }
+
+#[test]
+fn early_review_never_lists_owner_work_named_events_or_real_dates() {
+    let file = direction("plan", "")
+        + &deferred("eligible", "plan", "")
+        + &deferred("owner", "plan", "").replace(r#""from":"lead""#, r#""from":"owner""#)
+        + &deferred("external", "plan", "").replace("its direction picks it", "when the client replies")
+        + &deferred("date", "plan", r#","due":"1970-01-03T08:00:00Z""#)
+        + &deferred("review-date", "plan", r#","due":"1970-01-08T07:00:00Z""#);
+    let starts = scan(&file, 4, &settings());
+    assert_eq!(starts.len(), 1);
+    let prompt = &starts[0].prompt;
+    assert!(prompt.contains("- eligible:"));
+    assert!(prompt.contains("- review-date:"));
+    for id in ["owner", "external", "date"] {
+        assert!(!prompt.contains(&format!("- {id}:")), "{id}: {prompt}");
+    }
+    let waiting_owner = direction("owner-decision", r#","needsOwner":true"#)
+        + &deferred("off", "owner-decision", "");
+    assert!(scan(&waiting_owner, 4, &settings()).is_empty());
+}
