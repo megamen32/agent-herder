@@ -105,16 +105,23 @@ async fn topics() {
 async fn friends_only_reach_the_connected_child() {
     let chat = json!({"id":-5,"type":"group","title":"Клуб"});
     let by = |update: i64, user: i64| json!({"update_id":update,"message":{"message_id":update,"chat":chat,"from":{"id":user},"text":"/connect"}});
-    friends([by(1, 2), by(2, 1)], "Выберите сессию").await;
+    friends([by(1, 2), by(2, 1)], "Выберите сессию", false).await;
 }
 /// The owner adds the bot and needs no command: it offers the sessions by itself. A stranger who adds it hears nothing.
 #[tokio::test]
 async fn the_bot_offers_its_sessions_when_the_owner_adds_it() {
     let chat = json!({"id":-5,"type":"group","title":"Клуб"});
     let by = |update: i64, user: i64| json!({"update_id":update,"my_chat_member":{"chat":chat,"from":{"id":user},"old_chat_member":{"status":"left"},"new_chat_member":{"status":"member"}}});
-    friends([by(1, 2), by(2, 1)], "Кто будет отвечать").await;
+    friends([by(1, 2), by(2, 1)], "Кто будет отвечать", false).await;
 }
-async fn friends(opening: [Value; 2], menu: &str) {
+#[tokio::test]
+async fn hidden_service_letter_does_not_consume_group_reply() {
+    let chat = json!({"id":-5,"type":"group","title":"Клуб"});
+    let by = |update: i64, user: i64| json!({"update_id":update,"message":{"message_id":update,"chat":chat,"from":{"id":user},"text":"/connect"}});
+    friends([by(1, 2), by(2, 1)], "Выберите сессию", true).await;
+}
+
+async fn friends(opening: [Value; 2], menu: &str, hidden_letter: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let token = root.join("token");
@@ -190,6 +197,8 @@ async fn friends(opening: [Value; 2], menu: &str) {
     let seen = calls.clone();
     let checked = completed.clone();
     let tried = orphan_attempts.clone();
+    let observed_replies = sent.clone();
+    let observed_root = root.to_owned();
     let task = tokio::spawn(run(root.to_owned(), base, move |tool, args: Value| {
         let mut log = seen.lock().unwrap();
         let result = match tool {
@@ -204,15 +213,23 @@ async fn friends(opening: [Value; 2], menu: &str) {
                 json!({})
             }
             "session_messages" if args["session_ref"] == "session:child" => {
+                // A later poll with the answer consumed in the persisted
+                // cursor but no publication is a precise failure, rather
+                // than waiting for the fixture's next group question forever.
+                if hidden_letter && friends_fixture::group_cursor_is(&observed_root, "a")
+                    && !observed_replies.lock().unwrap().iter().any(|v| v["text"] == "ответ") {
+                    checked.notify_one();
+                }
                 if let Some(page) = gap_stage.window(&args, log.get(3).is_some()) {
                     page
                 } else {
                     let mut messages = vec![json!({"id":"first","role":"assistant","text":"unbound-opening-fixture"})];
                     if let Some(delivered) = log.get(2) {
-                        messages.extend([
-                            json!({"id":"u","role":"user","text":delivered["message"]}),
-                            json!({"id":"a","role":"assistant","text":"ответ"}),
-                        ]);
+                        messages.push(json!({"id":"u","role":"user","text":delivered["message"]}));
+                        if hidden_letter {
+                            messages.push(json!({"id":"letter","role":"user","text":"Mail in herder (пастух), topic fixture, synthetic service notice"}));
+                        }
+                        messages.push(json!({"id":"a","role":"assistant","text":"ответ"}));
                     }
                     if let Some(delivered) = log.get(3) {
                         messages.extend([
@@ -240,6 +257,11 @@ async fn friends(opening: [Value; 2], menu: &str) {
     server.abort();
     let _ = task.await;
     let _ = server.await;
+    if hidden_letter {
+        let output = sent.lock().unwrap();
+        assert_eq!(output.iter().filter(|v| v["text"] == "ответ").count(), 1,
+            "confirmed group reply lost after hidden service letter: {output:?}");
+    }
     let log = calls.lock().unwrap();
     assert_eq!(log.len(), 4, "{log:?}");
     assert_eq!(log[0]["parent"], "session:a");
