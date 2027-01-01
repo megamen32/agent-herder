@@ -6,7 +6,10 @@ fn only_fork_success_names_a_new_session() {
     let fork = p.call("forkSession", json!({"id":"ses_root"})).unwrap();
     let child = json!({"ok":true,"sessionId":"ses_child"});
     assert!(fork.finish(Ok(child.clone())).is_ok());
-    for bad in [json!({"ok":true}), json!({"ok":true,"sessionId":"ses_root"})] {
+    for bad in [
+        json!({"ok":true}),
+        json!({"ok":true,"sessionId":"ses_root"}),
+    ] {
         assert!(fork.finish(Ok(bad)).is_err());
     }
     let recover = p.call("recover", json!({"id":"ses_root"})).unwrap();
@@ -43,12 +46,31 @@ fn envelopes_and_handshake() {
     }
     let init = p.route(PendingInit, "init", json!({})).unwrap();
     assert_eq!(p.advance(PendingInit, &init, false), Failed);
-    for args in [
-        json!({"ahapVersion":"0.1","harness":"chatgpt"}),
-        json!({"ahapVersion":"2","harness":"zai"}),
-    ] {
-        assert_eq!(p.route(New, "initialize", args).unwrap_err(), PARAMS);
-    }
+    assert_eq!(
+        p.route(
+            New,
+            "initialize",
+            json!({"ahapVersion":"0.1","harness":"chatgpt"})
+        )
+        .unwrap_err(),
+        PARAMS
+    );
+    assert!(p
+        .route(
+            New,
+            "initialize",
+            json!({"ahapVersion":"0.2","harness":"zai"})
+        )
+        .is_ok());
+    let major = p
+        .route(
+            New,
+            "initialize",
+            json!({"ahapVersion":"0.1","supportedAhapVersion":"1.0","harness":"zai"}),
+        )
+        .unwrap_err();
+    assert_eq!(major.code, -32012);
+    assert_eq!(major.message, "AHAP major differs: update this adapter");
     assert_eq!(p.route(Ready, "initialize", hello).unwrap_err(), PARAMS);
 }
 
@@ -196,9 +218,14 @@ fn legacy_read_stream_preserves_native_ids_filters_and_bytes() {
 #[test]
 fn watchdog_queue_needs_runtime_support() {
     for enabled in [false, true] {
-        let p = Profile::new("port", &["getSession"]).unwrap().with_synthetic_queue(enabled);
+        let p = Profile::new("port", &["getSession"])
+            .unwrap()
+            .with_synthetic_queue(enabled);
         let init = p.initialize_result();
-        assert_eq!(init["capabilities"]["nativeAutomaticContinuation"].as_str(), enabled.then_some("synthetic-queue-v1"));
+        assert_eq!(
+            init["capabilities"]["nativeAutomaticContinuation"].as_str(),
+            enabled.then_some("synthetic-queue-v1")
+        );
     }
 }
 

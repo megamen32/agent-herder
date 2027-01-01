@@ -70,35 +70,91 @@ def changes(records, repository):
     return rows
 
 
-def history(repo, rev, previous, exclude=""):
-    args = [rev]
-    if previous:
-        args.append(f"^{previous}")
-    if exclude:
-        args.append(f"^{exclude}")
-    text = git(repo, "log", "--first-parent", "-z", "--format=%H%x00%P%x00%s%x00%b", *args)
+def parse_history_log(text):
+    """Parse Git's captured NUL-delimited observations without performing I/O."""
     if not text:
         return []
     fields = text.rstrip("\x00").split("\x00")
     if len(fields) % 4 == 3:
         fields.append("")
+    if len(fields) % 4:
+        raise ValueError("malformed Git history observation")
+    return [
+        (sha, tuple(parents.split()), subject, body)
+        for sha, parents, subject, body
+        in zip(fields[::4], fields[1::4], fields[2::4], fields[3::4])
+    ]
+
+
+def history_requests(records):
+    """Purely classify commits and return the extra Git observations they need."""
+    integrations = []
+    joins = []
+    for sha, parents, subject, _body in records:
+        if re.fullmatch(r"Merge pull request #\d+ from .+/integration", subject) and len(parents) == 2:
+            integrations.append((sha, parents[1], parents[0]))
+        elif subject.startswith("Join ") and len(parents) == 2:
+            joins.append((sha, parents[0], parents[1]))
+    return integrations, joins
+
+
+def history_rows(observation):
+    """Reduce captured Git observations into release records without I/O."""
+    records, expanded, joined = observation
+    integrations, joins = history_requests(records)
+    integration_shas = {sha for sha, _, _ in integrations}
+    join_shas = {sha for sha, _, _ in joins}
     rows = []
-    for sha, parents, subject, body in zip(fields[::4], fields[1::4], fields[2::4], fields[3::4]):
-        ancestry = parents.split()
-        if re.fullmatch(r"Merge pull request #\d+ from .+/integration", subject) and len(ancestry) == 2:
-            rows.extend(history(repo, ancestry[1], previous, ancestry[0]))
-        elif subject.startswith("Join ") and len(ancestry) == 2:
-            tip = git(repo, "log", "-1", "--no-merges", "--format=%H", f"{ancestry[0]}..{ancestry[1]}") or ancestry[1]
-            title = git(repo, "show", "-s", "--format=%s", tip)
-            detail = git(repo, "show", "-s", "--format=%b", tip)
-            if re.fullmatch(r"Join #\d+", subject):
-                rows.append((sha, subject, f"{title}\n{detail}"))
+    for record in records:
+        sha, _parents, subject, body = record
+        if sha in integration_shas and sha in expanded:
+            rows.extend(history_rows(expanded[sha]))
+        elif sha in join_shas and sha in joined:
+            candidates, fallback = joined[sha]
+            tip = candidates[0] if candidates else fallback
+            if tip is None:
+                rows.append((sha, subject, body))
+            elif re.fullmatch(r"Join #\d+", subject):
+                rows.append((sha, subject, f"{tip[2]}\n{tip[3]}"))
             else:
-                rows.append((sha, title, detail))
+                rows.append((sha, tip[2], tip[3]))
         else:
             rows.append((sha, subject, body))
     return rows
 
+
+def observe_history(repo, rev, previous, exclude=""):
+    """Collect Git observations; history decisions live in pure functions above."""
+    args = [rev]
+    if previous:
+        args.append(f"^{previous}")
+    if exclude:
+        args.append(f"^{exclude}")
+    records = parse_history_log(
+        git(repo, "log", "--first-parent", "-z", "--format=%H%x00%P%x00%s%x00%b", *args)
+    )
+    integration_requests, join_requests = history_requests(records)
+    expanded = {
+        sha: observe_history(repo, branch, previous, exclude_branch)
+        for sha, branch, exclude_branch in integration_requests
+    }
+    joined = {}
+    for sha, left, right in join_requests:
+        candidates = parse_history_log(
+            git(
+                repo, "log", "-1", "--no-merges",
+                "--format=%H%x00%P%x00%s%x00%b", f"{left}..{right}",
+            )
+        )
+        fallback = parse_history_log(
+            git(repo, "show", "-s", "--format=%H%x00%P%x00%s%x00%b", right)
+        )
+        joined[sha] = (candidates, fallback[0] if fallback else None)
+    return records, expanded, joined
+
+
+def history(repo, rev, previous, exclude=""):
+    return history_rows(observe_history(repo, rev, previous, exclude))
 
 def patch_update(previous, version):
     if not re.fullmatch("v" + SEMVER, previous) or not re.fullmatch("v" + SEMVER, version):

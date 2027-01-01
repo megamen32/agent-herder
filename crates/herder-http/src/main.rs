@@ -151,6 +151,11 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
     if herder::adapters::hook_profiles::cli::handle(&raw_args).await? {
         return Ok(());
     }
+    if raw_args.len() == 2 && raw_args[1] == "--skill-review-step" {
+        let input = serde_json::from_reader(std::io::stdin().lock())?;
+        println!("{}", herder::adapters::skill_review::workflow_step(input)?);
+        return Ok(());
+    }
     if let [_, flag, days] = raw_args.as_slice()
         && flag == "--skill-review"
     {

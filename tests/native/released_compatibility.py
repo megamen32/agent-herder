@@ -15,15 +15,34 @@ def run_json(binary, arg):
     return json.loads(subprocess.check_output([binary, arg], timeout=30))
 
 
+def definition_referenced(schema, container, name):
+    """Return whether the remaining schema still points at a removed definition."""
+    escaped = name.replace("~", "~0").replace("/", "~1")
+    pointer = f"#/{container}/{escaped}"
+
+    def contains(value):
+        if isinstance(value, dict):
+            ref = value.get("$ref")
+            if isinstance(ref, str) and (ref == pointer or ref.startswith(pointer + "/")):
+                return True
+            return any(contains(child) for child in value.values())
+        if isinstance(value, list):
+            return any(contains(child) for child in value)
+        return False
+
+    return contains(schema)
+
+
 def removed_fields(before, after, path=""):
-    """Detect removal of methods/properties/definitions and new required fields."""
+    """Detect removed wire members, live definitions, and new required fields."""
     errors = []
     for key in ("methods", "properties", "$defs", "definitions"):
         old, new = before.get(key, {}), after.get(key, {})
         for name, old_child in old.items():
             child_path = f"{path}/{key}/{name}"
             if name not in new:
-                errors.append(f"removed {child_path}")
+                if key not in ("$defs", "definitions") or definition_referenced(after, key, name):
+                    errors.append(f"removed {child_path}")
             else:
                 errors.extend(removed_fields(old_child, new[name], child_path))
     old_required, new_required = before.get("required"), after.get("required")
