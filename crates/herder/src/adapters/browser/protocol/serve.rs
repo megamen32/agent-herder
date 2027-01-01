@@ -84,8 +84,13 @@ impl Dispatcher for Runner {
         }
         // A chat that a tab of this profile already shows is read from that tab at once (no claim of the anchor, no write
         // lock): only a chat nobody shows waits for the call in flight, and is refused after the grace.
-        if method == "getSessionMessages" && let Some(rows) = super::busy_read::passive(config, params).await {
-            return Some(Ok(rows));
+        if method == "getSessionMessages" {
+            // A passive claim must use the same idle accounting as a normal
+            // read, even when it arrived while the dispatcher was occupied.
+            let read = Box::pin(super::busy_read::passive(config, params));
+            if let Some(rows) = read_gap::asked_by(tab_asker(method, params), read).await {
+                return Some(Ok(rows));
+            }
         }
         busy_read(config, method, params)
     }
