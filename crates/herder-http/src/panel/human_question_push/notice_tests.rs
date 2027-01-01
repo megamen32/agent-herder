@@ -28,6 +28,7 @@ const SOURCE: &str = "codex:h:i";
 #[derive(Default)]
 struct Owner {
     delivered: Mutex<Vec<String>>,
+    rejected: Mutex<Vec<String>>,
     reject_next: std::sync::atomic::AtomicBool,
     confirm_delivery: std::sync::atomic::AtomicBool,
     wait_released: std::sync::atomic::AtomicBool,
@@ -50,6 +51,12 @@ impl ApplicationPort for Owner {
                     })))
                 }
                 catalog::Request::Deliver(catalog::Deliver::Receipt { session_ref, request_key, .. }) => {
+                    if self.rejected.lock().unwrap().contains(&request_key) {
+                        return Some(CallToolResult::structured(json!({
+                            "complete":true,"found":true,"session_ref":session_ref,"request_key":request_key,
+                            "state":"rejected","task_result":{"native_submit":"definitely_not_sent","reason":"fixture refusal"},
+                        })));
+                    }
                     let found = self.delivered.lock().unwrap().iter().any(|d| d.contains(&request_key));
                     let state = if self.confirm_delivery.load(std::sync::atomic::Ordering::Relaxed) {
                         "confirmed"
@@ -61,11 +68,17 @@ impl ApplicationPort for Owner {
                         "request_key": request_key, "state": state,
                     })))
                 }
-                catalog::Request::Deliver(request) => {
+                catalog::Request::Deliver(catalog::Deliver::Session { message, request_key, .. }) => {
+                    if request_key.ends_with(":1") {
+                        let mut rejected = self.rejected.lock().unwrap();
+                        assert!(!rejected.contains(&request_key), "a rejected key was submitted again");
+                        rejected.push(request_key);
+                        return Some(CallToolResult::structured_error(json!({"code":"adapter_refused"})));
+                    }
                     if self.reject_next.swap(false, std::sync::atomic::Ordering::Relaxed) {
                         return Some(CallToolResult::structured_error(json!({"code":"delivery_unavailable"})));
                     }
-                    self.delivered.lock().unwrap().push(format!("{request:?}"));
+                    self.delivered.lock().unwrap().push(format!("{request_key}: {message}"));
                     // Codex/OpenCode report this outcome on Admission, before a
                     // keyed receipt becomes confirmed. Model that real response.
                     Some(CallToolResult::structured(json!({"outcome":"confirmed","native_id":"fixture-admission"})))
@@ -248,7 +261,19 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     assert_eq!(end["target"], json!({"hostId":"h","harness":"codex","sessionId":"f"}));
     assert_eq!(end["project"], "agent-herder");
     let end_id = end["id"].as_str().unwrap().to_owned();
-    // A refused delivery leaves the chosen option open on every device.
+    // A durable before-send rejection unlocks the other option on both devices.
+    for _ in 0..2 {
+        let failed: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":1})).await.unwrap().json().await.unwrap();
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["can_choose_again"], true, "{failed}");
+        assert_eq!(failed["reason"], "fixture refusal", "{failed}");
+    }
+    let shown: Value = client.get(format!("{page}/api/owner-notices")).send().await.unwrap().json().await.unwrap();
+    let rejected = shown["finished"].as_array().unwrap().iter().find(|n| n["id"] == end_id).unwrap();
+    assert_eq!(rejected["state"], "open");
+    assert!(rejected["chosen"].is_null(), "{rejected}");
+
+    // An error without durable no-send proof leaves the choice reserved.
     owner.reject_next.store(true, std::sync::atomic::Ordering::Relaxed);
     let response = post("/api/owner-notices/choose", json!({"id":end_id,"index":0})).await.unwrap();
     assert!(!response.status().is_success());

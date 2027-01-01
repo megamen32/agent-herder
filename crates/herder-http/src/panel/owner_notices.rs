@@ -22,6 +22,7 @@ use std::{
     sync::Mutex,
 };
 
+mod continuation;
 pub(crate) mod routes;
 pub(crate) mod views;
 mod waits;

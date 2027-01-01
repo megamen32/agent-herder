@@ -1,11 +1,12 @@
 //! HTTP of the owner notices, inside the owner-only cabinet router:
 //! the page «Вопросы» (both kinds), the settings, «Не моя», a chosen way to
 //! continue a finished session, and the summary from another thread.
+use super::continuation::{choice_action, delivery_action, ChoiceAction, DeliveryAction};
 use super::{super::{error, Error, Panel}, lock, views, Notices};
 use axum::{extract::State, http::StatusCode, routing::{get, post}, Json, Router};
 use herder::application::owner_notices::{
     finished::Extra,
-    model::{Choice, Settings, State as NoticeState},
+    model::{first_line, Settings, State as NoticeState, LINE_CHARS},
     page,
 };
 use serde::Deserialize;
@@ -97,112 +98,56 @@ struct Choose {
     index: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum DeliveryLookup {
-    Missing,
-    Confirmed,
-    Pending,
-}
-
-fn delivery_lookup(receipt: &Value, session_ref: &str, key: &str) -> DeliveryLookup {
-    if receipt["complete"] != true || receipt["session_ref"] != session_ref || receipt["request_key"] != key {
-        return DeliveryLookup::Pending;
-    }
-    if receipt["found"] == false {
-        return DeliveryLookup::Missing;
-    }
-    if receipt["found"] == true && receipt.get("turn_failure").is_none()
-        && receipt["state"] == "confirmed"
-    {
-        return DeliveryLookup::Confirmed;
-    }
-    DeliveryLookup::Pending
-}
-
-/// Reserve the option, then check the durable delivery before submitting the
-/// same key again. An in-flight send leaves the notice open for confirmation.
+/// Reserve the option, read the exact receipt, and apply the resulting action.
 async fn choose(State(state): State<Notified>, Json(body): Json<Choose>) -> Result<Json<Value>, Error> {
     let notices = notices(&state)?;
-    let (choice, session, retry) = {
+    let (choice, session) = {
         let mut store = lock(&notices.store);
         let notice = store.notice(&body.id).ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_notice"))?;
         let session = notice.session.clone();
-        let same = notice.chosen == Some(body.index);
-        if same && notice.state == NoticeState::Answered {
-            return Ok(Json(json!({"ok":true,"status":"answered"})));
-        }
-        if same && notice.state == NoticeState::Open && let Some(choice) = notice.options.get(body.index) {
-            (choice.clone(), session, true)
-        } else if let Some(choice) = store.choose(&body.id, body.index).map_err(|_| unavailable())? {
-            (choice, session, false)
-        } else {
-            return Ok(Json(json!({"ok":false,"status":"already_closed"})));
-        }
+        let choice = match choice_action(notice, body.index) {
+            ChoiceAction::CheckReceipt => notice.options[body.index].clone(),
+            ChoiceAction::Reserve => store.choose(&body.id, body.index).map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?,
+            ChoiceAction::AlreadyAnswered => return Ok(Json(json!({"ok":true,"status":"answered"}))),
+            ChoiceAction::Unavailable => return Ok(Json(json!({"ok":false,"status":"already_closed"}))),
+        };
+        (choice, session)
     };
     let (host, harness, id) = views::session_target(&session).ok_or_else(|| error(StatusCode::CONFLICT, "no_session"))?;
     let (panel, target) = state.panel.target(&harness, Some(host.as_str()), &id).await?;
     let session_ref = target["session_ref"].as_str().ok_or_else(|| error(StatusCode::CONFLICT, "no_session"))?;
     let key = format!("{}:{}", body.id, body.index);
     let read_receipt = || panel.call("deliver_receipt", json!({"session_ref":session_ref,"request_key":key}));
-    let mut receipt = if retry {
-        Some(read_receipt().await?)
-    } else {
-        None
-    };
-    if receipt.as_ref().is_none_or(|r| delivery_lookup(r, session_ref, &key) == DeliveryLookup::Missing) {
-        panel.call("deliver_message", json!({
+    // Check even after a new reservation: this key could have been rejected
+    // and released on a previous tap.
+    let mut receipt = read_receipt().await?;
+    let mut send_error = None;
+    if delivery_action(&receipt, session_ref, &key, true) == DeliveryAction::Submit {
+        send_error = panel.call("deliver_message", json!({
             "session_ref": session_ref,
             "message": choice.text,
             "request_key": key,
             "mode": "queue",
-        })).await?;
-        // A send may report "confirmed" for admission alone. Only the exact
-        // durable receipt can confirm delivery, even on the first attempt.
-        receipt = Some(read_receipt().await?);
+        })).await.err();
+        // Both admission and errors can hide the actual result.
+        receipt = read_receipt().await?;
     }
-    let Some(receipt) = receipt.filter(|r| delivery_lookup(r, session_ref, &key) == DeliveryLookup::Confirmed) else {
-        return Ok(Json(json!({"ok":false,"status":"pending"})));
-    };
-    lock(&notices.store).settle(&body.id, NoticeState::Answered).map_err(|_| unavailable())?;
-    Ok(Json(json!({"ok":true,"status":"answered","receipt":receipt})))
-}
-
-#[cfg(test)]
-mod choice_tests {
-    use super::*;
-
-    #[test]
-    fn only_a_matching_receipt_can_confirm_or_allow_a_retry() {
-        for (found, state, session, key, complete, expected) in [
-            (false, "", "s", "k", true, DeliveryLookup::Missing),
-            (true, "confirmed", "s", "k", true, DeliveryLookup::Confirmed),
-            (true, "admitted", "s", "k", true, DeliveryLookup::Pending),
-            (true, "prepared", "s", "k", true, DeliveryLookup::Pending),
-            (true, "dispatching", "s", "k", true, DeliveryLookup::Pending),
-            (true, "unknown", "s", "k", true, DeliveryLookup::Pending),
-            (true, "rejected", "s", "k", true, DeliveryLookup::Pending),
-            (false, "", "s", "other", true, DeliveryLookup::Pending),
-            (false, "", "other", "k", true, DeliveryLookup::Pending),
-            (false, "", "s", "k", false, DeliveryLookup::Pending),
-        ] {
-            let receipt = json!({"complete":complete,"found":found,"state":state,"session_ref":session,"request_key":key});
-            assert_eq!(delivery_lookup(&receipt, "s", "k"), expected, "{receipt}");
+    match delivery_action(&receipt, session_ref, &key, false) {
+        DeliveryAction::Settle => {
+            lock(&notices.store).settle(&body.id, NoticeState::Answered).map_err(|_| unavailable())?;
+            Ok(Json(json!({"ok":true,"status":"answered","receipt":receipt})))
         }
-        let failed = json!({"complete":true,"found":true,"state":"confirmed",
-            "session_ref":"s","request_key":"k","turn_failure":{"reason":"delivery_failed"}});
-        assert_eq!(delivery_lookup(&failed, "s", "k"), DeliveryLookup::Pending);
-    }
-
-    #[test]
-    fn a_send_response_is_not_a_receipt() {
-        for result in [
-            json!({"outcome":"confirmed","native_id":"admission"}),
-            json!({"outcome":"delivered"}),
-            json!({"outcome":"admitted"}),
-            json!({}),
-        ] {
-            assert_eq!(delivery_lookup(&result, "s", "k"), DeliveryLookup::Pending, "{result}");
+        DeliveryAction::Failed { reason, release_choice } => {
+            let can_choose_again = release_choice && lock(&notices.store)
+                .release_choice(&body.id, body.index).map_err(|_| unavailable())?;
+            Ok(Json(json!({"ok":false,"status":"failed","reason":first_line(reason, LINE_CHARS),
+                "can_choose_again":can_choose_again})))
         }
+        DeliveryAction::Pending | DeliveryAction::Submit => match send_error {
+            Some(err) => Err(err),
+            None => Ok(Json(json!({"ok":false,"status":"pending"}))),
+        },
     }
 }
 

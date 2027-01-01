@@ -36,7 +36,7 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 15_000);
     return () => window.clearInterval(timer);
   }, [refresh]);
-  const post = async (path: string, body: unknown) => request<{ok?: boolean; status?: string}>(path, {method: "POST", body: JSON.stringify(body)});
+  const post = async (path: string, body: unknown) => request<{ok?: boolean; status?: string; reason?: string; can_choose_again?: boolean}>(path, {method: "POST", body: JSON.stringify(body)});
   const whose = async (n: Notice, mine: boolean) => {
     if (!n.target) return;
     try {
@@ -51,7 +51,14 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
     setSaid(s => ({...s, [n.id]: "Отправляю…"}));
     try {
       const r = await post("/api/owner-notices/choose", {id: n.id, index});
-      setSaid(s => ({...s, [n.id]: r.status === "answered" ? "Отправлено в сессию." : r.status === "already_closed" ? "Уже отвечено." : "Доставка пока не подтверждена."}));
+      const reason = r.reason ? \` (\${r.reason})\` : "";
+      const recovery = r.can_choose_again && n.options.length > 1
+        ? "Можно выбрать другой вариант или открыть сессию."
+        : "Автоматического повтора не будет. Откройте сессию, чтобы проверить результат.";
+      const message = r.status === "failed" ? \`Не удалось продолжить сессию\${reason}. \${recovery}\`
+        : r.status === "answered" ? "Отправлено в сессию."
+        : r.status === "already_closed" ? "Уже отвечено." : "Доставка пока не подтверждена.";
+      setSaid(s => ({...s, [n.id]: message}));
     } catch { setSaid(s => ({...s, [n.id]: "Доставка пока не подтверждена."})); }
     await refresh();
     setSending(s => ({...s, [n.id]: false}));

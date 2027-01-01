@@ -107,6 +107,22 @@ impl Store {
         }
         Ok(Some(choice))
     }
+    /// Release only the still-current option after its durable receipt proves
+    /// that no input was sent. The caller must still check its key on a new tap.
+    pub fn release_choice(&mut self, id: &str, index: usize) -> io::Result<bool> {
+        let Some(pos) = self.data.notices.iter().position(|n| {
+            n.id == id && n.kind == Kind::Finished && n.state == State::Open
+                && n.chosen == Some(index)
+        }) else {
+            return Ok(false);
+        };
+        self.data.notices[pos].chosen = None;
+        if let Err(err) = self.save() {
+            self.data.notices[pos].chosen = Some(index);
+            return Err(err);
+        }
+        Ok(true)
+    }
     /// Take a send before it goes out. False: it went out already.
     pub fn claim(&mut self, sent_key: &str) -> io::Result<bool> {
         if !self.data.sent.insert(sent_key.to_owned()) {
@@ -262,7 +278,14 @@ mod tests {
         );
         assert_eq!(store.notice("finished:s:t").unwrap().chosen, Some(0));
         assert_eq!(store.notice("finished:s:t").unwrap().state, State::Open);
+        assert!(!store.release_choice("finished:s:t", 1).unwrap());
+        assert!(store.release_choice("finished:s:t", 0).unwrap());
+        assert!(!store.release_choice("finished:s:t", 0).unwrap());
+        let mut store = Store::open(dir.path().join("n.json")).unwrap();
+        assert_eq!(store.notice("finished:s:t").unwrap().chosen, None);
+        assert!(store.choose("finished:s:t", 0).unwrap().is_some());
         assert!(store.settle("finished:s:t", State::Answered).unwrap());
+        assert!(!store.release_choice("finished:s:t", 0).unwrap());
         assert_eq!(store.notice("finished:s:t").unwrap().state, State::Answered);
     }
 

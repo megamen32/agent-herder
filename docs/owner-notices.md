@@ -57,6 +57,11 @@ the notice; an unavailable authority is logged and does not stop notices.
   The notice closes only when the durable receipt for that session and
   request key confirms delivery. «Проверить доставку» checks the receipt
   before resubmitting and sends the same option only if the key is still unused.
+  A terminal failure shows its reason. A rejection with durable proof that
+  nothing was sent releases the reservation so the owner can select another
+  option; the rejected key is never submitted again. If a turn already took
+  the input and then failed, the reservation is kept: open the session to
+  inspect the result rather than resending from the notice.
 
 ## Channels (`fanout.rs`)
 
@@ -148,7 +153,9 @@ device; an unknown one once with the mark and never after «Не моя»; an
 agent's only after `agent_minutes`; one end notice for the owner's session
 and none for a waiting, agent's, unknown, stopped or old one; an answer closes
 the others; a refused or admitted option stays open until confirmed and is
-delivered only once; a restart repeats nothing; a failing device holds up only itself.
+delivered only once; a proved before-send rejection unlocks the other
+option without repeating the rejected key; a restart repeats nothing; a
+failing device holds up only itself.
 
 ## Left
 
