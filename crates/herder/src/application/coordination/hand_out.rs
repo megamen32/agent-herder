@@ -16,6 +16,9 @@ pub(super) mod routing;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
+mod pr;
+pub(super) use pr::{ASK_PR, pr_ask};
+
 /// Every start has its own id, so a second run cannot take over an item.
 const HANDS: &str = "herder-hands-";
 /// The one writer of the letters about refused sign-ins, so that a letter repeated by the next run is written once.
@@ -55,6 +58,9 @@ pub struct Start {
     pub id: String,
     pub me: String,
     pub prompt: String,
+    /// Version of the instructions in `prompt`, not of notes or other item state.
+    #[serde(rename = "briefRevision")]
+    pub brief_revision: String,
     pub route: Vec<Place>,
     /// The first places of the route in groups, one model and effort each: tried one by one from
     /// the same beginning until one solves the item.
@@ -97,10 +103,11 @@ pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
     }).collect()
 }
 
-/// The steps first, then the usual names that are no step.
-pub(super) fn every_name(steps: &[String], usual: Vec<String>) -> Vec<String> {
-    let rest = usual.into_iter().filter(|name| !steps.contains(name));
-    steps.iter().cloned().chain(rest).collect()
+/// Head members take the item first, then the allowed ladder steps and the other names.
+pub(super) fn every_name(models: &WorkerModels, steps: &[String], usual: Vec<String>) -> Vec<String> {
+    let head = usual.iter().take_while(|name| models.places.get(*name).is_some_and(|place| !place.members.is_empty())).count();
+    let (members, rest) = usual.split_at(head);
+    members.iter().chain(steps).chain(rest.iter().filter(|name| !steps.contains(name))).cloned().collect()
 }
 
 /// The places a folder takes: it may lie in another project as well, whose accounts count too.
@@ -145,11 +152,12 @@ impl Folders {
     }
 }
 
-pub(super) fn reason(enabled: bool, folder: Option<&str>, exists: bool) -> Option<&'static str> {
-    match (enabled, folder, exists) {
-        (false, _, _) => Some("Hand-out is off for this project; enable it in settings."),
-        (_, None, _) => Some("No folder known; pass cwd or set the project folder."),
-        (_, _, false) => Some("Folder not found on this machine; set an existing project folder."),
+pub(super) fn reason(enabled: bool, folder: Option<&str>, exists: bool, routed: bool) -> Option<&'static str> {
+    match (enabled, folder, exists, routed) {
+        (false, _, _, _) => Some("Hand-out is off for this project; enable it in settings."),
+        (_, None, _, _) => Some("No folder known; pass cwd or set the project folder."),
+        (_, _, false, _) => Some("Folder not found on this machine; set an existing project folder."),
+        (_, _, _, false) => Some("No model in this list has a place; set where to run one in settings."),
         _ => None,
     }
 }
@@ -187,11 +195,7 @@ pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size)
 /// The models and efforts an item goes through one after the other, from the ladder; an urgent
 /// item and a planner go straight to the usual lists.
 pub(super) fn steps(models: &WorkerModels, topic: &str, task: &Task) -> Vec<String> {
-    let Some((ladder, size)) = models.ladder.as_ref().zip(task.size).filter(|_| !task.urgent) else { return vec![] };
-    let gpt = |name: &str| models.places.get(name).is_some_and(|place| worker_models::gpt(models, place));
-    ladder::climb(models, ladder, size, |name| {
-        worker_models::takes_kind(models, topic, task.kind.as_deref(), name) && !(task.without_gpt && gpt(name))
-    })
+    ladder::steps_for(models, topic, task, true)
 }
 
 /// The free classifier's answer is deliberately tiny: one configured kind and
@@ -245,7 +249,9 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if planner && planning { return None; }
         let names = names(models, topic, task, if planner { Size::L } else { task.size? });
         let steps = if planner { vec![] } else { steps(models, topic, task) };
-        let mut route = worker_models::project_route(models, topic, &every_name(&steps, names));
+        let listed_steps = if planner { vec![] } else { ladder::steps_for(models, topic, task, false) };
+        let refusal_names = (steps != listed_steps).then(|| every_name(models, &listed_steps, names.clone()));
+        let mut route = worker_models::project_route(models, topic, &every_name(models, &steps, names));
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
@@ -258,7 +264,10 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             places.into_iter().filter(|place| route.contains(place)).collect::<Vec<_>>()
         }).filter(|places| !places.is_empty()).collect();
         planning |= planner;
-        let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
+        // New measurement places are not destinations for a policy-refusal retry.
+        let refusal_route = refusal_names.map(|names| worker_models::project_route(models, topic, &names));
+        let away = refusal_route.as_deref().unwrap_or(&route).iter()
+            .filter(|place| !worker_models::gpt(models, place) && route.contains(place)).cloned().collect();
         let router = if !planner && task.kind.is_none() {
             let prompt = router_prompt(models, task);
             let configured = models.router.as_ref();
@@ -274,6 +283,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
             prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, &lessons::advice(topic, task, fitting)) },
+            brief_revision: brief_revision(&task.goal.text, task.goal.check.as_deref()),
             route,
             steps,
             away,
@@ -291,6 +301,20 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if !by_member { room = room.saturating_sub(1); }
         Some(started)
     }).collect()
+}
+
+/// The text and check are the only parts whose edits invalidate a worker answer.
+pub(crate) fn brief_revision(text: &str, check: Option<&str>) -> String {
+    let brief = serde_json::json!([text, check.unwrap_or_default()]);
+    workflows_core::digest::digest(brief.to_string().as_bytes())
+}
+
+#[test]
+fn the_brief_version_covers_both_instructions() {
+    let original = brief_revision("work", Some("check"));
+    assert_ne!(original, brief_revision("changed work", Some("check")));
+    assert_ne!(original, brief_revision("work", Some("changed check")));
+    assert_eq!(brief_revision("work", None), brief_revision("work", Some("")));
 }
 
 /// Parts of every worker's prompt that a member of the mail is told otherwise.
@@ -472,13 +496,13 @@ mod tests {
 
     #[test]
     fn reasons_explain_what_to_fix() {
-        for (enabled, folder, exists, text) in [
-            (false, None, false, "off"), (true, None, false, "cwd"),
-            (true, Some("/p"), false, "not found"),
+        for (enabled, folder, exists, routed, text) in [
+            (false, None, false, false, "off"), (true, None, false, true, "cwd"),
+            (true, Some("/p"), false, true, "not found"), (true, Some("/p"), true, false, "model"),
         ] {
-            assert!(reason(enabled, folder, exists).unwrap().contains(text));
+            assert!(reason(enabled, folder, exists, routed).unwrap().contains(text));
         }
-        assert_eq!(reason(true, Some("/p"), true), None);
+        assert_eq!(reason(true, Some("/p"), true, true), None);
     }
 
     #[test]
@@ -525,22 +549,29 @@ mod tests {
     }
 
     #[test]
-    fn an_item_climbs_the_ladder_before_the_usual_places_unless_it_is_urgent() {
+    fn ladder_respects_size_lists_and_head_members() {
         let models: WorkerModels = serde_json::from_value(json!({
-            "sizes": {"S": ["Big"]}, "projects": {"p": {"folder": "/srv/p"}},
-            "places": {"Low": {"instance": "i", "model": "low"}, "Max": {"instance": "i", "model": "max"}, "Big": {"instance": "i", "model": "big"}},
-            "ladder": {"measure": true, "models": [["Low", "Max"]]}
+            "sizes": {"S": ["Dot", "DeepSeek low", "DeepSeek max", "Big"], "M": ["Dot", "DeepSeek low", "DeepSeek max", "Big"], "L": ["Dot", "Big"]},
+            "projects": {"p": {"folder": "/srv/p"}, "q": {"folder": "/srv/q", "sizes": {"M": ["Dot", "Big"]}}},
+            "places": {"Dot": {"members": ["test-dot"]}, "DeepSeek low": {"instance": "i", "model": "deepseek-low"}, "DeepSeek max": {"instance": "i", "model": "deepseek-max"}, "Big": {"instance": "i", "model": "big"}},
+            "ladder": {"measure": true, "models": [["DeepSeek low", "DeepSeek max"], ["Dot"]]}
         })).unwrap();
+        let dot = json!({"members": ["test-dot"]});
         let place = |model: &str| json!({"instance": "i", "model": model});
-        for (more, route, steps) in [
-            ("", vec!["low", "max", "big"], vec![vec!["low"], vec!["max"]]),
-            (r#","urgent":true"#, vec!["big"], vec![]),
+        for (topic, size, urgent, allowed) in [
+            ("p", "S", false, true), ("p", "M", false, true), ("p", "L", false, false), ("q", "M", false, false),
+            ("p", "S", true, true),
         ] {
-            let file = item("a", &format!(r#","size":"S"{more}"#));
-            let start = &startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut Slots::default())[0];
-            assert_eq!(json!(start.route), json!(route.into_iter().map(place).collect::<Vec<_>>()), "{more}");
-            let steps: Vec<Vec<_>> = steps.into_iter().map(|step| step.into_iter().map(place).collect()).collect();
-            assert_eq!(json!(start.steps), json!(steps), "{more}");
+            let file = item("a", &format!(r#","size":"{size}","urgent":{urgent}"#));
+            let mut slots = Slots::default();
+            slots.free_members(1);
+            let start = &startable(configured, &fold(&file), topic, &models, 1, 0, "r1", &[], &mut slots)[0];
+            let mut route = vec![dot.clone()];
+            if allowed { route.extend([place("deepseek-low"), place("deepseek-max")]); }
+            route.push(place("big"));
+            assert_eq!(json!(start.route), json!(route), "{topic}/{size}");
+            let steps = if allowed && !urgent { vec![vec![place("deepseek-low")], vec![place("deepseek-max")]] } else { vec![] };
+            assert_eq!(json!(start.steps), json!(steps), "{topic}/{size}");
         }
     }
 

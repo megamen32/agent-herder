@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createWorkflowClient, type WorkflowStep } from "../src/web-ui/workflow-api.js";
+import { createWorkflowClient, executionFromGraph, type WorkflowStep } from "../src/web-ui/workflow-api.js";
 import { workflowChatCommand } from "../src/web-ui/workflow-chat.js";
 import { clipLabel, FLOW, flowNodes, layoutFlow, WorkflowInspection } from "../src/web-ui/workflow-screen.js";
 
@@ -78,4 +78,18 @@ it.each([
   ["please explain /workflow id", undefined],
 ])("handles the local workflow command without consuming other messages: %s", (text, expected) => {
   expect(workflowChatCommand(text)).toEqual(expected);
+});
+
+it("decodes successive workflow graph events without a model response", () => {
+  const snapshot = (status: string, operation: string, children: string[]) => ({ graph: {
+    run_id: "r", workflow: "review", status,
+    nodes: [{ id: "call:0", kind: operation, status: "pending" }],
+    child_sessions: children.map(session_ref => ({ session_ref })),
+  } });
+  const first = executionFromGraph("r", snapshot("waiting", "sleep", []));
+  const next = executionFromGraph("r", snapshot("running", "agent.ask", ["session:child"]));
+  expect(flowNodes(first.steps, first.status).find(node => node.current)?.title).toBe("sleep");
+  expect(flowNodes(next.steps, next.status).find(node => node.current)?.title).toBe("agent.ask");
+  expect(next.childSessions?.map(child => child.reference)).toEqual(["session:child"]);
+  expect(() => executionFromGraph("other", snapshot("waiting", "sleep", []))).toThrow();
 });
