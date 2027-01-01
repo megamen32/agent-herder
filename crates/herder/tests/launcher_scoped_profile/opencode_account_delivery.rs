@@ -49,7 +49,7 @@ fn opencode_letter_admission_uses_the_recorded_provider_without_quota() {
             let status = call_opencode_fixture(&mut owner.0, "session_status", json!({"session_ref":session}));
             assert_eq!(status["model"], format!("{provider}/DeepSeek-Flash"), "{status}");
             assert_eq!(status["interfaceQuota"]["state"], "unknown", "{status}");
-            assert_eq!(status["interfaceQuota"]["backends"][0]["error_class"], "auth", "{status}");
+            assert_eq!(status["interfaceQuota"]["backends"][0]["error_class"], "credential_unavailable", "{status}");
         }
         let letter = "A fixture letter for the coordinator";
         let reply = call_opencode_fixture(&mut owner.0, "deliver_message", json!({
@@ -67,7 +67,7 @@ fn opencode_letter_admission_uses_the_recorded_provider_without_quota() {
             assert!(reason.contains(&format!("OpenCode provider: {provider}")), "{reply}");
             assert!(prompts.is_empty(), "{prompts:?}");
         } else {
-            assert_eq!(reply["effect"], "confirmed", "{reply}");
+            assert_eq!(reply["outcome"], "confirmed", "{reply}");
             assert_eq!(prompts.len(), 1, "{reply}: {prompts:?}");
             assert!(prompts[0].to_string().contains(letter), "{prompts:?}");
         }

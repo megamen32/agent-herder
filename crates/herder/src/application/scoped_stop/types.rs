@@ -56,6 +56,11 @@ pub trait BoundedNativeHandoff {
         SessionPlace::default()
     }
 
+    /// The session model is recorded as an OpenCode provider key and model ID.
+    fn uses_opencode_model_ids(&self) -> bool {
+        false
+    }
+
     /// The mode this adapter prefers when the caller did not name a supported
     /// one. Trusted composition, never an MCP argument.
     fn preferred_delivery_mode(&self) -> Option<crate::domain::adapter::SendMode> {

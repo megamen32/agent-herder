@@ -33,10 +33,14 @@ impl ScopedAuthority {
         &self,
         instance: &crate::domain::address::InstanceRef,
         model: Option<&str>,
+        opencode_model_ids: bool,
         place: impl FnOnce() -> SessionPlace,
     ) -> Option<String> {
         let instance = instance.instance_id.as_str();
         let (models, paths, observed) = self.account_context(instance, place)?;
+        if opencode_model_ids {
+            return allowed::opencode_delivery_refusal(&models, &paths, instance, model, observed.as_deref());
+        }
         allowed::start_refusal(&models, &paths, instance, model.or(observed.as_deref()))
             .map(|refusal| refusal.text())
     }
