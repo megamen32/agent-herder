@@ -57,7 +57,7 @@ type CheckRecovery = "short" | number[] | "leave";
 // A reservation is for this exact head, not the PR number or the batch's branch.
 export function checkRecovery(p: Pull, all: Pull[], batch: Pin[], off: string[], reruns: Counts, time: number): CheckRecovery {
   if (p.mergeable === "CONFLICTING" || off.includes(p.repo) || p.fork || p.branch === "integration" || legacyBatch(p)
-    || Object.hasOwn(reruns, `${keyOf(p)}@${p.head}`)
+    || Object.prototype.hasOwnProperty.call(reruns, `${keyOf(p)}@${p.head}`)
     || batch.some(([number, head]) => number === p.number && head === p.head)
     || all.some(other => other.repo === p.repo && other.number !== p.number && owners.includes(other.author) && !other.fork
       && (legacyBatch(other) && other.batchHeads?.[p.number] === p.head
