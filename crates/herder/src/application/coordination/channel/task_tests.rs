@@ -315,6 +315,17 @@ fn an_author_who_closes_its_own_item_gets_no_letter() {
     assert_eq!(fold(&after(&file, done("chat", &id)).0).posts.len(), letters);
 }
 
+/// `reached` names everyone the change wrote to, as its letters name them.
+#[test]
+fn the_decision_names_everyone_the_change_wrote_to() {
+    let (file, asked) = after(TEAM, filed("chat", "admin is broken", None));
+    assert_eq!(asked.reached, ["dot"], "the member of the area is asked");
+    let id = fold(&file).tasks.values().next().unwrap().id.clone();
+    let (file, closed) = after(&file, done("dot", &id));
+    assert_eq!(closed.reached, ["chat"], "the author gets the letter for a check");
+    assert_eq!(after(&file, done("dot", &id)).1.reached, Vec::<String>::new(), "nothing is written, so nobody is reached");
+}
+
 #[test]
 fn title_is_optional_and_one_line_of_at_most_eighty_characters() {
     for (title, valid) in [
