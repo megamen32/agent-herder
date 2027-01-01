@@ -668,3 +668,7 @@ fn a_reservation_remembers_who_took_it() {
     assert!(site.file().ends_with("authority.rs"), "{}", site.file());
     assert_eq!(site.line(), taken_at);
 }
+
+#[cfg(all(test, unix))]
+#[path = "authority_wal_recovery_test.rs"]
+mod wal_recovery_test;
