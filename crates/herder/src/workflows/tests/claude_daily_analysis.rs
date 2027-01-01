@@ -58,6 +58,9 @@ fn run(planner_fails: bool, gpt_fails: bool, letter_conflict: bool) -> Run {
                     "id": "open-one", "from": "a", "state": "open", "standing": "free",
                     "at": "2027-01-01T05:00:00.000Z", "note": "do it",
                 }]}),
+                ("herder", Some("claude_daily_analysis_normalize")) => serde_json::to_value(
+                    crate::workflows::claude_daily_analysis::normalize_tasks(args)
+                ).unwrap(),
                 ("herder", Some("mailbox_post")) => {
                     if letter_conflict {
                         journal.insert(call.key.clone(), JournalValue::Err {
