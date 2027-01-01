@@ -30,13 +30,21 @@ def awaits_rerun(conclusion, base, built_on, tip):
     return conclusion not in ("failure", "success") and base in (built_on, tip)
 
 
+def orphaned(batch, base, candidates, age):
+    """A published batch with no run at all is dropped once it is old and no longer what would be published."""
+    members = batch["group"] + ([batch["probe"]] if batch["probe"] else [])
+    return age > GRACE_SECONDS and (base != batch["base"] or any(p not in candidates for p in members))
+
+
 def tick(github, mode, candidates, urgent):
     """Apply one observation; a missing run after publication reserves the lane too."""
     base, tip, batch = github.snapshot()
     rest = []
     certified = []
+    run = github.receipt(tip) if batch else None
+    if batch and not run and orphaned(batch, base, candidates, github.age(tip)):
+        batch = None
     if batch:
-        run = github.receipt(tip)
         if not run or run["status"] != "completed":
             return "waiting for the run of " + tip
         # A workflow GitHub refuses to start is broken by what was joined, like any red check.
@@ -171,6 +179,9 @@ class GitHub:
         owner = self.repo.split("/", 1)[0]
         if self.api(f"pulls?state=open&head={owner}:integration&per_page=1"):
             raise CommandError("integration is the head of an open PR; leave it untouched")
+
+    def age(self, sha):
+        return head_age(self, sha)
 
     def snapshot(self):
         self.ensure_integration_unreserved()

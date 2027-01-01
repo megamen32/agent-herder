@@ -22,6 +22,10 @@ class FakeGitHub:
         self.statuses = {}
         self.merges = []
         self.conflicts = set()
+        self.tip_age = 0
+
+    def age(self, _tip):
+        return self.tip_age
 
     def snapshot(self):
         return self.base, self.tip, self.manifest
@@ -181,6 +185,18 @@ class StandingIntegrationTest(unittest.TestCase):
         self.tick(gh, pushed)
         self.assertEqual(gh.published[-1]["group"], pulls(5)[1:3])
         self.assertEqual(gh.published[-1]["rest"], [pulls(5)[3:]])
+
+    def test_a_stale_batch_that_never_got_a_run_is_replaced(self):
+        # A member renamed the workflow, so the dispatcher's run never existed and the member has since moved on.
+        gh = FakeGitHub()
+        self.tick(gh, pulls(3))
+        pushed = [[1, "new-head"], *pulls(3)[1:]]
+        self.tick(gh, pushed)  # Young: GitHub may still be indexing the push.
+        gh.tip_age = 3600
+        self.tick(gh, pulls(3))  # Nothing changed: wait, do not spin.
+        self.assertEqual(len(gh.published), 1)
+        self.tick(gh, pushed)
+        self.assertEqual(gh.published[-1]["group"], pushed)
 
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()
