@@ -13,7 +13,7 @@ try {
   historyPage.setDefaultTimeout(10000);
   let releaseHistory,enteredHistory;
   try {
-    const hostId='history-cache-fixture',harness='chatgpt',id='chatgpt::99999999-2222-4333-8444-555555555555',scope='history-fixture-scope';
+    const hostId='history-cache-fixture',harness='chatgpt',id='chatgpt::99999999-2222-4333-8444-555555555555',inventoryScope='history-fixture-scope',scope='a'.repeat(64);
     const session={id,harness,hostId,title:'History cache fixture',cwd:'/fixture',status:'idle',messageCount:20,meta:{}};
     let newest=20,holdFull=false,fullReads=0,quickReads=0,heldReads=0;
     const writes=[];
@@ -40,9 +40,9 @@ try {
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
       if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
       if(method!=='GET'){writes.push([method,url.pathname]);return route.abort();}
-      if(url.pathname==='/api/fleet/cache-identity')return route.fulfill({json:{scope:'a'.repeat(64),localHostId:hostId}});
-      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:scope}});
-      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:scope}});
+      if(url.pathname==='/api/fleet/cache-identity')return route.fulfill({json:{scope,localHostId:hostId}});
+      if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:inventoryScope}});
+      if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:inventoryScope}});
       if(url.pathname.endsWith('/details')){
         const quick=url.searchParams.get('quick')==='1';
         if(quick)quickReads++;else {fullReads++;if(holdFull){heldReads++;enteredHistory();await held;return route.fulfill({status:503,json:{error:'fixture full history refused'}}).catch(()=>{});}}
@@ -59,6 +59,7 @@ try {
     const warning=historyPage.getByText('История загружена не полностью.',{exact:false});
     await historyPage.goto(origin+'/#/session/'+encodeURIComponent(harness+':'+id)+'?hostId='+encodeURIComponent(hostId));
     await message(1).waitFor();const initial=await cached(20);
+    assert.equal(await historyPage.evaluate(async key=>{const db=await new Promise((resolve,reject)=>{const req=indexedDB.open('agent-herder-session-views',1);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});try{return await new Promise((resolve,reject)=>{const req=db.transaction('views','readonly').objectStore('views').get(key);req.onsuccess=()=>resolve(Boolean(req.result));req.onerror=()=>reject(req.error);});}finally{db.close();}},JSON.stringify([inventoryScope,hostId,harness,id])),false,'inventory scope must not authorize stored history');
     for(const name of ['fixture.txt','fixture.png','only.txt']) { const label=historyPage.getByText('📎 '+name,{exact:true});await label.waitFor();assert.equal(await label.evaluate(node=>!!node.closest('a')),false); }
     const fullBeforeEvent=fullReads;newest=21;await historyPage.evaluate(()=>window.emitHistoryFixture());await message(21).waitFor();
     const tail=await cached(21),eventFullReads=fullReads-fullBeforeEvent;
