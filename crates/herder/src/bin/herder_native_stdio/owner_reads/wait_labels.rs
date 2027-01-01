@@ -97,3 +97,26 @@ fn metadata_targets_recheck_owner_and_instance_even_for_an_already_projected_gra
     assert_eq!(targets(&result,&identity,&f.policy,&f.policy.instance),vec![("owned".into(),own)]);
     assert!(targets(&result,&identity,&f.policy,&other).is_empty());
 }
+
+#[test]
+fn attaching_titles_preserves_declared_projects_counts_and_external_waits() {
+    let source = json!({"scope":"authorized_callback_waits","complete":false,
+        "sessions":[{"session_ref":"child","label":{"project":"declared-child","purpose":"keep"},
+          "callback_wait_graph":{"scope":"authorized_child_instance","complete":false,"edges":[
+          {"target":"child","waiter":"parent","queued":2,"in_flight":1,"waiter_label":{"project":"declared-parent"}}]}}],
+        "external_waits":[{"waiter":"parent","kind":"timer","target_ref":"t","due_unix_ms":123}]});
+    let labels = BTreeMap::from([
+        ("child".into(),json!({"title":"Child title","project":"native-child"})),
+        ("parent".into(),json!({"title":"Parent title","project":"native-parent"}))
+    ]);
+    let result = attach(CallToolResult::structured(source),&labels).structured_content.unwrap();
+    let row = &result["sessions"][0];
+    assert_eq!(row["label"],json!({"project":"declared-child","purpose":"keep","title":"Child title"}));
+    assert_eq!(row["callback_wait_graph"]["edges"][0],
+        json!({"target":"child","waiter":"parent","queued":2,"in_flight":1,
+            "waiter_label":{"project":"declared-parent","title":"Parent title"}}));
+    assert_eq!(result["external_waits"][0],json!({"waiter":"parent","kind":"timer","target_ref":"t",
+        "due_unix_ms":123,"waiter_label":{"project":"native-parent","title":"Parent title"}}));
+    assert_eq!(row["callback_wait_graph"]["complete"],false);
+    assert_eq!(result["complete"],false);
+}

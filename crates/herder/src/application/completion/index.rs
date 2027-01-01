@@ -46,10 +46,35 @@ pub(super) const OVERDUE_ROWS: &str = concat!(
     "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ",
     notifiable!(), "=1 AND ", created_at!(), "<=?1 ORDER BY +setting_key"
 );
-// The ready partial index also contains unsettled deliveries, irrespective of due time.
+macro_rules! parent {
+    () => {
+        "CASE WHEN json_valid(value_json) THEN json_extract(value_json,'$.item.parent') END"
+    };
+}
+macro_rules! scoped_endpoint {
+    ($reference:expr) => {
+        concat!("EXISTS(SELECT 1 FROM session_bindings b
+            JOIN lineage l ON l.session_ref=b.session_ref
+            JOIN humanstop_sessions h ON h.session_ref=b.session_ref
+            WHERE b.session_ref=", $reference,
+            " AND l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3
+              AND h.authority_generation=?4)")
+    };
+}
+// Scope the candidate budget before LIMIT. These binding checks only filter
+// candidates; the caller must still prove both canonical grants independently.
 pub(super) const WAIT_ROWS: &str = concat!(
     "SELECT setting_key,value_json FROM settings WHERE scope='completion-outbox-v1' AND ",
-    unfinished!(), "=1 ORDER BY ", ready_at!(), " LIMIT ?1"
+    unfinished!(), "=1 AND ", scoped_endpoint!(child!()), " AND ", scoped_endpoint!(parent!()),
+    " ORDER BY ", ready_at!(), " LIMIT ?5"
+);
+// Malformed JSON cannot establish even a child scope. Report only incomplete,
+// never the row or reason. Scoped children with a missing/refused parent
+// also prevent a complete snapshot, without exhausting the visible row budget.
+pub(super) const WAIT_INCOMPLETE: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM settings WHERE scope='completion-outbox-v1' AND
+      (NOT json_valid(value_json) OR (", unfinished!(), "=1 AND (",
+    child!(), " IS NULL OR (", scoped_endpoint!(child!()), " AND NOT ", scoped_endpoint!(parent!()), ")))))"
 );
 // For scheduling, the time bound covers every possible deadline. Keep the two
 // arms disjoint while reusing the existing ready and overdue partial indexes.

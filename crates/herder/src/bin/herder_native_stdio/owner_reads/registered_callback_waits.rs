@@ -12,8 +12,14 @@ use herder::application::{
 mod projection;
 use projection::{Registration, Resolved, MAX_REGISTRATIONS};
 
+// A generous independent history budget avoids letting already consumed turns
+// occupy the 256 active slots. If history exceeds it, report incomplete
+// instead of silently claiming no later active registrations.
+const MAX_HISTORY_SCAN: usize = MAX_REGISTRATIONS * 16;
+
 // Same owner/node/instance/generation and exact canonical setting scope
-// as existing callback discovery. Bound before decoding private metadata.
+// as existing callback discovery. Stream the already-scoped history, bounding
+// only candidates whose delivery key has not yet been admitted.
 const REGISTERED_ROWS: &str = r#"
     SELECT b.session_ref,b.native_session_id,s.setting_key,s.value_json,
         EXISTS(SELECT 1 FROM settings readiness
@@ -68,7 +74,7 @@ fn read_for_scope(
                 instance.node.0,
                 instance.instance_id,
                 generation,
-                bound as u32 + 1
+                (MAX_HISTORY_SCAN + 1) as u32
             ],
             |row| {
                 Ok((
@@ -79,16 +85,20 @@ fn read_for_scope(
                     row.get::<_, bool>(4)?,
                 ))
             },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        )?;
     let recurring: bool = db.query_row(
         RECURRING_HINT,
         params![principal, instance.node.0, instance.instance_id, generation],
         |r| r.get(0),
     )?;
-    let mut complete = raw.len() <= bound && !recurring;
+    let mut complete = !recurring;
     let mut rows = Vec::new();
-    for (child, native, key, value, readiness) in raw.into_iter().take(bound) {
+    for (scanned, record) in raw.enumerate() {
+        if scanned == MAX_HISTORY_SCAN {
+            complete = false;
+            break;
+        }
+        let (child, native, key, value, readiness) = record?;
         let Ok(callback) = serde_json::from_str::<CloudCompletion>(&value) else {
             complete = false;
             continue;
@@ -127,6 +137,10 @@ fn read_for_scope(
                 complete = false;
             }
             continue;
+        }
+        if rows.len() == bound {
+            complete = false;
+            break;
         }
         rows.push(Registration {
             child,
@@ -178,7 +192,6 @@ pub(super) fn project(
     let (edges, complete) = projection::project(
         &candidates.rows,
         candidates.complete,
-        &instance.node.0,
         &policy.harness,
         |child| {
             let address = authorize(identity, policy, instance, &SessionRef(child.into())).ok()?;
@@ -288,6 +301,71 @@ mod tests {
             ["active"]
         );
         assert!(!candidates.complete);
+    }
+
+
+    #[test]
+    fn settled_registry_history_does_not_hide_the_new_active_turn() {
+        let db = fixture();
+        for n in 0..MAX_REGISTRATIONS {
+            let turn = format!("a-{n:03}");
+            register(&db, "child", &turn, &turn);
+            let key = outbox_key("child", &turn);
+            let record = json!({"item":{"child":"child","parent":"parent","event_id":turn,
+                "request_key":key,"payload":{}},"attempts":0,"finished":true,"ready_at":1,"receipt":null});
+            db.execute("INSERT INTO settings VALUES('completion-outbox-v1',?1,?2)",
+                params![key, record.to_string()]).unwrap();
+        }
+        register(&db, "child", "z-active", "z-active");
+        let result = inspect(&db);
+        assert!(result.complete);
+        assert_eq!(result.rows.iter().map(|r| r.turn.as_str()).collect::<Vec<_>>(), ["z-active"]);
+    }
+
+    #[test]
+    fn settled_registry_history_has_an_independent_scan_ceiling() {
+        let db = fixture();
+        // Keep all rows settled so the active budget never terminates this scan.
+        for n in 0..MAX_HISTORY_SCAN+1 {
+            if n == MAX_HISTORY_SCAN {
+                let exact = inspect(&db);
+                assert!(exact.rows.is_empty());
+                assert!(exact.complete);
+            }
+            let turn = format!("history-{n:05}");
+            register(&db, "child", &turn, &turn);
+            let key = outbox_key("child", &turn);
+            let record = json!({"item":{"child":"child","parent":"parent","event_id":turn,
+                "request_key":key,"payload":{}},"attempts":0,"finished":true,"ready_at":1,"receipt":null});
+            db.execute("INSERT INTO settings VALUES('completion-outbox-v1',?1,?2)",
+                params![key, record.to_string()]).unwrap();
+        }
+        let result = inspect(&db);
+        assert!(result.rows.is_empty());
+        assert!(!result.complete);
+    }
+
+    #[test]
+    fn registered_cloud_parent_host_is_not_the_owner_physical_node() {
+        let mut f = super::super::tests::Fixture::new();
+        f.policy.harness = "claude".into();
+        let instance = &f.policy.instance;
+        f.create("alice", "child", instance, "session_child");
+        f.create("alice", "parent", instance, "session_parent");
+        let mut writer = Writer::open_file(&f.policy.db).unwrap();
+        let callback = CloudCompletion {
+            sender: serde_json::from_value(json!({"hostId":"claude-web","harness":"claude",
+                "nativeSessionId":"session_parent"})).unwrap(),
+            turn_id:"turn".into(), name:None,
+        };
+        callback.enroll(&mut writer, &SessionRef("child".into()), "now").unwrap();
+        drop(writer);
+        assert_ne!(instance.node.0,"claude-web");
+        let result = super::super::tests::payload(f.invoke(catalog::dispatch("session_list",
+            json!({"scope":"callback_waits"})).unwrap().request,
+            |_, _| panic!("registration projection must not probe native harness")));
+        assert_eq!(result["sessions"][0]["callback_wait_graph"]["edges"],
+            json!([{"target":"child","waiter":"parent","registered":1,"queued":0,"in_flight":0}]));
     }
 
     #[test]
