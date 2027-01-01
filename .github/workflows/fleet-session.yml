@@ -536,6 +536,9 @@ jobs:
   integration-macos:
     needs: [routing, architecture, rust-fast]
     if: inputs.integration && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    permissions:
+      contents: read
+      statuses: read
     uses: ./.github/workflows/macos.yml
 
   integration-v1-package:

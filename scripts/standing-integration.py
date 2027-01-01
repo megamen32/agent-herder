@@ -32,7 +32,8 @@ def tick(github, mode, candidates, urgent):
         run = github.receipt(tip)
         if not run or run["status"] != "completed":
             return "waiting for the run of " + tip
-        conclusion = run["conclusion"]
+        # A workflow GitHub refuses to start is broken by what was joined, like any red check.
+        conclusion = "failure" if run["conclusion"] == "startup_failure" else run["conclusion"]
         if conclusion not in ("failure", "success"):
             return f"{tip}: {conclusion}; rerun the integration workflow, no member blamed"
         group = batch["group"]
