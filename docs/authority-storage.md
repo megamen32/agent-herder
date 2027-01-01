@@ -22,6 +22,51 @@ clients, take an online backup, run `PRAGMA wal_checkpoint(TRUNCATE)` and verify
 the busy result is zero. Then run `PRAGMA journal_mode=DELETE` and verify `delete`
 on a fresh connection before starting the older binary. Never delete sidecars by hand.
 
+## Authority WAL unlink and replacement
+
+The live owner holds `state.db.writer-lock` for its lifetime. Other Herder
+processes can read the authority but opening a writer reports which database is
+already owned. Do not remove the lockfile. The owner also keeps a SQLite WAL
+connection open without a read transaction: older clients do not honor the
+Herder lock, but still cannot take the exclusive SQLite lock required to
+checkpoint and unlink the WAL on last close.
+
+`state.db-wal.anchor` is a hard link to the current WAL, not a backup. Keep both
+names as well as `state.db` and `state.db-shm` out of file-copy, restore and
+cleanup operations while the owner is running. If only the WAL name disappears,
+Herder puts back the original inode, not a copy under the old SHM, and retires
+the old descriptors as their leases finish. Herder publishes a standalone
+`authority-rescue-*.db` and logs its path. If an inode was replaced, Herder keeps
+the conflicting files, saves what it can still read, and does not adopt the
+replacement or rewrite the authority's binding.
+
+If startup says that the anchor and WAL differ, or the log requests offline
+recovery, preserve the original database, all sidecars and the rescue file.
+Stop writers before reconciling copies. Verify the authority's gate, generation
+and database-inode binding before resuming; a rescue file is a data source, not
+a drop-in authority. On rollback to an older binary, preserve the anchor as
+evidence before doing any offline journal-mode conversion, and do not leave a
+stale anchor alongside a different WAL on the next upgrade.
+
+### 31 December 2026, server-100
+
+The rescued base file has mtime `08:42:00.839998010 +0300`; the separately
+rescued WAL has 95,126,712 bytes. The first checkpoint I/O error was reported
+at about 08:48 MSK; the observed startup of `4f6c3653` at 08:59:59 cannot
+explain the first error. The surviving syslog and sudo journal do not identify
+an unlink of this path in the first window. The oldest local audit rotation
+available on 1 January starts on 1 January, after the incident.
+
+`cad7d1f3e:crates/herder/src/store/authority_wal.rs` opened a new connection
+by pathname for every checkpoint, while the pooled connection kept the old
+handle. This explains why a pathname change could yield repeated I/O errors;
+it does not identify who changed the directory entry. An isolated SQLite
+reproduction with two processes showed that ordinary close of the second
+connection leaves the WAL in place when the original database remains open.
+Unlinking it, then acknowledging another commit and killing the writer, lost
+both rows on restart; relinking the original inode preserved both rows. The
+process or command that removed the production WAL remains unproven.
+
 ## PostgreSQL cutover
 
 Move when multiple hosts must write, or queue timeouts persist after long writer
