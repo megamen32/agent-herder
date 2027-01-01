@@ -17,13 +17,17 @@ use herder::application::{
 const INTERVAL: Duration = Duration::from_secs(300);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn valid_row(row: &Value, node: &str, instance: &str) -> bool {
+fn scoped_row(row: &Value, node: &str, instance: &str) -> bool {
     row["source"] == "registered_and_native"
         && row["address"]["instance"]["node"] == node
         && row["address"]["instance"]["instance_id"] == instance
         && row["address"]["native_session_id"] == row["id"]
         && row["id"].as_str().is_some_and(|id| !id.is_empty())
         && row["session_ref"].as_str().is_some_and(|id| !id.is_empty())
+}
+
+fn valid_row(row: &Value, node: &str, instance: &str) -> bool {
+    scoped_row(row, node, instance)
         && row["archived"] == false
         && row["human_stop"]["held"] == false
         && row["native"]["archived"] != true
@@ -57,8 +61,55 @@ fn declared(row: &Value, node: &str) -> Option<String> {
     Some(project.to_owned())
 }
 
-/// Incomplete pages cannot establish that the currently seen candidate is
-/// the only one. A failed instance is skipped independently by the collector.
+#[derive(Default)]
+struct SourceObservation {
+    rows: Vec<SessionRow>,
+    complete: bool,
+}
+
+fn coverage<'a>(sources: impl IntoIterator<Item = &'a SourceObservation>) -> bool {
+    sources.into_iter().all(|source| source.complete)
+}
+
+/// A source that cannot be read is not an empty project. A known Dot cannot
+/// be a competing source; malformed owner/instance identity or archive/stop
+/// evidence cannot prove that a page is complete.
+fn page_observation(
+    page: &Value,
+    node: &str,
+    instance: &str,
+    dot: bool,
+    local_home: impl Fn(&str) -> Option<String>,
+) -> SourceObservation {
+    if dot {
+        return SourceObservation {
+            rows: vec![],
+            complete: true,
+        };
+    }
+    let complete = page["main_session_recent"] == true
+        && page["scope"] == "authorized_registered_sessions"
+        && page["complete"] == true
+        && page["main_session_recent_coverage"] == true
+        && page["next_cursor"].is_null()
+        && page["archive_warning"].is_null()
+        && page["sessions"].as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                scoped_row(row, node, instance)
+                    && (row["archived"].is_boolean() || row["native"]["archived"] == true)
+                    && row["human_stop"]["held"].is_boolean()
+            })
+        });
+    // Preserve the existing policy: no candidate from a partial page. The
+    // extra coverage bit prevents other pages from treating it as empty.
+    let rows = if complete {
+        page_rows(page, node, instance, false, local_home)
+    } else {
+        vec![]
+    };
+    SourceObservation { rows, complete }
+}
+
 fn page_rows(
     page: &Value,
     node: &str,
@@ -192,10 +243,19 @@ async fn list(
     owner: Owner,
     local_node: String,
     labels: StartedByLabels,
-) -> (Owner, Vec<SessionRow>) {
+) -> (Owner, SourceObservation) {
+    if matches!(owner.harness.as_str(), "chatgpt-dot" | "dot") {
+        return (
+            owner,
+            SourceObservation {
+                rows: vec![],
+                complete: true,
+            },
+        );
+    }
     let args = json!({"instance_ref":owner.instance.instance_id,"node_ref":owner.instance.node.0,"archived":false});
     let Ok(mut request) = catalog::dispatch("session_list", args) else {
-        return (owner, vec![]);
+        return (owner, SourceObservation::default());
     };
     if let catalog::Request::Sessions(catalog::Sessions::List {
         main_session_recent,
@@ -204,20 +264,20 @@ async fn list(
     {
         *main_session_recent = true;
     } else {
-        return (owner, vec![]);
+        return (owner, SourceObservation::default());
     }
     let Some(result) = tokio::time::timeout(READ_TIMEOUT, owner.server.panel_call(request))
         .await
         .ok()
         .flatten()
     else {
-        return (owner, vec![]);
+        return (owner, SourceObservation::default());
     };
     let Some(mut page) = result
         .structured_content
         .filter(|_| result.is_error != Some(true))
     else {
-        return (owner, vec![]);
+        return (owner, SourceObservation::default());
     };
     if let Some(rows) = page["sessions"].as_array_mut() {
         for row in rows.iter_mut() {
@@ -234,7 +294,7 @@ async fn list(
         *rows = projected;
     }
     let dot = matches!(owner.harness.as_str(), "chatgpt-dot" | "dot");
-    let rows = page_rows(
+    let rows = page_observation(
         &page,
         &owner.instance.node.0,
         &owner.instance.instance_id,
@@ -286,11 +346,21 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
     .buffer_unordered(4)
     .collect()
     .await;
+    // Every selected source is bound to the same primary principal. If a
+    // source's project coverage is unknown, withhold automatic choices for
+    // that principal, not unrelated owners that never entered this round.
+    let complete = coverage(sources.iter().map(|(_, observation)| observation))
+        && sources
+            .iter()
+            .map(|(owner, _)| &owner.instance)
+            .collect::<HashSet<_>>()
+            .len()
+            == sources.len();
     let topics = topics(store);
     let mut rows: Vec<(usize, SessionRow)> = sources
         .iter()
         .enumerate()
-        .flat_map(|(i, (_, rows))| rows.iter().cloned().map(move |row| (i, row)))
+        .flat_map(|(i, (_, source))| source.rows.iter().cloned().map(move |row| (i, row)))
         .collect();
     rows.retain(|(_, row)| {
         row.last_activity <= ctx.now_ms
@@ -302,6 +372,7 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
     for (i, row) in &rows {
         bindings.entry(row.session.clone()).or_default().insert(*i);
     }
+    let complete = complete && bindings.values().all(|instances| instances.len() == 1);
     rows.retain(|(_, row)| bindings[&row.session].len() == 1);
 
     for (topic, channel) in &topics {
@@ -331,7 +402,8 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
             .and_then(|id| channel.members.get(id))
             .and_then(|member| member.session.as_deref());
         let distinct: HashSet<_> = group.iter().map(|(_, row)| row.session.as_str()).collect();
-        let compare = distinct.len() > 1
+        let compare = !complete
+            || distinct.len() > 1
             || channel
                 .addresses
                 .get(COORDINATOR)
@@ -365,7 +437,17 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
         // Recheck the exact grant under the current set of owner servers, not a
         // primary fallback or a native route that could register new sessions.
         let current = owners.all();
-        let primary = owners.primary.now();
+        let current_primary = owners.primary.now();
+        let observed_sources: HashSet<_> = sources
+            .iter()
+            .map(|(owner, _)| owner.instance.clone())
+            .collect();
+        let current_sources: HashSet<_> = current
+            .iter()
+            .filter(|owner| owner.server.same_principal_as(&current_primary))
+            .map(|owner| owner.instance.clone())
+            .collect();
+        let before_grants = group.len();
         group.retain(|(i, row)| {
             let original = &sources[*i].0;
             let Some(index) = unique(
@@ -376,10 +458,14 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
                 return false;
             };
             let known = &current[index];
-            original.server.same_principal_as(&primary)
-                && known.server.same_principal_as(&primary)
+            original.server.same_principal_as(&current_primary)
+                && known.server.same_principal_as(&current_primary)
                 && known.instance == original.instance
         });
+        let project_complete = complete
+            && observed_sources == current_sources
+            && primary.same_principal_as(&current_primary)
+            && before_grants == group.len();
         let eligible: Vec<_> = group.into_iter().map(|(_, row)| row).collect();
         let candidates = main_session::candidates(&eligible, &topics, ctx.now_ms);
         let Ok(write) = Context::now("main-session".into()) else {
@@ -390,13 +476,14 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
         if !main_session::Settings::load().enabled(topic) {
             continue;
         }
-        if let Ok(decision) = main_session::apply(
+        if let Ok(decision) = main_session::apply_with_coverage(
             store,
             topic,
             &candidates,
             write.now_ms,
             &write.at,
             &write.new_id,
+            project_complete,
         ) {
             if let Some(intent) = notice(topic, &decision) {
                 // Source-only intent: do not deliver, enqueue a wake, or start a

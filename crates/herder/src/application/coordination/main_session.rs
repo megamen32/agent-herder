@@ -146,6 +146,17 @@ fn member(channel: &Channel, session: &str) -> Option<String> {
 /// Pure; the caller supplies candidates for one topic. Re-evaluated with the
 /// freshly folded channel while applying, including a competing holder.
 pub fn decide(channel: &Channel, candidates: &[Candidate], now: i64) -> Decision {
+    decide_with_coverage(channel, candidates, now, true)
+}
+
+/// Unknown competing sources are not evidence of a single candidate.
+/// An actual owner command and activity of a live holder still work.
+pub fn decide_with_coverage(
+    channel: &Channel,
+    candidates: &[Candidate],
+    now: i64,
+    complete: bool,
+) -> Decision {
     let role = channel.addresses.get(COORDINATOR);
     let known_at = role.map_or(0, |role| role.at_ms);
     let options: Vec<_> = candidates
@@ -182,6 +193,9 @@ pub fn decide(channel: &Channel, candidates: &[Candidate], now: i64) -> Decision
             }
             return Decision::Keep;
         }
+    }
+    if !complete || options.len() != candidates.len() {
+        return Decision::Keep;
     }
     let eligible: Vec<_> = options
         .iter()
@@ -229,8 +243,9 @@ fn transaction(
     now: i64,
     at: &str,
     new_id: &str,
+    complete: bool,
 ) -> Outcome<Decision> {
-    let decision = decide(channel, rows, now);
+    let decision = decide_with_coverage(channel, rows, now, complete);
     let noop = || Outcome {
         line: None,
         result: Decision::Keep,
@@ -313,6 +328,18 @@ pub fn apply(
     at: &str,
     new_id: &str,
 ) -> io::Result<Decision> {
+    apply_with_coverage(store, topic, candidates, now, at, new_id, true)
+}
+
+pub fn apply_with_coverage(
+    store: &ChannelStore,
+    topic: &str,
+    candidates: &[Candidate],
+    now: i64,
+    at: &str,
+    new_id: &str,
+    complete: bool,
+) -> io::Result<Decision> {
     let Some(path) = store.topic_path(topic) else {
         return Ok(Decision::Keep);
     };
@@ -326,7 +353,7 @@ pub fn apply(
         .cloned()
         .collect();
     store.transact(&path, |channel| {
-        transaction(channel, topic, &rows, now, at, new_id)
+        transaction(channel, topic, &rows, now, at, new_id, complete)
     })
 }
 
