@@ -521,6 +521,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     without_gpt: None,
                     pull_wait: None,
                     delivery_review: None,
+                    review_words: None,
                     goal: line,
                 };
                 let clock = Clock {

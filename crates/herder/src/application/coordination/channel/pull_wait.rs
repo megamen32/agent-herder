@@ -169,7 +169,7 @@ fn dependency(until: &str) -> Option<PullWait> {
         let tail = words.strip_prefix("the release with pr #")?;
         let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
         if digits.parse::<u64>().ok()? == 0 { return None; }
-        let suffix = tail.strip_prefix(digits.as_str()).trim();
+        let suffix = tail.strip_prefix(digits.as_str())?.trim();
         if suffix != "is live on server-100" { return None; }
         (format!("{HERDER_REPO}{digits}"), suffix)
     };
