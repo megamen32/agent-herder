@@ -3,12 +3,12 @@
 // the page switches it with /api/workflow-automations. A run from the page or by hand asks nothing, it only refreshes the page.
 export const on = { cron: "0 7 * * 0", enabled: false };
 
-const topic = "agent-herder", me = "skill-review", target = "mcp:shell:server-100:agent-herder";
+const topic = "agent-herder", me = "skill-review", owner = "opencode-noticeplace-local", target = "mcp:shell:server-100:agent-herder";
 const day = 86400000, days = 35, every = 10 * 60000, waitFor = 7 * day, quietFor = 30 * day;
 export const options = ["Сделать всё предложенное", "Посмотрю сам на странице «Скиллы»", "Не сейчас"];
 
 export type Proposal = { id: string; skills: string[]; do: "off" | "project"; project: string | null; chats: number; lastUsedMs: number; reason: string };
-export type Pending = { id: string; proposals: Proposal[]; until: number };
+export type Pending = { id: string; proposals: Proposal[]; until: number; instances: string[]; outcomes: Outcome[] };
 export type Outcome = { skills: string[]; do: Proposal["do"]; project: string | null; done: string[]; same: string[]; failed: [string, string][] };
 
 // The sandbox has no Date: the Moscow calendar day of an epoch ms (civil-from-days).
@@ -49,7 +49,10 @@ export function projectsOf(answer: any) {
 }
 
 // Pure: the instances whose chats the counting reads.
-export const countedInstances = (instances: any[]) => instances.filter((one: any) => ["opencode", "codex"].includes(one.harness));
+export function countedInstances(instances: any[]) {
+  const node = instances.find(one => one.instance_ref === owner)?.node_ref;
+  return node ? instances.filter(one => one.node_ref === node && ["opencode", "codex"].includes(one.harness)) : [];
+}
 
 // Pure: the kept skills nobody asks about again yet.
 export const live = (kept: Record<string, number> | null, time: number) => Object.fromEntries(Object.entries(kept ?? {}).filter(([, until]) => until > time));
@@ -71,39 +74,37 @@ export function questionText(proposals: Proposal[]) {
   const all = proposals.reduce((n, one) => n + one.skills.length, 0);
   return `За ${days} дней нашлось ${counted(all, "лишний скилл", "лишних скилла", "лишних скиллов")}: ${parts.join(", ")} — сделать всё предложенное?`;
 }
-export const itemText = (proposals: Proposal[], date: string) =>
-  `Skill review of ${date} (workflow ${me}, ${days}-day window): ${proposals.length} proposals to switch skills off or to keep them in one project only. `
-  + `The workflow asked the owner in the question of this item and applies the answer itself: switch nothing and do not settle the question. `
-  + `The proposals are in the state "last" of the workflow ${me}.`;
+export const itemText = (proposals: Proposal[]) =>
+  `Предложений: ${proposals.length}. Они на странице «Скиллы». Без ответа владельца ничего не переключаю.`;
 
-// Pure: the owner's answer to the item's question, from the answer itself or from the note it became.
+// Trust the structured answer to this question, not an ordinary note.
 export function answerOf(item: any) {
   const said = item?.answered?.answer;
-  if (typeof said === "string" && said.trim()) return said.trim();
-  const note = typeof item?.note === "string" ? item.note : "";
-  return /^The owner's answer: (.*) \(asked: [\s\S]*\)$/.exec(note)?.[1].trim();
+  return item?.state !== "done" && typeof said === "string" ? said.trim() : "";
 }
-// Pure: the item still waits for the owner.
-export const waiting = (item: any) => !answerOf(item) && !!item?.question;
+export const waiting = (item: any) => !answerOf(item) && item?.state !== "done" && !!item?.question;
 
 // Pure: what one row of a switch receipt says. "none": that harness has no such skill.
 export function receipt(row: any): "done" | "same" | "failed" | "none" {
   const code = row?.code ?? row?.error;
   if (code === "not_present") return "none";
   if (code || row?.effect === "pending" || row?.effect === "unknown" || row?.outcome === "not_confirmed") return "failed";
-  return row?.changed === false ? "same" : "done";
+  return row?.changed === true ? "done" : row?.changed === false ? "same" : "failed";
 }
 
-// Pure: what the switch did with one proposal, by skill name.
+// Pure: every targeted instance must account for every skill, even if it is absent there.
 export function applied(proposal: Proposal, answer: any): Outcome {
-  const instances: any[] = answer?.instances ?? [], rows = instances.flatMap(one => one.results ?? []);
+  const instances: any[] = answer?.instances ?? [];
   const outcome: Outcome = { skills: proposal.skills, do: proposal.do, project: proposal.project, done: [], same: [], failed: [] };
   for (const name of proposal.skills) {
-    const mine = rows.filter((row: any) => row.name === name), said = mine.map(receipt), bad = mine.find((row: any) => receipt(row) === "failed");
-    if (bad) outcome.failed.push([name, String(bad.code ?? bad.error)]);
-    else if (said.includes("done")) outcome.done.push(name);
-    else if (said.length) outcome.same.push(name); // already so, or no harness has it any more
-    else outcome.failed.push([name, String(instances.find(one => one.error || one.code)?.error ?? instances.find(one => one.code)?.code ?? "no receipt")]);
+    const rows = instances.map(one => ({ instance: one.instance_ref, row: one.results?.find((row: any) => row.name === name), code: one.code }));
+    const bad = rows.filter(one => receipt(one.row) === "failed");
+    if (bad.length || !rows.length) {
+      outcome.failed.push([name, bad.map(one => one.instance ?? one.row?.code ?? one.code ?? "нет подтверждения").join(", ") || "нет подтверждения"]);
+    }
+    const changed = rows.some(one => receipt(one.row) === "done");
+    if (changed) outcome.done.push(name);
+    else if (rows.length && !bad.length) outcome.same.push(name);
   }
   return outcome;
 }
@@ -138,7 +139,7 @@ exec "$herder" --skill-review "$1"
 `;
 
 async function count(request: unknown) {
-  const r = await exec({ argv: ["bash", "-c", tool, me, String(days), ""], stdin: JSON.stringify(request), timeoutMs: 10 * 60000 });
+  const r = await exec({ argv: ["bash", "-c", tool, me, String(days), ""], stdin: JSON.stringify(request), timeoutMs: 10 * 60000, onCut: "repeat" });
   if (r.exitCode !== 0 || r.timedOut || r.truncated) throw Error(`${r.truncated ? "answer too long" : `exit ${r.exitCode}`}: ${r.stderr.trim().split("\n").pop()}`);
   return JSON.parse(r.stdout);
 }
@@ -149,71 +150,109 @@ async function read(name: string, args: unknown, failed: string[], label = "") {
   catch (error) { failed.push(`${name}${label ? ` ${label}` : ""}: ${reason(error)}`); return null; }
 }
 
-// The item as the list has it: null when it is not there, undefined when the read failed.
+// A failed read is not proof that the question is absent.
 async function item(id: string) {
   try {
-    const found = parsed(await herder("goal_list", { topic, id }, { select: { item: { note: true, question: true, answered: { answer: true } } } }));
-    return found?.item ?? null;
-  } catch (error) { return /task_not_found/.test(reason(error)) ? null : undefined; }
+    const found = parsed(await herder("goal_list", { topic, id }, { select: { item: { id: true, state: true, question: true, answered: { answer: true } } } }));
+    if (found?.item?.id !== id) throw Error("Нет записи о вопросе");
+    return found.item;
+  } catch (error) {
+    if (/was refused: task_not_found$/.test(reason(error))) return null;
+    throw error;
+  }
 }
 
-const close = (id: string, note: string) => herder("goal_set", { me, topic, id, state: "done", needsOwner: false, note });
+async function askOwner(asked: Pending) {
+  try {
+    const result = await herder("goal_set", { me, topic, id: asked.id, state: "open", gain: "owner",
+      title: title(asked.proposals), text: itemText(asked.proposals), question: { text: questionText(asked.proposals), options } }, { onCut: "throw" });
+    if (result?.task?.question) return;
+  } catch (_) { /* A cut may have committed the question: read back before retrying. */ }
+  if (!await item(asked.id)) throw Error("Вопрос не появился в списке");
+}
 
-// The switch of the owner cabinet: every instance is asked for the names it has, as the page does. Safe to repeat.
-async function switchOne(proposal: Proposal, instances: any[]) {
+async function close(id: string, note: string) {
+  try {
+    const result = await herder("goal_set", { me, topic, id, state: "done", needsOwner: false, note }, { onCut: "throw" });
+    if (result?.task?.state === "done") return;
+  } catch (_) { /* A cut may have closed the question. */ }
+  if ((await item(id))?.state !== "done") throw Error("Вопрос не закрыт");
+}
+
+async function switchOne(proposal: Proposal, instances: string[]) {
   const answers: any[] = [];
-  for (const one of instances) {
-    answers.push(parsed(await mcp(target, "extension_set", {
-      instance_ref: one.instance_ref, change: proposal.do === "off" ? "disable" : "project_only", kind: "skill", names: proposal.skills,
-      ...(proposal.project ? { project: proposal.project } : {}),
-    }, { onCut: "repeat" })));
+  for (const instance_ref of instances) {
+    let reply;
+    try {
+      reply = parsed(await mcp(target, "extension_set", {
+        instance_ref, change: proposal.do === "off" ? "disable" : "project_only", kind: "skill", names: proposal.skills,
+        ...(proposal.project ? { project: proposal.project } : {}),
+      }, { onCut: "repeat" }));
+    } catch (_) { /* An unconfirmed change is reported by name, never counted as success. */ }
+    answers.push(reply?.instance_ref === instance_ref && Array.isArray(reply.results) ? reply : { instance_ref });
   }
   return applied(proposal, { instances: answers });
 }
 
-// The item asked earlier: wait for the owner's answer, then do what it says. A lost run goes on from here.
-async function settle(asked: Pending, instances: any[]) {
-  let found: any;
-  for (;;) {
+async function settle(asked: Pending, found: any) {
+  if (!found && Number(await now()) < asked.until) {
+    await askOwner(asked);
     found = await item(asked.id);
-    if (found === null || !waiting(found) || Number(await now()) >= asked.until) break;
-    await sleep(every);
+    if (!found) throw Error("Вопрос не появился в списке");
   }
-  const answer = found ? answerOf(found) : undefined;
-  if (found === null) {
-    // The run stopped before the question reached the list: the owner has not seen it, so it is asked again.
+  while (waiting(found)) {
+    const remaining = asked.until - Number(await now());
+    if (remaining <= 0) break;
+    await sleep(Math.min(every, remaining));
+    try { found = await item(asked.id); } catch (error) {
+      if (Number(await now()) >= asked.until) throw error;
+    }
+  }
+  if (found && found.state !== "done") {
+    const answer = answerOf(found);
     const seen: string[] = await state.get("seen") ?? [];
-    await state.set("seen", seen.filter(id => !asked.proposals.some(one => one.id === id)));
-  } else if (answer === options[0]) {
-    // Without the instances nothing is switched and the item stays for the next run.
-    if (!instances.length) throw Error("no instance answered, nothing is switched");
-    const outcomes: Outcome[] = [];
-    for (const proposal of asked.proposals) outcomes.push(await switchOne(proposal, instances));
-    await close(asked.id, summary(outcomes));
-  } else if (answer === options[2]) {
-    const time = Number(await now()), kept: Record<string, number> = live(await state.get("kept"), time);
-    for (const proposal of asked.proposals) for (const name of proposal.skills) kept[name] = Math.max(kept[name] ?? 0, time + quietFor);
-    await state.set("kept", kept);
-    const seen: string[] = await state.get("seen") ?? [];
-    await state.set("seen", seen.filter(id => !asked.proposals.some(one => one.id === id)));
-    await close(asked.id, `Отложено на ${quietFor / day} дней, ничего не переключено.`);
-  } else if (answer) {
-    await close(asked.id, answer === options[1] ? "Владелец посмотрит сам на странице «Скиллы», ничего не переключено." : "Ответ не среди вариантов, ничего не переключено.");
-  } else if (found && waiting(found)) {
-    await close(asked.id, `Ответа не было ${waitFor / day} дней, ничего не переключено. Предложения остались на странице «Скиллы».`);
+    let note;
+    if (answer === options[0]) {
+      for (let i = asked.outcomes.length; i < asked.proposals.length; i++) {
+        asked.outcomes.push(await switchOne(asked.proposals[i], asked.instances));
+        await state.set("pending", asked);
+      }
+      await state.set("seen", [...new Set([...seen, ...asked.proposals.filter((_, i) => !asked.outcomes[i].failed.length).map(one => one.id)])]);
+      note = summary(asked.outcomes);
+    } else if (answer === options[2]) {
+      const time = Number(await now()), quiet = live(await state.get("quiet"), time);
+      for (const proposal of asked.proposals) quiet[proposal.id] = time + quietFor;
+      await state.set("quiet", quiet);
+      note = "Отложено на 30 дней, ничего не переключено.";
+    } else {
+      await state.set("seen", [...new Set([...seen, ...asked.proposals.map(one => one.id)])]);
+      note = answer === options[1] ? "Владелец посмотрит сам на странице «Скиллы», ничего не переключено."
+        : answer ? "Ответ не среди вариантов, ничего не переключено."
+        : "Ответа не было 7 дней, ничего не переключено. Предложения остались на странице «Скиллы».";
+    }
+    await close(asked.id, note);
   }
   await state.set("pending", null);
 }
 
 export default async function main(args: { source?: string } = {}) {
-  const failed: string[] = [], all: any[] = (await read("discover_instances", {}, failed))?.instances ?? [];
-  const asked: Pending | null = await state.get("pending");
-  if (asked) await settle(asked, all);
-  const time = Number(await now());
-  // The counting reads the chats of OpenCode and Codex, so it judges the skills of those instances.
-  const instances: any[] = countedInstances(all);
-  const skills: any[] = [];
-  for (const one of instances) skills.push(...skillsOf(await read("extension_list", { instance_ref: one.instance_ref, kind: "skill" }, failed, one.instance_ref)));
+  const scheduled = args?.source === "cron";
+  if (scheduled) {
+    const asked: Pending | null = await state.get("pending");
+    if (asked) await settle(asked, await item(asked.id));
+  }
+  const time = Number(await now()), failed: string[] = [];
+  const all = await read("discover_instances", {}, failed);
+  const local = countedInstances(all?.instances ?? []);
+  if (all && !local.length) failed.push("discover_instances: нет местных экземпляров");
+  const skills: any[] = [], instances: string[] = [];
+  for (const one of local) {
+    const listing = await read("extension_list", { instance_ref: one.instance_ref, kind: "skill" }, failed, one.instance_ref);
+    if (listing) {
+      instances.push(one.instance_ref);
+      skills.push(...skillsOf(listing));
+    }
+  }
   const projects = await read("discover_projects", {}, failed);
   let review: any = null;
   if (projects && instances.length) {
@@ -224,18 +263,15 @@ export default async function main(args: { source?: string } = {}) {
   const proposals: Proposal[] = review?.proposals ?? [];
   const last = { at: time, window: review?.window ?? null, proposals, failed };
   await state.set("last", last);
-  const seen: string[] = await state.get("seen") ?? [], fresh = unseen(proposals, seen);
-  const result = { ...last, asked: 0 };
-  // Without the projects or the counting the verdicts would be wrong; a source that is only missing narrows them, and is named in `last`.
-  if (args?.source !== "cron" || !projects || !review || !fresh.length) { await report(result); return result; }
-  const date = moscowDay(time), pending: Pending = { id: `${me}-${date}`, proposals: fresh, until: time + waitFor };
-  // Noted first, asked last: a run that stops in between asks again, one that asked is never asked twice.
-  await state.set("pending", pending);
-  await state.set("seen", [...seen, ...fresh.map(one => one.id)]);
-  await herder("goal_set", { me, topic, id: pending.id, state: "open", gain: "owner", title: title(fresh), text: itemText(fresh, date),
-    question: { text: questionText(fresh), options } });
-  await settle(pending, all);
-  const done = { ...last, asked: fresh.length };
-  await report(done);
-  return done;
+  if (!scheduled || !proposals.length) return { ...last, asked: 0 };
+  const seen: string[] = await state.get("seen") ?? [];
+  const fresh = unseen(proposals, [...seen, ...Object.keys(live(await state.get("quiet"), time))]);
+  if (!fresh.length) return { ...last, asked: 0 };
+  const id = `${me}-${moscowDay(time)}`;
+  const slot = (await state.list()).find(one => one.key === "pending");
+  if (slot?.value || await item(id)) return { ...last, asked: 0 };
+  const pending: Pending = { id, proposals: fresh, until: time + waitFor, instances, outcomes: [] };
+  await state.set("pending", pending, { expectedRevision: slot?.revision ?? 0 });
+  await settle(pending, null);
+  return { ...last, asked: fresh.length };
 }

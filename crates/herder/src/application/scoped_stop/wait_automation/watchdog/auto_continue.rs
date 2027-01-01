@@ -410,6 +410,7 @@ pub(super) fn admit(
     // else a restart forgot.
     let digest = hex(&Sha256::digest(answer.as_bytes()));
     let (plan, history) = if plan == Plan::Continue && !policy::may_continue_on(s.sent_for.as_deref(), &digest, s.auto.continued) {
+        crate::application::log_queue::line(format!("INFO stall watchdog: continuation deferred reason=answer_digest_already_sent session=…{} answer={}", session_tail(&turn.session), &digest[..8]));
         (Plan::Wait, s.auto.clone())
     } else {
         (plan, history)

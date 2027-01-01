@@ -15,7 +15,7 @@ const report = (proposals: Proposal[], read: any = { opencode: 3, codex: 1, skip
   ({ window: { from: start - 35 * day, to: start }, read, proposals, kept: [] });
 
 // One real path: the counting script and a stand for the release binary in a folder of its own; herder, the switch and the owner are fakes.
-function world(over: { report?: any; fail?: string; answer?: string; breakAt?: number; refuse?: { skill: string; code: string }; broken?: boolean; item?: any } = {}) {
+function world(over: { report?: any; fail?: string; answer?: string; breakAt?: number; refuse?: { skill: string; code: string }; broken?: boolean; item?: any; pollFailsOnce?: boolean; switchUnavailable?: string } = {}) {
   const home = mkdtempSync(join(root, "skill-review-")), stand = join(home, "herder-http");
   writeFileSync(stand, over.broken
     ? `#!/bin/sh\necho boom >&2\nexit 1\n`
@@ -23,9 +23,16 @@ function world(over: { report?: any; fail?: string; answer?: string; breakAt?: n
   chmodSync(stand, 0o755);
   writeFileSync(join(home, "report.json"), JSON.stringify(over.report ?? report([])));
   const saved = new Map<string, any>(), items: any[] = [], switches: any[] = [], slept: number[] = [], done = new Set<string>();
-  let time = start, item: any = over.item ?? null, calls = 0, reads = 0;
+  let time = start, item: any = over.item ?? null, checkpoints = 0, reads = 0, pollFailed = false;
   vi.stubGlobal("now", async () => time);
-  vi.stubGlobal("state", { get: async (key: string) => structuredClone(saved.get(key) ?? null), set: async (key: string, value: any) => void saved.set(key, structuredClone(value)) });
+  vi.stubGlobal("state", {
+    get: async (key: string) => structuredClone(saved.get(key) ?? null),
+    set: async (key: string, value: any) => {
+      if (key === "pending" && value?.outcomes?.length && ++checkpoints === over.breakAt) throw Error("herder stopped");
+      saved.set(key, structuredClone(value));
+    },
+    list: async () => [...saved].map(([key, value]) => ({ key, value: structuredClone(value), revision: 1 })),
+  });
   vi.stubGlobal("sleep", async (ms: number) => { slept.push(ms); time += ms; });
   vi.stubGlobal("report", async () => null);
   vi.stubGlobal("exec", async ({ argv, stdin }: any) => {
@@ -33,8 +40,8 @@ function world(over: { report?: any; fail?: string; answer?: string; breakAt?: n
     return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr, timedOut: false, truncated: false };
   });
   vi.stubGlobal("mcp", async (_: string, name: string, args: any) => {
-    if (over.breakAt !== undefined && ++calls === over.breakAt) throw Error("herder stopped");
     switches.push({ name, args });
+    if (args.instance_ref === over.switchUnavailable) throw Error("source_unavailable");
     // Only the OpenCode instance has these skills; the others answer as the harnesses without them do.
     const mine = args.instance_ref === "opencode-noticeplace-local";
     const results = args.names.map((skill: string) => {
@@ -51,7 +58,8 @@ function world(over: { report?: any; fail?: string; answer?: string; breakAt?: n
     if (name === "discover_instances") return { complete: true, instances: [
       { instance_ref: "opencode-noticeplace-local", harness: "opencode", node_ref: "n" },
       { instance_ref: "codex-local", harness: "codex", node_ref: "n" },
-      { instance_ref: "chatgpt-pro100-srv", harness: "chatgpt", node_ref: "n" }] };
+      { instance_ref: "chatgpt-pro100-srv", harness: "chatgpt", node_ref: "n" },
+      { instance_ref: "remote-codex", harness: "codex", node_ref: "remote" }] };
     if (name === "extension_list" && args.instance_ref === "opencode-noticeplace-local") return { instance_ref: args.instance_ref, harness: "opencode", complete: true, extensions: [
       { kind: "skill", name: "alpha", status: "installed", description: "d", source: "/home/u/.claude/plugins/pack/skills/alpha/SKILL.md" },
       { kind: "skill", name: "beta", status: "disabled", description: null, source: "/home/u/.agents/skills/beta" },
@@ -64,10 +72,14 @@ function world(over: { report?: any; fail?: string; answer?: string; breakAt?: n
     if (name === "goal_set") {
       items.push(args);
       item = args.state === "done" ? { ...item, state: "done", question: undefined, note: args.note } : { id: args.id, state: "open", question: args.question };
-      return { changed: true };
+      return { changed: true, task: structuredClone(item) };
     }
     if (name === "goal_list") {
       if (!item || item.id !== args.id) throw Error("herder goal_list was refused: task_not_found");
+      if (over.pollFailsOnce && item.question && reads === 1 && !pollFailed) {
+        pollFailed = true;
+        throw Error("source_unavailable");
+      }
       // The owner answers in the inbox between two reads.
       if (over.answer && ++reads === 2) item = { id: item.id, state: "open", answered: { answer: over.answer }, note: `The owner's answer: ${over.answer} (asked: ${item.question.text})` };
       return { item: structuredClone(item) };
@@ -137,15 +149,36 @@ test("«Сделать всё предложенное» switches every proposal
     proposal("c", { skills: ["c1"] })]), answer: options[0], refuse: { skill: "c1", code: "skill_state_not_effective" } });
   try {
     await main({ source: "cron" });
-    expect(w.switches).toHaveLength(9);
+    expect(w.switches).toHaveLength(6);
     expect(w.switches.filter(one => one.args.instance_ref === "opencode-noticeplace-local").map(one => one.args)).toEqual([
       { instance_ref: "opencode-noticeplace-local", change: "disable", kind: "skill", names: ["a1", "a2"] },
       { instance_ref: "opencode-noticeplace-local", change: "project_only", kind: "skill", names: ["b-skill"], project: "/home/u/agents-projects/agent-herder" },
       { instance_ref: "opencode-noticeplace-local", change: "disable", kind: "skill", names: ["c1"] }]);
     expect(w.switches.filter(one => one.args.instance_ref !== "opencode-noticeplace-local").map(one => one.args.instance_ref))
-      .toEqual(["codex-local", "chatgpt-pro100-srv", "codex-local", "chatgpt-pro100-srv", "codex-local", "chatgpt-pro100-srv"]);
+      .toEqual(["codex-local", "codex-local", "codex-local"]);
     expect(w.items.at(-1)).toMatchObject({ state: "done",
-      note: "Выключены: a1, a2\nОставлены только в своём проекте: b-skill (agent-herder)\nНе получилось: c1 (skill_state_not_effective)" });
+      note: "Выключены: a1, a2\nОставлены только в своём проекте: b-skill (agent-herder)\nНе получилось: c1 (opencode-noticeplace-local)" });
+  } finally { w.end(); }
+});
+
+test("a failed question read does not discard the pending question", async () => {
+  const w = world({ report: report([proposal("a")]), pollFailsOnce: true, answer: options[0] });
+  try {
+    await main({ source: "cron" });
+    expect(w.slept).toEqual([600000, 600000]);
+    expect(w.items.filter(one => one.question)).toHaveLength(1);
+    expect(w.items.at(-1)).toMatchObject({ state: "done", note: "Выключены: a-skill" });
+  } finally { w.end(); }
+});
+
+test("one unavailable switch target does not prevent other changes", async () => {
+  const w = world({ report: report([proposal("a"), proposal("b")]), switchUnavailable: "codex-local", answer: options[0] });
+  try {
+    await main({ source: "cron" });
+    expect(w.switches.map(one => one.args.instance_ref)).toEqual(["opencode-noticeplace-local", "codex-local", "opencode-noticeplace-local", "codex-local"]);
+    expect(w.items.at(-1)).toMatchObject({ state: "done",
+      note: "Выключены: a-skill, b-skill\nНе получилось: a-skill (codex-local), b-skill (codex-local)" });
+    expect(w.saved.get("seen")).toEqual([]);
   } finally { w.end(); }
 });
 
@@ -155,9 +188,13 @@ test("«Не сейчас» closes the item and keeps the same proposals quiet f
     await main({ source: "cron" });
     expect(w.switches).toEqual([]);
     expect(w.items.at(-1)).toMatchObject({ state: "done", note: "Отложено на 30 дней, ничего не переключено." });
-    expect(w.saved.get("kept")).toEqual({ "a-skill": w.now() + 30 * day, "b-skill": w.now() + 30 * day });
-    expect(w.saved.get("seen")).toEqual([]);
-    w.advance(31 * day);
+    expect(w.saved.get("quiet")).toEqual({ a: w.now() + 30 * day, b: w.now() + 30 * day });
+    expect(w.saved.get("seen")).toBeUndefined();
+    w.advance(7 * day);
+    await main({ source: "cron" });
+    expect(w.items.filter(one => one.question)).toHaveLength(1);
+    expect(w.saved.get("last").proposals).toHaveLength(2);
+    w.advance(24 * day);
     await main({ source: "cron" });
     expect(w.request().kept).toEqual({});
     expect(w.items.filter(one => one.question)).toHaveLength(2);
@@ -182,9 +219,9 @@ test("a restart after half of the switches finishes the rest", async () => {
     expect(w.saved.get("pending")).toMatchObject({ id: "skill-review-2027-01-03" });
     expect(w.items.filter(one => one.state === "done")).toEqual([]);
     await main({ source: "cron" });
-    expect(w.switches.filter(one => one.args.instance_ref === "opencode-noticeplace-local").map(one => one.args.names)).toEqual([["a-skill"], ["a-skill"], ["b-skill"], ["c-skill"]]);
+    expect(w.switches.filter(one => one.args.instance_ref === "opencode-noticeplace-local").map(one => one.args.names)).toEqual([["a-skill"], ["b-skill"], ["b-skill"], ["c-skill"]]);
     expect(w.items.filter(one => one.question)).toHaveLength(1);
-    expect(w.items.at(-1).note).toBe("Выключены: b-skill, c-skill\nУже так: a-skill");
+    expect(w.items.at(-1).note).toBe("Выключены: a-skill, c-skill\nУже так: b-skill");
     expect(w.saved.get("pending")).toBeNull();
   } finally { w.end(); }
 });
@@ -193,7 +230,6 @@ test("a question that never reached the list is asked again", async () => {
   const w = world({ report: report([proposal("a")]), answer: options[1] });
   try {
     w.saved.set("pending", { id: "skill-review-2026-12-27", proposals: [proposal("a")], until: start });
-    w.saved.set("seen", ["a"]);
     await main({ source: "cron" });
     expect(w.items.filter(one => one.question).map(one => one.id)).toEqual(["skill-review-2027-01-03"]);
     expect(w.saved.get("seen")).toEqual(["a"]);
@@ -206,7 +242,7 @@ test.each([
   ["discover_instances", ["discover_instances: herder discover_instances was refused: source_unavailable"], 0],
   ["discover_projects", ["discover_projects: herder discover_projects was refused: source_unavailable"], 0],
   ["extension_list", ["extension_list opencode-noticeplace-local: herder extension_list was refused: source_unavailable",
-    "extension_list codex-local: herder extension_list was refused: source_unavailable"], 1],
+    "extension_list codex-local: herder extension_list was refused: source_unavailable"], 0],
 ])("a failed %s is named", async (source, failed, questions) => {
   const w = world({ report: report([proposal("a")]), fail: source, answer: options[1] });
   try {
@@ -238,24 +274,28 @@ test("a counting that fails is named", async () => {
   } finally { w.end(); }
 });
 
-test("without the instances nothing is switched and the item stays for the next run", async () => {
-  const w = world({ report: report([proposal("a")]), fail: "discover_instances", item: { id: "skill-review-2026-12-27", state: "open", answered: { answer: options[0] } } });
+test("the approved snapshot resumes even when instance discovery is temporarily unavailable", async () => {
+  const id = "skill-review-2026-12-27";
+  const w = world({ fail: "discover_instances", item: { id, state: "open", answered: { answer: options[0] } } });
   try {
-    w.saved.set("pending", { id: "skill-review-2026-12-27", proposals: [proposal("a")], until: start });
-    await expect(main({ source: "cron" })).rejects.toThrow("no instance answered");
-    expect(w.switches).toEqual([]);
-    expect(w.items.filter(one => one.state === "done")).toEqual([]);
-    expect(w.saved.get("pending")).toMatchObject({ id: "skill-review-2026-12-27" });
+    w.saved.set("pending", { id, proposals: [proposal("a")], until: start, instances: ["opencode-noticeplace-local"], outcomes: [] });
+    const result = await main({ source: "cron" });
+    expect(w.switches.map(one => one.args.instance_ref)).toEqual(["opencode-noticeplace-local"]);
+    expect(w.items.at(-1)).toMatchObject({ state: "done", id, note: "Выключены: a-skill" });
+    expect(w.saved.get("pending")).toBeNull();
+    expect(result.failed[0]).toContain("discover_instances");
   } finally { w.end(); }
 });
 
 test("a run from the page asks nothing", async () => {
-  const w = world({ report: report([proposal("a")]) });
+  const w = world({ report: report([proposal("a")]), item: { id: "another-run", state: "open", answered: { answer: options[0] } } });
   try {
+    w.saved.set("pending", { id: "another-run", proposals: [proposal("a")], until: start + day, instances: ["codex-local"], outcomes: [] });
     const result = await main({});
     expect(result.asked).toBe(0);
     expect(w.items).toEqual([]);
     expect(w.saved.get("last").proposals).toHaveLength(1);
+    expect(w.switches).toEqual([]);
   } finally { w.end(); }
 });
 
@@ -266,19 +306,22 @@ test("pure pieces", () => {
     .toEqual([{ name: "s", harness: "codex", description: null, source: null, pack: null, enabled: false }]);
   expect(projectsOf({ projects: [{ project_ref: "relative" }, { project_ref: "/h/p/" }] })).toEqual([{ name: "p", folder: "/h/p/" }]);
   expect(unseen([proposal("a"), proposal("b")], ["a"]).map(one => one.id)).toEqual(["b"]);
-  expect(countedInstances([{ harness: "opencode" }, { harness: "codex" }, { harness: "chatgpt" }, {}])).toEqual([{ harness: "opencode" }, { harness: "codex" }]);
+  const local = [{ instance_ref: "opencode-noticeplace-local", harness: "opencode", node_ref: "server" },
+    { instance_ref: "local-codex", harness: "codex", node_ref: "server" }];
+  expect(countedInstances([...local, { harness: "codex", node_ref: "other" }, { harness: "chatgpt", node_ref: "server" }, {}])).toEqual(local);
+  expect(countedInstances([])).toEqual([]);
   expect([title([proposal("a")]), title([proposal("a"), proposal("b")]), title([proposal("a"), proposal("b"), proposal("c"), proposal("d"), proposal("e")])])
     .toEqual(["Лишние скиллы: 1 предложение", "Лишние скиллы: 2 предложения", "Лишние скиллы: 5 предложений"]);
   expect(questionText([proposal("a"), proposal("b", { do: "project", project: "/h/p" })])).toBe("За 35 дней нашлось 2 лишних скилла: выключить 1, оставить только в одном проекте 1 — сделать всё предложенное?");
   expect(questionText([proposal("a", { skills: ["x", "y", "z"] })])).toBe("За 35 дней нашлось 3 лишних скилла: выключить 3 — сделать всё предложенное?");
-  expect(itemText([proposal("a")], "2027-01-03")).toContain("do not settle the question");
+  expect(itemText([proposal("a")])).toContain("Без ответа владельца");
   expect(answerOf({ answered: { answer: " Не сейчас " } })).toBe("Не сейчас");
-  expect(answerOf({ note: "The owner's answer: Сделать всё предложенное (asked: За 35 дней нашлось 1 лишний скилл: выключить 1 — сделать всё предложенное?)" })).toBe("Сделать всё предложенное");
+  expect(answerOf({ note: "The owner's answer: Сделать всё предложенное (asked: За 35 дней нашлось 1 лишний скилл: выключить 1 — сделать всё предложенное?)" })).toBe("");
   expect([waiting({ question: { text: "?" } }), waiting({ question: { text: "?" }, answered: { answer: "Не сейчас" } }), waiting({ note: "The coordinator settled it" })]).toEqual([true, false, false]);
   for (const [row, said] of [[{ changed: true }, "done"], [{ changed: false }, "same"], [{ code: "not_present", changed: false }, "none"],
     [{ error: "project_skill_edited_copy_kept", changed: true }, "failed"], [{ outcome: "not_confirmed", changed: true }, "failed"], [{ effect: "pending", code: "retry_same_state" }, "failed"]] as [any, string][])
     expect(receipt(row)).toBe(said);
-  expect(applied(proposal("a"), { instances: [{ error: "source_unavailable" }] }).failed).toEqual([["a-skill", "source_unavailable"]]);
+  expect(applied(proposal("a"), { instances: [{ error: "source_unavailable" }] }).failed).toEqual([["a-skill", "нет подтверждения"]]);
   expect(applied(proposal("a"), { instances: [{ code: "invalid_instance", effect: "none" }] }).failed).toEqual([["a-skill", "invalid_instance"]]);
   expect(applied(proposal("a"), { instances: [{ results: [{ name: "a-skill", code: "not_present", changed: false }] }] }).same).toEqual(["a-skill"]);
   expect(summary([])).toBe("Ничего не изменилось: всё уже было так.");
