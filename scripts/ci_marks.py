@@ -97,8 +97,9 @@ def parse_manifest(text: str) -> tuple[list[Mark], bool]:
     marks = []
     for index, row in enumerate(rows if isinstance(rows, list) else [rows]):
         problems = []
-        if not isinstance(row, dict):
+        if not isinstance(rows, list) or not isinstance(row, dict):
             problems.append("expected a [[mark]] table")
+        if not isinstance(row, dict):
             row = {}
         kind, ident, description = (row.get(key, "") for key in ("kind", "id", "text"))
         if not all(isinstance(value, str) for value in (kind, ident, description)):
@@ -174,7 +175,41 @@ def collect_marks(tree: Tree) -> tuple[list[Mark], bool]:
     return marks, switches
 
 
-def problems_of(mark: Mark, duplicates: Counter) -> list[str]:
+def test_status(mark: Mark, tree: Tree) -> str:
+    """Find a done test and its opt-out without importing or running test code."""
+    name = mark.keys.get("done", "").removeprefix("test:").rsplit("::", 1)[-1]
+    escaped = re.escape(name)
+    reason = re.compile(rf"CI-MARK[ \t]+{re.escape(mark.ident)}(?![\w-])")
+    declarations = {
+        ".rs": rf"(?m)^[ \t]*((?:#\[[^\n]+\][ \t]*\n[ \t]*)*)(?:async\s+)?fn\s+{escaped}\s*\(",
+        ".py": rf"(?m)^[ \t]*((?:@[^\n]+\n[ \t]*)*)(?:async\s+)?def\s+{escaped}\s*\(",
+        ".go": rf"(?ms)^func\s+{escaped}\s*\([^\n]*?\{{(.*?)(?:^}}|\Z)",
+    }
+    js = rf"""(?m)^\s*(?:it|test)(\.skip)?\s*\(\s*(['"`]){escaped}(?:[ \t]+CI-MARK[ \t]+{re.escape(mark.ident)})?\2"""
+    found = False
+    for path, text in tree.items():
+        if not text or name not in text:
+            continue
+        suffix = PurePosixPath(path).suffix
+        if suffix in declarations:
+            for declaration in re.finditer(declarations[suffix], text):
+                context = declaration[1]
+                if suffix == ".rs" and not re.search(r"#\[(?:[\w:]+::)?test\b", context):
+                    continue
+                found = True
+                if (reason.search(context)
+                        or suffix == ".rs" and re.search(r"#\[ignore\b", context)
+                        or suffix == ".py" and re.search(r"@(?:pytest\.mark\.|unittest\.)?skip\b", context)):
+                    return "disabled"
+        elif suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
+            for declaration in re.finditer(js, text):
+                found = True
+                if declaration[1]:
+                    return "disabled"
+    return "enabled" if found else "missing"
+
+
+def problems_of(mark: Mark, duplicates: Counter, tree: Tree | None = None) -> list[str]:
     keys = mark.keys
     problems = list(mark.problems)
     if mark.kind not in KINDS:
@@ -203,6 +238,11 @@ def problems_of(mark: Mark, duplicates: Counter) -> list[str]:
                     dt.date.fromisoformat(value)
             except ValueError:
                 problems.append("by must be YYYY-MM-DD or version:x.y.z")
+        elif key == "done":
+            if not value.startswith("test:") or not value[5:].strip():
+                problems.append("done must name a test (test:<name>)")
+            elif tree is not None and test_status(mark, tree) == "missing":
+                problems.append(f"named test {value[5:]!r} is missing")
         elif key == "count":
             try:
                 re.compile(value)
@@ -262,7 +302,7 @@ def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt
     duplicates = Counter(mark.ident for mark in marks)
     rows = []
     for mark in marks:
-        problems = problems_of(mark, duplicates)
+        problems = problems_of(mark, duplicates, tree)
         scope_lines, uses, count = 0, None, None
         if not problems:
             symbols = symbol_pattern(mark)
@@ -285,7 +325,8 @@ def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt
                                 and not START.match(line))
         rows.append({
             "id": mark.ident, "kind": mark.kind,
-            **{key: mark.keys.get(key) for key in ("size", "to", "by", "when", "done", "parent", "item")},
+            **{key: value if isinstance(value := mark.keys.get(key), str) else None
+               for key in ("size", "to", "by", "when", "done", "parent", "item")},
             "moved": 0 if problems else int(mark.keys.get("moved", 0)),
             "where": f"{mark.path}:{mark.line}", "text": mark.text, "scope_lines": scope_lines,
             "uses_left": uses, "count": count, "when_true": count == 0,
@@ -441,7 +482,7 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
         definition = mark.path, mark.source
         if definitions[definition]:
             definitions[definition] -= 1
-        elif problems := problems_of(mark, head_ids):
+        elif problems := problems_of(mark, head_ids, head):
             record("R5", mark, "Invalid mark: " + "; ".join(problems))
 
     changed = {path for path in base.keys() | head.keys() if base.get(path) != head.get(path)}
@@ -458,8 +499,12 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
                for ident, mark in old.items())
     })
     for ident, mark in old.items():
-        if ident not in head_ids and work_remains(mark, head, edited):
-            record("R3", mark, "Mark was deleted while its code remains")
+        if ident not in head_ids:
+            if work_remains(mark, head, edited):
+                record("R3", mark, "Mark was deleted while its code remains")
+            if ("done" in mark.keys and
+                    (test_status(mark, base), test_status(mark, head)) != ("disabled", "enabled")):
+                record("R3", mark, f"Mark was deleted without enabling {mark.keys['done']} in the same PR")
         if ident in new and moved_later(mark, new[ident]):
             current = new[ident]
             if (int(current.keys.get("moved", 0)) <= int(mark.keys.get("moved", 0))
@@ -500,6 +545,23 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
     return blocked, sorted(used)
 
 
+def joined_batch(message: str) -> tuple[str, list[tuple[int, str]]]:
+    """Read the standing integration receipt, not a mutable base branch."""
+    marker, _, payload = message.partition("\n")
+    if marker != "Herder integration CI v1":
+        raise ValueError("missing standing integration receipt")
+    batch = json.loads(payload)
+    base, group = batch["base"], batch["group"]
+    if not re.fullmatch(r"[a-f0-9]{40}", base) or not isinstance(group, list):
+        raise ValueError("invalid standing integration receipt")
+    members = []
+    for number, sha in group:
+        if type(number) is not int or number < 1 or not re.fullmatch(r"[a-f0-9]{40}", sha):
+            raise ValueError("invalid standing integration PR")
+        members.append((number, sha))
+    return base, members
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -509,6 +571,8 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("base", nargs="?", default="HEAD~1")
     pr.add_argument("--head", default="HEAD")
     pr.add_argument("--text", default="")
+    pr.add_argument("--violation-exit-code", type=int, choices=(1, 3), default=1, help=argparse.SUPPRESS)
+    pr.add_argument("--joined-repo", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     def git(*args: str) -> bytes:
@@ -552,13 +616,40 @@ def main(argv: list[str] | None = None) -> int:
         head = revision(args.head if args.command == "pr" else "HEAD")
         cache = {}
         if args.command == "pr":
-            base = git("merge-base", revision(args.base), head).decode().strip()
-            findings, exemptions = pr_findings(tree(base, cache), tree(head, cache), args.text)
-            for message in findings:
-                print(message)
-            for ident in exemptions:
-                print(f"CI-MARK {ident}: PR exemption used")
-            return int(bool(findings))
+            def show_findings(before: str, after: str, text: str, number: int | None = None) -> bool:
+                base_tree, head_tree = tree(before, cache), tree(after, cache)
+                findings, exemptions = pr_findings(base_tree, head_tree, text)
+                prefix = ""
+                if number is not None and (findings or exemptions):
+                    prefix = f"PR #{number}: "
+                    payload = subprocess.check_output(
+                        ["gh", "api", f"repos/{args.joined_repo}/pulls/{number}"], stderr=subprocess.PIPE)
+                    event = json.loads(payload)
+                    if event["head"]["sha"] != revision(after + "^2"):
+                        raise ValueError(f"{prefix}head changed since standing integration joined it")
+                    findings, exemptions = pr_findings(base_tree, head_tree, event["body"] or "")
+                for message in findings:
+                    print(prefix + message)
+                for ident in exemptions:
+                    print(f"{prefix}CI-MARK {ident}: PR exemption used")
+                return bool(findings)
+
+            if args.joined_repo:
+                pinned_base, members = joined_batch(git("show", "-s", "--format=%B", head).decode())
+                joins = git("rev-list", "--first-parent", "--reverse", pinned_base + ".." + head).decode().splitlines()
+                if len(joins) != len(members) + 1:
+                    raise ValueError("standing integration receipt does not match the joined commits")
+                blocked = False
+                before = pinned_base
+                for (number, sha), after in zip(members, joins):
+                    if revision(after + "^1") != before or revision(after + "^2") != sha:
+                        raise ValueError(f"PR #{number} does not match the standing integration receipt")
+                    blocked = show_findings(before, after, "", number) or blocked
+                    before = after
+            else:
+                base = git("merge-base", revision(args.base), head).decode().strip()
+                blocked = show_findings(base, head, args.text)
+            return args.violation_exit_code if blocked else 0
         snapshot = tree(head, cache)
         marks, _ = collect_marks(snapshot)
         repo = PurePosixPath(git("rev-parse", "--show-toplevel").decode().strip()).name

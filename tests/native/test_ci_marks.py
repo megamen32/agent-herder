@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -63,6 +64,11 @@ class PureTests(unittest.TestCase):
             ci.parse_manifest(COUNTED.replace(r"Old\(", "("))[0][0], Counter())))
         with self.assertRaises(ValueError):
             ci.parse_manifest("[[mark]\n")
+
+        bad_tree = {"ci-marks.toml": COUNTED.replace('size = "M"', "size = 2027-01-01")}
+        bad_marks, _ = ci.collect_marks(bad_tree)
+        report = ci.scan_report("", "", bad_tree, bad_marks, dt.date(2027, 1, 1))
+        self.assertEqual(json.loads(json.dumps(report))["marks"][0]["state"], "malformed")
 
     def test_collect_block_and_carrier(self):
         path = "catalog/flat_rows_retired.rs"
@@ -159,6 +165,30 @@ class PureTests(unittest.TestCase):
         manifest = '[[mark]]\nkind="frozen"\nid="image"\nsize="S"\nto="new"\npaths=["img"]\n'
         self.assertRule("R3", {**base, "ci-marks.toml": manifest, "img": None}, {"img": None})
 
+    def test_named_done_test_is_linted_and_enabled_without_running_it(self):
+        mark = "# CI-MARK change old size=S done=test:module::test_new -- migrate it\n"
+        declared = ci.parse_line(mark)
+        path = "tests/example.rs"
+        active = "#[test]\nfn test_new() {}\n"
+        skipped = active.replace("fn", '#[ignore = "CI-MARK old"]\nfn')
+        self.assertEqual(ci.test_status(declared, {path: skipped}), "disabled")
+        self.assertEqual(ci.test_status(declared, {path: active}), "enabled")
+        self.assertEqual(ci.test_status(declared, {path: "fn test_new() {}\n"}), "missing")
+        self.assertEqual(ci.test_status(declared, {"t.py":
+            '@pytest.mark.skip(reason="CI-MARK old")\ndef test_new(): pass\n'}), "disabled")
+        self.assertEqual(ci.test_status(declared, {"t_test.go":
+            'func test_new(t *testing.T) { t.Skip("CI-MARK old") }\n'}), "disabled")
+        self.assertEqual(ci.test_status(declared, {"t.test.ts":
+            'test.skip("test_new CI-MARK old", () => {});\n'}), "disabled")
+        self.assertEqual(ci.test_status(declared, {"t.test.ts": 'test("test_new", () => {});\n'}), "enabled")
+        self.assertIn("named test", self.assertRule("R5", {}, {"old.py": mark}))
+        base = {"old.py": mark, path: skipped}
+        self.assertEqual(ci.pr_findings({}, base), ([], []))
+        self.assertRule("R3", base, {path: skipped})
+        self.assertRule("R3", base, {})
+        self.assertRule("R3", {"old.py": mark, path: active}, {path: active})
+        self.assertEqual(ci.pr_findings(base, {path: active}), ([], []))
+
     def test_r4_later_needs_number_and_reason_not_earlier(self):
         old = FROZEN.replace(" --", " by=2027-03-01 --")
         base = {"old.py": old + "x\n"}
@@ -184,6 +214,16 @@ class PureTests(unittest.TestCase):
         invalid = {"bad.py": "# CI-MARK unknown bad -- text\n"}
         self.assertEqual(ci.pr_findings(invalid, {**invalid, "ok.py": "unrelated\n"}), ([], []))
         self.assertRule("R5", invalid, {"bad.py": "# CI-MARK unknown bad -- other text\n"})
+
+    def test_joined_receipt(self):
+        base, head = "0" * 40, "1" * 40
+        self.assertEqual(ci.joined_batch("Herder integration CI v1\n" + json.dumps(
+            {"base": base, "group": [[123, head]]})), (base, [(123, head)]))
+        with self.assertRaises(ValueError):
+            ci.joined_batch("conventional commit")
+        with self.assertRaises(ValueError):
+            ci.joined_batch("Herder integration CI v1\n" + json.dumps(
+                {"base": base, "group": [[False, head]]}))
 
     def test_default_off_check_from_pr_2127(self):
         self.assertEqual(ci.switch('flag.Bool("feature_a", false, "example")'), ("feature_a", True))
@@ -222,7 +262,20 @@ class GitTest(unittest.TestCase):
                 return subprocess.run([sys.executable, ci.__file__, *args], cwd=root, env=env,
                                       capture_output=True, text=True, check=False)
 
+            action_path = Path(ci.__file__).resolve().parents[1] / ".github/actions/ci-marks"
+            action_script = textwrap.dedent((action_path / "action.yml").read_text().split("      run: |\n", 1)[1])
             git("init", "-q")
+            runner = root / ".git" / "bin"
+            runner.mkdir()
+            (runner / "python3").symlink_to(sys.executable)
+
+            def run_action(base, head, provider=action_path):
+                action_env = {**env, "PATH": str(runner) + os.pathsep + env["PATH"],
+                              "GITHUB_ACTION_PATH": str(provider), "CI_MARK_BASE": base,
+                              "CI_MARK_HEAD": head, "CI_MARK_PR_TEXT": "", "CI_MARK_JOINED": "false"}
+                return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", action_script], cwd=root,
+                                      env=action_env, capture_output=True, text=True, check=False)
+
             write("frozen file.py", FROZEN + "a\nb\n")
             write("dated.py", "# CI-MARK remove dated size=S to=replacement by=2000-01-01 -- old\ncode\n")
             write("ci-marks.toml", COUNTED)
@@ -260,6 +313,66 @@ class GitTest(unittest.TestCase):
             result = run("pr", base)
             self.assertEqual(result.returncode, 0)
             self.assertIn("warning: CI marks were not checked", result.stderr)
+
+
+    def test_joined_prs_use_only_their_own_exemption_lines(self):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=CI fixture",
+                    "-c", "user.email=ci@invalid", "-c", "commit.gpgsign=false", *args],
+                    cwd=root, env=env, text=True, stderr=subprocess.PIPE).strip()
+
+            git("init", "-q")
+            (root / "frozen.py").write_text(FROZEN + "old()\n")
+            (root / "ci-marks.toml").write_text(COUNTED)
+            git("add", ".")
+            git("commit", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            members = []
+            for number, path, text in [
+                (12, "frozen.py", FROZEN + "old()\nrepair()\n"),
+                (13, "app/legacy.py", "Old(2)\n"),
+            ]:
+                git("checkout", "--detach", base)
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text)
+                git("add", ".")
+                git("commit", "-m", f"PR #{number}")
+                members.append([number, git("rev-parse", "HEAD")])
+            git("checkout", "--detach", base)
+            for number, sha in members:
+                git("merge", "--no-ff", "-m", f"Join #{number}", sha)
+            git("commit", "--allow-empty", "-m", "Herder integration CI v1\n"
+                + json.dumps({"base": base, "group": members}))
+
+            mock_gh = root / ".git" / "gh"
+            env["PATH"] = str(mock_gh.parent) + os.pathsep + env["PATH"]
+            for covered in (False, True):
+                first = json.dumps({"head": {"sha": members[0][1]},
+                                    "body": "CI-Mark-Exempt: old hotfix\nCI-Mark-Exempt: counted not my PR"})
+                second = json.dumps({"head": {"sha": members[1][1]},
+                                     "body": "CI-Mark-Exempt: counted real emergency" if covered else ""})
+                mock_gh.write_text(f"""#!/bin/sh
+case "$2" in
+  */12) printf '%s\\n' '{first}' ;;
+  */13) printf '%s\\n' '{second}' ;;
+  *) exit 2 ;;
+esac
+""")
+                mock_gh.chmod(0o700)
+                result = subprocess.run([sys.executable, ci.__file__, "pr", "--joined-repo=example/repo"],
+                                        cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0 if covered else 1, (result.stdout, result.stderr))
+                self.assertEqual(result.stderr, "")
+                self.assertIn("PR #12: CI-MARK old: PR exemption used", result.stdout)
+                if covered:
+                    self.assertIn("PR #13: CI-MARK counted: PR exemption used", result.stdout)
+                else:
+                    self.assertIn("PR #13: app/legacy.py adds a line that matches the marked count", result.stdout)
 
 
 def test_ci_marks_workflow_preserves_standing_integration():

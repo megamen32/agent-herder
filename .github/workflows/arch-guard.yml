@@ -27,6 +27,7 @@ jobs:
         uses: ./.github/actions/ci-marks
         with:
           base: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          joined: ${{ github.event_name == 'push' && github.ref == 'refs/heads/integration' }}
       - name: Run native tests
         run: |
           python3 -m pip install --quiet pytest
