@@ -1,4 +1,13 @@
-use super::super::parse::fold;
+use super::super::{model::Channel, parse::fold, personal::{self, Refusal}};
+
+fn decide_goal(channel: &Channel, line: GoalLine) -> Result<(Goal, Option<String>), Code> {
+    let outcome = personal::decide(channel, line, None, None, "m-1");
+    match outcome.result {
+        Ok(saved) => Ok((saved.goal, outcome.line)),
+        Err(Refusal::Code(code)) => Err(code),
+        Err(Refusal::Ambiguous(_)) => panic!("test has only one goal"),
+    }
+}
 use super::*;
 
 fn line(text: Option<&str>, state: Option<GoalState>) -> GoalLine {

@@ -49,7 +49,7 @@ pub fn by_hand(goals: &BTreeMap<String, Goal>, line: GoalLine) -> Option<(String
             .iter()
             .filter(|(_, goal)| goal.from == line.from && goal.state.open());
         if let (Some((key, known)), None) = (open.next(), open.next()) {
-            let mut goal = next_goal(Some(known), line)?;
+            let mut goal = next_personal_goal(Some(known), line)?;
             goal.id = known.id.clone();
             goal.mark = known.mark.clone();
             return Some((key.clone(), goal));

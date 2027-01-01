@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 pub(super) const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-pub(super) fn goal_thread(mark: Option<&str>, session: Option<&str>) -> Option<String> {
+fn goal_thread(mark: Option<&str>, session: Option<&str>) -> Option<String> {
     let source = mark
         .map(|m| ("mark", m))
         .or_else(|| session.filter(|s| !s.is_empty()).map(|s| ("session", s)));
@@ -18,8 +18,8 @@ pub(super) fn goal_thread(mark: Option<&str>, session: Option<&str>) -> Option<S
     })
 }
 
-pub(super) fn collision_hint(channel: &Channel, line: &GoalLine) -> Option<&'static str> {
-    if line.thread.is_some() || line.session.as_deref().is_some_and(|s| !s.is_empty()) {
+pub(super) fn collision_hint(channel: &Channel, line: &GoalLine, mark: Option<&str>) -> Option<&'static str> {
+    if mark.is_some() || line.thread.is_some() || line.session.as_deref().is_some_and(|s| !s.is_empty()) {
         return None;
     }
     let previous = channel.goals.get(&line.from)?;
@@ -48,8 +48,15 @@ pub(super) fn recent_done(
 
 pub(super) fn board_goal_json(topic: &str, channel: &Channel, goal: &Goal, board: bool) -> Value {
     let mut value = goal_json(topic, goal);
-    if board
-        && goal.thread.is_none()
+    if board && let Some(thread) = goal_thread(goal.mark.as_deref(), goal.session.as_deref()) {
+        value["thread"] = json!(thread);
+    }
+    // Only the old handwritten member slot can borrow the member's session.
+    // An identified personal goal without a session never links to another chat.
+    if board && goal
+        .id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("legacy:"))
         && goal.session.is_none()
         && let Some(session) = channel
             .members
@@ -85,8 +92,8 @@ mod tests {
             text: Some("next".into()),
             ..Default::default()
         };
-        assert!(collision_hint(&channel, &line).is_some());
-        assert!(collision_hint(&channel, &GoalLine { text: None, ..line }).is_none());
+        assert!(collision_hint(&channel, &line, None).is_some());
+        assert!(collision_hint(&channel, &GoalLine { text: None, ..line }, None).is_none());
     }
 
     #[test]
@@ -97,15 +104,16 @@ mod tests {
             r#"{"type":"goal","from":"dot","text":"old"}"#,
         ));
         let legacy = &channel.goals["dot"];
-        assert_eq!(
-            board_goal_json("t", &channel, legacy, true)["session"],
-            "codex:s"
-        );
-        assert!(board_goal_json("t", &channel, legacy, false)["session"].is_null());
-        let thread = Goal {
-            thread: goal_thread(Some("a"), None),
+        assert_eq!(board_goal_json("t", &channel, legacy, true)["session"], "codex:s");
+        let personal = Goal {
+            id: Some("g-other".into()),
+            mark: Some("a".into()),
             ..legacy.clone()
         };
-        assert!(board_goal_json("t", &channel, &thread, true)["session"].is_null());
+        let row = board_goal_json("t", &channel, &personal, true);
+        assert!(row["session"].is_null());
+        assert_eq!(row["id"], "g-other");
+        assert!(row["mark"].is_null());
+        assert_ne!(row["thread"], "a");
     }
 }

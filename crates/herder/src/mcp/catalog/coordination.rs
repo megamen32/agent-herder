@@ -431,7 +431,7 @@ pub(super) struct GoalList {
     cwd: Option<String>,
     /// Also done and cancelled goals.
     all: Option<bool>,
-    /// Include personal goals finished in the last 24 hours.
+    /// Also include personal goals completed within the last 24 hours for the activity board.
     recent_goals: Option<bool>,
     /// Start items in topic/cwd or all handOut-enabled projects, up to min(start, parallel) each.
     start: Option<u32>,

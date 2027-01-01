@@ -2,6 +2,7 @@
 //! is left. Goals live in the topic file next to the letters but are read
 //! separately.
 
+use super::channel::personal;
 use super::channel::{Channel, Goal, GoalState, Task, TodoState, gains, plan_hint, standing};
 #[cfg(unix)]
 use super::harness_lists::lists_json;
@@ -9,7 +10,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, owner_hint, topic_for_workspace,
+    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_task, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -71,6 +72,7 @@ struct SetArgs {
     todos: Option<Vec<Todo>>,
     session: Option<String>,
     id: Option<String>,
+    goal_id: Option<String>,
     title: Option<String>,
     area: Option<String>,
     assignee: Option<String>,
@@ -204,6 +206,14 @@ fn goal_json(topic: &str, goal: &Goal) -> Value {
     value
 }
 
+#[cfg(unix)]
+fn personal_summary(topic: &str, goal: &Goal) -> Value {
+    json!({
+        "id": goal.id, "text": goal.text, "since": goal.since,
+        "close": {"topic": topic, "me": goal.from, "goalId": goal.id, "state": "done"},
+    })
+}
+
 fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value {
     let mut value = serde_json::to_value(task).expect("task serializes");
     value["topic"] = json!(topic);
@@ -305,7 +315,7 @@ fn shown(channel: &Channel, all: bool) -> Vec<&Goal> {
 
 /// Goals as text for a link page. Agents' words are quoted, so they cannot
 /// pass for the page's own instructions.
-pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harnesses: &Listing) -> String {
+pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harnesses: &Listing, now_ms: i64) -> String {
     let quoted = |text: &str| -> String {
         text.lines()
             .map(|line| format!("> {line}\n"))
@@ -355,7 +365,10 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harness
     };
     let goals: String = shown(channel, all)
         .into_iter()
-        .map(|goal| entry(&goal.from, goal))
+        .map(|goal| {
+            let silence = if personal::silent(goal, now_ms) { ", молчит" } else { "" };
+            entry(&format!("{} ({}{silence})", goal.from, goal.id.as_deref().unwrap_or_default()), goal)
+        })
         .collect();
     let closed = channel.goals.len() - shown(channel, false).len() + channel.tasks.len()
         - shown_tasks(channel, false).len();
@@ -388,18 +401,21 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             // An id, or a state nobody's own goal has, means a shared item.
             let shared = args.id.is_some() || args.follow.is_some() || args.state == Some(GoalState::Open);
             let own_session = args.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(canonical);
-            let mut line = GoalLine {
+            let line = GoalLine {
                 from: args.me.trim().into(),
-                thread: None,
                 text: args.text,
                 check: args.check,
                 state: args.state,
                 note: args.note,
                 todos: args.todos,
                 session: args.session,
+                thread: None,
                 via: Some(ctx.via.clone()),
                 at: Some(ctx.at.clone()),
             };
+            if shared && args.goal_id.is_some() {
+                return Err("invalid_arguments".into());
+            }
             if shared {
                 // The author gets the letter when the item becomes due.
                 let named = [Some(args.me.clone()), args.assignee.clone()];
@@ -505,19 +521,32 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                             hand_out::Slots::read(&models, limits, store, None, ctx.now_ms).map_err(io)?
                         }
                     };
-                    if slots.read_refused(jobs, ctx.now_ms).is_err() {
+                    if slots.read_refused(jobs, &models, ctx.now_ms).is_err() {
                         task["modelChoiceWarning"] = json!("Current sign-in refusals could not be read.");
                     }
                     slots.scores = hand_out::load_scores(store, &models, None);
                     item_inspector::with_models(&Default::default(), task, &models, &topic, &decided.task, &slots)
                 } else { task };
-                let hint = follow_hint(&decided.task).filter(|_| follows);
+                let hint = follow_hint(&decided.task).filter(|_| follows)
+                    .or(plan)
+                    .or_else(|| owner_hint(&decided.task))
+                    .or_else(|| missing_context(&decided.task).map(Into::into));
+                let hint = match decided.task.due.as_deref().filter(|_| decided.defaulted_due) {
+                    Some(due) => {
+                        let date_hint = format!("Herder set the review date to {due} (one week ahead). Pass `due` to choose another date (YYYY-MM-DD or RFC 3339).");
+                        Some(match hint {
+                            Some(hint) => format!("{date_hint}\n{hint}"),
+                            None => date_hint,
+                        })
+                    }
+                    None => hint,
+                };
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({
                     "task": task,
                     "told": decided.told,
                     "wake": wake,
-                    "hint": hint.or(plan).or_else(|| owner_hint(&decided.task)).or_else(|| missing_context(&decided.task).map(Into::into)),
+                    "hint": hint,
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
@@ -530,10 +559,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 return Err("id_required".into());
             }
             let session = ctx.session.as_deref().map(canonical).or(own_session);
-            let thread = goal_thread(ctx.mark.as_deref(), session.as_deref());
-            let line = GoalLine { session, thread, ..line };
+            let line = GoalLine { session, ..line };
             let (result, changed, hint) = store.transact(&path, |channel| {
-                let hint = collision_hint(channel, &line);
+                let hint = collision_hint(channel, &line, ctx.mark.as_deref());
                 let Outcome { line, result } = personal::decide(
                     channel, line.clone(), args.goal_id.as_deref(), ctx.mark.as_deref(), &ctx.new_id,
                 );
@@ -670,7 +698,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }
                 return Ok(json!({"start": start, "held": held, "letters": letters}));
             }
-            let refusals_unread = slots.read_refused(jobs, ctx.now_ms).is_err();
+            let refusals_unread = slots.read_refused(jobs, &models, ctx.now_ms).is_err();
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();
             let mut tasks = Vec::new();
@@ -744,7 +772,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
 #[path = "goal_activity.rs"]
 mod activity;
 #[cfg(unix)]
-use activity::{DAY_MS, board_goal_json, collision_hint, goal_thread, recent_done};
+use activity::{DAY_MS, board_goal_json, collision_hint, recent_done};
 
 #[cfg(test)]
 #[path = "goals_tests.rs"]
