@@ -1,3 +1,5 @@
+#[path = "telegram_mirror/friends_fixture.rs"]
+mod friends_fixture;
 use axum::{extract::Path, response::IntoResponse, routing::post, Json, Router};
 use herder_http::telegram_mirror::run;
 use serde_json::{json, Value};
@@ -105,7 +107,6 @@ async fn friends_only_reach_the_connected_child() {
     let by = |update: i64, user: i64| json!({"update_id":update,"message":{"message_id":update,"chat":chat,"from":{"id":user},"text":"/connect"}});
     friends([by(1, 2), by(2, 1)], "Выберите сессию").await;
 }
-
 /// The owner adds the bot and needs no command: it offers the sessions by itself. A stranger who adds it hears nothing.
 #[tokio::test]
 async fn the_bot_offers_its_sessions_when_the_owner_adds_it() {
@@ -113,7 +114,6 @@ async fn the_bot_offers_its_sessions_when_the_owner_adds_it() {
     let by = |update: i64, user: i64| json!({"update_id":update,"my_chat_member":{"chat":chat,"from":{"id":user},"old_chat_member":{"status":"left"},"new_chat_member":{"status":"member"}}});
     friends([by(1, 2), by(2, 1)], "Кто будет отвечать").await;
 }
-
 async fn friends(opening: [Value; 2], menu: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -126,10 +126,12 @@ async fn friends(opening: [Value; 2], menu: &str) {
     let completed = Arc::new(tokio::sync::Notify::new());
     let orphan_attempts = Arc::new(Mutex::new(Vec::<Value>::new()));
     let attempts = orphan_attempts.clone();
+    let gap_stage = Arc::new(friends_fixture::GapFixture::default());
+    let bot_gap = gap_stage.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route("/bot22:test/{method}",post(move |Path(method):Path<String>,Json(v):Json<Value>| {
-        let (output,opening,attempts)=(output.clone(),opening.clone(),attempts.clone());
+        let (output,opening,attempts,bot_gap)=(output.clone(),opening.clone(),attempts.clone(),bot_gap.clone());
         async move {
             let result=match method.as_str(){
                 "getMe"=>json!({"id":22,"username":"testbot"}),
@@ -143,6 +145,7 @@ async fn friends(opening: [Value; 2], menu: &str) {
                             return Json(json!({"ok":false,"error_code":400,"description":"Bad Request: message to reply not found"}));
                         }
                     }
+                    bot_gap.sent(&v);
                     let mut log = output.lock().unwrap();
                     let id = log.len() + 17;
                     log.push(v);
@@ -172,7 +175,7 @@ async fn friends(opening: [Value; 2], menu: &str) {
                                 json!([])
                             }
                         }
-                        12 if log.iter().any(|v|v["text"] == "ответ") =>
+                        12 if bot_gap.ready() =>
                             json!([msg(12,-5,2,"/ask пропавшая цель")]),
                         _=>json!([]),
                     }
@@ -201,25 +204,30 @@ async fn friends(opening: [Value; 2], menu: &str) {
                 json!({})
             }
             "session_messages" if args["session_ref"] == "session:child" => {
-                let mut messages = vec![json!({"id":"first","role":"assistant","text":"unbound-opening-fixture"})];
-                if let Some(delivered) = log.get(2) {
-                    messages.extend([
-                        json!({"id":"u","role":"user","text":delivered["message"]}),
-                        json!({"id":"a","role":"assistant","text":"ответ"}),
-                    ]);
+                if let Some(page) = gap_stage.window(&args, log.get(3).is_some()) {
+                    page
+                } else {
+                    let mut messages = vec![json!({"id":"first","role":"assistant","text":"unbound-opening-fixture"})];
+                    if let Some(delivered) = log.get(2) {
+                        messages.extend([
+                            json!({"id":"u","role":"user","text":delivered["message"]}),
+                            json!({"id":"a","role":"assistant","text":"ответ"}),
+                        ]);
+                    }
+                    if let Some(delivered) = log.get(3) {
+                        messages.extend([
+                            friends_fixture::GapFixture::row(),
+                            json!({"id":"u2","role":"user","text":delivered["message"]}),
+                            json!({"id":"a2","role":"assistant","text":"orphaned-fixture-response"}),
+                            json!({"id":"local","role":"user","text":"synthetic-local-only-fixture"}),
+                            json!({"id":"unbound","role":"assistant","text":"unbound-local-fixture"}),
+                        ]);
+                        // A later poll proves that the preceding rows were handled,
+                        // including the refused/orphaned reply and unbound output.
+                        if !tried.lock().unwrap().is_empty() { checked.notify_one(); }
+                    }
+                    json!({"page":{"messages":messages,"ended_message_ids":["first","a","gap","a2","unbound"]}})
                 }
-                if let Some(delivered) = log.get(3) {
-                    messages.extend([
-                        json!({"id":"u2","role":"user","text":delivered["message"]}),
-                        json!({"id":"a2","role":"assistant","text":"orphaned-fixture-response"}),
-                        json!({"id":"local","role":"user","text":"synthetic-local-only-fixture"}),
-                        json!({"id":"unbound","role":"assistant","text":"unbound-local-fixture"}),
-                    ]);
-                    // A later poll proves that the preceding rows were handled,
-                    // including the refused/orphaned reply and unbound output.
-                    if !tried.lock().unwrap().is_empty() { checked.notify_one(); }
-                }
-                json!({"page":{"messages":messages,"ended_message_ids":["first","a","a2","unbound"]}})
             }
             _ => json!({"page":{"messages":[],"ended_message_ids":[]}}),
         };
@@ -261,16 +269,8 @@ async fn friends(opening: [Value; 2], menu: &str) {
     assert!(tried.iter().all(|v| v["chat_id"] == -5
         && v["reply_parameters"]["message_id"] == 12
         && v["reply_parameters"]["allow_sending_without_reply"] == false), "{tried:?}");
-    let state: Value = serde_json::from_slice(
-        &fs::read(root.join("telegram-mirror-state.json")).unwrap(),
-    )
-    .unwrap();
-    let groups = state["groups"].as_array().unwrap();
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0]["place"]["chat"], -5);
-    assert_eq!(groups[0]["child"], "session:child");
+    friends_fixture::assert_group_state(root);
 }
-
 /// herder stopped while a message was on its way: the next start finds it in the
 /// room, whether or not the same request key still knows its receipt.
 #[tokio::test]

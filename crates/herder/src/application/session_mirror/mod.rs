@@ -171,6 +171,16 @@ pub fn landed(t: &Topic, page: &Value, body: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether the bounded history proves continuity with the saved cursor.
+pub fn page_contains_cursor(t: &Topic, page: &Value) -> bool {
+    t.last.as_deref().is_some_and(|last| {
+        !last.is_empty()
+            && page["messages"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| row["id"].as_str() == Some(last))
+            })
+    })
+}
+
 /// None asks for a wider window. Empty bodies advance the cursor silently.
 /// `before` is the newest row of the look before this one.
 pub fn changes(

@@ -487,7 +487,7 @@ where
                 }
             })?;
             if let Some(text) = notice {
-                if api::has_transcription_media(m) {
+                if !t.place.private || api::has_transcription_media(m) {
                     let _ = bot.reply(t.place, &text, Some(id)).await;
                 } else {
                     let _ = bot.send(t.place, &text).await;
@@ -513,23 +513,39 @@ where
                     continue;
                 };
                 before = newest(page);
+                // Without the saved cursor, even a known user row might be
+                // old history. Consume this uncertain group window silently
+                // and wait for a new, proven Telegram user row.
+                if !t.place.private
+                    && t.last.as_deref().is_some_and(|last| !last.is_empty())
+                    && !page_contains_cursor(&t, page)
+                {
+                    t.reply_to = None;
+                    if let Some((id, _)) = rows.last() {
+                        t.last = Some(id.clone());
+                    }
+                    store.update(&t)?;
+                    break;
+                }
                 for (id, text) in rows {
                     if !t.place.private && let Some(row) = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id && r["role"] == "user")) {
                         recognise(&mut t,&id,row["text"].as_str().unwrap_or_default());
-                        // A skipped mail letter between a question and its answer changes nothing.
-                        if !text.is_empty() || t.pairs.iter().any(|p| p.native.as_ref() == Some(&id)) {
-                            t.reply_to = t.pairs.iter().find(|p| p.native.as_ref() == Some(&id)).map(|p| p.telegram).filter(|id| *id > 0);
-                        }
+                        // Only a user row linked to this Telegram group can
+                        // anchor the following answer. Local and mail rows
+                        // must not inherit the previous person's anchor.
+                        t.reply_to = t.pairs.iter().find(|p| p.native.as_ref() == Some(&id)).map(|p| p.telegram).filter(|id| *id > 0);
                         t.last=Some(id);
                         store.update(&t)?;
                         continue;
                     }
                     if text.is_empty() {
-                        let row = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id));
-                        if let Some(text) = row.and_then(|row| row["text"].as_str()) {
-                            recognise(&mut t, &id, text);
+                        if t.place.private {
+                            let row = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id));
+                            if let Some(text) = row.and_then(|row| row["text"].as_str()) {
+                                recognise(&mut t, &id, text);
+                            }
                         }
-                    } else {
+                    } else if t.place.private || t.reply_to.is_some_and(|id| id > 0) {
                         let ids = match bot.reply(t.place, &text,t.reply_to).await {
                             Ok(ids) => ids,
                             Err(code @ (403 | NO_TOPIC)) if !t.place.private => {
@@ -544,6 +560,12 @@ where
                             }
                             // The owner stopped the bot: the message waits for them.
                             Err(403) => break,
+                            Err(400) if !t.place.private => {
+                                // The reply was refused, so the group may have
+                                // deleted its target. Do not carry it forward.
+                                t.reply_to = None;
+                                vec![]
+                            }
                             Err(code) => {
                                 herder::qlog!("telegram mirror: a message was refused with {code}, going on");
                                 vec![]

@@ -33,6 +33,10 @@ fn history() {
         changes(&t, &page, false, false, None).unwrap(),
         vec![("2".into(), String::new())]
     );
+    for (cursor, present) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true)] {
+        t.last = cursor.map(str::to_owned);
+        assert_eq!(page_contains_cursor(&t, &page), present, "{cursor:?}");
+    }
     t.last = Some("0".into());
     assert!(changes(&t, &page, false, false, None).is_none());
     assert_eq!(
