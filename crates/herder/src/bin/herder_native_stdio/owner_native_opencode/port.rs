@@ -98,26 +98,6 @@ impl ApplicationPort for OwnerApp {
                     }
                 }
             }
-            if matches!(
-                &request,
-                catalog::Request::Workflow(_) | catalog::Request::Block(_)
-            ) {
-                return self.workflows.call(identity, request).await;
-            }
-            if matches!(
-                &request,
-                catalog::Request::JobList(_)
-                    | catalog::Request::JobGet(_)
-                    | catalog::Request::JobCancel(_)
-            ) {
-                if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal)
-                {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        json!({"code":"unauthorized","effect":"none"}),
-                    ));
-                }
-                return self.workflows.call_jobs(identity, request).await;
-            }
             let request = match request {
                 catalog::Request::Wait(catalog::Wait::Register {
                     session_ref,

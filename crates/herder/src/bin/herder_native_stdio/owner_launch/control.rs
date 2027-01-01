@@ -6,6 +6,14 @@ pub(crate) struct Control {
     pub(crate) database: std::path::PathBuf,
 }
 impl BoundedFreshRootCreate for Control {
+    fn default_create_folder(&self) -> Option<String> {
+        self.create.default_create_folder()
+    }
+    fn account_create_models(&self) -> Vec<String> {
+        self.reader.lock().ok()
+            .and_then(|mut reader| reader.observed_models().ok())
+            .unwrap_or_default().into_iter().map(|model| model.id).collect()
+    }
     fn instance(&self) -> &InstanceRef {
         self.create.native_control().instance()
     }
