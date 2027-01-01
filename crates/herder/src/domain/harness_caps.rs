@@ -168,37 +168,33 @@ impl HarnessCaps {
 
 /// A local create-model binding owns dispatch even when the caller supplied an override.
 pub(crate) fn workflow_target<'a>(
-    local: Option<(&'a str, &HarnessCaps)>,
+    local: Option<(&'a str, bool)>,
     requested: Option<&'a str>,
 ) -> (Option<&'a str>, bool) {
     match local {
-        Some((id, caps)) if caps.model_at_create => (Some(id), true),
-        _ => (requested, false),
+        Some((id, true)) => (Some(id), true),
+        Some((id, false)) => (requested.or(Some(id)), false),
+        None => (requested, false),
     }
 }
 
-pub(crate) fn leader_model(caps: &HarnessCaps, requested: Option<&str>) -> Option<String> {
+pub(crate) fn leader_model(model_at_create: bool, requested: Option<&str>) -> Option<String> {
     requested
-        .filter(|_| !caps.model_at_create)
+        .filter(|_| !model_at_create)
         .map(str::to_owned)
 }
 
 #[test]
 fn workflow_binding_and_leader_model() {
-    let standard = HarnessCaps::default();
-    let bound = HarnessCaps {
-        model_at_create: true,
-        ..Default::default()
-    };
     for (local, requested, expected) in [
         (
-            Some(("bound", &bound)),
+            Some(("bound", true)),
             Some("override"),
             (Some("bound"), true),
         ),
-        (Some(("default", &standard)), None, (None, false)),
+        (Some(("default", false)), None, (Some("default"), false)),
         (
-            Some(("custom", &standard)),
+            Some(("custom", false)),
             Some("override"),
             (Some("override"), false),
         ),
@@ -208,11 +204,11 @@ fn workflow_binding_and_leader_model() {
         assert_eq!(workflow_target(local, requested), expected);
     }
     assert_eq!(
-        leader_model(&standard, Some("model")).as_deref(),
+        leader_model(false, Some("model")).as_deref(),
         Some("model")
     );
-    assert_eq!(leader_model(&bound, Some("model")), None);
-    assert_eq!(leader_model(&standard, None), None);
+    assert_eq!(leader_model(true, Some("model")), None);
+    assert_eq!(leader_model(false, None), None);
 }
 
 /// A personal override has no explicit selector, but still needs a stop hook.

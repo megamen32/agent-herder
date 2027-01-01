@@ -1,0 +1,15 @@
+[Unit]
+Description=Observe Herder workflow schedules independently (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/agent-herder/herder.env
+EnvironmentFile=%h/.config/agent-herder/cron-watch-%i.env
+ExecStart=%h/agents-projects/.fleet-candidate/current/herder-http --watch-workflow-cron ${WORKFLOW_STORE} %H-%i
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=default.target

@@ -1,11 +1,13 @@
 //! Reuse OmniRoute's local usage endpoint for connected OpenRouter accounts.
 use crate::application::plan_accounts::is_insufficient_balance;
+use crate::application::read_cache::{self, Memo, sqlite_files};
 use reqwest::{Client, redirect::Policy};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    time::Duration,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 fn provider_keys(body: &Value) -> HashMap<String, String> {
@@ -235,21 +237,33 @@ fn merge_direct(mut account: Value, direct: &Value) -> Value {
     account
 }
 
+fn ids_memo() -> &'static Memo<Vec<String>> {
+    static MEMO: OnceLock<Memo<Vec<String>>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("omniroute credits connections"))
+}
+
 fn load() -> Option<(u16, String, Vec<String>, bool)> {
     let file = crate::application::router_quota::path("OMNIROUTE_HOME", ".omniroute", ".env")?;
     let text = super::opencodex_live_quota::read_small(&file, 256 * 1024)?;
     let (port, key) = settings(&text)?;
-    let db = Connection::open_with_flags(
-        file.with_file_name("storage.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
-    db.busy_timeout(Duration::from_millis(150)).ok()?;
-    let mut stmt = db.prepare("SELECT id FROM provider_connections WHERE provider='openrouter' AND is_active=1 ORDER BY priority,id LIMIT 65").ok()?;
-    let ids = stmt
-        .query_map([], |r| r.get(0))
-        .ok()?
-        .collect::<Result<Vec<String>, _>>()
+    let database = file.with_file_name("storage.sqlite");
+    let ids = ids_memo()
+        .get(
+            "openrouter",
+            &sqlite_files(&database),
+            read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400),
+            Instant::now(),
+            || {
+                let db = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|_| ())?;
+                db.busy_timeout(Duration::from_millis(150)).map_err(|_| ())?;
+                let mut stmt = db.prepare("SELECT id FROM provider_connections WHERE provider='openrouter' AND is_active=1 ORDER BY priority,id LIMIT 65").map_err(|_| ())?;
+                stmt.query_map([], |r| r.get(0))
+                    .map_err(|_| ())?
+                    .collect::<Result<Vec<String>, _>>()
+                    .map_err(|_| ())
+            },
+        )
         .ok()?;
     let (ids, partial) = limit_accounts(ids);
     Some((port, key, ids, partial))

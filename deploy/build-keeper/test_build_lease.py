@@ -2,6 +2,7 @@ import json, os, shutil, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 import build_lease as b
+import build_lease_disk as disk
 
 HERE = Path(__file__).parent
 
@@ -49,18 +50,63 @@ class Pure(unittest.TestCase):
             return {"pid": pid, "since": since, "gb": gb, "cores": 1}
         big, small, room = one(1, 0, 20), one(2, 10, 2), {"gb": 5, "cores": 9}
         for me, waiting, space, now, move in [
-            (small, [], room, 10, "run"), (small, [big], room, 20, "run"), (small, [big], room, 301, "wait"),
+            (small, [], room, 10, "run"), (small, [big], room, 20, "run"), (small, [big], room, 301, "run"),
             (big, [big, small], room, 301, "wait"), (big, [big], room, 600, "late"), (big, [big, small], {"gb": 25, "cores": 9}, 301, "run"),
             (small, [big], {"gb": 25, "cores": 9}, 20, "wait"), (small, [], {"gb": 5, "cores": 0}, 20, "wait"),
         ]:
             self.assertEqual(b.step(me, waiting, space, now, 600), move, (me["pid"], len(waiting), space, now))
+        self.assertEqual(b.step(small, [big], room, 301, 600, running=1), "wait")
 
-    def test_an_overloaded_disk_or_an_operator_holds_new_builds(self):
-        for stalls, before, busy in [((50, 12), False, False), ((5, 20), False, True), ((12, 5), True, True), ((5, 12), True, True), ((9, 9), True, False)]:
-            self.assertEqual(b.disk_busy(stalls, before), busy, (stalls, before))
-        self.assertEqual((b.hold(False, None), b.hold(True, "K3s heals"), "disk" in b.hold(True, None)), (None, "K3s heals", True))
+    def test_a_disk_held_build_does_not_block_an_unrelated_build(self):
+        older = {"pid": 1, "since": 0, "gb": 1, "cores": 1, "disk_wait": True}
+        newer = {"pid": 2, "since": 300, "gb": 1, "cores": 1}
+        room = {"gb": 9, "cores": 9}
+        self.assertEqual(b.step(newer, [older], room, 301, 600, running=1), "run")
+        self.assertEqual(b.step(newer, [older], room, 301, 600), "wait")
+        del older["disk_wait"]  # An installed-but-not-yet-exited old wrapper.
+        self.assertEqual(b.step(newer, [older], room, 301, 600, legacy_disk=True), "run")
+        self.assertEqual(b.step(newer, [older], room, 301, 600, legacy_disk=False), "wait")
+
+    def test_unrelated_hdd_stall_does_not_hold_an_nvme_build(self):
+        # server-100, 31 Dec 18:54 MSK: global I/O PSI full avg60 22.9%,
+        # four waiting, none running. The HDD was 89% utilized at 59 ms;
+        # the NVMe serving this build had only 1 ms latency.
+        # NVMe utilization was not recorded; even 100% at 1 ms must not hold it.
+        hdd, nvme = (89, 59), (100, 1)
+        self.assertIsNone(b.hold([nvme], None))
+        self.assertIsNone(b.hold([nvme], None, running=1))
+        self.assertIn("overloaded", b.hold([nvme, hdd], None, running=1))
+
+    def test_disk_load_cannot_hold_the_last_slot_but_an_operator_can(self):
+        for readings in ([(89, 59)], [(89, None)], [None], [], [(0, None)]):
+            with self.subTest(readings=readings):
+                self.assertIsNone(b.hold(readings, None))
+                self.assertEqual(b.hold(readings, "K3s heals"), "K3s heals")
+        self.assertIn("unknown", b.hold([None], None, running=1))
+        self.assertIn("unknown", b.hold([], None, running=1))
+        self.assertIn("overloaded", b.hold([(89, None)], None, running=1))
+        self.assertIsNone(b.hold([(0, None)], None, running=1))
         me, room = {"pid": 1, "since": 0, "gb": 1, "cores": 1}, {"gb": 9, "cores": 9}
         self.assertEqual([b.step(me, [], room, now, 600, "held") for now in (0, 599, 600)], ["wait", "wait", "late"])
+
+    def test_device_load_uses_counter_deltas(self):
+        before = disk.counters("20 0 0 1000 30 0 0 2000 0 1200 0")
+        after = disk.counters("22 0 0 1100 38 0 0 2490 0 2090 0")
+        self.assertEqual(disk.load((1, before), (2, after)), (89, 59))
+        self.assertEqual(disk.load((1, before), (2, before)), (0, None))
+        self.assertIsNone(disk.counters("invalid"))
+        self.assertIsNone(disk.load((1, after), (2, before)))
+        self.assertIsNone(disk.load(None, (2, after)))
+
+    def test_cargo_output_probe_forwards_directory_overrides(self):
+        argv, env = disk.cargo_probe(["+nightly", "-C", "rust", "--config=build.build-dir='scratch'",
+                                     "check", "--manifest-path", "foo/Cargo.toml", "--target-dir=/nvme/target",
+                                     "--", "--target-dir=ignored"])
+        self.assertEqual(argv, ["+nightly", "-C", "rust", "metadata", "--format-version", "1",
+                                "--no-deps", "--frozen", "--config", "build.build-dir='scratch'",
+                                "--manifest-path", "foo/Cargo.toml"])
+        self.assertEqual(env, {"CARGO_TARGET_DIR": "/nvme/target"})
+        self.assertIsNone(disk.cargo_probe(["check", "--manifest-path"]))
 
     def test_only_a_short_server_costs_a_build_and_only_the_youngest(self):
         for free, stall, before, short in [(30, 0, False, False), (3, 0, False, True), (6, 0, False, False), (6, 0, True, True), (9, 0, True, False),
@@ -179,6 +225,7 @@ class Live(unittest.TestCase):
 import sys, time
 sys.path.insert(0, {str(HERE)!r})
 import build_lease as b
+import build_lease_disk as disk
 began, b.PATIENT = time.monotonic(), 3
 b.server = lambda: (1 if 2 < time.monotonic() - began < 9 else 90, 100, 0)
 b.measure = lambda folder: {{"gb": 5, "cpu": 1}}

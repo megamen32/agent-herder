@@ -120,7 +120,8 @@ async fn run(state_dir: &Path, profiles: &BTreeMap<String, PathBuf>) -> io::Resu
         crate::qlog!("Claude Web usage: pending report receipt unavailable");
     }
     if !due(state.attempted, now) {
-        return Ok(state.attempted);
+        // Retry pending delivery without opening another provider scan.
+        return Ok(state.attempted.filter(|_| state.pending.is_none()));
     }
     state.attempted = Some(now);
     state
@@ -169,13 +170,15 @@ async fn run(state_dir: &Path, profiles: &BTreeMap<String, PathBuf>) -> io::Resu
         publish(&path, &state)?;
         flush(store, &path, &mut state, post_at)?;
     }
-    Ok(state.attempted)
+    Ok(state.attempted.filter(|_| state.pending.is_none()))
 }
 
 fn flush(store: &ChannelStore, path: &Path, state: &mut State, now: i64) -> io::Result<()> {
     if let Some(pick) = &state.pending {
-        if notice::send(store, pick, now)? {
-            state.reported = Some(now);
+        match notice::send(store, pick, now)? {
+            notice::Delivery::Delivered => state.reported = Some(now),
+            notice::Delivery::Retry => return Ok(()),
+            notice::Delivery::Expired => {} // A stale report must not block later reports.
         }
         state.pending = None;
         publish(path, state)?;

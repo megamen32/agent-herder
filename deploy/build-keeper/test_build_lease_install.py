@@ -38,7 +38,7 @@ class RolloutInstall(unittest.TestCase):
             repo = home / "repo"
             payload = repo / "deploy/build-keeper"
             payload.mkdir(parents=True)
-            for name in ("install.sh", "build_lease.py", "machines.json"):
+            for name in ("install.sh", "build_lease.py", "build_lease_disk.py", "build_lease_cargo.py", "machines.json"):
                 shutil.copyfile(HERE / name, payload / name)
 
             def git(*args):
@@ -60,10 +60,15 @@ class RolloutInstall(unittest.TestCase):
             target = installed / "build_lease.py"
             self.assertEqual(cargo.resolve(), target.resolve())
             self.assertEqual(target.read_bytes(), (HERE / "build_lease.py").read_bytes())
+            self.assertEqual((installed / "build_lease_cargo.py").read_bytes(),
+                             (HERE / "build_lease_cargo.py").read_bytes())
             self.assertEqual(installed.readlink(), Path("releases") / release_sha)
             self.assertEqual((bin_dir / "pytest").resolve(), target.resolve())
             self.assertEqual(foreign.readlink(), home / "other/deploy/build-keeper/build_lease.py")
             self.assertEqual(regular.read_text(), "not herder")
+            # The installed wrapper must start: everything it imports is installed beside it.
+            started = subprocess.run([sys.executable, str(target)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotIn("ModuleNotFoundError", started.stderr)
 
             settings = home / ".config/agent-herder/herder.env"
             settings.write_text("BUILD_LEASE_ENABLED=0\n")

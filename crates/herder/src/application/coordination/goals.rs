@@ -10,7 +10,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_task, follow_hint, owner_hint, topic_for_workspace,
+    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskDecision, TaskLine, Todo, decide_task, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -52,7 +52,7 @@ fn yes_or_no<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<bool>,
 #[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SetArgs {
+pub(super) struct SetArgs {
     topic: Option<String>,
     cwd: Option<String>,
     me: String,
@@ -96,6 +96,19 @@ struct SetArgs {
 }
 
 #[cfg(unix)]
+impl SetArgs {
+    /// An id, or a state nobody's own goal has, means a shared item.
+    pub(super) fn shared(&self) -> bool {
+        self.id.is_some() || self.follow.is_some() || self.state == Some(GoalState::Open)
+    }
+
+    /// The id of the caller.
+    pub(super) fn me(&self) -> &str {
+        self.me.trim()
+    }
+}
+
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListArgs {
@@ -106,6 +119,8 @@ struct ListArgs {
     cwd: Option<String>,
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    recent_goals: bool,
     start: Option<usize>,
     /// Branches only, in brief (goal_brief.rs). Without a topic this is the
     /// default; `false` asks for every item of every topic.
@@ -169,12 +184,84 @@ struct AnswerArgs {
 
 /// The named topic, else the one of the working folder.
 #[cfg(unix)]
-fn pick_topic(topic: Option<&str>, cwd: Option<&str>) -> Result<Option<String>, Code> {
+pub(super) fn pick_topic(topic: Option<&str>, cwd: Option<&str>) -> Result<Option<String>, Code> {
     match (topic, cwd) {
         (Some(topic), _) => validate_topic(topic).map(|topic| Some(topic.into())),
         (None, Some(cwd)) => topic_for_workspace(cwd).map(Some).ok_or("invalid_topic"),
         (None, None) => Ok(None),
     }
+}
+
+/// The decision on a change of a shared item, on the topic as it is: the
+/// letters the call writes follow from it. The mail border asks the same
+/// before anything is written, to know whom herder would tell.
+#[cfg(unix)]
+pub(super) fn item_decision(
+    store: &ChannelStore,
+    channel: &Channel,
+    topic: &str,
+    args: &SetArgs,
+    ctx: &Context,
+) -> Result<TaskDecision, Code> {
+    let me = args.me.trim();
+    let judged = args.kind_answer.as_deref().and_then(|answer| {
+        let (models, _) = worker_models::file::read(store);
+        hand_out::router_kind(&models, answer)
+    });
+    let (kind, kind_by, kind_reason) = match &args.kind {
+        Some(kind) => (Some(kind.clone()), args.kind_by.clone(), args.kind_reason.clone()),
+        None => judged.map_or((None, None, None), |(kind, reason)| (Some(kind), Some(args.kind_by.clone().unwrap_or_else(|| "router".into())), Some(reason))),
+    };
+    let line = TaskLine {
+        id: args.id.clone().unwrap_or_default(),
+        parent: args.parent.clone(),
+        level: args.level.clone(),
+        lead: args.lead.clone(),
+        measure: args.measure.clone(),
+        title: args.title.clone(),
+        area: args.area.clone(),
+        assignee: args.assignee.clone(),
+        needs_owner: args.needs_owner,
+        question: args.question.clone(),
+        choice: args.choice.clone().filter(|choice| !choice.answer.trim().is_empty()),
+        owner_said: args.say.clone(),
+        due: args.due.clone(),
+        after: args.after.clone(),
+        until: args.until.clone(),
+        remind: args.remind,
+        cwd: args.cwd.clone().filter(|path| std::path::Path::new(path).is_absolute()),
+        size: args.size.clone(),
+        gain: args.gain.clone(),
+        urgent: args.urgent,
+        kind,
+        kind_by,
+        kind_reason,
+        follow: args.follow,
+        trial: None, tries: None,
+        without_gpt: None,
+        goal: GoalLine {
+            from: me.to_owned(),
+            text: args.text.clone(),
+            check: args.check.clone(),
+            state: args.state,
+            note: args.note.clone(),
+            todos: args.todos.clone(),
+            session: args.session.clone(),
+            via: Some(ctx.via.clone()),
+            at: Some(ctx.at.clone()),
+        },
+    };
+    let clock = Clock {
+        now_ms: ctx.now_ms,
+        at: &ctx.at,
+        new_id: &ctx.new_id,
+    };
+    let fitting = if hand_out::is_hands(me) {
+        lessons::fitting(topic, lessons::read(topic), &lessons::read(lessons::COMMON))
+    } else { vec![] };
+    let line = lessons::taken(channel, topic, line, &fitting, ctx.now_ms);
+    let line = answered(channel, line, args.answer.as_ref(), args.answer_revision.as_deref(), ctx.now_ms);
+    decide_task(channel, topic, line, &clock)
 }
 
 fn left(goal: &Goal) -> usize {
@@ -214,7 +301,7 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
         let names = hand_out::every_name(models, &hand_out::steps(models, topic, task), hand_out::names(models, topic, task, size));
-        let route = worker_models::project_route(models, topic, &names);
+        let route = hand_out::route_for(models, topic, task, &names);
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
         let route = match folder { Some(folder) => hand_out::in_folder(models, route, folder), None => route };
@@ -407,17 +494,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?
                 .ok_or("topic_or_cwd_required")?;
             let path = store.topic_path(&topic).ok_or("invalid_topic")?;
-            // An id, or a state nobody's own goal has, means a shared item.
-            let shared = args.id.is_some() || args.follow.is_some() || args.state == Some(GoalState::Open);
+            let shared = args.shared();
             let own_session = args.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(canonical);
             let line = GoalLine {
                 from: args.me.trim().into(),
-                text: args.text,
-                check: args.check,
+                text: args.text.clone(),
+                check: args.check.clone(),
                 state: args.state,
-                note: args.note,
-                todos: args.todos,
-                session: args.session,
+                note: args.note.clone(),
+                todos: args.todos.clone(),
+                session: args.session.clone(),
                 via: Some(ctx.via.clone()),
                 at: Some(ctx.at.clone()),
             };
@@ -435,56 +521,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let waits = follows || args.question.is_some();
                 // The caller knows its session better than the connection does.
                 let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
-                let judged = args.kind_answer.as_deref().and_then(|answer| {
-                    let (models, _) = worker_models::file::read(store);
-                    hand_out::router_kind(&models, answer)
-                });
-                let (kind, kind_by, kind_reason) = match args.kind {
-                    Some(kind) => (Some(kind), args.kind_by, args.kind_reason),
-                    None => judged.map_or((None, None, None), |(kind, reason)| (Some(kind), Some(args.kind_by.unwrap_or_else(|| "router".into())), Some(reason))),
-                };
-                let line = TaskLine {
-                    id: args.id.unwrap_or_default(),
-                    parent: args.parent,
-                    level: args.level,
-                    lead: args.lead,
-                    measure: args.measure,
-                    title: args.title,
-                    area: args.area,
-                    assignee: args.assignee,
-                    needs_owner: args.needs_owner,
-                    question: args.question,
-                    choice: args.choice.filter(|choice| !choice.answer.trim().is_empty()),
-                    owner_said: args.say,
-                    due: args.due,
-                    after: args.after,
-                    until: args.until,
-                    remind: args.remind,
-                    cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
-                    size: args.size,
-                    gain: args.gain,
-                    urgent: args.urgent,
-                    kind,
-                    kind_by,
-                    kind_reason,
-                    follow: args.follow,
-                    trial: None, tries: None,
-                    without_gpt: None,
-                    goal: line,
-                };
-                let clock = Clock {
-                    now_ms: ctx.now_ms,
-                    at: &ctx.at,
-                    new_id: &ctx.new_id,
-                };
-                let fitting = if hand_out::is_hands(&me) {
-                    lessons::fitting(&topic, lessons::read(&topic), &lessons::read(lessons::COMMON))
-                } else { vec![] };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
-                        let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
-                        let line = answered(channel, line, args.answer.as_ref(), args.answer_revision.as_deref(), ctx.now_ms);
-                        match decide_task(channel, &topic, line, &clock) {
+                        match item_decision(store, channel, &topic, &args, &ctx) {
                             Ok(decision) => {
                                 let now = super::goal_tree::after(channel, &decision.task);
                                 let hint = super::goal_tree::with_hint(&now, &decision.task, plan_hint(channel, &decision.task));
@@ -610,14 +649,14 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 return Ok(json!({"answer": hand_out::pr_ask(said.outcome, said.pr.as_deref(), &said.result)}));
             }
             let (models, _) = worker_models::file::read(store);
-            let (models, limits) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {
+            let (models, limits, targets) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {
                 super::worker_limits::for_start(store, models, ctx.now_ms / 1000)
-            } else { (models, Value::Null) };
+            } else { (models, Value::Null, Default::default()) };
             let mut models = models;
             if let Some(jobs) = jobs.filter(|_| args.start.is_some() && models.ladder.is_some()) {
                 models.tried = super::model_results_read::tried(store, jobs);
             }
-            let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
+            let mut slots = hand_out::Slots::read(&models, limits, &targets, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
                 let members: std::collections::BTreeSet<String> = models.places.values().flat_map(|place| place.members.clone()).collect();
                 if !members.is_empty() {
@@ -670,7 +709,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     questions_complete &= complete;
                     questions_complete &= super::wait_questions::newest(&mut question_rows);
                 }
-                let shown = shown(&channel, args.all);
+                let mut shown = shown(&channel, args.all);
+                if args.recent_goals && !args.all {
+                    shown.extend(activity::recent_done(&channel, ctx.now_ms));
+                }
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
@@ -678,7 +720,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| {
-                    let mut row = goal_json(topic, goal);
+                    let mut row = if args.recent_goals {
+                        activity::board_goal_json(topic, &channel, goal)
+                    } else {
+                        goal_json(topic, goal)
+                    };
                     if personal::silent(goal, ctx.now_ms) {
                         row["silent"] = json!(true);
                     }
@@ -698,6 +744,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         _ => Err("unsupported".into()),
     }
 }
+
+#[cfg(unix)]
+#[path = "goal_activity.rs"]
+mod activity;
 
 #[cfg(test)]
 #[path = "goals_tests.rs"]
