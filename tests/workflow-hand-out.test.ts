@@ -4,6 +4,8 @@ import main, { isoTime, currentPlaces, deadRunNote, failure, keptPlaces, parts, 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
 
+const minutes = 60_000;
+
 const pr = "https://github.com/team/project/pull/8";
 const done = { outcome: "done", result: "pushed", pr };
 /** An item whose worker answers with a PR; `looks` are the states GitHub shows. */
