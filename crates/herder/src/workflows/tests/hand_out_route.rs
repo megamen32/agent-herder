@@ -327,6 +327,76 @@ fn a_run_without_new_exports_reads_nothing_again() {
     assert_eq!((reviews, stores, listed), (0, 0, 0), "nothing is read again without fresh exports");
 }
 
+/// The answer the hand-out gives herder for the one item when every model it asks ends with `error`.
+/// `class` is what the engine wrote about the failure; empty: a journal from before it did.
+fn the_answer(route: &Value, class: &str, error: &str) -> Value {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let start = json!({"id": "one", "topic": "plan", "me": "herder-hands-job", "folder": "/", "prompt": "do it", "route": route});
+    let (mut journal, mut told) = (Journal::new(), Value::Null);
+    for _ in 0..40 {
+        let calls = match run_step(&source, &journal, &json!({})) {
+            StepResult::Completed(_) => break,
+            StepResult::Suspended(calls) => calls,
+            other => panic!("{other:?}"),
+        };
+        for call in calls {
+            let answer = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                ("agent.ask", _) => {
+                    let action = if call.args["has_fallback"] == true { "fallback" } else { "fail" };
+                    let mut failure = json!({"action": action, "error": error, "unsent": false, "busy": false});
+                    if !class.is_empty() { failure["class"] = json!(class); }
+                    Err(format!("workflow_ask:{failure}"))
+                }
+                (_, Some("goal_list")) => Ok(json!({"start": [start], "held": []})),
+                (_, Some("goal_set")) => {
+                    if call.args["args"]["answer"].is_object() { told = call.args["args"]["answer"].clone(); }
+                    Ok(json!({}))
+                }
+                _ => Ok(json!({})),
+            };
+            journal.insert(call.key, match answer {
+                Ok(value) => JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 },
+                Err(error) => JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 },
+            });
+        }
+    }
+    assert!(told.is_object(), "the hand-out does not end: {told}");
+    told
+}
+
+/// Server-100, 30.12 18:44–18:55: the last place of a route refused the sign-in (401). The item went
+/// back to its author as blocked with a bare provider error. It returns to the list open for an hour,
+/// and herder is told which place refused, as its instance and model.
+#[test]
+fn a_refused_sign_in_at_the_last_place_gives_the_item_back_to_the_list_and_names_the_place() {
+    use crate::application::coordination::channel::{GoalState, fold};
+    use crate::application::coordination::hand_out;
+    let place = |model: &str| json!({"instance": "oc", "model": model});
+    let refused = r#"OpenCode turn reported an error: {"cause":"auth","class":null,"httpStatus":401,"message":"invalid api key"}"#;
+    let channel = fold("{\"type\":\"task\",\"id\":\"one\",\"from\":\"lead\",\"text\":\"do one\",\"size\":\"S\"}\n");
+    for (route, class, expected) in [
+        (json!([place("p/m")]), "sign_in", Some("oc/p/m")),
+        (json!([place("p/m"), place("p/n")]), "sign_in", Some("oc/p/n")),
+        (json!([place("p/m")]), "transient", None),
+        (json!([place("p/m")]), "", None),
+    ] {
+        let told = the_answer(&route, class, refused);
+        let answer: hand_out::Answer = serde_json::from_value(told.clone()).unwrap();
+        let got = hand_out::change(&channel.tasks["one"], &answer, 1_798_938_382_000);
+        let ended = (told["outcome"].as_str(), got.state, got.assignee.as_deref());
+        if let Some(place) = expected {
+            assert_eq!(ended, (Some("sign_in_refused"), GoalState::Open, Some("")), "{route}");
+            for text in [told["result"].as_str().unwrap(), got.note.as_str()] {
+                assert!(text.contains(place) && text.contains("invalid api key"), "{text}");
+            }
+            assert_eq!(got.due.as_deref(), Some("2027-01-03T02:06:22.000Z"), "as long as the place is passed over");
+        } else {
+            // Not a refusal: the error says nothing about the item, so a fresh worker gets it before its author does.
+            assert_eq!(ended, (Some("lost"), GoalState::Open, Some("")), "{route} {class}");
+        }
+    }
+}
+
 /// The sandbox has no `Date`: 30.12 every run that put an item off died with "not a function".
 #[test]
 fn an_item_put_off_gets_its_time_in_the_real_sandbox() {

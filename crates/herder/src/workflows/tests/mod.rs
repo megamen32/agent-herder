@@ -20,6 +20,7 @@ mod hand_out_nonce;
 mod daily_check;
 mod journal_store;
 mod hand_out_route;
+mod sign_in_refused;
 #[cfg(unix)]
 mod hand_out_revision;
 mod release_sync;
