@@ -82,4 +82,6 @@ directory, `chatgpt-wake-bindings.json`), mode `0600`, containing digests only.
 - OpenAI MCP Events (`events/subscribe` with a verified callback URL) is the
   documented push mechanism for Work/Cloud chats. The BezHands Hub does not
   expose `events/list`, `events/subscribe` and `events/unsubscribe` today, so
-  this path is not available without extending that hub.
+  this path is not available without extending that hub. Herder's [direct
+  MCP Events push stream](mailbox-mcp-events.md) supports clients that hold
+  an SSE connection; it does not add webhook support to the Hub.

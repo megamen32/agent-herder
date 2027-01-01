@@ -12,4 +12,4 @@ mod tests;
 
 pub(super) use launch::launch;
 pub(super) use list::list;
-pub(super) use tick::tick;
+pub(super) use tick::{next_poll, tick};

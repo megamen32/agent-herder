@@ -50,7 +50,8 @@ impl WorkflowApplication {
             .unwrap_or_default();
         // An explicit {questions: true} opts in without a leader; a declared
         // leader opts every structured-less ask in unless it opts out.
-        let questions = schema.is_none()
+        let coordinator_topic = args["coordinator_topic"].as_str().filter(|topic| !topic.trim().is_empty());
+        let questions = coordinator_topic.is_some() || schema.is_none()
             && (call.args["questions"] == true
                 || leader_config(
                     saved_job
@@ -146,10 +147,13 @@ impl WorkflowApplication {
         let mut prompt = original.to_owned();
         if let Some(session_ref) = prior_session {
             if reuse {
-                prompt = format!(
-                    "The previous turn ended with: {}. Continue the same task from where you stopped; do not restart; check git status first.",
-                    previous["last_error"].as_str().unwrap_or("route retry"),
-                );
+                // A proven-unsent busy retry is still the original turn, not a continuation.
+                if previous["retrying"] != "busy" || previous["dispatched"] == true {
+                    prompt = format!(
+                        "The previous turn ended with: {}. Continue the same task from where you stopped; do not restart; check git status first.",
+                        previous["last_error"].as_str().unwrap_or("route retry"),
+                    );
+                }
             } else {
                 let old_port = if previous["remote"] == true {
                     FLEET.get()
@@ -200,6 +204,11 @@ impl WorkflowApplication {
                 };
                 prompt.push_str(&super::handoff::note(work.as_ref(), last, super::handoff::clean));
             }
+        }
+        if let Some(revised) = current["revised_brief"].as_str() {
+            // A new generation of this ask stays in the same child. Its new
+            // brief supersedes the original instructions and any retry text.
+            prompt = revised.to_owned();
         }
         let inherited = if reuse { previous } else { &Value::Null };
         let existing = if current["session_ref"].is_string() {
@@ -337,11 +346,14 @@ impl WorkflowApplication {
             fail(&error);
             return;
         }
-        if !is_codex && let Some(schema) = &schema {
+        if (!is_codex || coordinator_topic.is_some()) && let Some(schema) = &schema {
             prompt.push_str("\n\nAnswer with ONLY one JSON object matching this schema: ");
             prompt.push_str(&schema.to_string());
         }
         if questions {
+            if coordinator_topic.is_some() {
+                prompt.push_str("\n\nSend questions to the project coordinator only, using the following JSON instead of opening a question form or asking the owner.");
+            }
             prompt.push_str(QUESTION_PREAMBLE);
         }
         let settings = (is_codex && (effort.is_some() || schema.is_some())).then(|| {
@@ -349,7 +361,7 @@ impl WorkflowApplication {
                 model: None,
                 reasoning_effort: effort.clone(),
                 service_tier: None,
-                output_schema: schema.clone(),
+                output_schema: schema.clone().filter(|_| coordinator_topic.is_none()),
             }
         });
         let request_key = format!("{id}:{}:g{generation}", call.key);
@@ -385,8 +397,9 @@ impl WorkflowApplication {
         let now = unix_ms();
         let fields = json!({"dispatched":true,"dispatched_at":now,"last_activity_at":now,
             "delivery_key":request_key,"awaiting_receipt":true,"turn_id":null,
-            "last_message_id":inherited["last_message_id"],"effort":effort,"is_codex":is_codex,
+            "last_message_id":current.get("revised_brief").map_or(&inherited["last_message_id"], |_| &current["last_message_id"]),"effort":effort,"is_codex":is_codex,
             "schema_attempts":0,"schema_retries":schema_retries,"schema":schema,"questions":questions,
+            "coordinator_topic":coordinator_topic,
             "sent_prompt":super::sent_prompt::mark(&prompt, now)});
         let prompt_digest = digest(prompt.as_bytes());
         let deliver = catalog::Request::Deliver(catalog::Deliver::Session {
@@ -499,13 +512,14 @@ impl WorkflowApplication {
                 dispatch["delivery_key"] = json!(request_key);
                 dispatch["awaiting_receipt"] = json!(needs_receipt);
                 dispatch["turn_id"] = json!(turn_id);
-                dispatch["last_message_id"] = inherited["last_message_id"].clone();
+                dispatch["last_message_id"] = fields["last_message_id"].clone();
                 dispatch["effort"] = json!(effort);
                 dispatch["is_codex"] = json!(is_codex);
                 dispatch["schema_attempts"] = json!(0);
                 dispatch["schema_retries"] = json!(schema_retries);
                 dispatch["schema"] = json!(schema);
                 dispatch["questions"] = json!(questions);
+                dispatch["coordinator_topic"] = json!(coordinator_topic);
             }
         });
         if !is_codex && effort.is_some() {

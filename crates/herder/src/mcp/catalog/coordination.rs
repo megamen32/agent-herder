@@ -358,6 +358,8 @@ pub(super) struct GoalAnswer {
     result: String,
     /// How many times you had to ask the worker again.
     again: Option<u32>,
+    /// The PR address the work ended in.
+    pr: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -424,31 +426,31 @@ struct ProgressShow {
 #[allow(dead_code)]
 pub(super) struct GoalList {
     topic: Option<String>,
-    /// Your member name: the first time in a topic with a goal, `tree` says
-    /// the goal and the direction your items serve.
+    /// Member name; first topic read: `tree` gives your goal/direction.
     me: Option<String>,
     cwd: Option<String>,
     /// Also done and cancelled goals.
     all: Option<bool>,
-    /// Items to start now in the selected topic or, without topic/cwd, every project except those with handOut false, with at most min(start, parallel) in work per project.
+    /// Start items in topic/cwd or all handOut-enabled projects, up to min(start, parallel) each.
     start: Option<u32>,
-    /// Branches of the plan tree only, as a tree: title, need, measure,
-    /// counts, last decision, question. Without topic it fits 8 KB and counts
-    /// what did not fit per topic.
+    /// Plan branches: title, need, measure, counts, decision, question. All topics: 8 KB + omitted counts per topic.
     brief: Option<bool>,
-    /// With topic: one item with its full text, path, child items, sessions and waits.
+    /// Topic item: full text, path, children, sessions, waits.
     id: Option<String>,
-    /// Authorized session_ref: items that this session works or worked on.
+    /// session_ref: items this session works or worked on.
     session: Option<String>,
-    /// For the hand-out: which of these members of the mail is free, and the
-    /// one letter for it. {topic, id, members, rooms?, prompt, folder}
+    /// Hand-out free member + letter: {topic,id,members,rooms?,prompt,folder}.
     hand: Option<serde_json::Value>,
-    /// For the hand-out: what an item given to a member says now.
-    /// {topic, id, member, givenMs, letterTopic, letterSeq?, takeMs?, quietMs?}
+    /// Hand-out status: {topic,id,member,givenMs,letterTopic,letterSeq?,takeMs?,quietMs?}.
     watch: Option<serde_json::Value>,
-    /// What each model did with the items of the hand-out, per size: the
-    /// table of the page «Сколько стоили дела».
+    /// Check {outcome,result,pr?}; returned `answer` is the note for retry.
+    answer: Option<serde_json::Value>,
+    /// Hand-out model results by item size (costs page).
     results: Option<bool>,
+    /// Newest unanswered mailbox questions: first line only; waitQuestionsComplete is false if bounded output omits rows or recipients.
+    wait_questions: Option<bool>,
+    /// Bounded resource queue graph via authorized status read.
+    wait_resources: Option<bool>,
 }
 
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {

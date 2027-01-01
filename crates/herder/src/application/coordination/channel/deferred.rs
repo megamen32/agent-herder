@@ -116,7 +116,12 @@ pub(super) fn leaf(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
                 let freed = last_prerequisite_close(channel, task);
                 let asked_at = due.max(changed_ms(task)).max(freed);
                 let waiting = asked_at.is_some_and(|at| now_ms - at < ANSWER_MS);
-                if task.assignee.is_some() && waiting {
+                // A reply to the hand-out letter can count as taking the
+                // item without changing it to Active. Leave its timeout to
+                // the hand-out, with the same stale fallback as Active.
+                let reserved = task.member_reservation
+                    && asked_at.is_some_and(|at| now_ms - at < HOLD_MS);
+                if task.assignee.is_some() && (waiting || reserved) {
                     Standing::Asked
                 } else {
                     Standing::Free

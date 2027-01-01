@@ -230,21 +230,10 @@ impl DependencySource {
         }
     }
     fn gate_identity(&self) -> Result<(u64, u64)> {
-        let m = std::fs::symlink_metadata(&self.authority.gate).map_err(|_| "scope_unavailable")?;
-        if !m.is_file() {
-            return Err("scope_unavailable");
-        }
-        Ok((m.dev(), m.ino()))
+        gate_identity(&self.authority)
     }
     fn authority_ref(&self) -> Result<String> {
-        let bytes = serde_json::to_vec(&(
-            &self.authority.db,
-            &self.authority.gate,
-            &self.authority.generation,
-            self.gate_identity()?,
-        ))
-        .map_err(|_| "scope_unavailable")?;
-        Ok(super::wait_automation::hex(&Sha256::digest(bytes)))
+        authority_reference(&self.authority)
     }
     pub(super) fn grants(
         &self,
@@ -367,56 +356,8 @@ impl DependencySource {
     /// `stop_blocks`: a person's stop refuses the proof. Only an observation
     /// that reports and never acts passes `false` (see `stop_blocks_read`).
     pub(super) fn validate_with(&self, proof: &SessionProof, writer: &Writer, stop_blocks: bool) -> Result<()> {
-        if proof.authority_ref != self.authority_ref()?
-            || proof.authority_generation != self.authority.generation
-            || proof.owner.harness != self.harness
-            || proof.owner.address().instance != self.instance
-        {
-            return Err("session_binding_changed");
-        }
-        if let Some(native) = cloud_wait_session(&proof.session_ref) {
-            if native != proof.owner.native_session_id {
-                return Err("session_binding_changed");
-            }
-            let held = writer.connection().query_row(
-                "SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL)
-                 OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",
-                [], |row| row.get::<_, bool>(0),
-            ).map_err(|_| "store_unavailable")?;
-            return if held && stop_blocks {
-                Err("human_stop_active")
-            } else {
-                Ok(())
-            };
-        }
-        let address = proof.owner.address();
-        let binding = super::ReceiptBinding {
-            intent_id: "wait-proof",
-            principal: &self.principal.0,
-            target_ref: &proof.session_ref,
-            request_key: "wait-proof",
-            address: &address,
-        };
-        if !super::scope_identity_valid(
-            writer.connection(),
-            &binding,
-            &proof.scope_generation,
-            &proof.authority_generation,
-        )
-        .map_err(|_| "scope_unavailable")?
-        {
-            return Err("session_binding_changed");
-        }
-        if !stop_blocks {
-            return Ok(());
-        }
-        if super::scope_held(writer.connection(), &binding).map_err(|_| "scope_unavailable")? {
-            return Err("human_stop_active");
-        }
-        if stop_epochs(writer.connection(), &proof.session_ref)? != proof.stop_epochs {
-            return Err("human_stop_generation_changed");
-        }
-        Ok(())
+        SnapshotProofScope::new(&self.authority, &self.principal.0, &self.instance, &self.harness)?
+            .validate(writer.connection(), proof, stop_blocks)
     }
     pub(super) async fn turn(self: &Arc<Self>, proof: &SessionProof) -> Result<Option<NativeTurn>> {
         self.read_turn(proof, None).await
@@ -443,6 +384,91 @@ impl DependencySource {
             }
             Ok(turn)
         })
+    }
+}
+
+// The action path and read-only wait projection use the same local authority
+// identity and proof validation, without opening new grants or taking a writer gate.
+fn gate_identity(authority: &ScopedAuthority) -> Result<(u64, u64)> {
+    let m = std::fs::symlink_metadata(&authority.gate).map_err(|_| "scope_unavailable")?;
+    if !m.is_file() {
+        return Err("scope_unavailable");
+    }
+    Ok((m.dev(), m.ino()))
+}
+fn authority_reference(authority: &ScopedAuthority) -> Result<String> {
+    let bytes = serde_json::to_vec(&(
+        &authority.db,
+        &authority.gate,
+        &authority.generation,
+        gate_identity(authority)?,
+    )).map_err(|_| "scope_unavailable")?;
+    Ok(super::wait_automation::hex(&Sha256::digest(bytes)))
+}
+
+pub(super) struct SnapshotProofScope<'a> {
+    authority_ref: String,
+    authority_generation: &'a str,
+    principal: &'a str,
+    instance: &'a InstanceRef,
+    harness: &'a str,
+}
+impl<'a> SnapshotProofScope<'a> {
+    pub(super) fn new(authority: &'a ScopedAuthority, principal: &'a str, instance: &'a InstanceRef, harness: &'a str) -> Result<Self> {
+        Ok(Self { authority_ref: authority_reference(authority)?, authority_generation: &authority.generation,
+            principal, instance, harness })
+    }
+    pub(super) fn validate(&self, connection: &rusqlite::Connection, proof: &SessionProof, stop_blocks: bool) -> Result<()> {
+        if proof.authority_ref != self.authority_ref
+            || proof.authority_generation != self.authority_generation
+            || proof.owner.harness != self.harness
+            || &proof.owner.address().instance != self.instance
+        {
+            return Err("session_binding_changed");
+        }
+        if let Some(native) = cloud_wait_session(&proof.session_ref) {
+            if native != proof.owner.native_session_id {
+                return Err("session_binding_changed");
+            }
+            let held = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",
+                [], |row| row.get::<_, bool>(0),
+            ).map_err(|_| "store_unavailable")?;
+            return if held && stop_blocks {
+                Err("human_stop_active")
+            } else {
+                Ok(())
+            };
+        }
+        let address = proof.owner.address();
+        let binding = super::ReceiptBinding {
+            intent_id: "wait-proof",
+            principal: self.principal,
+            target_ref: &proof.session_ref,
+            request_key: "wait-proof",
+            address: &address,
+        };
+        if !super::scope_identity_valid(
+            connection,
+            &binding,
+            &proof.scope_generation,
+            &proof.authority_generation,
+        )
+        .map_err(|_| "scope_unavailable")?
+        {
+            return Err("session_binding_changed");
+        }
+        if !stop_blocks {
+            return Ok(());
+        }
+        if super::scope_held(connection, &binding).map_err(|_| "scope_unavailable")? {
+            return Err("human_stop_active");
+        }
+        if stop_epochs(connection, &proof.session_ref)? != proof.stop_epochs {
+            return Err("human_stop_generation_changed");
+        }
+        Ok(())
     }
 }
 
