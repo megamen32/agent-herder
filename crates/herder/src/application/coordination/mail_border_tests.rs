@@ -1,4 +1,5 @@
 use super::*;
+use super::super::channel::fold;
 
 fn models() -> WorkerModels {
     serde_json::from_value(json!({
@@ -141,14 +142,14 @@ fn only_a_project_with_a_rule_bans_and_the_warning_names_everyone_held() {
         (facts(&models, "astra-maha", None, None), Verdict::Banned { project: "films".into(), model: false }),
         (facts(&models, "stranger", None, None), Verdict::Unknown(vec!["account", "model"])),
     ];
-    let warning = Border { held: held(), none: true, item: false }.warning();
+    let warning = Border { held: held(), none: true, item: false, ..Border::default() }.warning();
     assert_eq!((warning["sent"].as_bool(), warning["code"].as_str(), warning["effect"].as_str()), (Some(false), Some(CODE), Some("none")), "{warning}");
     let message = warning["message"].as_str().unwrap();
     assert!(message.starts_with("owner_consent_needed: not sent to astra-maha: project films does not take gpt maha; stranger: herder does not know the account or model of stranger."), "{message}");
     assert!(message.contains("Ask the owner first") && message.contains("ownerSaid") && !message.contains("the others got it"), "{message}");
     assert_eq!(warning["refused"][1]["reason"], "herder does not know the account or model of stranger");
     assert_eq!(warning["pass"]["ownerSaid"], "<what the owner said, in quotes, after you asked them>");
-    let part = Border { held: held(), none: false, item: false }.message();
+    let part = Border { held: held(), none: false, item: false, ..Border::default() }.message();
     assert!(part.contains("of stranger; the others got it.") && part.contains("Ask the owner first"), "{part}");
 }
 
@@ -157,7 +158,7 @@ fn only_a_project_with_a_rule_bans_and_the_warning_names_everyone_held() {
 fn a_held_item_changes_nothing_and_says_so() {
     let models = models();
     let held = vec![(facts(&models, "astra-maha", None, None), Verdict::Banned { project: "films".into(), model: false })];
-    let warning = Border { held, none: true, item: true }.warning();
+    let warning = Border { held, none: true, item: true, ..Border::default() }.warning();
     assert_eq!((warning["sent"].as_bool(), warning["effect"].as_str()), (Some(false), Some("none")), "{warning}");
     let message = warning["message"].as_str().unwrap();
     assert!(message.starts_with("owner_consent_needed: nothing is changed, since herder would write to astra-maha: project films does not take gpt maha.") && message.contains("Ask the owner first"), "{message}");

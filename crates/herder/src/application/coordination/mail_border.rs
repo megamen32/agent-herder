@@ -12,7 +12,7 @@ use super::{
     channel::{
         Channel,
         address::{find_project, holder_of, parse_address},
-        fold, topic_for_workspace,
+        topic_for_workspace,
     },
     channel_store::ChannelStore,
     goals, hand_out,
@@ -21,10 +21,14 @@ use super::{
     worker_models::{self, Project, WorkerModels, allowed},
 };
 use serde_json::{Value, json};
-use std::{fs::OpenOptions, io, io::Write, path::Path};
+use std::{fs::OpenOptions, io, io::Write};
+
+#[path = "mail_border_sender.rs"]
+mod sender;
 
 pub const CODE: &str = "owner_consent_needed";
 const JOURNAL: &str = "mail-border.jsonl";
+const UNKNOWN_SENDER_PROJECT: &str = "Herder could not determine the sender's project, so it did not apply a project mail border. Give your working folder in cwd.";
 /// What the warning asks for, the same for every call.
 const ASK: &str = "This project bans that account or model, or herder cannot tell, which is its own fault and is written down. \
 Ask the owner first; with their word call again with ownerSaid set to what they said, in quotes. Herder writes the quote with what goes out.";
@@ -167,25 +171,6 @@ pub fn works_in(channel: &Channel, me: &str) -> bool {
             }))
 }
 
-/// Whether the call is made from inside the project: its folder holds `cwd`,
-/// or one of its topics shows `me` working there. A topic is folded only when
-/// its text names `me` at all.
-fn made_in(store: &ChannelStore, topic: &str, project: &Project, cwd: Option<&str>, me: &str) -> bool {
-    if cwd.is_some_and(|cwd| allowed::holds(topic, project, Path::new(cwd))) {
-        return true;
-    }
-    if me.is_empty() {
-        return false;
-    }
-    std::iter::once(topic)
-        .chain(project.parts.iter().map(String::as_str))
-        .filter_map(|name| store.topic_path(name))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter(|raw| raw.contains(&json!(me).to_string()))
-        .map(|raw| fold(&raw))
-        .any(|channel| works_in(&channel, me))
-}
-
 /// The channel of the project a `role@project` names. Every topic is read
 /// only when the name is no topic of its own.
 fn project_channel<'a>(
@@ -308,6 +293,7 @@ pub struct Border {
     none: bool,
     /// Herder's letters are written by the call itself, so nothing else of it changed either.
     item: bool,
+    sender_project_unknown: bool,
 }
 
 impl Border {
@@ -340,6 +326,10 @@ impl Border {
 
     /// The call went out to the others: its receipt says who was left out.
     pub fn merge(&self, result: &mut Value) {
+        if self.sender_project_unknown {
+            result["mailBorderWarning"] = json!(UNKNOWN_SENDER_PROJECT);
+            return;
+        }
         result["code"] = json!(CODE);
         result["refused"] = json!(self.rows());
         result["message"] = json!(self.message());
@@ -383,14 +373,23 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
     if hand_out::is_hands(&me) {
         return Ok(None);
     }
-    let projects: Vec<(&str, &Project)> = models.projects.iter()
-        .filter(|(_, project)| bans(project) && project.mail_asks_owner != Some(false))
-        .filter(|(topic, project)| made_in(store, topic, project, cwd.as_deref(), &me))
-        .map(|(topic, project)| (topic.as_str(), project))
-        .collect();
-    if projects.is_empty() {
+    let enabled = |project: &Project| bans(project) && project.mail_asks_owner != Some(false);
+    if !models.projects.values().any(enabled) {
         return Ok(None);
     }
+    // Resolve from *all* projects, including ones with no restrictions. Do not
+    // use a topic inferred from the addressee as evidence about the sender.
+    let Some((topic, project)) = sender::resolve(store, &models, cwd.as_deref(), args["topic"].as_str(), &me) else {
+        journal(store, json!({
+            "at": ctx.at, "atMs": ctx.now_ms, "me": me, "tool": name, "topic": args["topic"],
+            "missing": ["sender_project"], "message": UNKNOWN_SENDER_PROJECT,
+        }));
+        return Ok(Some(Border { sender_project_unknown: true, ..Border::default() }));
+    };
+    if !enabled(project) {
+        return Ok(None);
+    }
+    let projects = [(topic, project)];
     if name == "mailbox_post" {
         mailbox_address::settle_topic(store, name, args)?;
     }

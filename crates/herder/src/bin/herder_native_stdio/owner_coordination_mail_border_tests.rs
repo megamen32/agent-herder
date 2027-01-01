@@ -344,6 +344,53 @@ fn an_open_item_in_a_banned_project_holds_the_members_letters_from_any_folder() 
     assert_eq!(posts_in(&mail.store, "free", "worker"), ["the list is ready"]);
 }
 
+/// A coordinator can have work in two projects without importing one project's bans into the other.
+#[test]
+fn the_mail_border_uses_the_senders_current_project_not_all_their_projects() {
+    let mail = mail(settings());
+    for topic in ["free", "films"] {
+        let joined = direct(&mail.store, "mailbox_join", json!({
+            "topic": topic, "me": "coordinator", "role": "coordinator", "about": "coordinates the project",
+        }));
+        assert_eq!(joined["role"]["holder"], "coordinator", "{joined}");
+    }
+    direct(&mail.store, "mailbox_join", json!({"topic": "free", "me": "sonnet-own"}));
+    let letter = json!({
+        "topic": "free", "me": "coordinator", "text": "the list is ready", "to": ["sonnet-own"],
+    });
+    let sent = call(&mail.store, "mailbox_post", letter.clone());
+    assert_eq!(sent["post"]["to"], json!(["sonnet-own"]), "{sent}");
+    assert_eq!(posts_in(&mail.store, "free", "coordinator"), ["the list is ready"]);
+
+    let mut from_films = letter;
+    // The folder can identify the sender's project even when the recipient reads another topic.
+    from_films["cwd"] = json!("/srv/films/src");
+    from_films["text"] = json!("writing from films");
+    let held = call(&mail.store, "mailbox_post", from_films);
+    assert_eq!(held["code"], "owner_consent_needed", "{held}");
+    assert_eq!(held["refused"][0]["reason"], "project films does not use Claude Sonnet");
+    assert_eq!(posts_in(&mail.store, "free", "coordinator"), ["the list is ready"]);
+
+    // Without an explicit topic or cwd, the destination inferred from `to`
+    // is not proof of where this coordinator is working.
+    direct(&mail.store, "mailbox_join", json!({
+        "topic": "films", "me": "sonnet-own", "role": "cutter", "about": "cuts",
+    }));
+    let ambiguous = call(&mail.store, "mailbox_post", json!({
+        "me": "coordinator", "text": "no sender context", "to": ["cutter@films"],
+    }));
+    assert_eq!(ambiguous["post"]["to"], json!(["cutter"]), "{ambiguous}");
+    assert_eq!(posts(&mail.store, "coordinator"), ["no sender context"]);
+    let warning = ambiguous["mailBorderWarning"].as_str().unwrap();
+    assert!(warning.contains("could not determine the sender's project"), "{ambiguous}");
+    assert!(!warning.contains("films") && !warning.contains("free"), "{warning}");
+    let rows = journal(&mail.store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["missing"], json!(["sender_project"]));
+    assert_eq!(rows[0]["message"], warning);
+    assert!(rows[0].get("projects").is_none(), "{rows:?}");
+}
+
 #[test]
 fn the_written_setting_keeps_the_switch() {
     let dir = tempfile::tempdir().unwrap();
