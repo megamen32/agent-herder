@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh SSH Mac CI capacity
+
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=25s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

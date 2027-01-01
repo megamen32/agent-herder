@@ -43,6 +43,7 @@ pub mod adapters {
     pub mod quota_envelope;
     pub mod plan_pool;
     pub mod quota_providers;
+    pub mod session_record;
     pub mod skill_review;
     #[cfg(unix)]
     pub mod worker_accounts;
