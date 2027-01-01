@@ -2,9 +2,12 @@
 //!
 //! OpenCode forgets a server added through its API at the next reload, so the change goes
 //! into its files; OpenCode notices them by itself. The answer is what OpenCode shows then.
+mod native_skill_switch;
+use native_skill_switch::apply_native_skill_switch;
+
 use super::{
     connection::OpenCodeConnection,
-    extension_edit::{Edit, EditError, edit, server_json},
+    extension_edit::{edit, server_json, Edit, EditError},
     extension_files::Files,
     extensions::{self, ExtensionReadError, Place},
 };
@@ -12,9 +15,10 @@ use crate::{
     adapters::{
         ahap_contract::{Extension, ExtensionOutcome, ExtensionReceipt},
         ahap_dispatch::local_extensions,
+        skill_scope::finish_batch,
     },
     domain::{
-        extension_change::{ExtensionAction, ExtensionChange, plan_change},
+        extension_change::{plan_change, ExtensionAction, ExtensionChange},
         extensions::{ExtensionCaps, ExtensionKind, ExtensionScope},
     },
 };
@@ -28,7 +32,7 @@ use std::{
 };
 use tokio::{
     sync::Mutex,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{sleep, timeout, timeout_at, Instant},
 };
 
 /// The whole call must end before the 20 seconds an adapter call may take. A local server
@@ -171,12 +175,10 @@ fn server_targets(
         (ExtensionAction::Remove, all) => Ok(all.iter().map(PathBuf::from).collect()),
         // Only a removal has to clean every file; otherwise the last one wins in OpenCode too.
         (_, [.., last]) => Ok(vec![PathBuf::from(last)]),
-        (ExtensionAction::Add, []) => Ok(vec![
-            existing
-                .first()
-                .cloned()
-                .unwrap_or_else(|| config_files(folder)[0].clone()),
-        ]),
+        (ExtensionAction::Add, []) => Ok(vec![existing
+            .first()
+            .cloned()
+            .unwrap_or_else(|| config_files(folder)[0].clone())]),
         _ => Err("not_found_in_scope"),
     }
 }
@@ -190,6 +192,7 @@ fn server_rewrites(
         (ExtensionAction::Remove, _) => Edit::Remove,
         (ExtensionAction::Enable, _) => Edit::Enabled(true),
         (ExtensionAction::Disable, _) => Edit::Enabled(false),
+        (ExtensionAction::ProjectOnly, _) => return Err("action_unsupported"),
         (ExtensionAction::Add, Some(server)) => Edit::Put {
             server,
             force: change.force,
@@ -257,7 +260,7 @@ fn skill_step(
 }
 
 /// herder edits files of its own machine, so the instance has to be on it too.
-fn same_host(endpoint: &Url) -> bool {
+pub(super) fn same_host(endpoint: &Url) -> bool {
     endpoint.host_str().is_some_and(|host| {
         let ip = host
             .trim_start_matches('[')
@@ -305,14 +308,6 @@ fn set_skill(
     }
     .map_err(unwritable)?;
     Ok(Some(path))
-}
-
-fn permission_path(folder: &str) -> PathBuf {
-    config_files(folder)
-        .into_iter()
-        .rev()
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(folder).join("opencode.jsonc"))
 }
 
 /// An error means that nothing was changed.
@@ -413,36 +408,8 @@ fn is_skill_switch(change: &ExtensionChange) -> bool {
     change.kind == ExtensionKind::Skill
         && matches!(
             change.change,
-            ExtensionAction::Enable | ExtensionAction::Disable
+            ExtensionAction::Enable | ExtensionAction::Disable | ExtensionAction::ProjectOnly
         )
-}
-
-/// Only one batch edit is persisted. Each rejected name leaves the draft unchanged.
-fn plan_skill_switches(
-    text: &str,
-    changes: &[ExtensionChange],
-    before: &[Extension],
-) -> (String, Vec<Result<bool, &'static str>>) {
-    let mut next = text.to_owned();
-    let results = changes
-        .iter()
-        .map(|change| {
-            if !before.iter().any(|row| row.name == change.name) {
-                return Err("not_present");
-            }
-            let enabled = change.change == ExtensionAction::Enable;
-            match super::extension_edit::edit_skill_permission(&next, &change.name, enabled)
-                .map_err(refusal)?
-            {
-                Some(edited) => {
-                    next = edited;
-                    Ok(true)
-                }
-                None => Ok(false),
-            }
-        })
-        .collect();
-    (next, results)
 }
 
 pub async fn apply_many(
@@ -482,72 +449,64 @@ pub async fn apply_skill_switch(
     if !same_host(peer.endpoint()) {
         return Err("harness_files_not_on_this_host");
     }
-    let unread = |error| match error {
-        ExtensionReadError::ProjectNotFound => "project_not_found",
-        ExtensionReadError::Unavailable => "source_unavailable",
-    };
-    let project = first.project.as_deref();
-    let writer = WRITER.lock().await;
-    let config = extensions::get_config(peer, project)
+    // Both the journal and the native fallback use this writer guard.
+    let _writer = WRITER.lock().await;
+    if first.project.is_some() && first.change != ExtensionAction::ProjectOnly {
+        return apply_native_skill_switch(peer, changes).await;
+    }
+    let config = extensions::get(peer, "/api/config", None)
         .await
-        .map_err(unread)?;
-    let before = extensions::skill_inventory(peer, &config, project)
-        .await
-        .map_err(unread)?;
-    let place = extensions::place(&Value::Null, &config.value, project);
-    let home = place.home.ok_or("config_folder_unknown")?;
-    let folder = scope_folder(&place, first.scope()).ok_or("config_folder_unknown")?;
-    let files = Files::new(home);
-    let path = permission_path(&folder);
-    let previous = files.read(&path).map_err(|_| "config_unreadable")?;
-    let text = previous.as_deref().unwrap_or("{}\n");
-    let (next, results) = plan_skill_switches(text, changes, &before);
-    let confirmed = if next != text {
-        files
-            .write(&path, previous.as_deref(), &next)
-            .map_err(unwritable)?;
-        sleep(NOTICE).await;
-        extensions::get_config(peer, project).await.ok()
+        .map_err(|_| "source_unavailable")?;
+    let settings =
+        super::skill_scope::Settings::from_config(&config).ok_or("config_folder_unknown")?;
+    let available = if first.change == ExtensionAction::ProjectOnly {
+        Some(
+            extensions::list(peer, &[ExtensionKind::Skill], None)
+                .await
+                .map_err(|_| "source_unavailable")?,
+        )
     } else {
-        Some(config)
+        None
     };
-    drop(writer);
-    Ok(changes
-        .iter()
-        .zip(results)
-        .map(|(change, changed)| {
-            let changed = changed?;
-            let expected = change.change == ExtensionAction::Disable;
-            let disabled = confirmed
-                .as_ref()
-                .map(|config| config.skill_disabled(&change.name));
-            let effective = disabled == Some(expected);
-            if !changed && disabled.is_some() && !effective {
-                return Err("permission_rule_unoverridable");
-            }
-            Ok(ExtensionReceipt {
-                changed,
-                scope: change.scope(),
-                outcome: match (effective, expected) {
-                    (true, true) => ExtensionOutcome::Disabled,
-                    (true, false) => ExtensionOutcome::Working,
-                    _ => ExtensionOutcome::NotConfirmed,
-                },
-                status: disabled
-                    .map(|disabled| if disabled { "disabled" } else { "loaded" }.to_owned()),
-                error: (!effective).then(|| {
-                    if disabled.is_some() {
-                        "permission_rule_unoverridable"
+    let changes = changes.to_vec();
+    let (native, scoped) = tokio::task::spawn_blocking(move || {
+        let mut native = Vec::new();
+        let scoped = changes
+            .into_iter()
+            .map(|change| {
+                let managed = if let Some(available) = &available {
+                    if available.iter().any(|row| row.name == change.name) {
+                        Ok(true)
                     } else {
-                        "config_confirmation_failed"
+                        Err("not_present")
                     }
-                    .to_owned()
-                }),
-                source: None,
-                login: None,
+                } else {
+                    settings.has_policy(&change.name)
+                };
+                match managed {
+                    Ok(true) => Some(
+                        settings
+                            .switch(&change)
+                            .and_then(|receipt| receipt.ok_or("invalid_switch_receipt")),
+                    ),
+                    Ok(false) => {
+                        native.push(change);
+                        None
+                    }
+                    Err(code) => Some(Err(code)),
+                }
             })
-        })
-        .collect())
+            .collect();
+        (native, scoped)
+    })
+    .await
+    .map_err(|_| "config_confirmation_failed")?;
+    let native = if native.is_empty() {
+        Ok(vec![])
+    } else {
+        apply_native_skill_switch(peer, &native).await
+    };
+    Ok(finish_batch(scoped, native))
 }
 
 #[cfg(test)]
