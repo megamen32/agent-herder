@@ -62,7 +62,7 @@ fn remote_answer_bound(
     observed_prompt: Option<&str>,
 ) -> Result<Option<WorkflowCompletion>, String> {
     let (mut status, mut messages) = (status.clone(), messages.clone());
-    let normalized = observed_prompt.is_none() && remote_opencode::normalize(&mut status, &mut messages, turn_id);
+    let normalized = remote_opencode::normalize(&mut status, &mut messages, turn_id.or(observed_prompt));
     if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
         if observed_prompt.is_some() { return Ok(None); }
         return Err(failure
@@ -117,6 +117,9 @@ fn remote_answer_bound(
     // whatever user message the chat has last: a test delivery or a second ask into the same role chat must not
     // be taken for the answer.
     let window = if normalized {
+        if let Some(id) = observed_prompt && observed_window(list, id).is_none() {
+            return Ok(None);
+        }
         Some((0, list.len()))
     } else if let Some(id) = observed_prompt {
         let Some(window) = observed_window(list, id) else { return Ok(None); };
@@ -164,7 +167,8 @@ fn remote_answer_bound(
     let reply_ended = message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
         || message["id"].as_str().is_some_and(|id| {
             messages["page"]["ended_message_ids"].as_array().is_some_and(|ids| ids.iter().any(|ended| ended == id))
-        });
+        })
+        || observed_prompt.is_some_and(|id| remote_opencode::observed_stop(state, message, id));
     if normalized && (state != "idle" || message["phase"] != "stop" || message["completed"].is_null()
         || list.iter().any(|row| row["running_tool"] == true))
         || (text.is_empty() && message["phase"] != "stop")

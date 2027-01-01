@@ -576,7 +576,7 @@ pub fn decide_task(
         None => vec![],
     };
     // Herder's news about an item waits for other such news (`gather`).
-    let write_about = |to: Vec<String>, tag: Tag, text: &str, new_id: &str, about: Option<About>| {
+    let write_about = |to: Vec<String>, tag: Tag, text: &str, new_id: &str, about: Option<About>, nonce: Option<&str>| {
         let input = PostInput {
             from: &from,
             text,
@@ -586,7 +586,7 @@ pub fn decide_task(
             reply_to: None,
             paths: vec![],
             ttl_ms: None,
-            nonce: None,
+            nonce,
             via: line.goal.via.as_deref(),
             verified: false,
         };
@@ -598,28 +598,35 @@ pub fn decide_task(
         }
     };
     let write = |to: Vec<String>, tag: Tag, text: &str, new_id: &str| {
-        write_about(to, tag, text, new_id, None)
+        write_about(to, tag, text, new_id, None, None)
     };
     let about = |task: &Task, open: bool| Some(About::of(&task.id, open));
     // An offer says that the item is open; who does it or who closed it, not.
     let offered = asked.is_some() && !doing;
-    let post = mail.and_then(|(to, text)| write_about(vec![to], Tag::Important, &text, clock.new_id, about(&next, offered)));
+    let post = mail.and_then(|(to, text)| write_about(vec![to], Tag::Important, &text, clock.new_id, about(&next, offered), None));
+    let lost_delivery = super::super::hand_out::receipt_notice::filer(current, &next, &from)
+        .and_then(|filer| {
+            let nonce = format!("receipt-readback-{}", super::super::hand_out::brief_revision(&next.id, None));
+            let note = next.goal.note.as_deref().unwrap_or_default();
+            let text = format!("Shared list \"{topic}\", item {}: the original worker may still be running.\n{}", next.id, start_of(note));
+            write_about(vec![filer.into()], Tag::Important, &text, &format!("{}-receipt", clock.new_id), None, Some(&nonce))
+        });
     // Whoever closed the item reads in the answer what it released.
     let starts = free.iter().enumerate().filter_map(|(n, task)| {
         let to = starter(channel, task).filter(|to| *to != from)?;
         let text = format!("{}{}", letter(topic, task, &to), results(channel, task, &next));
-        write_about(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id), about(task, true))
+        write_about(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id), about(task, true), None)
     });
     let starts: Vec<String> = starts.collect();
     let owner = owner_ask::mail(channel, topic, (current, &next), &from, &told, clock.now_ms)
         .or_else(|| super::owner_say::mail(topic, current, &next));
     let owner = owner.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-owner", clock.new_id)));
     let open = next.goal.state == GoalState::Open;
-    let news = news.and_then(|(to, text)| write_about(to, Tag::Important, &text, &format!("{}-news", clock.new_id), about(&next, open)));
+    let news = news.and_then(|(to, text)| write_about(to, Tag::Important, &text, &format!("{}-news", clock.new_id), about(&next, open), None));
     // The worker is at it already; this can wait until its chat is awake.
     let first = follow::first_follower(topic, current, &next)
         .filter(|(to, _)| !blocked && post.is_none() && *to != from);
-    let first = first.and_then(|(to, text)| write_about(vec![to], Tag::Report, &text, &format!("{}-first", clock.new_id), about(&next, false)));
+    let first = first.and_then(|(to, text)| write_about(vec![to], Tag::Report, &text, &format!("{}-first", clock.new_id), about(&next, false), None));
     let asked = asked.filter(|_| post.is_some());
     let written = render_entry(&Entry::Task(line.clone()));
     let released = free.iter().map(|task| task.id.clone()).collect();
@@ -632,7 +639,7 @@ pub fn decide_task(
         told: if news.is_some() { told } else { vec![] },
         // The change comes last: if the write breaks off, the call is repeated
         // and a letter comes twice, but none is lost.
-        line: Some(post.into_iter().chain(starts).chain(news).chain(owner).chain(first).chain([written]).collect::<Vec<_>>().join("\n")),
+        line: Some(post.into_iter().chain(starts).chain(news).chain(owner).chain(lost_delivery).chain(first).chain([written]).collect::<Vec<_>>().join("\n")),
     })
 }
 

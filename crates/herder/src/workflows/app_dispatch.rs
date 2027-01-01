@@ -370,13 +370,15 @@ impl WorkflowApplication {
         });
         let request_key = format!("{id}:{}:g{generation}", call.key);
         // A transcript fallback needs evidence from before this exact wire prompt.
-        // Native local turns keep their receipt/reader path; a remote or generic
-        // owner with an authorized read port can observe its latest page.
+        // Keep the native receipt path, but also anchor hand-out work for readback
+        // when an authorized reader is available.
+        let is_hand_out = coordinator_topic.is_some_and(|topic|
+            archive_policy::item(original).is_some_and(|(item_topic, _)| item_topic == topic));
         let baseline_port = if mutating {
             None
         } else if via_fleet {
             Some(deliver_port)
-        } else if !is_codex {
+        } else if !is_codex || is_hand_out {
             host.reads.get()
         } else {
             None

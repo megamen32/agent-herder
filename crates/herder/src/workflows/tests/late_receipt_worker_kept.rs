@@ -226,6 +226,18 @@ async fn hand_out_keeps_the_worker_after_its_receipt_deadline() {
 
     let done = terminal_with_ticks(&app, &job.id).await;
     assert_eq!(done.state, JobState::Completed, "{done:?}");
+    let dispatch = done.metadata.as_ref().unwrap()["dispatch"]
+        .as_object()
+        .unwrap();
+    let worker = dispatch
+        .values()
+        .find(|row| row["hand_out_item"] == json!([TOPIC, ITEM]))
+        .unwrap();
+    assert_eq!(worker["observed_delivery"]["prompt_id"], "msg_prompt");
+    assert!(
+        worker["turn_id"].is_null(),
+        "no native receipt was fabricated"
+    );
     let item = child.goal("goal_list", json!({"topic":TOPIC,"id":ITEM}));
     assert_eq!(item["item"]["state"], "done", "{item}");
     assert_eq!(item["item"]["note"], PROOF, "{item}");

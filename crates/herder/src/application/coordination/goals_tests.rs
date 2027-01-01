@@ -74,6 +74,33 @@ fn an_answer_for_a_previous_brief_is_not_applied() {
     }
 }
 
+#[test]
+fn exhausted_receipt_readback_blocks_the_item_and_writes_one_letter_to_its_filer() {
+    let hands = "herder-hands-r";
+    let file = format!(r#"{{"type":"task","id":"a","from":"filer","text":"do","size":"S","state":"active","assignee":"{hands}"}}"#);
+    let channel = fold(&file);
+    let answer = hand_out::Answer {
+        outcome: hand_out::Ended::Lost,
+        result: format!("Error: {}: session:worker", hand_out::receipt_notice::EXHAUSTED),
+        again: 0, gpt_refused: false, until: None,
+    };
+    let line = || serde_json::from_value::<TaskLine>(json!({"id":"a","from":hands})).unwrap();
+    let clock = Clock { now_ms: 0, at: "1970-01-01T00:00:00Z", new_id: "post-id" };
+    let decide = |channel: &Channel| {
+        let task = answered(channel, line(), Some(&answer), None, 0);
+        decide_task(channel, "p", task, &clock).unwrap()
+    };
+    let decision = decide(&channel);
+    assert_eq!(decision.task.goal.state, GoalState::Blocked);
+    assert_eq!(decision.task.assignee.as_deref(), Some("filer"));
+    let saved = fold(&format!("{file}\n{}", decision.line.unwrap()));
+    assert_eq!(saved.posts.len(), 1);
+    assert_eq!(saved.posts[0].to, ["filer"]);
+    assert!(saved.posts[0].text.contains("session:worker"));
+    assert!(saved.posts[0].nonce.is_some());
+    assert!(decide(&saved).line.is_none());
+}
+
 /// Through a reread of the file: nobody holds the item, it starts after the reset, and a GPT refusal is kept.
 #[test]
 fn a_quota_answer_frees_the_item_until_the_reset_unless_somebody_else_has_it() {

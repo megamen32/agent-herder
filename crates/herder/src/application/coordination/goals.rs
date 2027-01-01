@@ -246,6 +246,18 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let Some((task, answer)) = task.zip(answer) else { return line };
     let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
     let worker_lost = answer.outcome == hand_out::Ended::Lost;
+    if worker_lost && hand_out::receipt_notice::exhausted(&answer.result)
+        && task.goal.state == GoalState::Active && hand_out::is_hands(&line.goal.from)
+    {
+        // The worker may still be running. Do not silently schedule a second
+        // worker to start the same item; the filer gets its session to inspect.
+        let goal = GoalLine {
+            state: Some(GoalState::Blocked),
+            note: Some(format!("{}\nRead the worker's session before starting it again.", answer.result)),
+            ..line.goal
+        };
+        return TaskLine { goal, assignee: Some(task.goal.from.clone()), without_gpt, ..line };
+    }
     // The edit can also land after the worker replied (for example during PR checks).
     // Compare under the topic lock; never save the old answer or count it as a failed try.
     if expected.is_some_and(|version| {
