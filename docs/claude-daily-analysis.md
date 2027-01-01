@@ -5,6 +5,12 @@ The existing recipe at deploy/workflows/claude-daily-analysis.ts has a UTC
 receipt; there is no second daily timer or replay mechanism. Manual runs may
 supply a focus and evidence instead of the scheduled invocation's default.
 
+The TypeScript recipe is a thin effects adapter for state reads, model asks and
+report logging. Focus and route validation, prompt construction, section checks,
+error classification and report formatting live in the deterministic Rust
+helpers in `crates/herder/src/workflows/daily_analysis.rs`; each helper is
+versioned and recomputed from journaled workflow inputs on replay.
+
 The recipe delegates one bounded, read-only diagnostic task to GPT and asks
 Claude to assess the retained evidence. Each role uses an explicit configured
 instance and model; a harness label alone does not choose an executor. The

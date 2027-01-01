@@ -7,13 +7,15 @@ interface AgentAskOptions { tools?: AgentTool[]; finalSchema?: unknown; instance
 declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string, options?: AgentAskOptions): Promise<T> };
 interface StepFacade {
   decide: typeof decide;
-  ask: typeof ask; agent: typeof agent; mcp: typeof mcp; deliver: typeof deliver;
+  ask: typeof ask; rust: typeof rust; agent: typeof agent; mcp: typeof mcp; deliver: typeof deliver;
   callback: typeof callback; sleep: typeof sleep; wait: typeof wait; git: typeof git;
   herder: typeof herder; log: typeof log; phase: typeof phase; now: typeof now;
   report: typeof report; artifact: typeof artifact; step: typeof step; exec: typeof exec;
 }
 interface StepOptions { deps: unknown; }
 declare function decide(name: string, args: unknown): Promise<any>;
+/** Run a deterministic, side-effect-free Rust host function. Only registered names are available. */
+declare function rust<T = unknown>(name: string, args: unknown): Promise<T>;
 /** Journal a named, dependency-addressed unit of work. Calls in its body must use the scoped facade. */
 declare function step<T>(name: string, fn: (s: StepFacade) => Promise<T> | T): Promise<T>;
 declare function step<T>(name: string, options: StepOptions, fn: (s: StepFacade) => Promise<T> | T): Promise<T>;
@@ -184,4 +186,3 @@ declare const state: {
   delete(key: string, revision: number): Promise<null>;
 };
 "#;
-

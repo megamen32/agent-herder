@@ -149,6 +149,7 @@ const __onCut = options => options && options.onCut ? { onCut: options.onCut } :
 const makeFacade = call => {
   const facade = {};
   facade.ask = (prompt, options = {}, schemaConstraint) => __ask(call, prompt, options, schemaConstraint);
+  facade.rust = (name, args) => call("rust", { name, args });
   facade.agent = (harness, model) => ({ ask: (prompt, options = {}) => __TOOL_OWNERS__.includes(harness) && (options.tools || options.finalSchema) ? call("agent.ask", { harness, model, prompt, options }) : facade.ask(prompt, { ...options, harness, model }) });
   facade.sleep = value => call("sleep", { value });
   facade.wait = condition => call("wait", condition);
@@ -203,7 +204,7 @@ const __step = async (parentCall, name, options, fn) => {
   return scopedCall("step", value === undefined ? { undefined: true } : { value }, stepKey).then(() => value);
 };
 const __global = makeFacade(__c);
-const { agent, sleep, wait, mcp, exec, git, herder, http, browser, state, deliver, callback, now, decide, log, report, phase, artifact, ask, autopilot, autopilotRun } = __global;
+const { agent, sleep, wait, mcp, exec, git, herder, http, browser, state, deliver, callback, now, decide, log, report, phase, artifact, ask, rust, autopilot, autopilotRun } = __global;
 const step = (name, options, fn) => __step(__c, name, options, fn);
 const mergeReviews = reviews => {
   const findings = reviews.flatMap(review => review.findings || []);
@@ -277,4 +278,3 @@ globalThis.clearTimeout = undefined;
 globalThis.clearInterval = undefined;
 Math.random = undefined;
 "#;
-

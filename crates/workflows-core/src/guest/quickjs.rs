@@ -10,8 +10,20 @@ use std::time::Instant;
 
 /// One replay step: runs `main(args)` against the journal; a missing entry suspends the step.
 pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
-    let ReplayInput { source, journal, args, key_scheme, tool_owners } = input;
-    let ReplayControls { cancelled, cpu, native_loader, synchronous_test_gate } = controls;
+    let ReplayInput {
+        source,
+        journal,
+        args,
+        key_scheme,
+        tool_owners,
+    } = input;
+    let ReplayControls {
+        cancelled,
+        cpu,
+        native_loader,
+        pure_call,
+        synchronous_test_gate,
+    } = controls;
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => return StepResult::Failed(error.to_string()),
@@ -40,6 +52,26 @@ pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResul
     let host_state = Arc::clone(&state);
     let host_call = Func::from(move |key: String, kind: String, args: String| -> String {
         let parsed_args = serde_json::from_str(&args).unwrap_or(Value::Null);
+        // Pure Rust helpers are recomputed from journaled workflow inputs. They
+        // have no external effect, so they do not need a separate replay protocol.
+        if kind == "rust" {
+            let result = parsed_args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workflow_rust_invalid_call".to_owned())
+                .and_then(|name| {
+                    let input = parsed_args.get("args").unwrap_or(&Value::Null);
+                    let handler = pure_call
+                        .as_ref()
+                        .ok_or_else(|| "workflow_rust_unavailable".to_owned())?;
+                    handler(name, input)
+                });
+            let answer = match result {
+                Ok(value) => serde_json::json!({"done": true, "ok": true, "value": value}),
+                Err(error) => serde_json::json!({"done": true, "ok": false, "error": error}),
+            };
+            return serde_json::to_string(&answer).expect("workflow Rust result serializes");
+        }
         let mut state = host_state
             .lock()
             .expect("workflow host state is not poisoned");

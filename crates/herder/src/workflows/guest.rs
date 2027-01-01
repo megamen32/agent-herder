@@ -1,6 +1,6 @@
 //! Host side of the guest: herder's harness list and controls over `workflows_core::guest`.
 use super::*;
-use workflows_core::guest::{KeyScheme, ReplayControls, ReplayInput, run_replay};
+use workflows_core::guest::{KeyScheme, PureCall, ReplayControls, ReplayInput, run_replay};
 #[cfg(test)]
 pub(super) use workflows_core::guest::PRELUDE;
 
@@ -16,7 +16,11 @@ pub(super) fn run_step_with_ask_keys(
     stable_ask_keys: bool,
 ) -> StepResult {
     let scheme = KeyScheme { stable_asks: stable_ask_keys, ..KeyScheme::CURRENT };
-    run_replay(replay_input(source, journal, args, scheme), ReplayControls::default())
+    let controls = ReplayControls {
+        pure_call: Some(daily_analysis_call()),
+        ..Default::default()
+    };
+    run_replay(replay_input(source, journal, args, scheme), controls)
 }
 
 pub(super) fn run_step_interruptible(
@@ -33,11 +37,16 @@ pub(super) fn run_step_interruptible(
         cancelled,
         cpu,
         native_loader,
+        pure_call: Some(daily_analysis_call()),
         #[cfg(test)]
         synchronous_test_gate,
         ..Default::default()
     };
     run_replay(replay_input(source, journal, args, key_scheme), controls)
+}
+
+fn daily_analysis_call() -> PureCall {
+    Arc::new(super::daily_analysis::rust_call)
 }
 
 fn replay_input<'a>(source: &'a str, journal: &'a Journal, args: &'a Value, key_scheme: KeyScheme) -> ReplayInput<'a> {

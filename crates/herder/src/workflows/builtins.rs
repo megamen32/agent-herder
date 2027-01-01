@@ -40,6 +40,8 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // - ask(prompt, { effort, schema }) uses model-family effort defaults and validates structured answers.
 //   Codex receives outputSchema; other harnesses receive the schema in the prompt. Invalid answers get
 //   at most two same-session corrections before the route falls back.
+// - rust(name, args) calls a registered deterministic Rust helper; helpers have no side effects and
+//   their results are recomputed from journaled workflow inputs on replay.
 // - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
 //   example herder("session_list", {}). Only operations that read are accepted,
 //   plus goal_set, mailbox_join and mailbox_post with a nonce; 20 s.
@@ -102,4 +104,3 @@ pub(super) fn builtin_workflows() -> Vec<WorkflowDefinition> {
         },
     ]
 }
-
