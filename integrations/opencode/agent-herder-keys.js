@@ -10,6 +10,7 @@ import { spawn } from "node:child_process"
 const OWN_TOOLS = new Set(["bash", "shell", "read", "edit", "multiedit", "write", "patch", "apply_patch", "grep", "glob", "list"])
 
 const RUN_HERDER = `
+if [ -n "$AGENT_HERDER_HOOK_BINARY" ]; then exec timeout 5 "$AGENT_HERDER_HOOK_BINARY" --hook; fi
 export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 pid=$(systemctl --user show agent-herder.service -p MainPID --value 2>/dev/null)
 exec timeout 5 "/proc/\${pid:-0}/exe" --hook 2>/dev/null`
@@ -58,10 +59,53 @@ export async function hideKeys(event, ask = askHerder) {
   if (answer.updatedToolOutput) event[part] = withFiles(answer.updatedToolOutput, event[part])
 }
 
+// Preserve the native delivery evidence outside the compacted context window.
+const handOutKey = sessionID => `hand-out-input:${sessionID}`
+async function rememberHandOut(ctx, event) {
+  const inputId = event.metadata?.agentHerderInputId
+  const firstLine = event.prompt?.text?.split("\n", 1)[0]
+  if (!inputId || !firstLine?.includes(": you do this one item of the shared list ")) return
+  try {
+    const session = await ctx.session.get({ sessionID: event.sessionID })
+    if (session?.parentID || !session?.title?.startsWith("hand-out · ")) return
+    const key = handOutKey(event.sessionID)
+    if (!await ctx.storage.get(key)) await ctx.storage.set(key, { firstLine, inputId })
+  } catch {} // No native proof: the tool hook can still read the un-compacted prompt.
+}
+
+// Pass only the title and prompt provenance to Herder; OpenCode returns the tool rejection.
+async function handOutWatch(ctx, event) {
+  if (event.tool !== "shell" || typeof event.input?.command !== "string"
+    || !event.input.command.includes("gh")) return
+  let answer
+  try {
+    const session = await ctx.session.get({ sessionID: event.sessionID })
+    if (session?.parentID || !session?.title?.startsWith("hand-out · ")) return
+    let origin = await ctx.storage.get(handOutKey(event.sessionID)).catch(() => undefined)
+    if (!origin) {
+      const history = await ctx.session.context({ sessionID: event.sessionID })
+      const first = history.find(message => message.type === "user")
+      origin = { firstLine: first?.text?.split("\n", 1)[0], inputId: first?.metadata?.agentHerderInputId }
+    }
+    answer = await askHerder({
+      agent_herder_hand_out_watch: 1,
+      title: session.title,
+      firstLine: origin.firstLine,
+      inputId: origin.inputId,
+      tool_input: event.input,
+    })
+  } catch { return } // A missing native receipt or unavailable Herder is not a reason to block.
+  if (answer.permissionDecision === "deny") throw new Error(answer.permissionDecisionReason)
+}
+
 export default {
   id: "agent-herder-keys",
   async setup(ctx) {
-    await ctx.tool.hook("execute.before", (event) => fillKeys(event))
+    await ctx.session.hook("prompt", event => rememberHandOut(ctx, event))
+    await ctx.tool.hook("execute.before", async event => {
+      await handOutWatch(ctx, event)
+      await fillKeys(event)
+    })
     await ctx.tool.hook("execute.after", (event) => hideKeys(event))
   },
 }

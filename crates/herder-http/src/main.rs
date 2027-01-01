@@ -14,6 +14,8 @@ mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod caller;
+#[cfg(target_os = "linux")]
+mod cleanup_paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
 mod hooks;
@@ -92,6 +94,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(result) = herder::cli::orphan_files::run(std::env::args_os().skip(1)) {
         return Ok(result?);
+    }
+    #[cfg(target_os = "linux")]
+    if cleanup_paths::handle(std::env::args_os().nth(1).as_deref())? {
+        return Ok(());
     }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
