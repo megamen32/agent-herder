@@ -600,5 +600,29 @@ class CatalogSelection(unittest.TestCase):
             binary.chmod(0o500)
             manifest = builder.build_candidate(binary, root / "fleet", "a" * 40, 18787)
             self.assertEqual(manifest["catalog"], "flat")
+
+    def test_candidate_copies_and_checks_workflow_compiler(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = root / "artifact"
+            compiler = artifact / "typescript"
+            (compiler / "lib").mkdir(parents=True)
+            for name in ("lib/typescript.js", "lib/lib.es2020.d.ts", "LICENSE.txt", "ThirdPartyNoticeText.txt"):
+                (compiler / name).write_text(name)
+            binary = artifact / "herder-http"
+            binary.write_bytes(b"fixture")
+            binary.chmod(0o500)
+            catalog = root / "fleet"
+            sha = "a" * 40
+            manifest = builder.build_candidate(binary, catalog, sha, 18787)
+            self.assertEqual(builder.build_candidate(binary, catalog, sha, 18787), manifest)
+            (compiler / "lib/typescript.js").unlink()
+            release, read_back = rollout.candidate(catalog, sha)
+            self.assertEqual(read_back, manifest)
+            installed = release / "typescript/lib/typescript.js"
+            self.assertEqual(installed.read_text(), "lib/typescript.js")
+            installed.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "workflow compiler digest mismatch"):
+                rollout.candidate(catalog, sha)
 if __name__ == "__main__":
     unittest.main()

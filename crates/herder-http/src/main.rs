@@ -17,6 +17,8 @@ mod caller;
 #[cfg(target_os = "linux")]
 mod cleanup_paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cron_watch;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
 mod hooks;
 mod oauth;
@@ -125,6 +127,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         return Ok(
             adapter_profile::serve(Path::new(path), flag == "--production-adapter-profile").await?,
         );
+    }
+    if let [_, flag, path, scope] = raw_args.as_slice()
+        && flag == "--watch-workflow-cron"
+    {
+        return cron_watch::run(Path::new(path), scope).await;
     }
     if let [_, flag, path] = raw_args.as_slice()
         && flag == "--check-workflow-store"
