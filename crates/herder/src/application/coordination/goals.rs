@@ -582,7 +582,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let key = |id: &str| id.trim().to_lowercase();
             if args.results {
                 let jobs = jobs.ok_or("coordination_unavailable")?;
-                return Ok(json!({"results": super::model_results_read::read(store, jobs)}));
+                return Ok(json!({"results": super::model_results_read::read(store, jobs, ctx.now_ms)}));
             }
             let all = || -> Result<Vec<_>, &'static str> {
                 let mut channels = Vec::new();
@@ -618,6 +618,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut models = models;
             if let Some(jobs) = jobs.filter(|_| args.start.is_some() && models.ladder.is_some()) {
                 models.tried = super::model_results_read::tried(store, jobs);
+                models.shipped = super::shared_figures_io::for_models(&models);
             }
             let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {

@@ -1,6 +1,6 @@
 // Страница «Лимиты»: все подписки с отметкой прошедшего времени, расход по моделям и ключам.
 // Линза расхода включается на сервере; когда она выключена, её ручки отдают enabled:false.
-import React from "react";
+import React from "react"; import { ShareFigures, type SharedFile } from "./model-figures.js";
 import { createPortal } from "react-dom";
 import "./model-results.css";
 import { AccountOwner, accountMail, useAccountNames, type AccountName } from "./codex-quota-settings.js";
@@ -720,7 +720,7 @@ export type ResultCell = {
   percent: { first: number; repaired: number; givenOn: number; notDone: number } | null;
   minutes: number | null; usd: number | null; sparse: boolean;
 };
-export type Results = { cells: ResultCell[]; issues: string[] };
+export type Results = { cells: ResultCell[]; issues: string[]; exports?: SharedFile[] };
 type Reply = { isError?: boolean; structuredContent?: { results?: Results } | null; content?: Array<{ type?: string; text?: string }> };
 export type ResultLine = { key: string; name: string; size: string; figures: Array<{ label: string; value: string }>; note?: string };
 
@@ -766,7 +766,7 @@ export function ModelResultsCard({ results, reload }: { results?: Results | null
     <h2 className="section-title">Что модели доводят до конца</h2>
     <p className="hint">Только дела, которые раздал пастух. «Прервано» — перезапуск пастуха или кончился лимит, модели это не в минус. Время — от выдачи до ответа, цена — по тарифам API.</p>
     <button className="btn" onClick={reload}>Обновить</button>
-    {results === undefined && <p role="status">Считаем…</p>}
+    {results && <ShareFigures files={results.exports} />}{results === undefined && <p role="status">Считаем…</p>}
     {results === null && <p className="notice bad">Результаты сейчас недоступны. Попробуйте «Обновить».</p>}
     {results && results.issues.map(issue => <p className="notice wait" key={issue}>{issue}</p>)}
     {results && !lines.length && <div className="empty"><strong>Пока нечего сравнить</strong>Здесь появятся дела, которые пастух раздал моделям.</div>}
