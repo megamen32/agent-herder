@@ -151,3 +151,5 @@ fn fixture_path() -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }
+
+pub mod quota_targets;
