@@ -186,7 +186,7 @@ fn offer_uses_the_last_wake_of_the_bound_session_even_during_retry() {
         let channels = vec![("primary".into(), fold(&primary)), ("other".into(), fold(&other))];
         let got = seen(&["maha-dot".into(), "pro100-dot".into()], &channels, &Map::new(), 30 * MIN);
         assert_eq!(got[0].why.is_some(), unavailable, "{case}");
-        assert_eq!(room(&got).contains_key("maha-dot"), !unavailable, "{case}");
+        assert_eq!(room(&got), if unavailable { EACH } else { 2 * EACH }, "{case}: available slots");
         assert_eq!(pick(&got).unwrap().id, if unavailable { "pro100-dot" } else { "maha-dot" }, "{case}");
         if case == "retrying node busy" {
             assert!(channels[0].1.woken.is_empty() && channels[0].1.refused.is_empty(),
@@ -208,6 +208,9 @@ fn the_latest_room_answer_can_send_the_offer_to_the_next_model() {
         ("quoted incident is not current status", vec![answer("assistant", "The logs said all threads are busy.")], false),
         ("question", vec![answer("assistant", "All threads are busy?")], false),
         ("Russian report", vec![answer("assistant", "**Все пять потоков заняты.**")], true),
+        ("actual room status footer is full", vec![answer("assistant", "Работаю над задачами.\nТРЕДЫ: 6")], true),
+        ("latest status footer recovers", vec![answer("assistant", "ТРЕДЫ: 6"), answer("assistant", "Готово.\nТРЕДЫ: 5")], false),
+        ("quoted status is not a footer", vec![answer("assistant", "В старой сводке:\n> ТРЕДЫ: 6")], false),
     ] {
         let rooms = json!({"maha-dot":{"page":{"messages":messages}}});
         let got = seen(&["maha-dot".into()], &channels, rooms.as_object().unwrap(), 30 * MIN);

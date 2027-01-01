@@ -73,7 +73,14 @@ fn last_answer_full(page: &Value) -> bool {
     let rows = page["page"]["messages"].as_array().or_else(|| page["messages"].as_array());
     rows.and_then(|rows| rows.iter().rev().find(|row| row["role"] == "assistant"))
         .and_then(|row| row["text"].as_str())
-        .is_some_and(|text| FULL.is_match(text.trim().trim_start_matches("**")))
+        .is_some_and(|text| {
+            let text = text.trim();
+            let occupied = text.lines().last()
+                .and_then(|line| line.trim().strip_prefix("ТРЕДЫ:"))
+                .and_then(|count| count.trim().parse::<usize>().ok());
+            FULL.is_match(text.trim_start_matches("**"))
+                || occupied.is_some_and(|count| count >= EACH)
+        })
 }
 
 /// Pure: each member in the order of the place. `channels` are all topics;
