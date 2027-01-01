@@ -306,13 +306,16 @@ fn a_plan_warns_about_owner_homes_in_ci_even_through_a_symlink() {
         file(&m.at(&path), profile.to_string().as_bytes());
     }
 
-    let (code, said) = m.run(&["plan"]);
-    assert_eq!(code, 0, "{said}");
-    for owner in ["own", "listed"] {
-        assert!(said.contains(&format!("warning: owner {owner} uses build/CI storage:")), "{said}");
+    for args in [vec!["plan"], vec!["plan", "--drop-owner", "own"]] {
+        let (code, said) = m.run(&args);
+        assert_eq!(code, 0, "{args:?}: {said}");
+        // Leaving an owner out does not remove its home; rollback still uses it.
+        for owner in ["own", "listed"] {
+            assert!(said.contains(&format!("warning: owner {owner} uses build/CI storage:")), "{args:?}: {said}");
+        }
+        assert!(said.contains(physical.to_str().unwrap()), "{args:?}: {said}");
+        assert!(!said.contains("warning: owner cloud"), "{args:?}: {said}");
     }
-    assert!(said.contains(physical.to_str().unwrap()), "{said}");
-    assert!(!said.contains("warning: owner cloud"), "{said}");
     assert!(!m.calls().lines().any(|l| l.contains("rollout-rust-http") && l.ends_with("--apply")));
 }
 
