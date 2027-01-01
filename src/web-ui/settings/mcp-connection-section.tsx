@@ -1,4 +1,5 @@
 import React from "react";
+import { McpAddressSettings } from "./mcp-address-settings.js";
 
 type ClientToken = { id: string; name: string; createdAt: string; revokedAt?: string | null; inputId?: string };
 type Connection = { url: string; tokens: ClientToken[]; enabled?: boolean };
@@ -98,9 +99,9 @@ export function McpConnectionSection(): React.ReactElement {
   };
   const config = issued && connection ? JSON.stringify({ mcpServers: { "agent-herder": { url: connection.url, headers: { Authorization: `Bearer ${issued.token}` } } } }, null, 2) : "";
 
-  const address = edge ? `${window.location.origin}/mcp` : connection?.url;
+  const address = connection?.url;
   return <section className="card" aria-label="Подключение MCP">
-    <p>Вставьте адрес в настройки MCP вашего агента. {edge ? 'Агент откроет страницу входа владельца.' : 'Токен даёт права владельца на просмотр чатов и управление ими.'}</p>
+    {edge ? <McpAddressSettings copy={copy} /> : <p>Вставьте адрес в настройки MCP вашего агента. Токен даёт права владельца на просмотр чатов и управление ими.</p>}
     {address && <div className="row-top">
       <label className="field"><span>Адрес MCP</span><input aria-label="Адрес MCP" readOnly value={address} /></label>
       <button className="btn" type="button" onClick={() => void copy(address, "Адрес MCP скопирован.")}>Скопировать адрес</button>

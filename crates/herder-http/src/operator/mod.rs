@@ -11,6 +11,7 @@ mod document;
 pub(crate) mod extensions;
 mod hooks;
 mod jobs;
+pub(crate) mod mcp_address;
 mod settings;
 mod worker_models;
 use axum::{
@@ -33,6 +34,7 @@ pub fn routes(
     harness: String,
     sso: Option<std::sync::Arc<crate::oauth::OAuthService>>,
     fleet: std::sync::Arc<crate::fleet_api::Fleet>,
+    address: Router,
 ) -> Router {
     let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")
         .filter(|value| !value.is_empty())
@@ -66,6 +68,7 @@ pub fn routes(
             sso.clone(),
         ))
         .merge(connection_settings::routes(home.clone(), host.clone()))
+        .merge(address)
         .merge(hooks::routes(home.clone(), host.clone()))
         .merge(jobs::routes(home.clone(), host.clone(), server.clone()))
         .merge(document::routes(home.clone(), host.clone()))

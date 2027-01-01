@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { classifySavedConnectionRead, readSavedConnection, revokeEffectText } from "../src/web-ui/settings/connections-section.js";
 import { connectionRead } from "../src/web-ui/settings/mcp-connection-section.js";
+import { addressStatusForPanel } from "../src/web-ui/settings/mcp-address-settings.js";
 
 // edge.json is what herder-http answers on /api/mcp-connection (pinned by the Rust
 // test operator::connection_settings::tests::edge_fixture_matches_the_route).
@@ -21,6 +22,22 @@ describe("the MCP connection section", () => {
   });
 });
 
+
+describe("MCP address status", () => {
+  const savedHttps = { kind: "own_frp", address: "https://herder.example/mcp" } as const;
+  const savedMesh = { kind: "mesh", address: `mesh://${"a".repeat(64)}/herder` } as const;
+  const state = { editable: true, savedHttps, savedMesh, activeHttps: null };
+  it("distinguishes a saved address from the issuer in use", () => {
+    expect(addressStatusForPanel(state)).toContain("ещё не применяется");
+    expect(addressStatusForPanel({ ...state, activeHttps: "https://old.example/mcp" })).toContain("ещё не применяется");
+  });
+  it("does not claim public reachability when Herder uses the origin", () => {
+    expect(addressStatusForPanel({ ...state, activeHttps: savedHttps.address })).toContain("Доступность из Интернета не проверена");
+  });
+  it("does not treat a mesh setting as a public HTTPS endpoint", () => {
+    expect(addressStatusForPanel({ ...state, savedHttps: null })).toContain("HTTPS-адрес для MCP не настроен");
+  });
+});
 
 describe("Notice Place saved revocation is not launch authority", () => {
   const saved = { centerUrl: "https://fixture.test", purpose: "noticeplace.health-analysis", permissions: [], state: "revoked", connectedAt: "2026-12-01T00:00:00Z", revokedAt: "2026-12-02T00:00:00Z" };
