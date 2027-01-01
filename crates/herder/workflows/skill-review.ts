@@ -67,7 +67,7 @@ function rows(value: any, key: string): any[] {
   return Array.isArray(result?.[key]) ? result[key] : [];
 }
 
-function answerFromTasks(tasks: any[], id: string): string | undefined {
+export function answerFromTasks(tasks: any[], id: string): string | undefined {
   const row = tasks.find(one => one?.id === id);
   const answer = row?.answer ?? row?.answered?.answer ?? row?.question?.answer ?? row?.resolution;
   return typeof answer === "string" ? answer : typeof answer?.text === "string" ? answer.text : undefined;
