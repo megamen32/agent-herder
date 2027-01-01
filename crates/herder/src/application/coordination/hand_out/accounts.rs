@@ -409,7 +409,7 @@ mod tests {
         assert_eq!(found[0].place(), "fixture");
         let slots = Slots { refused: found, ..Slots::default() };
         for (route, wanted) in [
-            (vec!["p/a", "p/b"], None),
+            (vec!["p/a", "p/b"], None::<Vec<&str>>),
             (vec!["p/a"], None),
             (vec!["@dot", "p/a"], None),
             (vec!["p/c", "p/d"], None),
