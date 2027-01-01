@@ -11,7 +11,6 @@ use super::{BrowserAttachment, BrowserFile, NormalizedMessage, Role};
 use serde_json::{Value, json};
 
 const SESSION: &str = "dot_";
-#[path = "dots/history.rs"]
 pub mod history;
 #[path = "dots/picker.rs"]
 pub mod picker;

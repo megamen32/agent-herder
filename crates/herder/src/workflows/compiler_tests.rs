@@ -114,6 +114,11 @@ fn the_nightly_live_path_workflow_compiles() {
 }
 
 #[test]
+fn the_unfinished_review_workflow_compiles() {
+    compile_workflow(include_str!("../../workflows/unfinished-review.ts")).unwrap();
+}
+
+#[test]
 fn the_orphan_files_sweep_recipe_compiles_with_one_monthly_trigger() {
     let recipe: serde_json::Value =
         serde_json::from_str(include_str!("../../workflows/orphan-files-sweep.json")).unwrap();

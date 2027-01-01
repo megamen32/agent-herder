@@ -205,7 +205,7 @@ pub(super) fn branch(name: &str, args: &Map<String, Value>, views: &[BindingView
     if route_name == "discover"
         && action == "set_extension"
         && args.get("instance_ref").is_none_or(Value::is_null)
-        && matches!(args.get("change").and_then(Value::as_str), Some("enable" | "disable"))
+        && matches!(args.get("change").and_then(Value::as_str), Some("enable" | "disable" | "project_only"))
     {
         return Branch::SwitchAll(
             views.iter().enumerate().map(|(index, _)| index).collect(),
