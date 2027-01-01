@@ -270,7 +270,7 @@ fn goal_list_watch_default_keeps_late_take_and_hands_back_at_thirty_minutes() {
         r#"{"from":"pro100-dot","replyTo":7,"text":"Another item","at":"1970-01-01T00:20:00Z"}"#, "\n",
     );
     std::fs::write(&mail_path, format!("{letter}{unrelated}")).unwrap();
-    let watch = |minute| {
+    let watch = |minute: i64| {
         let mut context = ctx("member-window");
         context.now_ms = minute * 60_000;
         call(&store, "goal_list", json!({"watch":{
