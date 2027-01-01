@@ -512,6 +512,9 @@ const OBSERVE: Duration = Duration::from_secs(30);
 /// How long the last messages of a chat may take before a letter goes there anyway.
 const LOOK: Duration = Duration::from_secs(10);
 
+#[path = "mailbox_main_session.rs"]
+mod main_session_sweep;
+
 #[path = "mailbox_delivery.rs"]
 mod delivery;
 #[path = "mailbox_experiment.rs"]
