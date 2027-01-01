@@ -132,7 +132,7 @@ async fn mounted_owner_settings() {
     assert!(root.path().join(".local/state/agent-herder/channels/worker-models.json").is_file());
 
     let cached = root.path().join(".local/state/agent-herder/channels/worker-limits.json");
-    std::fs::write(&cached, json!({"checkedAt":"fixture","limits":{"opencodex/astra":{
+    std::fs::write(&cached, json!({"checkedAt":"fixture","quotaWeeks":[],"limits":{"opencodex/astra":{
         "remainingPercent":82,"window":"weekly","itemPercent":0.17}}}).to_string()).unwrap();
     // Rows of the Arena agent rating as the price file on disk has them.
     std::fs::write(root.path().join(".local/state/agent-herder/channels/worker-prices.json"), json!({"models":{
