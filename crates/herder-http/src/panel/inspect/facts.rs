@@ -1,5 +1,5 @@
 //! Pure facts of the session inspector: what the transcript proves the agent
-//! did last, which files its tool calls wrote, and who its children are.
+//! did last, which file paths its tool calls named, and who its children are.
 //! Missing evidence stays missing. No I/O happens here.
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -132,7 +132,7 @@ pub(super) fn tool_kind(part: &Value, command: &str, paths: &[String]) -> Option
 /// The owner's words for a kind of work.
 pub(super) fn operation_label(kind: &str) -> &'static str {
     match kind {
-        "files" => "Изменение файлов",
+        "files" => "Работа с файлами",
         "git" => "Работа с git",
         "test" => "Проверки",
         "runtime" => "Запуск и сервисы",
@@ -175,7 +175,7 @@ pub(super) fn events(messages: &[Value]) -> Vec<Event> {
         .collect()
 }
 
-/// The files the transcript proves were written: one row per path and moment.
+/// File references only: a token scan cannot establish that a write succeeded.
 fn file_facts(events: &[Event]) -> Vec<Value> {
     let mut seen = HashSet::new();
     events
@@ -184,7 +184,7 @@ fn file_facts(events: &[Event]) -> Vec<Value> {
         .flat_map(|event| event.paths.iter().map(move |path| (path, event)))
         .filter(|(path, event)| seen.insert(((*path).clone(), event.at.clone())))
         .map(|(path, event)| {
-            let mut row = json!({"path": path, "operation": operation_label(event.kind)});
+            let mut row = json!({"path": path, "operation": "Упоминание файла"});
             if let Some(at) = &event.at {
                 row["at"] = json!(at);
             }
@@ -242,6 +242,7 @@ pub(super) fn inspect_facts(
         model["native"] = json!(native);
     }
     json!({
+        "identity": {"sessionId":session["id"],"harness":session["harness"],"hostId":session["hostId"]},
         "model": model,
         "lastAction": last_action(&events),
         "files": file_facts(&events),
@@ -365,7 +366,7 @@ mod tests {
 
     #[test]
     fn operation_labels_are_in_the_owner_words() {
-        assert_eq!(operation_label("files"), "Изменение файлов");
+        assert_eq!(operation_label("files"), "Работа с файлами");
         assert_eq!(operation_label("error"), "Ошибка инструмента");
         assert_eq!(operation_label("other"), "Действие агента");
     }
@@ -413,7 +414,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(
             rows[0],
-            json!({"path": "a.rs", "operation": "Изменение файлов", "at": "t1"})
+            json!({"path": "a.rs", "operation": "Упоминание файла", "at": "t1"})
         );
         assert!(rows[2].get("at").is_none());
     }
@@ -473,7 +474,7 @@ mod tests {
         let children = [json!({"id": "c1", "title": "Child", "status": "running"})];
         let body = inspect_facts(&session, &messages, &children, &["x.md".into()], true);
         assert_eq!(body["model"], json!({"native": "gpt-x"}));
-        assert_eq!(body["lastAction"]["label"], "Изменение файлов");
+        assert_eq!(body["lastAction"]["label"], "Работа с файлами");
         assert_eq!(body["files"][0]["path"], "src/lib.rs");
         assert_eq!(body["worktreeFiles"], json!(["x.md"]));
         assert_eq!(body["subagents"]["count"], 1);

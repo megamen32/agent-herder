@@ -15,6 +15,7 @@ use super::plan::{Gain, Size, released, results, starter, waited_for};
 use super::tag::Tag;
 use super::trial::Trial;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 
 /// The member with this area gets whatever nobody else has declared.
 pub const ANY_AREA: &str = "*";
@@ -406,6 +407,8 @@ pub struct TaskDecision {
     pub released: Vec<String>,
     /// Who gets the news, of those that follow it.
     pub told: Vec<String>,
+    /// Every `to` of the letters written, as named: whom the change reaches.
+    pub reached: Vec<String>,
     /// The lines to append.
     pub line: Option<String>,
 }
@@ -497,6 +500,7 @@ pub fn decide_task(
             asked: None,
             released: vec![],
             told: vec![],
+            reached: vec![],
             line: None,
         })
     };
@@ -576,13 +580,14 @@ pub fn decide_task(
         None => vec![],
     };
     // Herder's news about an item waits for other such news (`gather`).
+    let reached = RefCell::new(Vec::new());
     let write_about = |to: Vec<String>, tag: Tag, text: &str, new_id: &str, about: Option<About>, nonce: Option<&str>| {
         let input = PostInput {
             from: &from,
             text,
             kind: Kind::Message,
             tag: Some(tag),
-            to,
+            to: to.clone(),
             reply_to: None,
             paths: vec![],
             ttl_ms: None,
@@ -590,12 +595,16 @@ pub fn decide_task(
             via: line.goal.via.as_deref(),
             verified: false,
         };
-        match (decide_post(channel, input, clock.now_ms, clock.at, new_id), about) {
+        let written = match (decide_post(channel, input, clock.now_ms, clock.at, new_id), about) {
             (Ok(decision), Some(about)) => gather::marked(decision, about),
             (Ok(PostDecision::Append { line, .. }), None) => Some(line),
             // The item matters more than the notice about it.
             _ => None,
+        };
+        if written.is_some() {
+            reached.borrow_mut().extend(to);
         }
+        written
     };
     let write = |to: Vec<String>, tag: Tag, text: &str, new_id: &str| {
         write_about(to, tag, text, new_id, None, None)
@@ -637,6 +646,7 @@ pub fn decide_task(
         asked,
         released,
         told: if news.is_some() { told } else { vec![] },
+        reached: reached.into_inner(),
         // The change comes last: if the write breaks off, the call is repeated
         // and a letter comes twice, but none is lost.
         line: Some(post.into_iter().chain(starts).chain(news).chain(owner).chain(lost_delivery).chain(first).chain([written]).collect::<Vec<_>>().join("\n")),
