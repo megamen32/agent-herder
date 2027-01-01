@@ -286,7 +286,7 @@ impl ApplicationPort for OwnerApp {
                 &self.policy,
                 &self.messages,
             ) {
-                return Some(result);
+                return Some(process_wait_map(result, identity, self.process.as_deref()));
             }
             if matches!(routing::specialized(routing::SpecializedStage::Inventory, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
                 && let catalog::Request::Sessions(catalog::Sessions::Inventory {

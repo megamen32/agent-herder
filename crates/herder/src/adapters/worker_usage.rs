@@ -4,7 +4,7 @@ pub mod jobs;
 mod routes;
 use super::quota_providers::model_plan;
 use crate::application::router_quota::{backend_id, path};
-pub(crate) use routes::{Routes, tier};
+pub(crate) use routes::{Routes, catalog_provider, tier};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{

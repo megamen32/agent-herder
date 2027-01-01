@@ -18,6 +18,15 @@ impl ProcessAutomationApplication {
         identity: &ConnectionIdentity,
         session: &SessionRef,
     ) -> Result<Vec<Grant>, &'static str> {
+        self.grants_with_snapshot(identity, session, None)
+    }
+
+    pub(super) fn grants_with_snapshot(
+        &self,
+        identity: &ConnectionIdentity,
+        session: &SessionRef,
+        snapshot: Option<&rusqlite::Connection>,
+    ) -> Result<Vec<Grant>, &'static str> {
         self.principal(identity)?;
         let Caller::Principal(p) = identity.caller() else {
             return Err("unauthorized");
@@ -26,13 +35,31 @@ impl ProcessAutomationApplication {
         for (action, result) in [
             (
                 Action::Read,
-                self.policy
-                    .session_read_grant(&p.id, &self.instance, session),
+                match snapshot {
+                    Some(db) => self.policy.session_read_grant_in_snapshot(
+                        &p.id,
+                        &self.instance,
+                        session,
+                        db,
+                    ),
+                    None => self
+                        .policy
+                        .session_read_grant(&p.id, &self.instance, session),
+                },
             ),
             (
                 Action::Write,
-                self.policy
-                    .session_write_grant(&p.id, &self.instance, session),
+                match snapshot {
+                    Some(db) => self.policy.session_write_grant_in_snapshot(
+                        &p.id,
+                        &self.instance,
+                        session,
+                        db,
+                    ),
+                    None => self
+                        .policy
+                        .session_write_grant(&p.id, &self.instance, session),
+                },
             ),
         ] {
             if let Some(g) = result.map_err(|_| "policy_unavailable")? {

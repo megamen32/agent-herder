@@ -5,6 +5,8 @@ use super::{NormalizedMessage, message_row, owner, room_id, tbo_parts};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+mod archive;
+
 pub const MAX_PAGES: usize = 10;
 // Bound private evidence even when a malformed provider page is oversized.
 const MAX_PAGE_ITEMS: usize = 1000;
@@ -50,6 +52,8 @@ struct CheckedRow {
     kind: RowKind,
     /// The picker parts of the native content (`ask_question`, `ask_question_response`), `Null` when none.
     picker: Value,
+    /// Captured only in an explicit export, never in the display cache.
+    source: Option<Value>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -145,14 +149,14 @@ fn native_id(value: &Value) -> Option<&str> {
     value.as_str().filter(|id| !id.is_empty() && id.len()<=4096 && !id.chars().any(char::is_control))
 }
 
-fn checked_row(item: &Value, own: &str) -> Result<CheckedRow,HistoryError> {
+fn checked_row(item: &Value, own: &str, capture: bool) -> Result<CheckedRow,HistoryError> {
     if !item.is_object() { return Err(HistoryError::MalformedPage); }
     let id=native_id(&item["id"]).ok_or(HistoryError::MalformedPage)?.to_owned();
     if let Some(deleted) = item.get("deleted_at").filter(|value| !value.is_null()) {
         let stamp=deleted.as_str().filter(|stamp|stamp.len()<=128).ok_or(HistoryError::MalformedPage)?;
         chrono::DateTime::parse_from_rfc3339(stamp).map_err(|_|HistoryError::MalformedPage)?;
         // Never retain the deleted content, only its exact native tombstone identity.
-        return Ok(CheckedRow {id,root:None,kind:RowKind::Deleted {raw_deleted_at:stamp.into()},picker:Value::Null});
+        return Ok(CheckedRow {id,root:None,kind:RowKind::Deleted {raw_deleted_at:stamp.into()},picker:Value::Null,source:None});
     }
     let author=native_id(&item["account_user_id"]).ok_or(HistoryError::MalformedPage)?;
     let raw_time=item["created_at"].as_str().filter(|stamp|stamp.len()<=128).ok_or(HistoryError::MalformedPage)?;
@@ -179,10 +183,10 @@ fn checked_row(item: &Value, own: &str) -> Result<CheckedRow,HistoryError> {
     let picker: serde_json::Map<String,Value> = ["ask_question","ask_question_response"].into_iter()
         .filter_map(|key| content.get(key).filter(|v| v.is_object()).map(|v| (key.to_owned(), v.clone()))).collect();
     let picker = if picker.is_empty() { Value::Null } else { Value::Object(picker) };
-    Ok(CheckedRow {id,kind,root:native_id(&item["reply_root_message_id"]).map(str::to_owned),picker})
+    Ok(CheckedRow {id,kind,root:native_id(&item["reply_root_message_id"]).map(str::to_owned),picker,source:capture.then(||item.clone())})
 }
 
-fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
+fn parse(room: &RoomBinding, page: &Value, capture: bool) -> Result<Page, HistoryError> {
     // Some provider pages also name the room. A contradictory explicit field
     // is never ignored. Otherwise the exact requested URI and pinned account
     // are the transport's proof (supplied separately as RoomBinding).
@@ -199,7 +203,7 @@ fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
     let mut rows: Vec<CheckedRow> = Vec::new();
     let mut ids: HashMap<String,usize> = HashMap::new();
     for item in items {
-        let row=checked_row(item,&room.owner)?;
+        let row=checked_row(item,&room.owner,capture)?;
         if let Some(index)=ids.get(&row.id) {
             if rows[*index]!=row { return Err(HistoryError::ConflictingOverlap); }
         } else {
@@ -245,6 +249,7 @@ pub struct RoomHistory {
     pages: usize,
     unseen_newer: bool,
     stopped: bool,
+    capture: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -262,21 +267,21 @@ impl RoomHistory {
     /// Call only after the first native request has returned successfully; a
     /// first provider error stays the original error at the I/O boundary.
     pub fn start(room: RoomBinding, first: &Value, limit: usize) -> Result<Self,HistoryError> {
-        Self::start_with(room, first, limit, Paging::Cursor)
+        Self::start_with(room, first, limit, Paging::Cursor, false)
     }
 
     /// Start a read using the observed `before` wire contract, even when both
     /// cursor fields are null. A short page alone does not prove exhaustion.
     pub fn start_before(room: RoomBinding, first: &Value, limit: usize) -> Result<Self,HistoryError> {
-        Self::start_with(room, first, limit, Paging::Before)
+        Self::start_with(room, first, limit, Paging::Before, false)
     }
 
-    fn start_with(room: RoomBinding, first: &Value, limit: usize, paging: Paging) -> Result<Self,HistoryError> {
+    fn start_with(room: RoomBinding, first: &Value, limit: usize, paging: Paging, capture: bool) -> Result<Self,HistoryError> {
         if limit==0 { return Err(HistoryError::MalformedPage); }
-        let page=parse(&room,first)?;
+        let page=parse(&room,first,capture)?;
         let next=page.next(paging)?;
         Ok(Self {paging,room,limit,rows:page.rows,next,requested:HashSet::new(),excluded:HashSet::new(),
-            pages:1,unseen_newer:page.has_newer,stopped:false})
+            pages:1,unseen_newer:page.has_newer,stopped:false,capture})
     }
 
     /// A driver requests only this older-page anchor, and never a next/newer
@@ -294,7 +299,7 @@ impl RoomHistory {
         self.requested.insert(requested.into());
         let accepted = (|| {
             if observed!=&self.room { return Err(HistoryError::ForeignRoom); }
-            let page=parse(&self.room,page)?;
+            let page=parse(&self.room,page,self.capture)?;
             let next=page.next(self.paging)?;
             let rows=join(page.rows,&self.rows)?;
             if self.paging==Paging::Before && next.is_some() && rows.len()==self.rows.len() {
@@ -316,7 +321,7 @@ impl RoomHistory {
     /// Put what an earlier read saw before the rows of this one. Only when this read has reached a remembered row:
     /// with none in common there may be messages in between, and the older pages are asked for as usual.
     pub fn recall(&mut self, remembered: &Remembered) {
-        if self.stopped || remembered.room != self.room { return; }
+        if self.capture || self.stopped || remembered.room != self.room { return; }
         let Some(first) = self.rows.first() else { return };
         let Some(at) = remembered.rows.iter().position(|row| row.id == first.id) else { return };
         let Ok(rows) = join(remembered.rows[..at].to_vec(), &self.rows) else { return };
@@ -327,7 +332,7 @@ impl RoomHistory {
 
     /// What the next read may recall: the newest `MAX_REMEMBERED` rows. A legacy cursor read leaves nothing.
     pub fn remember(&self) -> Option<Remembered> {
-        if self.paging != Paging::Before || self.unseen_newer { return None; }
+        if self.capture || self.paging != Paging::Before || self.unseen_newer { return None; }
         let skip = self.rows.len().saturating_sub(MAX_REMEMBERED);
         let rows = self.rows[skip..].to_vec();
         let next = if skip == 0 { self.next.clone() } else { rows.first().map(|row| row.id.clone()) };

@@ -69,6 +69,10 @@ use wake_lock::wake_lock;
 mod ensure;
 mod passive;
 mod persistence;
+mod projection;
+pub use projection::armed_session_wait_edges;
+mod external_projection;
+pub use external_projection::{ExternalWaitProjection, EXTERNAL_WAIT_LIMIT};
 #[path = "resume_after.rs"]
 pub mod resume_after;
 #[path = "wait_url_observation.rs"]

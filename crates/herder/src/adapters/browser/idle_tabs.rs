@@ -14,7 +14,7 @@ pub(super) const RECENT: Duration = Duration::from_secs(2 * 60);
 /// How often the sweep looks, at most.
 pub(super) const EVERY: Duration = Duration::from_secs(60);
 /// How many tabs one sweep closes (each close is a page probe under a lease).
-pub(super) const PER_SWEEP: usize = 2;
+pub(super) const PER_SWEEP: usize = 4;
 
 type Used = HashMap<(String, u64), Instant>;
 
@@ -139,11 +139,31 @@ mod tests {
     const MIN: Duration = Duration::from_secs(60);
 
     #[test]
-    fn ten_finished_chats_leave_only_the_anchor_after_the_idle_time_and_two_per_sweep() {
+    fn pro100_december_31_backlog_drains_without_closing_protected_tabs() {
+        // Anonymized replay of the report: 11 released classifier chats (22–26 min),
+        // three old work chats, plus controls for an anchor, a Dot, a live turn and a person's tab.
+        let mut slots = vec![
+            slot(1, "/", Use::Anchor, Lease::Free, true),
+            slot(2, DOT, Use::Unread, Lease::Free, true),
+            slot(3, &chat(3), Use::Unread, Lease::Live, true),
+            slot(4, &chat(4), Use::Foreign, Lease::Free, false),
+        ];
+        slots.extend((10..24).map(|id| slot(id, &chat(id), Use::Unread, Lease::Free, true)));
+        // At ten minutes, even a backlog that starts with a fresh idle clock has had
+        // four full minute slots after becoming due (allow one minute of tick phase).
+        for _ in 0..4 {
+            let due = pick(&slots, &|id| if id < 21 { 22 * MIN } else { 8 * 60 * MIN }, IDLE, PER_SWEEP);
+            slots.retain(|slot| !due.contains(&slot.id));
+        }
+        assert_eq!(slots.iter().map(|slot| slot.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn finished_chats_are_picked_oldest_first_with_a_bounded_budget() {
         let mut slots = vec![slot(1, "/", Use::Anchor, Lease::Free, true)];
         slots.extend((10..20).map(|id| slot(id, &chat(id), Use::Read, Lease::Free, true)));
         let old = |_: u64| 6 * MIN;
-        let first = pick(&slots, &old, IDLE, PER_SWEEP);
+        let first = pick(&slots, &old, IDLE, 2);
         assert_eq!(first, vec![10, 11], "two per sweep, oldest id first among equals, never the anchor");
         let left: Vec<_> = slots.iter().filter(|s| !first.contains(&s.id)).cloned().collect();
         assert_eq!(pick(&left, &old, IDLE, 99).len(), 8);

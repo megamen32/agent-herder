@@ -386,7 +386,7 @@ test.each([
 });
 
 /** A route of one Dot, then a model; `looks` are what herder says of the item given to the Dot. */
-async function member(looks: any[], answers: any[] = []) {
+async function member(looks: any[], answers: any[] = [], over: Record<string, any> = {}, available = true) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("sleep", async (ms: number) => { time += ms; });
@@ -394,11 +394,11 @@ async function member(looks: any[], answers: any[] = []) {
   const calls: any[] = [];
   const asked: any[] = [];
   const start = [{ id: "a", topic: "p", me: "herder-hands-1", prompt: "do a", folder: "/srv/p",
-    route: [{ members: ["pro100-dot", "maha-dot"] }, { instance: "oc", model: "glm" }] }];
+    route: [{ members: ["pro100-dot", "maha-dot"] }, { instance: "oc", model: "glm" }], ...over }];
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     calls.push([tool, args]);
     if (tool === "goal_list" && args.start) return { start };
-    if (tool === "goal_list" && args.hand) return { hand: { seen: [{ id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }], pick: { id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }, letter: "Fix it\n\nHow to answer" } };
+    if (tool === "goal_list" && args.hand) return { hand: { seen: [{ id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }], pick: available ? { id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" } : null, letter: "Fix it\n\nHow to answer" } };
     if (tool === "goal_list" && args.watch) return { watch: looks.shift() };
     if (tool === "session_messages") throw new Error("unreadable");
     if (tool === "mailbox_post") return { post: { seq: 4 } };
@@ -453,6 +453,32 @@ test("a silent Dot gives the item back and the model hears what it reported", as
   expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
   const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
   expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "a-0-late" }]]);
+});
+
+test("a head member has first refusal even with a measurement ladder", async () => {
+  const ordinary = { instance: "oc", model: "glm" };
+  const lower = { instance: "oc", model: "low" }, higher = { instance: "oc", model: "high" };
+  const over = { route: [{ members: ["pro100-dot"] }, lower, higher, ordinary], steps: [[lower], [higher]] };
+  const yes = { outcome: "done", result: "checked" };
+  const finished = await member([{ step: "done", note: "member checked" }], [yes], over);
+  expect(finished.calls.some(([tool, args]) => tool === "mailbox_post" && args.tag === "important")).toBe(true);
+  expect(finished.asked).toHaveLength(0);
+  expect(finished.result).toMatchObject([{ id: "a", outcome: "done" }]);
+
+  const returned = await member([{ step: "back", note: "member unavailable", late: "went on" }], [yes], over);
+  expect(returned.asked.map(call => call.route.map((p: any) => p.model))).toEqual([["low"]]);
+  expect(returned.asked[0].prompt).toContain("member unavailable");
+  expect(returned.result).toMatchObject([{ id: "a", outcome: "done" }]);
+
+  const full = await member([], [yes], over, false);
+  expect(full.calls.some(([tool, args]) => tool === "goal_list" && args.hand)).toBe(true);
+  expect(full.asked.map(call => call.route.map((p: any) => p.model))).toEqual([["low"]]);
+  expect(full.asked[0].prompt).toContain("No member");
+
+  const no = { outcome: "not_done", result: "not finished" };
+  const last = await member([], [no, no, yes], over, false);
+  expect(last.asked.map(call => call.route.map((p: any) => p.model))).toEqual([["low"], ["high"], ["glm"]]);
+  expect(last.calls.filter(([tool, args]) => tool === "goal_list" && args.hand)).toHaveLength(2);
 });
 
 test("a Dot's pushed PR ends the item as well", async () => {
