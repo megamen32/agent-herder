@@ -611,6 +611,8 @@ class CatalogSelection(unittest.TestCase):
             (compiler / "lib").mkdir(parents=True)
             for name in ("lib/typescript.js", "lib/lib.es2020.d.ts", "LICENSE.txt", "ThirdPartyNoticeText.txt"):
                 (compiler / name).write_text(name)
+            script = "module.exports = { ScriptTarget: {} };\n"
+            (compiler / "lib/typescript.js").write_text(script)
             binary = artifact / "herder-http"
             binary.write_bytes(b"fixture")
             binary.chmod(0o500)
@@ -622,11 +624,26 @@ class CatalogSelection(unittest.TestCase):
             release, read_back = rollout.candidate(catalog, sha)
             self.assertEqual(read_back, manifest)
             installed = release / "typescript/lib/typescript.js"
-            self.assertEqual(installed.read_text(), "lib/typescript.js")
+            self.assertEqual(installed.read_text(), script)
             installed.write_text("changed")
             with self.assertRaisesRegex(ValueError, "workflow compiler digest mismatch"):
                 rollout.candidate(catalog, sha)
 class WorkflowCompilerBundle(unittest.TestCase):
+    def test_release_whose_compiler_does_not_load_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiler = root / "artifact/typescript"
+            (compiler / "lib").mkdir(parents=True)
+            for name in ("lib/typescript.js", "lib/lib.es2020.d.ts", "LICENSE.txt", "ThirdPartyNoticeText.txt"):
+                (compiler / name).write_text(name)
+            (compiler / "lib/typescript.js").write_text("module.exports = { ScriptTarget: {} };\n")
+            binary = root / "artifact/herder-http"
+            binary.write_bytes(b"fixture")
+            binary.chmod(0o500)
+            (root / "package.json").write_text('{"type": "module"}\n')
+            with self.assertRaisesRegex(ValueError, "workflow compiler does not load"):
+                builder.build_candidate(binary, root / "fleet", "a" * 40, 18787)
+
     def test_packed_compiler_loads_under_an_es_module_folder(self):
         # server-100 keeps releases under a package.json with "type": "module".
         with tempfile.TemporaryDirectory() as directory:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -22,6 +23,16 @@ def inventory(directory: Path) -> dict[str, str]:
     if not required <= result.keys():
         raise ValueError("incomplete workflow compiler")
     return result
+
+
+def check_loads(release: Path) -> None:
+    """A new release is refused before the restart if Node cannot load its compiler where it will run."""
+    script = release / "typescript/lib/typescript.js"
+    loaded = subprocess.run(
+        ["node", "-e", "process.exit(require(process.argv[1]).ScriptTarget ? 0 : 1)", str(script)],
+        capture_output=True, text=True)
+    if loaded.returncode:
+        raise ValueError(f"workflow compiler does not load: {script} {loaded.stderr.strip()[-500:]}")
 
 
 def pack_compiler(source: Path, target: Path) -> None:
