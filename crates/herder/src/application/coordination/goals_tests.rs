@@ -311,9 +311,10 @@ fn reopening_frees_a_hand_out_wait_but_keeps_an_explicit_due() {
             "id": id, "me": "dot", "state": "open", "assignee": "", "note": "New work",
         }), 4);
         assert_eq!(reopened["task"]["standing"], expected, "{reopened}");
-        let reread = invoke("goal_list", json!({"id": id, "me": "dot"}), 5);
-        assert_eq!(reread["item"]["standing"], expected, "{reread}");
-        assert_eq!(reread["item"]["due"].as_str(), (expected == "later").then_some(due));
+        let reread = invoke("goal_list", json!({"me": "dot"}), 5);
+        let item = reread["tasks"].as_array().unwrap().iter().find(|row| row["id"] == id).expect("reopened item is visible on the board");
+        assert_eq!(item["standing"], expected, "{reread}");
+        assert_eq!(item["due"].as_str(), (expected == "later").then_some(due));
     }
     // Server-calculated draft recheck times have the same provenance as the
     // workflow's check wait. Lost workers and provider quota are different holds.
@@ -332,9 +333,10 @@ fn reopening_frees_a_hand_out_wait_but_keeps_an_explicit_due() {
             "id": outcome, "me": "dot", "state": "open", "assignee": "", "note": "New work",
         }), 3);
         assert_eq!(reopened["task"]["standing"], expected, "{reopened}");
-        let reread = invoke("goal_list", json!({"id":outcome,"me":"dot"}), 4);
-        assert_eq!(reread["item"]["standing"], expected, "{reread}");
-        assert_eq!(reread["item"]["due"].is_null(), expected == "free");
+        let reread = invoke("goal_list", json!({"me":"dot"}), 4);
+        let item = reread["tasks"].as_array().unwrap().iter().find(|row| row["id"] == outcome).expect("reopened item is visible on the board");
+        assert_eq!(item["standing"], expected, "{reread}");
+        assert_eq!(item["due"].is_null(), expected == "free");
     }
 }
 
