@@ -21,20 +21,28 @@ fn report_requires_the_same_project_and_never_asks_for_a_wake() {
         at: NOW,
     };
     let other = topic("chan_DEF");
-    assert!(post(&other, &pick, NOW).line.is_none());
+    let rejected = post(&other, &pick, NOW);
+    assert_eq!(rejected.result, Delivery::Retry);
+    assert!(rejected.line.is_none());
+    let expired = post(&other, &pick, NOW + HOUR_MS);
+    assert_eq!(expired.result, Delivery::Expired);
+    assert!(expired.line.is_none());
     let channel = topic("chan_ABC");
     assert_eq!(
         binding(&channel, NOW),
         Some(("lead".into(), "claude-web:chan_ABC".into()))
     );
-    let line = post(&channel, &pick, NOW).line.unwrap();
+    let retried = post(&channel, &pick, NOW + 60_000);
+    assert_eq!(retried.result, Delivery::Delivered);
+    let line = retried.line.unwrap();
     let recorded = topic_with_post(&line);
     assert_eq!(recorded.posts[0].tag, Some(Tag::Report));
     assert!(can_wait(&recorded, "lead", &recorded.posts[0]));
-    assert_eq!(unread_for(&recorded, "lead", NOW).len(), 1);
+    assert_eq!(unread_for(&recorded, "lead", NOW + 60_000).len(), 1);
     assert!(due_wakes(&recorded, NOW + 24 * HOUR_MS).is_empty());
-    let replay = post(&recorded, &pick, NOW);
-    assert!(replay.result && replay.line.is_none());
+    let replay = post(&recorded, &pick, NOW + HOUR_MS);
+    assert_eq!(replay.result, Delivery::Delivered);
+    assert!(replay.line.is_none());
 }
 
 fn topic_with_post(line: &str) -> Channel {

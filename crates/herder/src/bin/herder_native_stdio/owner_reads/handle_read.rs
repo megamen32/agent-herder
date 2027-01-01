@@ -408,8 +408,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             let semantic_ms = stage_start.elapsed().as_millis();
             let db = read_store(policy)?;
             if let Some(budget) = herder::application::session_search_budget::current() {
-                // read_store opens a fresh connection, not a pooled lease:
-                // the progress handler lives only for this search snapshot.
+                // Lease cleanup clears this deadline before connection reuse.
                 db.progress_handler(1_000, Some(move || budget.remaining().is_none()))
                     .map_err(|_| "scope_unavailable")?;
             }

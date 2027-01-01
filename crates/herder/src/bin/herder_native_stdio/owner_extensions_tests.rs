@@ -214,3 +214,76 @@ fn targets_match_kind_and_name_and_are_independent_of_copies() {
     assert_eq!(results[0], Ok(json!({"changed":false})));
     assert_eq!(results[1], Err(Refusal::nothing_changed("not_present")));
 }
+
+#[tokio::test]
+async fn skill_review_applies_last_weeks_serialized_approval_through_extension_set() {
+    use herder::adapters::skill_review::workflow_step;
+    use herder::application::coordination::channel::{Channel, Choice, Clock, TaskLine, decide_task};
+    use herder::mcp::catalog;
+    use harness_files::Harness;
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileHarness::codex(dir.path().join(".codex"), dir.path().to_owned());
+    let name = "review-fixture";
+    let skill = dir.path().join(".agents/skills").join(name);
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::create_dir_all(&files.config_home).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\nname: review-fixture\ndescription: Fixture\n---\n").unwrap();
+
+    let step = |input: Value| workflow_step(input).unwrap();
+    let week = 1_798_761_600_000_i64;
+    let prepared = step(json!({
+        "step":"prepare", "now":week, "stored":{}, "destination":{"target":"fixture","instance_ref":"one"},
+        "proposals":[{"id":"off","skills":[name],"do":"off","project":null,"chats":0,
+                      "lastUsedMs":0,"reason":"unused"}]
+    }));
+    // A restart reads the persisted snapshot, not the current week's proposals.
+    let stored: Value = serde_json::from_str(&prepared["stored"].to_string()).unwrap();
+    let id = stored["pending"]["id"].as_str().unwrap();
+    let mut channel = Channel::default();
+    let clock = Clock { now_ms: week, at: "2027-01-03T07:00:00Z", new_id: id };
+    let ask = |input| serde_json::from_value::<TaskLine>(input).unwrap();
+    let mut open = prepared["question"].clone();
+    open["from"] = json!("skill-review");
+    let task = decide_task(&channel, "agent-herder", ask(open), &clock).unwrap().task;
+    channel.tasks.insert(id.into(), task);
+    let next_week = week + 7 * 86_400_000;
+    let clock = Clock { now_ms: next_week, at: "2027-01-10T07:00:00Z", new_id: id };
+    let mut reply = ask(json!({"id":id, "from":"owner"}));
+    reply.choice = Some(Choice {
+        answer: "Сделать всё предложенное".into(),
+        question: prepared["question"]["question"]["text"].as_str().map(str::to_owned),
+    });
+    let task = decide_task(&channel, "agent-herder", reply, &clock).unwrap().task;
+    let task: Value = serde_json::from_str(&serde_json::to_string(&task).unwrap()).unwrap();
+    assert_eq!(task["answered"]["answer"], "Сделать всё предложенное");
+    let resumed = step(json!({"step":"resume","stored":stored,"task":task}));
+    assert_eq!(resumed["action"], "apply");
+    let mutation = &resumed["mutations"][0];
+    assert_eq!(mutation["target"], "fixture");
+    let dispatched = catalog::dispatch(mutation["tool"].as_str().unwrap(), mutation["args"].clone())
+        .expect("registered mutation and valid arguments");
+    let identity = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal { id: PrincipalId("local-owner".into()) }),
+        None,
+    );
+    let receipt = call(
+        &identity,
+        &dispatched.request,
+        &policy(),
+        &harness_files::capabilities(Harness::Codex),
+        Source::Files(&files),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(receipt["results"][0]["outcome"], "disabled", "{receipt}");
+    assert!(std::fs::read_to_string(files.config_home.join("config.toml")).unwrap().contains("enabled = false"));
+    let finished = step(json!({
+        "step":"finish","now":next_week,"stored":stored,"task":task,"receipts":[receipt]
+    }));
+    assert!(finished["stored"]["seen"]["off"].is_string());
+    assert_eq!(finished["stored"]["pending"]["id"], id);
+    assert_eq!(finished["failed"], json!([]));
+}
