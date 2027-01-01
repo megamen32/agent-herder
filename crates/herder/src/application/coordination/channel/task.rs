@@ -143,6 +143,10 @@ pub struct Task {
     pub owner_said: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// Recovered from the author of the last due-setting journal entry.
+    /// A hand-out review time is not a deliberate deadline.
+    #[serde(skip)]
+    pub due_from_hand_out: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
     /// A condition in words; its branch's planner looks at it again.
@@ -252,7 +256,8 @@ fn given(value: &Option<String>) -> Option<&str> {
 pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
-    let freed = asked == Some(GoalState::Open) && !super::super::hand_out::is_hands(&from);
+    let by_hand_out = super::super::hand_out::is_hands(&from);
+    let freed = asked == Some(GoalState::Open) && !by_hand_out;
     let text_changed = current.is_some_and(|task| {
         line.goal
             .text
@@ -328,6 +333,19 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         Some(_) => given(new).map(Into::into),
         None => old,
     };
+    // A person or another agent explicitly frees the item for new work.
+    // The automatic check-back time falls away, but a chosen date does not.
+    let reopening = freed
+        && line.assignee.as_deref().is_some_and(|who| who.trim().is_empty())
+        && line.due.is_none()
+        && line.remind != Some(true)
+        && given(&line.until).is_none();
+    let old_due = current.filter(|task| !(reopening && task.due_from_hand_out));
+    let due = kept(&line.due, old_due.and_then(|task| task.due.clone()));
+    let due_from_hand_out = due.is_some() && match line.due {
+        Some(_) => by_hand_out,
+        None => old_due.is_some_and(|task| task.due_from_hand_out),
+    };
     let waits = current.is_some_and(|task| task.needs_owner);
     let needs_owner =
         goal.state.open() && line.needs_owner.unwrap_or(waits && asked != Some(GoalState::Active));
@@ -352,7 +370,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         assignee: assignee.map(Into::into),
         member_reservation,
         tries,
-        due: kept(&line.due, current.and_then(|task| task.due.clone())),
+        due,
+        due_from_hand_out,
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
         remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
