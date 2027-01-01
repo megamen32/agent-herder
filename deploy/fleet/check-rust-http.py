@@ -330,11 +330,40 @@ def group_is_empty(path: Path) -> bool:
     return pair.group_empty(events, path.parent.exists())
 
 
+def only_foreign(owners: list[int | None], own: int) -> bool:
+    """Pure: every process left belongs to another user. The user's systemd cannot kill those,
+    so waiting for them never ends and they must not leave the unit stopped."""
+    return bool(owners) and all(owner is not None and owner != own for owner in owners)
+
+
+def process_owner(pid: int) -> int | None:
+    try:
+        return os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        return None  # gone or unreadable: look again
+
+
+PROCESS_OWNER = {"own": os.getuid, "of": process_owner}  # bound at import; tests replace the entries
+
+
+def group_owners(group: Path) -> list[int | None]:
+    """Edge: the owners of the processes in the group and in its subgroups."""
+    try:
+        pids = [int(line) for procs in group.rglob("cgroup.procs") for line in procs.read_text().split()]
+    except OSError:
+        return []
+    return [PROCESS_OWNER["of"](pid) for pid in pids]
+
+
 def confirm_quiescence(groups: set[str], cgroup_root: Path, ports: tuple[int, ...]) -> None:
     deadline = SETTLE_CLOCK["now"]() + GROUP_WAIT_S
     for name in groups:
         path = cgroup_root / name.lstrip("/") / "cgroup.events"
         while not group_is_empty(path):
+            if only_foreign(group_owners(path.parent), PROCESS_OWNER["own"]()):
+                print(f"warning: processes of another user stay in {name}; they are left alone",
+                      file=sys.stderr, flush=True)
+                break
             if SETTLE_CLOCK["now"]() >= deadline:
                 raise ValueError("unit_not_stoppable")
             SETTLE_CLOCK["sleep"](.5)

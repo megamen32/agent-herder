@@ -36,6 +36,9 @@ pub struct Pass {
 /// Runs until the process ends: a pass every two minutes, one at a time, on
 /// a blocking thread.
 pub fn spawn(state_dir: PathBuf) {
+    if let Some(dir) = store::path(&state_dir).parent() {
+        crate::adapters::claude::spawn_usage(dir.to_path_buf());
+    }
     tokio::spawn(async move {
         tokio::time::sleep(START_AFTER).await;
         loop {

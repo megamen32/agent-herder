@@ -148,6 +148,33 @@ class ConfirmUnitStopped(unittest.TestCase):
                             check.confirm_quiescence({"/herder.service"}, Path(directory), ())
                 self.assertEqual(clock.now < check.GROUP_WAIT_S, stopped)
 
+    def test_a_process_of_another_user_does_not_hold_the_group(self):
+        """01.01: a root kubectl stayed in the unit's group. The user's systemd cannot kill it,
+        so waiting for it is pointless; the rollout gave up and left herder down."""
+        import tempfile
+        for owners, quiet in [([0], True), ([0, 0], True), ([1000], False), ([0, 1000], False)]:
+            with self.subTest(owners=owners), tempfile.TemporaryDirectory() as directory:
+                group = Path(directory) / "herder.service"
+                (group / "child").mkdir(parents=True)
+                (group / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+                (group / "cgroup.procs").write_text("")
+                (group / "child" / "cgroup.procs").write_text("".join(f"{100 + i}\n" for i in range(len(owners))))
+                clock = Clock()
+                with patch.dict(check.SETTLE_CLOCK, {"sleep": clock.sleep, "now": clock}), \
+                        patch.dict(check.PROCESS_OWNER, {"own": lambda: 1000, "of": lambda pid: owners[pid - 100]}):
+                    if quiet:
+                        check.confirm_quiescence({"/herder.service"}, Path(directory), ())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "unit_not_stoppable"):
+                            check.confirm_quiescence({"/herder.service"}, Path(directory), ())
+
+
+class OnlyForeign(unittest.TestCase):
+    def test_only_processes_of_other_users_are_foreign(self):
+        for owners, foreign in [([], False), ([0], True), ([0, 33], True), ([1000], False), ([0, 1000], False), ([None], False)]:
+            with self.subTest(owners=owners):
+                self.assertEqual(check.only_foreign(owners, 1000), foreign)
+
 
 if __name__ == "__main__":
     unittest.main()

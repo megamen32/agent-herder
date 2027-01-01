@@ -102,6 +102,15 @@ const traceView = (graph?: RuntimeGraph): Pick<WorkflowExecution, "steps" | "chi
       ? sessionUrl({ harness: child.harness, id: child.native_session_id }) : undefined,
   })),
 });
+export function executionFromGraph(id: string, value: unknown): WorkflowExecution {
+  const graph = (value as { graph?: RuntimeGraph } | null)?.graph;
+  if (!graph || !Array.isArray(graph.nodes) || (graph.run_id !== undefined && graph.run_id !== id)) {
+    throw new Error("Получена неверная трасса запуска");
+  }
+  if (!graph.status || !runStatuses.has(graph.status)) throw new Error("Сервер не вернул статус запуска");
+  return { id, workflowName: graph.workflow ?? "", status: graph.status, trigger: "", startedAt: "", state: [], ...traceView(graph) };
+}
+
 const runView = (value: RuntimeRun, graph?: RuntimeGraph, state: RuntimeState[] = []): WorkflowExecution => ({
   id: value.id, pendingStep:value.metadata?.pending?.[0]?.kind, prompts:(value.metadata?.pending ?? []).map(step => step.args?.prompt).filter((prompt): prompt is string => typeof prompt === "string"), workflowName: value.metadata?.workflow ?? "", status: value.state, trigger: "Manual / automation",
   startedAt: date(value.created_at_ms), updatedAtMs: value.updated_at_ms, finishedAt: ["completed", "failed", "cancelled", "interrupted"].includes(value.state) ? date(value.updated_at_ms) : undefined,
@@ -163,11 +172,7 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
   return {
     inspectRun: async (id) => {
       const graph = await readGraph(id);
-      if (!graph.status || !runStatuses.has(graph.status)) throw new Error("Сервер не вернул статус запуска");
-      return {
-        id, workflowName: graph.workflow ?? "", status: graph.status, trigger: "", startedAt: "", state: [],
-        ...traceView(graph),
-      };
+      return executionFromGraph(id, { graph });
     },
     archive: async () => (await read<{ workflows: RuntimeDefinition[] }>("/api/workflows?archived=true")).workflows.map(definitionView),
     keep: item => request(definitionPath(item.name), { method: "PATCH", body: JSON.stringify({keepDays:0, expectedRevision:item.revision}) }),
