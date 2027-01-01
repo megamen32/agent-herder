@@ -160,7 +160,7 @@ impl ServerHandler for HttpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools()
             .enable_resources().enable_skills().enable_prompts().build())
             .with_instructions(herder::mcp::transport::guide::INSTRUCTIONS)
-            .with_server_info(Implementation::new("agent-herder", "0.1.0"))
+            .with_server_info(Implementation::new("agent-herder", herder::VERSION))
     }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
@@ -186,6 +186,11 @@ impl ServerHandler for HttpServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let identity = require_identity(&ctx)?;
+        if let Some((code, message)) = herder::wire_versions::peer_refusal(
+            request.name.as_ref(), ctx.meta.get(herder::wire_versions::PEER_META),
+        ) {
+            return Ok(CallToolResult::structured_error(json!({"code":code,"message":message,"effect":"none"})).into());
+        }
         if request.input_responses.is_some() || request.request_state.is_some() {
             return Err(ErrorData::invalid_params(
                 "request continuation is unsupported",

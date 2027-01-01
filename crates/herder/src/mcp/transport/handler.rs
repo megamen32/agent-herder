@@ -160,6 +160,11 @@ impl ServerHandler for NativeServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         check_metadata(&ctx)?;
+        if let Some((code, message)) = crate::wire_versions::peer_refusal(
+            request.name.as_ref(), ctx.meta.get(crate::wire_versions::PEER_META),
+        ) {
+            return Ok(CallToolResult::structured_error(json!({"code":code,"message":message,"effect":"none"})).into());
+        }
         let mut server = self.clone();
         if matches!(server.identity.caller(), Caller::Principal(_))
             && let Some(parent) = ctx

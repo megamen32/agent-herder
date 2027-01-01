@@ -87,6 +87,10 @@ fn main() -> Result<(), &'static str> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if herder::wire_versions::version_requested(std::env::args_os().skip(1)) {
+        println!("{}", herder::VERSION);
+        return Ok(());
+    }
     if herder::process::worker_cli::is_local_worker_invocation() {
         herder::process::worker_cli::worker_main();
         return Ok(());

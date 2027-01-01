@@ -127,7 +127,7 @@ pub fn send_body(peer: &str, task_id: &str, tool: &str, arguments: &Value) -> Re
     }
     let bytes = serde_json::to_vec(&json!({
         "peer": peer, "service": SERVICE, "task_id": task_id,
-        "body": {"tool": tool, "arguments": arguments},
+        "body": {"tool": tool, "arguments": arguments, "herder": crate::wire_versions::peer_hello()},
     }))
     .map_err(|_| MeshdFailure::Invalid)?;
     if bytes.len() > LIMIT - 512 {
@@ -207,6 +207,8 @@ pub fn refusal_code(code: Option<&str>) -> &'static str {
         }
         "human_stop_active" => "human_stop_active",
         "request_key_conflict" => "request_key_conflict",
+        "fleet_update_caller" => "fleet_update_caller",
+        "fleet_update_peer" => "fleet_update_peer",
         "invalid_request" => "invalid_request",
         "invalid_cursor" => "invalid_cursor",
         "unsupported" => "unsupported",
@@ -239,6 +241,7 @@ pub struct Inbound {
     pub task_id: String,
     pub tool: String,
     pub arguments: Value,
+    pub herder: Value,
 }
 
 pub fn parse_inbound(bytes: &[u8]) -> Result<Inbound, &'static str> {
@@ -253,6 +256,7 @@ pub fn parse_inbound(bytes: &[u8]) -> Result<Inbound, &'static str> {
         .ok_or("invalid_request")?;
     Ok(Inbound {
         peer: peer.to_owned(),
+        herder: value["body"]["herder"].clone(),
         task_id: value["task_id"].as_str().unwrap_or("").to_owned(),
         tool: tool.to_owned(),
         arguments: value["body"].get("arguments").cloned().unwrap_or_else(|| json!({})),

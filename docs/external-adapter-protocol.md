@@ -46,12 +46,17 @@ but the protocol is general: any language can implement it.
    - `AHAP_ROLE=adapter`
    - `AGENT_HERDER_AUTOPILOT_STATE_DIR=<dir>` (for any durable state the
      adapter wants to read/write next to the supervisor's state).
-2. Adapter reads `initialize` request first and replies with its
-   capabilities (which HarnessAdapter methods it actually implements).
-3. Supervisor caches the capability set and only calls methods the adapter
-   declared. Unsupported methods return error code `-32601` and the
-   supervisor falls back to the same path as when an in-process adapter
-   leaves a method `undefined`.
+2. Adapter reads `initialize` first. The supervisor sends its product
+   version, supported AHAP version and capabilities. The original
+   `ahapVersion` request field stays at the legacy minor for major 0 so an
+   older strict adapter can still start. New adapters prefer
+   `supportedAhapVersion` when present. The reply carries `ahapVersion`,
+   `adapterVersion` and the capabilities of that specific instance.
+3. For equal majors, the supervisor only calls declared methods; missing
+   capabilities use the normal fallback. A reply with no version is legacy
+   0.1. A different major rejects only that adapter, with an update direction.
+   For an MCP bridge client, `capabilities.experimental.ahap.version` carries
+   the AHAP version independently of the MCP date-based protocol version.
 4. Adapter may emit `event` notifications at any time; the supervisor
    forwards them as `HarnessEvent` into its bus.
 5. Reply to `shutdown({})` with null, release listeners and exit. Also handle

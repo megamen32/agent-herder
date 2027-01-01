@@ -95,7 +95,7 @@ class PlatformCI(unittest.TestCase):
         self.assertLess(verify,native)
         self.assertLess(native,upload)
         self.assertIn("inputs.macos_target == 'x86_64-apple-darwin' && 120 || inputs.macos_target != '' && 60 || 15",routing)
-        self.assertIn('HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"',routing[verify:upload])
+        self.assertIn('HERDER_RELEASE_VERSION="$(python3 scripts/herder_version.py version --tag "$tag")"',routing[verify:upload])
         self.assertIn('test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"',routing[verify:upload])
         self.assertIn('CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core',routing[verify:upload])
         self.assertIn("if-no-files-found: error",routing[upload:])

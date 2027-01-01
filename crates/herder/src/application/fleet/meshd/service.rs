@@ -71,7 +71,14 @@ async fn answer(bytes: &[u8], allowed: &BTreeSet<String>, dispatch: &Dispatch, c
         return Err("meshd_peer_not_allowed");
     }
     if inbound.tool == wire::PING {
-        return Ok(serde_json::json!({"service": wire::SERVICE}));
+        return Ok(serde_json::json!({"service": wire::SERVICE,"herder":crate::wire_versions::peer_hello()}));
+    }
+    use crate::wire_versions::{PEER, LEGACY, compatibility};
+    let version = inbound.herder.get("protocolVersion").map_or(Some(LEGACY), Value::as_str);
+    if inbound.tool != "discover_instances"
+        && let Some(code) = compatibility(PEER, version).error("fleet_update_peer", "fleet_update_caller")
+    {
+        return Err(code);
     }
     calls.answer(&inbound.peer, inbound.tool, inbound.arguments, dispatch, DISPATCH_DEADLINE).await
 }

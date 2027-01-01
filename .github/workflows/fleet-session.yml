@@ -157,6 +157,53 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  released-compatibility:
+    name: Released herder and candidate are compatible
+    needs: [scope, routing, architecture, rust-fast]
+    if: ${{ !inputs.recovery-head && (!cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off') && (!inputs.integration || (needs.routing.result == 'success' && needs.architecture.result == 'success' && needs.rust-fast.result == 'success'))) }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-compat
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      COMPAT_RELEASE_TAG: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/herder -> ../../target-compat
+          shared-key: released-compat-22.04
+      - name: Exercise released and candidate peer links and AHAP adapters in both directions
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream="${GITHUB_SERVER_URL}/megamen32/agent-herder"
+          # Prefer the last published stable; until the first stable, use the last numbered trial.
+          tag=$(gh api --paginate repos/megamen32/agent-herder/releases --jq \
+            '.[] | select(.draft == false and (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+(-rc[.][0-9]+)?$"))) | .tag_name' |
+            python3 -c 'import sys; tags=sys.stdin.read().split(); print(next((t for t in tags if "-" not in t), next(iter(tags), "")))')
+          test -n "$tag"
+          old="$RUNNER_TEMP/released"
+          mkdir -p "$old"/{assets,tools,candidate}
+          gh release download "$tag" -R megamen32/agent-herder \
+            --pattern 'agent-herder-x86_64-unknown-linux-gnu*.tar.gz*' --dir "$old/assets"
+          (cd "$old/assets"; sha256sum --check ./*.sha256; tar -xzf ./*.tar.gz)
+          git fetch "$upstream" "refs/tags/$tag"
+          git worktree add --detach "$old/source" FETCH_HEAD
+          mkdir -p "$old/source/crates/herder/examples"
+          cp crates/herder/examples/released_peer.rs "$old/source/crates/herder/examples/"
+          cargo build --locked --manifest-path "$old/source/crates/herder/Cargo.toml" --example released_peer --bin herder_ahap_mcp
+          cp "$CARGO_TARGET_DIR"/debug/herder_ahap_mcp "$CARGO_TARGET_DIR"/debug/examples/released_peer "$old/tools/"
+          export HERDER_RELEASE_VERSION="$(python3 scripts/herder_version.py version --tag "$COMPAT_RELEASE_TAG")"
+          test -n "$HERDER_RELEASE_VERSION"
+          cargo build --locked --manifest-path crates/herder/Cargo.toml --example released_peer --bin herder_ahap_mcp --bin herder_zcode_ahap
+          cp "$CARGO_TARGET_DIR"/debug/{herder_ahap_mcp,herder_zcode_ahap,examples/released_peer} "$old/candidate/"
+          python3 -B tests/native/released_compatibility.py "$old/tools" "$old/assets/agent-herder/bin" "$old/candidate"
+
   rust-core-build:
     # The release builds have separate lock files and share nothing, so each gets its own machine.
     needs: [scope, routing, architecture, rust-fast]
@@ -181,11 +228,12 @@ jobs:
             manifest: crates/herder/Cargo.toml
             files: herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap
     env:
-      HERDER_RELEASE_VERSION: ${{ inputs.version || (contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && format('dev-{0}', github.sha)) || '' }}
+      RELEASE_TAG: ${{ inputs.version }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
         with:
@@ -199,9 +247,12 @@ jobs:
       - name: Release build of the deployed binaries
         shell: bash
         run: |
+          export HERDER_RELEASE_VERSION="$(python3 scripts/herder_version.py version --tag "$RELEASE_TAG")"
+          test -n "$HERDER_RELEASE_VERSION"
           bins=(); for f in ${{ matrix.files }}; do bins+=(--bin "$f"); done
           cargo build --locked --release --manifest-path "${{ matrix.manifest }}" "${bins[@]}"
           mkdir part && cd target-rust-core/release && cp ${{ matrix.files }} ../../part/
+          printf '%s\n' "$HERDER_RELEASE_VERSION" > "../../part/VERSION-${{ matrix.part }}"
       - uses: actions/upload-artifact@v4
         with:
           name: release-part-${{ matrix.part }}
@@ -248,6 +299,10 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
           compiler="$RUNNER_TEMP/ts/node_modules/typescript"
           python3 "$GITHUB_WORKSPACE/deploy/fleet/workflow_compiler.py" "$compiler" typescript
+          for marker in ../target-rust-core/release/VERSION-*; do
+            cmp "$marker" ../target-rust-core/release/VERSION-herder-http
+          done
+          cp ../target-rust-core/release/VERSION-herder-http VERSION
           git rev-parse HEAD > SOURCE_SHA
           sha256sum herder* ahap-owner-bootstrap typescript/*.txt typescript/package.json typescript/lib/* > SHA256SUMS
           tar --zstd -cf ../release-binaries.tar.zst *

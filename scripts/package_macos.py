@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 
 import release_channel
+from herder_version import version_at
 
 BINS = (
     ("crates/herder-http/Cargo.toml", ("herder-http",)),
@@ -30,16 +31,7 @@ def native_target(system, machine):
 
 
 def version_for(repo, sha, explicit=None):
-    if explicit is not None:
-        if release_channel.parse_version(explicit) is None:
-            raise ValueError("stable/trial version must be vX.Y.Z[-rc.N]")
-        return explicit
-    stamp = subprocess.check_output(
-        ["git","-C",str(repo),"show","-s","--format=%cd","--date=format-local:%Y%m%d.%H%M",sha],
-        text=True,env={**os.environ,"TZ":"UTC"}).strip()
-    if not re.fullmatch(r"\d{8}\.\d{4}",stamp):
-        raise ValueError("invalid source commit timestamp")
-    return f"dev-{stamp}-{sha[:8]}"
+    return version_at(repo, sha, explicit or "")
 
 
 def cargo_commands(target, check=False):
@@ -62,7 +54,7 @@ def package(repo, sha, target, web, output, version=None, check=False):
     version=version_for(repo,sha,version)
     target_dir=repo/"target-rust-core"
     env={**os.environ,"CARGO_TARGET_DIR":str(target_dir),
-         "HERDER_RELEASE_VERSION":version if release_channel.parse_version(version) else f"dev-{sha}"}
+         "HERDER_RELEASE_VERSION":version}
     for args in cargo_commands(target,check):
         subprocess.run(args,cwd=repo,env=env,check=True)
     if check:

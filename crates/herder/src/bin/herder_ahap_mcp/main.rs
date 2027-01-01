@@ -9,6 +9,10 @@ use std::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if herder::wire_versions::version_requested(std::env::args_os().skip(1)) {
+        println!("{}", herder::VERSION);
+        return Ok(());
+    }
     let mut args = std::env::args().skip(1);
     let config_path = match args.next() {
         Some(flag) if flag == "--contract" && args.next().is_none() => {
@@ -45,7 +49,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let method = request["method"].as_str().unwrap_or("");
         let response = match method {
             "initialize" => {
-                json!({"result":{"protocolVersion":core::protocol_version(request["params"]["protocolVersion"].as_str()),"capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"herder-ahap-mcp","version":"0.1.0"}}})
+                use herder::wire_versions::{AHAP, compatibility};
+                let remote = request.pointer("/params/capabilities/experimental/ahap/version").and_then(Value::as_str);
+                if let Some(message) = compatibility(AHAP, remote).error(
+                    "AHAP major differs: update this Herder MCP bridge",
+                    "AHAP major differs: update the MCP client",
+                ) {
+                    json!({"error":{"code":-32012,"message":message,"data":{"ahapVersion":AHAP}}})
+                } else {
+                    json!({"result":{"protocolVersion":core::protocol_version(request["params"]["protocolVersion"].as_str()),"capabilities":{"tools":{"listChanged":true},"experimental":{"ahap":{"version":herder::wire_versions::AHAP}}},"serverInfo":{"name":"herder-ahap-mcp","version":herder::VERSION}}})
+                }
             }
             "ping" => json!({"result":{}}),
             "tools/list" => {
@@ -142,6 +155,8 @@ fn error_text(error: &AhapError) -> String {
         AhapError::OutcomeUnknown | AhapError::BrowserSendUnconfirmed(_) => {
             "OutcomeUnknown: operation may have happened; verify before retrying".into()
         }
+        AhapError::VersionMismatch(message) => (*message).into(),
+        AhapError::Initialization { cause, .. } if matches!(cause.as_ref(), AhapError::VersionMismatch(_)) => error_text(cause),
         AhapError::Initialization { .. } => "adapter initialization failed".into(),
         other => format!("AHAP error: {other:?}"),
     }

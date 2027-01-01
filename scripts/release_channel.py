@@ -106,10 +106,13 @@ def sha256(path):
 
 
 def pack(binaries, web, version, sha, out, *, target=TARGET):
+    marker = binaries / "VERSION"
+    if marker.is_file() and marker.read_text().strip() != version:
+        raise ValueError(f"built version does not match package version {version}")
     name = bundle_name(target, sha)
     root = out / "agent-herder"
     (root / "bin").mkdir(parents=True)
-    for source in sorted(p for p in binaries.iterdir() if p.name not in ("SOURCE_SHA", "SHA256SUMS")):
+    for source in sorted(p for p in binaries.iterdir() if p.name not in ("SOURCE_SHA", "SHA256SUMS", "VERSION")):
         destination = root / "bin" / source.name
         if source.name == "typescript" and source.is_dir():
             shutil.copytree(source, destination)
