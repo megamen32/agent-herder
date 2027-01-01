@@ -1,6 +1,7 @@
 //! Rebuild ownership from durable dispatches. Only a changed, quiet session needs a history check.
-use super::archive_policy::{ItemState, at_rest, chat_state, item, owner_wrote, should_archive, wait_minutes};
+use super::archive_policy::{ItemState, at_rest, chat_state, item, listed_is_stale, owner_wrote, should_archive, wait_minutes};
 use super::*;
+use workflows_core::journal::JournalValue;
 use crate::application::coordination::{channel::GoalState, channel_store::ChannelStore, worker_models};
 
 pub(super) struct Sweep {
@@ -10,11 +11,10 @@ pub(super) struct Sweep {
 }
 
 #[derive(Default)]
-struct Cache {
-    loaded: bool,
+pub(super) struct Cache {
+    /// Runs changed before this moment are already in `children`.
+    read_to: u64,
     children: BTreeMap<String, Child>,
-    /// Runs last seen at work. One that has left the live jobs is read once more for its end.
-    working: std::collections::BTreeSet<String>,
     checked: BTreeMap<String, (String, i64)>,
     activity: BTreeMap<String, (i64, bool)>,
 }
@@ -22,6 +22,8 @@ struct Cache {
 struct Child {
     dispatch: Value,
     over: bool,
+    /// The ask of this chat got its answer.
+    answered: bool,
     key: String,
     item: Option<(String, String)>,
 }
@@ -64,25 +66,7 @@ impl Sweep {
             }
             let reader = app.clone();
             let Ok(Ok(mut cache)) = tokio::task::spawn_blocking(move || {
-                if !cache.loaded {
-                    for job in reader.jobs.newest(Newest::Updated, usize::MAX, |job| {
-                        job.kind == "workflow" && reader.owns_job(job) && snapshot(job).is_some()
-                    })? {
-                        cache.record(&reader, &job);
-                    }
-                    cache.loaded = true;
-                } else {
-                    let mut ended = std::mem::take(&mut cache.working);
-                    for job in reader.jobs.live()? {
-                        ended.remove(&job.id);
-                        cache.record(&reader, &job);
-                    }
-                    for id in ended {
-                        if let Some(job) = reader.jobs.get(&id)? {
-                            cache.record(&reader, &job);
-                        }
-                    }
-                }
+                cache.load(&reader)?;
                 if !cache.children.is_empty() {
                     cache.activity = activity(&reader).unwrap_or_default();
                 }
@@ -109,8 +93,35 @@ fn snapshot(job: &JobRecord) -> Option<&Value> {
     saved["dispatch"].is_object().then_some(saved)
 }
 
+/// Whether the saved journal entry of an ask holds an answer, in any of its saved shapes.
+fn said_ok(entry: &Value) -> bool {
+    <JournalValue as serde::Deserialize>::deserialize(entry).is_ok_and(|said| said.is_ok())
+}
+
 impl Cache {
-    fn record(&mut self, app: &WorkflowApplication, job: &JobRecord) {
+    /// Reads the runs changed since the last load, also those that already moved to the history.
+    pub(super) fn load(&mut self, app: &WorkflowApplication) -> std::io::Result<()> {
+        let started = unix_ms();
+        let since = self.read_to.saturating_sub(60_000);
+        for job in app.jobs.newest_in_time(
+            Newest::Updated,
+            usize::MAX,
+            |_, updated| updated >= since,
+            true,
+            |job: &JobRecord| job.kind == "workflow" && app.owns_job(job) && snapshot(job).is_some(),
+        )? {
+            self.record(app, &job);
+        }
+        self.read_to = started;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn knows(&self, session: &str) -> bool {
+        self.children.contains_key(session)
+    }
+
+    pub(super) fn record(&mut self, app: &WorkflowApplication, job: &JobRecord) {
         if job.kind != "workflow" || !app.owns_job(job) {
             return;
         }
@@ -119,9 +130,6 @@ impl Cache {
             return;
         };
         let ended = job.state.terminal();
-        if !ended {
-            self.working.insert(job.id.clone());
-        }
         for (key, d) in rows {
             let Some(session) = d["session_ref"].as_str() else {
                 continue;
@@ -138,6 +146,7 @@ impl Cache {
                 continue;
             }
             let over = ended || saved["journal"].get(key).is_some_and(|said| !said.is_null());
+            let answered = said_ok(&saved["journal"][key]);
             let ask = format!("{}:{key}", job.id);
             // The same ask went on in another chat, for example with the next model.
             for (other, child) in &mut self.children {
@@ -167,6 +176,7 @@ impl Cache {
                 Child {
                     dispatch,
                     over,
+                    answered,
                     item,
                     key: ask,
                 },
@@ -174,7 +184,7 @@ impl Cache {
         }
     }
 
-    async fn sweep(&mut self, app: &WorkflowApplication, store: &ChannelStore, now: u64, minutes: u64) {
+    pub(super) async fn sweep(&mut self, app: &WorkflowApplication, store: &ChannelStore, now: u64, minutes: u64) {
         let Some(host) = &app.host else { return };
         let mut groups = BTreeMap::new();
         let mut topics = BTreeMap::new();
@@ -232,12 +242,24 @@ impl Cache {
                     let Some(session) = row["session_ref"].as_str() else {
                         continue;
                     };
-                    let Some(moved) = due_activity(row, now, wait_minutes(ItemState::NotHandedOut, minutes)) else {
-                        continue;
-                    };
-                    if !sessions.remove(session) {
+                    if !sessions.contains(session) {
                         continue;
                     }
+                    let Some(child) = self.children.get_mut(session) else {
+                        continue;
+                    };
+                    // Older dispatches predate the item link; only their history says whose they are.
+                    let legacy = child.item.is_none() && child.dispatch.get("hand_out_item").is_none();
+                    let by_record = !legacy && listed_is_stale(&row["status"], child.answered);
+                    let wait = wait_minutes(ItemState::NotHandedOut, minutes);
+                    let Some(moved) = (if by_record {
+                        Some(record_activity(row, &child.dispatch))
+                    } else {
+                        due_activity(row, now, wait)
+                    }) else {
+                        continue;
+                    };
+                    sessions.remove(session);
                     if row["human_stop"]["held"] == true {
                         *skipped.entry("human_stop").or_default() += 1;
                         continue;
@@ -246,69 +268,44 @@ impl Cache {
                         *skipped.entry("needs_permission").or_default() += 1;
                         continue;
                     }
-                    let Some(child) = self.children.get_mut(session) else {
-                        continue;
-                    };
                     let d = &child.dispatch;
                     let caps = manifest::caps(harness.as_deref().or(d["harness"].as_str()).unwrap_or_default());
                     let Some(request) = ask_target::archive_child(d, caps, &format!("{}:{moved}", child.key)) else {
                         *skipped.entry("unsupported").or_default() += 1;
                         continue;
                     };
-                    // Older dispatches predate the item link. Inspect their original prompt once,
-                    // including when no answer ever reached the journal.
-                    let legacy = child.item.is_none() && d.get("hand_out_item").is_none();
                     let state = if legacy {
                         ItemState::NotHandedOut
                     } else {
                         state_of(store, child, &mut topics)
                     };
-                    if !should_archive(state, moved, !at_rest(&row["status"]), false, now, minutes) {
+                    let busy = !by_record && !at_rest(&row["status"]);
+                    if !should_archive(state, moved, busy, false, now, minutes) {
                         *skipped.entry("active").or_default() += 1;
                         continue;
                     }
-                    let Some((status, history)) =
-                        autopilot::read_archive_session(port.as_ref(), &host.identity, session).await
-                    else {
-                        *skipped.entry("incomplete_history").or_default() += 1;
-                        continue;
-                    };
-                    if status["lastActivityAt"] != moved || !at_rest(&status["status"]) {
-                        *skipped.entry("status_changed").or_default() += 1;
-                        continue;
-                    }
-                    let Some(messages) = history["messages"].as_array().filter(|rows| !rows.is_empty()) else {
-                        *skipped.entry("empty_history").or_default() += 1;
-                        continue;
-                    };
-                    if legacy {
-                        child.item = messages
-                            .iter()
-                            .filter(|m| m["role"] == "user")
-                            .find_map(|m| m["text"].as_str()?.lines().find_map(item))
-                            .map(|(t, i)| (t.to_owned(), i.to_owned()));
-                        if child.item.is_none() && !child.over {
-                            *skipped.entry("unanswered").or_default() += 1;
+                    let last = if by_record {
+                        // The status says nothing, but words the owner added still keep the chat.
+                        let read = autopilot::read_archive_session(port.as_ref(), &host.identity, session).await;
+                        let messages = read.as_ref().and_then(|(_, history)| history["messages"].as_array());
+                        if messages.is_some_and(|rows| owner_added(app, session, &child.dispatch, rows)) {
+                            *skipped.entry("owner_input").or_default() += 1;
                             continue;
                         }
-                    }
-                    let mut delivered = receipts(app, session);
-                    if let Some(turn) = d["turn_id"].as_str() {
-                        delivered.push(turn.to_owned());
-                    }
-                    let owner = owner_wrote(messages, d["last_message_id"].as_str(), &delivered);
-                    let last = messages
-                        .iter()
-                        .flat_map(|m| [autopilot::row_time_ms(m), m["completed"].as_f64()])
-                        .flatten()
-                        .map(|ms| ms as u64)
-                        .fold(moved, u64::max);
-                    if owner {
-                        *skipped.entry("owner_input").or_default() += 1;
-                    } else if !should_archive(
-                        // The per-sweep cache predates the history reads.
-                        state_of(store, child, &mut Topics::new()), last, false, false, now, minutes,
-                    ) {
+                        moved
+                    } else {
+                        match quiet_history(app, port.as_ref(), &host.identity, session, child, moved).await {
+                            Ok(last) => last,
+                            // The answer is on record: a history nobody can read hides nothing that is waited for.
+                            Err("incomplete_history" | "empty_history") if child.answered && !legacy => moved,
+                            Err(why) => {
+                                *skipped.entry(why).or_default() += 1;
+                                continue;
+                            }
+                        }
+                    };
+                    // The per-sweep cache predates the history reads.
+                    if !should_archive(state_of(store, child, &mut Topics::new()), last, false, false, now, minutes) {
                         *skipped.entry("item_or_activity_changed").or_default() += 1;
                         continue;
                     } else if port
@@ -342,6 +339,59 @@ impl Cache {
 
 type Topics = BTreeMap<String, Option<crate::application::coordination::channel::Channel>>;
 
+/// Reads the history of a resting chat: when it last moved, or why it stays.
+async fn quiet_history(
+    app: &WorkflowApplication,
+    port: &dyn crate::mcp::transport::ApplicationPort,
+    identity: &crate::auth::identity::ConnectionIdentity,
+    session: &str,
+    child: &mut Child,
+    moved: u64,
+) -> Result<u64, &'static str> {
+    let legacy = child.item.is_none() && child.dispatch.get("hand_out_item").is_none();
+    let (status, history) = autopilot::read_archive_session(port, identity, session)
+        .await
+        .ok_or("incomplete_history")?;
+    if status["lastActivityAt"] != moved || !at_rest(&status["status"]) {
+        return Err("status_changed");
+    }
+    let messages = history["messages"].as_array().filter(|rows| !rows.is_empty()).ok_or("empty_history")?;
+    if legacy {
+        child.item = messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .find_map(|m| m["text"].as_str()?.lines().find_map(item))
+            .map(|(t, i)| (t.to_owned(), i.to_owned()));
+        if child.item.is_none() && !child.over {
+            return Err("unanswered");
+        }
+    }
+    if owner_added(app, session, &child.dispatch, messages) {
+        return Err("owner_input");
+    }
+    Ok(messages
+        .iter()
+        .flat_map(|m| [autopilot::row_time_ms(m), m["completed"].as_f64()])
+        .flatten()
+        .map(|ms| ms as u64)
+        .fold(moved, u64::max))
+}
+
+/// Whether the owner wrote into the chat after its answer: a message that herder did not deliver.
+fn owner_added(app: &WorkflowApplication, session: &str, dispatch: &Value, messages: &[Value]) -> bool {
+    let mut delivered = receipts(app, session);
+    if let Some(turn) = dispatch["turn_id"].as_str() {
+        delivered.push(turn.to_owned());
+    }
+    owner_wrote(messages, dispatch["last_message_id"].as_str(), &delivered)
+}
+
+/// When a chat last moved by what is known without its status: when it was asked, or a later listed activity.
+fn record_activity(row: &Value, dispatch: &Value) -> u64 {
+    let listed = row["lastActivity"].as_str().and_then(autopilot::last_activity_ms);
+    listed.into_iter().chain(dispatch["dispatched_at"].as_u64()).max().unwrap_or_default()
+}
+
 fn due_activity(row: &Value, now: u64, minutes: u64) -> Option<u64> {
     let moved = autopilot::last_activity_ms(row["lastActivity"].as_str()?)?;
     (matches!(row["status"].as_str(), Some(status) if status != "unknown")
@@ -355,6 +405,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_chat_last_moved_at_its_ask_or_its_later_listed_activity() {
+        for (listed, asked, moved) in [
+            (json!(null), json!(5_000), 5_000),
+            (json!("not a time"), json!(5_000), 5_000),
+            (json!("1970-01-01T00:00:09Z"), json!(5_000), 9_000),
+            (json!("1970-01-01T00:00:01Z"), json!(5_000), 5_000),
+            (json!("1970-01-01T00:00:09Z"), json!(null), 9_000),
+            (json!(null), json!(null), 0),
+        ] {
+            let (row, dispatch) = (json!({"lastActivity": listed}), json!({"dispatched_at": asked}));
+            assert_eq!(record_activity(&row, &dispatch), moved, "{row} {dispatch}");
+        }
+    }
+
+    #[test]
     fn due_requires_native_status_and_old_activity() {
         let mut row = json!({"status":"idle","lastActivity":"1970-01-01T00:00:01Z"});
         assert_eq!(due_activity(&row, 61_000, 1), Some(1000));
@@ -362,6 +427,18 @@ mod tests {
         row["status"] = json!("unknown");
         assert_eq!(due_activity(&row, 61_000, 1), None);
         assert_eq!(due_activity(&json!({"status":"idle"}), 61_000, 1), None);
+    }
+
+    #[test]
+    fn an_answer_is_read_from_every_saved_journal_shape() {
+        for (entry, answered) in [
+            (json!({"settlement": {"order": 1, "result": {"ok": true, "value": "kind", "rev": 2, "issued_rev": 1}}}), true),
+            (json!({"ok": true, "value": null}), true),
+            (json!({"settlement": {"order": 1, "result": {"ok": false, "error": "refused", "rev": 2, "issued_rev": 1}}}), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(said_ok(&entry), answered, "{entry}");
+        }
     }
 }
 
