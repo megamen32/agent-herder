@@ -578,7 +578,7 @@ impl ApplicationPort for MissingReceiptChat {
 }
 
 impl WorkflowCompletionReader for MissingReceiptChat {
-    fn harness(&self) -> &'static str { "chatgpt" }
+    fn harness(&self) -> &str { "chatgpt" }
     fn completion(&self, _: &str, _: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {
         panic!("an observed message receipt must use its generic answer window, not a native receipt")
     }
