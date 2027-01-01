@@ -13,10 +13,18 @@ fn deleted_wal_writes_survive_authority_restart() {
     if let Some(path) = std::env::var_os(DB).map(PathBuf::from) {
         let expected = ["before", "after"];
         let phase = std::env::var(PHASE).unwrap();
-        if phase == "competing-writer" {
-            let error = Writer::open_file(&path)
-                .err()
-                .expect("second writer opened the live authority");
+        if phase == "client" {
+            let wal = path.with_file_name("state.db-wal");
+            let inode = wal.metadata().unwrap().ino();
+            let mut client = Writer::open_file(&path).unwrap();
+            client
+                .put_setting_once("test", "client", "client", "now")
+                .unwrap();
+            drop(client);
+            assert_eq!(wal.metadata().unwrap().ino(), inode);
+            let meta = path.metadata().unwrap();
+            let error = register(&path, (meta.dev(), meta.ino()))
+                .expect_err("second serving owner claimed the live authority");
             assert!(
                 error
                     .to_string()
@@ -31,7 +39,13 @@ fn deleted_wal_writes_survive_authority_restart() {
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
             drop(old);
-            assert!(path.with_file_name("state.db-wal").is_file());
+            assert_eq!(wal.metadata().unwrap().ino(), inode);
+        } else if phase == "detached-client" {
+            let error = Writer::open_file(&path)
+                .err()
+                .expect("client opened a detached authority");
+            assert!(error.to_string().contains("are changing"), "{error}");
+            assert!(!path.with_file_name("state.db-wal").exists());
         } else if phase == "write" {
             let init = Writer::open_file(&path).unwrap();
             init.connection()
@@ -45,21 +59,12 @@ fn deleted_wal_writes_survive_authority_restart() {
                 .put_setting_once("test", expected[0], expected[0], "now")
                 .unwrap();
             std::fs::remove_file(path.with_file_name("state.db-wal")).unwrap();
+            run_phase(TEST, DB, PHASE, &path, "detached-client");
             writer
                 .put_setting_once("test", expected[1], expected[1], "now")
                 .unwrap();
             drop(writer);
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(PHASE, "competing-writer")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "second process: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            run_phase(TEST, DB, PHASE, &path, "client");
         } else {
             let verify = |file: &Path| {
                 let reader = Writer::open_read_only(file).unwrap();
@@ -71,6 +76,14 @@ fn deleted_wal_writes_survive_authority_restart() {
                 }
             };
             verify(&path);
+            assert_eq!(
+                Writer::open_read_only(&path)
+                    .unwrap()
+                    .get_setting("test", "client")
+                    .unwrap()
+                    .as_deref(),
+                Some("client")
+            );
             let saved = std::fs::read_dir(path.parent().unwrap())
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
@@ -88,17 +101,21 @@ fn deleted_wal_writes_survive_authority_restart() {
     }
     let (_dir, path, _gate) = crate::store::test_support::v4_fixture();
     for phase in ["write", "restart"] {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(DB, &path)
-            .env(PHASE, phase)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{phase}: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        run_phase(TEST, DB, PHASE, &path, phase);
     }
+}
+
+fn run_phase(test: &str, db_env: &str, phase_env: &str, path: &Path, phase: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(db_env, path)
+        .env(phase_env, phase)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{phase}: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -27,8 +27,8 @@ impl ScopedAuthority {
         if !mode.is_ok_and(|value| value.eq_ignore_ascii_case("wal")) {
             return Err(GateError::Store);
         }
-        // Release the standalone writer's shared claim before registering the
-        // exclusive process owner, while still holding the scoped target gate.
+        // The SQLite connection is no longer needed. Keep the scoped gate
+        // until the serving owner has pinned the WAL.
         drop(writer);
         crate::store::authority::register(&self.db, (file.dev(), file.ino())).map_err(|error| {
             crate::application::log_queue::line(format!("authority: {error}"));

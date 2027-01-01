@@ -1,6 +1,8 @@
 //! Connection ownership for registered owner databases. Provisioning and migration
 //! tools which have not started an owner continue to use independent connections.
 use super::Writer;
+#[path = "authority_clients.rs"]
+mod clients;
 #[path = "authority_files.rs"]
 mod files;
 #[path = "authority_usage.rs"]
@@ -111,7 +113,7 @@ struct Pool {
     path: PathBuf,
     file: Identity,
     maintenance: Mutex<Option<Connection>>,
-    _claim: Option<std::fs::File>,
+    owner: Option<clients::Owner>,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -125,11 +127,12 @@ pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
     if let Some(pool) = pools.get(path) {
         return if pool.file == file { Ok(()) } else { Err(Error::InvalidPath(path.into())) };
     }
-    let claim = files::claim(path, true)?;
+    let owner = clients::Owner::claim(path)?;
     let (connection, pinned) = files::keeper(path, file)?;
     wal::monitor()?;
+    owner.publish(pinned)?;
     pools.insert(path.into(), Arc::new(Pool {
-        path: path.into(), file, maintenance: Mutex::new(Some(connection)), _claim: Some(claim),
+        path: path.into(), file, maintenance: Mutex::new(Some(connection)), owner: Some(owner),
         state: Mutex::new(State { files: Some(pinned), ..State::default() }),
         ready: Condvar::new(),
     }));
@@ -368,12 +371,9 @@ impl Reservation {
         let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
         remaining()?;
         let read = self.role == Role::Reader;
-        let claim = if self.pool.is_none() && !read {
-            Some(files::claim(path, false)?)
+        let client = if self.pool.is_none() {
+            Some(clients::Client::open(path, read)?)
         } else {
-            if self.pool.is_none() {
-                files::check_recovery_marker(path)?;
-            }
             None
         };
         let cached = if let Some(pool) = &self.pool {
@@ -413,9 +413,9 @@ impl Reservation {
                         OpenFlags::SQLITE_OPEN_READ_WRITE
                     },
                 )?;
-                if self.pool.is_some() || read {
-                    files::no_close_checkpoint(&db)?;
-                }
+                // Even an independent writer must never unlink the sidecars
+                // on close, including during handover between serving releases.
+                files::no_close_checkpoint(&db)?;
                 if self.pool.is_some() && !read {
                     observe_transactions(&db);
                     wal::defer(&db);
@@ -441,12 +441,14 @@ impl Reservation {
         if let Some(pool) = &self.pool {
             let state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
             files::check_paths(pool, &state)?;
+        } else if let Some(client) = &client {
+            client.check_paths(path)?;
         }
         Ok(Writer {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
-                _claim: claim,
+                _client: client,
             },
         })
     }
@@ -496,14 +498,14 @@ impl Drop for Reservation {
 pub(crate) struct Lease {
     db: Option<Connection>,
     permit: Option<Reservation>,
-    _claim: Option<std::fs::File>,
+    _client: Option<clients::Client>,
 }
 impl From<Connection> for Lease {
     fn from(db: Connection) -> Self {
         Self {
             db: Some(db),
             permit: None,
-            _claim: None,
+            _client: None,
         }
     }
 }
@@ -627,7 +629,7 @@ fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
         path: PathBuf::new(),
         file: (0, 0),
         maintenance: Mutex::new(None),
-        _claim: None,
+        owner: None,
         state: Default::default(),
         ready: Condvar::new(),
     });

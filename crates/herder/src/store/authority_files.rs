@@ -7,12 +7,10 @@ use rusqlite::{
     ffi, Connection, Error, OpenFlags, Result,
 };
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
-fn beside(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(suffix);
     name.into()
@@ -22,54 +20,11 @@ pub(super) fn failure(code: i32, message: impl Into<String>) -> Error {
     Error::SqliteFailure(ffi::Error::new(code), Some(message.into()))
 }
 
-fn io(error: std::io::Error) -> Error {
+pub(super) fn io(error: std::io::Error) -> Error {
     failure(ffi::SQLITE_IOERR, error.to_string())
 }
 
-/// Separate file: in SQLite's POSIX VFS, closing an unrelated fd to the
-/// database itself would release that process's SQLite locks.
-pub(super) fn claim(path: &Path, exclusive: bool) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(beside(path, ".herder-writer.lock"))
-        .map_err(io)?;
-    let mode = if exclusive {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_SH
-    };
-    // SAFETY: the live File owns this descriptor for the whole call.
-    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            let message = format!(
-                "Another herder owns the authority at {}; use read-only access or stop its writer first.",
-                path.display(),
-            );
-            static REPORTED: std::sync::LazyLock<
-                std::sync::Mutex<std::collections::HashSet<PathBuf>>,
-            > = std::sync::LazyLock::new(Default::default);
-            if REPORTED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(path.into())
-            {
-                log_queue::line(message.clone());
-            }
-            return Err(failure(ffi::SQLITE_BUSY, message));
-        }
-        return Err(io(error));
-    }
-    check_recovery_marker(path)?;
-    Ok(file)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Files {
     db: Option<Identity>,
     wal: Option<Identity>,
@@ -77,7 +32,7 @@ pub(super) struct Files {
 }
 
 impl Files {
-    fn read(path: &Path) -> Self {
+    pub(super) fn read(path: &Path) -> Self {
         Self {
             db: identity(path),
             wal: identity(&beside(path, "-wal")),
@@ -85,7 +40,7 @@ impl Files {
         }
     }
 
-    fn complete(self) -> bool {
+    pub(super) fn complete(self) -> bool {
         self.db.is_some() && self.wal.is_some() && self.shm.is_some()
     }
 
@@ -201,6 +156,9 @@ impl Pool {
             return Err(super::busy());
         }
 
+        // In-process admission is closed. Drain independent SQLite clients too
+        // before closing the original descriptors or recreating a sidecar.
+        let _recovery = super::clients::recovery_lock(&self.path)?;
         let mut maintenance = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
         let Some(source) = maintenance.as_ref() else {
             return Err(failure(
@@ -239,10 +197,14 @@ impl Pool {
             && wal_absent();
         let resumed = if repaired {
             drop(maintenance.take());
-            keeper(&self.path, self.file).map(|(connection, files)| {
+            keeper(&self.path, self.file).and_then(|(connection, files)| {
                 *maintenance = Some(connection);
+                if let Some(owner) = &self.owner {
+                    owner.publish(files)?;
+                }
                 state.files = Some(files);
                 state.recovery_warned = false;
+                Ok(())
             })
         } else {
             Err(failure(

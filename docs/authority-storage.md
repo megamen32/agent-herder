@@ -25,17 +25,23 @@ on a fresh connection before starting the older binary. Never delete sidecars by
 ## Detached authority files
 
 The serving process holds an exclusive advisory claim on
-\`state.db.herder-writer.lock\`. Current standalone Herder writers take a shared
-claim before opening SQLite and are refused while the server owns it; a
-read-only open does not take this claim. Leave the lock file in place: the
-kernel releases the claim on process exit. The server keeps an open SQLite
-connection, so a legacy client's ordinary close cannot become the last SQLite
-close. The claim is not a permission boundary for old binaries or arbitrary
-programs with the same filesystem access. Run those on an isolated copy or
-grant them read-only filesystem access; never run two writable releases on the
-same authority.
+\`state.db.herder-writer.lock\`. A second serving owner cannot register the same
+database. Ordinary Herder clients (including launcher, registration, and
+permission commands) can still read and write through SQLite; their
+connections disable checkpoint-on-close, which is the SQLite path that can
+remove the WAL. Keep both lock files in place. The owner publishes the live
+DB/WAL/SHM identities; independent clients check them before opening and
+hold a shared \`state.db.herder-recovery.lock\` lease until SQLite closes. A
+client that finds a mismatched identity or a repair in progress receives a
+retry message instead of opening a new WAL over a detached one.
 
-If the DB, WAL, or SHM identity changes, Herder drains the in-process leases
+The owner also keeps an SQLite connection open so a legacy client's ordinary
+close cannot become the last SQLite close. Advisory locks cannot prevent old
+binaries or arbitrary same-user programs from explicitly deleting or moving
+files. Run those on an isolated copy or grant them read-only filesystem
+access; never run two writable serving releases on the same authority.
+
+If the DB, WAL, or SHM identity changes, Herder drains local and cooperating external leases
 and backs up the still-open SQLite connection to a fresh \`authority-rescue-*.db\`
 beside the database. If only the WAL name is missing, it checkpoints the original
 open WAL into the original pinned main inode and reopens normal service. Look
