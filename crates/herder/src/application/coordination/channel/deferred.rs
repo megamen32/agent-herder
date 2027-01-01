@@ -112,7 +112,6 @@ pub(super) fn leaf(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
         GoalState::Open => match due_ms(task) {
             Some(due) if due > now_ms => Standing::Later,
             _ if !unmet(channel, task).is_empty() => Standing::After,
-            _ if task.due_by == Some(super::DueBy::AgentAdvisory) => Standing::Free,
             due => {
                 // Nobody was asked while other items held it.
                 let freed = closed_before(channel, task).filter_map(changed_ms).max();
