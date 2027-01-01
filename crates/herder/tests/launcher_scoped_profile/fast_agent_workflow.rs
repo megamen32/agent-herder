@@ -146,6 +146,129 @@ print('fixture answer')
     stop_opencode_fixture_owner(owner);
 }
 
+/// A systemd stop kills the worker's helper and its CLI, not just the Herder
+/// process that owns the workflow. Cover both sides of the native confirmation.
+#[test]
+fn trusted_owner_other_ahap_types_fast_agent_hand_out_survives_cgroup_cut() {
+    for confirmed in [true, false] {
+        let f = Fixture::new();
+        f.migrate_v4();
+        let cli = f.root.join("fast-agent");
+        fs::write(&cli, r#"#!/usr/bin/python3
+import json, os, pathlib, signal, sys, time
+args = sys.argv
+def arg(key): return args[args.index(key) + 1]
+home = pathlib.Path(arg('--home'))
+prompt = pathlib.Path(arg('--prompt-file'))
+sid = 'native-original'
+def wait_for(ready):
+    deadline = time.monotonic() + 30
+    while home.is_dir() and time.monotonic() < deadline:
+        if ready(): return
+        time.sleep(.02)
+    sys.exit('fixture did not reach its barrier')
+
+resumed = '--resume' in args
+with (home/'turns').open('a') as log:
+    print('resumed' if resumed else 'sent', file=log)
+if not resumed:
+    def recorded():
+        row = json.loads((prompt.parent/'session').read_text())
+        return (row.get('process') or {}).get('pid') == os.getpid()
+    wait_for(recorded)
+    if (home/'confirmed').exists():
+        native = home/'sessions'/sid
+        native.mkdir(parents=True)
+        (native/'session.json').write_text(json.dumps({'session_id': sid}))
+        if '--atif2-output' in args:
+            journal = pathlib.Path(arg('--atif2-output')).with_name('turn.atif-e.jsonl')
+            journal.write_text(json.dumps({'type': 'header'}) + '\n' + json.dumps({
+                'type': 'event', 'session_id': sid,
+                'event': {'session': {'extensions': {'ai.fast-agent': {'producer': {'name': 'fast-agent'}}}}}
+            }) + '\n')
+    parent = os.getppid()
+    (home/'ready').touch()
+    wait_for(lambda: (home/'cut').exists())
+    assert parent > 1 and parent == os.getppid()
+    os.kill(parent, signal.SIGKILL)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+assert arg('--resume') == sid
+assert 'Continue where you left off' in prompt.read_text()
+pathlib.Path(arg('--trajectory-output')).write_text(json.dumps({'session_id': sid}))
+print(json.dumps({'outcome': 'done', 'result': 'fixture resumed the original run', 'checked': 'no_code'}))
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&f.profile, json!({
+            "database":f.db,"gate":f.gate,"generation":"generation","owner":{
+                "kind":"fast-agent","principal":"owner","node":"local","instance":"fast-agent-local",
+                "executable":fs::canonicalize(env!("CARGO_BIN_EXE_herder_native_stdio")).unwrap(),
+                "code_home":f.root,"cwd":f.root,"restrict_cwd":false,
+                "ahap_env":{"FAST_AGENT_HOME":f.root,"FAST_AGENT_BIN":cli}
+            }
+        }).to_string()).unwrap();
+        if confirmed {
+            fs::write(f.root.join("confirmed"), "").unwrap();
+        }
+        let channels = f.root.join("channels");
+        fs::create_dir(&channels).unwrap();
+        fs::write(channels.join("worker-models.json"), json!({
+            "sizes":{"S":["Fast"]},
+            "places":{"Fast":{"instance":"fast-agent-local","model":"fixture-model"}}
+        }).to_string()).unwrap();
+        let mut owner = start_owner(&f);
+        let mut call = |method, args| call_opencode_fixture(&mut owner.0, method, args);
+        let filed = call("goal_set", json!({
+            "me":"lead","topic":"plan","cwd":f.root,"id":"one","text":"fixture item","size":"S","state":"open"
+        }));
+        assert_eq!(filed["task"]["state"], "open", "{filed}");
+        let saved = call("workflow_save", json!({
+            "name":"hand-out","source":include_str!("../../workflows/hand-out.ts"),"triggers":[]
+        }));
+        assert_eq!(saved["workflow"]["name"], "hand-out", "{saved}");
+        let started = call("workflow_run", json!({"name":"hand-out","args":"{}"}));
+        let id = started["run_id"].as_str().unwrap_or_else(|| panic!("{started}"));
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let job = WorkflowApplication::read_job(&f.db, id).unwrap().unwrap();
+            let admitted = job.result.as_ref().and_then(|r| r["dispatch"].as_object())
+                .is_some_and(|calls| calls.values().any(|call| call["turn_id"].is_string()));
+            if admitted && f.root.join("ready").exists() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the native turn never started: {job:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        stop_opencode_fixture_owner(owner);
+        fs::write(f.root.join("cut"), "").unwrap();
+        let mut owner = start_owner(&f);
+        let mut call = |method, args| call_opencode_fixture(&mut owner.0, method, args);
+        let awaited = call("wait_await", json!({
+            "target":{"kind":"workflow_run","run_id":id},"timeout_ms":20000
+        }));
+        assert_eq!(awaited["run_state"], "completed", "{awaited}");
+        let list = call("goal_list", json!({"topic":"plan","all":true,"start":100}));
+        let item = &list["tasks"][0];
+        let calls = fs::read_to_string(f.root.join("turns")).unwrap();
+        if confirmed {
+            assert_eq!(item["state"], "done", "{item}");
+            assert_eq!(calls, "sent\nresumed\n");
+        } else {
+            assert_eq!(item["state"], "open", "{item}");
+            assert_eq!(list["start"][0]["id"], "one", "{list}");
+            assert!(list["start"][0]["prompt"].as_str().unwrap().contains("existing worktree"), "{list}");
+            assert_eq!(calls, "sent\n");
+        }
+        let trail = fs::read_to_string(channels.join("topics/plan.jsonl")).unwrap();
+        assert!(!trail.lines().any(|line| {
+            let row: Value = serde_json::from_str(line).unwrap();
+            row["id"] == "one" && row["tries"].as_u64().is_some_and(|tries| tries > 0)
+        }), "{trail}");
+        stop_opencode_fixture_owner(owner);
+    }
+}
+
 fn start_owner(f: &Fixture) -> FixtureChild {
     FixtureChild(
         Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
