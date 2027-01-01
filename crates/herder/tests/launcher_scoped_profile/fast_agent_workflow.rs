@@ -146,6 +146,132 @@ print('fixture answer')
     stop_opencode_fixture_owner(owner);
 }
 
+/// Cut both worker processes, not just the owner connection, as a rollout can.
+#[cfg(target_os = "linux")]
+#[test]
+fn trusted_owner_other_ahap_types_fast_agent_hand_out_survives_a_cut_first_turn() {
+    for case in ["native", "worktree", "missing"] {
+        let f = Fixture::new();
+        f.migrate_v4();
+        let workspace = f.root.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(f.root.join("case"), case).unwrap();
+        let cli = f.root.join("fast-agent");
+        fs::write(&cli, r#"#!/usr/bin/python3
+import json, os, pathlib, sys, time
+args = sys.argv
+def arg(key): return args[args.index(key) + 1]
+home = pathlib.Path(arg('--home'))
+work = pathlib.Path(arg('--workspace'))
+assert work == pathlib.Path.cwd() == home / 'workspace'
+case = (home / 'case').read_text()
+started = home / 'started'
+sid = 'native-first'
+def snapshot(id):
+    session = home / 'sessions' / id
+    session.mkdir(parents=True, exist_ok=True)
+    (session/'session.json').write_text(json.dumps({'session_id': id}))
+if not started.exists():
+    assert '--resume' not in args
+    (work / 'saved-work').write_text('first generation')
+    if case == 'native':
+        snapshot(sid)
+        if '--atif2-output' in args:
+            journal = arg('--atif2-output').removesuffix('.atif.jsonl') + '.atif-e.jsonl'
+            pathlib.Path(journal).write_text(json.dumps({'type':'event','session_id':sid,
+                'event':{'session':{'extensions':{'ai.fast-agent':{'producer':{'name':'fast-agent'}}}}}}) + '\n')
+    else:
+        snapshot('unrelated')
+    tmp = started.with_suffix('.tmp')
+    tmp.write_text(f'{os.getppid()} {os.getpid()}')
+    tmp.rename(started)
+    deadline = time.monotonic() + 30
+    while home.is_dir() and time.monotonic() < deadline:
+        time.sleep(.02)
+    sys.exit('fixture was not cut')
+assert (work / 'saved-work').read_text() == 'first generation'
+assert case != 'missing'
+text = json.loads(pathlib.Path(arg('--prompt-file')).read_text())['messages'][0]['content']['text']
+assert 'cut off by a Herder restart' in text
+if case == 'native':
+    assert arg('--resume') == sid
+else:
+    assert '--resume' not in args and 'fixture original brief' in text
+    sid = 'native-from-worktree'
+snapshot(sid)
+pathlib.Path(arg('--trajectory-output')).write_text(json.dumps({'session_id':sid}))
+(home/'resumed').write_text(sid)
+print(json.dumps({'outcome':'done','result':'resumed fixture work','checked':'no_code',
+                  'pr':'https://github.com/example/example/pull/1'}))
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&f.profile, json!({
+            "database":f.db,"gate":f.gate,"generation":"generation","owner":{
+                "kind":"fast-agent","principal":"owner","node":"local","instance":"fast-agent-local",
+                "executable":fs::canonicalize(env!("CARGO_BIN_EXE_herder_native_stdio")).unwrap(),
+                "code_home":f.root,"cwd":workspace,"restrict_cwd":false,
+                "ahap_env":{"FAST_AGENT_HOME":f.root,"FAST_AGENT_BIN":cli}
+            }
+        }).to_string()).unwrap();
+        fs::create_dir(f.root.join("channels")).unwrap();
+        fs::write(f.root.join("channels/worker-models.json"), json!({
+            "sizes":{"S":["Fixture"]},"places":{"Fixture":{"instance":"fast-agent-local","model":"fixture-model"}}
+        }).to_string()).unwrap();
+
+        let mut owner = start_owner(&f);
+        let source = include_str!("../../workflows/hand-out.ts");
+        let filed = call_opencode_fixture(&mut owner.0, "goal_set", json!({
+            "me":"lead","topic":"plan","cwd":workspace,"id":"one","text":"fixture original brief","size":"S","state":"open"
+        }));
+        assert_eq!(filed["task"]["state"], "open", "{filed}");
+        call_opencode_fixture(&mut owner.0, "workflow_save", json!({"name":"hand-out","source":source,"triggers":[]}));
+        let run = call_opencode_fixture(&mut owner.0, "workflow_run", json!({"name":"hand-out","args":"{}"}));
+        let id = run["run_id"].as_str().unwrap_or_else(|| panic!("{run}"));
+
+        // The fake CLI is blocked after checkpointing, and the original send's
+        // receipt is durable. Kill the exact helper and CLI for this fixture.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let pids = loop {
+            let job = WorkflowApplication::read_job(&f.db, id).unwrap().unwrap();
+            let admitted = job.result.as_ref().and_then(|r| r["dispatch"].as_object())
+                .is_some_and(|calls| calls.values().any(|call| call["turn_id"].is_string()));
+            if admitted && let Ok(pids) = fs::read_to_string(f.root.join("started")) {
+                break pids;
+            }
+            assert!(Instant::now() < deadline, "{case}: worker was not admitted: {job:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        stop_opencode_fixture_owner(owner);
+        for pid in pids.split_whitespace() {
+            let pid: libc::pid_t = pid.parse().unwrap();
+            assert!(pid > 1);
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        }
+        if case == "missing" {
+            fs::rename(&workspace, f.root.join("moved-workspace")).unwrap();
+        }
+        let mut owner = start_owner(&f);
+        let awaited = call_opencode_fixture(&mut owner.0, "wait_await", json!({
+            "target":{"kind":"workflow_run","run_id":id},"timeout_ms":25000
+        }));
+        assert_eq!(awaited["run_state"], "completed", "{case}: {awaited}");
+        let list = call_opencode_fixture(&mut owner.0, "goal_list", json!({"topic":"plan","all":true}));
+        let task = &list["tasks"][0];
+        let log = fs::read_to_string(f.root.join("channels/topics/plan.jsonl")).unwrap();
+        assert!(!log.contains("without a result"), "{case}: {log}");
+        if case == "missing" {
+            assert_eq!(task["standing"], "free", "{task}");
+            assert!(task["due"].as_str().is_none_or(str::is_empty), "{task}");
+            assert!(!f.root.join("resumed").exists());
+        } else {
+            assert_eq!(task["state"], "done", "{case}: {task}");
+            assert_eq!(fs::read_to_string(f.root.join("resumed")).unwrap(),
+                if case == "native" { "native-first" } else { "native-from-worktree" });
+        }
+        stop_opencode_fixture_owner(owner);
+    }
+}
+
 fn start_owner(f: &Fixture) -> FixtureChild {
     FixtureChild(
         Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
