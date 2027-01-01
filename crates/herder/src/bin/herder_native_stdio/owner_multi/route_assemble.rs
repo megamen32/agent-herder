@@ -133,13 +133,23 @@ pub(super) fn paged_answer(
     complete: bool,
     principal: &str,
 ) -> Result<Value, &'static str> {
+    let mut ordered: Vec<_> = rows.iter().collect();
+    if field == "sessions" {
+        // Sort across owner bindings before selecting a page. Sorting only the
+        // returned page hides newer sessions from every later binding.
+        ordered.sort_by_cached_key(|row| {
+            std::cmp::Reverse(
+                herder::application::session_children::activity_ms(&row["lastActivity"]),
+            )
+        });
+    }
     let mut scope = args.clone();
     let cursor = scope.remove("cursor");
     let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(
         json!([
             principal,
             scope,
-            rows,
+            ordered,
             owner_fleet::snapshot_sources(sources)
         ])
         .to_string()
@@ -156,7 +166,7 @@ pub(super) fn paged_answer(
     let mut result = json!({"total_hits":total,
         "coverage":if complete {"complete"} else {"partial"},"complete":complete && next.is_none(),
         "has_more":next.is_some(),"next_cursor":next,"scope":"configured_owner_instances","sources":sources});
-    result[field] = json!(&rows[offset..end]);
+    result[field] = json!(&ordered[offset..end]);
     lift_shared_notes(&mut result);
     Ok(result)
 }

@@ -153,6 +153,8 @@ fn message(
     OpenCodeMessage {
         id: id.into(),
         parent_id: None,
+        input_message_ids: None,
+        execution_turn_id: None,
         model: None,
         role: role.into(),
         text: text.into(),

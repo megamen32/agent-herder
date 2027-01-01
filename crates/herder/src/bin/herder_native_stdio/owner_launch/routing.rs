@@ -8,8 +8,6 @@ pub(super) enum EarlyRoute {
     HumanRequest,
     WaitProcess,
     WaitAutomation,
-    Workflow,
-    Jobs,
     Archive,
     Continue,
 }
@@ -32,10 +30,6 @@ pub(super) fn early(tool: &str, args: &catalog::Request) -> EarlyRoute {
             kind: catalog::WaitKind::Process { .. }, ..
         })) => EarlyRoute::WaitProcess,
         ("wait", R::Wait(catalog::Wait::Register { .. })) => EarlyRoute::WaitAutomation,
-        ("workflow", R::Workflow(_)) | ("workflow_block", R::Block(_)) => EarlyRoute::Workflow,
-        ("job_list", R::JobList(_))
-        | ("job_get", R::JobGet(_))
-        | ("job_cancel", R::JobCancel(_)) => EarlyRoute::Jobs,
         ("session", R::Session(
             catalog::Session::Archive { .. } | catalog::Session::Unarchive { .. }
         )) => EarlyRoute::Archive,
@@ -128,19 +122,6 @@ mod tests {
                     deadline_unix_ms:None, stop_grace_ms:None, scratch:None
                 }
             }), EarlyRoute::WaitProcess),
-            ("workflow", R::Workflow(catalog::Workflow::List {
-                instance_ref: None, archived: None
-            }), EarlyRoute::Workflow),
-            ("workflow_block", R::Block(catalog::Block::List { instance_ref:None }), EarlyRoute::Workflow),
-            ("job_list", R::JobList(catalog::JobList {
-                instance_ref: None, limit: None, full: None
-            }), EarlyRoute::Jobs),
-            ("job_get", R::JobGet(catalog::JobGet {
-                instance_ref:None,job_id:"j".into()
-            }), EarlyRoute::Jobs),
-            ("job_cancel", R::JobCancel(catalog::JobCancel {
-                instance_ref:None,job_id:"j".into()
-            }), EarlyRoute::Jobs),
             ("session", R::Session(catalog::Session::Archive {
                 session_ref:"s".into(),request_key:"k".into()
             }), EarlyRoute::Archive),
@@ -161,7 +142,7 @@ mod tests {
             instance_ref:Some("i".into()), name:None, include_all:None, limit:None, cursor:None
         });
         let extensions = R::Discover(catalog::Discover::Extensions {
-            instance_ref:"i".into(), kind:None, project:None
+            instance_ref:"i".into(), hook_inventory:None, kind:None, project:None
         });
         let nodes = R::Discover(catalog::Discover::Nodes {});
         let instances = R::Discover(catalog::Discover::Instances { node_ref:None });
