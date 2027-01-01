@@ -6,6 +6,8 @@
 
 `opencode` is OpenCode as our workers have it. `opencode-clean` has no MCP servers, plugins, skills or global rules of the machine, so it shows what the harness itself costs.
 
+The report core is the dependency-free Rust tool in `report/`. The Python entry point runs it with Cargo, so Rust and Cargo must be available to print the final summary.
+
 The summary separates original-test passes from **clean** successful runs
 (passing judge and an explicitly recorded zero exit), and counts timeouts,
 explicit request caps, nonzero exits and unknown endings separately. A cap
