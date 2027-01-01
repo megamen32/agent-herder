@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -144,11 +144,20 @@ async function notice(queue: Job[], replies: { text: string }[] = []) {
 // The herder side: durable state, a run id per run, exec that really runs bash and curl.
 function herderWorld(url: string) {
   const folder = mkdtempSync(join(tmpdir(), "np-repair-")), tokenFile = join(folder, "token");
+  const modelsFile = join(folder, "worker-models.json");
   writeFileSync(tokenFile, "np-secret\n", { mode: 0o600 });
+  writeFileSync(modelsFile, JSON.stringify({
+    projects: { "fleet-health": { without: ["old-model"], onlyAccounts: ["gpt/pro"], parts: ["sub"], notes: "private-project-note" } },
+    places: { allowed: { instance: "opencode-local", model: "fixture-model", secret: "private-place-key" } },
+    accounts: { pro: { opencodex: "private-not-a-provider-name" } },
+    accountPlaces: { "gpt/pro": ["opencode-local/opencodex"] },
+    accountProviders: { pro: { opencodex: "provider-pro" } },
+    off: ["disabled-model"], notes: { private: "private-note" },
+  }), { mode: 0o600 });
   const rows = new Map<string, { value: any; revision: number; last_writer_run: string }>();
   // https is required of the real address; the fake server listens on plain HTTP behind the same path.
-  rows.set("config", { value: { ...config, npUrl: "https://np.example", tokenFile, projects: { "fleet-health": folder } }, revision: 1, last_writer_run: "setup" });
-  const world = { item: undefined as any, run: "run-1", runs: {} as Record<string, any>, asks: [] as any[], delivered: [] as any[], execs: [] as string[] };
+  rows.set("config", { value: { ...config, npUrl: "https://np.example", tokenFile, workerModelsFile: modelsFile, projects: { "fleet-health": folder } }, revision: 1, last_writer_run: "setup" });
+  const world = { modelsFile, scheduling: false, item: undefined as any, run: "run-1", runs: {} as Record<string, any>, asks: [] as any[], delivered: [] as any[], execs: [] as string[] };
   vi.stubGlobal("now", async () => 1000);
   vi.stubGlobal("log", async () => null);
   vi.stubGlobal("state", {
@@ -162,7 +171,7 @@ function herderWorld(url: string) {
     },
   });
   vi.stubGlobal("herder", async (tool: string, args: any) => {
-    if (tool === "workflow_get") return { automations: [] }; // exercise the reserve against real HTTP
+    if (tool === "workflow_get") return { automations: world.scheduling ? [{ enabled: true, trigger: { cron: "* * * * *" } }] : [] };
     if (tool === "goal_list") {
       if (!world.item) throw Error("task_not_found");
       return { item: world.item };
@@ -183,7 +192,7 @@ function herderWorld(url: string) {
   vi.stubGlobal("deliver", async (value: any) => { world.delivered.push(value); return null; });
   vi.stubGlobal("exec", ({ argv, stdin }: any) => new Promise(done => {
     world.execs.push(argv.join(" "));
-    const args = [...argv.slice(1, 5), argv[5].replace("https://np.example", url)];
+    const args = [...argv.slice(1, 5), argv[5].replace("https://np.example", url), ...argv.slice(6)];
     const child = execFile(argv[0], args, (error, stdout, stderr) =>
       done({ exitCode: error ? (error as any).code ?? 1 : 0, stdout, stderr, timedOut: false }));
     child.stdin!.end(stdin);
@@ -209,6 +218,69 @@ test("an empty queue starts no session and costs no model", async () => {
   } finally { np.close(); }
 });
 
+test("ordinary claim and heartbeat carry only the current allowlisted ban settings", async () => {
+  const np = await notice([job]);
+  try {
+    const { world } = herderWorld(np.url);
+    world.scheduling = true;
+    const ask = vi.fn();
+    vi.stubGlobal("ask", ask);
+    vi.stubGlobal("sleep", async () => null);
+    expect(await main()).toEqual({ "fleet-health": "waiting for np-repair-dlv_one" });
+    const claim = np.seen.find(s => s.path.endsWith("/claim"))!;
+    expect(claim.body.bans).toEqual({
+      projects: { "fleet-health": { without: ["old-model"], onlyAccounts: ["gpt/pro"], parts: ["sub"] } },
+      places: { allowed: { instance: "opencode-local", model: "fixture-model" } },
+      accounts: { pro: ["opencodex"] },
+      accountPlaces: { "gpt/pro": ["opencode-local/opencodex"] },
+      accountProviders: { pro: { opencodex: "provider-pro" } },
+      off: ["disabled-model"],
+    });
+    expect(JSON.stringify(claim.body.bans)).not.toContain("private");
+    const firstBeat = np.seen.find(s => s.path.endsWith("/heartbeat"))!;
+    expect(firstBeat.body.bans).toEqual(claim.body.bans);
+    writeFileSync(world.modelsFile, JSON.stringify({ projects: { "fleet-health": { without: ["new-model"] } } }));
+    world.runs["run-1"] = { state: "completed" };
+    world.run = "run-2";
+    expect(await main()).toEqual({ "fleet-health": "waiting for np-repair-dlv_one" });
+    expect(np.seen.at(-1)!.body.bans.projects["fleet-health"].without).toEqual(["new-model"]);
+    expect(np.seen.at(-1)!.body.lease_seconds).toBe(600);
+    writeFileSync(world.modelsFile, '{"projects": {"fleet-health": {"without": "invalid"}}}');
+    world.runs["run-2"] = { state: "completed" };
+    world.run = "run-3";
+    expect(await main()).toEqual({ "fleet-health": "waiting for np-repair-dlv_one" });
+    expect(np.seen.at(-1)!.body).toMatchObject({ request_key: claim.body.request_key, lease_seconds: 600 });
+    expect(np.seen.at(-1)!.body).not.toHaveProperty("bans");
+    expect(ask).not.toHaveBeenCalled();
+  } finally { np.close(); }
+});
+
+test.each(["missing", "malformed", "empty", "overlarge", "unconfigured", "invalid-path"])(
+  "%s ban source never replaces the existing copy or drops the ordinary claim",
+  async kind => {
+    const np = await notice([]);
+    try {
+      const { world, rows } = herderWorld(np.url);
+      if (kind === "missing") unlinkSync(world.modelsFile);
+      if (kind === "malformed") writeFileSync(world.modelsFile, '{"projects":{"fleet-health":{"without":"not-a-list"}}}');
+      if (kind === "empty") writeFileSync(world.modelsFile, "{}");
+      if (kind === "overlarge") {
+        const projects = Object.fromEntries(Array.from({ length: 330 }, (_, i) =>
+          ["p" + i, { without: ["字".repeat(150)] }]));
+        writeFileSync(world.modelsFile, JSON.stringify({ projects }));
+      }
+      if (kind === "unconfigured") delete rows.get("config")!.value.workerModelsFile;
+      if (kind === "invalid-path") rows.get("config")!.value.workerModelsFile = "/unexpected\u0000/worker-models.json";
+      const ask = vi.fn();
+      vi.stubGlobal("ask", ask);
+      vi.stubGlobal("sleep", async () => null);
+      expect(await main()).toEqual({ "fleet-health": "empty" });
+      expect(np.seen[0].body).toEqual({ request_key: "herder:fleet-health:1000:0", lease_seconds: 600 });
+      expect(ask).not.toHaveBeenCalled();
+    } finally { np.close(); }
+  },
+);
+
 // OpenAI's strict output schemas refuse an object with an optional property, and the session dies at once.
 const optionalKeys = (schema: any): string[] => !schema || typeof schema !== "object" ? [] : [
   ...Object.keys(schema.properties ?? {}).filter(key => !(schema.required ?? []).includes(key)),
@@ -233,6 +305,7 @@ test("one job: one session in the project folder, heartbeats with the session, t
     const reports = np.seen.filter(s => s.path.endsWith("/report"));
     expect(reports).toHaveLength(1);
     expect(reports[0].body).toMatchObject({ request_key: "herder:fleet-health:1000:0", outcome: "done", options: [{ id: "grow", title: "Увеличить диск" }] });
+    expect(reports[0].body).not.toHaveProperty("bans");
     expect(rows.get("job:fleet-health")!.value).toEqual({ phase: "idle", seed: "1000", n: 1 });
     // The next minute asks with a new key and finds the queue empty.
     expect(await main()).toEqual({ "fleet-health": "empty" });
