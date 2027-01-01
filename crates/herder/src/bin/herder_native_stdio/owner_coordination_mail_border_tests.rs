@@ -347,11 +347,14 @@ fn an_open_item_in_a_banned_project_holds_the_members_letters_from_any_folder() 
 #[test]
 fn mail_uses_the_project_the_sender_is_working_in_not_all_their_projects() {
     let mail = mail(settings());
-    for topic in ["free", "films"] {
-        direct(&mail.store, "mailbox_join", json!({
-            "topic": topic, "me": "coordinator", "role": "coordinator", "about": "coordinates the project"
-        }));
-    }
+    direct(&mail.store, "mailbox_join", json!({
+        "topic": "free", "me": "coordinator", "role": "coordinator", "about": "coordinates the project"
+    }));
+    direct(&mail.store, "mailbox_join", json!({"topic": "films", "me": "coordinator"}));
+    let filed = direct(&mail.store, "goal_set", json!({
+        "topic": "films", "me": "coordinator", "state": "open", "text": "cut the trailer", "check": "it is cut"
+    }));
+    assert!(filed["task"]["id"].is_string(), "{filed}");
     for topic in ["free", "general"] {
         direct(&mail.store, "mailbox_join", json!({"topic": topic, "me": "sonnet-own"}));
     }
@@ -383,6 +386,13 @@ fn mail_uses_the_project_the_sender_is_working_in_not_all_their_projects() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["reason"], reason, "{rows:?}");
     assert!(rows[0].get("projects").is_none(), "{rows:?}");
+
+    let mut unscoped = letter("general");
+    unscoped["me"] = json!("visitor");
+    let sent = call(&mail.store, "mailbox_post", unscoped);
+    assert_eq!(sent["post"]["to"], json!(["sonnet-own"]), "{sent}");
+    assert_eq!(sent["warning"], reason, "{sent}");
+    assert_eq!(journal(&mail.store)[1]["reason"], reason);
 }
 
 #[test]

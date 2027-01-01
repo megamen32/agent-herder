@@ -31,7 +31,7 @@ fn the_account_and_model_of_the_recipient_decide() {
     assert_eq!(judge(&films, &maha), Verdict::Banned { project: "films".into(), model: false });
     let sonnet = facts(&models, "sonnet-own", None, None);
     assert_eq!(judge(&films, &sonnet), Verdict::Banned { project: "films".into(), model: true });
-    // Every project of the sender has a say; the names of one service limit only that service.
+    // Ambiguous project candidates can require consent; one service's rules do not limit another.
     let both = [project(&models, "films"), project(&models, "one")].concat();
     assert_eq!(judge(&both, &maha), Verdict::Banned { project: "films".into(), model: false });
     assert_eq!(judge(&both, &sonnet), Verdict::Banned { project: "films".into(), model: true });
@@ -108,6 +108,7 @@ fn the_words_name_the_account_without_a_slash_and_what_is_not_known() {
     let stranger = facts(&models, "stranger", None, None);
     assert_eq!(reason(&Verdict::Unknown(vec!["account", "model"]), &stranger), "herder does not know the account or model of stranger");
     assert_eq!(reason(&Verdict::Allowed, &stranger), "");
+    assert_eq!(reason(&Verdict::UnknownSenderProject, &stranger), "herder cannot determine the sender's project");
 }
 
 #[test]
@@ -187,4 +188,37 @@ fn a_letter_to_everyone_is_named_once_as_the_whole_topic() {
     // When everyone else may read it, nothing is held.
     let allowed = [facts(&models, "astra-pro100", None, None)];
     assert_eq!(audience("films", &films, &allowed), None);
+}
+
+#[test]
+fn the_most_specific_workspace_wins_and_ties_are_not_broken_by_bans() {
+    let mut models = models();
+    models.projects.get_mut("films").unwrap().folder = Some("/srv/films".into());
+    models.projects.get_mut("free").unwrap().folder = Some("/srv/films/free".into());
+    for (path, expected) in [
+        ("/srv/films/free/src", vec!["free"]),
+        ("/elsewhere/films/src", vec!["films"]),
+        ("/elsewhere/films/free/src", vec!["films", "free"]),
+        ("/elsewhere/general", vec![]),
+    ] {
+        let names: Vec<_> = workspace_projects(&models, Path::new(path)).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, expected, "{path}");
+    }
+}
+
+#[test]
+fn the_call_topic_disambiguates_active_work_but_does_not_create_it() {
+    let mut models = models();
+    models.projects.get_mut("free").unwrap().parts = vec!["free-dev".into()];
+    for (topic, work, expected) in [
+        (Some("free-dev"), vec!["films", "free"], vec!["free"]),
+        (Some("films"), vec!["films", "free"], vec!["films"]),
+        (Some("free"), vec!["films"], vec!["films"]),
+        (None, vec!["films", "free"], vec!["films", "free"]),
+        (Some("free"), vec![], vec![]),
+    ] {
+        let work = work.into_iter().map(|name| (name, &models.projects[name])).collect();
+        let names: Vec<_> = prefer_work_topic(work, topic).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, expected, "{topic:?}");
+    }
 }

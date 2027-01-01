@@ -25,6 +25,7 @@ use std::{fs::OpenOptions, io, io::Write, path::Path};
 
 pub const CODE: &str = "owner_consent_needed";
 const JOURNAL: &str = "mail-border.jsonl";
+const UNKNOWN_SENDER_PROJECT: &str = "herder cannot determine the sender's project";
 /// What the warning asks for, the same for every call.
 const ASK: &str = "This project bans that account or model, or herder cannot tell, which is its own fault and is written down. \
 Ask the owner first; with their word call again with ownerSaid set to what they said, in quotes. Herder writes the quote with what goes out.";
@@ -50,6 +51,8 @@ pub enum Verdict {
     Banned { project: String, model: bool },
     /// What the projects need to know about the member and herder cannot tell.
     Unknown(Vec<&'static str>),
+    /// The sender's work context did not identify one project.
+    UnknownSenderProject,
     /// A letter that names nobody: everyone else in the topic can read it, and so many of them are held.
     Everyone { members: usize, banned: usize, unknown: usize },
 }
@@ -85,8 +88,8 @@ fn banned_model(project: &Project, model: &str) -> bool {
     project.without.iter().any(|part| name.contains(&part.to_lowercase()))
 }
 
-/// What the sender's projects say about a recipient: banned in one of them,
-/// else what one needs to know and herder cannot tell, else nothing.
+/// Judge the recipient against the resolved project, or against possible
+/// projects when deciding whether uncertain scope needs consent.
 pub fn judge(projects: &[(&str, &Project)], facts: &Facts) -> Verdict {
     // Herder's own hand-out job: herder started it where it runs, and the hand-out is herder's writing.
     if hand_out::is_hands(&facts.member) {
@@ -132,6 +135,7 @@ pub fn reason(verdict: &Verdict, facts: &Facts) -> String {
             format!("project {project} does not use {}", facts.model.as_deref().unwrap_or_default())
         }
         Verdict::Unknown(missing) => format!("herder does not know the {} of {}", missing.join(" or "), facts.member),
+        Verdict::UnknownSenderProject => UNKNOWN_SENDER_PROJECT.into(),
         Verdict::Everyone { members, banned, unknown } => format!(
             "a letter that names nobody can be read by all {members} members of {}: {banned} on an account or model your projects do not take, \
              {unknown} of an account or model herder does not know; name those it is for in `to`",
@@ -167,16 +171,33 @@ pub fn works_in(channel: &Channel, me: &str) -> bool {
             }))
 }
 
-/// Whether the call is made from inside the project: its folder holds `cwd`,
-/// or one of its topics shows `me` working there. A topic is folded only when
-/// its text names `me` at all.
-fn made_in(store: &ChannelStore, topic: &str, project: &Project, cwd: Option<&str>, me: &str) -> bool {
-    if cwd.is_some_and(|cwd| allowed::holds(topic, project, Path::new(cwd))) {
-        return true;
+/// The workspace is direct evidence. Prefer the deepest configured folder;
+/// if none contains it, try the project and part names (e.g. on another host).
+/// Keep ties rather than letting map order decide.
+fn workspace_projects<'a>(models: &'a WorkerModels, cwd: &Path) -> Vec<(&'a str, &'a Project)> {
+    let folders: Vec<_> = models.projects.iter().filter_map(|(name, project)| {
+        let folder = Path::new(project.folder.as_deref()?);
+        cwd.starts_with(folder).then(|| (folder.components().count(), name.as_str(), project))
+    }).collect();
+    if let Some(depth) = folders.iter().map(|(depth, _, _)| *depth).max() {
+        return folders.into_iter().filter(|(n, _, _)| *n == depth)
+            .map(|(_, name, project)| (name, project)).collect();
     }
-    if me.is_empty() {
-        return false;
-    }
+    models.projects.iter().filter(|(name, project)| allowed::holds(name, project, cwd))
+        .map(|(name, project)| (name.as_str(), project)).collect()
+}
+
+/// Of the projects with evidence of active work, prefer the one whose topic
+/// the caller explicitly named. A recipient's routing topic is not evidence.
+fn prefer_work_topic<'a>(work: Vec<(&'a str, &'a Project)>, topic: Option<&str>) -> Vec<(&'a str, &'a Project)> {
+    let here: Vec<_> = work.iter().copied().filter(|(name, project)| {
+        topic.is_some_and(|topic| *name == topic || project.parts.iter().any(|part| part == topic))
+    }).collect();
+    if here.is_empty() { work } else { here }
+}
+
+/// Read evidence of active work. A topic is folded only when it names `me`.
+fn works_in_project(store: &ChannelStore, topic: &str, project: &Project, me: &str) -> bool {
     std::iter::once(topic)
         .chain(project.parts.iter().map(String::as_str))
         .filter_map(|name| store.topic_path(name))
@@ -338,8 +359,12 @@ impl Border {
         self.none
     }
 
-    /// The call went out to the others: its receipt says who was left out.
+    /// Annotate a successful receipt with holds or an unresolved sender-project warning.
     pub fn merge(&self, result: &mut Value) {
+        if self.held.is_empty() {
+            result["warning"] = json!(UNKNOWN_SENDER_PROJECT);
+            return;
+        }
         result["code"] = json!(CODE);
         result["refused"] = json!(self.rows());
         result["message"] = json!(self.message());
@@ -374,21 +399,27 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
         .flatten()
         .and_then(|said| said.as_str().map(str::trim).filter(|said| !said.is_empty()).map(str::to_owned));
     let (models, _) = worker_models::file::read(store);
-    // Without a ban nothing is asked, whatever herder knows.
-    if !models.mail_asks_owner {
+    // Without an enabled ban nothing is asked, whatever herder knows.
+    let enabled = |project: &Project| bans(project) && project.mail_asks_owner != Some(false);
+    if !models.mail_asks_owner || !models.projects.values().any(enabled) {
         return Ok(None);
     }
     let me = super::mailbox_marks::without_code(args["me"].as_str().unwrap_or_default()).trim().to_owned();
     // Herder's hand-out writes on herder's own behalf, and its jobs are herder's own.
-    if hand_out::is_hands(&me) {
+    if me.is_empty() || hand_out::is_hands(&me) {
         return Ok(None);
     }
-    let projects: Vec<(&str, &Project)> = models.projects.iter()
-        .filter(|(_, project)| bans(project) && project.mail_asks_owner != Some(false))
-        .filter(|(topic, project)| made_in(store, topic, project, cwd.as_deref(), &me))
-        .map(|(topic, project)| (topic.as_str(), project))
-        .collect();
-    if projects.is_empty() {
+    // Resolve the sender before looking at bans or deriving a topic from the recipients.
+    let mut candidates = cwd.as_deref().map_or_else(Vec::new, |cwd| workspace_projects(&models, Path::new(cwd)));
+    if candidates.is_empty() {
+        let work = models.projects.iter()
+            .filter(|(topic, project)| works_in_project(store, topic, project, &me))
+            .map(|(topic, project)| (topic.as_str(), project)).collect();
+        candidates = prefer_work_topic(work, args["topic"].as_str());
+    }
+    let unknown_sender = candidates.len() != 1;
+    let projects: Vec<_> = candidates.into_iter().filter(|(_, project)| enabled(project)).collect();
+    if !unknown_sender && projects.is_empty() {
         return Ok(None);
     }
     if name == "mailbox_post" {
@@ -397,16 +428,31 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
     let mut border = Border { item: name == "goal_set", ..Border::default() };
     let (mut kept, mut allowed) = (Vec::new(), 0);
     let Named { recipients, unknown_readers } = named(store, &models, &projects, name, args, ctx)?;
+    // No outgoing mail from this goal change.
+    if border.item && recipients.is_empty() {
+        return Ok(None);
+    }
+    if unknown_sender {
+        let now_ms = super::now_ms();
+        crate::qlog!("mail border: {UNKNOWN_SENDER_PROJECT} ({name} from {me})");
+        journal(store, json!({
+            "at": super::timestamp(now_ms), "atMs": now_ms, "me": me, "tool": name,
+            "topic": args["topic"], "missing": ["sender project"], "reason": UNKNOWN_SENDER_PROJECT,
+        }));
+    }
+    // If any plausible project would hold a recipient, still ask for consent,
+    // but report only the missing sender context, not a candidate's ban.
     for (to, facts, verdict) in recipients {
         if verdict == Verdict::Allowed {
             allowed += 1;
             kept.extend(to);
         } else if !border.held.iter().any(|(known, _)| known.member == facts.member) {
+            let verdict = if unknown_sender { Verdict::UnknownSenderProject } else { verdict };
             border.held.push((facts, verdict));
         }
     }
     if border.held.is_empty() {
-        return Ok(None);
+        return Ok(unknown_sender.then_some(border));
     }
     // What herder could not tell is written down, sent or not: it is repaired whatever the owner said.
     let (now_ms, names) = (super::now_ms(), projects.iter().map(|(topic, _)| *topic).collect::<Vec<_>>());
@@ -417,7 +463,8 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
         Verdict::Unknown(missing) => Some((facts, missing)),
         _ => None,
     });
-    for (facts, missing) in unknown.chain(unknown_readers.iter().map(|(facts, missing)| (facts, missing))) {
+    let readers = unknown_readers.iter().filter(|_| !unknown_sender).map(|(facts, missing)| (facts, missing));
+    for (facts, missing) in unknown.chain(readers) {
         journal(store, json!({
             "at": super::timestamp(now_ms), "atMs": now_ms, "me": me, "tool": name, "topic": args["topic"],
             "member": facts.member,
@@ -440,7 +487,8 @@ pub fn ask(store: &ChannelStore, name: &str, args: &mut Value, ctx: &Context) ->
     } else {
         args["note"] = json!(quote(args["note"].as_str().unwrap_or_default()));
     }
-    Ok(None)
+    border.held.clear();
+    Ok(unknown_sender.then_some(border))
 }
 
 #[cfg(test)]
