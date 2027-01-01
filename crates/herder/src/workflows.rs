@@ -109,6 +109,7 @@ mod app_immediate;
 mod memory_tidy;
 
 mod app_answer;
+mod hand_out_revision;
 mod app_leader;
 mod app_form;
 pub use app_form::FormReply;

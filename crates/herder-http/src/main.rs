@@ -14,6 +14,8 @@ mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod caller;
+#[cfg(target_os = "linux")]
+mod cleanup_paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
 mod hooks;
@@ -92,6 +94,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(result) = herder::cli::orphan_files::run(std::env::args_os().skip(1)) {
         return Ok(result?);
+    }
+    #[cfg(target_os = "linux")]
+    if cleanup_paths::handle(std::env::args_os().nth(1).as_deref())? {
+        return Ok(());
     }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
@@ -494,6 +500,11 @@ async fn serve_http<S: ServerHandler + 'static>(
             .with_allowed_hosts([host])
             .with_allowed_origins([origin.clone()]),
     );
+    if let Some(store) = herder::application::coordination::channel_store::ChannelStore::from_env() {
+        tokio::spawn(herder::application::coordination::worker_models::coding_rating::maintain(
+            store.root().to_owned(),
+        ));
+    }
     let mut routes = Router::new()
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))

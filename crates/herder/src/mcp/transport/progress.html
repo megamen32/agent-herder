@@ -371,7 +371,7 @@ function dataOf(result) {
   try { return JSON.parse(text); } catch { return { message: text }; }
 }
 /* Список дел читается за секунду, запуски десятки секунд: показываем после каждого шага. */
-async function pass(list, runs, show) { await list(); show(); await runs(); show(); }
+async function pass(list, runs, show, paired = false) { await list(); if (!paired) show(); await runs(); show(); }
 /* pure:end */
 </script>
 <script>
@@ -688,24 +688,43 @@ function fresh() {
 /* «Кто кого ждёт» рисует waits.html; места карточек считаются, когда они уже на странице. */
 function drawMap(box, v) {
   const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
-  const map = filteredWaitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now()), project, hidden);
+  const map = filteredWaitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks, got.questions, got.resources, got.externalWaits), project, hidden);
   $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
+  if (got.callbacksComplete !== true) $("head").textContent += " · callback: неполные данные";
+  if (got.resourcesComplete !== true) $("head").textContent += " · ресурсы: неполные данные";
+  if (got.questionsComplete !== true) $("head").textContent += " · вопросы: неполные данные";
   const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
-  const slid = [...$("board").querySelectorAll(".map")].map(x => x.scrollLeft);
+  const board = $("board"), active = document.activeElement;
+  const focusKey = board.contains(active) ? active.dataset.waitFocus : null;
+  const slid = [...board.querySelectorAll(".map")].map(x => x.scrollLeft);
+  const chainsScrolled = board.querySelector(".wait-chains")?.scrollTop || 0;
   document.querySelector("main").classList.add("wide");
-  $("board").replaceChildren(box); place();
-  $("board").querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
+  board.replaceChildren(box); place();
+  board.querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
+  const chainList = board.querySelector(".wait-chains");
+  if (chainList) chainList.scrollTop = chainsScrolled;
+  if (focusKey) [...board.querySelectorAll("[data-wait-focus]")]
+    .find(x => x.dataset.waitFocus === focusKey)?.focus({preventScroll:true});
   fresh();
 }
 function mode(on) { waits = on; tellHome(); draw(); if (on) refresh(); }
 $("modes").addEventListener("click", e => { const b = e.target.closest("button"); if (b) mode(b.dataset.mode === "waits"); });
-async function read(name, tool, input, take) {
+async function read(name, tool, input, take, waitSnapshot = got) {
   try {
     const { failed, data } = await call(tool, input);
     if (failed) throw new Error(data?.message || data?.code || "отказ");
     got[name] = arr(data?.[take]); delete bad[name];
-    if (tool === "goal_list") everywhere = arr(data.topics);
-  } catch (e) { bad[name] = e.message; }
+    if (tool === "goal_list") {
+      everywhere = arr(data.topics);
+      waitSnapshot.questions = arr(data.waitQuestions);
+      waitSnapshot.questionsComplete = data.waitQuestionsComplete === true;
+      waitSnapshot.resources = arr(data.waitResources);
+      waitSnapshot.resourcesComplete = data.waitResourcesComplete === true;
+    }
+  } catch (e) {
+    bad[name] = e.message;
+    if (tool === "goal_list") { waitSnapshot.questions = []; waitSnapshot.questionsComplete = false; waitSnapshot.resources = []; waitSnapshot.resourcesComplete = false; }
+  }
 }
 async function findHosts() {
   try {
@@ -729,8 +748,10 @@ let busy = false, again;
 async function refresh() {
   if (busy || document.hidden) return;
   busy = true;
+  const paired = waits, waitSnapshot = {};
   const list = async () => {
-    await read("tasks", "goal_list", { brief: false }, "tasks");
+    await read("tasks", "goal_list", paired ? { brief: false, waitQuestions:true, waitResources:true } : { brief: false }, "tasks", waitSnapshot);
+    if (paired && bad.tasks) await read("tasks", "goal_list", { brief: false }, "tasks", waitSnapshot);
     if (!bad.tasks) stamp = Date.now();
     else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
   };
@@ -738,7 +759,11 @@ async function refresh() {
     delete bad.runs;
     if (!hosts) await findHosts();
     await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
-    if (waits) await runs("merges", 1, { name: "merge-green", state: "completed" });
+    if (paired) {
+      await runs("merges", 1, { name: "merge-green", state: "completed" });
+      await readCallbacks(waitSnapshot, call);
+      Object.assign(got, waitSnapshot);
+    }
   };
   const show = () => {
     const why = Object.values(bad)[0] || "";
@@ -746,7 +771,7 @@ async function refresh() {
     $("problem").title = why;
     draw();
   };
-  try { await pass(list, slow, show); } finally { busy = false; }
+  try { await pass(list, slow, show, paired); } finally { busy = false; }
   /* Отказ пастуха длится секунды: спрашиваем снова раньше, чем через минуту. */
   if (Object.values(bad)[0]) { clearTimeout(again); again = setTimeout(refresh, 15000); }
 }

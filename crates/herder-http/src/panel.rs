@@ -120,9 +120,10 @@ impl Panel {
         native.retain(|_, value| !value.is_null());
         native.insert("id".into(), json!(id));
         // Who started it is herder's answer, not the harness's: keep it beside the native fields.
-        if let Some(started) = row.get("startedBy").filter(|v| v.is_object()) {
-            native.insert("startedBy".into(), started.clone());
-        }
+        native.insert(
+            "startedBy".into(),
+            herder::application::started_by::listing_answer(row),
+        );
         native.insert("harness".into(), json!(harness));
         native.insert("hostId".into(), json!(host));
         if let Some(parent) = parent_key(row, harness) {
@@ -662,4 +663,11 @@ mod workflow_access_tests {
         );
         server.abort();
     }
+}
+
+#[test]
+fn source_row_defaults_to_unknown_when_a_legacy_source_has_no_attribution() {
+    let row = json!({"id":"legacy","native":{"id":"legacy","title":"A chat"}});
+    let session = Panel::source_row(&row, "opencode", "h1").unwrap();
+    assert_eq!(session["startedBy"], json!({"by":"unknown","reason":"unknown"}));
 }

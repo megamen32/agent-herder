@@ -49,20 +49,21 @@ concurrency:
 jobs:
   scope:
     name: Classify pull request paths
-    if: github.event_name == 'pull_request' && (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci')))
+    # On a full non-PR run this dependency succeeds without inspecting any paths.
+    if: (github.event_name != 'pull_request' || (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci'))) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       docs-only: ${{ steps.paths.outputs.docs-only }}
     steps:
       - uses: actions/checkout@v4
-        if: "!contains(github.event.pull_request.labels.*.name, 'full-ci')"
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Exempt only nonempty documentation-only diffs
         id: paths
-        if: "!contains(github.event.pull_request.labels.*.name, 'full-ci')"
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
@@ -382,6 +383,9 @@ jobs:
         run: |
           cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --bin ahap-owner-bootstrap
           cargo test --locked --manifest-path crates/herder-http/Cargo.toml --test local_optional_harness -- --ignored
+      - name: A refused harness executable does not stop HTTP Herder
+        if: matrix.part != 'herder' && contains(format(' {0} ', steps.affected.outputs.crates), ' herder-http ')
+        run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --test adapter_refresh refused_executable_does_not_stop_other_owners -- --exact
       - name: cargo check and unit tests (debug)
         if: steps.affected.outputs.crates != ''
         env:

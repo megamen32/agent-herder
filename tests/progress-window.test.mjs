@@ -385,3 +385,15 @@ test("a genuinely blocked item can be looked after by its author without involvi
   assert.equal(seen.stuck[0].why, "Разбирает автор дела. С вас ничего не нужно.");
   assert.deepEqual(seen.asks, []);
 });
+
+test("paired wait snapshots render only after both sources update", async () => {
+  const seen = [];
+  let finishRuns;
+  const slow = new Promise(done => { finishRuns = done; });
+  const going = pass(async () => seen.push("list"), async () => { await slow; seen.push("runs"); }, () => seen.push("show"), true);
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(seen, ["list"]);
+  finishRuns();
+  await going;
+  assert.deepEqual(seen, ["list", "runs", "show"]);
+});
