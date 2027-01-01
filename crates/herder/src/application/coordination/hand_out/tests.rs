@@ -395,7 +395,7 @@ fn one_letter_per_refused_place_to_the_coordinator() {
     #[test]
     fn opening_ladder_step_reserves_its_own_account_not_the_rating_winner() {
         let models = serde_json::from_value(json!({
-            "sizes":{"S":["Big"]}, "byMark":false, "projects":{"p":{"folder":"/srv/p"}},
+            "sizes":{"S":["Big","Low"]}, "byMark":false, "projects":{"p":{"folder":"/srv/p"}},
             "accountParallel":{"low":1},
             "places":{"Low":{"instance":"i","model":"low"},"Big":{"instance":"i","model":"big"}},
             "ladder":{"measure":true,"models":[["Low"]]}
