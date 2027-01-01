@@ -668,7 +668,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
     await call("goal_set", { ...item, answer: told, ...(session ? { session } : {}) });
     // The item is closed; the checks of its PR only say how good the model was.
-    const red = measured && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
+    const red = !start.native_only && measured && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
     return {
       id: start.id,
       outcome: answer.outcome,

@@ -17,6 +17,8 @@ pub use routing_preview::previews;
 mod ladder;
 mod pace;
 pub(super) mod selected;
+mod routes;
+pub(super) use routes::{every_name, route};
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, RouteContext, Slots};
 #[cfg(unix)]
@@ -136,13 +138,6 @@ pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
     }).collect()
 }
 
-/// Head members take the item first, then the allowed ladder steps and the other names.
-pub(super) fn every_name(models: &WorkerModels, steps: &[String], usual: Vec<String>) -> Vec<String> {
-    let head = usual.iter().take_while(|name| models.places.get(*name).is_some_and(|place| !place.members.is_empty())).count();
-    let (members, rest) = usual.split_at(head);
-    members.iter().chain(steps).chain(rest.iter().filter(|name| !steps.contains(name))).cloned().collect()
-}
-
 /// The places a folder takes: it may lie in another project as well, whose accounts count too.
 pub(super) fn in_folder(models: &WorkerModels, mut route: Vec<Place>, folder: &str) -> Vec<Place> {
     route.retain(|place| allowed::refusal(models, &[folder.into()], &place.instance, place.model.as_deref()).is_none());
@@ -215,13 +210,6 @@ pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size)
     let gpt = |name: &String| models.places.get(name).is_some_and(|place| worker_models::gpt(models, place));
     names.retain(|name| !task.without_gpt || !gpt(name));
     names
-}
-
-/// The same project policy serves the automatic and the reserve routes.
-pub(super) fn route(models: &WorkerModels, topic: &str, task: &Task, names: &[String]) -> Vec<Place> {
-    let mut route = worker_models::project_route(models, topic, names);
-    if task.native_only { route.retain(|place| place.members.is_empty()); }
-    route
 }
 
 /// The models and efforts an item goes through one after the other, from the ladder; an urgent

@@ -597,7 +597,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.answer.is_some() || args.wait_questions;
             // The one-item detail can expose the current route without scanning
             // the entire topic (also after cancellation, for an external reserve).
-            if !args.recent_goals && !asks && let (Some(topic), Some(id), Some(false)) = (picked.as_deref(), args.id.as_deref(), args.brief) {
+            if !args.recent_goals && !args.results && !asks && let (Some(topic), Some(id), Some(false)) = (picked.as_deref(), args.id.as_deref(), args.brief) {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
                 let task = channel.tasks.get(&super::channel::task_key(id)).ok_or("task_not_found")?;

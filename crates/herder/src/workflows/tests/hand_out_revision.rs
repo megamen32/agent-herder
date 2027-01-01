@@ -39,6 +39,7 @@ impl ApplicationPort for EditedItem {
                     let run = arguments["runId"].as_str().unwrap();
                     let start = hand_out::Start {
                         planner: false,
+                        native_only: false,
                         topic: "p".into(),
                         id: "one".into(),
                         me: format!("herder-hands-{run}"),
