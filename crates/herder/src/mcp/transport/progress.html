@@ -325,7 +325,7 @@ function plan(tasks, project) {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
     return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: Math.min(rankOf(status), ...kids.map(k => k.rank)), branch: !!(t.level || t.need || kids.length),
-      limb: isLimb(t), detail: itemLabel(t).detail, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
+      limb: isLimb(t), detail: itemLabel(t).detail, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), pr: kindOf(status) === "pull" ? t.pullWait?.url : undefined, note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
@@ -684,28 +684,6 @@ function draw() {
 }
 function fresh() {
   $("fresh").textContent = "Данные на " + new Date(stamp).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" }) + ". Обновляется само раз в минуту, модель не тратится.";
-}
-/* «Кто кого ждёт» рисует waits.html; места карточек считаются, когда они уже на странице. */
-function drawMap(box, v) {
-  const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
-  const map = filteredWaitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks, got.questions, got.resources, got.externalWaits), project, hidden);
-  $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
-  if (got.callbacksComplete !== true) $("head").textContent += " · callback: неполные данные";
-  if (got.resourcesComplete !== true) $("head").textContent += " · ресурсы: неполные данные";
-  if (got.questionsComplete !== true) $("head").textContent += " · вопросы: неполные данные";
-  const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
-  const board = $("board"), active = document.activeElement;
-  const focusKey = board.contains(active) ? active.dataset.waitFocus : null;
-  const slid = [...board.querySelectorAll(".map")].map(x => x.scrollLeft);
-  const chainsScrolled = board.querySelector(".wait-chains")?.scrollTop || 0;
-  document.querySelector("main").classList.add("wide");
-  board.replaceChildren(box); place();
-  board.querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
-  const chainList = board.querySelector(".wait-chains");
-  if (chainList) chainList.scrollTop = chainsScrolled;
-  if (focusKey) [...board.querySelectorAll("[data-wait-focus]")]
-    .find(x => x.dataset.waitFocus === focusKey)?.focus({preventScroll:true});
-  fresh();
 }
 function mode(on) { waits = on; tellHome(); draw(); if (on) refresh(); }
 $("modes").addEventListener("click", e => { const b = e.target.closest("button"); if (b) mode(b.dataset.mode === "waits"); });

@@ -129,11 +129,25 @@ pub(crate) fn draft_check(task: &Task, now_ms: i64) -> Option<PullWait> {
     })
 }
 
-pub(crate) fn current(task: &Task) -> Option<PullWait> {
-    if !matches!(task.goal.state, GoalState::Open | GoalState::Blocked) || task.needs_owner || task.remind {
+pub(crate) fn current(task: &Task, now_ms: i64) -> Option<PullWait> {
+    if !matches!(task.goal.state, GoalState::Open | GoalState::Blocked)
+        || task.needs_owner
+        || task.remind
+        || task.owner_said.is_some()
+    {
         return None;
     }
+    // A worker's dated pause without a named condition expires on its
+    // ordinary retry date, even if a PR mentioned in the report is still open.
+    let timed_pause = task
+        .due
+        .as_deref()
+        .and_then(super::parse_due)
+        .is_some_and(|at| at > now_ms);
     if let Some(wait) = &task.pull_wait {
+        if wait.start && task.until.is_none() && !timed_pause {
+            return None;
+        }
         if crate::workflows::autopilot::pull_url(&wait.url).as_ref() == Some(&wait.url) {
             return Some(wait.clone());
         }
@@ -141,31 +155,19 @@ pub(crate) fn current(task: &Task) -> Option<PullWait> {
     if let Some(until) = &task.until {
         return dependency(until);
     }
-    let note = task.goal.note.as_deref()?;
-    // Read back items written by older hand-out runs. Don't treat PR links in
-    // task descriptions (or in arbitrary failure reports) as delivery.
-    let start = note.starts_with("Waits, nothing to do until then:");
-    let legacy_worker = note.starts_with("Not finished by the strongest models") || start;
-    let words = note.to_lowercase();
-    let says_ready = [
-        "ready",
-        "green",
-        "checks",
-        "merge",
-        "rollout",
-        "зелён",
-        "слит",
-        "влит",
-        "выклад",
-    ]
-    .iter()
-    .any(|word| words.contains(*word));
-    if !legacy_worker && !(task.goal.state == GoalState::Blocked && says_ready) {
+    // A successful delivery is recorded explicitly. Failure reports and
+    // blocked notes may link a PR but do not prove that the work is finished.
+    if task.goal.state != GoalState::Open || !timed_pause {
         return None;
     }
+    let note = task
+        .goal
+        .note
+        .as_deref()?
+        .strip_prefix("Waits, nothing to do until then:")?;
     let url = one_pull(note)?;
     let rollout = url.starts_with(HERDER_REPO);
-    Some(PullWait::new(url, start, rollout))
+    Some(PullWait::new(url, true, rollout))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +221,7 @@ pub(crate) fn update(
     wait: PullWait,
     reading: Reading,
     recovery: Option<String>,
+    at: &str,
 ) -> Option<TaskLine> {
     let result = task.goal.note.as_deref().unwrap_or_default();
     let mut line = TaskLine {
@@ -234,7 +237,7 @@ pub(crate) fn update(
         Reading::Waiting(stage)
             if task.pull_wait.as_ref() == Some(&wait) && stage == wait.stage =>
         {
-            return None
+            return None;
         }
         Reading::Waiting(stage) => {
             if task.goal.state == GoalState::Blocked {
@@ -278,6 +281,7 @@ pub(crate) fn update(
             });
         }
     }
+    line.goal.at = Some(at.into());
     if let Some(note) = &mut line.goal.note {
         note.truncate(note.floor_char_boundary(super::model::MAX_TEXT_BYTES));
     }

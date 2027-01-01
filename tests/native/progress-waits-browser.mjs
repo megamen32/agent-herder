@@ -12,7 +12,6 @@ const [progress, waits] = await Promise.all(["progress.html","waits.html"].map(n
 const styleOf = html => html.match(/<style>([\s\S]*?)<\/style>/)[1];
 const pureOf = html => html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/,"");
 const picking = line => progress.split("\n").find(s => s.startsWith(line));
-const drawMap = progress.split("function drawMap(box, v) {")[1].split("\nfunction mode(on)")[0];
 const drawWaits = waits.split("/* pure:end */")[1].split("</script>")[0];
 const profile = await mkdtemp(join(tmpdir(),"herder-wait-map-fixture-"));
 const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new","--disable-gpu",
@@ -58,7 +57,8 @@ try {
     ${picking("const el = ")}
     ${picking("const mark = ")}
     const opened = new Set(), project = "", hidden = new Set();
-    const got = {tasks:[],merges:[],callbacksComplete:true,resourcesComplete:true,
+    const got = {tasks:[{id:"pr",topic:"synthetic",title:"Standalone PR wait",state:"open",
+       standing:"pull",pullWait:{url:"https://github.com/o/r/pull/42",stage:"merge"}}],merges:[],callbacksComplete:true,resourcesComplete:true,
       callbacks:[{session_ref:"opaque:owner",label:{project:"test-project",title:"Resource owner"},
         callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges:[{waiter:"opaque:callback-waiter",target:"opaque:owner",queued:1,in_flight:0}]}}],
       externalWaits:[{waiter:"opaque:external-owner",kind:"timer",target_ref:"opaque:external",due_unix_ms:Date.now()-60000,waiter_label:{title:"Scheduled chat"},payload:"private canary"},
@@ -68,7 +68,6 @@ try {
       questions:Array.from({length:32},(_,i)=>({topic:"synthetic",seq:i+1,from:"asking-member",to:["holding-member"],question:"Synthetic question "+i+" "+("long word ".repeat(9)),at:"2026-01-02T00:00:00Z"}))
     };
     const mode=()=>{}, fresh=()=>{};
-    function drawMap(box, v) {${drawMap}
     document.documentElement.innerHTML='<head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><main><h1 id="head"></h1><div id="board"></div></main></body>';
     const style=document.createElement("style"); style.textContent=${JSON.stringify(styleOf(progress)+styleOf(waits))}; document.head.append(style);
     const render=()=>drawMap(el("div"),{work:[]});
@@ -90,6 +89,8 @@ try {
     return true;
   })()`);
   const reports=[];
+  assert.ok(await evaluate(`fixture.render(); [...document.querySelectorAll(".asks .wait.k-pull")].some(
+    card => card.textContent.includes("Standalone PR wait") && card.textContent.includes("ждёт слияния PR"))`));
   for (const width of [1280,390]) for (const theme of ["light","dark"]) {
     await call("Emulation.setDeviceMetricsOverride",{width,height:900,deviceScaleFactor:1,mobile:false});
     const initial=await evaluate(`(async()=>{document.documentElement.dataset.theme=${JSON.stringify(theme)};fixture.render();await fixture.frame();return fixture.geometry()})()`);

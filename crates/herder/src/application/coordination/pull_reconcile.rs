@@ -25,7 +25,12 @@ pub struct Item {
     wait: PullWait,
 }
 
-pub(super) fn candidates(topic: &str, path: &Path, channel: &Channel) -> Vec<Item> {
+pub(super) fn candidates(
+    topic: &str,
+    path: &Path,
+    channel: &Channel,
+    now_ms: i64,
+) -> Vec<Item> {
     channel
         .tasks
         .values()
@@ -35,7 +40,7 @@ pub(super) fn candidates(topic: &str, path: &Path, channel: &Channel) -> Vec<Ite
                 topic: topic.into(),
                 path: path.into(),
                 task: task.clone(),
-                wait: pull_wait::current(task)?,
+                wait: pull_wait::current(task, now_ms)?,
             })
         })
         .collect()
@@ -117,6 +122,7 @@ fn apply(store: &ChannelStore, item: &Item, reading: Reading, clock: &Clock<'_>)
                 // A verified merge can satisfy the condition even when its
                 // fallback review is due. Pending readings must not postpone it.
                 **task == item.task
+                    && pull_wait::current(task, clock.now_ms).as_ref() == Some(&item.wait)
                     && match standing(channel, task, clock.now_ms) {
                         Standing::Pull => true,
                         Standing::Decide => reading == Reading::Merged,
@@ -126,7 +132,7 @@ fn apply(store: &ChannelStore, item: &Item, reading: Reading, clock: &Clock<'_>)
             .and_then(|task| {
                 let recovery = (task.size.is_none() || item.task.until.is_some())
                     .then(|| recovery_recipient(channel, &item.topic, task, clock.now_ms));
-                let edit = pull_wait::update(task, item.wait.clone(), reading, recovery)?;
+                let edit = pull_wait::update(task, item.wait.clone(), reading, recovery, clock.at)?;
                 decide_task(channel, &item.topic, edit, clock).ok()?.line
             });
         Outcome { result: (), line }
@@ -205,7 +211,7 @@ mod tests {
                 topic: t.id.clone(),
                 path: PathBuf::new(),
                 task: t.clone(),
-                wait: pull_wait::current(t).unwrap(),
+                wait: pull_wait::current(t, 0).unwrap(),
             })
             .collect();
         assert_eq!(

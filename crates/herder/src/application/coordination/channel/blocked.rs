@@ -20,7 +20,7 @@ pub enum Handler<'a> {
 
 /// A bound member without a recorded delivery refusal. A gone session is
 /// discovered by normal mailbox delivery; an unknown outcome is not a refusal.
-fn reachable(c: &Channel, name: &str) -> bool {
+pub(super) fn reachable(c: &Channel, name: &str) -> bool {
     !c.refused.contains_key(name)
         && c.members
             .get(name)
@@ -57,7 +57,7 @@ pub fn handler<'a>(
     task: &'a Task,
     now_ms: i64,
 ) -> Option<Handler<'a>> {
-    if task.goal.state != GoalState::Blocked || super::pull_wait::current(task).is_some() {
+    if task.goal.state != GoalState::Blocked || super::pull_wait::current(task, now_ms).is_some() {
         return None;
     }
     if task.needs_owner

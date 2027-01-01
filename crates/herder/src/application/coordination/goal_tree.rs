@@ -18,7 +18,7 @@ pub fn annotate(channel: &Channel, task: &Task, now_ms: i64, value: &mut Value) 
         value["blockedHandler"] = json!(handler);
     }
     if !tree::cancelled(channel, task)
-        && let Some(wait) = pull_wait::current(task).or_else(|| pull_wait::draft_check(task, now_ms))
+        && let Some(wait) = pull_wait::current(task, now_ms).or_else(|| pull_wait::draft_check(task, now_ms))
     {
         value["pullWait"] = json!({"url": wait.url, "stage": wait.stage});
     }
@@ -28,7 +28,7 @@ pub fn annotate(channel: &Channel, task: &Task, now_ms: i64, value: &mut Value) 
         if let Some(reason) = need.reason() {
             value["reason"] = json!(reason);
         }
-        value["children"] = json!(tree::counts(channel, task));
+        value["children"] = json!(tree::counts(channel, task, now_ms));
     }
 }
 

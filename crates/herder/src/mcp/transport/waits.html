@@ -235,16 +235,16 @@ function waitGraph(items) {
 }
 function waitMap(items, project) {
   const mine = i => !project || i.topic === project, clusters = waitGraph(items).filter(c => c.boxes.some(b => b.items.some(mine)));
-  const wide = c => c.holds > 2 || c.boxes.some(b => b.col > 1);
   const chains = clusters.map(c => ({ ...c, holder: c.boxes.reduce((a, b) => b.holds > a.holds ? b : a) }));
   const drawn = new Set(clusters.flatMap(c => c.boxes.flatMap(b => b.items.map(i => i.key))));
   return { asks: items.filter(i => i.kind === "ask" && mine(i)), chains,
+    pulls: items.filter(i => i.kind === "pull" && mine(i) && !drawn.has(i.key)),
     stuck: items.filter(i => (i.kind === "stuck" || i.problem) && mine(i) && !drawn.has(i.key)),
     waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : b.items.filter(i => i.loop).length), 0), 0) };
 }
 /* Убрали связь — оставляем видимого соседа отдельной карточкой. */
 function filteredWaitMap(items, project, hidden) {
-  const members = m => [...new Map([...m.asks, ...m.stuck, ...m.chains.flatMap(c => c.boxes.flatMap(b => b.items))]
+  const members = m => [...new Map([...m.asks, ...m.stuck, ...m.pulls, ...m.chains.flatMap(c => c.boxes.flatMap(b => b.items))]
     .map(i => [i.key, i])).values()];
   const canonical = items.map(i => ({ ...i, kind: i.filterKind || i.kind, problem: i.kind === "stuck" }));
   const original = waitMap(canonical, project), all = members(original), visible = all.filter(i => !hidden.has(i.kind));
@@ -383,12 +383,13 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   const { chains } = map;
   cards("Ждут вас", map.asks);
   const otherCards = () => {
+    cards("Ждут GitHub", map.pulls);
     cards("Встали", map.stuck);
     cards("Без видимых связей", map.loose);
   };
   if (!chains.length) {
     otherCards();
-    if (!map.asks.length && !map.stuck.length && !map.loose.length) box.append(el("p", "dim", "Никто никого не ждёт."));
+    if (!map.asks.length && !map.stuck.length && !map.pulls.length && !map.loose.length) box.append(el("p", "dim", "Никто никого не ждёт."));
     return () => {};
   }
 
@@ -472,5 +473,30 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     list.append(button); return button;
   });
   return showChain;
+}
+/* Места карточек считаются, когда они уже на странице. */
+function drawMap(box, v) {
+  const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
+  const map = filteredWaitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks, got.questions, got.resources, got.externalWaits), project, hidden);
+  const counts = [];
+  if (map.waiting) counts.push(plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других");
+  if (map.pulls.length) counts.push(plural(map.pulls.length, "дело ждёт", "дела ждут", "дел ждут") + " GitHub");
+  $("head").textContent = counts.join(" · ") || "Никто никого не ждёт";
+  if (got.callbacksComplete !== true) $("head").textContent += " · callback: неполные данные";
+  if (got.resourcesComplete !== true) $("head").textContent += " · ресурсы: неполные данные";
+  if (got.questionsComplete !== true) $("head").textContent += " · вопросы: неполные данные";
+  const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
+  const board = $("board"), active = document.activeElement;
+  const focusKey = board.contains(active) ? active.dataset.waitFocus : null;
+  const slid = [...board.querySelectorAll(".map")].map(x => x.scrollLeft);
+  const chainsScrolled = board.querySelector(".wait-chains")?.scrollTop || 0;
+  document.querySelector("main").classList.add("wide");
+  board.replaceChildren(box); place();
+  board.querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
+  const chainList = board.querySelector(".wait-chains");
+  if (chainList) chainList.scrollTop = chainsScrolled;
+  if (focusKey) [...board.querySelectorAll("[data-wait-focus]")]
+    .find(x => x.dataset.waitFocus === focusKey)?.focus({preventScroll:true});
+  fresh();
 }
 </script></body></html>

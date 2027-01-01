@@ -340,7 +340,12 @@ test("a PR wait can hold a dependent item without looking stuck", () => {
   assert.equal(pr.kind, "pull");
   assert.equal(pr.said, "ждёт слияния PR");
   assert.deepEqual(page.filteredWaitMap(fixtures, "t", new Set(["pull"])).loose.map(i => i.id), ["next"]);
-  assert.deepEqual(page.filteredWaitMap(items([wait]), "t", new Set()).stuck, []);
+  const solo = page.filteredWaitMap(items([wait]), "t", new Set());
+  assert.deepEqual(solo.stuck, []);
+  assert.deepEqual(solo.pulls.map(i => i.id), ["pr"]);
+  assert.deepEqual(map.pulls, []);
+  assert.deepEqual(page.filteredWaitMap(items([wait]), "t", new Set(["pull"])).pulls, []);
+  assert.deepEqual(page.filteredWaitMap(items([wait]), "other", new Set()).pulls, []);
 });
 
 test("question text accepts the server's 160 Unicode scalar limit", () => {

@@ -106,7 +106,7 @@ pub fn standing(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
     if !task.goal.state.open() || super::tree::cancelled(channel, task) {
         return Standing::Closed;
     }
-    if let Some(wait) = super::pull_wait::current(task) {
+    if let Some(wait) = super::pull_wait::current(task, now_ms) {
         return if wait.review_due(task, now_ms) { Standing::Decide } else { Standing::Pull };
     }
     if task.goal.state == GoalState::Blocked {

@@ -371,6 +371,8 @@ test("a finished PR awaiting merge is not stuck; deferral names its author, not 
   assert.equal(tree.statusOf(waiting), "ждёт слияния PR");
   assert.deepEqual(seen.stuck, []);
   assert.equal(seen.queue[0].pr, pr);
+  const [parent] = tree.plan([task("direction", { level: "direction" }), { ...waiting, parent: "direction" }], "t");
+  assert.equal(parent.kids[0].pr, pr);
   assert.equal(page.headline(seen), "0 дел в работе, 1 ждёт PR");
   assert.equal(drawn.legendCounts([waiting], "t", seen, []).pull, 1);
   for (const [by, label] of [["owner", "владелец"], ["herder", "пастух"], ["planner", "агент planner"]]) {
