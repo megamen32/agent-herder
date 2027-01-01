@@ -49,19 +49,26 @@ fn read_binding(draft: Draft) -> (Option<String>, Option<String>) {
     }
 }
 
-fn saved(drafts: &DraftStore, remote: &str) -> Result<Option<String>, RpcError> {
-    let mut ids = drafts.list().map_err(stored_error)?.into_iter()
-        .filter(|d| d.remote_id.as_deref() == Some(remote) && d.state == DraftState::Admitted)
-        .filter_map(|d| d.target_id);
-    let first = ids.next();
-    if ids.next().is_some() { return Err(RpcError::Identity); }
+fn saved_draft(drafts: &DraftStore, remote: &str) -> Result<Option<Draft>, RpcError> {
+    let mut bound = drafts.list().map_err(stored_error)?.into_iter()
+        .filter(|d| d.remote_id.as_deref() == Some(remote) && d.state == DraftState::Admitted && d.target_id.is_some());
+    let first = bound.next();
+    if bound.next().is_some() { return Err(RpcError::Identity); }
     Ok(first)
 }
 
+fn saved(drafts: &DraftStore, remote: &str) -> Result<Option<String>, RpcError> {
+    Ok(saved_draft(drafts, remote)?.and_then(|draft| draft.target_id))
+}
+
 impl Sessions {
-    pub(super) fn saved_target(&self, config: &Config, remote: &str) -> Result<Option<String>, RpcError> {
+    pub(super) fn saved_draft(&self, config: &Config, remote: &str) -> Result<Option<Draft>, RpcError> {
         if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() { return Ok(None); }
-        saved(&self.drafts, remote)
+        saved_draft(&self.drafts, remote)
+    }
+
+    pub(super) fn saved_target(&self, config: &Config, remote: &str) -> Result<Option<String>, RpcError> {
+        Ok(self.saved_draft(config, remote)?.and_then(|draft| draft.target_id))
     }
 
     pub(in crate::adapters::browser) async fn for_request(config: &Config, id: &str, sending: bool) -> Result<Self, RpcError> {
