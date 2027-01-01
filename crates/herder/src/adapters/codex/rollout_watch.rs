@@ -252,13 +252,58 @@ fn watch_sessions(watcher: &mut RecommendedWatcher, sessions: &Path) {
     }
 }
 
+const SETTINGS_REFRESH: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy)]
+struct CatalogSchedule {
+    last: Instant,
+    next_settings: Instant,
+    interval: Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CatalogAction {
+    ReadSettings,
+    Reconcile,
+    ApplyEvents,
+}
+
+impl CatalogSchedule {
+    fn new(now: Instant, interval: Duration) -> Self {
+        Self {
+            last: now,
+            next_settings: now + SETTINGS_REFRESH,
+            interval,
+        }
+    }
+
+    fn plan(mut self, now: Instant, setting: Option<Duration>) -> (Self, CatalogAction) {
+        if let Some(interval) = setting {
+            self.interval = interval;
+            self.next_settings = now + SETTINGS_REFRESH;
+        } else if now >= self.next_settings {
+            return (self, CatalogAction::ReadSettings);
+        }
+
+        let action = if now >= self.last + self.interval {
+            CatalogAction::Reconcile
+        } else {
+            CatalogAction::ApplyEvents
+        };
+        (self, action)
+    }
+
+    fn reconciled(mut self, finished: Instant) -> Self {
+        self.last = finished;
+        self
+    }
+}
+
 /// For request-time consumers: no directory walk on cache hits except for
 /// a subtree that appeared in an event. File metadata and content remain live.
 pub(crate) struct Catalog {
     watch: RolloutWatch,
-    last: Instant,
-    next_settings: Instant,
-    interval: Duration,
+    schedule: CatalogSchedule,
     files: BTreeSet<PathBuf>,
 }
 
@@ -268,9 +313,7 @@ impl Catalog {
         let files = list(home);
         Self {
             watch,
-            last: Instant::now(),
-            next_settings: Instant::now() + Duration::from_secs(120),
-            interval: reconcile_period(),
+            schedule: CatalogSchedule::new(Instant::now(), reconcile_period()),
             files,
         }
     }
@@ -280,14 +323,20 @@ impl Catalog {
             *self = Self::new(home);
         }
         let now = Instant::now();
-        if now >= self.next_settings {
-            self.interval = reconcile_period();
-            self.next_settings = now + Duration::from_secs(120);
-        }
-        if now >= self.last + self.interval {
-            self.watch.arm();
-            self.files = list(home);
-            self.last = Instant::now();
+        let mut setting = None;
+        loop {
+            let (schedule, action) = self.schedule.plan(now, setting.take());
+            self.schedule = schedule;
+            match action {
+                CatalogAction::ReadSettings => setting = Some(reconcile_period()),
+                CatalogAction::Reconcile => {
+                    self.watch.arm();
+                    self.files = list(home);
+                    self.schedule = self.schedule.reconciled(Instant::now());
+                    break;
+                }
+                CatalogAction::ApplyEvents => break,
+            }
         }
         let (roots, changes) = self.watch.changes();
         if !roots.is_empty() {
@@ -337,6 +386,55 @@ mod tests {
             assert_eq!((lost, paths.len()), (false, count));
         }
         assert!(notification(home, Event::new(EventKind::Other).set_flag(Flag::Rescan)).0);
+    }
+
+    #[test]
+    fn catalog_schedule_applies_live_settings_before_choosing_reconcile() {
+        use CatalogAction::{ApplyEvents, ReadSettings, Reconcile};
+
+        let start = Instant::now();
+        let refresh_at = start + SETTINGS_REFRESH;
+        for (initial, updated, expected) in [
+            (DEFAULT_PERIOD, Duration::from_secs(60), Reconcile),
+            (Duration::from_secs(120), DEFAULT_PERIOD, ApplyEvents),
+        ] {
+            let schedule = CatalogSchedule::new(start, initial);
+            assert_eq!(
+                schedule.plan(refresh_at - Duration::from_secs(1), None).1,
+                ApplyEvents
+            );
+            let (schedule, action) = schedule.plan(refresh_at, None);
+            assert_eq!(action, ReadSettings);
+            let (schedule, action) = schedule.plan(refresh_at, Some(updated));
+            assert_eq!(action, expected);
+            assert_eq!(schedule.next_settings, refresh_at + SETTINGS_REFRESH);
+            assert_eq!(schedule.plan(refresh_at, None).1, expected);
+        }
+    }
+
+    #[test]
+    fn catalog_schedule_measures_the_interval_from_reconcile_completion() {
+        use CatalogAction::{ApplyEvents, ReadSettings, Reconcile};
+
+        let start = Instant::now();
+        let interval = Duration::from_secs(60);
+        let due = start + interval;
+        let finished = due + Duration::from_secs(15);
+        let schedule = CatalogSchedule::new(start, interval);
+        assert_eq!(schedule.plan(due, None).1, Reconcile);
+        let schedule = schedule.reconciled(finished);
+        assert_eq!(
+            schedule
+                .plan(due + interval - Duration::from_secs(1), None)
+                .1,
+            ApplyEvents
+        );
+        assert_eq!(schedule.plan(due + interval, None).1, ReadSettings);
+        assert_eq!(schedule.plan(due + interval, Some(interval)).1, ApplyEvents);
+        assert_eq!(
+            schedule.plan(finished + interval, Some(interval)).1,
+            Reconcile
+        );
     }
 
     #[test]
