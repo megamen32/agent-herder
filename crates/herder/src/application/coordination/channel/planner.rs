@@ -94,6 +94,7 @@ pub fn prompt(c: &Channel, topic: &str, task: &Task, now: i64) -> String {
         r#"
 Do not write code or open PRs. You may call goal_set on this branch and its descendants. Replace <me> with your member name (for a planner, the active branch assignee from goal_list). Example: goal_set {example}
 1. Read the measure anew and update it.
+   If a check depends on who last changed a file, look in the relevant checkout. For the last committed change, run `git --literal-pathspecs log -1 --follow --format='%H %an %aI' -- "$file"` with the exact file path. Cite the commit and its recorded author. Use `git --no-optional-locks --literal-pathspecs status --porcelain -- "$file"` to spot local changes: attribute those only if a real edit event identifies the session; otherwise say the local editor is unknown. A search hit or file timestamp alone is not proof of an edit.
 2. Close the branch with proof only if its own check holds. Closed children alone prove nothing.
 3. Otherwise file one to five items with parent, size, check and gain. Drop obsolete work. If items closed without progress, change approach.
 4. Decide reversible matters yourself. Ask the owner only before deleting data, spending money, changing keys or messaging real customers. Use question in plain Russian on the item that needs it.
