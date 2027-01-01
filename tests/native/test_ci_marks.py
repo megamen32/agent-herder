@@ -262,5 +262,28 @@ class GitTest(unittest.TestCase):
             self.assertIn("warning: CI marks were not checked", result.stderr)
 
 
+def test_ci_marks_workflow_preserves_standing_integration():
+    """The joined-tree PR guard must cover every member, not only HEAD~1."""
+    root = Path(__file__).resolve().parents[2]
+    workflow = (root / ".github/workflows/arch-guard.yml").read_text()
+    assert "  workflow_call:" in workflow
+    assert "closed]" in workflow and "github.event.action != 'closed'" in workflow
+    assert "vars.INTEGRATION_CI == 'off'" in workflow
+    assert "cancel-in-progress: true" in workflow
+    assert workflow.count("uses: ./.github/actions/ci-marks") == 1
+    assert "base: ${{ github.event.pull_request.base.sha || 'origin/main' }}" in workflow
+    for native_test in (
+        "test_ci_marks.py", "test_check_replaced_code.py", "test_session_copy.py",
+        "test_pr_concurrency.py", "test_standing_integration.py", "test_ci_docs_only.py",
+        "test_full_build_once.py", "test_tested_tree.py", "test_traz.py",
+    ):
+        assert f"tests/native/{native_test}" in workflow
+    for old in ("expired-ok", "check_remove_after.py", "uses: ./.github/actions/replaced-code-check"):
+        assert old not in workflow
+    # The release-only version check is migrated in ci-marks-future, not this PR.
+    release = (root / ".github/workflows/release.yml").read_text()
+    assert "scripts/check_replaced_code.py --expiry-only" in release
+
+
 if __name__ == "__main__":
     unittest.main()

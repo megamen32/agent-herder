@@ -172,6 +172,12 @@ impl WorkflowApplication {
             }
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
                 let recorded = &result["dispatch"][&call.key];
+                if recorded["question"]["state"] == "coordinator" && !recorded["question"]["form"].is_object() {
+                    if let Some(error) = wall_timeout(call, recorded) {
+                        self.fail_ask_with_retry(&job.id, source, &journal, call, &error, false, Some(recorded));
+                    }
+                    continue;
+                }
                 if recorded["non_retryable_admission"] == true && recorded["admission_issued_rev"] == call.issued_rev
                     && crate::error::admitted_turn_failure(&recorded["refusal"]) {
                     self.fail_ask_with_retry(&job.id,source,&journal,call,&format!("deliver failed after admission: {}",recorded["refusal"]["reason"]),false,Some(recorded));
@@ -423,14 +429,18 @@ impl WorkflowApplication {
         if self.host.is_none() { return; }
         let due = match self.workflows.claim_due_cron(now) {
             Ok(due) => due,
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("cron schedule read failed: {error}");
+                return;
+            }
         };
         for occurrence in due {
-            let _ = self.workflows.admit_cron(&occurrence, &self.jobs, |workflow| {
-                self.admit_workflow_run(
-                    workflow.name.clone(), workflow.source.clone(), occurrence.event(), None, None, Some(&occurrence),
-                ).ok()
-            });
+            if let Err(error) = self.workflows.admit_cron(&occurrence, &self.jobs, |workflow| {
+                self.admit_cron_run(workflow, &occurrence)
+            }) {
+                eprintln!("cron admission or diagnostic write failed: automation={} scheduled_at_ms={}: {error}",
+                    occurrence.automation_ref, occurrence.scheduled_at_ms);
+            }
         }
     }
 }

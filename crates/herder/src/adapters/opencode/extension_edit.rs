@@ -3,10 +3,10 @@
 //! People keep comments in this file, so the rest of the text stays as it is.
 use crate::domain::extension_change::McpServer;
 use jsonc_parser::{
-    ParseOptions,
     cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode},
+    ParseOptions,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 mod skill_spans;
 
@@ -144,6 +144,10 @@ pub fn edit_skill_permission(
     }
     Ok(Some(next))
 }
+
+#[path = "skill_permission_entries.rs"]
+mod skill_permission_entries;
+pub(super) use skill_permission_entries::EDITOR as SKILL_EDITOR;
 
 /// The server as OpenCode 2 writes it.
 pub fn server_json(server: &McpServer) -> Value {

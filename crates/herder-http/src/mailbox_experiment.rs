@@ -156,7 +156,8 @@ impl Trial {
         let mut row = stored();
         row["status"] = json!("idle");
         row["status_authoritative"] = Value::Null;
-        let mut price = live::estimate(&section, &row, now);
+        let catalog = live::load_prices(store);
+        let mut price = live::estimate(&section, &catalog, &row, now);
         // Without an observation the plain status tells whether the chat is cold at all.
         let look = if row["meta"]["contextTokens"].is_null() {
             let status = (self.status)(session.to_owned()).await.unwrap_or_default();
@@ -171,7 +172,7 @@ impl Trial {
             } else {
                 Value::Null
             };
-            price = live::estimate(&section, &row, now);
+            price = live::estimate(&section, &catalog, &row, now);
         }
         let day = now.div_euclid(86400000);
         let choose = |count| {
