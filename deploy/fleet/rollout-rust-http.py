@@ -225,6 +225,12 @@ def rollback_quiescence_action(quiesced: bool, stop_attempted: bool, candidate_s
     return "confirm_previous_stop" if stop_attempted else "unchanged"
 
 
+def starts_what_ran(recovery: str, cancelled: bool, unchanged: bool) -> bool:
+    """Pure: a stop that could not be confirmed, before anything on disk changed, ends with the
+    version that ran started again, unless somebody answered no."""
+    return recovery == "confirm_previous_stop" and unchanged and not cancelled
+
+
 def canonical_origin(value: str) -> str:
     origin = urlsplit(value)
     if (origin.scheme not in ("http", "https") or not origin.hostname
@@ -636,35 +642,41 @@ def apply(args: argparse.Namespace, lock: RolloutLock) -> dict[str, object]:
             request_stop_decision(args.unit, old_port, error, "восстановить предыдущий релиз")
             require_unchanged(state, observed)
 
-        if not quiesced:
-            approve_restore(failure)
         try:
-            if recovery == "stop_candidate":
-                stop_attempted = False
-                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+            if not quiesced:
+                approve_restore(failure)
+            try:
+                if recovery == "stop_candidate":
+                    stop_attempted = False
+                    quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+                else:
+                    confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                approve_restore(error)
+                if recovery == "stop_candidate" and not stop_attempted:
+                    quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+                else:
+                    confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
+            require_unchanged(state, observed)
+            if old_dropin is None:
+                state["dropin"].unlink(missing_ok=True)
             else:
-                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            approve_restore(error)
-            if recovery == "stop_candidate" and not stop_attempted:
-                quiesce_unit(args.unit, ports=(old_port,), on_stop=record_stop)
+                write_atomic(state["dropin"], old_dropin, 0o600)
+            write_atomic(state["config"], old_config)
+            owner_list.restore_change(list_change)
+            if old_link is not None:
+                temporary_link = catalog / f".current-rollback-{os.getpid()}"
+                temporary_link.symlink_to(old_link)
+                os.replace(temporary_link, state["current"])
             else:
-                confirm_unit_stopped(args.unit, previous_group, ports=(old_port,))
-        require_unchanged(state, observed)
-        if old_dropin is None:
-            state["dropin"].unlink(missing_ok=True)
-        else:
-            write_atomic(state["dropin"], old_dropin, 0o600)
-        write_atomic(state["config"], old_config)
-        owner_list.restore_change(list_change)
-        if old_link is not None:
-            temporary_link = catalog / f".current-rollback-{os.getpid()}"
-            temporary_link.symlink_to(old_link)
-            os.replace(temporary_link, state["current"])
-        else:
-            state["current"].unlink(missing_ok=True)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
+                state["current"].unlink(missing_ok=True)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
+        except Exception as blocked:
+            cancelled = isinstance(blocked, StopDecision) and blocked.args[1] == "cancelled"
+            if starts_what_ran(recovery, cancelled, release_state(state) == previous):
+                subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
+            raise
         raise
 
 def sync_build_lease(root: Path, sha: str) -> str | None:

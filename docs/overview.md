@@ -36,7 +36,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 
 | Группа | Инструменты |
 | --- | --- |
-| Что есть вокруг | `discover_instances` (с kind: nodes — узлы, projects — проекты), `discover_models`, `discover_model_quotas`, `extension_list` (подключённые MCP и скиллы), `extension_set` (подключить или отключить их; OpenCode, ChatGPT, Codex и ZCode — у Codex и ZCode правятся их собственные файлы пользователя и проекта), `account_list` |
+| Что есть вокруг | `discover_instances` (с kind: nodes — узлы, projects — проекты), `discover_models`, `discover_model_quotas`, `extension_list` (подключённые MCP и скиллы), `extension_set` ([выбрать MCP для следующих чатов](mcp-saved-connections.md); OpenCode, ChatGPT, Codex и ZCode), `account_list` |
 | Найти и прочитать сессию | `session_list`, `session_inventory`, `session_status`, `session_messages` (с last_assistant: true — только последний ответ), `session_attachment`, `session_context`, `session_resolve`, `session_export`, `search_sessions` (по названию), `search_transcripts` (по тексту; с `session_ref` внутри одной сессии; с `from`/`to` — кто и что делал в эти часы) |
 | Создать и вести сессию | `session_create`, `session_create_cloud`, `session_register`, `session_set_settings`, `session_set_workspace`, `session_stop`, `session_resume`, `session_archive` (с archived: false — вернуть из архива) |
 | Написать | `deliver_message`, `deliver_receipt` |

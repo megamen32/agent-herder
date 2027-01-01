@@ -67,7 +67,9 @@ class ApplyPromotion(SettleClock, unittest.TestCase):
                 self.assertIn("unit_not_stoppable", question["reason"])
                 stop.assert_called_once()
                 proof.assert_not_called()
-                cmd.assert_not_called()
+                # Nobody answered: what ran before is started again. An explicit no is kept.
+                self.assertEqual([call.args[0] for call in cmd.call_args_list],
+                                 [] if answer else [["systemctl", "--user", "start", args.unit]])
                 self.assertEqual(state["config"].read_bytes(), original)
 
     def test_apply_switches_writes_receipt_and_reports_readiness(self):
@@ -147,6 +149,43 @@ class ApplyPromotion(SettleClock, unittest.TestCase):
             self.assertEqual(json.loads(state["config"].read_text())["sourceSha"], old)
             self.assertFalse(state["current"].exists())
             self.assertEqual(state["dropin"].read_bytes(), previous_command)
+    def test_a_stop_that_is_not_confirmed_starts_the_previous_version_again(self):
+        """01.01: the unit was stopped, the confirmation failed, nobody answered the question,
+        and herder stayed down until somebody started it by hand."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = "a" * 40, "b" * 40
+            state = {key: root / key for key in ("config", "current", "dropin")}
+            original = json.dumps({"sourceSha": old}).encode()
+            state["config"].write_bytes(original)
+            state["dropin"].write_bytes(b"previous service configuration")
+            state["current"].symlink_to(root / old)
+            args = promotion_args(root, old, new)
+
+            def stop(unit, *, on_stop, **kwargs):
+                on_stop("/herder.service")
+                raise ValueError("unit_not_stoppable")
+
+            with (patch.object(rollout, "paths", return_value=state),
+                  patch.object(rollout, "candidate", return_value=(root / new, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "quiesce_unit", side_effect=stop),
+                  patch.object(rollout, "confirm_unit_stopped", side_effect=ValueError("unit_not_stoppable")),
+                  patch.object(rollout.sys, "stdin", io.StringIO("")),
+                  patch.object(rollout.sys, "stderr", io.StringIO()),
+                  patch.object(rollout.subprocess, "run", return_value=Mock(returncode=0)) as commands):
+                with self.assertRaisesRegex(ValueError, "unit_not_stoppable"):
+                    rollout.apply(args, Mock())
+            self.assertEqual([call.args[0] for call in commands.call_args_list],
+                             [["systemctl", "--user", "start", args.unit]])
+            self.assertEqual(state["config"].read_bytes(), original)
+            self.assertEqual(state["dropin"].read_bytes(), b"previous service configuration")
+    def test_what_ran_is_started_only_when_nothing_changed_and_nobody_said_no(self):
+        for recovery, cancelled, unchanged, starts in [
+            ("confirm_previous_stop", False, True, True), ("confirm_previous_stop", True, True, False),
+            ("confirm_previous_stop", False, False, False), ("stop_candidate", False, True, False),
+        ]:
+            with self.subTest(recovery=recovery, cancelled=cancelled, unchanged=unchanged):
+                self.assertEqual(rollout.starts_what_ran(recovery, cancelled, unchanged), starts)
     def test_daemon_reload_failure_restores_previous_service(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -390,8 +429,9 @@ class ApplyPromotion(SettleClock, unittest.TestCase):
             self.assertEqual(len(stops), 1, "an ambiguous stop must never be repeated")
             self.assertIn("human_request", diagnostic.getvalue())
             self.assertGreaterEqual(len(shows), 2 if stop_error else 3, "recovery must obtain fresh process evidence")
-            restored = ("inactive", "timeout", "failed", "legacy_busy_candidate")  # a failed unit without a process is reset
-            self.assertEqual(starts, [old] if outcome in restored else [])
+            # Nothing changed on disk, so the unit is started again however the stop ended,
+            # except when somebody else has changed the service files meanwhile.
+            self.assertEqual(starts, [] if outcome == "changed" else [old])
             if outcome == "changed":
                 self.assertEqual(state["dropin"].read_bytes(), b"concurrent change")
             self.assertEqual(state["config"].read_bytes(), original)
