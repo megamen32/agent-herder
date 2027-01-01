@@ -15,6 +15,22 @@ impl WorkflowApplication {
             return;
         }
         let fail = |error: &str| self.fail_ask(&id, &source, &journal, &call, error);
+        let saved_job = self.jobs.get(&id).ok().flatten();
+        let native = if noticeplace_native::required(&call.key) {
+            let Some((claim, ports)) = noticeplace_native::claim(&call.key)
+                .zip(self.noticeplace_native.as_ref())
+                .filter(|(_, ports)| ports.session_base_url.starts_with("https://")
+                    && saved_job.as_ref().and_then(|job| job.metadata.as_ref())
+                        .and_then(|metadata| metadata["workflow_name"].as_str())
+                        .is_some_and(|name| ports.trusts_recipe(name, &source)))
+            else {
+                fail(noticeplace_native::DENIED);
+                return;
+            };
+            Some((claim, ports))
+        } else {
+            None
+        };
         let original = args["prompt"].as_str().unwrap_or_default();
         if original.trim().is_empty() {
             fail("empty prompt");
@@ -43,7 +59,6 @@ impl WorkflowApplication {
         };
         let schema = args["schema"].is_object().then(|| args["schema"].clone());
         let schema_retries = args["schema_retries"].as_u64().unwrap_or(2).min(2);
-        let saved_job = self.jobs.get(&id).ok().flatten();
         let saved_result = saved_job
             .as_ref()
             .and_then(|job| job.result.clone())
@@ -51,7 +66,7 @@ impl WorkflowApplication {
         // An explicit {questions: true} opts in without a leader; a declared
         // leader opts every structured-less ask in unless it opts out.
         let coordinator_topic = args["coordinator_topic"].as_str().filter(|topic| !topic.trim().is_empty());
-        let questions = coordinator_topic.is_some() || schema.is_none()
+        let questions = native.is_none() && (coordinator_topic.is_some() || schema.is_none()
             && (call.args["questions"] == true
                 || leader_config(
                     saved_job
@@ -60,7 +75,7 @@ impl WorkflowApplication {
                         .unwrap_or(&Value::Null),
                 )
                 .is_some()
-                    && call.args["questions"] != false);
+                    && call.args["questions"] != false));
         let generation = saved_result["generations"][&call.key].as_u64().unwrap_or(0);
         let dispatch = &saved_result["dispatch"];
         let current = &dispatch[&call.key];
@@ -99,6 +114,13 @@ impl WorkflowApplication {
         let instance = remote_instance.unwrap_or(&host.instance_ref);
         let harness = harness.unwrap_or(if is_codex { manifest::DEFAULT } else { "" });
         let model = args["model"].as_str();
+        if native.is_some() && (mutating || coordinator_topic.is_some()
+            || args["instance"].as_str().is_none_or(str::is_empty)
+            || model.and_then(|m| m.split_once('/')).is_none_or(|(p, m)| p != "minimax-coding-plan" || m.is_empty()))
+        {
+            fail(noticeplace_native::DENIED);
+            return;
+        }
         let asked_model = model.filter(|_| !role_session && (is_codex || remote_instance.is_some() || bound));
         // An existing create or send has to be read back, never discarded because a
         // different turn exhausted this place while the receipt was in flight.
@@ -234,11 +256,11 @@ impl WorkflowApplication {
                 title: Some(self.child_session_title(&id, &call.key, args)),
                 recover_only: false,
                 cwd: cwd.to_owned(),
-                model: model_for_create(
-                    is_codex,
-                    remote_instance.is_some() || bound,
-                    model,
-                ),
+                model: if native.is_some() {
+                    model.map(str::to_owned)
+                } else {
+                    model_for_create(is_codex, remote_instance.is_some() || bound, model)
+                },
                 reasoning_effort: is_codex.then(|| effort.clone()).flatten(),
                 service_tier: None,
             });
@@ -265,15 +287,16 @@ impl WorkflowApplication {
             {
                 return;
             }
-            let Some(mut content) = create_port
-                .call(&host.identity, request)
-                .await
-                .and_then(|result| result.structured_content)
-            else {
+            let prepared = if let Some((_, ports)) = &native {
+                ports.native.prepare(request).await
+            } else {
+                create_port.call(&host.identity, request).await
+            };
+            let Some(mut content) = prepared.and_then(|result| result.structured_content) else {
                 fail("create session unsupported or returned no result");
                 return;
             };
-            if session_ref_from_create_content(&content).is_none()
+            if native.is_none() && session_ref_from_create_content(&content).is_none()
                 && let Some(task_id) = content["_herder_create_task"].as_str()
                 && remote_instance.is_none()
                 && let Some(resolver) = &host.create_resolver
@@ -393,6 +416,11 @@ impl WorkflowApplication {
             }
         }
         let armed = baseline_port.is_some();
+        if native.is_some() && !armed {
+            // No send without durable, exact query-only recovery evidence.
+            fail(noticeplace_native::DENIED);
+            return;
+        }
         let now = unix_ms();
         let fields = json!({"dispatched":true,"dispatched_at":now,"last_activity_at":now,
             "delivery_key":request_key,"awaiting_receipt":true,"turn_id":null,
@@ -425,7 +453,36 @@ impl WorkflowApplication {
         if armed && !self.arm_ask_delivery(&id, &call, &session_ref, generation, &request_key, &prompt_digest, &fields) {
             return;
         }
-        let Some(result) = deliver_port.call(&host.identity, deliver).await else {
+        let guarded = native.is_some();
+        let delivered = if let Some((claim, ports)) = native {
+            let is_current = || self.jobs.get(&id).ok().flatten().is_some_and(|job| {
+                super::ask_accepted::reconcile::exact_pending(&job, &call, &session_ref, generation)
+                    && job.result.as_ref().is_some_and(|result| {
+                        super::ask_accepted::reconcile::arm_matches(
+                            &result["dispatch"][&call.key], &request_key, generation)
+                    })
+                    && wall_timeout(&call, &json!({"started_at": started_at})).is_none()
+            });
+            let target = noticeplace_native::Target {
+                claim, session_id: &session_ref, instance, model: model.unwrap_or_default(),
+                request_key: &request_key,
+            };
+            match ports.deliver(target, &is_current, deliver).await {
+                noticeplace_native::Delivery::Denied => {
+                    if self.release_ask_arm(&id, &call, &session_ref, generation, &request_key) {
+                        fail(noticeplace_native::DENIED);
+                    }
+                    return;
+                }
+                // A lost response after a model start leaves the durable arm;
+                // schedule query-only readback, not legacy delivery or fallback.
+                noticeplace_native::Delivery::Started(None) => return,
+                noticeplace_native::Delivery::Started(Some(result)) => Some(result),
+            }
+        } else {
+            deliver_port.call(&host.identity, deliver).await
+        };
+        let Some(result) = delivered else {
             if armed && !self.release_ask_arm(&id, &call, &session_ref, generation, &request_key) { return; }
             if role_session {
                 self.record_refusal(&id, &call.key, Some(ask_target::not_sent(None)));
@@ -433,7 +490,7 @@ impl WorkflowApplication {
             if role_session { unsent("deliver unsupported"); } else { fail("deliver unsupported"); }
             return;
         };
-        let no_effect = super::ask_accepted::reconcile::direct_refusal(&result) && !delivery_may_have_landed(&result);
+        let no_effect = !guarded && super::ask_accepted::reconcile::direct_refusal(&result) && !delivery_may_have_landed(&result);
         if armed && no_effect && !self.release_ask_arm(&id, &call, &session_ref, generation, &request_key) {
             return;
         }

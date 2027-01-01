@@ -24,9 +24,11 @@ export type Config = {
   projects: { [project: string]: string }; // Notice Place project -> folder of its checkout
   handOutWorkflow?: string; // defaults to the saved hand-out automation
   maxMs?: number;
+  nativeAdmission?: boolean; // only with a host-installed native invocation port
 };
 export type Option = { id: string; title: string; off_watch?: boolean };
 export type Job = {
+  native_admission?: string;
   job_id: string; kind: "diagnosis" | "repair" | "continuation"; project: string; prompt?: string;
   incident?: { id?: string; title?: string; body?: string; severity?: string; [k: string]: unknown };
   plan?: Option | null;
@@ -67,6 +69,7 @@ export function checkConfig(raw: unknown): Config | string {
   if (typeof raw === "string") try { c = JSON.parse(raw); } catch { return "invalid config"; }
   if (!c?.enabled) return "off";
   const folders = Object.entries(c.projects ?? {});
+  if (c.nativeAdmission !== undefined && typeof c.nativeAdmission !== "boolean") return "invalid config";
   if (!https(c.npUrl) || !https(c.herderUrl) || !c.tokenFile?.startsWith("/") || !folders.length
       || folders.some(([project, folder]) => !project || typeof folder !== "string" || !folder.startsWith("/"))) return "invalid config";
   return c;
@@ -320,7 +323,9 @@ const reserveNote = (key: string) => `np-repair: direct reserve (${key})`;
 
 // Notice Place generates dlv_<hex UUID>. The prefix avoids collisions with
 // tasks from other producers, without using host or incident count.
-export const itemId = (job: Job) => `np-repair-${job.job_id}`;
+export const itemId = (job: Job) => job.native_admission
+  ? `np-repair-guarded-${job.job_id}-${job.native_admission}`
+  : `np-repair-${job.job_id}`;
 
 export function itemBrief(c: Config, job: Job) {
   const size = ({ diagnosis: "S", repair: "M", continuation: "L" } as const)[job.kind];
@@ -410,12 +415,13 @@ const jobPath = (job: Job, op: string) => `/v1/repair-jobs/${encodeURIComponent(
 const handOutRun = (item: Item) => item.assignee?.startsWith("herder-hands-") ? item.assignee.slice("herder-hands-".length) : undefined;
 
 async function pulse(c: Config, row: Row, child?: string) {
-  const session = sessionOf(child, c.herderUrl);
+  const session = row.job?.native_admission ? undefined : sessionOf(child, c.herderUrl);
   return np(c, jobPath(row.job!, "heartbeat"), { request_key: row.key, lease_seconds: leaseSeconds, ...(session ? { session } : {}) });
 }
 
 async function passReplies(row: Row, child: string, replies: { text: string }[] | undefined): Promise<number> {
   const seen = row.replies ?? 0;
+  if (row.job?.native_admission) return seen; // raw deliver has no native guard
   if (!Array.isArray(replies) || replies.length <= seen) return seen;
   for (let i = seen; i < replies.length; i++) {
     const text = replies[i]?.text;
@@ -496,10 +502,13 @@ async function project(c: Config, name: string, folder: string) {
 
   if (step === "claim") {
     const claimKey = requestKey(name, row);
-    const claimed = await np(c, "/v1/repair-jobs/claim", { request_key: claimKey, lease_seconds: leaseSeconds });
+    const claimed = await np(c, "/v1/repair-jobs/claim", { request_key: claimKey, lease_seconds: leaseSeconds,
+      ...(c.nativeAdmission ? { native_admission: true, project: name } : {}) });
     if (claimed.status !== 200) return `claim failed: HTTP ${claimed.status}`;
     const job: Job | null = claimed.json?.job ?? null;
     if (!job) return "empty";
+    if ((c.nativeAdmission || job.native_admission !== undefined)
+        && !/^[a-f0-9]{32}$/.test(job.native_admission ?? "")) return "native claim was not confirmed";
     if (job.project !== name) return `job of another project: ${job.project}`;
     if (claimed.json?.job?.status && claimed.json.job.status !== "sending") {
       await save({ phase: "idle", seed: row.seed, n: row.n + 1 });
@@ -507,6 +516,9 @@ async function project(c: Config, name: string, folder: string) {
     }
     if (typeof job.job_id !== "string" || !/^[a-z0-9._-]{1,100}$/.test(job.job_id)) return "invalid Notice Place job id";
     await save({ ...row, phase: "queued", key: claimKey, job, queuedAt: await now(), replies: 0 });
+  }
+  if (row.job?.native_admission !== undefined && !/^[a-f0-9]{32}$/.test(row.job.native_admission)) {
+    return "invalid stored native admission";
   }
   if (step === "report") return finish(c, row, save);
   const ref = { cwd: folder, id: itemId(row.job!) };
@@ -520,10 +532,16 @@ async function project(c: Config, name: string, folder: string) {
         return `lease ended: HTTP ${beat.status}`;
       }
       if (beat.status !== 200) return `heartbeat failed: HTTP ${beat.status}`;
+      // The old workflow owns receipt readback. A different run cannot
+      // issue a substitute first invocation on an interrupted guarded turn.
+      if (row.job?.native_admission) return record(c, row, save, {
+        outcome: "not_done", summary: "Прежний запуск завершился без отчёта. Защищённый запуск не повторяли.", options: [],
+      });
       return direct(c, ref, row, save, Boolean(child));
     }
     // A pre-upgrade direct session may already be at work; do not file it again.
     if (row.phase === "asking") {
+      if (row.job?.native_admission) return "unexpected legacy phase for native repair";
       if (child) return work(c, row, save, true, []);
       return record(c, row, save, answerFromText("Не удалось подтвердить сессию, запущенную до обновления."));
     }
@@ -560,7 +578,9 @@ async function work(c: Config, start: Row, save: Save, resumed: boolean, route: 
     let answer: Answer;
     try {
       const prompt = resumed ? continuePrompt(job) : workerPrompt(job);
-      if (!row.child) answer = await ask<Answer>(prompt, options);
+      if (job.native_admission) {
+        answer = await step(`native-${itemId(job)}`, s => s.ask<Answer>(prompt, { ...options, session: row.child }));
+      } else if (!row.child) answer = await ask<Answer>(prompt, options);
       else {
         const { schema, ...plain } = { ...options, session: row.child };
         try { answer = await ask<Answer>(prompt, { ...plain, schema }); }
@@ -593,7 +613,7 @@ async function record(c: Config, row: Row, save: Save, answer: Answer) {
 
 async function finish(c: Config, row: Row, save: Save) {
   const job = row.job!;
-  const said = await np(c, jobPath(job, "report"), reportBody(row.key!, row.answer!, job, sessionOf(row.child, c.herderUrl)));
+  const said = await np(c, jobPath(job, "report"), reportBody(row.key!, row.answer!, job, job.native_admission ? undefined : sessionOf(row.child, c.herderUrl)));
   if (!reportIsOver(said.status)) return `report failed: HTTP ${said.status}`;
   await save({ phase: "idle", seed: row.seed, n: row.n + 1 });
   return said.status === 200 ? `reported ${row.answer!.outcome}` : `report refused: HTTP ${said.status}`;

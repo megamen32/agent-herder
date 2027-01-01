@@ -98,7 +98,7 @@ impl WorkflowApplication {
                             Some(dispatch),
                         );
                     };
-                    if attempts >= retries {
+                    if noticeplace_native::required(&call.key) || attempts >= retries {
                         fail_schema_correction(&format!("schema_mismatch: {}", errors.join("; ")));
                         return;
                     }

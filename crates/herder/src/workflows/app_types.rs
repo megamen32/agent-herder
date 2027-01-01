@@ -7,6 +7,7 @@ pub struct WorkflowApplication {
     pub(crate) blocks: BlockRepository,
     pub(crate) jobs: Arc<JobRegistry>,
     pub(crate) host: Option<Arc<WorkflowHost>>,
+    pub(super) noticeplace_native: Option<Arc<noticeplace_native::Ports>>,
     pub(crate) owns_legacy_jobs: bool,
     pub(crate) inflight: Arc<Mutex<BTreeMap<String, String>>>,
     /// By poll key: when it was polled last and how soon again.
