@@ -95,6 +95,13 @@ bash() { echo "$2"; [ "$2" != "$failing_phase" ]; }
         self.assertIn("needs.request.result == 'success' && "
                       "needs.request.outputs.handled == 'true' && inputs.native_herder", workflow)
         self.assertIn("NATIVE_HERDER: 'true'", workflow)
+        self.assertIn("vars.MAC_ARM64_SSH_RUNNER == '1'", workflow)
+        self.assertIn("inputs.macos_target == 'aarch64-apple-darwin'", workflow)
+        self.assertIn("runner: ${{ inputs.macos_target == 'x86_64-apple-darwin' && "
+                      "(github.event_name != 'pull_request' || "
+                      "github.event.pull_request.head.repo.full_name == github.repository) && "
+                      "vars.MAC_INTEL_RUNNER || inputs.os }}", workflow)
+        self.assertNotIn("vars.MAC_INTEL_RUNNER", (ROOT / ".github/workflows/macos.yml").read_text())
         for variable in watch.TARGETS.values():
             self.assertIn(f"vars.{variable}", workflow)
         routing = (ROOT / ".github/workflows/routing.yml").read_text()

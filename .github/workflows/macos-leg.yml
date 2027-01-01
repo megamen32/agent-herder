@@ -77,7 +77,8 @@ jobs:
     uses: ./.github/workflows/routing.yml
     with:
       os: ${{ inputs.os }}
-      runner: ${{ inputs.os }}
+      # Preserve native Intel routing; the M1 broker path above handles arm64 only.
+      runner: ${{ inputs.macos_target == 'x86_64-apple-darwin' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MAC_INTEL_RUNNER || inputs.os }}
       macos_target: ${{ inputs.macos_target }}
       macos_archive: ${{ inputs.macos_archive }}
       native_herder: ${{ inputs.native_herder }}
