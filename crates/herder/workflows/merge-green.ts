@@ -49,6 +49,24 @@ const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].jo
 const carries = (other: Pull, p: Pull) => other.repo === p.repo && other.number !== p.number
   && owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number);
 
+// Only the existing legacy workflow can rerun individual heads. In integration
+// mode the standing lane owns the work; do not synthesize checks or start a
+// single runner. A draft can replay only its proven one-machine short job.
+export function cancelledReruns(p: Pull, all: Pull[], off: string[], reruns: Counts, time: number): number[] {
+  if (off.includes(p.repo) || !owners.includes(p.author) || p.fork || withdrawn({ ...p, draft: false })
+    || p.branch.startsWith("ci-repair/") || p.branch === "integration" || legacyBatch(p)
+    || all.some(other => carries(other, p) || other.repo === p.repo && other.number !== p.number
+      && ((legacyBatch(other) && !other.joins?.length) || other.branch === p.base))
+    || p.committedMs < time - old || p.mergeable !== "MERGEABLE"
+    || !cut(p) || p.checks.some(check => going.includes(check.state))
+    || Object.hasOwn(reruns, `${keyOf(p)}@${p.head}`)) return [];
+  const stopped = failed(p).filter(check => check.app === "github-actions" && Number.isSafeInteger(check.run) && check.run! > 0);
+  if (!p.draft) return [...new Set(stopped.map(check => check.run!))];
+  if (p.repo !== "megamen32/agent-herder" || p.labels.includes("full-ci")) return [];
+  const short = stopped.find(check => check.name === "Rust affected crates (fast, draft)");
+  return short ? [short.run!] : [];
+}
+
 // Pure: what the list alone says about one PR. "ready" still has to be read for reviews.
 export function look(p: Pull, all: Pull[], off: string[], time: number): "ready" | "conflict" | "red" | string {
   if (off.includes(p.repo)) return "repository is off";
@@ -162,6 +180,22 @@ const read = `gh api graphql -f owner="\${1%/*}" -f name="\${1#*/}" -F number="$
 const files = `ours=$(gh api "repos/$1/pulls/$2/files?per_page=100" --jq '[.[].filename]') && theirs=$(gh api "repos/$1/compare/$3...$4" --jq '[.files[].filename]') && echo "{\\"ours\\":$ours,\\"theirs\\":$theirs}"`;
 
 const rerun = `repo=$1; shift; for run in "$@"; do gh run rerun "$run" -R "$repo" --failed || exit 1; done`;
+// The observed check is attached to the latest PR commit. Reconfirm the
+// still-open head/draft and completed cancelled run before replay, never
+// dispatch a new workflow or change the PR's readiness.
+const rerunCancelled = `set -e
+repo=$1 pr=$2 head=$3 draft=$4; shift 4
+actual=$(gh api "repos/$repo/pulls/$pr" --jq '[.state,.head.sha,.draft]|@tsv')
+[ "$actual" = "$(printf 'open\t%s\t%s' "$head" "$draft")" ] || exit 1
+for run in "$@"; do
+  actual=$(gh api "repos/$repo/actions/runs/$run" --jq '[.head_sha,.status,.conclusion]|@tsv')
+  [ "$actual" = "$(printf '%s\tcompleted\tcancelled' "$head")" ] || exit 1
+  if [ "$draft" = true ]; then
+    actual=$(gh api "repos/$repo/actions/runs/$run" --jq '[.path,.event]|@tsv')
+    [ "$actual" = "$(printf '.github/workflows/fleet-session.yml\tpull_request')" ] || exit 1
+  fi
+  gh run rerun "$run" -R "$repo" --failed || exit 1
+done`;
 
 async function shell(script: string, ...args: string[]) {
   // exec starts without HOME, and gh keeps its sign-in there.
@@ -329,6 +363,20 @@ export default async function main() {
         (waiting["checks are running"] ??= []).push(key);
         return "ready for integration";
       });
+      continue;
+    }
+    // A pure cancelled legacy check is a transport event, not something a
+    // repair model should fix. Reserve before the effect, including an
+    // uncertain response: a later tick must not repeat this head.
+    if (cut(p) && p.mergeable !== "CONFLICTING" && !p.checks.some(check => going.includes(check.state))) {
+      const runs = cancelledReruns(p, pulls, off, reruns, time);
+      if (runs.length) await attempt(key, async () => {
+        reruns[`${key}@${p.head}`] = time;
+        await state.set("reruns", { ...reruns });
+        await shell(rerunCancelled, p.repo, String(p.number), p.head, String(p.draft), ...runs.map(String));
+        return "rerun cancelled check";
+      });
+      else (waiting[look(p, pulls, off, time)] ??= []).push(key);
       continue;
     }
     const said = look(p, pulls, off, time);
