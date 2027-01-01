@@ -282,7 +282,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
             (!kind.is_empty() && !about.is_empty()).then_some((kind, RouterKind { about, without }))
         }).collect(),
     });
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: 0, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places, model_capabilities, unlimited_rank: BTreeSet::new(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new() }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places, model_capabilities, unlimited_rank: BTreeSet::new(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new() }
 }
 
 /// Whether a place runs on a GPT account: one that a `gpt/...` account names,
