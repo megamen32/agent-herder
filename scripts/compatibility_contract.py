@@ -11,6 +11,8 @@ def major(version):
 
 def variants(schema, root):
     """Expand refs and sums inside a single Schemars document."""
+    if isinstance(schema, bool):
+        return [{}] if schema else [{"not": {}}]
     if "$ref" in schema:
         pointer = schema["$ref"]
         if not pointer.startswith("#/"):

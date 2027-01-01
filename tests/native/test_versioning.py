@@ -81,6 +81,13 @@ def contract(version):
 
 
 class Contract(unittest.TestCase):
+    def test_boolean_json_schema_is_supported(self):
+        old = contract("0.1")
+        new = contract("0.1")
+        old["initialize"]["params"]["properties"]["anything"] = True
+        new["initialize"]["params"]["properties"]["anything"] = True
+        self.assertEqual(incompatibilities(old, new), [])
+
     def test_additive_minor_is_green_field_removal_is_red_until_a_major_bump(self):
         old = contract("0.1")
         new = contract("0.2")

@@ -39,6 +39,8 @@ def mesh(stack, local, remote):
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def emit(self, status, value):
             data = json.dumps(value).encode()
             self.send_response(status)
