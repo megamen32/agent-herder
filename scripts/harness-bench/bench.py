@@ -139,17 +139,31 @@ def one(repo, out, harness, model, task, n, limit):
     return row
 
 
+def completion_kind(row):
+    """Use explicit termination evidence; do not infer a cap from nonzero exit."""
+    ended, code = row.get("ended"), row.get("code")
+    if ended in ("timeout", "cap"):
+        return ended
+    if ended == "exit" and type(code) is int:
+        return "exit" if code == 0 else "nonzero"
+    return "unknown"
+
+
 def summary(rows):
-    """One line per harness and model: passed runs, and means per run."""
+    """Separate passing judges from clean successful turns and explicit endings."""
     groups = {}
     for r in rows: groups.setdefault((r["harness"], r["model"]), []).append(r)
-    lines = [f"{'harness':16}{'model':14}{'passed':>8}{'sec':>7}{'prompt':>9}{'uncached':>10}{'output':>8}{'calls':>7}"]
+    lines = [f"{'harness':16}{'model':14}{'passed':>8}{'sec':>7}{'prompt':>9}{'uncached':>10}{'output':>8}{'calls':>7} {'clean':>9} {'timeout':>7} {'cap':>5} {'nonzero':>7} {'unknown':>7}"]
     for (harness, model), g in sorted(groups.items()):
+        kinds = [completion_kind(r) for r in g]
+        clean = sum(bool(r["passed"]) and kind == "exit" for r, kind in zip(g, kinds))
         known = [r for r in g if r.get("prompt")]
         mean = lambda f: sum(map(f, known)) / len(known) if known else 0
         lines.append(f"{harness:16}{model:14}{str(sum(r['passed'] for r in g)) + '/' + str(len(g)):>8}{sum(r['seconds'] for r in g) / len(g):7.0f}"
                      f"{mean(lambda r: r['prompt']):9.0f}{mean(lambda r: r['prompt'] - (r['cached'] or 0)):10.0f}"
-                     f"{mean(lambda r: r['output'] or 0):8.0f}{mean(lambda r: r['calls'] or 0):7.1f}")
+                     f"{mean(lambda r: r['output'] or 0):8.0f}{mean(lambda r: r['calls'] or 0):7.1f}"
+                     f" {str(clean) + '/' + str(len(g)):>9} {kinds.count('timeout'):7} {kinds.count('cap'):5}"
+                     f" {kinds.count('nonzero'):7} {kinds.count('unknown'):7}")
     return "\n".join(lines)
 
 
