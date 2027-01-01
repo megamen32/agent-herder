@@ -493,7 +493,7 @@ fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Opti
             let goal = run.goal.get_or_insert(goal).clone();
             run.state.last_progress_at = at;
             let hint = chat.active.as_ref().unwrap().start.hint.as_deref();
-            let original_task = chat.active.as_ref().and_then(|active| active.start.task()).filter(|task| prompts::has_task_constraints(task));
+            let original_task = chat.active.as_ref().and_then(|active| active.start.task());
             Some(vec![ask_leader(run, hint, &goal, original_task.as_deref(), result_id)])
         }
         Effect::AskLeader { result_id, .. } => Some(match parse_verdict(&body) {
@@ -553,11 +553,12 @@ pub(super) fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
             let start = &chat.active.as_ref().unwrap().start;
             // The goal does not change during a run: once it is known, the result goes straight to the leader.
             if let Some(goal) = run.goal.clone() {
-                let original_task = start.task().filter(|task| prompts::has_task_constraints(task));
+                let original_task = start.task();
                 return vec![ask_leader(run, start.hint.as_deref(), &goal, original_task.as_deref(), result_id)];
             }
             let owner = (!run.human.is_empty()).then(|| run.human.join("\n"));
-            let prompt = prompts::goal_prompt(&start.preceding, start.hint.as_deref(), owner.as_deref(), &run.result);
+            let original_task = start.task();
+            let prompt = prompts::goal_prompt(&start.preceding, start.hint.as_deref(), owner.as_deref(), &run.result, original_task.as_deref());
             vec![Effect::AskSummarizer {
                 session: run.reservation.summarizer.clone(),
                 result_id,
@@ -570,7 +571,7 @@ pub(super) fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
             let first = run.state.corrections.len() == 1;
             let active = chat.active.as_ref();
             let opening = active.and_then(|a| text_runs::opening(&a.start));
-            let original_task = active.and_then(|a| a.start.task()).filter(|task| prompts::has_task_constraints(task));
+            let original_task = active.and_then(|a| a.start.task());
             let text = text_runs::followup(opening, &prompts::correction_text_with_task(first, &text, original_task.as_deref()));
             vec![Effect::SendCorrection { text, delivery_key }]
         }

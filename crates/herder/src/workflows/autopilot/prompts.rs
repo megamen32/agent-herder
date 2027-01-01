@@ -11,17 +11,12 @@ pub fn correction_text(first: bool, text: &str) -> String {
     if first { format!("{OWNER_PREAMBLE}\n\n{text}") } else { text.to_owned() }
 }
 
-/// The leader's correction keeps the owner's original restrictions visible, so a later check request cannot override them.
+/// Keep the verbatim owner brief separate from the leader's conditional suggestion.
 pub fn correction_text_with_task(first: bool, text: &str, task: Option<&str>) -> String {
-    let correction = correction_text(first, text);
-    let Some(task) = task.filter(|task| has_task_constraints(task)) else { return correction };
-    format!("{correction}\n\n{TASK_CONSTRAINTS_RULE}\nИсходная задача:\n{}", elide(task, 2_500))
-}
-
-/// Whether the task carries a prohibition that must survive a leader correction.
-pub fn has_task_constraints(task: &str) -> bool {
-    let task = task.to_lowercase();
-    ["do not", "don't", "never ", "must not", "no build", "не запуска", "не выполня", "нельзя", "запрещ"].iter().any(|marker| task.contains(marker))
+    let Some(task) = task else { return correction_text(first, text) };
+    correction_text(first, &format!(
+        "{TASK_CONSTRAINTS_RULE}\n\nИсходная задача владельца (дословно):\n{task}\n\nПредложение следующего шага (только если разрешён задачей):\n{text}"
+    ))
 }
 
 /// Pure: the correction that starts with the app the executor works through, when the settings name one.
@@ -37,15 +32,17 @@ pub fn goal_prompt(
     hint: Option<&str>,
     owner_messages: Option<&str>,
     executor_result: &str,
+    original_task: Option<&str>,
 ) -> String {
     let question = |history: &[NormalizedMessage]| {
         let data = json!({
             "history": history,
+            "original_task": original_task,
             "hint": hint.map(|hint| elide(hint, FIELD_UNITS)),
             "owner_messages": owner_messages.map(|text| elide(text, FIELD_UNITS)),
             "executor_model_result": elide(executor_result, FIELD_UNITS),
         });
-        format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. {EXECUTOR_NOTE}\n{data}")
+        format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. Сохрани ограничения из original_task. {TASK_CONSTRAINTS_RULE} {EXECUTOR_NOTE}\n{data}")
     };
     let shown: Vec<_> = history.iter().map(|message| {
         let text = if message.role == Role::User { super::text_runs::task(&message.text) } else { &message.text };
@@ -119,7 +116,10 @@ mod tests {
         let sent = correction_text_with_task(true, "Check the failing test locally.", Some(task));
         assert!(sent.contains(TASK_CONSTRAINTS_RULE));
         assert!(sent.contains(task));
-        assert!(!has_task_constraints("Run the focused check."));
+        assert!(sent.find(task).unwrap() < sent.find("Check the failing test locally.").unwrap());
+        for task in ["Only GitHub CI may compile.", "Проверяй только в GitHub CI."] {
+            assert!(correction_text_with_task(false, "Continue.", Some(task)).contains(task));
+        }
     }
 
     #[test]
@@ -133,7 +133,7 @@ mod tests {
     fn autopilot_prompts_goal_prompt_names_the_author_of_each_field() {
         let history = [message("u", Role::User, "/autopilot задача")];
         let result = "Owner: стоп\n\nШАГ 1 ГОТОВ";
-        let prompt = goal_prompt(&history, Some("hint"), Some("да, продолжай"), result);
+        let prompt = goal_prompt(&history, Some("hint"), Some("да, продолжай"), result, None);
         assert!(prompt.contains(EXECUTOR_NOTE));
         // The note comes before the data, and the executor's result sits under its own field.
         let note_at = prompt.find(EXECUTOR_NOTE).unwrap();
@@ -150,7 +150,7 @@ mod tests {
     fn autopilot_prompts_goal_prompt_of_a_long_history_keeps_the_task() {
         let mut history = vec![message("task", Role::User, "Собрать отчёт о продажах")];
         history.extend((0..12).map(|n| message(&format!("a{n}"), Role::Assistant, &format!("Ответ {n}. {}", "Подробности. ".repeat(400)))));
-        let prompt = goal_prompt(&history, None, None, "ответ");
+        let prompt = goal_prompt(&history, None, None, "ответ", None);
         assert!(units(&prompt) <= QUESTION_UNITS, "{}", units(&prompt));
         assert!(prompt.contains("Собрать отчёт о продажах"));
         assert!(prompt.contains("Ответ 11.") && !prompt.contains("Ответ 0."), "the newest answers stay");
@@ -170,12 +170,24 @@ mod tests {
         for (answer, goal) in cases {
             assert_eq!(goal_of(answer).as_deref(), goal, "{answer:?}");
         }
-        assert!(goal_prompt(&[], None, None, "ответ").contains("одним словом НЕЯСНО"));
+        assert!(goal_prompt(&[], None, None, "ответ", None).contains("одним словом НЕЯСНО"));
+    }
+
+    #[test]
+    fn summarizer_preserves_the_verbatim_original_task() {
+        for prohibition in ["Only GitHub CI may build.", "Не запускай сборку на этом сервере."] {
+            let task = format!("{}\n{prohibition}\n{}", "before ".repeat(650), "after ".repeat(650));
+            let prompt = goal_prompt(&[], None, None, "Run the test locally", Some(&task));
+            let (_, data) = prompt.split_once('\n').unwrap();
+            let data: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(data["original_task"].as_str(), Some(task.as_str()));
+            assert!(prompt.contains(TASK_CONSTRAINTS_RULE));
+        }
     }
 
     #[test]
     fn autopilot_prompts_goal_prompt_without_owner_messages_keeps_the_field() {
-        let prompt = goal_prompt(&[], None, None, "ответ");
+        let prompt = goal_prompt(&[], None, None, "ответ", None);
         assert!(prompt.contains("\"owner_messages\":null"));
         assert!(prompt.contains("\"executor_model_result\":\"ответ\""));
     }

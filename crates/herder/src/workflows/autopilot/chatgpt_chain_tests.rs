@@ -348,7 +348,7 @@ fn recorded_chatgpt_answers_drive_three_steps_to_done_with_one_callback() {
     assert_eq!(asks, ["enqueue:Summarizer", "enqueue:Leader", "enqueue:Leader", "enqueue:Leader"]);
     let deliveries: Vec<&String> = log.iter().filter(|line| line.starts_with("deliver:")).collect();
     assert_eq!(deliveries.len(), 2, "log: {log:?}");
-    let first = prompts::correction_text(true, "Выполни только шаг 2: назови три реки. Не переходи к шагу 3.");
+    let first = prompts::correction_text_with_task(true, "Выполни только шаг 2: назови три реки. Не переходи к шагу 3.", COMMAND.split_once('\n').map(|(_, task)| task));
     assert_eq!(deliveries[0], &format!("deliver:{}:{first}", delivery_key(&key, "r1")));
     assert!(deliveries[1].contains("продолжай"), "log: {log:?}");
     assert_eq!(
