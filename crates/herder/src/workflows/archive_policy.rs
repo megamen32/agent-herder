@@ -46,6 +46,18 @@ pub fn wait_minutes(state: ItemState, after_minutes: u64) -> u64 {
     if state == ItemState::NotHandedOut { after_minutes.min(ONE_ANSWER_MINUTES) } else { after_minutes }
 }
 
+/// A run stops its own chat when the ask fails or is dropped, and that reads as a stop. Such a hold
+/// keeps every chat but a one-answer chat whose ask is over: nothing will be asked of it again.
+pub fn held_stays(held: bool, over: bool, one_answer: bool) -> bool {
+    held && !(over && one_answer)
+}
+
+/// Nothing more is coming from this chat: its ask got the answer, or it is a spent one-answer chat
+/// that its run stopped.
+pub fn finished(answered: bool, held: bool, over: bool, one_answer: bool) -> bool {
+    answered || (held && over && one_answer)
+}
+
 /// Archive only a quiet, idle workflow-owned session after its configured grace period.
 pub fn should_archive(
     state: ItemState,
@@ -65,6 +77,31 @@ pub fn should_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_keeps_all_but_a_spent_one_answer_chat() {
+        for (held, over, one_answer, stays) in [
+            (true, true, true, false),
+            (true, false, true, true),
+            (true, true, false, true),
+            (false, true, true, false),
+        ] {
+            assert_eq!(held_stays(held, over, one_answer), stays, "{held} {over} {one_answer}");
+        }
+    }
+
+    #[test]
+    fn a_chat_is_finished_when_answered_or_stopped_and_spent() {
+        for (answered, held, over, one_answer, expected) in [
+            (true, false, false, false, true),
+            (false, true, true, true, true),
+            (false, false, true, true, false),
+            (false, true, false, true, false),
+            (false, true, true, false, false),
+        ] {
+            assert_eq!(finished(answered, held, over, one_answer), expected, "{answered} {held} {over} {one_answer}");
+        }
+    }
 
     #[test]
     fn archive_policy_table() {
