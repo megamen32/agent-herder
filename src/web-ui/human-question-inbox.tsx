@@ -1,9 +1,8 @@
 import * as React from "react";
 import { HumanQuestionPush } from "./human-question-push.js";
 import { OwnerNoticesInbox } from "./owner-notices-inbox.js";
-import { claudeWebLink, pendingQuestions, silentSources, type HumanQuestion } from "./human-question-inbox-model.mjs";
-import { AnsweredRow, QuestionForm, readInbox, usePolled, type Answered, type Request } from "./human-question-card.js";
-import { WebQuestion } from "./session-questions.js";
+import { claudeWebLink, pendingQuestions, questionTurns, silentSources, type HumanQuestion } from "./human-question-inbox-model.mjs";
+import { AnsweredRow, QuestionCard, readInbox, usePolled, type Answered, type Request } from "./human-question-card.js";
 import { readProblem } from "./codex-navigation.js";
 import { sessionAddress } from "./session-sidebar.js";
 import "./human-question-inbox.css";
@@ -64,19 +63,19 @@ export function HumanQuestionInbox({request}: {request: Request}) {
     {Object.entries(results).map(([id,row])=><AnsweredRow key={id} {...row}/>)}
     {!loading && !partial && !error && selected && !selected.startsWith("notice:") && !results[selected] && !open.some(q=>q.id===selected) &&
       <p role="status">Уже отвечено или вопрос больше не ожидает решения. Остальные вопросы ниже.</p>}
-    {[...open].sort((a,b)=>Number(b.id===selected)-Number(a.id===selected)).map(q=>{
+    {questionTurns(open).sort((a,b)=>Number(b.rows.some(q=>q.id===selected))-Number(a.rows.some(q=>q.id===selected))).map(turn=>{
+      const q=turn.rows.find(q=>q.id===selected) ?? turn.rows[0];
       const session=q.session;
       const web=claudeWebLink(q);
       const link=web ?? (session?.hostId && session.harness && session.nativeSessionId
         ? "/"+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined);
-      return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={q.id}>
-        <div className="question-source">{names[q.source]}{session ? ` · ${session.hostId}` : ""}</div>
+      return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={turn.id}>
+        <div className="question-source">{names[q.source]}</div>
         {q.title && <h3>{q.title}</h3>}
         {link && !web && <a className="quiet-button" href={link}>Открыть чат</a>}
         {q.source==="chatgpt_dot" && q.url && <a className="quiet-button" href={q.url} target="_blank" rel="noreferrer">Ответить в Dot</a>}
-        {web ? <WebQuestion q={q} link={web}/>
-          : <QuestionForm q={q} request={request} disabled={!!error}
-            onAnswered={(id,row)=>{setResults(old=>({...old,[id]:row}));void refresh();}}/>}
+        <QuestionCard turn={turn} request={request} disabled={!!error} refresh={refresh}
+          onAnswered={(id,row)=>{setResults(old=>({...old,[id]:row}));void refresh();}}/>
       </article>;
     })}
     <OwnerNoticesInbox request={request} />

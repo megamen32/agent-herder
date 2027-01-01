@@ -18,6 +18,7 @@ mod deferred;
 mod follow;
 mod gather;
 mod goal;
+pub(crate) mod personal;
 mod graph;
 mod known;
 mod model;
@@ -41,11 +42,14 @@ pub use decide::{
     decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
     key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
 };
+/// Internal provenance for directed reports that are only read in the mailbox.
+pub(crate) const READ_ONLY_REPORT_VIA: &str = "mailbox-only";
+
 pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
 pub use follow::follow_hint;
 pub use gather::About;
 pub use known::{Way, taught, way};
-pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
+pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };

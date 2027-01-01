@@ -54,7 +54,7 @@ pub fn routes(
                 )
                 .with_state(herder::adapters::deepseek::pace::settings(&home)),
         )
-        .merge(worker_models::routes(ChannelStore::from_env()))
+        .merge(worker_models::routes(ChannelStore::from_env(), server.clone()))
         .merge(automation::routes(
             home.clone(),
             host.clone(),

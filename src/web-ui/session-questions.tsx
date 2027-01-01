@@ -1,6 +1,6 @@
 import * as React from "react";
-import { claudeWebLink, commonFields, pendingQuestions, questionsOfSession, type HumanQuestion } from "./human-question-inbox-model.mjs";
-import { AnsweredRow, QuestionForm, readInbox, usePolled, type Answered, type Request } from "./human-question-card.js";
+import { pendingQuestions, questionsOfSession, questionTurns, type HumanQuestion } from "./human-question-inbox-model.mjs";
+import { AnsweredRow, QuestionCard, readInbox, usePolled, type Answered, type Request } from "./human-question-card.js";
 import { createApi } from "./codex-navigation.js";
 import "./human-question-inbox.css";
 
@@ -22,26 +22,17 @@ export function SessionQuestions({target, request = api}: {target: Target; reque
     }).catch(() => undefined);
   }, [request, hostId, harness, sessionId]);
   usePolled(read, 15_000);
-  const open = rows.filter(q => !answered[q.id]);
+  const open = questionTurns(rows.filter(q => !answered[q.id]));
   const index = Math.min(at, open.length - 1);
-  const q = open[index];
+  const turn = open[index];
   const last = Object.values(answered).at(-1);
-  if (!q) return last ? <section className="session-question" aria-label="Вопрос агента"><AnsweredRow {...last}/></section> : null;
-  const web = claudeWebLink(q);
+  if (!turn) return last ? <section className="session-question" aria-label="Вопрос агента"><AnsweredRow {...last}/></section> : null;
   return <section className="session-question" aria-label="Вопрос агента">
-    <div className="session-question-head"><strong>{open.length > 1 ? `Вопрос ${index + 1} из ${open.length}` : "Агент спрашивает"}</strong>
-      {open.length > 1 && <span><button type="button" className="quiet-button" aria-label="Предыдущий вопрос" disabled={index === 0} onClick={() => setAt(index - 1)}>←</button>
-        <button type="button" className="quiet-button" aria-label="Следующий вопрос" disabled={index === open.length - 1} onClick={() => setAt(index + 1)}>→</button></span>}
+    <div className="session-question-head"><strong>{open.length > 1 ? `Карточка ${index + 1} из ${open.length}` : "Агент спрашивает"}</strong>
+      {open.length > 1 && <span><button type="button" className="quiet-button" aria-label="Предыдущая карточка" disabled={index === 0} onClick={() => setAt(index - 1)}>←</button>
+        <button type="button" className="quiet-button" aria-label="Следующая карточка" disabled={index === open.length - 1} onClick={() => setAt(index + 1)}>→</button></span>}
     </div>
-    {web ? <WebQuestion q={q} link={web}/>
-      : <QuestionForm key={q.id} q={q} request={request} disabled={false} here
-          onAnswered={(id, row) => { setAnswered(old => ({...old, [id]: row})); void read(); }}/>}
+    <QuestionCard key={turn.id} turn={turn} request={request} disabled={false} refresh={read}
+      onAnswered={(id,row) => { setAnswered(old => ({...old, [id]:row})); void read(); }}/>
   </section>;
-}
-
-/** A claude.ai question: herder shows it, the answer goes in on its own page. */
-export function WebQuestion({q, link}: {q: HumanQuestion; link: string}) {
-  return <>{commonFields({...q, read_only: false}).map(f => <div key={f.id}><p>{f.question}</p>
-    <ul>{f.options.map((o, i) => <li key={i}>{o.label}{o.description && ` — ${o.description}`}</li>)}</ul></div>)}
-    <a className="quiet-button" href={link}>Ответить на claude.ai</a></>;
 }

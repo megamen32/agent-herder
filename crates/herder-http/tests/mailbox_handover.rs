@@ -83,7 +83,7 @@ async fn fake_claude_gets_one_copy() {
         let mut waker = Waker::default().experiment(Trial {
             look: unchanged(),
             status: unchanged(),
-            settings: Arc::new(move || json!({"hand_over":{"share":share,"members":"*"}})),
+            settings: Arc::new(move || json!({"prices":{"opus-5-6":{"write":8,"read":0.2}},"hand_over":{"share":share,"members":"*"}})),
             create: Arc::new(move |_, _, prompt| {
                 trace.lock().unwrap().push(prompt);
                 Box::pin(async move {
@@ -187,7 +187,7 @@ async fn one_daily_slot_across_topics_and_restarts() {
         let mut waker = Waker::default().experiment(Trial {
             look: unchanged(),
             status: unchanged(),
-            settings: Arc::new(|| json!({"hand_over":{"members":["b"],"share":100,"per_day":1}})),
+            settings: Arc::new(|| json!({"prices":{"opus-5-6":{"write":8,"read":0.2}},"hand_over":{"members":["b"],"share":100,"per_day":1}})),
             create: Arc::new(move |_, _, _| {
                 fresh.lock().unwrap().push("fresh");
                 Box::pin(async {
@@ -263,7 +263,7 @@ async fn a_fresh_chat_gets_the_old_one_as_it_is_now() {
         let (went, prompts) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
         let (to_fresh, given, mail) = (went.clone(), prompts.clone(), store.clone());
         let mut waker = Waker::default().experiment(Trial {
-            settings: Arc::new(move || json!({"hand_over":cfg()})),
+            settings: Arc::new(move || json!({"prices":{"opus-5-6":{"write":8,"read":0.2}},"hand_over":cfg()})),
             status: Arc::new(move |_| {
                 Box::pin(async move {
                     Some(json!({"status":"idle","model":"opus-5-6","lastActivityAt":hours_ago(now, idle_hours)}))

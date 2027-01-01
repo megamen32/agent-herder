@@ -13,7 +13,7 @@ fn migrated_snapshot_ids_remain_opaque_even_with_a_v5_complete_prefix() {
     connection.execute_batch("PRAGMA user_version=3;").unwrap();
     connection.execute_batch(include_str!("../../../store/migration_v3_v4.sql")).unwrap();
     let sources = [
-        "messages:v2:complete:legacy",
+        "messages:v3:complete:legacy",
         "opaque:v1:[\"source\",\"token\"]",
         "legacy\0with\"quote",
     ];
@@ -54,7 +54,7 @@ fn migrated_snapshot_ids_remain_opaque_even_with_a_v5_complete_prefix() {
     upsert_complete_messages(&mut connection, "empty-v5", &[]).unwrap();
     let revision = observation_revision(&connection, "empty-v5").unwrap();
     assert_eq!(update_legacy_snapshot_outcome(
-        &mut connection, "empty-v5", "messages:v2:complete:legacy", "stale", false,
+        &mut connection, "empty-v5", "messages:v3:complete:legacy", "stale", false,
     ).unwrap(), IndexOutcome::Skipped);
     assert_eq!(observation_revision(&connection, "empty-v5").unwrap(), revision);
 }
