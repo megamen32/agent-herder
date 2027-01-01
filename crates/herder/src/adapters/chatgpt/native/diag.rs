@@ -195,3 +195,17 @@ fn only_a_room_read_with_older_pages_leaves_a_line() {
     assert_eq!(dot_pages(1, 0), None);
     assert_eq!(dot_pages(3, 4100).as_deref(), Some("chatgpt Dot room read: pages=3 older_ms=4100"));
 }
+
+#[test]
+fn table_only_a_request_the_page_script_made_itself_is_counted_by_op() {
+    for (op, result, expected) in [
+        ("baseline", serde_json::json!({"network": true, "value": {}}), Some("chatgpt own-request op=baseline status=ok")),
+        ("baseline", serde_json::json!({"warning": "chatgpt_baseline_unavailable", "status": 429}), Some("chatgpt own-request op=baseline status=429")),
+        ("list", serde_json::json!({"error": "provider", "status": 429}), Some("chatgpt own-request op=list status=429")),
+        ("read", serde_json::json!({"value": {}}), None),
+        ("read", serde_json::json!({"error": "cache_miss"}), None),
+        ("activity", serde_json::json!({"error": "account"}), None),
+    ] {
+        assert_eq!(own_request(op, &result).as_deref(), expected, "{op} {result}");
+    }
+}
