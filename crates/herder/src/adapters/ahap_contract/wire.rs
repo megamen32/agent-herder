@@ -28,14 +28,9 @@ macro_rules! choices {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum Version {
-    #[serde(rename = "0.1")]
-    V01,
-}
 choices!(DeliveryMode, "lowercase", Queue, Sync, Steer, Start);
-dto!(InitializeParams { ahap_version: Version, harness: String; });
-dto!(InitializeResult { harness:String, capabilities:Capabilities; name:String });
+dto!(InitializeParams { ahap_version: String, harness: String; supported_ahap_version:String, capabilities:Object, product_version:String });
+dto!(InitializeResult { harness:String, capabilities:Capabilities; name:String, ahap_version:String, product_version:String });
 fn method_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let names = Vec::<String>::deserialize(d)?;
     let mut seen = std::collections::HashSet::new();

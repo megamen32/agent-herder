@@ -140,6 +140,15 @@ impl Peer {
             .map_err(|_| "fleet_read_deadline")?
     }
     pub(super) async fn metadata(&self) -> Result<Value, &'static str> {
+        let row = self.report().await?;
+        match herder::compatibility::peer_state(&row["herderPeer"]) {
+            "update_peer" => Err("fleet_protocol_update_peer"),
+            "update_local" => Err("fleet_protocol_update_local"),
+            _ => Ok(row),
+        }
+    }
+
+    pub(super) async fn report(&self) -> Result<Value, &'static str> {
         let response = self
             .read("discover_instances", json!({"node_ref":self.host}))
             .await?;

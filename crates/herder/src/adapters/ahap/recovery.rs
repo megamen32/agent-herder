@@ -24,6 +24,7 @@ fn startup_reason(error: &AhapError) -> String {
         }
         AhapError::InvalidConfig => "invalid startup configuration or exhausted deadline".into(),
         AhapError::BeforeSend => "runner could not start or write handshake".into(),
+        AhapError::Incompatible(message) => (*message).into(),
         AhapError::Protocol => "runner capabilities or protocol changed".into(),
         AhapError::OutcomeUnknown => "connection lost or handshake outcome unknown".into(),
         AhapError::Remote | AhapError::NotSubmitted(_) => "runner rejected handshake".into(),

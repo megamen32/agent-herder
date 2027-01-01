@@ -48,6 +48,7 @@ jobs:
           }
           published=$(sed -n 's/^dev //p' <<< "$title")
           python3 scripts/release_channel.py dev "$SHA" "$published" | tee -a "$GITHUB_OUTPUT"
+          echo "previous=$published" >> "$GITHUB_OUTPUT"
           echo "exists=$([ -n "$title" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Pack
         if: steps.decide.outputs.publish == 'true'
@@ -57,7 +58,9 @@ jobs:
           gh run download "${{ github.event.workflow_run.id }}" -n web-static -D in/web
           tar --zstd -C in/bin -xf in/release-binaries.tar.zst
           (cd in/bin && sha256sum -c SHA256SUMS && test "$(cat SOURCE_SHA)" = "$SHA")
-          version="dev-$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d.%H%M "$SHA")-${SHA:0:8}"
+          version=$(python3 scripts/herder_version.py version "$SHA")
+          test "$version" = "$(cat in/bin/VERSION)"
+          test "$version" = "$(cat in/web/VERSION)"
           python3 scripts/release_channel.py pack in/bin in/web "$version" "$SHA" out
       - uses: actions/attest-build-provenance@v2
         if: steps.decide.outputs.publish == 'true'
@@ -65,12 +68,14 @@ jobs:
           subject-path: out/*
       - name: Publish
         if: steps.decide.outputs.publish == 'true'
+        env:
+          PREVIOUS: ${{ steps.decide.outputs.previous }}
         run: |
-          notes="Latest build of main that passed the full CI: commit $SHA. The tag and the source archives below stay at the first dev build; only the attached files are updated. Stable versions: https://github.com/$GH_REPO/releases/latest
-
-          $(python3 scripts/release_reliability.py unmeasured "${{ github.event.workflow_run.html_url }}")"
+          python3 scripts/herder_version.py notes "$SHA" --version "$(cat out/VERSION)" --previous "$PREVIOUS" > notes.md
+          printf '\nTag dev and its source archives stay fixed. Only the attached files advance.\n\n' >> notes.md
+          python3 scripts/release_reliability.py unmeasured "${{ github.event.workflow_run.html_url }}" >> notes.md
           if [ "${{ steps.decide.outputs.exists }}" != true ]; then
-            gh release create dev --prerelease --latest=false --target "$SHA" --title "dev" --notes "$notes"
+            gh release create dev --prerelease --latest=false --target "$SHA" --title "dev" --notes-file notes.md
           fi
           gh release upload dev out/* --clobber
-          gh release edit dev --title "dev $SHA" --notes "$notes" --prerelease --latest=false
+          gh release edit dev --title "dev $SHA" --notes-file notes.md --prerelease --latest=false

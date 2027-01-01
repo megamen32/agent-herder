@@ -57,13 +57,17 @@ impl NativeServer {
         request: catalog::Dispatched,
         method: Option<&str>,
     ) -> Option<CallToolResult> {
+        let discovery = matches!(&request.request, catalog::Request::Discover(catalog::Discover::Instances { .. }));
         let last = message_last(&request.request);
         let coordination = match &request.request {
             catalog::Request::Coordination { name, .. } => Some(*name),
             _ => None,
         };
         self.call_application_inner(application, request, method).await.map(|result| {
-            let result = trim_message_result(result, last);
+            let mut result = trim_message_result(result, last);
+            if discovery && let Some(value) = result.structured_content.as_mut() {
+                crate::compatibility::advertise_instances(value);
+            }
             match coordination { Some(tool) => compact_coordination_receipt(result, tool), None => result }
         })
     }

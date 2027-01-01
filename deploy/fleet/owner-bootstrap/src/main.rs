@@ -25,6 +25,7 @@ fn validate_protected_root(path: &Path) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if herder::compatibility::print_version() { return Ok(()); }
     let protected = PathBuf::from(
         std::env::args_os()
             .nth(1)

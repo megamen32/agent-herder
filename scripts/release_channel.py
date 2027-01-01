@@ -109,7 +109,7 @@ def pack(binaries, web, version, sha, out, *, target=TARGET):
     name = bundle_name(target, sha)
     root = out / "agent-herder"
     (root / "bin").mkdir(parents=True)
-    for source in sorted(p for p in binaries.iterdir() if p.name not in ("SOURCE_SHA", "SHA256SUMS")):
+    for source in sorted(p for p in binaries.iterdir() if p.name not in ("VERSION", "SOURCE_SHA", "SHA256SUMS")):
         destination = root / "bin" / source.name
         if source.name == "typescript" and source.is_dir():
             shutil.copytree(source, destination)

@@ -11,6 +11,9 @@ use herder::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if herder::compatibility::print_version() {
+        return Ok(());
+    }
     #[cfg(unix)]
     if let Some(result) = herder::application::coordination::memory_cli::run(env::args_os().skip(1)) {
         return Ok(result?);

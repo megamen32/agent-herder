@@ -157,10 +157,10 @@ struct HttpServer {
 impl ServerHandler for HttpServer {
     herder::hand_out_guide!();
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools()
-            .enable_resources().enable_skills().enable_prompts().build())
+        ServerConfig::new(herder::compatibility::peer_capabilities(ServerCapabilities::builder().enable_tools()
+            .enable_resources().enable_skills().enable_prompts().build()))
             .with_instructions(herder::mcp::transport::guide::INSTRUCTIONS)
-            .with_server_info(Implementation::new("agent-herder", "0.1.0"))
+            .with_server_info(Implementation::new("agent-herder", herder::VERSION))
     }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
@@ -221,13 +221,23 @@ impl ServerHandler for HttpServer {
         if matches!(&parsed.request, catalog::Request::Coordination { name, .. } if *name == window::TOOL) {
             return Ok(window::opened().into());
         }
-        let result = self
+        let discovery = matches!(&parsed.request, catalog::Request::Discover(catalog::Discover::Instances { .. }));
+        if !discovery
+            && let Some(message) =
+                herder::compatibility::peer_mismatch(ctx.client_capabilities().as_ref())
+        {
+            return Ok(CallToolResult::structured_error(json!({"code":"fleet_protocol_mismatch","effect":"none","message":message})).into());
+        }
+        let mut result = self
             .app
             .call(identity, parsed.request)
             .await
             .unwrap_or_else(|| {
                 CallToolResult::structured_error(json!({"code":"unsupported","effect":"none"}))
             });
+        if discovery && let Some(content) = result.structured_content.as_mut() {
+            herder::compatibility::advertise_instances(content);
+        }
         Ok(deprecated_result(result, deprecated).into())
     }
 }

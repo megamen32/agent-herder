@@ -128,7 +128,7 @@ impl ServerHandler for NativeServer {
     fn get_info(&self) -> ServerConfig {
         let capabilities = catalog_watch::announce(ServerCapabilities::builder()
             .enable_tools().enable_resources().enable_skills().enable_prompts().build());
-        ServerConfig::new(capabilities)
+        ServerConfig::new(crate::compatibility::peer_capabilities(capabilities))
             .with_instructions(guide::INSTRUCTIONS)
             .with_server_info(Implementation::new("agent-herder", crate::VERSION))
     }
@@ -219,6 +219,10 @@ impl ServerHandler for NativeServer {
                 return Ok(deprecated_result(result, deprecated).into());
             }
         };
+        if !matches!(&parsed.request, catalog::Request::Discover(catalog::Discover::Instances { .. }))
+            && let Some(message) = crate::compatibility::peer_mismatch(ctx.client_capabilities().as_ref()) {
+            return Ok(CallToolResult::structured_error(json!({"code":"fleet_protocol_mismatch","effect":"none","message":message})).into());
+        }
         if let catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot, .. }) = &mut parsed.request {
             *panel_snapshot = ctx.extensions.get::<FleetSnapshot>().is_some();
         }

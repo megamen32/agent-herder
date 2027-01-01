@@ -115,10 +115,12 @@ impl Runner {
         let config = &self.config;
         if method == "initialize" {
             if self.initialized
-                || params["ahapVersion"] != "0.1"
                 || params["harness"] != config.provider.name()
             {
                 return Err(RpcError::Protocol);
+            }
+            if !crate::compatibility::ahap_accepts_request(params) {
+                return Err(RpcError::Incompatible);
             }
             self.initialized = true;
             // Browser owners defer `init` until the first request, which may never come.

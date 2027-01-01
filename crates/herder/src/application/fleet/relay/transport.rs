@@ -355,7 +355,7 @@ impl Relay {
         let session = {
             let mut lock = self.initialized.lock().await;
             if lock.is_none() {
-                let (_,sid)=self.rpc("initialize",json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"agent-herder-fleet","version":"1"},"capabilities":{}}),None).await?;
+                let (_,sid)=self.rpc("initialize",json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"agent-herder-fleet","version":crate::VERSION},"capabilities":{}}),None).await?;
                 self.rpc("notifications/initialized", json!({}), sid.as_ref())
                     .await?;
                 *lock = Some(sid);

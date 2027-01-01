@@ -76,10 +76,11 @@ fn window(vars: &Pairs) -> i64 {
 /// the custom-stdio transport is refused: its Rust port does not exist, and
 /// an unset transport is refused instead of falling into that branch.
 pub fn parse(vars: &Pairs) -> Result<Config, ConfigError> {
-    if raw(vars, "AHAP_VERSION") != Some("0.1") || raw(vars, "AHAP_HARNESS") != Some("zcode") {
-        return Err(ConfigError(
-            "AHAP_VERSION=0.1 and AHAP_HARNESS=zcode are required",
-        ));
+    if !crate::compatibility::ahap_accepts(raw(vars, "AHAP_VERSION")) {
+        return Err(ConfigError(crate::compatibility::UPDATE_HERDER));
+    }
+    if raw(vars, "AHAP_HARNESS") != Some("zcode") {
+        return Err(ConfigError("AHAP_HARNESS=zcode is required"));
     }
     match trimmed(vars, "AHAP_ZCODE_TRANSPORT") {
         None => {
@@ -185,6 +186,12 @@ mod tests {
     }
 
     #[test]
+    fn accepts_a_new_minor_adapter_version_with_the_same_major() {
+        let config = parse(&pairs(&[("AHAP_VERSION", "0.2")], &["AHAP_VERSION"]));
+        assert!(config.is_ok(), "a compatible minor AHAP version must work: {config:?}");
+    }
+
+    #[test]
     fn valid_env_gets_documented_defaults() {
         let config = parse(&pairs(&[], &[])).unwrap();
         assert_eq!(config.host, "local");
@@ -257,7 +264,7 @@ mod tests {
         let cases: &[(&str, Vec<(String, String)>)] = &[
             (
                 "AHAP_VERSION",
-                pairs(&[("AHAP_VERSION", "0.2")], &["AHAP_VERSION"]),
+                pairs(&[("AHAP_VERSION", "1.0")], &["AHAP_VERSION"]),
             ),
             (
                 "AHAP_HARNESS",
