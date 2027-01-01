@@ -25,6 +25,11 @@ def split(group):
     return [group[:mid], group[mid:]]
 
 
+def awaits_rerun(conclusion, base, built_on, tip):
+    """A run without a verdict keeps the lane only while main has not moved past its batch."""
+    return conclusion not in ("failure", "success") and base in (built_on, tip)
+
+
 def tick(github, mode, candidates, urgent):
     """Apply one observation; a missing run after publication reserves the lane too."""
     base, tip, batch = github.snapshot()
@@ -36,7 +41,7 @@ def tick(github, mode, candidates, urgent):
             return "waiting for the run of " + tip
         # A workflow GitHub refuses to start is broken by what was joined, like any red check.
         conclusion = "failure" if run["conclusion"] == "startup_failure" else run["conclusion"]
-        if conclusion not in ("failure", "success") and base in (batch["base"], tip):  # A moved main needs a new batch.
+        if awaits_rerun(conclusion, base, batch["base"], tip):
             return f"{tip}: {conclusion}; rerun the integration workflow, no member blamed"
         group = batch["group"]
         probe = batch["probe"]

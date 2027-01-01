@@ -166,6 +166,13 @@ class StandingIntegrationTest(unittest.TestCase):
         self.assertEqual(gh.published[-1]["base"], "fixed")
         self.assertEqual(gh.published[-1]["group"], pulls(2))
 
+    def test_only_a_run_without_a_verdict_on_an_unmoved_main_waits_for_a_rerun(self):
+        for conclusion, base, waits in [("cancelled", "built-on", True), ("cancelled", "tip", True),
+                                        ("cancelled", "moved", False), ("success", "built-on", False),
+                                        ("failure", "built-on", False)]:
+            with self.subTest(conclusion=conclusion, base=base):
+                self.assertEqual(queue.awaits_rerun(conclusion, base, "built-on", "tip"), waits)
+
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()
         self.tick(gh, pulls(1))
