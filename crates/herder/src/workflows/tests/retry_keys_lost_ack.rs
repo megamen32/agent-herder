@@ -619,7 +619,7 @@ impl ApplicationPort for MissingReceiptChat {
 }
 
 impl WorkflowCompletionReader for MissingReceiptChat {
-    fn harness(&self) -> &'static str {
+    fn harness(&self) -> &str {
         if matches!(self.case, EvidenceCase::LateRead) { "opencode" } else { "chatgpt" }
     }
     fn completion(&self, _: &str, _: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {

@@ -77,19 +77,29 @@ pub fn prepare(place: &Place, build: &plan::Build, previous: &str, drop: &[Strin
     download(&work, build)?;
     let bin = work.join("bin");
     let mut launch = plan::launch(&edge::read(&place.dropin())?)?;
+    // Dropped profiles remain usable on rollback and still need cleanup protection.
+    for path in &launch.profiles {
+        let path = Path::new(path);
+        crate::owner_storage::warn(path, &edge::json(path)?);
+    }
     let dropped = leave_out(&mut launch, drop)?;
-    sources(place, &build.sha)?;
     let listed = match &launch.owner_list {
         Some(path) => {
             let list = edge::json(Path::new(path))?;
             let profiles = list["profiles"].as_array().into_iter().flatten()
                 .filter_map(Value::as_str)
-                .map(|path| edge::json(Path::new(path)))
+                .map(|path| {
+                    let path = Path::new(path);
+                    let profile = edge::json(path)?;
+                    crate::owner_storage::warn(path, &profile);
+                    Ok(profile)
+                })
                 .collect::<Res<Vec<_>>>()?;
             plan::profile_instances(&profiles)
         }
         None => vec![],
     };
+    sources(place, &build.sha)?;
     let (selected, moves) = move_owners(place, &launch, &build.sha, previous, &bin)?;
     let config = work.join("process-input.json");
     let mut input = edge::json(Path::new(&launch.process_config))?;
@@ -144,7 +154,9 @@ fn download(work: &Path, build: &plan::Build) -> Res<()> {
         if edge::sha256(&path)? != sum {
             return Err(format!("{name} differs from its checksum"));
         }
-        edge::install(&path, &path)?;
+        if !name.starts_with("typescript/") {
+            edge::install(&path, &path)?;
+        }
     }
     edge::write(&done, b"", 0o600)?;
     say(&format!("downloaded CI run {} of {}", build.run, build.sha));

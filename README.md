@@ -2,63 +2,36 @@
 
 [Русский](README.ru.md) · [简体中文](README.zh.md)
 
-Formerly **Agent Herder**. The repository and CLI are still named `agent-herder`.
+BezHarness (formerly **Agent Herder**) helps developers who run AI coding agents turn a goal into tasks, delegate tasks to cost-effective models that can handle them, and see what needs their attention in one web console.
 
-See which coding sessions need attention and inspect their progress from one web console or MCP client. Building from source requires Git, Rust via rustup, Node.js 22.12+ and npm.
-
-```mermaid
-flowchart LR
-  A["Coding sessions"] --> B["BezHarness"] --> C["Web console or MCP"]
-```
-
-**Start here:** [Herder in three pages](docs/guide.md) ([по-русски](docs/guide.ru.md)). Every tool by group: [overview (Russian)](docs/overview.md).
+<img src="docs/assets/readme-hero.png" width="800" alt="BezHarness web console showing fictional projects and coding sessions">
 
 ## Install
 
-Linux x86_64 (glibc 2.35+), no Docker or local build required. Install the latest fully checked development archive from GitHub Releases:
-
-```sh
-curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev
-```
-
-With Python 3, install and start your own private local cabinet in one command. No harness is
-required: install whichever provider CLI or AHAP adapter you intend to use, and add the
-others later without changing Herder's core:
+On your own Ubuntu x86_64 machine with `curl` and Python 3:
 
 ```sh
 curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev --start-local
 ```
 
-This creates a fresh protected owner authority and isolated provider state, waits for the
-real /health endpoint and displays the loopback address. With no provider installed it
-still starts the Herder core: the shared list, mail, workflows and web pages remain
-available, and the provider is shown as `not_installed`. Install one harness you use
-(Codex, OpenCode, Claude, or an AHAP adapter) rather than installing all of them.
-Choose a provider on first start with `AGENT_HERDER_HARNESS` and, if its executable is not on
-`PATH`, `AGENT_HERDER_HARNESS_EXECUTABLE`. Providers that need a server address,
-browser account or AHAP settings still need their own [protected profile](docs/dev-instance.md).
-Compiling workflows requires Node.js and TypeScript, not a harness; set
-`AGENT_HERDER_TYPESCRIPT_MODULE` to the absolute path to `typescript/lib/typescript.js`.
-Keep the terminal open; Ctrl-C stops only this cabinet. Local processes on this machine
-can act as the owner; do not expose this port or use this mode on a shared host. Re-run
-to update; existing profile/state are preserved, and a running cabinet is not restarted.
-For the stable release channel, see [release channels](docs/release-channels.md).
+Open the local address it prints. No harness is needed to open the console; any one supported harness is enough to start working with agents.
 
-### Build from source
+If the cabinet starts without a harness, install Codex later, stop the cabinet, and run the command again with `codex` on `PATH` or `AGENT_HERDER_CODEX_EXECUTABLE` set. Herder creates a separate Codex profile on the existing authority and keeps the core profile and state. An existing Codex profile remains in use and unchanged; trying to start an already-running cabinet does not restart it.
 
-```sh
-git clone https://github.com/megamen32/agent-herder.git
-cd agent-herder
-npm ci
-npm run build
-```
+Keep local mode on a single-user machine; never expose its port.
 
-## First use from source or with a custom owner profile
+With notifications configured, questions and completion notices can reach your phone or computer.
 
-Follow the [isolated setup](docs/dev-instance.md) to provision a separate owner profile, state and lease directory. Replace the sample path below with your protected profile.
+## Advanced
 
-```sh
-npm start -- --trusted-owner-profile /protected/owner.json --listen 127.0.0.1:18787 --web-root dist/web-static
-```
+**Get to work**
+- [Connect your first harness](docs/local-install.md#connect-a-harness)
+- [A short guide to BezHarness](docs/guide.md) · [Tool overview (Russian)](docs/overview.md)
+- [Shared goals and task lists](docs/goal-tree.md) · [Model routing](docs/system/models-and-routing.md)
+- [Autopilot](docs/autopilot.md) · [Questions](docs/system/human-requests.md) · [Completion notices](docs/owner-notices.md)
 
-Open `http://127.0.0.1:18787/` to view sessions. A fresh profile can be empty. Connect your MCP client to `/mcp` on the same host and request `tools/list`. [HTTP authentication](docs/rust-http-auth.md) · [Autopilot](docs/autopilot.md)
+**Set up and maintain**
+- [Install without starting, update, or troubleshoot](docs/local-install.md)
+- [Build from source or use a custom profile](docs/local-install.md#build-from-source)
+- [Use MCP and configure HTTP access](docs/local-install.md#mcp-and-http-access)
+- [Release channels](docs/release-channels.md) · [Run on multiple machines](docs/harness-mesh.md)

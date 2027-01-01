@@ -29,40 +29,52 @@ on:
     inputs:
       version:
         description: 'Release version the binaries report'
-        required: true
+        required: false
         type: string
+      integration:
+        description: Run the short gate before the full suite on a joined tree
+        type: boolean
+        default: false
+      recovery-head:
+        description: Exact PR head for a short-only recovery run
+        type: string
+        default: ''
+      recovery-base:
+        description: Exact base for the affected-crates diff
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
-# Fast tier (every PR): routing on ubuntu + arch-guard + cargo check/unit tests of affected crates. Full tier (push to main,
-# nightly, manual, a release, or a PR labelled `full-ci`, as every batch of merge-green is): Rust core, native recovery, and the browser
-# fixture on main and releases. A green push to main becomes the dev build (dev-channel.yml), see docs/release-channels.md.
+# Integration runs routing, architecture and the affected Rust checks before allocating the full tier.
+# Fork PRs and rollback keep their usual PR checks. A green push to main becomes the dev build.
 concurrency:
   # A running check of main is never cancelled; of the pushes waiting behind it GitHub keeps only the newest, so merges
   # in a row do not queue a full run each. The rollout takes the last green main. A build of a skipped commit is
   # started by hand on a temporary branch (docs/dev-release.md). By hand on main itself every job is skipped: that
   # commit has its own push run, and two full builds of it took 18 of GitHub's machines.
-  group: ${{ github.workflow }}-fleet-session-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'full-ci' && github.run_id || 'active' }}
+  group: ${{ github.workflow }}-fleet-session-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'full-ci' && github.run_id || inputs.recovery-head || 'active' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   scope:
     name: Classify pull request paths
-    if: github.event_name == 'pull_request' && (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci')))
+    # On a full non-PR run this dependency succeeds without inspecting any paths.
+    if: ${{ !inputs.recovery-head && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off') && (github.event_name != 'pull_request' || (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci'))) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       docs-only: ${{ steps.paths.outputs.docs-only }}
     steps:
       - uses: actions/checkout@v4
-        if: "!contains(github.event.pull_request.labels.*.name, 'full-ci')"
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Exempt only nonempty documentation-only diffs
         id: paths
-        if: "!contains(github.event.pull_request.labels.*.name, 'full-ci')"
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
@@ -79,16 +91,20 @@ jobs:
 
   routing:
     needs: scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) }}
+    if: ${{ !inputs.recovery-head && (!cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')) }}
     uses: ./.github/workflows/routing.yml
     with:
       os: ubuntu-latest
+
+  architecture:
+    if: inputs.integration && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    uses: ./.github/workflows/arch-guard.yml
 
   tested:
     # A batch of PRs that landed on an unmoved main has the files its own checks saw: only what was not tested then
     # runs here (scripts/tested-tree.py). The builds always run, because they carry the commit.
     name: What passed already on these files
-    if: github.event_name == 'push' && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    if: github.event_name == 'push' && !inputs.integration && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -110,16 +126,16 @@ jobs:
   browser-full:
     # On a PR the browser workflow decides for itself, and it has its own nightly run.
     name: Browser fixture (full tier)
-    needs: tested
-    if: needs.tested.outputs.browser != 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
+    needs: [tested, routing, architecture, rust-fast]
+    if: ${{ !inputs.recovery-head && (needs.tested.outputs.browser != 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled() && (!inputs.integration || (needs.routing.result == 'success' && needs.architecture.result == 'success' && needs.rust-fast.result == 'success'))) }}
     permissions:
       contents: read
       pull-requests: read
     uses: ./.github/workflows/fleet-session-browser.yml
 
   web-static:
-    needs: scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) }}
+    needs: [scope, routing, architecture, rust-fast]
+    if: ${{ !inputs.recovery-head && (!cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off') && (!inputs.integration || (needs.routing.result == 'success' && needs.architecture.result == 'success' && needs.rust-fast.result == 'success'))) }}
     name: Web UI release build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -143,8 +159,8 @@ jobs:
 
   rust-core-build:
     # The release builds have separate lock files and share nothing, so each gets its own machine.
-    needs: scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) }}
+    needs: [scope, routing, architecture, rust-fast]
+    if: ${{ !inputs.recovery-head && (!cancelled() && (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off') && (!inputs.integration || (needs.routing.result == 'success' && needs.architecture.result == 'success' && needs.rust-fast.result == 'success'))) }}
     name: Rust release build (${{ matrix.part }})
     # The server runs glibc 2.35: a binary linked on a newer image does not start there.
     runs-on: ubuntu-22.04
@@ -194,7 +210,7 @@ jobs:
           if-no-files-found: error
 
   rust-core:
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    if: ${{ !cancelled() && needs.rust-core-build.result == 'success' && !inputs.recovery-head && ((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')) }}
     # The deployed binary is herder-http; nothing else in this workflow built it,
     # so a broken release build reached the server. This job must stay green.
     name: Rust core release build and external door (herder-http)
@@ -229,8 +245,11 @@ jobs:
           cd target-rust-core/release
           cp herder-http herder_native_stdio herder_process_worker herder_state_migrate herder_zcode_ahap herder-rollout ahap-owner-bootstrap ../../release-binaries/
           cd ../../release-binaries
+          npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+          compiler="$RUNNER_TEMP/ts/node_modules/typescript"
+          python3 "$GITHUB_WORKSPACE/deploy/fleet/workflow_compiler.py" "$compiler" typescript
           git rev-parse HEAD > SOURCE_SHA
-          sha256sum herder* ahap-owner-bootstrap > SHA256SUMS
+          sha256sum herder* ahap-owner-bootstrap typescript/*.txt typescript/package.json typescript/lib/* > SHA256SUMS
           tar --zstd -cf ../release-binaries.tar.zst *
       - uses: actions/upload-artifact@v4
         with:
@@ -244,8 +263,8 @@ jobs:
     # Debug unit and integration tests run in parallel with the release build above.
     # One cargo invocation per crate builds the lib test binary and the integration tests together,
     # so dependencies compile once and linking overlaps.
-    needs: [tested, scope]
-    if: (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.core != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
+    needs: [tested, scope, routing, architecture, rust-fast]
+    if: ${{ !inputs.recovery-head && ((github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.core != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off') && (!inputs.integration || (needs.routing.result == 'success' && needs.architecture.result == 'success' && needs.rust-fast.result == 'success'))) }}
     name: Rust core tests (herder-http, herder, cd-updater)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -274,12 +293,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: TypeScript for the workflow compiler tests
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
-      - name: herder-http unit tests
+      - name: herder-http unit and all ordinary integration tests
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
-        run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --bin herder-http --test ui_api_routes
-      - name: Mailbox, second owner, and exact permission reply over HTTP
-        run: umask 077 && cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --test mailbox_http --test mailbox_events --test mailbox_reports --test mailbox_first --test mailbox_limit --test mailbox_finished --test turn_end --test lease_hold --test panel_secondary --test permission_respond_blackbox --test launcher --test owner_push_relay
+        run: umask 077; cargo test --locked --manifest-path crates/herder-http/Cargo.toml
       - name: Local cabinet without a harness and with each single harness
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
@@ -311,10 +328,10 @@ jobs:
           cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
             --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types wait_next_turn::idle_codex_wait_survives_restart_and_wakes_once_for_next_turn
       - name: Remember which files passed
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.integration
         run: echo "TESTED_TREE=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_ENV" "$RUNNER_TEMP/tested-tree"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.integration
         with:
           name: tested-core-${{ env.TESTED_TREE }}
           path: ${{ runner.temp }}/tested-tree
@@ -326,14 +343,14 @@ jobs:
     # the tests of `herder` itself, and the check of all its targets plus the other crates.
     name: Rust affected crates (fast, ${{ matrix.part }})
     needs: scope
-    if: ${{ github.event_name == 'pull_request' && !cancelled() && needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true' }}
+    if: ${{ !cancelled() && (inputs.recovery-head || ((github.event_name == 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off') && needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true') || (inputs.integration && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # A draft gets one machine: it compiles and runs the unit tests, for workers whose own machine takes no builds.
-        part: ${{ fromJSON(github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '["draft"]' || '["herder", "others"]') }}
+        part: ${{ fromJSON((inputs.recovery-head || (github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'full-ci'))) && '["draft"]' || '["herder", "others"]') }}
     env:
       # Same profile and target directory as rust-core-tests, so its cache from main fits here.
       CARGO_INCREMENTAL: '0'
@@ -343,15 +360,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ inputs.recovery-head || '' }}
           persist-credentials: false
       - name: Affected crates
         id: affected
+        shell: bash
+        env:
+          BASE_REF: ${{ inputs.recovery-base || format('origin/{0}', github.base_ref || 'main') }}
         run: |
           # Both halves use the same planner tests; run them once (also on the single draft lane).
           if [ "${{ matrix.part }}" != others ]; then
             python3 -m unittest tests/native/test_affected_crates.py
           fi
-          crates=$(python3 scripts/affected-crates.py "origin/${{ github.base_ref }}" | tr '\n' ' ' | sed 's/ *$//')
+          crates=$(python3 scripts/affected-crates.py "$BASE_REF" | tr '\n' ' ' | sed 's/ *$//')
           echo "crates=$crates" >> "$GITHUB_OUTPUT"
           echo "affected: ${crates:-none}"
       - uses: actions/setup-node@v4
@@ -382,6 +403,9 @@ jobs:
         run: |
           cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --bin ahap-owner-bootstrap
           cargo test --locked --manifest-path crates/herder-http/Cargo.toml --test local_optional_harness -- --ignored
+      - name: A refused harness executable does not stop HTTP Herder
+        if: matrix.part != 'herder' && contains(format(' {0} ', steps.affected.outputs.crates), ' herder-http ')
+        run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --test adapter_refresh refused_executable_does_not_stop_other_owners -- --exact
       - name: cargo check and unit tests (debug)
         if: steps.affected.outputs.crates != ''
         env:
@@ -389,6 +413,9 @@ jobs:
         run: |
           for c in ${{ steps.affected.outputs.crates }}; do
             m="crates/$c/Cargo.toml"
+            if [ "$c" = herder ] && [ "${{ matrix.part }}" != others ]; then
+              cargo test --locked --manifest-path "$m" --test opencode_read_cli_smoke compiled_cli_reads_v2_fixture_over_jsonl_stdio -- --exact
+            fi
             if [ "${{ matrix.part }}" = draft ]; then
               lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
               cargo test --locked --manifest-path "$m" $lib --bins --no-fail-fast
@@ -424,7 +451,7 @@ jobs:
               # `--lib` is an error for a crate that has only a binary.
               lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
               if [ "$c" = herder-http ]; then
-                (umask 077; cargo test --locked --manifest-path "$m" $lib --bins --test permission_respond_blackbox --test panel_chats)
+                (umask 077; cargo test --locked --manifest-path "$m" $lib --bins --test permission_respond_blackbox --test panel_chats --test telegram_mirror)
               elif [ "$c" = herder-rollout ]; then
                 cargo test --locked --manifest-path "$m"
               elif [ "$c" != herder ]; then
@@ -435,8 +462,8 @@ jobs:
           done
 
   native-recovery:
-    needs: [tested, scope]
-    if: (github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.native != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled()
+    needs: [tested, scope, routing, architecture, rust-fast]
+    if: ${{ !inputs.recovery-head && ((github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.native != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off') && (!inputs.integration || (needs.routing.result == 'success' && needs.architecture.result == 'success' && needs.rust-fast.result == 'success'))) }}
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -497,11 +524,24 @@ jobs:
             /usr/bin/python3 -uB "$PWD/tests/native/opencode_recovery_stand.py" \
             --opencode "$opencode_bin" --core "$owner_bin" --schema-dir "$schema_dir"
       - name: Remember which files passed
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.integration
         run: echo "TESTED_TREE=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_ENV" "$RUNNER_TEMP/tested-tree"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.integration
         with:
           name: tested-native-${{ env.TESTED_TREE }}
           path: ${{ runner.temp }}/tested-tree
           retention-days: 3
+
+  integration-macos:
+    needs: [routing, architecture, rust-fast]
+    if: inputs.integration && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    permissions:
+      contents: read
+      statuses: read
+    uses: ./.github/workflows/macos.yml
+
+  integration-v1-package:
+    needs: [routing, architecture, rust-fast]
+    if: inputs.integration && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    uses: ./.github/workflows/v1-core-package.yml

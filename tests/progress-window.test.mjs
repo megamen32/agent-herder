@@ -262,6 +262,38 @@ test("the plan is shown as soon as the list is read, before the slow runs", asyn
   assert.deepEqual(seen, ["list", "show", "runs", "show"]);
 });
 
+const activityHtml = readFileSync(new URL("../crates/herder/src/mcp/transport/progress-activity.html", import.meta.url), "utf8");
+const activityPure = activityHtml.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
+const people = new Function(`${pure}${activityPure};return{activity,chatOf}`)();
+test("the across-project activity board separates Dot threads and folds recent proof", () => {
+  const personal = (thread, more) => ({ topic: "t", from: "pro100-dot", thread,
+    text: "Implement the API\nKeep this exact text", at, since: at, state: "active", ...more });
+  const a = personal("aaaa", { todos: [{ state: "completed" }, { state: "pending" }, { state: "cancelled" }] });
+  const b = personal("bbbb", { topic: "other", state: "blocked", note: "Waiting for CI" });
+  const silent = personal("cccc", { from: "maha-dot-vk", at: new Date(now - 4 * 3600000).toISOString() });
+  const done = personal("dddd", { state: "done", note: "PR #123" });
+  const old = personal("eeee", { state: "done", at: new Date(now - 25 * 3600000).toISOString() });
+  const shared = task("mirror", { assignee: a.from, state: "active", text: a.text });
+  const unrelated = task("solo", { assignee: "other-dot", state: "active" });
+  const rows = people.activity([a, b, silent, done, old], [shared, unrelated], now);
+  assert.deepEqual(rows.live.map(r => [r.from, r.thread, r.status]), [
+    ["pro100-dot", "aaaa", "active"], ["other-dot", undefined, "active"],
+    ["pro100-dot", "bbbb", "blocked"], ["maha-dot-vk", "cccc", "quiet"],
+  ]);
+  assert.equal(rows.live[0].text, a.text);
+  assert.deepEqual(rows.live[0].progress, [1, 2]);
+  assert.equal(rows.live[2].note, b.note);
+  assert.deepEqual(rows.done.map(r => r.note), ["PR #123"]);
+  assert.deepEqual([...rows.mirrored], [JSON.stringify(["t", "mirror"])]);
+});
+
+test("chat addresses only use recognised session references", () => {
+  assert.equal(people.chatOf("codex:abc"), "https://agent.bezrabotnyi.com/#/session/codex%3Aabc");
+  assert.equal(people.chatOf("claude-web:chan_01A"), "https://claude.ai/duet/chan_01A");
+  assert.equal(people.chatOf("session:abc"), "https://agent.bezrabotnyi.com/#/session/session%3Aabc");
+  assert.equal(people.chatOf("javascript:alert(1)"), "");
+});
+
 test("blocked handoff tells the owner who handles it, not machine names or raw notes", () => {
   const blocked = (id, kind, more) => task(id, { state: "blocked", blockedHandler: { kind, name: "internal-session-id" },
     title: "Проверить поиск", note: "session_not_found", ...more });
@@ -362,4 +394,16 @@ test("rendered untitled task leads with its title and keeps instructions in deta
   assert.deepEqual(visible(card.children[1]), ["Подробнее", "Короткий заголовок\nOld worker text"]);
   const question = { id: "legacy-question", topic: "t", what: "Old worker text", age: "1 ч", question: "Продолжать?", options: ["Да", "Нет"] };
   assert.deepEqual(visible(render.decide(question)), ["Продолжать?", "t · legacy-question · ждёт 1 ч"]);
+});
+
+test("paired wait snapshots render only after both sources update", async () => {
+  const seen = [];
+  let finishRuns;
+  const slow = new Promise(done => { finishRuns = done; });
+  const going = pass(async () => seen.push("list"), async () => { await slow; seen.push("runs"); }, () => seen.push("show"), true);
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(seen, ["list"]);
+  finishRuns();
+  await going;
+  assert.deepEqual(seen, ["list", "runs", "show"]);
 });

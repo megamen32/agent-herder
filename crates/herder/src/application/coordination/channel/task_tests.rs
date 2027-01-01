@@ -129,6 +129,48 @@ fn a_late_answer_does_not_touch_an_item_the_hand_out_took_back() {
 }
 
 #[test]
+fn the_next_mailed_member_keeps_the_offer_when_the_previous_one_answers_late() {
+    let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "one", None) });
+    let give = |file: &str, member: &str| {
+        let mut offer = line(member, "x", Some(GoalState::Open));
+        offer.assignee = Some(member.into());
+        offer.goal.at = Some("1970-01-01T00:00:00Z".into());
+        after(file, offer)
+    };
+    let (file, _) = after(&file, line("herder-hands-r", "x", Some(GoalState::Active)));
+    let (file, _) = give(&file, "first");
+    let (file, _) = after(&file, TaskLine {
+        assignee: Some("herder-hands-r".into()),
+        ..line("herder-hands-r", "x", Some(GoalState::Active))
+    });
+    let (file, offered) = give(&file, "second");
+    assert_eq!(offered.task.assignee.as_deref(), Some("second"));
+    assert_eq!(offered.asked, None, "only the workflow sends the offer");
+    // Reload from the journal, including after the ordinary one-hour offer
+    // window: a letter reply could have taken the job without setting active.
+    let channel = fold(&file);
+    let clock = Clock { now_ms: ANSWER_MS + 1, ..CLOCK };
+    for late in [
+        line("first", "x", Some(GoalState::Active)),
+        line("first", "x", Some(GoalState::Blocked)),
+        done("first", "x"),
+    ] {
+        let late = decide_task(&channel, "roadmap", late, &clock).unwrap();
+        assert_eq!((late.held_by.as_deref(), late.line), (Some("second"), None));
+        assert_eq!(late.task.goal.state, GoalState::Open);
+    }
+    let (_, taken) = after(&file, line("second", "x", Some(GoalState::Active)));
+    assert_eq!(taken.task.assignee.as_deref(), Some("second"));
+    assert_eq!(taken.task.goal.state, GoalState::Active);
+    let (file, handed_back) = after(&file, TaskLine {
+        assignee: Some("herder-hands-r".into()),
+        ..line("herder-hands-r", "x", Some(GoalState::Active))
+    });
+    assert_eq!(handed_back.task.assignee.as_deref(), Some("herder-hands-r"));
+    assert_eq!(fold(&file).tasks["x"], handed_back.task);
+}
+
+#[test]
 fn filing_the_same_words_twice_keeps_the_work_and_reopens_a_closed_item() {
     let (file, new) = after("", filed("chat", "one", None));
     let (file, _) = after(&file, line("a", &new.task.id, Some(GoalState::Active)));
@@ -273,6 +315,17 @@ fn an_author_who_closes_its_own_item_gets_no_letter() {
     assert_eq!(fold(&after(&file, done("chat", &id)).0).posts.len(), letters);
 }
 
+/// `reached` names everyone the change wrote to, as its letters name them.
+#[test]
+fn the_decision_names_everyone_the_change_wrote_to() {
+    let (file, asked) = after(TEAM, filed("chat", "admin is broken", None));
+    assert_eq!(asked.reached, ["dot"], "the member of the area is asked");
+    let id = fold(&file).tasks.values().next().unwrap().id.clone();
+    let (file, closed) = after(&file, done("dot", &id));
+    assert_eq!(closed.reached, ["chat"], "the author gets the letter for a check");
+    assert_eq!(after(&file, done("dot", &id)).1.reached, Vec::<String>::new(), "nothing is written, so nobody is reached");
+}
+
 #[test]
 fn title_is_optional_and_one_line_of_at_most_eighty_characters() {
     for (title, valid) in [
@@ -312,4 +365,32 @@ fn a_new_name_is_no_news_of_the_work() {
     named.goal.at = Some("2030-01-01T00:00:00Z".into());
     let next = next_task(Some(&before), named).unwrap();
     assert_eq!(next, Task { title: Some("Починить доску".into()), ..before });
+}
+
+#[test]
+fn an_author_release_does_not_reassign_the_item_to_that_author() {
+    let (file, created) = after("", filed("coordinator", "old work", None));
+    let (file, _) = after(&file, TaskLine { assignee: Some("coordinator".into()), ..line("coordinator", &created.task.id, Some(GoalState::Active)) });
+    let mut release = line("coordinator", &created.task.id, Some(GoalState::Open));
+    release.goal.note = Some("give it to a worker, not to me".into());
+    let (file, released) = after(&file, release);
+    assert_eq!(released.task.assignee, None);
+    assert_eq!(released.task.returned_by.as_deref(), Some("coordinator"));
+    assert_eq!(released.asked, None);
+
+    let (_, claimed) = after(&file, line("herder-hands-r", &created.task.id, Some(GoalState::Active)));
+    assert_eq!(claimed.task.assignee.as_deref(), Some("herder-hands-r"));
+    assert_eq!(claimed.task.returned_by.as_deref(), Some("coordinator"));
+}
+
+#[test]
+fn an_author_postponement_with_due_keeps_the_author() {
+    let (file, created) = after("", filed("coordinator", "old work", None));
+    let (file, _) = after(&file, TaskLine { assignee: Some("coordinator".into()), ..line("coordinator", &created.task.id, Some(GoalState::Active)) });
+    let mut postpone = line("coordinator", &created.task.id, Some(GoalState::Open));
+    postpone.due = Some("2030-01-02T00:00:00Z".into());
+    postpone.goal.note = Some("напомнить позже".into());
+    let postponed = after(&file, postpone).1;
+    assert_eq!(postponed.task.assignee.as_deref(), Some("coordinator"));
+    assert_eq!(postponed.task.returned_by, None);
 }

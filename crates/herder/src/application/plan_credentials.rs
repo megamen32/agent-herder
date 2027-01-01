@@ -6,8 +6,9 @@
 use super::account_names::email;
 use super::router_quota::backend_id;
 use crate::adapters::opencode_auth::Stored;
+use crate::application::read_cache::{self, Memo, sqlite_files};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock, time::Instant};
 
 /// One provider read runs per account; a runaway store must not turn one lens
 /// reading into a request storm.
@@ -247,19 +248,35 @@ fn load(db: &rusqlite::Connection, provider: &str) -> rusqlite::Result<Vec<Entry
 
 /// Effectful edge: OmniRoute's connection store, read-only. An absent or
 /// unreadable store yields no entries; it is not a fact about the provider.
+fn memo() -> &'static Memo<Vec<Entry>> {
+    static MEMO: OnceLock<Memo<Vec<Entry>>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("omniroute credentials"))
+}
+
 pub async fn omniroute_entries(provider: &'static str) -> Vec<Entry> {
     tokio::task::spawn_blocking(move || {
         let file = super::router_quota::path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")?;
         if !file.is_file() {
             return None;
         }
-        let db = rusqlite::Connection::open_with_flags(
-            file,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .ok()?;
-        db.busy_timeout(std::time::Duration::from_millis(150)).ok()?;
-        load(&db, provider).ok()
+        memo()
+            .get(
+                &format!("omniroute_entries:{provider}"),
+                &sqlite_files(&file),
+                read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400),
+                Instant::now(),
+                || {
+                    let db = rusqlite::Connection::open_with_flags(
+                        &file,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .map_err(|_| ())?;
+                    db.busy_timeout(std::time::Duration::from_millis(150))
+                        .map_err(|_| ())?;
+                    load(&db, provider).map_err(|_| ())
+                },
+            )
+            .ok()
     })
     .await
     .ok()

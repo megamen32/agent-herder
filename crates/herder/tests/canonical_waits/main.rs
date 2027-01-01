@@ -53,6 +53,7 @@ mod owner;
 mod recovery;
 mod stall_watchdog;
 mod waits;
+mod projection;
 
 use doubles::*;
 use fixture::*;

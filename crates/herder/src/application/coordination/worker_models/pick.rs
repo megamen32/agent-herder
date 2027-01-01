@@ -68,15 +68,20 @@ pub fn others<'a>(models: &'a WorkerModels, model: &'a str) -> impl Iterator<Ite
     models.accounts.keys().filter_map(move |alias| Some((alias.as_str(), on(models, alias, model)?)))
 }
 
-/// The model on every account, the usual one first, from any of its ids.
-pub fn every(models: &WorkerModels, model: &str) -> Vec<String> {
-    let usual = named(models, model).map_or(model.to_owned(), |alias| {
+/// The logical provider and model id without an explicit account.
+pub(in crate::application::coordination) fn unqualified(models: &WorkerModels, model: &str) -> String {
+    named(models, model).map_or(model.to_owned(), |alias| {
         let (provider, id) = model.split_once('/').unwrap_or_default();
         let logical = models.account_providers.get(alias)
             .and_then(|map| map.iter().find(|(_, target)| target.as_str() == provider))
             .map_or(provider, |(logical, _)| logical.as_str());
         format!("{logical}/{}", id.split_once('/').unwrap_or_default().1)
-    });
+    })
+}
+
+/// The model on every account, the usual one first, from any of its ids.
+pub fn every(models: &WorkerModels, model: &str) -> Vec<String> {
+    let usual = unqualified(models, model);
     let others: Vec<_> = others(models, &usual).map(|(_, id)| id).collect();
     uses_plain(models, &usual).then_some(usual).into_iter().chain(others).collect()
 }
