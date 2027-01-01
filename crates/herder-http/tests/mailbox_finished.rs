@@ -71,7 +71,6 @@ impl Mail {
         let said = says.to_owned();
         let edges = Edges {
             ask: Arc::new(move |_, _| Box::pin(std::future::ready(Ok(said.clone())))),
-            recall: Arc::new(|_, _| Box::pin(std::future::ready(None))),
         };
         let first = Arc::new(parse(&first).unwrap().unwrap());
         let store = self.store.clone();

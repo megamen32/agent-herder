@@ -64,7 +64,6 @@ async fn finished_turn_is_private_and_judged_once_across_restart() {
                         ask_api(&url, &model, p).await
                     })
                 }),
-                recall: Arc::new(|_, _| Box::pin(async { None })),
             },
         );
         let site = serve(judge.routes()).await;

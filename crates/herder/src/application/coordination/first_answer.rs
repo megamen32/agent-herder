@@ -188,10 +188,8 @@ The question, #{} from {}:\n  {}\n",
         question.from,
         short(&question.text, QUESTION_CHARS),
     );
-    let said = if channel.posts.iter().any(|post| post.audience.is_some()) { &[][..] } else { facts.said.as_slice() };
     let sections = [
         ("What it worked on last", facts.items.as_slice()),
-        ("What was said in its chat", said),
         ("Earlier letters of the two", &earlier),
         ("Project notes", &notes),
         ("Lines of the code", &facts.code),
@@ -255,7 +253,7 @@ pub fn send(
         return Err(std::io::Error::other("screened question must go to its approved reader"));
     }
     let signed = format!(
-        "{text}\n\n({} answered from the notes, the code and what {member} said before, without waking {member}. If this is wrong or not enough, ask again \
+        "{text}\n\n({} answered from the notes, the code and earlier public letters, without waking {member}. If this is wrong or not enough, ask again \
 with replyTo set to this letter and to:[\"{member}\"]: that goes to {member}.)",
         first.name
     );
@@ -375,9 +373,9 @@ mod tests {
     #[test]
     fn the_prompt_holds_what_is_known() {
         let channel = fold(TOPIC);
-        let facts = Facts { items: vec!["- t/x [done]: rolled out".into()], said: vec!["- port".into()], code: vec!["a.rs:1:x".into()] };
+        let facts = Facts { items: vec!["- t/x [done]: rolled out".into()], code: vec!["a.rs:1:x".into()] };
         let text = prompt(&channel, "t", "b", &channel.posts[0], &facts, &notes());
-        for part in ["`b` (deploys herder)", "- Example project note", "#1 from a:\n  which port?", "PASS", "- t/x [done]", "- port", "a.rs:1:x"] {
+        for part in ["`b` (deploys herder)", "- Example project note", "#1 from a:\n  which port?", "PASS", "- t/x [done]", "a.rs:1:x"] {
             assert!(text.contains(part), "{part}: {text}");
         }
     }
@@ -390,7 +388,7 @@ mod tests {
             r#"{"from":"b","text":"NO_MODEL_CONSENT_MARKER","to":["a"],"audience":["a"]}"#,
             TOPIC));
         let question = channel.posts.last().unwrap();
-        let facts = Facts { items: vec![], said: vec![], code: vec![] };
+        let facts = Facts { items: vec![], code: vec![] };
         let text = prompt(&channel, "t", "b", question, &facts, &[]);
         assert!(text.contains("PUBLIC_VISIBLE_MARKER"), "{text}");
         assert!(!text.contains("OTHER_READER_SECRET_MARKER"), "{text}");
@@ -431,12 +429,12 @@ mod tests {
     #[test]
     fn a_prompt_is_never_too_long_and_every_section_gets_room() {
         let many: Vec<String> = (0..2000).map(|line| format!("- line {line} {}", "ж".repeat(50))).collect();
-        let facts = Facts { items: many.clone(), said: many.clone(), code: many };
+        let facts = Facts { items: many.clone(), code: many };
         let long = TOPIC.replace("which port?", &"щ".repeat(8000));
         let channel = fold(&long);
         let text = prompt(&channel, "t", "b", &channel.posts[0], &facts, &notes());
         assert!(text.chars().count() <= PROMPT_CHARS && text.chars().count() > PROMPT_CHARS * 9 / 10);
-        for title in ["What it worked on last", "What was said", "Project notes", "Lines of the code"] {
+        for title in ["What it worked on last", "Project notes", "Lines of the code"] {
             assert!(text.contains(title), "{title}");
         }
         assert_eq!(fit("h".into(), &[("T", &[])], 100), "h", "no empty sections");

@@ -1,15 +1,14 @@
 //! What herder looks up for the model that tries a question first
-//! (`first_answer`): the last items of the session asked, what was said in its
-//! chat, and lines of the code. Pure; the lookups are at the edge.
+//! (`first_answer`): the last items of the session asked and lines of the code.
+//! Pure; the lookups are at the edge. Raw session transcripts have no audience
+//! provenance and are not a source for a separate model.
 
 use super::channel::{Channel, GoalState, session::canonical};
-use serde_json::Value;
 use std::collections::BTreeSet;
 
 const WORDS: usize = 5;
 const ITEMS: usize = 4;
 const ITEM_CHARS: usize = 1200;
-const SAID_CHARS: usize = 900;
 const CODE_CHARS: usize = 200;
 const CODE_LINES: usize = 60;
 
@@ -17,7 +16,6 @@ const CODE_LINES: usize = 60;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
     pub items: Vec<String>,
-    pub said: Vec<String>,
     pub code: Vec<String>,
 }
 
@@ -79,24 +77,6 @@ pub fn items(topics: &[(String, Channel)], member: &str, session: &str) -> Vec<S
     found.into_iter().take(ITEMS).map(|(_, line)| line).collect()
 }
 
-/// What `search_transcripts` found in one session, for each word it was asked
-/// for: every message once, in the order of the chat.
-pub fn said(answers: &[Value]) -> Vec<String> {
-    let mut messages: Vec<(u64, &str, &str)> = Vec::new();
-    for hit in answers.iter().filter_map(|answer| answer["matches"].as_array()).flatten() {
-        for message in std::iter::once(hit).chain(hit["context"].as_array().into_iter().flatten()) {
-            if let (Some(number), Some(role), Some(text)) =
-                (message["message_no"].as_u64(), message["role"].as_str(), message["snippet"].as_str())
-            {
-                messages.push((number, role, text));
-            }
-        }
-    }
-    messages.sort();
-    messages.dedup_by_key(|(number, ..)| *number);
-    messages.iter().map(|(_, role, text)| format!("- {role}: {}", short(text.trim(), SAID_CHARS))).collect()
-}
-
 /// The lines of `git grep`, without the name of the revision before them.
 pub fn code(printed: &str, revision: &str) -> Vec<String> {
     let bare = |line: &str| line.strip_prefix(revision).and_then(|line| line.strip_prefix(':')).unwrap_or(line).to_owned();
@@ -107,7 +87,6 @@ pub fn code(printed: &str, revision: &str) -> Vec<String> {
 mod tests {
     use super::super::channel::fold;
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn names_out_of_the_code_come_before_long_words() {
@@ -132,14 +111,6 @@ mod tests {
             "- u/legacy:alias [in work]: ship",
             "- t/old [in work]: first",
         ]);
-    }
-
-    #[test]
-    fn each_message_of_the_chat_comes_once_and_in_order() {
-        let hit = |number: u64, around: u64| json!({"message_no":number,"role":"assistant","snippet":format!("m{number}"),
-            "context":[{"message_no":around,"role":"user","snippet":format!("m{around}")}]});
-        let answers = [json!({"matches":[hit(4, 5), hit(2, 1)]}), json!({"code":"x"}), json!({"matches":[hit(4, 3)]})];
-        assert_eq!(said(&answers), ["- user: m1", "- assistant: m2", "- user: m3", "- assistant: m4", "- user: m5"]);
     }
 
     #[test]
