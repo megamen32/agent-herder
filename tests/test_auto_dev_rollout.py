@@ -30,10 +30,10 @@ rc = 0
 if action == "observe":
     print(json.dumps({"revision": state["current"]}))
 elif action == "verify":
-    unhealthy = ((mode in ("health_failure", "rollback_wrong", "rollback_failed", "rollback_unhealthy")
+    unhealthy = ((mode in ("health_failure", "rollback_wrong", "rollback_failed", "rollback_unhealthy", "race_third")
                   and expected == "a" * 40)
                  or (mode == "prior_unhealthy" and expected == "b" * 40)
-                 or (mode == "rollback_unhealthy" and state.get("restored")))
+                 or (mode == "rollback_unhealthy" and bool(state.get("restored"))))
     rc = int(state["current"] != expected or unhealthy)
     print(json.dumps({"revision": state["current"]}))
 elif action == "promote":
@@ -49,7 +49,13 @@ elif action == "promote":
         state["current"] = expected
         rc = int(mode == "promote_fail_after")
 elif action == "rollback":
-    if mode == "rollback_wrong":
+    # Simulate another actor replacing this target after the wrapper's
+    # read-only observation, but before its guarded rollback starts.
+    if mode == "race_third":
+        state["current"] = "c" * 40
+    if state["current"] != expected:
+        rc = 1
+    elif mode == "rollback_wrong":
         state["current"] = "c" * 40
     elif mode == "rollback_failed":
         rc = 1
@@ -71,7 +77,7 @@ def target(root, name, mode="", current=OLD):
     return ({"name": name, "observe": [*command, "observe"],
              "promote": [*command, "promote", "{sha}"],
              "verify": [*command, "verify", "{sha}"],
-             "rollback": [*command, "rollback"]}, path)
+             "rollback": [*command, "rollback", "{sha}"]}, path)
 
 
 def deploy(root, targets):
@@ -87,6 +93,24 @@ def events(path):
 
 
 class AutoDevRolloutTests(unittest.TestCase):
+    def test_pure_revision_and_recovery_decisions(self):
+        for result, expected in (
+            ({"returncode": 0, "stdout": json.dumps({"revision": OLD})}, OLD),
+            ({"returncode": 1, "stdout": json.dumps({"revision": OLD})}, None),
+            ({"returncode": 0, "stdout": "not a receipt"}, None),
+            ({"returncode": 0, "stdout": json.dumps({"revision": "partial"})}, None),
+            ({"returncode": 0, "stdout": json.dumps({"revision": None})}, None),
+            ({}, None),
+        ):
+            self.assertEqual(MODULE.observed_revision(result), expected)
+        for observed, action in (
+            (OLD, "verify_previous"),
+            (NEW, "rollback"),
+            (THIRD, "not_attempted"),
+            (None, "not_attempted"),
+        ):
+            self.assertEqual(MODULE.recovery_action(OLD, NEW, observed), action)
+
     def test_failed_target_rolls_back_and_batch_receipt_keeps_both_targets(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -138,7 +162,7 @@ class AutoDevRolloutTests(unittest.TestCase):
                 self.assertEqual(failed.get("runningRevision") == OLD, verified)
 
     def test_rollback_exit_zero_is_not_restore_proof(self):
-        for mode in ("rollback_wrong", "rollback_failed", "rollback_unhealthy"):
+        for mode in ("rollback_wrong", "rollback_failed", "rollback_unhealthy", "race_third"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as raw:
                 root = Path(raw)
                 item, path = target(root, "target", mode)
@@ -149,6 +173,18 @@ class AutoDevRolloutTests(unittest.TestCase):
                 self.assertNotEqual(failed.get("runningRevision"), OLD)
                 self.assertIn("rollback", events(path))
                 self.assertEqual(events(path).count("observe"), 3)
+                if mode == "race_third":
+                    self.assertEqual(json.loads(path.read_text())["current"], THIRD)
+                    self.assertIn(["rollback", NEW], json.loads(path.read_text())["events"])
+
+    def test_rollback_without_candidate_fence_is_rejected_before_promote(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            item, path = target(root, "target")
+            item["rollback"].remove("{sha}")
+            with self.assertRaisesRegex(ValueError, "rollback"):
+                deploy(root, [item])
+            self.assertEqual(events(path), [])
 
     def test_old_config_without_observe_fails_before_any_promote(self):
         with tempfile.TemporaryDirectory() as raw:
