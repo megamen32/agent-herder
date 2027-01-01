@@ -182,7 +182,8 @@ pub(crate) fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
+    let workflow_store = WorkflowStore::open(&policy.db)?;
+    let workflow_jobs = workflow_store.jobs();
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -249,26 +250,31 @@ pub(crate) fn build_owner(
         })
         .transpose()?;
     // Keep real resource waits disconnected until GPTAdmin #210 is verified.
-    let workflows = open_workflow_host(
-        (&policy.db, workflow_jobs.clone(), opened.legacy_workflow_owner),
+    let workflows = workflow_store.bind(
         identity.clone(),
-        (create.clone(), deliver.clone()),
-        Arc::new(ScopedCreateResolver::new(
-            identity.clone(),
-            grants.clone(),
-            authority.clone(),
-            Some(policy.clone()),
-            Some(reconciler.clone()),
-        )),
-        Arc::new(CodexWorkflowReader {
-            messages: workflow_messages,
-            control: Some(control.clone()),
-        }),
-        &instance.instance_id,
+        &instance,
         &workspace,
+        WorkflowPorts {
+            create: create.clone(),
+            create_resolver: Arc::new(ScopedCreateResolver::new(
+                identity.clone(),
+                grants.clone(),
+                authority.clone(),
+                Some(policy.clone()),
+                Some(reconciler.clone()),
+            )),
+            deliver: deliver.clone(),
+            reader: Arc::new(CodexWorkflowReader {
+                messages: workflow_messages,
+                control: Some(control.clone()),
+            }),
+        },
+        LegacyJobs {
+            resume_untagged: opened.legacy_workflow_owner,
+            include_owner_registry: true,
+        },
         native_exec,
-    )?;
-    activate_workflows(&workflows);
+    );
     if let Some(home) = &metadata_inventory_home {
         super::metadata_registration::start(
             home.clone(),
@@ -300,11 +306,10 @@ pub(crate) fn build_owner(
         waits: waits.clone(),
         process: process.clone(),
         autopilot: autopilot.clone(),
-        workflows: workflows.clone(),
     });
     let app = super::super::owner_coordination::mount(app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session());
-    // After the mount, so that `herder()` in a workflow reaches mail and goals too.
-    let _ = workflows.attach_reads(app.clone());
+    let (app, activate) = workflows.mount(app);
+    activate();
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_question_adapter(Some(herder::application::scoped_stop::mcp_task_server::QuestionAdapter::Codex))
         .with_request_limit(opened.owner.request_limit)

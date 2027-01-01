@@ -26,7 +26,7 @@ jobs:
   native-recovery-browser:
     # The required check of main. One machine on purpose: when GitHub's queue is long, every extra job waits for a
     # machine again. The three lanes run at once (tests/native/browser_fixture_lanes.sh).
-    if: (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci'))) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci'))) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')
     name: Browser fixture and ChatGPT recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -146,10 +146,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: Remember which files passed
-        if: github.event_name == 'pull_request' && steps.needed.outputs.run == 'true' && steps.needed.outputs.permission_ui == 'true'
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/integration') && steps.needed.outputs.run == 'true' && steps.needed.outputs.permission_ui == 'true'
         run: echo "TESTED_TREE=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_ENV" "$RUNNER_TEMP/tested-tree"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'pull_request' && steps.needed.outputs.run == 'true' && steps.needed.outputs.permission_ui == 'true'
+        if: (github.event_name == 'pull_request' || github.ref == 'refs/heads/integration') && steps.needed.outputs.run == 'true' && steps.needed.outputs.permission_ui == 'true'
         with:
           name: tested-browser-${{ env.TESTED_TREE }}
           path: ${{ runner.temp }}/tested-tree

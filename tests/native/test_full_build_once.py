@@ -25,8 +25,8 @@ def test_a_manual_run_on_main_starts_no_job():
     assert jobs_without_guard(WORKFLOW.read_text()) == []
 
 
-def ancestors_only_for_pull_requests(text: str, name: str) -> list:
-    """Pure: jobs that `name` waits for, directly or not, which never start outside a pull request."""
+def ancestors_a_push_can_skip(text: str, name: str) -> list:
+    """Pure: jobs that `name` waits for, directly or not, which a push to main does not start."""
     jobs = re.split(r"^  (?=[\w-]+:\n)", text.split("\njobs:\n", 1)[1], flags=re.M)[1:]
     bodies = {job.split(":", 1)[0]: job for job in jobs}
 
@@ -40,11 +40,30 @@ def ancestors_only_for_pull_requests(text: str, name: str) -> list:
         if job not in seen:
             seen.append(job)
             pending += needs(job)
-    only = r"^    if: (?:\$\{\{ )?github\.event_name == 'pull_request'( &&|$)"
+    only = (r"^    if: (?:\$\{\{ )?(?:!inputs\.recovery-head && )?\(?"
+            r"(?:github\.event_name == 'pull_request'( &&|$)|inputs\.integration( &&|$))")
     return sorted(job for job in seen if re.search(only, bodies[job], re.M))
 
 
-def test_the_job_that_packs_the_release_waits_for_nothing_that_a_push_skips():
+def test_the_job_that_packs_the_release_starts_when_an_earlier_job_was_skipped():
     # GitHub skips a job without a status function when any job before it was skipped:
     # main then has no release-binaries and no server can install it.
-    assert ancestors_only_for_pull_requests(WORKFLOW.read_text(), "rust-core") == []
+    text = WORKFLOW.read_text()
+    condition = re.search(r"^  rust-core:\n    if: (.+)$", text, re.M)[1]
+    assert ancestors_a_push_can_skip(text, "rust-core") == [] or (
+        "!cancelled()" in condition and "needs.rust-core-build.result == 'success'" in condition)
+
+
+def test_full_http_lane_executes_the_whole_crate():
+    text = WORKFLOW.read_text()
+    job = text.split("\n  rust-core-tests:\n", 1)[1].split("\n  rust-fast:\n", 1)[0]
+    commands = [line.strip() for line in job.splitlines()
+                if "cargo test" in line and "crates/herder-http/Cargo.toml" in line]
+    # The explicit ignored test needs its built bootstrap and remains separate;
+    # all ordinary integration, library and binary tests share one invocation.
+    ordinary = [line for line in commands if "--ignored" not in line]
+    assert ordinary == [
+        "run: umask 077; cargo test --locked --manifest-path crates/herder-http/Cargo.toml"
+    ]
+    assert len(commands) == 2
+    assert "timeout-minutes: 30" in job

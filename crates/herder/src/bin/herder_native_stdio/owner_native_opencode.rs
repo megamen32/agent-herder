@@ -10,7 +10,7 @@ mod inbox;
 mod inventory;
 
 use super::{
-    owner_launch::open_workflow_host, owner_opencode::BoundOwner, owner_policy::OwnerPolicy,
+    owner_opencode::BoundOwner, owner_policy::OwnerPolicy,
     scoped_profile::OpenedOwner,
 };
 use herder::{
@@ -62,8 +62,9 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::{
-        take_unseen_completion, workflow_read_error, AskObservation, WorkflowApplication,
-        WorkflowCompletion, WorkflowCompletionReader,
+        runtime_mount::{LegacyJobs, WorkflowPorts, WorkflowStore},
+        take_unseen_completion, workflow_read_error, AskObservation, WorkflowCompletion,
+        WorkflowCompletionReader,
     },
 };
 #[cfg(test)]
@@ -291,7 +292,8 @@ pub(super) async fn prepare(
     ).with_local_projects(herder::adapters::openchamber_project::local(opened.owner.ahap_base_url.as_deref())));
     let profile = opened.owner.opencode_recovery;
     let handoff = profile.as_ref().and_then(|p| p.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
+    let workflow_store = WorkflowStore::open(&policy.db)?;
+    let workflow_jobs = workflow_store.jobs();
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -318,22 +320,28 @@ pub(super) async fn prepare(
         )) as Arc<dyn AutomationTick>
     });
     let messages = Arc::new(Mutex::new((*reader).clone()));
-    let workflows = open_workflow_host(
-        (&policy.db, workflow_jobs.clone(), false),
+    let workflows = workflow_store.bind(
         identity.clone(),
-        (create.clone(), deliver.clone()),
-        Arc::new(ScopedCreateResolver::new(
-            identity.clone(),
-            grants.clone(),
-            authority.clone(),
-            Some(policy.clone()),
-            Some(reconciler.clone()),
-        )),
-        reader.clone(),
-        &instance.instance_id,
+        &instance,
         &opened.owner.cwd,
+        WorkflowPorts {
+            create: create.clone(),
+            create_resolver: Arc::new(ScopedCreateResolver::new(
+                identity.clone(),
+                grants.clone(),
+                authority.clone(),
+                Some(policy.clone()),
+                Some(reconciler.clone()),
+            )),
+            deliver: deliver.clone(),
+            reader: reader.clone(),
+        },
+        LegacyJobs {
+            resume_untagged: false,
+            include_owner_registry: false,
+        },
         native_exec,
-    )?;
+    );
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
             super::owner_policy::models::Source::OpenCode(control.control.connection().clone()),
@@ -349,15 +357,9 @@ pub(super) async fn prepare(
         deliver,
         interrupt: control.clone(),
         waits: waits.clone(),
-        workflows: workflows.clone(),
     });
     let app = super::owner_coordination::mount(app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session());
-    // After the mount, so that `herder()` in a workflow reaches mail and goals too.
-    let reads = app.clone();
-    let activate = move || {
-        let _ = workflows.attach_reads(reads);
-        super::owner_launch::activate_workflows(&workflows);
-    };
+    let (app, activate) = workflows.mount(app);
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_forms(OpenCodeSessionReader::new(control.control.connection().clone()))
         .with_request_limit(opened.owner.request_limit)
