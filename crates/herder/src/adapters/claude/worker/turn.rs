@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapters::claude::own_limit;
+use crate::application::account_names;
 use std::os::unix::process::ExitStatusExt;
 pub(super) mod owned;
 use std::{
@@ -71,8 +72,25 @@ fn publish(line: &str) -> io::Result<()> {
         let mut value = value;
         fs::create_dir_all(path.parent().unwrap())?;
         atomic(&path, &value)?;
+        let settings = signed_in().and_then(|file| fs::read(file).ok()).unwrap_or_default();
+        if let Some(mail) = owner(&serde_json::from_slice(&settings).unwrap_or_default()) {
+            account_names::remember("claude", [("claude:claude".to_owned(), mail)].into());
+        }
     }
     Ok(())
+}
+/// Where Claude Code of this turn keeps whose login it uses.
+fn signed_in() -> Option<PathBuf> {
+    let home = env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).or_else(|| env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".claude.json"))
+}
+fn owner(settings: &Value) -> Option<String> {
+    account_names::email(settings["oauthAccount"]["emailAddress"].as_str()?)
+}
+#[test]
+fn the_login_of_a_turn_names_its_owner() {
+    assert_eq!(owner(&json!({"oauthAccount":{"emailAddress":"me@mail.example"}})).as_deref(), Some("me@mail.example"));
+    assert_eq!(owner(&json!({"oauthAccount":{}})), None);
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -85,7 +103,7 @@ pub(in crate::adapters) enum Outcome {
     /// The provider refused the account (401/403): retrying the same key repeats it.
     Auth(String),
     Stopped,
-    /// Killed from outside before a result: the runner decides whether to resume the turn.
+    /// Killed from outside before a result: the runner resumes the turn once.
     Cut,
 }
 
@@ -199,15 +217,36 @@ fn skip_project_settings(cwd: &Path, home: Option<&Path>, config: Option<&Path>)
     home == Some(cwd) && config != Some(cwd.join(".claude").as_path())
 }
 
-/// Claude Code resumes only a conversation it has written down: without a frame
-/// of this session or the transcript file there is nothing to continue.
+/// Claude Code resumes only a conversation it has written down. Existing
+/// transcripts also cover sessions created before the marker was introduced.
 fn resumable(seen: bool, transcript: bool) -> bool {
-    seen && transcript
+    // Existing transcripts predate the marker; they are still valid conversations.
+    seen || transcript
+}
+
+#[test]
+fn without_a_written_conversation_a_turn_starts_over() {
+    for (seen, transcript, resume) in [
+        (false, false, false), // cut before any output: the CLI never began
+        (false, true, true),   // existing transcript is enough after an upgrade
+        (true, false, true),   // the marker proves the CLI knows the conversation
+        (true, true, true),    // a conversation to continue
+    ] {
+        assert_eq!(resumable(seen, transcript), resume);
+    }
 }
 
 /// Where Claude Code keeps a conversation: <config>/projects/<cwd, / and . as ->/<id>.jsonl.
 fn transcript_path(config: &Path, cwd: &str, id: &str) -> PathBuf {
     config.join("projects").join(cwd.replace(['/', '.'], "-")).join(format!("{id}.jsonl"))
+}
+
+#[test]
+fn the_transcript_lives_under_the_slashed_cwd() {
+    assert_eq!(
+        transcript_path(Path::new("/cfg"), "/home/w/.proj", "s1"),
+        Path::new("/cfg/projects/-home-w--proj/s1.jsonl")
+    );
 }
 
 fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
@@ -239,9 +278,9 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
     }
 }
 
-/// The words the CLI gets: the message, or a nudge when the turn was cut.
-fn prompt(row: &Value) -> &str {
-    if row["resumed"] == true {
+/// The words the CLI gets: the message, or a nudge when a real conversation continues.
+fn prompt(row: &Value, fresh: bool) -> &str {
+    if row["resumed"] == true && !fresh {
         "Your turn was cut off by a Herder restart. Continue where you left off."
     } else {
         row["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
@@ -255,38 +294,33 @@ pub(in crate::adapters) fn record_process(dir: &Path, row: &mut Value, child: &m
         atomic(&dir.join("session"),row)
     });
     if observed.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        crate::process::durable_turn::finish(child)?;
     }
     observed
 }
 
-/// Wait for the end or a stop, then take the CLI's whole process group down.
+/// Wait for the end or a stop, then clean up before publishing the turn result.
 pub(in crate::adapters) fn supervise(
     child: &mut std::process::Child,
     stop: &Path,
     mut poll: impl FnMut(bool),
 ) -> io::Result<std::process::ExitStatus> {
     let observed = loop {
-        if stop.exists() {
-            break Ok(());
-        }
         let exited = match crate::process::child_exited_without_reap(child.id()) {
             Ok(exited) => exited,
             Err(error) => break Err(error),
         };
-        // Before reaping: even an exited child's PID still belongs to this turn.
-        poll(exited);
-        if exited {
+        let finished = exited || stop.exists();
+        // Inspect one last time, before reaping while the PID still belongs to this turn.
+        poll(finished);
+        if finished {
             break Ok(());
         }
         thread::sleep(Duration::from_millis(50));
     };
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let status = child.wait();
-    observed.and(status)
+    let status = crate::process::durable_turn::finish(child)?;
+    observed?;
+    Ok(status)
 }
 
 pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
@@ -294,6 +328,8 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let id = info["id"].as_str().unwrap();
     let cwd = PathBuf::from(info["cwd"].as_str().unwrap());
     let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    // No frame of this session was ever read, or the transcript is gone:
+    // Claude Code has no conversation to resume, so the turn starts it over.
     let fresh = !resumable(
         dir.join("seen").exists(),
         env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
@@ -371,18 +407,21 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let id = id.to_owned();
+    let session = id.to_owned();
     record_process(dir, row, &mut child)?;
     let stdout = child.stdout.take().unwrap();
-    let session = id;
     let usage = dir.join("usage.jsonl");
-    let prompt = if row["resumed"] == true && !fresh {
-        prompt(row)
-    } else {
-        row["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
-    }.to_owned();
+    let prompt = prompt(row, fresh).to_owned();
     if let Some(owner) = owner {
-        return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
+        let outcome = owned::drive(&mut child, stdout, owner, prompt, &session, &usage, &stop);
+        // Only a CLI that exited on its own can supply a successful result.
+        let by_itself = crate::process::child_exited_without_reap(child.id()).unwrap_or(false);
+        let status = crate::process::durable_turn::finish(&mut child)?;
+        return outcome.map(|result| match result {
+            Outcome::Unknown | Outcome::Answer(_) if by_itself => ended(result, status),
+            Outcome::Answer(_) => Outcome::Unknown,
+            result => result,
+        });
     }
     let reader = thread::spawn(move || {
         let mut outcome = Outcome::Unknown;
@@ -560,7 +599,12 @@ pub(in crate::adapters::claude) fn verify_native_actor_fixture(channel:super::su
     let mut child=Command::new("python3").args(["-u","-c",&script]).process_group(0)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let stdout=child.stdout.take().unwrap();
-    assert_eq!(owned::drive(child,stdout,channel,"fixture prompt".into(),"fixture-session",
-        &dir.path().join("usage"),&dir.path().join("stop")).unwrap(),
-        Outcome::Answer("fixture answer".into()));
+    let result = owned::drive(&mut child,stdout,channel,"fixture prompt".into(),"fixture-session",
+        &dir.path().join("usage"),&dir.path().join("stop"));
+    // The test process is shared; do not make it the subreaper for this fixture.
+    let by_itself = crate::process::child_exited_without_reap(child.id()).unwrap();
+    let _ = child.kill();
+    let status = child.wait().unwrap();
+    assert!(by_itself);
+    assert_eq!(ended(result.unwrap(), status), Outcome::Answer("fixture answer".into()));
 }

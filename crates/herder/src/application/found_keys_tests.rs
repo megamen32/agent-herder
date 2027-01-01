@@ -98,3 +98,11 @@ fn fills_known_marks_and_names_the_first_unknown() {
     assert_eq!(text, "a KEY b <secret:found-jwt-00000000bb>");
     assert_eq!(unknown.as_deref(), Some("found-jwt-00000000bb"));
 }
+
+#[test]
+fn text_byte_mapping_preserves_native_framing() {
+    assert_eq!(
+        super::map_text_bytes(b"before\n\xffkey\r\n", &mut |text| text.replace("key", "mark")),
+        b"before\n\xffmark\r\n",
+    );
+}

@@ -35,7 +35,7 @@ pub fn serve() -> io::Result<()> {
         home: "FAST_AGENT_HOME",
         default_model: "responses.gpt-6.3-astra?reasoning=low",
         punctuation: b"._-:?=&/+",
-        recovery_limit: RECOVERY_LIMIT,
+        interruption_failure: Some("FastAgent was interrupted and could not restart the worker"),
         execute,
     };
     serve_driver(&driver, "", None)
@@ -217,7 +217,7 @@ fn usage(trace: &Value, session: &Value, spec: &str) -> Option<Value> {
 }
 
 fn load(path: &Path) -> io::Result<Value> {
-    Ok(serde_json::from_reader(File::open(path)?)?)
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
 fn execute(

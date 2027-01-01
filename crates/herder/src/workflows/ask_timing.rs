@@ -105,6 +105,25 @@ pub(crate) fn delivery_receipt_deadline(call: &PendingCall, dispatch: &Value) ->
     )
 }
 
+/// How long one look at a receipt may take. On a busy server the first look comes after the deadline
+/// (30.12: minutes late); it is still made, else a worker that has its letter is called lost.
+pub(crate) fn receipt_look_ms(deadline: u64, now_ms: u64) -> u64 {
+    deadline.saturating_sub(now_ms).max(20_000)
+}
+
+/// Past the deadline a look that was answered decides; one that got no answer is repeated for five minutes.
+pub(crate) fn receipt_given_up(deadline: u64, answered: bool, now_ms: u64) -> bool {
+    now_ms >= deadline.saturating_add(if answered { 0 } else { 5 * 60_000 })
+}
+
+#[test]
+fn a_receipt_is_given_up_after_an_answered_look_or_five_minutes() {
+    assert_eq!((receipt_look_ms(90_000, 30_000), receipt_look_ms(90_000, 80_000), receipt_look_ms(1, 80_000)), (60_000, 20_000, 20_000));
+    for (now, answered, expected) in [(999, true, false), (1000, true, true), (1000, false, false), (301_000, false, true)] {
+        assert_eq!(receipt_given_up(1000, answered, now), expected, "{now} {answered}");
+    }
+}
+
 pub(crate) fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
     if let Some(error) = wall_timeout(call, dispatch) {
         return Some(error);
@@ -210,6 +229,7 @@ pub fn codex_ask_observation(
         _ => Ok(None),
     };
     AskObservation {
+        opencode_answer_model: None,
         native_question: None,
         activity: Some(digest(turn.to_string().as_bytes())),
         terminal_turn: matches!(

@@ -5,7 +5,7 @@ import test from "node:test";
 
 const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
 const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once,trouble}`)();
+const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once,about,trouble}`)();
 
 const now = Date.parse("2026-12-28T18:00:00Z");
 const at = "2026-12-28T17:30:00Z";
@@ -53,9 +53,10 @@ test("items that agents lead without a hand-out are named apart, and a stuck one
   const tasks = [task("mine", { state: "active", assignee: "dot" }), task("offered", { assignee: "dot" }),
     task("put-off", { assignee: "dot", standing: "later" }), task("broken", { state: "blocked", assignee: "dot" })];
   const seen = page.view(tasks, [], [], [], now, "");
-  assert.deepEqual(seen.rest.map(r => [r.id, r.why]), [["mine", "делает dot"], ["offered", "предложено dot"], ["put-off", "отложил dot"]]);
+  assert.deepEqual(seen.rest.map(r => [r.id, r.why]), [["offered", "предложено dot"], ["put-off", "отложил dot"]]);
+  assert.deepEqual(seen.work.map(r => r.id), ["mine"]);
   assert.deepEqual(seen.stuck.map(r => r.id), ["broken"]);
-  assert.equal(page.headline(seen), "0 дел в работе, 1 застряло");
+  assert.equal(page.headline(seen), "1 дело в работе, 1 застряло");
 });
 
 test("only what was finished today is listed, the newest first", () => {
@@ -112,13 +113,13 @@ test("the plan: goal on top, directions under it, items and subitems at any dept
   const [goal, ...more] = tree.plan(tasks, "t");
   assert.equal(more.length, 0);
   assert.deepEqual(strip(goal), ["goal", "движется", [
-    ["board", "ждёт вас"], ["planner", "решается следующий шаг"], ["core", "движется", [["view", "в работе", [["view-test", "в очереди"]]]]],
+    ["core", "движется", [["view", "в работе", [["view-test", "в очереди"]]]]], ["board", "ждёт вас"], ["planner", "решается следующий шаг"],
     ["remind", "отложено до 05.01.2027"]]]);
   assert.equal(goal.title, "Пастух ведёт планы сам");
   assert.equal(goal.measure, "планов без напоминаний: было 0, сейчас 2, цель 10");
   assert.equal(goal.counts, "в работе 2, в очереди 3, готово 7");
   assert.equal(goal.note, "Решено: начать с доски");
-  assert.equal(goal.kids[2].kids[0].title, "view");
+  assert.equal(goal.kids[0].kids[0].title, "view");
   assert.ok(!JSON.stringify(goal).includes("%"), "never a percentage");
   // Items stay in their sections and only name the direction they serve.
   const seen = page.view(tasks, [], [], [], now, "t");
@@ -160,7 +161,30 @@ test("Russian titles replace the worker text on the board, old items keep their 
   assert.deepEqual(done.map(r => [r.title, r.what]), [["Починить доску", ""], [undefined, "Old goal"]]);
 });
 
-const drawn = new Function(`${pure};return{plan,numberOf,gauge,kindOf,dotsOf,legendOf,brief}`)();
+test("session-held active items are counted in work regardless of assignee", () => {
+  const item = task("session-held", { state: "active", assignee: "codex", size: "M", session_id: "sess-1" });
+  const seen = page.view([item], [], [], [], now, "");
+  assert.equal(seen.work.length, 1);
+  assert.equal(seen.work[0].who, "codex · sess-1");
+  assert.equal(page.headline(seen), "1 дело в работе");
+});
+
+const drawn = new Function(`${pure};return{plan,numberOf,gauge,kindOf,dotsOf,brief,rankOf,filterPlan,filterRows,legendCounts,readHidden}`)();
+
+test("work ranks ahead of queue, including branches that contain work", () => {
+  assert.ok(drawn.rankOf("в работе") < drawn.rankOf("в очереди"));
+  const roots = tree.plan([node("queue-branch", { level: "direction", title: "Queue" }),
+    node("work-branch", { level: "direction", title: "Work" }),
+    task("q", { parent: "queue-branch", size: "S" }),
+    task("w", { parent: "work-branch", state: "active", assignee: "codex" })], "t");
+  assert.deepEqual(roots.map(r => r.id), ["work-branch", "queue-branch"]);
+  assert.deepEqual(drawn.dotsOf(roots[0]).rest, ["active"]);
+});
+test("beside a question stands no English text written for the workers", () => {
+  assert.equal(page.about({ topic: "t", id: "pr-54", what: "PR #54 no longer merges", age: "6 ч" }), "t · pr-54 · ждёт 6 ч");
+  assert.equal(page.about({ topic: "t", id: "voice", what: "Проверить голос", age: "1 ч" }), "t · Проверить голос · ждёт 1 ч");
+  assert.equal(page.about({ topic: "t", id: "voice", title: "Голос", what: "", age: "1 ч" }), "t · ждёт 1 ч");
+});
 
 test("a measure becomes a place on the way to its target, or no bar at all", () => {
   const at = (start, now, target) => drawn.gauge({ start, now, target })?.at;
@@ -188,7 +212,8 @@ test("every item under a branch is one dot, finished ones first, and the legend 
     task("q", { parent: "a" }), task("l", { parent: "a", standing: "later" }), node("b", { level: "direction", parent: "goal", children: { done: 1 } })];
   const [goal] = drawn.plan(tasks, "t");
   assert.deepEqual(drawn.dotsOf(goal.kids.find(k => k.id === "a")), { did: 2, rest: ["stuck", "active", "open", "later"] });
-  assert.deepEqual(drawn.legendOf(goal).map(x => [x.word, x.count]), [["застряло", 1], ["в работе", 1], ["в очереди", 1], ["отложено", 1], ["готово", 3]]);
+  assert.deepEqual(drawn.legendCounts(tasks, "t", page.view(tasks, [], [], [], now, "t"), [goal]),
+    { ask: 0, stuck: 1, active: 1, open: 1, later: 1, done: 3 });
   assert.deepEqual(["ждёт вас", "решается следующий шаг", "отложено до 05.01.2027", "в очереди"].map(drawn.kindOf), ["ask", "think", "later", "open"]);
 });
 
@@ -221,4 +246,132 @@ test("one missed read stays quiet, old data is named in plain words", () => {
   assert.equal(page.trouble("Owner read exceeded its response deadline", now - 60000, now), "");
   assert.match(page.trouble("Owner reads are cooling down", now - 7 * 60000, now), /^Пастух не отвечает уже 7 минут\./);
   assert.match(page.trouble("отказ", 0, now), /^Пастух пока не отвечает\./);
+});
+
+const { pass } = new Function(`${pure};return{pass}`)();
+
+test("the plan is shown as soon as the list is read, before the slow runs", async () => {
+  const seen = [];
+  let finishRuns;
+  const slow = new Promise(done => { finishRuns = done; });
+  const going = pass(async () => seen.push("list"), async () => { await slow; seen.push("runs"); }, () => seen.push("show"));
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(seen, ["list", "show"]);
+  finishRuns();
+  await going;
+  assert.deepEqual(seen, ["list", "show", "runs", "show"]);
+});
+
+test("blocked handoff tells the owner who handles it, not machine names or raw notes", () => {
+  const blocked = (id, kind, more) => task(id, { state: "blocked", blockedHandler: { kind, name: "internal-session-id" },
+    title: "Проверить поиск", note: "session_not_found", ...more });
+  const seen = page.view([
+    blocked("f", "follower"), blocked("p", "planner", { level: "direction" }),
+    blocked("c", "coordinator", { needsOwner: true, question: { text: "Не хватает вариантов?" } }),
+    blocked("o", "owner", { needsOwner: true, question: { text: "Продолжать перенос?", options: ["Продолжить", "Отложить"] } }),
+  ], [], [], [], now, "t");
+  assert.deepEqual(seen.asks.map(r => [r.question, r.options]), [["Продолжать перенос?", ["Продолжить", "Отложить"]]]);
+  assert.deepEqual(seen.stuck.map(r => [r.why, r.note, r.plain]), [
+    ["Разбирает агент, который следит за делом. С вас ничего не нужно.", "", true],
+    ["Разбирает планировщик направления. С вас ничего не нужно.", "", true],
+    ["Разбирает координатор проекта. С вас ничего не нужно.", "", true],
+  ]);
+});
+
+test("legend switches hide only their states, keeping ancestors of visible work", () => {
+  const fixtures = [
+    node("goal", { level: "goal" }), node("mixed", { parent: "goal", level: "direction", need: "moving" }),
+    node("queue-only", { parent: "goal", level: "direction", need: "moving" }),
+    task("work", { parent: "mixed", state: "active", assignee: "codex" }),
+    task("done", { parent: "mixed", state: "done" }), task("wait", { parent: "mixed", needsOwner: true }),
+    task("queue", { parent: "queue-only", size: "S" }),
+  ];
+  const roots = tree.plan(fixtures, "t");
+  const rows = page.view(fixtures, [], [], [], now, "t");
+  const hidden = drawn.readHidden('["open","done","invalid"]');
+  assert.deepEqual([...hidden], ["open", "done"]);
+  assert.deepEqual([...drawn.readHidden("invalid")], []);
+  assert.deepEqual([...drawn.readHidden('"open"')], []);
+  const [shown] = drawn.filterPlan(roots, hidden);
+  assert.deepEqual(shown.kids.map(k => [k.id, k.kids.map(k => k.id)]), [["mixed", ["work", "wait"]]]);
+  const filtered = drawn.filterRows(rows, hidden);
+  assert.deepEqual(filtered.work.map(r => r.id), ["work"]);
+  assert.deepEqual(filtered.queue, []);
+  assert.equal(drawn.legendCounts(fixtures, "t", rows, roots).done, 1);
+  assert.equal(drawn.legendCounts(fixtures, "t", rows, roots).active, rows.work.length);
+  assert.deepEqual(drawn.filterPlan(roots, new Set(["open", "done", "active", "ask"])), []);
+});
+
+test("a session is not an interrupted hand-out, and an item without a holder is not work", () => {
+  const fixtures = [task("external", { state: "active", assignee: "dot", session_id: "s" }),
+    task("unclaimed", { state: "active", size: "M" }),
+    node("planner", { state: "active", assignee: "codex", level: "direction", need: "decide" })];
+  const seen = page.view(fixtures, [], [], [], now, "t");
+  assert.deepEqual(seen.work.map(r => [r.id, r.who, r.warn]), [["external", "dot · s", false], ["planner", "codex", false]]);
+  assert.deepEqual(seen.rest.map(r => [r.id, r.kind, r.why]), [["unclaimed", "open", "исполнителя нет"]]);
+});
+
+test("a row title stops before English instructions and keeps the full text in details", () => {
+  const text = "Проверить и собрать всё вместе. Verify Xray-only routing.\nMore instructions.";
+  const [row] = page.view([task("mixed", { size: "S", text })], [], [], [], now, "t").queue;
+  assert.equal(row.what, "Проверить и собрать всё вместе.");
+  assert.equal(row.detail, text);
+  const value = "значение " + "я".repeat(60) + " хвост".repeat(9);
+  assert.equal(drawn.gauge({ now: value }).now, value);
+});
+
+// Execute the actual card renderers with a tiny DOM surface. The RPC/choice
+// boundary is inert: these tests exercise visible text, not owner actions.
+function renderedCards() {
+  const document = { createElement: tag => ({
+    tag, textContent: "", children: [],
+    append(...children) { this.children.push(...children); },
+  }) };
+  const make = html.match(/^const el = .*;$/m)[0];
+  const line = html.slice(html.indexOf("\nconst line = (r, right) =>"), html.indexOf("\nconst link = url =>"));
+  const decide = html.slice(html.indexOf("\nconst decide = r =>"), html.indexOf("\nconst told = r =>"));
+  return new Function("document", "about", `${make};const forms=new Map(), choices=()=>{};${line}${decide};return{line,decide}`)(document, page.about);
+}
+const visible = node => [node.textContent, ...node.children.flatMap(visible)].filter(Boolean);
+
+test("rendered titled ordinary and blocked cards show the task ID by the project", () => {
+  const render = renderedCards();
+  const titled = task("ordinary-id", { title: "Обычное дело", text: "private worker text", size: "S" });
+  const blocked = task("blocked-id", { title: "Застряло дело", text: "private worker text", state: "blocked",
+    note: "internal error", blockedHandler: { kind: "coordinator", name: "internal-session-id" } });
+  const seen = page.view([titled, blocked], [], [], [], now, "t");
+  assert.deepEqual(visible(render.line(seen.queue[0], "t").children[0]), ["Обычное дело", "t · ordinary-id"]);
+  assert.deepEqual(visible(render.line(seen.stuck[0], "t · 30 мин")), ["Застряло дело", "t · 30 мин · blocked-id"]);
+});
+
+test("rendered titled owner question retains its ID without showing worker text", () => {
+  const render = renderedCards();
+  const question = { text: "Продолжать?", options: ["Да", "Нет"] };
+  const titled = task("decision-id", { title: "Выбор владельца", text: "private worker text", state: "blocked",
+    note: "internal error", needsOwner: true, blockedHandler: { kind: "owner", name: "internal-session-id" }, question });
+  const row = page.view([titled], [], [], [], now, "t").asks[0];
+  assert.deepEqual(visible(render.decide(row)), ["Выбор владельца", "t · decision-id · ждёт " + row.age, "Продолжать?"]);
+});
+
+test("rendered untitled task leads with its title and keeps instructions in details", () => {
+  const render = renderedCards();
+  const [ordinary] = page.view([task("legacy-id", { size: "S", text: "Короткий заголовок\nOld worker text" })], [], [], [], now, "t").queue;
+  const card = render.line(ordinary, "t");
+  assert.deepEqual(visible(card.children[0]), ["Короткий заголовок", "t"]);
+  assert.equal(card.children[1].tag, "details");
+  assert.deepEqual(visible(card.children[1]), ["Подробнее", "Короткий заголовок\nOld worker text"]);
+  const question = { id: "legacy-question", topic: "t", what: "Old worker text", age: "1 ч", question: "Продолжать?", options: ["Да", "Нет"] };
+  assert.deepEqual(visible(render.decide(question)), ["Продолжать?", "t · legacy-question · ждёт 1 ч"]);
+});
+
+test("paired wait snapshots render only after both sources update", async () => {
+  const seen = [];
+  let finishRuns;
+  const slow = new Promise(done => { finishRuns = done; });
+  const going = pass(async () => seen.push("list"), async () => { await slow; seen.push("runs"); }, () => seen.push("show"), true);
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(seen, ["list"]);
+  finishRuns();
+  await going;
+  assert.deepEqual(seen, ["list", "runs", "show"]);
 });

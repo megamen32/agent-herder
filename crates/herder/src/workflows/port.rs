@@ -1,12 +1,15 @@
 use super::*;
+use super::run_query::RunListOptions;
+use crate::application::automation_jobs::may_be_archived;
 
 impl WorkflowApplication {
-    pub(crate) fn list_runs(
+    pub(super) fn list_runs(
         &self,
         identity: &ConnectionIdentity,
         workflow: Option<&str>,
         state: Option<&str>,
         limit: Option<u64>,
+        options: RunListOptions,
     ) -> Result<Vec<Value>, &'static str> {
         let wanted = |job: &JobRecord| {
             job.kind == "workflow"
@@ -35,9 +38,15 @@ impl WorkflowApplication {
         };
         let runs = self
             .jobs
-            .newest(Newest::Updated, limit.unwrap_or(100).min(500) as usize, wanted)
+            .newest_in_time(
+                if options.newest_by_creation { Newest::Created } else { Newest::Updated },
+                limit.unwrap_or(100).min(500) as usize,
+                |created, updated| options.includes(created, updated),
+                may_be_archived(state),
+                wanted,
+            )
             .map_err(|_| "workflow_store_unavailable")?;
-        Ok(runs.iter().map(run_view).collect())
+        Ok(runs.iter().map(|job| options.project(job)).collect())
     }
 }
 
@@ -278,8 +287,12 @@ impl ApplicationPort for WorkflowApplication {
                     .map(|revisions| CallToolResult::structured(json!({"revisions":revisions})))
                     .or(Some(Self::error("workflow_store_unavailable"))),
                 catalog::Request::Workflow(catalog::Workflow::Runs {
-                    name, state, limit, ..
-                }) => match self.list_runs(identity, name.as_deref(), state.as_deref(), limit) {
+                    name, state, limit, updated_since_ms, updated_until_ms, created_since_ms,
+                    newest_by_creation, view, ..
+                }) => match self.list_runs(identity, name.as_deref(), state.as_deref(), limit, RunListOptions {
+                    updated_since_ms, updated_until_ms, created_since_ms,
+                    newest_by_creation: newest_by_creation.unwrap_or(false), view,
+                }) {
                     Ok(runs) => Some(CallToolResult::structured(json!({"runs":runs}))),
                     Err(code) => Some(Self::error(code)),
                 },

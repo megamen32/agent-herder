@@ -20,6 +20,25 @@ rollout-rust-http.py, который проверяет право на выкл
 Без --apply promote, rollback и stop печатают план и ничего не меняют в
 live-сервисе.
 
+После зелёного `main` workflow `Install green main on dev targets` вызывает
+`deploy/fleet/auto-dev-rollout.py` на self-hosted dev runner. Его приватный
+`targets.json` содержит по одной записи на цель:
+
+```json
+{"targets":[{"name":"server-100",
+  "promote":["python3","deploy/fleet/dev-release.py","--catalog","/path/to/catalog","promote","--sha","{sha}","--apply"],
+  "verify":["/path/to/read-live-revision","{sha}"],
+  "rollback":["python3","deploy/fleet/dev-release.py","--catalog","/path/to/catalog","rollback","--apply"]}]}
+```
+
+`{sha}` обязателен в `promote` и `verify` (rollback использует текущий receipt).
+`verify` обязан печатать последней
+строкой JSON с `{"revision":"<40-char-sha>"}`; rollout принимает цель только
+при точном совпадении с новым SHA. Для каждой цели receipt сначала записывается
+в состояние `running`, затем содержит promote/verify и, при ошибке, rollback;
+ошибка одной цели не отменяет остальные. Финальный receipt остаётся `failed`,
+даже если rollback удался, чтобы batch не исчезал из истории.
+
 Перед promote кандидат должен быть потомком установленной ревизии и входить
 в origin/main. Готовность MCP подтверждается ответом native tools/list от нового
 процесса с настроенными Host и Origin, а не только статусом systemd. Это
@@ -199,3 +218,19 @@ UI ставит команда [`herder-rollout`](rollout.md) после рес�
 ставится: остаётся прежняя. Ошибка этого шага видна строкой `attention:`, но выкат не
 отменяет. На сервере UI не собирается. `herder-rollout back` возвращает и UI. Сам `rollout-rust-http.py` UI не трогает.
 Вручную: `cd /var/www/agent-herder-ui && ln -s <прежний> .next && mv -T .next current`.
+
+### Аренда места для сборок
+
+`herder-rollout apply` берёт `build_lease.py`, установщик и политику `deploy/build-keeper/machines.json`
+из того же коммита, что и новый herder. Ошибка этого необязательного шага — предупреждение, не
+причина откатывать herder. Архивы каналов `dev` и `stable` несут те же файлы.
+На server-100 установка включает обёртки обычных команд; на server-88, server-44 и машинах,
+не указанных в политике, они отключены. Чужие файлы и ссылки в PATH не меняются.
+Если `~/.local/bin/pytest` уже занят, обёртка ставится в `~/bin/pytest`;
+для её работы `~/bin` должен быть раньше `~/.local/bin` в PATH.
+
+В «Настройках → Сборки: ограничитель ресурсов» выключение убирает ссылки, которыми управляет
+herder. Даже если ссылки не удалось обновить, новые вызовы идут сразу в настоящие программы:
+сама обёртка читает `BUILD_LEASE_ENABLED` из `~/.config/agent-herder/herder.env` на каждом вызове.
+Перезапуск не нужен. Программа работает и при остановленном herder. Страница «Ресурсы» и
+`resource_status` читают одну и ту же книгу `~/.local/state/build-lease/book.json`, не меняя её.

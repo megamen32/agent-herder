@@ -42,9 +42,13 @@ A restart does not replace a living CLI. After both the helper and the CLI are
 gone, Herder keeps the original turn and receipt, resumes the verified session
 when possible, or starts a new session in the same worktree with the original
 task and instructions to inspect existing work and delivery receipts first. The
-turn stays running during recovery and fails only after two unsuccessful
-recovery attempts. Explicit stops and provider quota refusals still take their
-normal paths. Reuse the input ID to check admission rather than delivering the
+turn stays running during recovery. The shared runner limits consecutive
+short-lived recoveries without progress, not the total number of rollouts. If
+it cannot restart the worker, hand-out releases the item without charging a
+try or imposing the usual lost-worker delay. Explicit stops, provider quota
+refusals and ordinary worker errors still take their normal paths. Reuse the input ID to check admission rather than delivering the
 task again.
+
+On Linux, a detached helper owns one turn. Before publishing a stop or a completed result, it kills and reaps that turn's local CLI descendants, including commands that started their own process group or session. This cleanup does not stop jobs submitted to an external service or cover a `SIGKILL` of the helper itself.
 
 **Undo:** remove the places, let active turns finish or stop them, then unregister `fast-agent-local`. Keep both directories for recovery. For older native histories, select `kind: fast-agent-archive` on a separate read-only profile with `FAST_AGENT_HOME` pointing at the old home.

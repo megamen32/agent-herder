@@ -159,7 +159,7 @@ fn to_coordinator(topic: &str, task: &Task, to: &str) -> String {
 fn begins(channel: &Channel, topic: &str, before: Option<&Task>, after: &Task, by: &str, now_ms: i64) -> Option<(Vec<String>, String)> {
     let words = |task: &Task| task.question.as_ref().map(|ask| (ask.text.clone(), ask.options.clone()));
     let known = before.is_some_and(|task| task.needs_owner && words(task) == words(after));
-    if !after.needs_owner || known {
+    if !after.needs_owner || known || after.goal.state == GoalState::Blocked {
         return None;
     }
     let holder = coordinator(channel, now_ms);

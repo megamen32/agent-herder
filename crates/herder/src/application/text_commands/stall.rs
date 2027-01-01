@@ -1,6 +1,6 @@
 //! A chat whose turn waits on the same last message for too long: the page's own copy of the chat may get no new turns
 //! until its tab is loaded again (and the event that tells of the answer may be lost). The tab is loaded again, first after
-//! `first_s`, then each time after twice as long as before; the chat is never forgotten for it.
+//! `first_s`, then each time after twice as long as before. When herder asks for the missing answer: `nudge`.
 
 /// The first reload comes this long after the wait began, in seconds (`AGENT_HERDER_TEXT_RUN_STALL_S`).
 pub const FIRST_S: u64 = 60;

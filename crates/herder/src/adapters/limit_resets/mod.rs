@@ -4,7 +4,7 @@
 mod claude;
 mod codex;
 pub mod logins;
-mod minimax;
+pub(crate) mod minimax;
 mod minimax_login;
 mod omniroute;
 pub(super) mod usage;
@@ -81,6 +81,12 @@ async fn send(request: RequestBuilder) -> Result<Answer, Lost> {
         Err(_) => Value::Null,
     };
     Ok(Answer { status, retry_after_ms, body })
+}
+
+/// Read the Claude account meter with its existing OAuth token. No CLI turn.
+pub(in crate::adapters) async fn claude_oauth_week(http: &Client, token: &str) -> Option<Value> {
+    let request = claude::list(http, &Endpoints::default().claude, token);
+    listed(send(request).await).ok()
 }
 
 /// Pure: a reading that did not succeed, or the body to parse.
