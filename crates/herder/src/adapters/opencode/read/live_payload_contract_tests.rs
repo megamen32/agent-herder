@@ -113,10 +113,13 @@ fn recorded_switch_uses_the_assistant_model_not_the_session_selection() {
     let audit = &payload["data"][1];
     assert_eq!(audit["type"], "model-switched");
     assert_eq!(audit["previous"]["id"], "deepseek-v4.1-flash-free");
+    let assistant = payload["data"].as_array().unwrap().iter()
+        .find(|row| row["type"] == "assistant").unwrap();
+    assert_eq!(assistant["model"]["variant"], "high");
     let wire = parse_message_list(payload, "ses_d380b43c9ffeo5WDU3xBXL5Tc5").unwrap();
     let messages: Vec<_> = wire.data.into_iter().filter_map(project_message).collect();
     assert_eq!(messages.len(), 2, "the switch is not an answer");
     assert_eq!(messages[1].phase, Some("stop"));
     let page = serde_json::to_value(messages).unwrap();
-    assert_eq!(page[1]["model"], "zai-coding-plan/glm-5.3-flash");
+    assert_eq!(page[1]["model"], "zai-coding-plan/glm-5.3-flash#high");
 }
