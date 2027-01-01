@@ -42,8 +42,12 @@ fn mail(settings: Value) -> Mail {
 
 /// The call of an agent through MCP, as `Mounted` makes it.
 fn call(store: &ChannelStore, name: &str, args: Value) -> Value {
+    call_with_jobs(store, None, name, args)
+}
+
+fn call_with_jobs(store: &ChannelStore, jobs: Option<Arc<herder::application::automation_jobs::JobRegistry>>, name: &str, args: Value) -> Value {
     let coordinator = OwnerCoordination {
-        jobs: None,
+        jobs,
         registry: Arc::new(DependencyRegistry::new()),
         store: None,
         channels: Some(store.clone()),
@@ -116,6 +120,60 @@ fn an_implicit_reply_screens_only_the_exact_visible_parent_author() {
     let missing = call(&mail.store, "mailbox_post", answer(u64::MAX));
     assert_eq!(missing["code"], "reply_to_unknown", "{missing}");
     assert_eq!(posts(&mail.store, "worker"), ["review ready"]);
+}
+
+/// One-time workflow question addresses are not ordinary joined members.
+/// Exact canonical job evidence determines the recipient; forged or stale
+/// addresses remain unknown, never inferred from the letter's text.
+#[test]
+fn a_one_time_question_requires_the_exact_recorded_worker() {
+    use herder::application::automation_jobs::{JobRegistry, JobState};
+    for banned in [true, false] {
+        let mut config = settings();
+        config["accountPlaces"]["claude/own"] = json!(["sonnet-own", "fixture-claude"]);
+        if !banned {
+            config["projects"]["films"].as_object_mut().unwrap().remove("without");
+        }
+        let mail = mail(config);
+        let jobs = Arc::new(JobRegistry::open(mail._dir.path().join("jobs.json")).unwrap());
+        let job = jobs.start("workflow", "mail-provenance-fixture", None).unwrap();
+        let question_id = json!("fixture-q");
+        let nonce = workflows_core::digest::digest(format!("{}:ask-key:{}", job.id, question_id).as_bytes());
+        let actor = format!("herder-question-{nonce}");
+        let text = format!("A worker in workflow run {} needs your decision.\nQuestion: fixture", job.id);
+        let parent = direct(&mail.store, "mailbox_post", json!({
+            "topic":"films", "me":actor, "nonce":nonce, "tag":"question",
+            "to":["coordinator"], "text":text
+        }));
+        let seq = parent["post"]["seq"].as_u64().unwrap();
+        jobs.update(&job.id, |job| {
+            job.state = JobState::Waiting;
+            job.result = Some(json!({"dispatch":{"ask-key":{
+                "coordinator_topic":"films", "question":{"id":question_id,"mail_seq":seq},
+                "harness":"claude-web", "native_session_id":"fixture-native",
+                "session_ref":"session:fixture", "child_instance":"fixture-claude", "remote":false
+            }}}));
+        }).unwrap().unwrap();
+        let reply = |to: &str, seq| json!({"topic":"films","me":"worker","cwd":"/srv/films/src",
+            "to":[to],"replyTo":seq,"text":"answer"});
+        let actual = call_with_jobs(&mail.store, Some(jobs.clone()), "mailbox_post", reply(&actor, seq));
+        if banned {
+            assert_eq!(actual["code"], "owner_consent_needed", "{actual}");
+            assert_eq!(actual["refused"][0]["reason"], "project films does not use claude-web", "{actual}");
+        } else {
+            assert_eq!(actual["post"]["to"], json!([actor]), "{actual}");
+        }
+
+        let forged = format!("herder-question-{}", "f".repeat(64));
+        let fake = direct(&mail.store, "mailbox_post", json!({
+            "topic":"films","me":forged,"nonce":"fake","tag":"question",
+            "to":["coordinator"],"text":text
+        }));
+        let fake_seq = fake["post"]["seq"].as_u64().unwrap();
+        let unknown = call_with_jobs(&mail.store, Some(jobs.clone()), "mailbox_post", reply(&forged, fake_seq));
+        assert_eq!(unknown["code"], "owner_consent_needed", "{unknown}");
+        assert!(unknown["refused"][0]["reason"].as_str().unwrap().contains("does not know"), "{unknown}");
+    }
 }
 
 #[test]
