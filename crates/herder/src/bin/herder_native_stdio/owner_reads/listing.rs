@@ -330,8 +330,11 @@ pub(in super::super) fn project_registered_listing(
             .query_row([&reference.0], |row| row.get(0))
             .optional()
             .map_err(|_| "scope_unavailable")?;
+        // Titles stay short in listings: 80 characters name a thread (2026-12-27 wish).
+        let title = native.get("name").or_else(|| native.get("title")).and_then(Value::as_str)
+            .map(|title| herder::application::scoped_stop::watchlist::excerpt(title, 80));
         let mut row = json!({"id":address.native_session_id,
-            "title":native.get("name").or_else(||native.get("title")),
+            "title":title,
             "status":native["status"].as_str().unwrap_or("unknown"), "model":native["model"],
             "lastActivity":native.get("lastActivityAt").or_else(||native.get("updated_at_ms")).or_else(||native.get("lastActivity")),
             "createdAt":created.and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())

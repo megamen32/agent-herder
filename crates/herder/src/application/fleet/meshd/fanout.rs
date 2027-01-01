@@ -2,6 +2,17 @@
 use crate::mcp::catalog::FLAT;
 use serde_json::{json, Value};
 
+/// The `discover_projects` answer when no project can be observed: one
+/// sentence of cause and the call that helps instead. Every path that cannot
+/// read projects answers with this shape, never with a bare refusal alone.
+pub const PROJECTS_HELP: &str =
+    "discover_instances shows whether the instance is connected; sessions list still answers from registered sessions.";
+
+pub fn projects_unavailable(reason: &str) -> Value {
+    json!({"projects": [], "complete": false, "scope": "authorized_registered_sessions",
+        "reason": reason, "help": PROJECTS_HELP})
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Route<'a> {
     Primary,
