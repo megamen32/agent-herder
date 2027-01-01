@@ -145,6 +145,25 @@ pub(super) fn may_resend(dispatch: Option<&Value>) -> bool {
         && !prompt_accepted(dispatch) && !delivery_uncertain(dispatch))
 }
 
+/// A retry after confirmed non-submission does not ask the worker to resume.
+pub(super) fn continuation_brief(previous: &Value) -> bool {
+    previous["refusal"]["code"] != "definitely_not_sent"
+        && (previous["retrying"] != "busy" || previous["dispatched"] == true)
+}
+
+#[test]
+fn retry_brief_preserves_the_original_prompt_only_for_non_submission() {
+    use serde_json::json;
+    for (previous, expected) in [
+        (json!({"refusal":{"code":"definitely_not_sent"},"dispatched":true}), false),
+        (json!({"retrying":"busy","dispatched":false}), false),
+        (json!({"retrying":"busy","dispatched":true}), true),
+        (json!({"retrying":"transient","dispatched":true}), true),
+    ] {
+        assert_eq!(continuation_brief(&previous), expected);
+    }
+}
+
 /// Persist only the exact terminal error. It differs from legacy terminal turn failures
 /// that may still permit a retry under a new request.
 pub(super) fn record_terminal_admission(dispatch: &mut Value, failure: &Value) -> bool {

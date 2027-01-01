@@ -146,6 +146,13 @@ fn message(row: &Value) -> Reply {
     if let Some(t) = row["time"]["created"].as_i64().and_then(chrono::DateTime::from_timestamp_millis) {
         out["timestamp"] = json!(t.to_rfc3339())
     }
+    if role == "assistant" && out["phase"] == "stop" && source["error"].is_null()
+        && row["time"]["created"].as_i64().zip(row["time"]["completed"].as_i64())
+            .is_some_and(|(created, completed)| completed >= created && completed > 0)
+    {
+        out["endTurn"] = json!(true);
+        out["completionStatus"] = json!("finished_successfully");
+    }
     serde_json::from_value::<wire::SessionMessageView>(out.clone()).map_err(|_| FAILED)?;
     Ok(out)
 }

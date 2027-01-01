@@ -116,6 +116,26 @@ pub(crate) fn receipt_given_up(deadline: u64, answered: bool, now_ms: u64) -> bo
     now_ms >= deadline.saturating_add(if answered { 0 } else { 5 * 60_000 })
 }
 
+/// Bounded post-receipt readback, without extending the ask's wall deadline.
+pub(crate) fn late_receipt_retry_at(attempt: u64, now_ms: u64, wall_deadline: Option<u64>) -> Option<u64> {
+    let pauses_ms = [5_000, 15_000, 45_000];
+    let next = now_ms.saturating_add(*pauses_ms.get(usize::try_from(attempt).ok()?)?);
+    wall_deadline.is_none_or(|wall| next < wall).then_some(next)
+}
+
+#[test]
+fn late_receipt_readback_has_growing_pauses_and_a_wall_deadline() {
+    for (attempt, wall, next) in [
+        (0, None, Some(6_000)),
+        (1, None, Some(16_000)),
+        (2, None, Some(46_000)),
+        (3, None, None),
+        (0, Some(6_000), None),
+    ] {
+        assert_eq!(late_receipt_retry_at(attempt, 1000, wall), next);
+    }
+}
+
 #[test]
 fn a_receipt_is_given_up_after_an_answered_look_or_five_minutes() {
     assert_eq!((receipt_look_ms(90_000, 30_000), receipt_look_ms(90_000, 80_000), receipt_look_ms(1, 80_000)), (60_000, 20_000, 20_000));

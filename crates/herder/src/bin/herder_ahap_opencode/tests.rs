@@ -130,3 +130,16 @@ fn identity_is_native_only() {
     assert_eq!(project("getSessionMessages", &[], 3).unwrap(), json!([]));
     assert_eq!(project("getSessionMessages", &[json!({"type":"step-start"})], 3).unwrap(), Value::Null);
 }
+
+#[test]
+fn a_stopped_opencode_reply_needs_completion_evidence() {
+    for (time, error, expected) in [
+        (json!({"created":100,"completed":110}), Value::Null, json!(true)),
+        (json!({"created":100}), Value::Null, Value::Null),
+        (json!({"created":100,"completed":110}), json!({"type":"aborted"}), Value::Null),
+    ] {
+        let reply = message(&json!({"id":"msg_a","type":"assistant","finish":"stop",
+            "text":"answer","time":time,"error":error})).unwrap();
+        assert_eq!(reply["endTurn"], expected);
+    }
+}
