@@ -107,6 +107,9 @@ impl Ownership {
         );
         let mut candidates = vec![];
         for opened in profiles.iter_mut() {
+            if opened.adapter_offline_at_launch() {
+                continue;
+            }
             let p = &mut opened.owner;
             if !rust_owner(
                 enabled,
@@ -488,3 +491,7 @@ mod owner_default_tests {
         assert!(!super::fail_open_claim(true));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "rag_worker_lock_tests.rs"]
+mod rag_worker_lock;

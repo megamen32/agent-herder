@@ -27,7 +27,7 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
             let options: Vec<_> = q["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             Some(json!({
                 "id":format!("workflow:{run_id}:{question_id}"),"kind":"user","question":text,
-                "source":"workflow","status":"pending","read_only":false,"title":run["metadata"]["workflow_name"].as_str().unwrap_or(run_id),
+                "source":"workflow","status":"pending","read_only":false,"title":run["metadata"]["workflow_name"],
                 "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true,"_key":q["form_key"],
                 "asked_at":q["created_at"]
             }))
