@@ -10,6 +10,18 @@ mod snapshot;
 
 use herder::domain::address::{InstanceRef, SessionRef};
 use rusqlite::{params, Connection};
+
+/// A listing proof read failure remains fail-closed. Only fixed categories leave
+/// this boundary; never log SQLite's error message, query or bound values.
+fn listing_failure(error: &rusqlite::Error) -> &'static str {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "policy_unavailable:sqlite_busy",
+        Some(ErrorCode::SystemIoFailure | ErrorCode::DiskFull | ErrorCode::CannotOpen |
+            ErrorCode::DatabaseCorrupt) => "policy_unavailable:sqlite_storage",
+        _ => "policy_unavailable:sqlite_query_or_schema",
+    }
+}
 /// True only for one consistent native-create or native-registration proof.
 /// Both paths retain the pinned authority, exact principal, immutable mapping
 /// and sealed HumanStop checks; registration is not a native-create claim.
@@ -241,7 +253,14 @@ impl OwnerPolicy {
             &self.generation,
             &self.harness,
         )
-        .map_err(|_| "policy_unavailable")?;
+        .map_err(|error| {
+            let code = listing_failure(&error);
+            herder::application::log_queue::line(format!(
+                "herder_owner_policy_read_failure {}",
+                serde_json::json!({"owner": self.instance.instance_id, "stage": "listing_proofs", "category": code})
+            ));
+            code
+        })?;
         Ok(move |session: &SessionRef| {
             // Enrolled sessions are few and also depend on the profile's allowlist.
             let member = if proofs.is_enrolled(session) { self.is_member(db, session) } else { proofs.member(session) }
