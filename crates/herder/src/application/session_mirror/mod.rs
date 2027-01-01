@@ -105,13 +105,20 @@ impl Topic {
         self.record(pair);
     }
 
-    pub fn advance_group_user(&mut self, id: String, text: &str) {
+    pub fn advance_group_user(&mut self, id: String, text: &str, letters: bool) {
         if !self.pairs.iter().any(|pair| pair.native.as_ref() == Some(&id)) {
             recognise(self, &id, text);
         }
-        self.reply_to = self.pairs.iter().find_map(|pair| {
-            (pair.native.as_ref() == Some(&id) && pair.telegram > 0).then_some(pair.telegram)
-        });
+        // A hidden Herder mailbox notice is not a new group question. Keep
+        // the current anchor while consuming it, but a real Telegram pair
+        // (even an invalid anchor) and every ordinary user row
+        // still replace the anchor. Never create one for an unbound letter.
+        let bound = self.pairs.iter().any(|pair| pair.native.as_ref() == Some(&id));
+        if bound || !hidden_service_letter(letters, text) {
+            self.reply_to = self.pairs.iter().find_map(|pair| {
+                (pair.native.as_ref() == Some(&id) && pair.telegram > 0).then_some(pair.telegram)
+            });
+        }
         for pair in &self.pairs {
             if pair.native.as_ref() == Some(&id) {
                 self.pending_group_anchors.remove(&pair.telegram);
@@ -200,6 +207,10 @@ pub fn landed(t: &Topic, page: &Value, body: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn hidden_service_letter(letters: bool, text: &str) -> bool {
+    !letters && super::coordination::is_letter(text)
+}
+
 /// None asks for a wider window. Empty bodies advance the cursor silently.
 /// `before` is the newest row of the look before this one.
 pub fn changes(
@@ -249,7 +260,7 @@ pub fn changes(
             }
             Some("user") => {
                 if t.pairs.iter().any(|p| p.native.as_deref() == Some(id))
-                    || (!letters && super::coordination::is_letter(text))
+                    || hidden_service_letter(letters, text)
                 {
                     out.push((id.into(), String::new()));
                     continue;

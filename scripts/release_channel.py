@@ -128,7 +128,7 @@ def pack(binaries, web, version, sha, out, *, target=TARGET):
     if target == TARGET:
         build_keeper = root / "build-keeper"
         build_keeper.mkdir()
-        for member in ("install.sh", "build_lease.py", "build_lease_disk.py", "machines.json"):
+        for member in ("install.sh", "build_lease.py", "build_lease_disk.py", "build_lease_cargo.py", "machines.json"):
             shutil.copy(repo / "deploy/build-keeper" / member, build_keeper / member)
     (root / "VERSION").write_text(version + "\n")
     (root / "SOURCE_SHA").write_text(sha + "\n")
