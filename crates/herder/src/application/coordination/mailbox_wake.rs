@@ -7,6 +7,7 @@ use super::{
     channel_store::ChannelStore,
     mailbox::{Context, topic_key, topic_link},
     mailbox_notice::{Notice, Reader, notice},
+    plan_read,
 };
 use serde_json::{Value, json};
 use std::{collections::{BTreeSet, HashMap, HashSet}, io, time::SystemTime};
@@ -22,6 +23,8 @@ pub struct TopicWake {
 #[derive(Default)]
 pub struct Scan {
     seen: HashMap<String, (u64, Option<SystemTime>)>,
+    /// Only these topics can become due on a change outside their own file.
+    scoped: BTreeSet<String>,
     /// The same for the forward pass, which runs first so its copies wake in this round.
     forwarded: super::mailbox_address::Stamps,
     /// Who works, by topic: an item in one topic counts for letters in all.
@@ -42,8 +45,13 @@ impl Scan {
         if let Err(error) = super::mailbox_address::forward_letters(store, &mut self.forwarded, full, now_ms) {
             crate::application::log_queue::line(format!("mailbox forward failed: {error}"));
         }
+        let topics = store.topics()?;
+        let known = self.seen.len();
+        self.seen.retain(|topic, _| topics.binary_search(topic).is_ok());
+        self.scoped.retain(|topic| topics.binary_search(topic).is_ok());
         let mut changed = Vec::new();
-        for topic in store.topics()? {
+        let mut stamps = HashMap::new();
+        for topic in topics {
             let Some(path) = store.topic_path(&topic) else {
                 continue;
             };
@@ -55,25 +63,53 @@ impl Scan {
                 continue;
             }
             let channel = store.read(&path)?;
-            self.seen.insert(topic.clone(), stamp);
+            if plan_read::uses_qualified_after(&channel) {
+                self.scoped.insert(topic.clone());
+            } else {
+                self.scoped.remove(&topic);
+            }
+            stamps.insert(topic.clone(), stamp);
             changed.push((topic, channel));
         }
-        let plan = full.then(|| super::plan_read::snapshot(&changed));
-        for (topic, channel) in &mut changed {
-            if let Some(plan) = &plan {
-                super::plan_read::scope(topic, channel, plan);
-                if let Some(path) = store.topic_path(topic)
-                    && remind_due(store, &path, topic, channel, now_ms)?
-                {
-                    *channel = store.read(&path)?;
-                }
-            }
-            self.work.insert(topic.clone(), Work::of(topic, channel));
-            self.taught.insert(topic.clone(), taught(channel));
-        }
-        if changed.is_empty() {
+        if changed.is_empty() && self.seen.len() == known {
             return Ok(Vec::new());
         }
+
+        let plan = full.then(|| plan_read::snapshot(&changed));
+        if !full {
+            // An unchanged topic can be released by a changed prerequisite.
+            // Revisit only topics with qualified references, not every mailbox.
+            for topic in self.scoped.iter().filter(|topic| !stamps.contains_key(*topic)) {
+                if let Some(path) = store.topic_path(topic) {
+                    changed.push((topic.clone(), store.read(&path)?));
+                }
+            }
+        }
+        let mut ready = Vec::new();
+        for (topic, mut channel) in changed {
+            if let Some(plan) = &plan {
+                plan_read::scope(&topic, &mut channel, plan);
+            } else if self.scoped.contains(&topic) {
+                let plan = plan_read::reachable(store, &topic, &channel, &[]);
+                plan_read::scope(&topic, &mut channel, &plan);
+            }
+            let wrote = if (full || channel.scope.is_some())
+                && let Some(path) = store.topic_path(&topic)
+                && remind_due(store, &path, &topic, &channel, now_ms, full)?
+            {
+                channel = store.read(&path)?;
+                true
+            } else {
+                false
+            };
+            if wrote || stamps.contains_key(&topic) {
+                self.work.insert(topic.clone(), Work::of(&topic, &channel));
+                self.taught.insert(topic.clone(), taught(&channel));
+                ready.push((topic, channel));
+            }
+        }
+        // A failed reminder can be retried on the next incremental scan.
+        self.seen.extend(stamps);
         let work = self.work.values().fold(Work::default(), Work::join);
         let wakes = |(topic, channel): &(String, Channel)| {
             let topic = topic.clone();
@@ -87,7 +123,7 @@ impl Scan {
                 })
                 .collect::<Vec<_>>()
         };
-        Ok(changed.iter().flat_map(wakes).collect())
+        Ok(ready.iter().flat_map(wakes).collect())
     }
 }
 
@@ -116,12 +152,13 @@ fn remind_due(
     topic: &str,
     channel: &Channel,
     now_ms: i64,
+    full: bool,
 ) -> io::Result<bool> {
     let at = super::timestamp(now_ms);
     let new_id = format!("due-{now_ms}");
     let clock = Clock { now_ms, at: &at, new_id: &new_id };
     let lines = |channel: &Channel| {
-        let mut due = due_lines(channel, topic, &clock);
+        let mut due = if full { due_lines(channel, topic, &clock) } else { Vec::new() };
         due.extend(super::channel::scoped_release::letters(channel, &clock));
         due
     };
@@ -129,7 +166,7 @@ fn remind_due(
         return Ok(false);
     }
     let reader = super::channel::blocked::QUESTION_READER;
-    if !channel.members.contains_key(reader) && channel.tasks.values().any(|task|
+    if full && !channel.members.contains_key(reader) && channel.tasks.values().any(|task|
         matches!(super::channel::blocked::handler(channel, topic, task, now_ms), Some(super::channel::blocked::Handler::Owner))
     ) {
         let _ = super::newcomers::introduce(store, path, &[reader.into()], &at);
@@ -269,6 +306,46 @@ mod tests {
         let busy = HashSet::from(["2".to_owned()]);
         let started = startable(all, &busy, |due| due.topic != "later");
         assert_eq!(started, [due("b", "1", "T1"), due("a", "1", "T3")]);
+    }
+
+    #[test]
+    fn an_incremental_scan_wakes_the_unchanged_topic_when_other_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let ctx = Context::now("mcp:test".into()).unwrap();
+        super::super::mailbox::call(
+            &store,
+            "mailbox_join",
+            json!({"topic":"app","me":"a","session":"session:a"}),
+            &ctx,
+        ).unwrap();
+
+        let app = store.topic_path("app").unwrap();
+        let other = store.topic_path("other").unwrap();
+        let append = |path: &std::path::Path, line: &str| {
+            store.transact(path, |_| Outcome { line: Some(line.into()), result: () }).unwrap();
+        };
+        append(&app, r#"{"type":"task","id":"ship","from":"a","text":"ship","assignee":"a","after":["other/api"],"at":"2026-01-01"}"#);
+        append(&other, r#"{"type":"task","id":"api","from":"b","text":"api","at":"2026-01-01"}"#);
+
+        let now = super::super::channel::parse_due("2026-01-02").unwrap();
+        let mut scan = Scan::default();
+        let release = |post: &Post| post.text.contains("other/api closed. ready");
+        let before = scan.due(&store, now - 1, true).unwrap();
+        assert!(!before.iter().any(|due| due.wake.letters.iter().any(release)));
+
+        // No write to app triggers this scan: the closed prerequisite is in other.
+        append(&other, r#"{"type":"task","id":"api","from":"b","state":"done","note":"ready","at":"2026-01-02"}"#);
+        let due = scan.due(&store, now, false).unwrap();
+        let due = due.iter().find(|due| {
+            due.topic == "app" && due.wake.member == "a" && due.wake.letters.iter().any(release)
+        }).expect("the next incremental scan wakes the dependent's assignee");
+        let given: Vec<_> = due.wake.letters.iter().map(|post| post.seq).collect();
+        record(&store, due, &given, None, now + 1).unwrap();
+
+        assert!(scan.due(&store, now + 2, false).unwrap().iter()
+            .all(|due| !due.wake.letters.iter().any(release)));
+        assert_eq!(store.read(&app).unwrap().posts.iter().filter(|post| release(post)).count(), 1);
     }
 
     /// The owner, 30.12: the how-to came with every letter, 4,955 times a week.

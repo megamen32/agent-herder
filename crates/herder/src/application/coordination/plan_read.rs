@@ -29,12 +29,12 @@ pub fn snapshot(channels: &[(String, Channel)]) -> Arc<Plan> {
     ))
 }
 
+pub(super) fn uses_qualified_after(channel: &Channel) -> bool {
+    references(channel).any(|id| id.contains('/'))
+}
+
 pub fn scope(topic: &str, channel: &mut Channel, plan: &Arc<Plan>) {
-    if channel
-        .tasks
-        .values()
-        .any(|task| task.after.iter().any(|id| id.contains('/')))
-    {
+    if uses_qualified_after(channel) {
         channel.scope = Some(Scope::new(topic, plan.clone(), channel));
     }
 }
@@ -95,9 +95,11 @@ mod tests {
         let mut a =
             fold(r#"{"type":"task","id":"a","from":"a","text":"a","after":["other/x","same"]}"#);
         assert_eq!(referenced(references(&a)).collect::<Vec<_>>(), ["other"]);
+        assert!(uses_qualified_after(&a));
         scope("a", &mut a, &snapshot(&[]));
         assert!(a.scope.is_some());
-        let mut b = Channel::default();
+        let mut b = fold(r#"{"type":"task","id":"b","from":"b","text":"b","after":["same"]}"#);
+        assert!(!uses_qualified_after(&b));
         scope("b", &mut b, &snapshot(&[]));
         assert!(b.scope.is_none());
     }

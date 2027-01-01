@@ -13,7 +13,7 @@ struct EditedItem {
 impl EditedItem {
     fn goals(&self, name: &str, args: Value) -> Value {
         let context = mailbox::Context::now("test".into()).unwrap();
-        goals::call(&self.store, name, args, &context, None).unwrap()
+        goals::call(&self.store, name, args, &context, None, &|_| None).unwrap()
     }
 
     fn item(&self) -> Value {

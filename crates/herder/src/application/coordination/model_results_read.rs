@@ -155,10 +155,18 @@ pub(super) fn work_records(store: &ChannelStore, jobs: &JobRegistry, now_ms: i64
     use crate::application::automation_jobs::Newest;
     let (asks, mut live, mut issues) = recorded(store, jobs);
     let cutoff = u64::try_from(now_ms).unwrap_or_default().saturating_sub(48 * 60 * 60 * 1000);
-    let recent = jobs.newest_in_time(Newest::Updated, 64, |_, updated| updated >= cutoff, |job| {
-        job.kind == "workflow" && job.metadata.as_ref().and_then(|m| m["workflow_name"].as_str())
-            .is_some_and(|name| matches!(name, "hand-out" | "merge-green"))
-    });
+    let recent = jobs.newest_in_time(
+        Newest::Updated,
+        64,
+        |_, updated| updated >= cutoff,
+        true,
+        Default::default(),
+        |job| {
+            job.kind == "workflow"
+                && job.metadata.as_ref().and_then(|m| m["workflow_name"].as_str())
+                    .is_some_and(|name| matches!(name, "hand-out" | "merge-green"))
+        },
+    );
     let mut by_run = BTreeMap::<String, Vec<Dispatch>>::new();
     for ask in asks {
         by_run.entry(ask.run.clone()).or_default().push(ask);

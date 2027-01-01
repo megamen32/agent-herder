@@ -605,28 +605,6 @@ mod tests {
     }
 
     #[test]
-    fn hand_out_releases_cross_topic_work_after_its_prerequisite_closes() {
-        use super::super::channel::scoped_plan::{Plan, Scope};
-        use std::sync::Arc;
-        let mut p = fold(&item("ship", r#","size":"S","after":["other/api"]"#));
-        let other = |closed| fold(&item("api", if closed { r#","state":"done","note":"ready""# } else { "" }));
-        let other_open = other(false);
-        let first = Arc::new(Plan::from_channels([("p", &p), ("other", &other_open)]));
-        p.scope = Some(Scope::new("p", first.clone(), &p));
-        let mut provider = other_open;
-        provider.scope = Some(Scope::new("other", first, &provider));
-        assert!(super::super::channel::waited_for(&provider, "api"));
-        let start = |c: &Channel| startable(configured, c, "p", &models(), 1, 0, "r1", &[], &mut Slots::default());
-        assert!(start(&p).is_empty());
-        let other_done = other(true);
-        let next = Arc::new(Plan::from_channels([("p", &p), ("other", &other_done)]));
-        p.scope = Some(Scope::new("p", next, &p));
-        let started = start(&p);
-        assert_eq!(started[0].id, "ship");
-        assert!(started[0].prompt.contains("other/api: ready"));
-    }
-
-    #[test]
     fn a_worker_ends_with_its_pr_and_only_an_awaited_item_waits_for_the_merge() {
         let file = item("api", r#","size":"S""#) + &item("alone", r#","size":"S""#) + &item("ui", r#","size":"S","after":["API"]"#);
         let starts = startable(configured, &fold(&file), "p", &models(), 9, 0, "r1", &[], &mut Slots::default());
