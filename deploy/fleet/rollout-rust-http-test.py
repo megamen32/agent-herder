@@ -6,6 +6,7 @@ import json
 import os
 import socket
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -17,6 +18,7 @@ def load(name, path):
     return module
 rollout = load("rollout_rust_http", "deploy/fleet/rollout-rust-http.py")
 builder = load("build_rust_http", "deploy/fleet/build-rust-http.py")
+compiler_bundle = load("workflow_compiler", "deploy/fleet/workflow_compiler.py")
 def promotion_args(root, old, new, *, rollback=False, profile=None):
     return Namespace(fleet_dir=root, unit="herder.service", previous_sha=old, sha=new,
                      rollback=rollback, public_origin=None, port=18787, auth_config=None,
@@ -67,7 +69,9 @@ class ApplyPromotion(SettleClock, unittest.TestCase):
                 self.assertIn("unit_not_stoppable", question["reason"])
                 stop.assert_called_once()
                 proof.assert_not_called()
-                cmd.assert_not_called()
+                # Nobody answered: what ran before is started again. An explicit no is kept.
+                self.assertEqual([call.args[0] for call in cmd.call_args_list],
+                                 [] if answer else [["systemctl", "--user", "start", args.unit]])
                 self.assertEqual(state["config"].read_bytes(), original)
 
     def test_apply_switches_writes_receipt_and_reports_readiness(self):
@@ -147,6 +151,43 @@ class ApplyPromotion(SettleClock, unittest.TestCase):
             self.assertEqual(json.loads(state["config"].read_text())["sourceSha"], old)
             self.assertFalse(state["current"].exists())
             self.assertEqual(state["dropin"].read_bytes(), previous_command)
+    def test_a_stop_that_is_not_confirmed_starts_the_previous_version_again(self):
+        """01.01: the unit was stopped, the confirmation failed, nobody answered the question,
+        and herder stayed down until somebody started it by hand."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = "a" * 40, "b" * 40
+            state = {key: root / key for key in ("config", "current", "dropin")}
+            original = json.dumps({"sourceSha": old}).encode()
+            state["config"].write_bytes(original)
+            state["dropin"].write_bytes(b"previous service configuration")
+            state["current"].symlink_to(root / old)
+            args = promotion_args(root, old, new)
+
+            def stop(unit, *, on_stop, **kwargs):
+                on_stop("/herder.service")
+                raise ValueError("unit_not_stoppable")
+
+            with (patch.object(rollout, "paths", return_value=state),
+                  patch.object(rollout, "candidate", return_value=(root / new, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "quiesce_unit", side_effect=stop),
+                  patch.object(rollout, "confirm_unit_stopped", side_effect=ValueError("unit_not_stoppable")),
+                  patch.object(rollout.sys, "stdin", io.StringIO("")),
+                  patch.object(rollout.sys, "stderr", io.StringIO()),
+                  patch.object(rollout.subprocess, "run", return_value=Mock(returncode=0)) as commands):
+                with self.assertRaisesRegex(ValueError, "unit_not_stoppable"):
+                    rollout.apply(args, Mock())
+            self.assertEqual([call.args[0] for call in commands.call_args_list],
+                             [["systemctl", "--user", "start", args.unit]])
+            self.assertEqual(state["config"].read_bytes(), original)
+            self.assertEqual(state["dropin"].read_bytes(), b"previous service configuration")
+    def test_what_ran_is_started_only_when_nothing_changed_and_nobody_said_no(self):
+        for recovery, cancelled, unchanged, starts in [
+            ("confirm_previous_stop", False, True, True), ("confirm_previous_stop", True, True, False),
+            ("confirm_previous_stop", False, False, False), ("stop_candidate", False, True, False),
+        ]:
+            with self.subTest(recovery=recovery, cancelled=cancelled, unchanged=unchanged):
+                self.assertEqual(rollout.starts_what_ran(recovery, cancelled, unchanged), starts)
     def test_daemon_reload_failure_restores_previous_service(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -390,8 +431,9 @@ class ApplyPromotion(SettleClock, unittest.TestCase):
             self.assertEqual(len(stops), 1, "an ambiguous stop must never be repeated")
             self.assertIn("human_request", diagnostic.getvalue())
             self.assertGreaterEqual(len(shows), 2 if stop_error else 3, "recovery must obtain fresh process evidence")
-            restored = ("inactive", "timeout", "failed", "legacy_busy_candidate")  # a failed unit without a process is reset
-            self.assertEqual(starts, [old] if outcome in restored else [])
+            # Nothing changed on disk, so the unit is started again however the stop ended,
+            # except when somebody else has changed the service files meanwhile.
+            self.assertEqual(starts, [] if outcome == "changed" else [old])
             if outcome == "changed":
                 self.assertEqual(state["dropin"].read_bytes(), b"concurrent change")
             self.assertEqual(state["config"].read_bytes(), original)
@@ -560,5 +602,67 @@ class CatalogSelection(unittest.TestCase):
             binary.chmod(0o500)
             manifest = builder.build_candidate(binary, root / "fleet", "a" * 40, 18787)
             self.assertEqual(manifest["catalog"], "flat")
+
+    def test_candidate_copies_and_checks_workflow_compiler(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = root / "artifact"
+            compiler = artifact / "typescript"
+            (compiler / "lib").mkdir(parents=True)
+            for name in ("lib/typescript.js", "lib/lib.es2020.d.ts", "LICENSE.txt", "ThirdPartyNoticeText.txt"):
+                (compiler / name).write_text(name)
+            script = "module.exports = { ScriptTarget: {} };\n"
+            (compiler / "lib/typescript.js").write_text(script)
+            binary = artifact / "herder-http"
+            binary.write_bytes(b"fixture")
+            binary.chmod(0o500)
+            catalog = root / "fleet"
+            sha = "a" * 40
+            manifest = builder.build_candidate(binary, catalog, sha, 18787)
+            self.assertEqual(builder.build_candidate(binary, catalog, sha, 18787), manifest)
+            (compiler / "lib/typescript.js").unlink()
+            release, read_back = rollout.candidate(catalog, sha)
+            self.assertEqual(read_back, manifest)
+            installed = release / "typescript/lib/typescript.js"
+            self.assertEqual(installed.read_text(), script)
+            installed.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "workflow compiler digest mismatch"):
+                rollout.candidate(catalog, sha)
+class WorkflowCompilerBundle(unittest.TestCase):
+    def test_release_whose_compiler_does_not_load_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiler = root / "artifact/typescript"
+            (compiler / "lib").mkdir(parents=True)
+            for name in ("lib/typescript.js", "lib/lib.es2020.d.ts", "LICENSE.txt", "ThirdPartyNoticeText.txt"):
+                (compiler / name).write_text(name)
+            (compiler / "lib/typescript.js").write_text("module.exports = { ScriptTarget: {} };\n")
+            binary = root / "artifact/herder-http"
+            binary.write_bytes(b"fixture")
+            binary.chmod(0o500)
+            (root / "package.json").write_text('{"type": "module"}\n')
+            with self.assertRaisesRegex(ValueError, "workflow compiler does not load"):
+                builder.build_candidate(binary, root / "fleet", "a" * 40, 18787)
+
+    def test_packed_compiler_loads_under_an_es_module_folder(self):
+        # server-100 keeps releases under a package.json with "type": "module".
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            (source / "lib").mkdir(parents=True)
+            (source / "lib/typescript.js").write_text("module.exports = { ScriptTarget: 1 };\n")
+            for name in ("lib/lib.es2020.d.ts", "LICENSE.txt", "ThirdPartyNoticeText.txt"):
+                (source / name).write_text(name)
+            (source / "package.json").write_text('{"name": "typescript"}\n')
+            host = root / "host"
+            host.mkdir()
+            (host / "package.json").write_text('{"type": "module"}\n')
+            compiler_bundle.pack_compiler(source, host / "typescript")
+            loaded = subprocess.run(
+                ["node", "-e", "process.stdout.write(String(require(process.argv[1]).ScriptTarget))",
+                 str(host / "typescript/lib/typescript.js")], capture_output=True, text=True, check=True)
+            self.assertEqual(loaded.stdout, "1")
+
+
 if __name__ == "__main__":
     unittest.main()
