@@ -15,6 +15,7 @@ struct Mail {
     store: ChannelStore,
     sent: Arc<Mutex<Vec<(String, String)>>>,
     prompts: Arc<Mutex<Vec<String>>>,
+    recalled: Arc<Mutex<Option<String>>>,
 }
 
 type Said = Option<Result<&'static str, &'static str>>;
@@ -23,7 +24,7 @@ impl Mail {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = ChannelStore::new(dir.path().join("mail"));
-        let mail = Self { dir, store, sent: Arc::default(), prompts: Arc::default() };
+        let mail = Self { dir, store, sent: Arc::default(), prompts: Arc::default(), recalled: Arc::default() };
         for me in ["asker", "cold"] {
             mail.call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
         }
@@ -46,6 +47,7 @@ impl Mail {
         let first = json!({"first_answer": {"name": "cheap", "models": list, "folders": {"*": self.dir.path()}, "timeout_seconds": 1}});
         let first = Arc::new(parse(&first).unwrap().unwrap());
         let (says, prompts) = (models.to_vec(), self.prompts.clone());
+        let recalled = self.recalled.clone();
         let edges = Edges {
             ask: Arc::new(move |model, prompt| {
                 prompts.lock().unwrap().push(prompt);
@@ -57,8 +59,9 @@ impl Mail {
                     }
                 })
             }),
-            recall: Arc::new(|session, word| {
-                let found = json!({"matches": [{"message_no": 7, "role": "assistant", "snippet": format!("{session} said {word}")}]});
+            recall: Arc::new(move |session, word| {
+                let snippet = recalled.lock().unwrap().clone().unwrap_or_else(|| format!("{session} said {word}"));
+                let found = json!({"matches": [{"message_no": 7, "role": "assistant", "snippet": snippet}]});
                 Box::pin(std::future::ready(Some(found)))
             }),
         };
@@ -98,6 +101,32 @@ async fn a_sure_answer_comes_from_the_model_and_the_chat_sleeps_on() {
     let sent = mail.round(&[Some(Ok("ANSWER: never asked"))]).await;
     let cold = sent.iter().find(|(session, _)| session == "session:cold").expect("woken");
     assert!(cold.1.contains("which port?") && cold.1.contains("and on 88?"), "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn screened_mail_in_another_topic_never_reaches_the_fast_model_through_session_recall() {
+    let mail = Mail::new();
+    const SECRET: &str = "CROSS_TOPIC_SCREENED_MARKER";
+    // The same underlying chat has another member name in the other topic.
+    mail.call("mailbox_join", json!({"topic":"private","me":"other-cold","session":"session:cold"}));
+    mail.call("mailbox_join", json!({"topic":"private","me":"writer"}));
+    let ctx = Context::now("mcp:test".into()).unwrap();
+    mailbox::call_with_audience(&mail.store, "mailbox_post", json!({
+        "topic":"private","me":"writer","text":SECRET,"to":["other-cold"],"tag":"important"
+    }), &ctx, None, Some(&["other-cold".to_owned()])).unwrap();
+    let delivered = mail.round(&[Some(Ok("NOW: never asked"))]).await;
+    assert!(delivered.iter().any(|(session, text)| session == "session:cold" && text.contains(SECRET)), "{delivered:?}");
+    assert!(mail.prompts.lock().unwrap().is_empty());
+    // Transcript search knows a session, not a mailbox audience or source topic.
+    *mail.recalled.lock().unwrap() = Some(format!("session:cold recalled {SECRET}"));
+    mail.call("mailbox_post", json!({
+        "topic":"t","me":"asker","text":"what is WAKE_TICK?","to":["cold"],"tag":"question"
+    }));
+    mail.round(&[Some(Ok("PASS"))]).await;
+    let prompts = mail.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1, "ordinary question still reaches the fast-answer model");
+    assert!(prompts[0].contains("what is WAKE_TICK?"));
+    assert!(!prompts[0].contains(SECRET), "screened cross-topic mail leaked through raw transcript recall");
 }
 
 #[tokio::test(flavor = "multi_thread")]
