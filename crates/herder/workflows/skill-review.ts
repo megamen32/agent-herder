@@ -69,16 +69,18 @@ function rows(value: any, key: string): any[] {
 
 function answerFromTasks(tasks: any[], id: string): string | undefined {
   const row = tasks.find(one => one?.id === id);
-  const answer = row?.answer ?? row?.question?.answer ?? row?.resolution;
+  const answer = row?.answer ?? row?.answered?.answer ?? row?.question?.answer ?? row?.resolution;
   return typeof answer === "string" ? answer : typeof answer?.text === "string" ? answer.text : undefined;
 }
 
 async function applyProposals(proposals: Proposal[]): Promise<string[]> {
   const failed: string[] = [];
   for (const proposal of proposals) {
-    const tool = proposal.do === "off" ? "skill-switch-core" : "skill-review-project-only";
+    const change = proposal.do === "off"
+      ? { change: "disable", kind: "skill", name: proposal.skills[0] }
+      : { change: "project_only", kind: "skill", name: proposal.skills[0], project: proposal.project };
     try {
-      await herder(tool, { skills: proposal.skills, project: proposal.project, proposal_id: proposal.id });
+      await herder("extension_set", { ...change, proposal_id: proposal.id });
     } catch (error) {
       failed.push(`${proposal.id}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     }
