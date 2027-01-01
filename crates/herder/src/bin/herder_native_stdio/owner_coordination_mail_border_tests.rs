@@ -345,6 +345,47 @@ fn an_open_item_in_a_banned_project_holds_the_members_letters_from_any_folder() 
 }
 
 #[test]
+fn mail_uses_the_project_the_sender_is_working_in_not_all_their_projects() {
+    let mail = mail(settings());
+    for topic in ["free", "films"] {
+        direct(&mail.store, "mailbox_join", json!({
+            "topic": topic, "me": "coordinator", "role": "coordinator", "about": "coordinates the project"
+        }));
+    }
+    for topic in ["free", "general"] {
+        direct(&mail.store, "mailbox_join", json!({"topic": topic, "me": "sonnet-own"}));
+    }
+
+    let letter = |topic| json!({"topic": topic, "me": "coordinator", "text": "review ready", "to": ["sonnet-own"]});
+    let sent = call(&mail.store, "mailbox_post", letter("free"));
+    assert_eq!(sent["post"]["to"], json!(["sonnet-own"]), "{sent}");
+    assert_eq!(posts_in(&mail.store, "free", "coordinator"), ["review ready"]);
+
+    let held = call(&mail.store, "mailbox_post", letter("films"));
+    assert_eq!(held["code"], "owner_consent_needed", "{held}");
+    assert_eq!(held["refused"][0]["reason"], "project films does not use Claude Sonnet", "{held}");
+    assert!(posts(&mail.store, "coordinator").is_empty());
+
+    // A letter can be addressed to another project without changing where the sender works.
+    let mut cross_project = letter("free");
+    cross_project["cwd"] = json!("/srv/films/src");
+    let held = call(&mail.store, "mailbox_post", cross_project);
+    assert_eq!(held["refused"][0]["reason"], "project films does not use Claude Sonnet", "{held}");
+    assert_eq!(posts_in(&mail.store, "free", "coordinator"), ["review ready"]);
+
+    let ambiguous = call(&mail.store, "mailbox_post", letter("general"));
+    let reason = "herder cannot determine the sender's project";
+    assert_eq!(ambiguous["code"], "owner_consent_needed", "{ambiguous}");
+    assert_eq!(ambiguous["refused"][0]["reason"], reason, "{ambiguous}");
+    assert!(!ambiguous["message"].as_str().unwrap().contains("films"), "{ambiguous}");
+    assert!(posts_in(&mail.store, "general", "coordinator").is_empty());
+    let rows = journal(&mail.store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["reason"], reason, "{rows:?}");
+    assert!(rows[0].get("projects").is_none(), "{rows:?}");
+}
+
+#[test]
 fn the_written_setting_keeps_the_switch() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path().join("mail"));
