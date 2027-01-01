@@ -26,10 +26,19 @@ impl Unspent {
     }
 }
 
-/// Edge: the journal and the settings of this host. An unreadable journal knows nothing.
-pub fn read() -> (Journal, Settings) {
+/// Edge: read the host settings and distinguish an unavailable journal from an empty one.
+pub fn read() -> (Option<Journal>, Settings) {
     let settings = super::settings::load();
-    let journal = super::journal::path().and_then(|path| super::journal::load(&path).ok()).unwrap_or_default();
+    let journal = super::journal::path()
+        .ok_or_else(|| std::io::Error::other("journal path is unknown"))
+        .and_then(|path| super::journal::load(&path));
+    let journal = match journal {
+        Ok(journal) => Some(journal),
+        Err(error) => {
+            crate::qlog!("held resets: keeping existing limit annotations; cannot read journal: {error}");
+            None
+        }
+    };
     (journal, settings)
 }
 
@@ -77,10 +86,11 @@ fn measured(row: &Value) -> bool {
 /// Notes on the windows of the plan readings what a held reset changes:
 /// `spend_at` (unix seconds) when herder spends one before the window refills
 /// by itself, `spend_why` while one is held that will not be spent; notes
-/// that no longer hold are removed. A journal account is found by its id, by
-/// its key under another prefix, or as the one account holding a reset beside
-/// the one account that was read.
-pub fn attach(plans: &mut Value, journal: &Journal, settings: &Settings, now: i64) {
+/// that no longer hold are removed. Without a readable journal, keep existing
+/// notes. A journal account is found by its id, by its key under another prefix,
+/// or as the one account holding a reset beside the one account that was read.
+pub fn attach(plans: &mut Value, journal: Option<&Journal>, settings: &Settings, now: i64) {
+    let Some(journal) = journal else { return };
     for plan in plans.as_array_mut().into_iter().flatten() {
         let Some(provider) = plan["provider"].as_str().map(str::to_owned) else { continue };
         let accounts: Vec<&str> = journal
@@ -181,7 +191,7 @@ mod tests {
     /// The week bar of MiniMax as the page «Лимиты» shows it.
     fn week(plans: &Value, journal: &Journal, settings: &Settings, now: i64) -> Value {
         let mut plans = plans.clone();
-        attach(&mut plans, journal, settings, now);
+        attach(&mut plans, Some(journal), settings, now);
         limit_board::board(&plans, &Value::Null, &BTreeMap::new(), &[], &Names::default(), now)["subscriptions"][0]["windows"][0]
             .clone()
     }
@@ -248,9 +258,22 @@ mod tests {
         // A week that refills after the spend carries it; a window refilling by itself before is left alone.
         let mut both = plans(100, WEEK_AFTER);
         both[0]["accounts"][0]["windows"].as_array_mut().unwrap().push(json!({"window":"interval","used_percent":2,"reset_at":READ_AT / 1000 + 3600}));
-        attach(&mut both, &cards, &on, READ_AT / 1000);
+        attach(&mut both, Some(&cards), &on, READ_AT / 1000);
         let windows = &both[0]["accounts"][0]["windows"];
         assert_eq!((windows[0]["spend_at"].clone(), windows[1]["spend_at"].is_null()), (json!(SECOND_SPEND), true));
+    }
+
+    #[test]
+    fn an_unavailable_journal_leaves_held_reset_annotations_untouched() {
+        let mut plans = plans(100, WEEK_BEFORE);
+        let windows = plans[0]["accounts"][0]["windows"].as_array_mut().unwrap();
+        windows[0]["spend_at"] = json!(FIRST_SPEND);
+        windows.push(json!({"window": "session", "reset_at": WEEK_BEFORE, "spend_why": "off"}));
+        let before = plans.clone();
+
+        attach(&mut plans, None, &settings(true), READ_AT / 1000);
+
+        assert_eq!(plans, before);
     }
 
     #[test]
@@ -259,8 +282,8 @@ mod tests {
         let window = &mut plans[0]["accounts"][0]["windows"][0];
         window["spend_at"] = json!(FIRST_SPEND);
         window["spend_why"] = json!("off");
-        // A journal that knows nothing leaves the provider's date alone.
-        attach(&mut plans, &Journal::default(), &settings(true), READ_AT / 1000);
+        // A successfully read, empty journal leaves the provider's date alone.
+        attach(&mut plans, Some(&Journal::default()), &settings(true), READ_AT / 1000);
         let window = &plans[0]["accounts"][0]["windows"][0];
         assert!(window["spend_at"].is_null() && window["spend_why"].is_null(), "{window}");
     }
@@ -274,7 +297,7 @@ mod tests {
         let mut plans = json!([{"provider":"glm","accounts":[
             {"backend_id":"key-283000b108bafeeb","windows":[{"window":"CREDIT_LIMIT","limit_window_seconds":604800,"used_percent":51,"reset_at":WEEK_BEFORE}]},
             {"backend_id":"key-cfc59ed253d2542c","windows":[{"window":"CREDIT_LIMIT","limit_window_seconds":604800,"used_percent":16,"reset_at":WEEK_BEFORE}]}]}]);
-        attach(&mut plans, &cards, &on, READ_AT / 1000);
+        attach(&mut plans, Some(&cards), &on, READ_AT / 1000);
         assert_eq!(plans[0]["accounts"][0]["windows"][0]["spend_at"], FIRST_SPEND);
         assert!(plans[0]["accounts"][1]["windows"][0]["spend_at"].is_null());
     }

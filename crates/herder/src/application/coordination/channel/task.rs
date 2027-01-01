@@ -15,6 +15,7 @@ use super::plan::{Gain, Size, released, results, starter, waited_for};
 use super::tag::Tag;
 use super::trial::Trial;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 
 /// The member with this area gets whatever nobody else has declared.
 pub const ANY_AREA: &str = "*";
@@ -172,6 +173,9 @@ pub struct Task {
     /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
     pub without_gpt: bool,
+    /// The last member who returned this item; hand-out skips it for the next route.
+    #[serde(skip)]
+    pub returned_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "kindBy")]
@@ -284,11 +288,25 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         }
     };
     let holder = current.and_then(|task| task.assignee.as_deref());
+    let assigned = given(&line.assignee);
+    let due = given(&line.due);
+    // Keep the member who returned the item across a temporary hand-out claim. It
+    // is not a new member accepting the item.
+    let hands = super::super::hand_out::is_hands;
+    let returned_by = if freed && holder == Some(from.as_str()) && assigned.is_none() && due.is_none() {
+        Some(from.clone())
+    } else if assigned.is_some_and(|to| !hands(to))
+        || (!hands(&from) && (asked == Some(GoalState::Active) || due.is_some()))
+    {
+        None
+    } else {
+        current.and_then(|task| task.returned_by.clone())
+    };
     let assignee = match (&line.assignee, asked) {
-        (Some(_), _) => given(&line.assignee),
+        (Some(_), _) => assigned,
         (None, Some(GoalState::Active)) => Some(from.as_str()),
         // Who puts work off knows it best and is asked first when it is due.
-        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from.as_str()),
+        (None, Some(GoalState::Open)) => due.map(|_| from.as_str()),
         (None, Some(_)) => holder.or(Some(from.as_str())),
         (None, None) => holder,
     };
@@ -351,6 +369,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         }).flatten(),
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
+        returned_by,
         kind: new_kind,
         kind_by: new_kind_by,
         kind_reason: new_kind_reason,
@@ -406,6 +425,8 @@ pub struct TaskDecision {
     pub released: Vec<String>,
     /// Who gets the news, of those that follow it.
     pub told: Vec<String>,
+    /// Every `to` of the letters written, as named: whom the change reaches.
+    pub reached: Vec<String>,
     /// The lines to append.
     pub line: Option<String>,
 }
@@ -497,6 +518,7 @@ pub fn decide_task(
             asked: None,
             released: vec![],
             told: vec![],
+            reached: vec![],
             line: None,
         })
     };
@@ -576,13 +598,14 @@ pub fn decide_task(
         None => vec![],
     };
     // Herder's news about an item waits for other such news (`gather`).
+    let reached = RefCell::new(Vec::new());
     let write_about = |to: Vec<String>, tag: Tag, text: &str, new_id: &str, about: Option<About>| {
         let input = PostInput {
             from: &from,
             text,
             kind: Kind::Message,
             tag: Some(tag),
-            to,
+            to: to.clone(),
             reply_to: None,
             paths: vec![],
             ttl_ms: None,
@@ -590,12 +613,16 @@ pub fn decide_task(
             via: line.goal.via.as_deref(),
             verified: false,
         };
-        match (decide_post(channel, input, clock.now_ms, clock.at, new_id), about) {
+        let written = match (decide_post(channel, input, clock.now_ms, clock.at, new_id), about) {
             (Ok(decision), Some(about)) => gather::marked(decision, about),
             (Ok(PostDecision::Append { line, .. }), None) => Some(line),
             // The item matters more than the notice about it.
             _ => None,
+        };
+        if written.is_some() {
+            reached.borrow_mut().extend(to);
         }
+        written
     };
     let write = |to: Vec<String>, tag: Tag, text: &str, new_id: &str| {
         write_about(to, tag, text, new_id, None)
@@ -630,6 +657,7 @@ pub fn decide_task(
         asked,
         released,
         told: if news.is_some() { told } else { vec![] },
+        reached: reached.into_inner(),
         // The change comes last: if the write breaks off, the call is repeated
         // and a letter comes twice, but none is lost.
         line: Some(post.into_iter().chain(starts).chain(news).chain(owner).chain(first).chain([written]).collect::<Vec<_>>().join("\n")),
