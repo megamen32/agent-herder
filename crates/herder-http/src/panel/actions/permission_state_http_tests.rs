@@ -53,7 +53,7 @@ async fn exact_permission_state_get_is_read_only_and_never_exposes_pending_detai
     let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","zcode",owner.clone())]),server:owner.into(),harness:"zcode".into(),host:"fixture-host".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}",listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener,crate::panel::routes(panel,None,false,false,false)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("{base}/api/sessions/zcode/fixture-session/permissions?hostId=fixture-host");
     let read = || { let client=client.clone(); let url=url.clone(); async move {
@@ -99,7 +99,7 @@ async fn retired_minimax_exec_policy_methods_do_not_call_owner() {
     let panel = Panel { sources: crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","minimax-code",owner.clone())]),server:owner.into(),harness:"minimax-code".into(),host:"fixture-host".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}",listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener,crate::panel::routes(panel,None,false,false,false)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("{base}/api/sessions/minimax-code/fixture-session/herder-exec-policy");
     assert_eq!(client.get(&url).send().await.unwrap().status(),reqwest::StatusCode::NOT_FOUND);

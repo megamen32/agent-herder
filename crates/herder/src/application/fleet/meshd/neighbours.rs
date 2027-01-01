@@ -25,6 +25,8 @@ pub struct Neighbour {
     /// Node ID, known once the neighbour has answered.
     pub host: Option<String>,
     pub instances: Vec<Value>,
+    /// The latest instance inventory explicitly covered the entire neighbour.
+    pub instances_complete: bool,
     pub sessions: Vec<Value>,
     /// Some sessions of the reachable machine are missing from `sessions`.
     pub partial: bool,
@@ -158,10 +160,11 @@ impl Neighbours {
     async fn read(&self, key: &str) -> Result<Neighbour, &'static str> {
         let reply = self.call(key, "discover_instances", json!({})).await?;
         let (host, instances) = instances(&reply, &self.local).ok_or("fleet_invalid_metadata")?;
+        let instances_complete = reply["complete"] == true && reply["next_cursor"].is_null();
         let ids = instances.iter().filter_map(|row| row["instance_ref"].as_str());
         let parts = join_all(ids.map(|id| async move { (id.to_owned(), self.sessions(key, id).await) })).await;
         let (sessions, partial, silent) = gathered(&host, parts);
-        Ok(Neighbour { key: key.into(), host: Some(host), instances, sessions, partial, silent, error: None })
+        Ok(Neighbour { key: key.into(), host: Some(host), instances, instances_complete, sessions, partial, silent, error: None })
     }
 
     /// The chats of one instance and whether these are all; nothing when it did not answer.

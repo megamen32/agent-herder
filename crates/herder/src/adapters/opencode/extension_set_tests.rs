@@ -1,4 +1,4 @@
-use super::*;
+use super::{native_skill_switch::plan_skill_switches, *};
 use serde_json::json;
 
 const HOME: &str = "/home/u";

@@ -6,6 +6,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn explicit_thread_label(id: &str, t: &Value) -> Value {
+    json!({"id":id,"title":t["name"].as_str().or_else(|| t["title"].as_str()),"cwd":t["cwd"].as_str()})
+}
+
+#[test]
+fn wait_label_never_uses_thread_preview_or_turn_content() {
+    let source = json!({"id":"thread","preview":"first user prompt","turns":[{"text":"private"}],"cwd":"/work"});
+    assert_eq!(explicit_thread_label("thread",&source),json!({"id":"thread","title":null,"cwd":"/work"}));
+    let source = json!({"id":"thread","name":"Real chat","preview":"private"});
+    assert_eq!(explicit_thread_label("thread",&source),json!({"id":"thread","title":"Real chat","cwd":null}));
+}
+
 impl CodexReader {
     pub fn inventory_thread_metadata(&mut self, id: &str, deadline: Instant) -> Option<Value> {
         self.registered_thread_metadata(id, deadline)
@@ -21,19 +33,24 @@ impl CodexReader {
         id: &str,
         deadline: Instant,
     ) -> Option<(Value, Option<std::path::PathBuf>)> {
+        let t = self.registered_thread(id, deadline)?;
+        Some(Self::registered_row(id, &t))
+    }
+
+    /// The actual title, not the ordinary listing's fallback to preview.
+    /// The same exact registered thread read excludes turns.
+    pub fn registered_thread_label(&mut self, id: &str, deadline: Instant) -> Option<Value> {
+        let t = self.registered_thread(id, deadline)?;
+        Some(explicit_thread_label(id,&t))
+    }
+
+    fn registered_thread(&mut self, id: &str, deadline: Instant) -> Option<Value> {
         let remaining = deadline.checked_duration_since(Instant::now())?;
-        let result = self
-            .connection
-            .request(
-                "thread/read",
-                json!({"threadId":id,"includeTurns":false}),
-                remaining,
-            )
-            .ok()?;
-        let t = result
-            .get("thread")
-            .filter(|t| t["id"].as_str() == Some(id))?;
-        Some(Self::registered_row(id, t))
+        let mut result = self.connection.request(
+            "thread/read", json!({"threadId":id,"includeTurns":false}), remaining,
+        ).ok()?;
+        let t = result.get_mut("thread").filter(|t| t["id"].as_str() == Some(id))?;
+        Some(t.take())
     }
 
     pub(super) fn registered_row(id: &str, t: &Value) -> (Value, Option<std::path::PathBuf>) {

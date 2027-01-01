@@ -3,6 +3,8 @@
 - [x] #2098: устранили рост legacy-файла \`src/mesh/fleet-contract.ts\`, замеченный Architecture guard: правила AHAP для адресов сохранены, устаревшие комментарии удалены.
 
 - Веб-панель: добавить поле ссылки Claude и показать ход и результат `session_export`, включая непрочитанные чаты. Сейчас экспорт по ссылке доступен через MCP.
+- [x] Canonical wait reconciliation decisions (PR #2186): extracted continuation capability, validation cancellation, unknown recovery, dependency selection and completion, trigger routing, delivery outcome and completion timestamp decisions into pure table-tested functions. Passive quiet/retry filtering now uses the pure `reconcile/decide.rs::next_check` decision; store read failures and uncertain deliveries remain eligible on the next ordinary two-second driver tick. Existing message/error text and persisted state are preserved. No independent per-rule deadline or scheduler was introduced; the next-check cadence remains owned by `automation_driver`.
+
 [Сверка 27.12 после #1430: основания и следующий шаг по каждому пункту](docs/roadmap-20261227.md)
 
 ## Очередь оставшихся задач (аудит 25.12.2026)

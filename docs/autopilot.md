@@ -83,8 +83,9 @@ The goal is kept: its run begins with the first answer in that session. A turn a
 - A new chat is held the same way until its first read, for at most an hour after the sweep first saw it: its
   `/autopilot` is not known before that read. Chats that were open when the autopilot was first turned on are not.
 - One leader reviews every chat. If it gives no answer to a result for 4 minutes, the chat is told to go on with its next
-  step, up to 3 results in a row; an answer that comes later is ignored. A result the executor itself declared done or blocked
-  always waits for the leader, and a question that never reached the leader is asked again instead.
+  step once. If the leader is silent on the next result too, the chat waits; a late answer to the superseded review is
+  ignored. This limit also applies if delivery of the automatic correction is unconfirmed. A result the executor itself
+  declared done or blocked always waits for the leader, and a question that never reached the leader is asked again instead.
 - A ChatGPT chat may stop seeing its tools. When the executor says so twice in a row, the leader answers `new_chat`: the run ends
   without a report, and herder opens a new chat of the same account with the goal and what is done. A task moves at most twice; then
   the run pauses and asks. A chat that came up without its first message gets it in place. If the

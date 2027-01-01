@@ -286,6 +286,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `isReady` | — | boolean | O | read |
 | `getExecutionProfile` | — | string dictionary | O | read |
 | `readCompletionState` | id | CodexTurnState? | O | read |
+| `observeTurn` | id, turnId?, lastMessageId? | ObserveTurnResult | O | read |
 | `validateTurnModel` | model | null | O | read |
 | `listSessions` | options?:ListSessionsOptions | AgentSession[] | R | read |
 | `listActiveSessions` | — | AgentSession[] | O | read |
@@ -393,6 +394,25 @@ the child `AgentSession` with `parentThreadId` equal to the native parent and
 `nativeInputMessageId` equal to the stored root message ID. The host skips the
 usual first `sendMessage`. Replaying the key must return the same child. A lost
 receipt after a possible post is unknown; never repost or fall back to the room.
+
+### Observing a turn for a workflow
+
+Use `observeTurn` only when it was advertised in `capabilities.methods`.
+It reads the exact session, and when `turnId` is supplied it must not use a
+different turn. An omitted `turnId` asks for the latest turn the adapter can
+observe. The caller treats `activity` only as an opaque change marker.
+No observation admits an input, settles a question, or authorizes a resend.
+
+`sessionId` echoes `id`; `turnId` echoes the supplied selector and is omitted
+when no selector was supplied. The `observation` carries `terminal_turn`,
+`activity`, `last_assistant`, and `outcome`. The latter is `{"Ok":null}` when
+there is no new final answer, `{"Ok":{"message_id":"…","text":"…"}}` for a new
+final answer, or `{"Err":"…"}` for a turn failure. The exact `lastMessageId`
+suppresses returning the same answer again; it does not change `terminal_turn`.
+When a targeted turn cannot be found, return no answer and no terminal proof.
+When a read fails, include `read_error` and no terminal proof or answer. An
+observed native form can appear as `native_question` while the turn is still
+active. It does not declare support for answering forms.
 
 ## Events (notifications)
 

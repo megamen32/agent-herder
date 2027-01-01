@@ -74,11 +74,23 @@ impl ApplicationPort for RefuseNative {
     fn call<'a>(
         &'a self,
         identity: &'a ConnectionIdentity,
-        _: catalog::Request,
+        request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let authorized =
                 matches!(identity.caller(), Caller::Principal(p) if p.id == self.principal);
+            // An offline adapter still answers the projects read with its cause
+            // and the call that helps, never with a bare refusal (2026-12-27 wish).
+            if authorized
+                && matches!(request, catalog::Request::Discover(catalog::Discover::Projects { .. }))
+            {
+                return Some(CallToolResult::structured(
+                    herder::application::fleet::meshd::fanout::projects_unavailable(&format!(
+                        "No project is shown because this instance's adapter is unavailable: {}.",
+                        self.reason
+                    )),
+                ));
+            }
             Some(CallToolResult::structured_error(json!({
                 "code":if authorized {"owner_adapter_unavailable"} else {"unauthorized"},
                 "reason":if authorized {self.reason.clone()} else {"unauthorized".into()},
@@ -352,7 +364,10 @@ pub(super) fn build_with_reason(
 
 #[cfg(test)]
 mod export_diagnostic_tests {
-    use super::export_failure_reason;
+    use super::{export_failure_reason, RefuseNative};
+    use herder::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
+    use herder::mcp::{catalog, transport::ApplicationPort};
+    use serde_json::json;
 
     #[test]
     fn auth_failure_hides_startup_diagnostic() {
@@ -361,6 +376,33 @@ mod export_diagnostic_tests {
             export_failure_reason("owner_adapter_unavailable", "startup"),
             Some("startup")
         );
+    }
+
+    #[tokio::test]
+    async fn projects_read_names_the_cause_when_the_adapter_is_offline() {
+        let refuse = RefuseNative {
+            principal: PrincipalId("owner".into()),
+            reason: "startup failed".into(),
+        };
+        let principal = ConnectionIdentity::new(
+            Caller::Principal(VerifiedPrincipal { id: PrincipalId("owner".into()) }),
+            None,
+        );
+        let request = catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None });
+        let answer = refuse.call(&principal, request).await.unwrap();
+        assert_eq!(answer.is_error, Some(false));
+        let payload = answer.structured_content.unwrap();
+        assert_eq!(payload["projects"], json!([]));
+        assert_eq!(payload["complete"], json!(false));
+        assert_eq!(payload["reason"], json!("No project is shown because this instance's adapter is unavailable: startup failed."));
+        assert_eq!(payload["help"], json!(herder::application::fleet::meshd::fanout::PROJECTS_HELP));
+        let stranger = ConnectionIdentity::new(
+            Caller::Principal(VerifiedPrincipal { id: PrincipalId("other".into()) }),
+            None,
+        );
+        let request = catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None });
+        let answer = refuse.call(&stranger, request).await.unwrap();
+        assert_eq!(answer.is_error, Some(true));
     }
 
     #[test]
