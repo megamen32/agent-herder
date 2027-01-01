@@ -6,6 +6,8 @@ pub(crate) enum AdapterStartup {
     Ready,
     NotInstalled,
     NeedsConfiguration,
+    ExecutableMissing,
+    ExecutableRefused,
 }
 
 #[derive(Clone)]
@@ -51,8 +53,8 @@ impl OpenedOwner {
         }
     }
 
-    pub(crate) fn adapter_offline_at_launch(&self) -> bool {
-        matches!(self.adapter_startup, Some(AdapterStartup::NotInstalled | AdapterStartup::NeedsConfiguration))
+    pub fn adapter_offline_at_launch(&self) -> bool {
+        !matches!(self.adapter_startup, None | Some(AdapterStartup::Ready))
     }
 
     pub(super) fn with_fingerprint(mut self, fingerprint: Option<String>) -> Self {

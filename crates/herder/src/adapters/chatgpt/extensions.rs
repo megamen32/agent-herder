@@ -90,6 +90,18 @@ pub(crate) fn named<'a>(listing: &'a Listing, name: &str) -> Result<Option<&'a P
     }
 }
 
+/// The saved app is an account-scoped grant, not permission to create or replace a server.
+pub(crate) fn saved_app(plugin: Option<&Plugin>) -> Result<&Plugin, &'static str> {
+    let plugin = plugin.ok_or("not_found_in_scope")?;
+    if !plugin.enabled {
+        return Err("chatgpt_saved_app_disabled");
+    }
+    if !plugin.app.as_deref().is_some_and(plain_id) {
+        return Err("chatgpt_saved_app_not_recognized");
+    }
+    Ok(plugin)
+}
+
 /// Only a whole list proves that an app is gone.
 pub(crate) fn gone(listing: &Listing, id: &str) -> bool {
     listing.complete && listing.plugins.iter().all(|plugin| plugin.id != id)
@@ -175,6 +187,46 @@ pub(crate) fn connected(page: &AppPage) -> Option<bool> {
         Some(_) => Some(false),
         None if page.connect => Some(false),
         None => None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum SavedConnection {
+    Connect,
+    Report(ExtensionOutcome),
+}
+
+/// Incomplete link observations are not a reason to submit a second connection.
+pub(crate) fn saved_connection(page: &AppPage) -> SavedConnection {
+    match &page.links {
+        None => SavedConnection::Report(ExtensionOutcome::NotConfirmed),
+        Some(links) if links.iter().any(|state| state == "ACTIVE") => {
+            SavedConnection::Report(ExtensionOutcome::Working)
+        }
+        Some(_) if page.connect => SavedConnection::Connect,
+        Some(_) => SavedConnection::Report(ExtensionOutcome::NotConnected),
+    }
+}
+
+/// A newly created app changed the account before Connect. For enable-by-name,
+/// only a confirmed new link counts, and readback must name the same account app.
+#[derive(Clone, Copy)]
+pub(crate) enum ConnectEffect<'a> {
+    Created,
+    Existing,
+    Saved(&'a Plugin),
+}
+
+impl ConnectEffect<'_> {
+    pub(crate) fn changed(self, linked: bool) -> bool {
+        matches!(self, Self::Created) || (linked && matches!(self, Self::Saved(_)))
+    }
+
+    pub(crate) fn accepts(self, plugin: &Plugin) -> bool {
+        match self {
+            Self::Saved(wanted) => wanted.id == plugin.id && wanted.app == plugin.app,
+            _ => true,
+        }
     }
 }
 
