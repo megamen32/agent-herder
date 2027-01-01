@@ -593,6 +593,10 @@ mod observed_prompt_tests {
             "an explicit failed reply does not become a successful answer");
         partial["page"]["messages"][3]["completionStatus"] = json!("finished_successfully");
         partial["page"]["ended_message_ids"] = json!([]);
+        partial["page"]["messages"][3]["nativeParentMessageId"] = json!("other");
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None),
+            "native parent contradicts the observed prompt");
+        partial["page"]["messages"][3]["nativeParentMessageId"] = json!("observed");
         assert_eq!(remote_observed_answer(&status,&partial,None,"observed").unwrap().unwrap().message_id, "right");
         let mut duplicate = page.clone();
         duplicate["page"]["messages"][4]["id"]=json!("observed");
