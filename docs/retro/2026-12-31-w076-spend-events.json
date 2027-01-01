@@ -1,0 +1,377 @@
+{
+  "format": "w076-1",
+  "day_basis": "UTC date of session_message.time_created (Unix ms), not session ID",
+  "source_commit": "cad7d1f3efe7ec57035d433db66ec731964b9a04",
+  "herder_revision": "6b9317653b93f257e6d4cbdbf84117a082ecb132",
+  "harness_version": "2.6.7",
+  "account": "maha",
+  "model": "opencodex/maha/gpt-6-luna",
+  "package_deadline_seconds": 180,
+  "runs": [
+    {
+      "run": "pair1A",
+      "issued_at": "2026-12-31T17:40:54.669592+00:00",
+      "collector_accepted": false,
+      "collector_seconds": 180,
+      "tasks": [
+        {
+          "task": "opencode",
+          "role": "worker",
+          "native_session_id": "ses_d32cf3c42ffe8tWnd7IODWzxCw",
+          "prompt_sha256": "1b1dd2805948604824ae8c85989dbaf7ba9ad6bb7b4702baae73b322d42209b4",
+          "events": [
+            {
+              "native_event_id": "msg_2cd30c49c001OYC5A8i7JXB3lA",
+              "occurred_at": "2026-12-31T17:40:55.072+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 3077,
+              "output_with_reasoning": 23,
+              "cache_read": 0,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd30d54b001BulPLo73gblcjP",
+              "occurred_at": "2026-12-31T17:40:59.343+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 1860,
+              "output_with_reasoning": 70,
+              "cache_read": 3074,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd30e073001hxr8EiOX1OJWIH",
+              "occurred_at": "2026-12-31T17:41:02.201+00:00",
+              "finish": "stop",
+              "fresh_input": 7612,
+              "output_with_reasoning": 219,
+              "cache_read": 4931,
+              "cache_write": 0
+            }
+          ],
+          "collector_accepted": false,
+          "terminal_answer": "For OpenCode, each assistant call is allocated using `session_message.time_created`—the SQLite column, not a timestamp in the message JSON. The query selects it at [sources.rs:34](crates/herder/src/adapters/worker_usage/jobs/sources.rs#L34), and passes its value to `Cursor::add` after integer division by `1000` at [sources.rs:65-66](crates/herder/src/adapters/worker_usage/jobs/sources.rs#L65-L66). So the source unit is milliseconds; there is no fallback timestamp.\n\n`Cursor::add` converts the resulting Unix timestamp in seconds to a UTC day key with `div_euclid(86400)` at [jobs.rs:39-44](crates/herder/src/adapters/worker_usage/jobs.rs#L39-L44). The query also filters on `time_created >= start * 1000` ([sources.rs:28-40](crates/herder/src/adapters/worker_usage/jobs/sources.rs#L28-L40)).",
+          "native_completed_at": "2026-12-31T17:41:08.191+00:00",
+          "herder_read": "no_completed_assistant"
+        },
+        {
+          "task": "claude",
+          "role": "worker",
+          "native_session_id": "ses_d32cf3c22ffeJRRLDjW7dsRwgx",
+          "prompt_sha256": "85fe81aa9c6b587f6a3995e9a3b745ce0b1f52d69a8eacfc2a7d0ab1d29e33b4",
+          "events": [
+            {
+              "native_event_id": "msg_2cd30c475001IG1QX0WhxEsQfr",
+              "occurred_at": "2026-12-31T17:40:55.036+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 3062,
+              "output_with_reasoning": 86,
+              "cache_read": 0,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd30d511001kJ2X3wc6KGroe4",
+              "occurred_at": "2026-12-31T17:40:59.286+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 6662,
+              "output_with_reasoning": 32,
+              "cache_read": 3059,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd30dd5d001ocd4f5Csx4cEkz",
+              "occurred_at": "2026-12-31T17:41:01.409+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 83,
+              "output_with_reasoning": 32,
+              "cache_read": 9718,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd30e6cd0010TRjUDiFAMm5lp",
+              "occurred_at": "2026-12-31T17:41:03.827+00:00",
+              "finish": "stop",
+              "fresh_input": 2864,
+              "output_with_reasoning": 183,
+              "cache_read": 9798,
+              "cache_write": 0
+            }
+          ],
+          "collector_accepted": false,
+          "terminal_answer": "A call is dated from the event timestamp: `payload.timestamp` first, then `created_at`, then top-level `timestamp`—all must be RFC 3339 strings. The parser converts the parsed timestamp to Unix seconds (`DateTime::timestamp()`), then computes the day as `t.div_euclid(86400)` (UTC Unix-day buckets). See `claude.rs:17–22` and `:31–35`.\n\nFor history API events, `history.rs:31–33` uses that same `at(v)` timestamp and stores it as `created_at`; subsequent accounting still goes through `consume` (`history.rs:63`, `:117–119`). The chosen timestamp therefore assigns both assistant and result events to a day; the result’s usage is not dated by a separate field (`claude.rs:36–60`, `:70–105`).",
+          "native_completed_at": "2026-12-31T17:41:08.758+00:00",
+          "herder_read": "not attempted by collector"
+        }
+      ],
+      "usage": {
+        "calls": 7,
+        "fresh_input": 25220,
+        "output_with_reasoning": 645,
+        "cache_read": 30580,
+        "cache_write": 0
+      },
+      "native_completion_seconds": 14.088,
+      "herder_cost_read": {
+        "issues": [
+          "OpenCode unavailable"
+        ],
+        "observed_records": 0
+      }
+    },
+    {
+      "run": "pair1B",
+      "issued_at": "2026-12-31T17:45:10.947422+00:00",
+      "collector_accepted": false,
+      "collector_seconds": 180,
+      "tasks": [
+        {
+          "task": "opencode",
+          "role": "worker",
+          "native_session_id": "ses_d32cb53d6ffedouEMg4Ok0yslr",
+          "prompt_sha256": "1b1dd2805948604824ae8c85989dbaf7ba9ad6bb7b4702baae73b322d42209b4",
+          "events": [
+            {
+              "native_event_id": "msg_2cd34acd7001B4Uepaslz6z2XY",
+              "occurred_at": "2026-12-31T17:45:11.131+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 3077,
+              "output_with_reasoning": 99,
+              "cache_read": 0,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd34bf74001GXr9TtLUGQP8WQ",
+              "occurred_at": "2026-12-31T17:45:15.895+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 2912,
+              "output_with_reasoning": 28,
+              "cache_read": 3074,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd34d10d001JBU8wYRuwXax21",
+              "occurred_at": "2026-12-31T17:45:20.402+00:00",
+              "finish": "stop",
+              "fresh_input": 4762,
+              "output_with_reasoning": 167,
+              "cache_read": 5983,
+              "cache_write": 0
+            }
+          ],
+          "collector_accepted": false,
+          "terminal_answer": "For an OpenCode assistant call, Herder uses `session_message.time_created`—not a timestamp from the message JSON. The query selects assistant rows by that column, and `Cursor::add` receives its value divided by `1000` (`sources.rs:34–40, 65–67`).\n\nThere is **no timestamp fallback**: the parser does not check `$.time.completed` for the call’s timestamp. That field is only used to decide whether to skip a row whose tokens are missing (`sources.rs:34, 48–53`).\n\n`time_created` is treated as milliseconds; integer division converts it to Unix seconds. `Cursor::add` maps seconds to a UTC epoch day using `at.div_euclid(86400)` (`jobs.rs:38–45`).",
+          "native_completed_at": "2026-12-31T17:45:26.082+00:00"
+        },
+        {
+          "task": "claude",
+          "role": "worker",
+          "native_session_id": "ses_d32cb53d4ffeqTNvqN49Cf1cG7",
+          "prompt_sha256": "85fe81aa9c6b587f6a3995e9a3b745ce0b1f52d69a8eacfc2a7d0ab1d29e33b4",
+          "events": [
+            {
+              "native_event_id": "msg_2cd34acf3001j4AuFGsfRr61vC",
+              "occurred_at": "2026-12-31T17:45:11.159+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 3062,
+              "output_with_reasoning": 77,
+              "cache_read": 0,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd34bcdd001UbyJC7do6dE8tF",
+              "occurred_at": "2026-12-31T17:45:15.234+00:00",
+              "finish": "stop",
+              "fresh_input": 3430,
+              "output_with_reasoning": 218,
+              "cache_read": 3059,
+              "cache_write": 0
+            }
+          ],
+          "collector_accepted": true,
+          "terminal_answer": "The parser uses the first available **RFC 3339 string**, in this order:\n\n1. `payload.timestamp`\n2. `created_at`\n3. `timestamp`\n\nIt parses that value to Unix seconds, then assigns the day with `t.div_euclid(86400)`—whole 86,400-second Unix-day buckets, not local calendar time. See `crates/herder/src/adapters/worker_usage/jobs/claude.rs:17–22` and `:31–35`.",
+          "native_completed_at": "2026-12-31T17:45:21.056+00:00"
+        }
+      ],
+      "usage": {
+        "calls": 5,
+        "fresh_input": 17243,
+        "output_with_reasoning": 589,
+        "cache_read": 12116,
+        "cache_write": 0
+      },
+      "native_completion_seconds": 15.135
+    },
+    {
+      "run": "pair2B",
+      "issued_at": "2026-12-31T17:48:14.339370+00:00",
+      "collector_accepted": true,
+      "collector_seconds": 16.626,
+      "tasks": [
+        {
+          "task": "opencode",
+          "role": "worker",
+          "native_session_id": "ses_d32c88768ffezacMk5sNJHhGb0",
+          "prompt_sha256": "1b1dd2805948604824ae8c85989dbaf7ba9ad6bb7b4702baae73b322d42209b4",
+          "events": [
+            {
+              "native_event_id": "msg_2cd37793d001asNvJ464TOcCQ6",
+              "occurred_at": "2026-12-31T17:48:14.528+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 3077,
+              "output_with_reasoning": 94,
+              "cache_read": 0,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd378884001frhlcGCgk0fAki",
+              "occurred_at": "2026-12-31T17:48:18.439+00:00",
+              "finish": "stop",
+              "fresh_input": 9027,
+              "output_with_reasoning": 230,
+              "cache_read": 3074,
+              "cache_write": 0
+            }
+          ],
+          "collector_accepted": true,
+          "terminal_answer": "OpenCode allocates each assistant call by `session_message.time_created` in the SQLite database—not by a timestamp inside the message JSON. The query selects that field for `type='assistant'` messages ([`sources.rs:34`](crates/herder/src/adapters/worker_usage/jobs/sources.rs#L34)); there is **no timestamp fallback**. It is treated as milliseconds since Unix epoch: the value is divided by 1000 before `Cursor::add` ([`sources.rs:65-67`](crates/herder/src/adapters/worker_usage/jobs/sources.rs#L65-L67)). `Cursor::add` assigns the day with `at.div_euclid(86400)`, i.e. whole Unix-epoch days in UTC ([`jobs.rs:39-44`](crates/herder/src/adapters/worker_usage/jobs.rs#L39-L44)). The query’s `start * 1000` condition is also in milliseconds ([`sources.rs:27-39`](crates/herder/src/adapters/worker_usage/jobs/sources.rs#L27-L39)).",
+          "native_completed_at": "2026-12-31T17:48:24.537+00:00"
+        },
+        {
+          "task": "claude",
+          "role": "worker",
+          "native_session_id": "ses_d32c88769ffe6czfC3RtC3GW1b",
+          "prompt_sha256": "85fe81aa9c6b587f6a3995e9a3b745ce0b1f52d69a8eacfc2a7d0ab1d29e33b4",
+          "events": [
+            {
+              "native_event_id": "msg_2cd377922001qwmlXK6tz3Yy7D",
+              "occurred_at": "2026-12-31T17:48:14.502+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 3062,
+              "output_with_reasoning": 82,
+              "cache_read": 0,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd37884c001M6ANZcAcfVWDCb",
+              "occurred_at": "2026-12-31T17:48:18.384+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 1478,
+              "output_with_reasoning": 31,
+              "cache_read": 3059,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd379195001nKiJPBRnjjqSRm",
+              "occurred_at": "2026-12-31T17:48:20.761+00:00",
+              "finish": "stop",
+              "fresh_input": 3384,
+              "output_with_reasoning": 352,
+              "cache_read": 4534,
+              "cache_write": 0
+            }
+          ],
+          "collector_accepted": true,
+          "terminal_answer": "The parser uses the first available RFC 3339 **string**, in this order: `payload.timestamp` → `created_at` → top-level `timestamp` ([`claude.rs:17–22`](crates/herder/src/adapters/worker_usage/jobs/claude.rs#L17-L22)). It parses that value to Unix **seconds**; invalid timestamps are skipped, with no fallback after a present but invalid value.\n\nThe day key is `timestamp_seconds.div_euclid(86400)` ([`claude.rs:31–35`](crates/herder/src/adapters/worker_usage/jobs/claude.rs#L31-L35)): whole 86,400-second UTC Unix days, including correct flooring before the epoch. That key is used for both assistant records and result/model-usage records ([`claude.rs:36–60`](crates/herder/src/adapters/worker_usage/jobs/claude.rs#L36-L60), [`claude.rs:97–105`](crates/herder/src/adapters/worker_usage/jobs/claude.rs#L97-L105)).",
+          "native_completed_at": "2026-12-31T17:48:30.895+00:00"
+        }
+      ],
+      "usage": {
+        "calls": 5,
+        "fresh_input": 20028,
+        "output_with_reasoning": 789,
+        "cache_read": 10667,
+        "cache_write": 0
+      },
+      "native_completion_seconds": 16.556
+    },
+    {
+      "run": "pair2A",
+      "issued_at": "2026-12-31T17:48:36.796003+00:00",
+      "collector_accepted": false,
+      "collector_seconds": 180,
+      "tasks": [
+        {
+          "task": "opencode",
+          "role": "worker",
+          "native_session_id": "ses_d32c82f15ffeMxjfku177NnyPd",
+          "prompt_sha256": "1b1dd2805948604824ae8c85989dbaf7ba9ad6bb7b4702baae73b322d42209b4",
+          "events": [
+            {
+              "native_event_id": "msg_2cd37d1a1001Y9ad8BL3AUMGRl",
+              "occurred_at": "2026-12-31T17:48:37.156+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 3077,
+              "output_with_reasoning": 64,
+              "cache_read": 0,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd37e220001kyik2S8oKhybjP",
+              "occurred_at": "2026-12-31T17:48:41.380+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 2877,
+              "output_with_reasoning": 28,
+              "cache_read": 3074,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd37e94f001V9wNJvAGqWZGvy",
+              "occurred_at": "2026-12-31T17:48:43.219+00:00",
+              "finish": "stop",
+              "fresh_input": 4762,
+              "output_with_reasoning": 186,
+              "cache_read": 5948,
+              "cache_write": 0
+            }
+          ],
+          "collector_accepted": false,
+          "terminal_answer": "For OpenCode, each assistant call is dated from `session_message.time_created` in the SQLite database—not `data.time.completed`. The query selects that column (and filters it against the window start); there is **no timestamp fallback**. `time_created` is treated as milliseconds since Unix epoch and integer-divided by 1,000 to seconds before adding the call. The day key is `at.div_euclid(86400)`, giving the UTC Unix-epoch day.\n\nReferences: [`sources.rs:34-40`](crates/herder/src/adapters/worker_usage/jobs/sources.rs#L34-L40), [`sources.rs:65-75`](crates/herder/src/adapters/worker_usage/jobs/sources.rs#L65-L75), [`jobs.rs:39-45`](crates/herder/src/adapters/worker_usage/jobs.rs#L39-L45).",
+          "native_completed_at": "2026-12-31T17:48:51.256+00:00",
+          "herder_read": "same terminal ID and text"
+        },
+        {
+          "task": "claude",
+          "role": "worker",
+          "native_session_id": "ses_d32c82f4fffe3ekBuDfD1S9zl2",
+          "prompt_sha256": "85fe81aa9c6b587f6a3995e9a3b745ce0b1f52d69a8eacfc2a7d0ab1d29e33b4",
+          "events": [
+            {
+              "native_event_id": "msg_2cd37d164001cndr2cOwlzUaBm",
+              "occurred_at": "2026-12-31T17:48:37.097+00:00",
+              "finish": "tool-calls",
+              "fresh_input": 3062,
+              "output_with_reasoning": 75,
+              "cache_read": 0,
+              "cache_write": 0
+            },
+            {
+              "native_event_id": "msg_2cd37e1e4001eUFz5IaxiMBc1W",
+              "occurred_at": "2026-12-31T17:48:41.320+00:00",
+              "finish": "stop",
+              "fresh_input": 3428,
+              "output_with_reasoning": 328,
+              "cache_read": 3059,
+              "cache_write": 0
+            }
+          ],
+          "collector_accepted": false,
+          "terminal_answer": "The parser uses the first **string-valued** timestamp field in this order: `payload.timestamp`, then top-level `created_at`, then top-level `timestamp` (`crates/herder/src/adapters/worker_usage/jobs/claude.rs:17–22`). It parses that value as RFC 3339 and converts it to Unix **seconds**. The selected field must parse successfully; a malformed timestamp does not trigger a later fallback.\n\nFor allocation, it computes the day as `timestamp_seconds.div_euclid(86400)` (`claude.rs:31–35`). So the day boundary is UTC midnight, represented as an epoch-day number. Result usage is added under that day (`claude.rs:70–75, 97–106`); assistant calls use the same timestamp helper (`claude.rs:31–34, 36–40`).",
+          "native_completed_at": "2026-12-31T17:48:50.129+00:00",
+          "herder_read": "same terminal ID and text"
+        }
+      ],
+      "usage": {
+        "calls": 5,
+        "fresh_input": 17206,
+        "output_with_reasoning": 681,
+        "cache_read": 12081,
+        "cache_write": 0
+      },
+      "native_completion_seconds": 14.46,
+      "herder_cost_read": {
+        "issues": [],
+        "observed_records": 5,
+        "matches_native": true
+      }
+    }
+  ]
+}
