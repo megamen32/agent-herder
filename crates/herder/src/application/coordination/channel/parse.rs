@@ -257,9 +257,14 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
         Entry::Wake {
             from, up_to, at_ms, given, unconfirmed, failed, session,
         } => {
-            let session = session.or_else(|| channel.members.get(&from)?.session.clone());
-            if let Some(session) = session {
-                observe_wake(channel, &from, &session, at_ms, failed.is_some());
+            // Forwarded receipts mark individual letters given without waking a session.
+            let forwarded_receipt =
+                session.is_none() && up_to == 0 && !given.is_empty() && failed.is_none() && !unconfirmed;
+            if !forwarded_receipt {
+                let session = session.or_else(|| channel.members.get(&from)?.session.clone());
+                if let Some(session) = session {
+                    observe_wake(channel, &from, &session, at_ms, failed.is_some());
+                }
             }
             let up_to = up_to.min(channel.last_seq);
             let sure = failed.is_none() && !unconfirmed;

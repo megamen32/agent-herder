@@ -152,6 +152,8 @@ fn a_member_holds_six_items_and_the_least_loaded_counts_its_room() {
 
 #[test]
 fn offer_uses_the_last_wake_of_the_bound_session_even_during_retry() {
+    use super::super::mailbox_address::{forward_outcome, Forward};
+
     let a = join("maha-dot", "chatgpt:a");
     let b = join("pro100-dot", "chatgpt:b");
     let wake = |minute: i64, failed: Option<&str>, unconfirmed: bool| format!("{}\n", json!({
@@ -165,6 +167,15 @@ fn offer_uses_the_last_wake_of_the_bound_session_even_during_retry() {
     let busy = wake(5, Some("node_busy"), false);
     let retrying = retry(7, "chatgpt:a");
     let ok = wake(6, None, false);
+    let forwarded = forward_outcome(&fold(&a), &Forward {
+        target: "other".into(),
+        author: "lead".into(),
+        text: "A letter already delivered in the source topic".into(),
+        tag: None,
+        to: vec!["maha-dot".into()],
+        nonce: "forward-receipt".into(),
+        given_to: Some("maha-dot".into()),
+    }, 8 * MIN, &at(8), "forwarded-letter").line.expect("forwarded letter and receipt");
     let rebound = format!("{}\n", json!({
         "type":"join","from":"maha-dot","session":"chatgpt:new","at":at(6)
     }));
@@ -176,6 +187,7 @@ fn offer_uses_the_last_wake_of_the_bound_session_even_during_retry() {
         ("last failure even when not capacity", a.clone() + &wake(6, Some("source_unavailable"), false), b.clone(), true),
         ("later success here", a.clone() + &busy + &ok, b.clone(), false),
         ("later success elsewhere", a.clone() + &busy, b.clone() + &a + &ok, false),
+        ("forwarding a receipt is not a later success", a.clone() + &retrying, b.clone() + &a + &forwarded, true),
         ("retry later than success elsewhere", a.clone() + &retrying, b.clone() + &a + &ok, true),
         ("same time conflict fails open", a.clone() + &retrying, b.clone() + &a + &wake(7, None, false), false),
         ("unknown outcome is not a failure", a.clone() + &busy + &wake(6, None, true), b.clone(), false),
