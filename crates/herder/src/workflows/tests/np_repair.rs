@@ -12,6 +12,7 @@ struct NoticePlace {
     severity: &'static str,
     enabled: bool,
     take_at_cancel: bool,
+    filing_failures: usize,
     filed: usize,
     claims: usize,
     heartbeats: usize,
@@ -24,7 +25,7 @@ impl NoticePlace {
     fn new(severity: &'static str) -> Self {
         Self {
             clock: 1_800_000_000_000, row: None, item: None, severity, enabled: true,
-            take_at_cancel: false, filed: 0, claims: 0, heartbeats: 0, relayed: 0,
+            take_at_cancel: false, filing_failures: 0, filed: 0, claims: 0, heartbeats: 0, relayed: 0,
             direct: 0, report: None,
         }
     }
@@ -77,6 +78,10 @@ impl NoticePlace {
                         Ok(json!({"run":{"state":"waiting","named_ask_sessions":{"native-np-repair-dlv_one":CHILD}}}))
                     }
                     (_, Some("workflow_get")) => Ok(json!({"automations":[{"enabled": self.enabled,"trigger":{"cron":"* * * * *"}}]})),
+                    (_, Some("goal_set")) if args["guard"] == "file_once" && self.filing_failures > 0 => {
+                        self.filing_failures -= 1;
+                        Err("fixture filing refused before admission".into())
+                    }
                     (_, Some("goal_set")) if args["guard"] == "file_once" => {
                         if self.item.is_none() {
                             self.filed += 1;
@@ -89,7 +94,7 @@ impl NoticePlace {
                             assert!(text.contains("hosts one and two") && text.contains("https://np.example/admin/?history=inc-many"));
                             assert!(text.contains("Never delete data") && text.contains("result"));
                             assert!(args["check"].as_str().unwrap().contains("source"));
-                            self.item = Some(json!({"id":args["id"],"state":"open","route":[{"instance":"allowed","model":"allowed"}]}));
+                            self.item = Some(json!({"id":args["id"],"state":args["state"],"note":args["note"],"route":[{"instance":"allowed","model":"allowed"}]}));
                         }
                         Ok(json!({"task":self.item}))
                     }
@@ -165,7 +170,8 @@ fn claimed_job_is_one_item_across_runs_and_returns_the_closed_result() {
 fn critical_timeout_or_disabled_handout_reserves_only_an_unheld_item() {
     let source = source();
     for (severity, enabled, take_at_cancel, direct) in [
-        ("critical", true, false, 1), ("emergency", true, true, 0), ("warning", false, false, 1),
+        ("critical", true, false, 1), ("critical", false, false, 1),
+        ("emergency", true, true, 0), ("warning", false, false, 0), ("unknown", false, false, 0),
     ] {
         let mut np = NoticePlace::new(severity);
         np.enabled = enabled;
@@ -177,7 +183,29 @@ fn critical_timeout_or_disabled_handout_reserves_only_an_unheld_item() {
             np.run(&source);
         }
         assert_eq!((np.filed, np.direct), (1, direct), "{severity}");
+        if severity == "warning" || severity == "unknown" {
+            np.clock += 900_000;
+            np.run(&source);
+            assert_eq!((np.claims, np.filed, np.direct), (1, 1, 0), "{severity}");
+            assert_eq!(np.item.as_ref().unwrap()["state"], "open");
+            assert!(np.heartbeats >= 2);
+        }
     }
+}
+
+#[test]
+fn ordinary_filing_failure_retries_the_same_item_without_tombstone_or_direct_start() {
+    let source = source();
+    let mut np = NoticePlace::new("warning");
+    np.filing_failures = 1;
+    np.run(&source);
+    assert_eq!((np.claims, np.filed, np.direct), (1, 0, 0));
+    assert!(np.item.is_none(), "ordinary failure must not file a reserve tombstone");
+    np.clock += 900_000;
+    np.run(&source);
+    assert_eq!((np.claims, np.filed, np.direct), (1, 1, 0));
+    assert_eq!(np.item.as_ref().unwrap()["state"], "open");
+    assert!(np.heartbeats >= 2);
 }
 
 #[test]
@@ -199,6 +227,8 @@ export default function main() {
     move({...open, state: "active", assignee: "worker"}, 180000),
     move({...open, state: "cancelled", note: "np-repair: direct reserve (another key)"}, 180000),
     move({...open, state: "cancelled", note: "np-repair: direct reserve (k)"}, 180000),
+    queueMove(open, "k", {...known, incident: {severity: "warning"}}, 0, 900000, false),
+    queueMove({...open, state: "cancelled", note: "np-repair: direct reserve (k)"}, "k", {...known, incident: {severity: "warning"}}, 0, 900000, false),
   ], report: reportBody("k", answer, known), route };
 }
 "#;
@@ -207,7 +237,7 @@ export default function main() {
         panic!("pure np-repair policy did not complete");
     };
     assert_eq!(value["kinds"], json!(["S", "M", "L"]));
-    assert_eq!(value["moves"], json!(["wait", "cancel", "wait", "report", "direct"]));
+    assert_eq!(value["moves"], json!(["wait", "cancel", "wait", "report", "direct", "wait", "report"]));
     assert_eq!(value["report"]["outcome"], "needs_owner");
     assert_eq!(value["report"]["options"].as_array().unwrap().len(), 4);
     assert_eq!(value["route"], json!([]));
