@@ -645,7 +645,7 @@ function draw() {
   section(box, "Вы ответили", v.answered, told);
   const activityNow = activity(got.goals, got.tasks, Date.now());
   const distinct = rows => rows.filter(r => !activityNow.mirrored.has(activityKey(r.topic, r.id)));
-  whoDoesWhat(box, activityNow, noRuns ? [] : seen.work, { el, track, link, folded, openChat: url => ask("ui/open-link", { url }).catch(() => {}) });
+  whoDoesWhat(box, activityNow, got.tasks, noRuns ? [] : seen.work, { el, track, link, folded, openChat: url => ask("ui/open-link", { url }).catch(() => {}) });
   planned(box, filterPlan(roots, hidden));
   section(box, "Сейчас в работе", distinct(v.work), r => {
     const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));

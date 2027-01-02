@@ -407,3 +407,27 @@ test("paired wait snapshots render only after both sources update", async () => 
   await going;
   assert.deepEqual(seen, ["list", "runs", "show"]);
 });
+
+const crewPure = new Function(`${pure}${activityPure};return{crew,shortLine}`)();
+
+test("executors form one node each, however many there are, one-off workers together and last", () => {
+  const row = (from, status, text = "Чиню поиск") => ({ topic: "t", from, status, text });
+  const nodes = crewPure.crew([
+    row("herder-hands-job-0123456789abcdef0123", "active"), row("herder-hands-job-fedcba9876543210fedc", "active"),
+    row("herder-hands-job-00000000000000000000", "active"), row("maha-dot~44523ee0", "blocked"),
+    row("pro100-dot", "active"), row("pro100-dot", "active"),
+  ], []);
+  assert.deepEqual(nodes.map(n => [n.name, n.rows.length]), [["pro100-dot", 2], ["maha-dot", 1], ["Разовые исполнители", 3]]);
+  assert.deepEqual(nodes[1].counts, { active: 0, blocked: 1, quiet: 0 });
+  assert.deepEqual(crewPure.crew([], []), []);
+});
+
+test("a branch line is short: the Russian title, else the first sentence of the goal", () => {
+  const goal = { topic: "t", item: "x", text: "Переношу Notice Place в K3s. Потом проверю вход и звонки." };
+  assert.equal(crewPure.shortLine(goal, "Перенести Notice Place"), "Перенести Notice Place");
+  assert.equal(crewPure.shortLine(goal, "Move the service"), "Переношу Notice Place в K3s");
+  assert.equal(crewPure.shortLine(goal), "Переношу Notice Place в K3s");
+  const long = crewPure.shortLine({ text: "слово ".repeat(60) });
+  assert.ok(long.length <= 91 && long.endsWith("…"));
+  assert.equal(crewPure.shortLine({ text: "", item: "bez-cases" }), "bez-cases");
+});
