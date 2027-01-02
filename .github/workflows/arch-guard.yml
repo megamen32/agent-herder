@@ -1,17 +1,18 @@
 name: Architecture guard
 on:
+  workflow_call:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, edited]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, edited, closed]
 
 # A newer commit ends the check of the older one instead of queueing behind it.
 concurrency:
-  group: arch-guard-${{ github.ref }}
+  group: arch-guard-${{ github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'full-ci' && github.run_id || 'active' }}
   cancel-in-progress: true
 
 jobs:
   arch-guard:
     # A draft is only compiled (fleet-session.yml); this begins when it is marked ready, or with the label full-ci.
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci')) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')
     name: Architecture guard
     runs-on: ubuntu-latest
     steps:
@@ -22,15 +23,12 @@ jobs:
           persist-credentials: false
       - name: Check architecture limits
         run: scripts/arch-guard.sh
-      # Only on pull requests: an expired date must not stop a release or a push to main.
-      - name: Check removal dates of deprecated code
-        env:
-          REMOVE_AFTER_OK: ${{ contains(github.event.pull_request.labels.*.name, 'expired-ok') && '1' || '0' }}
+      - name: Check CI marks
+        uses: ./.github/actions/ci-marks
+        with:
+          base: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          joined: ${{ github.event_name == 'push' && github.ref == 'refs/heads/integration' }}
+      - name: Run native tests
         run: |
           python3 -m pip install --quiet pytest
-          python3 -m pytest -q tests/native/test_check_remove_after.py tests/native/test_check_replaced_code.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_full_build_once.py tests/native/test_tested_tree.py tests/native/test_traz.py
-          python3 scripts/check_remove_after.py
-      - name: Check replaced code
-        uses: ./.github/actions/replaced-code-check
-        with:
-          base: ${{ github.event.pull_request.base.sha }}
+          python3 -m pytest -q tests/native/test_ci_marks.py tests/native/test_check_replaced_code.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_standing_integration.py tests/native/test_ci_docs_only.py tests/native/test_full_build_once.py tests/native/test_called_workflow_permissions.py tests/native/test_tested_tree.py tests/native/test_traz.py

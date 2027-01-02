@@ -5,7 +5,7 @@ use herder::{
         ahap::AhapError,
         ahap_opencode::AhapOpenCode,
         codex::read::CodexReader,
-        harness_files::{self, FileHarness, codex_skills},
+        harness_files::{self, codex_skills, FileHarness},
         opencode::{
             connection::OpenCodeConnection,
             extension_set,
@@ -13,17 +13,17 @@ use herder::{
         },
     },
     auth::identity::{Caller, ConnectionIdentity},
-    domain::extension_change::{ExtensionAction, ExtensionChange, plan_change},
-    domain::extensions::{ExtensionCaps, ExtensionKind, ListPlan, plan_list, valid_project},
+    domain::extension_change::{plan_change, ExtensionAction, ExtensionChange},
+    domain::extensions::{plan_list, valid_project, ExtensionCaps, ExtensionKind, ListPlan},
     mcp::catalog::{Discover, Request},
 };
 use rmcp::model::CallToolResult;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 pub enum Source<'a> {
     OpenCode(&'a OpenCodeConnection),
-    Ahap(&'a Arc<AhapOpenCode>),
+    Ahap(&'a Arc<AhapOpenCode>, Option<&'a herder::adapters::hook_profiles::inventory::ClaudeProfile>),
     Codex(&'a FileHarness, &'a Arc<Mutex<CodexReader>>),
     /// A harness whose only list is its own files on this host.
     Files(&'a FileHarness),
@@ -45,7 +45,7 @@ impl Source<'_> {
                     ExtensionReadError::ProjectNotFound => "project_not_found",
                     ExtensionReadError::Unavailable => "source_unavailable",
                 }),
-            Self::Ahap(adapter) => {
+            Self::Ahap(adapter, _) => {
                 let calls: Vec<Value> = kinds
                     .iter()
                     .map(|kind| ahap_params(*kind, project))
@@ -80,7 +80,7 @@ impl Source<'_> {
                     };
                     if kinds.contains(&ExtensionKind::Skill) {
                         let mut reader = reader.lock().map_err(|_| "source_unavailable")?;
-                        rows.extend(codex_skills::list(&mut reader, project)?);
+                        rows.extend(codex_skills::inventory(&mut reader, &files, project)?);
                     }
                     Ok(json!(rows))
                 })
@@ -115,8 +115,12 @@ impl Source<'_> {
                     .map(|_| Err(Refusal::nothing_changed(code)))
                     .collect(),
             },
-            Self::Ahap(adapter)
-                if changes[0].kind == ExtensionKind::Skill && is_switch(changes[0].change) =>
+            Self::Ahap(adapter, _)
+                if changes[0].kind == ExtensionKind::Skill
+                    && matches!(
+                        changes[0].change,
+                        ExtensionAction::Enable | ExtensionAction::Disable
+                    ) =>
             {
                 let adapter = Arc::clone(adapter);
                 let options = json!({"options":{"changes":changes}});
@@ -147,7 +151,7 @@ impl Source<'_> {
                         .collect(),
                 }
             }
-            Self::Ahap(adapter) => {
+            Self::Ahap(adapter, _) => {
                 let adapter = Arc::clone(adapter);
                 let values = changes.to_vec();
                 let admission = herder::mcp::transport::retain_admission();
@@ -158,7 +162,7 @@ impl Source<'_> {
                         .map(|change| {
                             adapter
                                 .owner_read("applyExtension", json!({"options":change}))
-                                .map_err(adapter_refusal)
+                                .map_err(|error| replayable_refusal(error, change.change))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -167,7 +171,9 @@ impl Source<'_> {
                     Ok(results) => results,
                     Err(_) => changes
                         .iter()
-                        .map(|_| Err(adapter_refusal(AhapError::OutcomeUnknown)))
+                        .map(|change| {
+                            Err(replayable_refusal(AhapError::OutcomeUnknown, change.change))
+                        })
                         .collect(),
                 }
             }
@@ -204,17 +210,25 @@ impl Source<'_> {
                 let (files, changes) = ((*files).clone(), changes.to_vec());
                 let for_write = changes.clone();
                 match blocking(move || {
-                    harness_files::apply::apply_many(&files, &for_write).map(|receipts| {
-                        receipts.into_iter().map(|receipt| json!(receipt)).collect()
-                    })
+                    let mut failed = false;
+                    Ok(for_write
+                        .iter()
+                        .map(|change| {
+                            if failed {
+                                return Err(Refusal::nothing_changed("batch_stopped"));
+                            }
+                            harness_files::apply::apply(&files, change)
+                                .map(|receipt| json!(receipt))
+                                .map_err(|code| {
+                                    failed = true;
+                                    Refusal::nothing_changed(code)
+                                })
+                        })
+                        .collect())
                 })
                 .await
                 {
-                    Ok(Value::Array(values)) => values.into_iter().map(Ok).collect(),
-                    Ok(_) => changes
-                        .iter()
-                        .map(|_| Err(Refusal::nothing_changed("source_unavailable")))
-                        .collect(),
+                    Ok(results) => results,
                     Err(code) => changes
                         .iter()
                         .map(|_| Err(Refusal::nothing_changed(code)))
@@ -230,9 +244,9 @@ impl Source<'_> {
 }
 
 /// File work stays off the async workers; a task that never ends counts as unavailable.
-async fn blocking(
-    work: impl FnOnce() -> Result<Value, &'static str> + Send + 'static,
-) -> Result<Value, &'static str> {
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, &'static str> {
     let admission = herder::mcp::transport::retain_admission();
     tokio::task::spawn_blocking(move || {
         let _admission = admission;
@@ -267,6 +281,22 @@ fn adapter_refusal(error: AhapError) -> Refusal {
             code: "outcome_unknown".to_owned(),
             effect: "unknown",
         },
+    }
+}
+
+fn replayable_refusal(
+    error: AhapError,
+    action: herder::domain::extension_change::ExtensionAction,
+) -> Refusal {
+    use herder::domain::extension_change::ExtensionAction::{Disable, Enable, ProjectOnly};
+    let refusal = adapter_refusal(error);
+    if refusal.effect == "unknown" && matches!(action, Enable | Disable | ProjectOnly) {
+        Refusal {
+            code: "retry_same_state".to_owned(),
+            effect: "pending",
+        }
+    } else {
+        refusal
     }
 }
 
@@ -327,6 +357,7 @@ fn changes(request: &Request) -> Option<Result<Vec<ExtensionChange>, &'static st
         .collect()))
 }
 
+#[cfg(test)]
 fn change(request: &Request) -> Option<ExtensionChange> {
     changes(request)?.ok()?.into_iter().next()
 }
@@ -354,7 +385,10 @@ fn skill_switch_results(changes: &[ExtensionChange], reply: &Value) -> Vec<Resul
 }
 
 fn is_switch(action: ExtensionAction) -> bool {
-    matches!(action, ExtensionAction::Enable | ExtensionAction::Disable)
+    matches!(
+        action,
+        ExtensionAction::Enable | ExtensionAction::Disable | ExtensionAction::ProjectOnly
+    )
 }
 
 fn switch_names<'a>(
@@ -528,16 +562,37 @@ pub async fn call(
                 Request::Discover(Discover::SetExtension { names: Some(_), .. })
             );
         return Some(match changes {
-            Ok(changes) if instance_ref.is_none() && !is_switch(changes[0].change) => {
+            Ok(changes)
+                if instance_ref.is_none()
+                    && (!is_switch(changes[0].change)
+                        || changes[0].change == ExtensionAction::ProjectOnly) =>
+            {
                 refuse("instance_ref_required").unwrap()
             }
             Ok(changes) => set(policy, capabilities, source, &changes, check_presence).await,
             Err(code) => refuse(code).unwrap(),
         });
     }
-    let Request::Discover(Discover::Extensions { kind, project, .. }) = request else {
+    let Request::Discover(Discover::Extensions { kind, project, hook_inventory, .. }) = request else {
         return None;
     };
+    if *hook_inventory == Some(true) {
+        use herder::adapters::hook_profiles::inventory;
+        let hooks = match source {
+            Source::Codex(_, reader) => {
+                let reader = Arc::clone(reader);
+                blocking(move || {
+                    let listed = reader.lock().ok().and_then(|mut reader| reader.hooks().ok());
+                    Ok(listed.as_ref().and_then(inventory::read_codex))
+                }).await.ok().flatten()
+            }
+            Source::Ahap(_, Some(profile)) => profile.read().await,
+            _ => None,
+        };
+        return Some(CallToolResult::structured(json!({
+            "instance_ref":policy.instance.instance_id, "hookInventory":hooks
+        })));
+    }
     let project = project.as_deref();
     if project.is_some_and(|project| !valid_project(project)) {
         return refuse("project_must_be_an_absolute_directory");

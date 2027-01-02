@@ -144,7 +144,7 @@ impl ApplicationPort for App {
                 ),
                 None => (
                     self.adapter.capabilities(),
-                    super::super::owner_policy::extensions::Source::Ahap(&self.adapter),
+                    super::super::owner_policy::extensions::Source::Ahap(&self.adapter, self.claude_hooks.as_ref()),
                 ),
             };
             if let Some(result) = super::super::owner_policy::extensions::call(
@@ -250,6 +250,10 @@ impl ApplicationPort for App {
             )
             .await
             {
+                if matches!(&request, catalog::Request::Sessions(catalog::Sessions::List { scope: Some(scope), .. }) if scope == "callback_waits") {
+                    // A read-only wait map must not trigger inventory registration.
+                    return Some(super::super::owner_launch::process_wait_map(result, identity, self.process.as_deref()));
+                }
                 if matches!(&request, catalog::Request::Sessions(catalog::Sessions::List { .. })) {
                     self.register_inventory(identity);
                 }

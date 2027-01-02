@@ -83,6 +83,12 @@ async fn send(request: RequestBuilder) -> Result<Answer, Lost> {
     Ok(Answer { status, retry_after_ms, body })
 }
 
+/// Read the Claude account meter with its existing OAuth token. No CLI turn.
+pub(in crate::adapters) async fn claude_oauth_week(http: &Client, token: &str) -> Option<Value> {
+    let request = claude::list(http, &Endpoints::default().claude, token);
+    listed(send(request).await).ok()
+}
+
 /// Pure: a reading that did not succeed, or the body to parse.
 fn listed(answer: Result<Answer, Lost>) -> Result<Value, Failure> {
     let answer = answer.map_err(|_| Failure::new("provider_unreachable"))?;

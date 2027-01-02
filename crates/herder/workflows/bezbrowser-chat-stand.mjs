@@ -1,7 +1,7 @@
 // Own Chromium with BezBrowser: writes in its side panel as a person would. node stand.mjs DIR URL MSG [MSG...]
 import { chromium } from "/home/roomhacker/agents-projects/focus-group/node_modules/playwright-core/index.mjs";
 import fs from "node:fs";
-const [dir, url, ...msgs] = process.argv.slice(2), root = "/var/lib/bezbrowser/roomhacker";
+const [dir, url, ...msgs] = process.argv.slice(2), root = process.env.BEZBROWSER_STATE_ROOT || "/var/lib/bezbrowser/current";
 const ext = `${dir}/ext`; for (const old of [ext, `${dir}/profile`]) fs.rmSync(old, { recursive: true, force: true });
 fs.cpSync(fs.realpathSync(`${root}/current/extension`), ext, { recursive: true });
 // Without its key the copy has an id of its own, so rules of this machine for the installed extension don't touch it.

@@ -163,6 +163,17 @@ pub fn map_strings(value: &Value, change: &mut dyn FnMut(&str) -> String) -> Val
     }
 }
 
+/// Redact text in a native snapshot without rewriting its record separators or
+/// its non-UTF-8 bytes.
+pub fn map_text_bytes(bytes: &[u8], change: &mut dyn FnMut(&str) -> String) -> Vec<u8> {
+    let mut result = Vec::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        result.extend_from_slice(change(chunk.valid()).as_bytes());
+        result.extend_from_slice(chunk.invalid());
+    }
+    result
+}
+
 #[cfg(test)]
 #[path = "found_keys_tests.rs"]
 pub(crate) mod tests;

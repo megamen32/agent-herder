@@ -162,6 +162,14 @@ fn the_planner_prompt_names_the_condition() {
     let own = prompt(&c, "p", &c.tasks["x"], now);
     assert!(own.contains("when there are more limits") && own.contains("limits are short now"), "{own}");
     assert!(own.contains("ask the owner"), "{own}");
+    for evidence in [
+        "git --literal-pathspecs log -1 --follow",
+        "status --porcelain",
+        "a real edit event identifies the session",
+        "the local editor is unknown",
+    ] {
+        assert!(own.contains(evidence), "{own}");
+    }
     let branch = prompt(&c, "p", &c.tasks["g"], now);
     assert!(branch.contains("Put off x") && branch.contains("until: when there are more limits"), "{branch}");
 }

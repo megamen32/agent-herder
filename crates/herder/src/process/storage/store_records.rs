@@ -2,6 +2,16 @@ use super::*;
 
 impl ExecutionStore {
     pub(crate) fn load_record(&self, execution_ref: &str) -> io::Result<ExecutionRecord> {
+        self.load_record_with_cleanup(execution_ref, true)
+    }
+
+    pub(crate) fn load_record_read_only(&self, execution_ref: &str) -> io::Result<ExecutionRecord> {
+        self.load_record_with_cleanup(execution_ref, false)
+    }
+
+    fn load_record_with_cleanup(
+        &self, execution_ref: &str, cleanup: bool,
+    ) -> io::Result<ExecutionRecord> {
         let dir = self.execution_directory(execution_ref)?;
         verify_directory(&dir)?;
         let mut record: ExecutionRecord = read_json(&dir.join("record.json"))?;
@@ -30,7 +40,7 @@ impl ExecutionStore {
                 Err(e) => return Err(e),
             }
         }
-        if record
+        if cleanup && record
             .receipt
             .as_ref()
             .is_some_and(|receipt| receipt.tree_complete)

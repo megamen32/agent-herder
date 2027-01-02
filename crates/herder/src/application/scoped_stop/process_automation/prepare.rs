@@ -1,7 +1,7 @@
 use super::*;
 
 impl ProcessAutomationApplication {
-    pub(super) fn prepare(&self, rule: &ProcessRule) -> Result<(), &'static str> {
+    pub(super) fn prepare(&self, rule: &ProcessRule) -> Result<Option<CwdBinding>, &'static str> {
         match &rule.execution {
             catalog::ProcessExecution::Start {
                 argv,
@@ -122,7 +122,19 @@ impl ProcessAutomationApplication {
             .record;
         crate::application::process_evidence::capture_source(&self.store, &record)
             .map_err(|_| "source_evidence_unavailable")?;
-        Ok(())
+        Ok(match record.request {
+            process::ExecutionRequest::Start(spec) => Some(CwdBinding {
+                version: 1,
+                rule_ref: rule.rule_ref.clone(),
+                execution_ref: record.execution_ref,
+                rule_hash: CwdBinding::rule_hash(
+                    &serde_json::to_string(rule).map_err(|_| "invalid_request")?,
+                ),
+                payload_hash: record.payload_hash,
+                cwd: spec.cwd,
+            }),
+            _ => None,
+        })
     }
     pub(super) fn authorized_rule(
         &self,

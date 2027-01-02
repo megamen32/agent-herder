@@ -195,3 +195,57 @@ fn the_newest_jobs_are_the_head_of_the_sorted_list() {
         }
     }
 }
+
+/// server-100, 31.12: every look for waiting runs read all finished runs from
+/// disk (26 s median) and ran into the owner's read deadline.
+#[test]
+fn a_listing_of_waiting_runs_does_not_read_the_finished_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    yesterday(&path, FINISHED);
+    let registry = open(&path);
+    registry.start("workflow", "live", None).unwrap();
+    for (state, read) in [(Some("waiting"), 1), (Some("running"), 1), (Some("completed"), FINISHED + 1), (None, FINISHED + 1)] {
+        let seen = std::cell::Cell::new(0);
+        registry
+            .newest_in_time(Newest::Updated, 500, |_, _| true, may_be_archived(state), Default::default(), |_| {
+                seen.set(seen.get() + 1);
+                true
+            })
+            .unwrap();
+        assert_eq!(seen.get(), read, "{state:?}");
+    }
+}
+
+/// server-100, 01.01: a listing of failed runs read and parsed all 14,000 runs
+/// of a 2.7 GB history to find the few, at 300 MB/s without end.
+#[test]
+fn a_listing_by_state_or_workflow_reads_only_the_runs_filed_under_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    yesterday(&path, FINISHED);
+    let mut store = JobRegistry::read_store(&path).unwrap();
+    let mut failed = finished(helpers::now_ms() - DAY_MS, "cron:failed");
+    failed["state"] = "failed".into();
+    failed["metadata"] = serde_json::json!({"workflow": "rare"});
+    store.jobs.push(serde_json::from_value(failed).unwrap());
+    fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+    let registry = open(&path);
+    registry.start("workflow", "live", None).unwrap();
+    for (listed, expected) in [
+        (Listed { workflow: None, state: Some("failed") }, 1),
+        (Listed { workflow: Some("rare"), state: None }, 1),
+        (Listed { workflow: Some("none-such"), state: None }, 0),
+    ] {
+        let read = std::cell::Cell::new(0);
+        let runs = registry
+            .newest_in_time(Newest::Updated, 100, |_, _| true, true, listed, |job| {
+                read.set(read.get() + usize::from(job.state.terminal()));
+                job.state.terminal() && listed.state.is_none_or(|_| job.state == JobState::Failed)
+                    && listed.workflow.is_none_or(|name| job.metadata.as_ref().is_some_and(|m| m["workflow"] == name))
+            })
+            .unwrap();
+        assert_eq!(runs.len(), expected, "{listed:?}");
+        assert_eq!(read.get(), expected, "read of the history for {listed:?}");
+    }
+}
