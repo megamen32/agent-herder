@@ -63,7 +63,7 @@ fn unsettled_cloud_rows_use_no_writer_sections_in_a_delivery_pass() {
 
     let store = CountingStore { path, writer_sections: Cell::new(0) };
     let sent = std::cell::RefCell::new(Vec::new());
-    let mut pass = || {
+    let mut pass = |expected_cloud_unsettled: usize| {
         now.set(now.get() + 100_000);
         store.writer_sections.set(0);
         let mut notes = Vec::new();
@@ -71,12 +71,19 @@ fn unsettled_cloud_rows_use_no_writer_sections_in_a_delivery_pass() {
             sent.borrow_mut().push(item.event_id.clone());
             Err(ParentSinkError::unknown("delivery_unconfirmed"))
         }, |line| notes.push(line));
-        assert!(notes.iter().any(|line| line.contains("cloud_unsettled=1")));
+        let expected = format!(
+            "parent completion callback claim skipped: cloud_unsettled={expected_cloud_unsettled} parent_busy=0 not_claimed=0 unavailable=0"
+        );
+        let skips: Vec<_> = notes.iter().filter(|line| {
+            line.starts_with("parent completion callback claim skipped:")
+        }).collect();
+        assert_eq!(skips, vec![&expected], "one reason-only summary per pass");
         store.writer_sections.get()
     };
-    assert_eq!(pass(), 1, "the overdue row gets its notice");
-    assert_eq!(pass(), 2, "the notice is claimed and settled once");
-    assert_eq!(pass(), 0, "nothing is left that may be sent");
+    assert_eq!(pass(1), 1, "the overdue row gets its notice");
+    assert_eq!(pass(1), 2, "the notice is claimed and settled once");
+    // Its ambiguous receipt also fences the notice from another send.
+    assert_eq!(pass(2), 0, "nothing is left that may be sent");
     assert_eq!(sent.borrow().len(), 1);
     assert!(sent.borrow()[0].starts_with("delivery-failure:"), "the row itself is never sent again");
 }
