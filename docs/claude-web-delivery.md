@@ -69,9 +69,12 @@ itself; `session_register` is only a fallback.
 - A thread is its own `session_…`. Without one, as in Duet, it is the message
   `cmsg_…` and the channel's session answers for it. The channel is its parent:
   `session_list parent=chan_…`.
-- claude.ai lists projects but no Duet rooms. Rooms are found by their mentions
-  in known channels and kept in `$HOME/claude-channels.json` of the runner. A
-  room nobody mentions takes one `session_register` with its `chan_…`.
+- claude.ai lists projects but no Duet rooms. Herder looks for room links in
+  the connected account's native session list, known channel timelines and
+  threads. It verifies each room in that same account and remembers it in the
+  runner's `$HOME/claude-channels.json`. A room without a discoverable link
+  still takes one `session_register` with its `chan_…`. A project thread also
+  listed as a standalone session appears once, under its channel.
 - The list is served from memory and renewed behind the answer, at most every
   90 seconds, so something new shows up in the next `session_list`. One failing
   account does not affect the others.

@@ -202,11 +202,13 @@ impl Web {
         let events = format!("{id}/events");
         match call.method() {
             "listSessions" => {
-                let (own, mut rows) = tokio::join!(self.pages("", None), self.catalog(account));
-                if rows.is_empty() || own.is_ok() {
-                    rows.extend(own?.iter().filter_map(|r| session(r, now)));
+                let own = self.pages("", None).await;
+                let native = own.as_deref().unwrap_or_default();
+                let rows = self.catalog(account, native).await;
+                if rows.is_empty() && own.is_err() {
+                    return Err(ERROR);
                 }
-                Ok(Value::Array(rows))
+                Ok(Value::Array(super::channels::catalog_rows(rows, native, now)))
             }
             "getSession" => session(&self.get(id).await?, now).ok_or(ERROR),
             "getParent" => {

@@ -4,7 +4,7 @@
 //! session of its own here; `meta.sessionId` names the one that answers now.
 //! A thread is its bound session, or the message (`cmsg_…`) it hangs on when
 //! the channel itself answers in it. The channel is the parent of its threads.
-use super::web::{Web, web_id, web_raw};
+use super::web::{Web, session, web_id, web_raw};
 use super::native::transcript;
 use crate::adapters::ahap_dispatch::{Call, Fault};
 use futures_util::{StreamExt, stream};
@@ -130,6 +130,48 @@ fn mentioned(text: &str, known: &BTreeSet<String>) -> BTreeSet<String> {
     static CHANNEL: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\bchan_01[A-Za-z0-9]{22}\b").unwrap());
     CHANNEL.find_iter(text).map(|m| m.as_str().to_owned()).filter(|id| !known.contains(id)).collect()
+}
+
+/// Account-owned session rows may already carry room links, even when no
+/// joined channel mentions them. Every candidate must still open as this account.
+fn session_room_seeds(rows: &[Value]) -> BTreeSet<String> {
+    let known = BTreeSet::new();
+    rows.iter()
+        .flat_map(|row| mentioned(&row.to_string(), &known))
+        .collect()
+}
+
+/// A session may appear in both native lists. The channel row owns its
+/// hierarchy; the standalone row still supplies session-specific fields.
+pub(super) fn catalog_rows(channels: Vec<Value>, own: &[Value], now: &str) -> Vec<Value> {
+    let mut native: HashMap<_, _> = own
+        .iter()
+        .filter_map(|row| {
+            let session = session(row, now)?;
+            Some((session["id"].as_str()?.to_owned(), session))
+        })
+        .collect();
+    let mut merged = Vec::new();
+    let mut seen = BTreeSet::new();
+    for mut row in channels {
+        let Some(id) = row["id"].as_str() else { continue };
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        if let Some(extra) = native.remove(id) {
+            row["cwd"] = extra["cwd"].clone();
+            if let Some(model) = extra.get("model") {
+                row["model"] = model.clone();
+            }
+            if row["lastActivity"].is_null() {
+                row["lastActivity"] = extra["lastActivity"].clone();
+            }
+        }
+        merged.push(row);
+    }
+    // Keep the native listing's order rather than returning hash-map order.
+    merged.extend(own.iter().filter_map(|row| native.remove(row["id"].as_str()?)));
+    merged
 }
 
 fn due(attempted: Option<Instant>, now: Instant) -> bool {
@@ -258,22 +300,25 @@ impl Web {
         let running = threads.iter().any(|thread| thread["thread_any_session_working"] == true) && duet(&channel);
         let rows = channel_row(&channel, running).into_iter();
         let rows = rows.chain(threads.iter().filter_map(|thread| thread_row(&channel, thread))).collect();
-        (rows, format!("{} {events}", Value::Array(talk)))
+        (rows, format!("{} {} {events}", Value::Array(talk), Value::Array(threads)))
     }
 
     /// Everything this account can open: its list, then what that leads to.
-    async fn discover(&self) -> Result<Vec<Value>, Fault> {
+    async fn discover(&self, mut seeds: BTreeSet<String>) -> Result<Vec<Value>, Fault> {
         let file = self.rooms.as_deref();
         let listed = self.joined().await?;
         let mut known: BTreeSet<_> = listed.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
-        let remembered: Vec<_> = recall(file).into_iter().filter(|id| known.insert(id.clone())).collect();
+        seeds.extend(recall(file));
+        let unlisted: Vec<_> = seeds.into_iter().filter(|id| known.insert(id.clone())).collect();
         let open = |ids: Vec<String>| async move {
             let found = stream::iter(ids).map(|id| async move { self.channel(&id).await.ok() }).buffer_unordered(4);
             found.filter_map(|channel| async { channel }).collect::<Vec<_>>().await
         };
         let mut next = listed;
-        next.extend(open(remembered).await);
-        let (mut rows, mut rooms) = (vec![], BTreeSet::new());
+        let opened = open(unlisted).await;
+        let mut rooms: BTreeSet<_> = opened.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
+        next.extend(opened);
+        let mut rows = vec![];
         while !next.is_empty() {
             let live = next.into_iter().filter(|channel| channel["archived_at"].is_null());
             let explored: Vec<_> = stream::iter(live).map(|c| self.explore(c)).buffer_unordered(4).collect().await;
@@ -292,7 +337,7 @@ impl Web {
     }
 
     /// The catalog as it is now; a stale one is renewed behind the answer.
-    pub(super) async fn catalog(&self, account: &Path) -> Vec<Value> {
+    pub(super) async fn catalog(&self, account: &Path, own: &[Value]) -> Vec<Value> {
         let entry = locked(&CATALOGS).entry((self.api.clone(), account.into())).or_default().clone();
         let now = Instant::now();
         let (renew, empty) = {
@@ -305,9 +350,10 @@ impl Web {
         };
         if renew {
             let (web, entry) = (self.clone(), entry.clone());
+            let seeds = session_room_seeds(own);
             let task = tokio::spawn(async move {
                 // A failed look keeps what the last good one saw.
-                if let Ok(rows) = web.discover().await {
+                if let Ok(rows) = web.discover(seeds).await {
                     locked(&entry).rows = rows;
                 }
             });

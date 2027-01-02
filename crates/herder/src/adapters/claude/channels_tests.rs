@@ -5,6 +5,8 @@ use std::io::{BufRead, BufReader, Write};
 const PROJECT: &str = "chan_01PPPPPPPPPPPPPPPPPPPPPP";
 const ROOM: &str = "chan_01RRRRRRRRRRRRRRRRRRRRRR";
 const FAR: &str = "chan_01FFFFFFFFFFFFFFFFFFFFFF";
+const OWN_ROOM: &str = "chan_01OOOOOOOOOOOOOOOOOOOOOO";
+const THREAD_ROOM: &str = "chan_01TTTTTTTTTTTTTTTTTTTTTT";
 const FOREIGN: &str = "chan_01XXXXXXXXXXXXXXXXXXXXXX";
 
 fn note(channel: &str, name: &str) -> String {
@@ -92,8 +94,34 @@ fn found_rooms_are_kept() {
     assert!(recall(None).is_empty());
 }
 
-/// claude.ai as it answers: only projects are listed; the first room is named
-/// in the project's chat, the second one in the first room's session.
+#[test]
+fn room_seeds_use_native_links_and_ignore_invalid_ids() {
+    let own = [
+        json!({"title":format!("Open https://claude.ai/code/project/{OWN_ROOM}")}),
+        json!({"title":format!("{OWN_ROOM} and chan_short")}),
+        json!({"metadata":{"channel":THREAD_ROOM}}),
+    ];
+    assert_eq!(session_room_seeds(&own), BTreeSet::from([OWN_ROOM.into(), THREAD_ROOM.into()]));
+    assert!(session_room_seeds(&[]).is_empty());
+}
+
+#[test]
+fn catalog_keeps_one_thread_with_its_channel_and_session_fields() {
+    let own = [
+        json!({"id":"session_01T","title":"standalone","configured_model":"sonnet","session_context":{"cwd":"/work"}}),
+        json!({"id":"session_01L","title":"other"}),
+    ];
+    let thread = json!({"id":"session_01T","parentThreadId":ROOM,"title":"thread","cwd":"","meta":{"kind":"thread"}});
+    let rows = catalog_rows(vec![thread.clone(), thread], &own, "now");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], json!({"id":"session_01T","parentThreadId":ROOM,"title":"thread",
+        "cwd":"/work","model":"sonnet","lastActivity":"now","meta":{"kind":"thread"}}));
+    assert_eq!(rows[1]["id"], "session_01L");
+    assert!(catalog_rows(vec![], &[], "now").is_empty());
+}
+
+/// claude.ai lists only projects as joined channels. Rooms can also be found
+/// in a channel timeline, a room's events, a project thread or a native chat row.
 fn reply(path: &str) -> Option<Value> {
     let channel = |id: &str, template: &str, session: &str| json!({"id":id,"name":format!("name {session}"),
         "template":template,"channel_session_id":format!("cse_01{session}")});
@@ -108,11 +136,15 @@ fn reply(path: &str) -> Option<Value> {
         _ if of(PROJECT, "") => json!({"channel":channel(PROJECT, "project", "P")}),
         _ if of(ROOM, "") => json!({"channel":channel(ROOM, "aibo_room", "R")}),
         _ if of(FAR, "") => json!({"channel":channel(FAR, "aibo_room", "F")}),
+        _ if of(OWN_ROOM, "") => json!({"channel":channel(OWN_ROOM, "aibo_room", "O")}),
+        _ if of(THREAD_ROOM, "") => json!({"channel":channel(THREAD_ROOM, "aibo_room", "T")}),
         _ if of(PROJECT, "/timeline?limit=100") => json!({"data":[{"id":"m","body":format!("см. {ROOM} и {FOREIGN}")}]}),
         _ if of(PROJECT, "/threads?limit=100") => json!({"sections":[
             {"status":"idle","data":[thread("A")],"next_cursor":"t.6"},{"status":"working","data":[]}]}),
         _ if of(PROJECT, "/threads?limit=100&status=idle&cursor=t.6") => {
-            json!({"sections":[{"status":"idle","data":[thread("B")],"next_cursor":null}]})
+            let mut linked = thread("B");
+            linked["body"] = json!(format!("Open {THREAD_ROOM}"));
+            json!({"sections":[{"status":"idle","data":[linked],"next_cursor":null}]})
         }
         _ if of(ROOM, "/timeline?limit=100") => json!({"data":[
             {"id":note(ROOM, "Two"),"created_at":"2","body":"reply","has_thread":true},
@@ -125,6 +157,10 @@ fn reply(path: &str) -> Option<Value> {
             {"id":note(FAR, "Three"),"created_at":"3","body":"older"}],"next_cursor":"2"}),
         _ if of(FAR, "/timeline?limit=100&cursor=2") => json!({"data":[
             {"id":note(FAR, "Two"),"created_at":"2","body":"far reply","has_thread":true}]}),
+        _ if of(OWN_ROOM, "/timeline?limit=100") => json!({"data":[
+            {"id":note(OWN_ROOM, "One"),"created_at":"1","body":"own room reply","has_thread":true}]}),
+        _ if of(THREAD_ROOM, "/timeline?limit=100") => json!({"data":[
+            {"id":note(THREAD_ROOM, "One"),"created_at":"1","body":"linked room reply","has_thread":true}]}),
         _ if path == "/v1/code/sessions/cse_01R/events?limit=100&sort_order=desc" => json!({"data":[
             {"payload":{"type":"result","is_error":true,"api_error":"usage_limit_reached","api_error_status":429}},
             {"created_at":"2026-12-26T03:25:30Z","payload":{"type":"rate_limit_event","rate_limit_info":{
@@ -135,7 +171,10 @@ fn reply(path: &str) -> Option<Value> {
         _ if path == "/v1/sessions/session_01R/events?limit=100" => json!({"data":[{"rooms":FAR}]}),
         _ if path == "/v1/sessions/session_01R" => json!({"id":"session_01R"}),
         _ if path.starts_with("/v1/sessions/session_01") => json!({"data":[]}),
-        _ if path == "/v1/sessions/?limit=100" => json!({"data":[{"id":"session_01Own","title":"own","created_at":"2026-12-12T07:00:00Z"}],"has_more":false}),
+        _ if path == "/v1/sessions/?limit=100" => json!({"data":[
+            {"id":"session_01Own","title":format!("Open {OWN_ROOM}"),"created_at":"2026-12-12T07:00:00Z"},
+            {"id":"session_01A","title":"also listed as a standalone chat","configured_model":"sonnet"}
+        ],"has_more":false}),
         _ if path == "/v1/code/sessions/cse_01Long/events?limit=100&sort_order=desc" => json!({"next_cursor":"7","data":[
             {"sequence_num":"11","payload":{"type":"result","is_error":false}},
             {"sequence_num":"10","payload":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"sent"}]}}},
@@ -194,21 +233,26 @@ async fn everything_an_account_holds_is_listed_and_read() {
     let find = |id: &str| list.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap_or_else(|| panic!("{id}: {list}"));
     let near_thread = note(ROOM, "Two");
     let far_thread = note(FAR, "Two");
+    let own_thread = note(OWN_ROOM, "One");
+    let linked_thread = note(THREAD_ROOM, "One");
     for (id, parent) in [
         ("session_01A", PROJECT),
         ("session_01B", PROJECT),
         (near_thread.as_str(), ROOM),
         (far_thread.as_str(), FAR),
+        (own_thread.as_str(), OWN_ROOM),
+        (linked_thread.as_str(), THREAD_ROOM),
     ] {
         assert_eq!(find(id)["parentThreadId"], parent);
     }
-    for id in [PROJECT, ROOM, FAR, "session_01Own"] {
+    for id in [PROJECT, ROOM, FAR, OWN_ROOM, THREAD_ROOM, "session_01Own"] {
         assert_eq!(find(id)["parentThreadId"], Value::Null);
     }
-    for id in [ROOM, FAR] {
+    for id in [ROOM, FAR, OWN_ROOM, THREAD_ROOM] {
         assert_eq!(find(id)["meta"]["kind"], "duet");
     }
-    assert_eq!(list.as_array().unwrap().len(), 8, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 12, "{list}");
+    assert_eq!(find("session_01A")["model"], "sonnet");
     assert_eq!(find("session_01Own")["meta"]["createdAt"], "2026-12-12T07:00:00Z");
 
     assert_eq!(ask("getSession", json!({"id":ROOM})).await.unwrap()["meta"]["sessionId"], "session_01R");
