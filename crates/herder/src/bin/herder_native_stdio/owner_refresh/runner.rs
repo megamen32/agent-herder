@@ -16,6 +16,8 @@ pub struct RunnerSpec {
     pub instance: String,
     /// The AHAP script, when the profile names one.
     pub script: Option<String>,
+    /// Literal argv of a direct AHAP executable.
+    pub direct: Option<Vec<String>>,
     /// The runner declares a writer lease: it starts with no arguments.
     pub lease_writer: bool,
     /// The profile names a runner that herder starts with the standard arguments.
@@ -26,6 +28,9 @@ pub struct RunnerSpec {
 pub fn runner_args(spec: &RunnerSpec) -> Result<Vec<String>, &'static str> {
     if let Some(script) = &spec.script {
         return Ok(vec![script.clone()]);
+    }
+    if let Some(args) = &spec.direct {
+        return Ok(args.clone());
     }
     if spec.lease_writer {
         return Ok(Vec::new());
@@ -53,6 +58,7 @@ mod tests {
             node: "n1".into(),
             instance: "i1".into(),
             script: script.map(str::to_owned),
+            direct: None,
             lease_writer,
             has_runner,
         }
@@ -66,6 +72,7 @@ mod tests {
             ("script beats lease", spec(Some("/s/a.py"), true, true), Ok(vec!["/s/a.py".into()])),
             ("lease", spec(None, true, true), Ok(vec![])),
             ("standard", spec(None, false, true), Ok(standard.iter().map(|s| s.to_string()).collect())),
+            ("direct", RunnerSpec { direct: Some(vec!["child".into(), "two words".into()]), ..spec(None, false, true) }, Ok(vec!["child".into(), "two words".into()])),
             ("nothing", spec(None, false, false), Err("missing trusted AHAP runner")),
         ];
         for (name, input, want) in cases {
