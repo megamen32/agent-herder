@@ -85,7 +85,8 @@ pub(super) async fn check(
     );
     assert!(posts.try_recv().is_err());
     let mcp = base.replace("/api/sessions", "/mcp");
-    tool(&mcp,"goal_set",json!({"topic":"fixture","id":"pick","me":"helper","text":"Pick","question":{"text":"Which color?","options":["Blue"]}}),json!({})).await;
+    let long_line = "й".repeat(150);
+    tool(&mcp,"goal_set",json!({"topic":"fixture","id":"pick","me":"helper","text":format!("{long_line}\nNot a title"),"question":{"text":"Which color?","options":["Blue"]}}),json!({})).await;
     let list = read().await;
     assert_eq!(list["partial"], true);
     assert!(list["failed_sources"].to_string().contains("primary"));
@@ -95,6 +96,7 @@ pub(super) async fn check(
         .iter()
         .find(|q| q["source"] == "goal")
         .unwrap();
+    assert_eq!(q["title"], format!("{}…", "й".repeat(119)));
     let result = reply(q["id"].clone(), "answer", "Blue")
         .send()
         .await

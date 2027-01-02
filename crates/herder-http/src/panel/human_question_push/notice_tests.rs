@@ -28,6 +28,10 @@ const SOURCE: &str = "codex:h:i";
 #[derive(Default)]
 struct Owner {
     delivered: Mutex<Vec<String>>,
+    rejected: Mutex<Vec<String>>,
+    reject_next: std::sync::atomic::AtomicBool,
+    confirm_delivery: std::sync::atomic::AtomicBool,
+    wait_released: std::sync::atomic::AtomicBool,
 }
 impl ApplicationPort for Owner {
     fn call<'a>(&'a self, _: &'a herder::auth::identity::ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
@@ -37,9 +41,47 @@ impl ApplicationPort for Owner {
                     Some(CallToolResult::structured(json!({"session_ref":"session:f","complete":true,"owner":{
                         "instance_ref":"fixture-instance","node_ref":"h","harness":"codex","native_session_id":native_session_id}})))
                 }
-                catalog::Request::Deliver(request) => {
-                    self.delivered.lock().unwrap().push(format!("{request:?}"));
-                    Some(CallToolResult::structured(json!({"outcome":"confirmed"})))
+                catalog::Request::Automation(catalog::Automation::WaitStatus { native_session_id, node_ref, .. }) => {
+                    let blocked = native_session_id == "w" && !self.wait_released.load(std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(node_ref.as_deref(), Some("h"));
+                    Some(CallToolResult::structured(json!({
+                        "version":1,"configured":true,"complete":true,"blocked":blocked,
+                        "reason":if blocked {"canonical_wait_active"} else {"no_canonical_wait"},
+                        "ruleRefs":if blocked {vec!["wait-rule:w"]} else {vec![]},
+                    })))
+                }
+                catalog::Request::Deliver(catalog::Deliver::Receipt { session_ref, request_key, .. }) => {
+                    if self.rejected.lock().unwrap().contains(&request_key) {
+                        return Some(CallToolResult::structured(json!({
+                            "complete":true,"found":true,"session_ref":session_ref,"request_key":request_key,
+                            "state":"rejected","task_result":{"native_submit":"definitely_not_sent","reason":"fixture refusal"},
+                        })));
+                    }
+                    let found = self.delivered.lock().unwrap().iter().any(|d| d.contains(&request_key));
+                    let state = if self.confirm_delivery.load(std::sync::atomic::Ordering::Relaxed) {
+                        "confirmed"
+                    } else {
+                        "admitted"
+                    };
+                    Some(CallToolResult::structured(json!({
+                        "complete": true, "found": found, "session_ref": session_ref,
+                        "request_key": request_key, "state": state,
+                    })))
+                }
+                catalog::Request::Deliver(catalog::Deliver::Session { message, request_key, .. }) => {
+                    if request_key.ends_with(":1") {
+                        let mut rejected = self.rejected.lock().unwrap();
+                        assert!(!rejected.contains(&request_key), "a rejected key was submitted again");
+                        rejected.push(request_key);
+                        return Some(CallToolResult::structured_error(json!({"code":"adapter_refused"})));
+                    }
+                    if self.reject_next.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return Some(CallToolResult::structured_error(json!({"code":"delivery_unavailable"})));
+                    }
+                    self.delivered.lock().unwrap().push(format!("{request_key}: {message}"));
+                    // Codex/OpenCode report this outcome on Admission, before a
+                    // keyed receipt becomes confirmed. Model that real response.
+                    Some(CallToolResult::structured(json!({"outcome":"confirmed","native_id":"fixture-admission"})))
                 }
                 _ => Some(CallToolResult::structured(json!({}))),
             }
@@ -74,6 +116,7 @@ fn question(id: &str, native: &str) -> Value {
 
 struct World {
     push: Push,
+    panel: Panel,
     notices: Arc<Notices>,
     service: Arc<Mutex<Service>>,
     subs: Vec<Subscription>,
@@ -89,7 +132,7 @@ impl World {
             store.record(&self.push.owner, &read, now).unwrap();
             store.seen(&self.push.owner).unwrap()
         };
-        self.notices.look(&value, sessions, &|id| seen.get(id).copied(), now);
+        self.notices.look_observed(&self.panel, &value, sessions, &|id| seen.get(id).copied(), now).await;
         channel::deliver(&self.push, &self.notices, &self.subs, &messages.into_iter().collect(), now).await;
     }
     /// (device path, push id, body or `close`) of what came since the last take.
@@ -133,7 +176,7 @@ async fn fake_push_service(service: Arc<Mutex<Service>>) -> String {
 
 /// The notice routes of herder-http behind a real listener, over a panel
 /// whose owner is the fake.
-async fn notice_server(dir: &std::path::Path, owner: Arc<Owner>, notices: Arc<Notices>) -> String {
+async fn notice_server(dir: &std::path::Path, owner: Arc<Owner>, notices: Arc<Notices>) -> (String, Panel) {
     let authority = Arc::new(ScopedAuthority::new(dir.join("db"), dir.join("gate"), "fixture".into()).unwrap());
     let server = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("fixture-owner".into()) }), None),
         vec![], authority, owner));
@@ -141,9 +184,9 @@ async fn notice_server(dir: &std::path::Path, owner: Arc<Owner>, notices: Arc<No
         server: server.into(), harness: "codex".into(), host: "h".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = routes(Notified { panel, notices: Some(notices) });
+    let app = routes(Notified { panel: panel.clone(), notices: Some(notices) });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    base
+    (base, panel)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -159,9 +202,10 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     let subs = vec![device("https://fcm.googleapis.com/fcm/send/phone"), device("https://fcm.googleapis.com/fcm/send/laptop")];
     for sub in &subs { assert_eq!(push.store.lock().unwrap().save("owner", &public_key, sub, t() - 100).unwrap(), Save::Saved); }
     let open = || Arc::new(Notices::open(dir.path().join("notices"), t()).unwrap());
-    let mut world = World { push, notices: open(), service: service.clone(), subs };
+    let notices = open();
     let owner = Arc::new(Owner::default());
-    let page = notice_server(dir.path(), owner.clone(), world.notices.clone()).await;
+    let (page, panel) = notice_server(dir.path(), owner.clone(), notices.clone()).await;
+    let mut world = World { push, panel, notices, service: service.clone(), subs };
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let post = |path: &str, body: Value| client.post(format!("{page}{path}")).json(&body).send();
     let (phone, laptop) = ("fcm/send/phone", "fcm/send/laptop");
@@ -169,7 +213,7 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     child["meta"] = json!({"parentSessionKey":"codex:lead"});
     let sessions = vec![
         session("p", "idle", "owner", t() + 20), session("f", "idle", "owner", t() + 20), session("lead", "idle", "owner", t() - 5000),
-        child, session("u", "idle", "unknown", t() + 20), session("s", "stopped", "owner", t() + 20), session("o", "idle", "owner", t() - 1000),
+        session("w", "idle", "owner", t() + 20), child, session("u", "idle", "unknown", t() + 20), session("s", "stopped", "owner", t() + 20), session("o", "idle", "owner", t() - 1000),
     ];
 
     // The first look takes the baseline: nothing waits yet.
@@ -199,7 +243,7 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     assert!(post("/api/owner-notices/extra", extra).await.unwrap().status().is_success());
     world.tick(&inbox, &sessions, t() + 20 + 180).await;
     let ends: Vec<_> = world.take().into_iter().filter(|l| l.1.starts_with("notice:")).collect();
-    assert_eq!(ends.len(), 2, "one end (the owner's), on two devices; none for the agent's, unknown, stopped or old: {ends:?}");
+    assert_eq!(ends.len(), 2, "one end on two devices; none for the waiting, agent, unknown, stopped or old sessions: {ends:?}");
     assert!(ends.iter().all(|l| l.2 == "PR merged, release next."), "{ends:?}");
 
     // An answer on one device closes it on the others.
@@ -217,14 +261,49 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     assert_eq!(end["target"], json!({"hostId":"h","harness":"codex","sessionId":"f"}));
     assert_eq!(end["project"], "agent-herder");
     let end_id = end["id"].as_str().unwrap().to_owned();
-    // A chosen option reaches the session once, even pressed twice.
+    // A durable before-send rejection unlocks the other option on both devices.
+    for _ in 0..2 {
+        let failed: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":1})).await.unwrap().json().await.unwrap();
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["can_choose_again"], true, "{failed}");
+        assert_eq!(failed["reason"], "fixture refusal", "{failed}");
+    }
+    let shown: Value = client.get(format!("{page}/api/owner-notices")).send().await.unwrap().json().await.unwrap();
+    let rejected = shown["finished"].as_array().unwrap().iter().find(|n| n["id"] == end_id).unwrap();
+    assert_eq!(rejected["state"], "open");
+    assert!(rejected["chosen"].is_null(), "{rejected}");
+
+    // An error without durable no-send proof leaves the choice reserved.
+    owner.reject_next.store(true, std::sync::atomic::Ordering::Relaxed);
+    let response = post("/api/owner-notices/choose", json!({"id":end_id,"index":0})).await.unwrap();
+    assert!(!response.status().is_success());
+    let shown: Value = client.get(format!("{page}/api/owner-notices")).send().await.unwrap().json().await.unwrap();
+    let pending = shown["finished"].as_array().unwrap().iter().find(|n| n["id"] == end_id).unwrap();
+    assert_eq!(pending["chosen"], 0);
+    assert_eq!(pending["state"], "open");
+    world.tick(&inbox, &sessions, t() + 305).await;
+    assert!(world.take().is_empty(), "a refused delivery must not close the pushes");
+
+    // Retry an unused key once. Neither the unconfirmed response nor its
+    // admitted receipt closes the notice or submits the option a second time.
+    for _ in 0..2 {
+        let pending: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":0})).await.unwrap().json().await.unwrap();
+        assert_eq!(pending["status"], "pending", "{pending}");
+    }
+    let shown: Value = client.get(format!("{page}/api/owner-notices")).send().await.unwrap().json().await.unwrap();
+    let pending = shown["finished"].as_array().unwrap().iter().find(|n| n["id"] == end_id).unwrap();
+    assert_eq!(pending["state"], "open");
+    world.tick(&inbox, &sessions, t() + 307).await;
+    assert!(world.take().is_empty(), "admission alone must not close the pushes");
+
+    owner.confirm_delivery.store(true, std::sync::atomic::Ordering::Relaxed);
     for _ in 0..2 {
         let chosen: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":0})).await.unwrap().json().await.unwrap();
         assert_eq!(chosen["status"], "answered", "{chosen}");
     }
     let other: Value = post("/api/owner-notices/choose", json!({"id":end_id,"index":1})).await.unwrap().json().await.unwrap();
     assert_eq!(other["status"], "already_closed");
-    let delivered: BTreeSet<String> = owner.delivered.lock().unwrap().iter().cloned().collect();
+    let delivered = owner.delivered.lock().unwrap().clone();
     assert_eq!(delivered.len(), 1, "one delivery, one request key: {delivered:?}");
     assert!(delivered.iter().all(|d| d.contains("Release it now.") && d.contains(&format!("{end_id}:0"))), "{delivered:?}");
 
@@ -238,6 +317,13 @@ async fn every_rule_of_the_owner_notices_at_the_outer_boundary() {
     world.notices = open();
     world.tick(&inbox, &sessions, t() + 320).await;
     assert!(world.take().is_empty(), "restart repeats nothing");
+
+    // Releasing the canonical wait lets the owner hear the same turn once.
+    owner.wait_released.store(true, std::sync::atomic::Ordering::Relaxed);
+    world.tick(&inbox, &sessions, t() + 330).await;
+    let ends = world.take();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert!(ends.iter().all(|l| l.2 == "Done w."), "{ends:?}");
 
     // The agent's question rings after agent_minutes.
     world.tick(&inbox, &sessions, t() + 10 + 3600).await;

@@ -62,22 +62,24 @@ impl Store {
             return Ok(false);
         }
         self.data.notices.push(notice);
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.data.notices.pop();
+            return Err(e);
+        }
         Ok(true)
     }
     /// Answered on any device, or gone from its source: no longer open.
     pub fn settle(&mut self, id: &str, state: State) -> io::Result<bool> {
-        let changed = match self.data.notices.iter_mut().find(|n| n.id == id) {
-            Some(n) if n.state == State::Open && state != State::Open => {
-                n.state = state;
-                true
-            }
-            _ => false,
+        let Some(pos) = self.data.notices.iter().position(|n| n.id == id && n.state == State::Open
+            && state != State::Open) else {
+            return Ok(false);
         };
-        if changed {
-            self.save()?;
+        self.data.notices[pos].state = state;
+        if let Err(err) = self.save() {
+            self.data.notices[pos].state = State::Open;
+            return Err(err);
         }
-        Ok(changed)
+        Ok(true)
     }
     /// «Не моя»: the session is silent for good, its open notices close.
     pub fn silence(&mut self, session: &str) -> io::Result<()> {
@@ -92,34 +94,55 @@ impl Store {
         }
         self.save()
     }
-    /// The owner chose an option: returns it the first time only, so it is
-    /// delivered into the session once.
+    /// Reserve a single option durably. An open notice with a choice is
+    /// awaiting the delivery receipt; it is not answered merely by a tap.
     pub fn choose(&mut self, id: &str, index: usize) -> io::Result<Option<Choice>> {
-        let chosen = match self.data.notices.iter_mut().find(|n| n.id == id) {
-            Some(n) if n.chosen.is_none() && index < n.options.len() => {
-                n.chosen = Some(index);
-                n.state = State::Answered;
-                Some(n.options[index].clone())
-            }
-            _ => None,
+        let Some(pos) = self.data.notices.iter().position(|n| {
+            n.id == id && n.kind == Kind::Finished && n.state == State::Open
+                && n.chosen.is_none() && index < n.options.len()
+        }) else {
+            return Ok(None);
         };
-        if chosen.is_some() {
-            self.save()?;
+        let choice = self.data.notices[pos].options[index].clone();
+        self.data.notices[pos].chosen = Some(index);
+        if let Err(err) = self.save() {
+            self.data.notices[pos].chosen = None;
+            return Err(err);
         }
-        Ok(chosen)
+        Ok(Some(choice))
+    }
+    /// Release only the still-current option after its durable receipt proves
+    /// that no input was sent. The caller must still check its key on a new tap.
+    pub fn release_choice(&mut self, id: &str, index: usize) -> io::Result<bool> {
+        let Some(pos) = self.data.notices.iter().position(|n| {
+            n.id == id && n.kind == Kind::Finished && n.state == State::Open
+                && n.chosen == Some(index)
+        }) else {
+            return Ok(false);
+        };
+        self.data.notices[pos].chosen = None;
+        if let Err(err) = self.save() {
+            self.data.notices[pos].chosen = Some(index);
+            return Err(err);
+        }
+        Ok(true)
     }
     /// Take a send before it goes out. False: it went out already.
     pub fn claim(&mut self, sent_key: &str) -> io::Result<bool> {
         if !self.data.sent.insert(sent_key.to_owned()) {
             return Ok(false);
         }
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.data.sent.remove(sent_key);
+            return Err(e);
+        }
         Ok(true)
     }
     /// The send failed: give it back, the next look tries again.
     pub fn release(&mut self, sent_key: &str) -> io::Result<()> {
-        if self.data.sent.remove(sent_key) {
-            self.save()?;
+        if self.data.sent.remove(sent_key) && let Err(e) = self.save() {
+            self.data.sent.insert(sent_key.to_owned());
+            return Err(e);
         }
         Ok(())
     }
@@ -160,7 +183,14 @@ impl Store {
         let tmp = self.path.with_extension("tmp");
         let bytes = serde_json::to_vec(&self.data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut file = fs::File::create(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(tmp, &self.path)
@@ -234,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chosen_option_comes_out_once() {
+    fn a_chosen_option_is_reserved_once_and_stays_open_until_settled() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("n.json")).unwrap();
         let mut n = question("finished:s:t", "s");
@@ -254,12 +284,24 @@ mod tests {
             "Продолжай"
         );
         assert_eq!(store.choose("finished:s:t", 0).unwrap(), None);
+        assert_eq!(store.notice("finished:s:t").unwrap().state, State::Open);
         let mut store = Store::open(dir.path().join("n.json")).unwrap();
         assert_eq!(
             store.choose("finished:s:t", 0).unwrap(),
             None,
             "not again after a restart"
         );
+        assert_eq!(store.notice("finished:s:t").unwrap().chosen, Some(0));
+        assert_eq!(store.notice("finished:s:t").unwrap().state, State::Open);
+        assert!(!store.release_choice("finished:s:t", 1).unwrap());
+        assert!(store.release_choice("finished:s:t", 0).unwrap());
+        assert!(!store.release_choice("finished:s:t", 0).unwrap());
+        let mut store = Store::open(dir.path().join("n.json")).unwrap();
+        assert_eq!(store.notice("finished:s:t").unwrap().chosen, None);
+        assert!(store.choose("finished:s:t", 0).unwrap().is_some());
+        assert!(store.settle("finished:s:t", State::Answered).unwrap());
+        assert!(!store.release_choice("finished:s:t", 0).unwrap());
+        assert_eq!(store.notice("finished:s:t").unwrap().state, State::Answered);
     }
 
     #[test]

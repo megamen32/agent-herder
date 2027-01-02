@@ -3,11 +3,11 @@
 //! back when it fails, so a failing device or channel holds up only itself.
 //! Every subscribed device gets every notice; an answer closes it on the
 //! others («Уже отвечено» at the latest on a tap).
-use super::{details_enabled, message::valid_question, topic, Push, Subscription, MAX_BATCH};
+use super::{details_enabled, message::{valid_question, MAX_MESSAGE}, topic, Push, PushOutcome, Subscription, MAX_BATCH};
 use crate::panel::owner_notices::{lock, Notices};
 use herder::application::owner_notices::{
     fanout::{plan, Message},
-    model::{Kind, Notice, Settings, UNKNOWN_MARK},
+    model::{Kind, Notice, Settings, UNKNOWN_MARK, first_line},
     store::Data,
 };
 use serde_json::{json, Value};
@@ -44,6 +44,13 @@ pub(super) fn allowed(data: &Data, settings: &Settings) -> Data {
     data
 }
 
+fn title_with_project(title: &str, project: Option<&str>) -> String {
+    match project.filter(|p| !p.is_empty()) {
+        Some(p) => format!("{title} · {}", first_line(p, 60)),
+        None => title.to_owned(),
+    }
+}
+
 fn rfc3339(at: i64) -> Value {
     chrono::DateTime::from_timestamp(at, 0).map(|d| json!(d.to_rfc3339())).unwrap_or(Value::Null)
 }
@@ -53,11 +60,7 @@ fn rfc3339(at: i64) -> Value {
 pub(super) fn notice_payload(n: &Notice, details: bool) -> Value {
     let id = push_id(&n.id);
     let (title, body) = if details {
-        let title = match &n.project {
-            Some(p) if !p.is_empty() => format!("{} · {p}", n.title),
-            _ => n.title.clone(),
-        };
-        (title, n.text.clone())
+        (title_with_project(&n.title, n.project.as_deref()), n.text.clone())
     } else {
         let body = match n.kind {
             Kind::Finished => "Сессия закончила работу.",
@@ -77,10 +80,21 @@ pub(super) fn notice_payload(n: &Notice, details: bool) -> Value {
 /// session's question carries the mark.
 pub(super) fn question_payload(n: &Notice, inbox: Option<&Value>, details: bool) -> Value {
     let mut payload = inbox.cloned().unwrap_or_else(|| notice_payload(n, details));
-    if details && n.text.starts_with(UNKNOWN_MARK) {
-        let body = payload["notification"]["body"].as_str().unwrap_or("").to_owned();
-        if !body.starts_with(UNKNOWN_MARK) {
+    if details {
+        if inbox.is_some() {
+            let title = payload["notification"]["title"].as_str().unwrap_or(&n.title);
+            payload["notification"]["title"] = json!(title_with_project(title, n.project.as_deref()));
+        }
+        let body = payload["notification"]["body"].as_str().unwrap_or("");
+        if n.whose == herder::application::owner_notices::model::Whose::Unknown && !body.starts_with(UNKNOWN_MARK) {
             payload["notification"]["body"] = json!(format!("{UNKNOWN_MARK}. {body}"));
+        }
+        payload["asked_at"] = rfc3339(n.at);
+        if payload.to_string().len() > MAX_MESSAGE {
+            payload.as_object_mut().unwrap().remove("reply");
+            if let Some(notification) = payload["notification"].as_object_mut() {
+                notification.remove("actions");
+            }
         }
     }
     payload
@@ -120,12 +134,12 @@ pub(super) async fn deliver(push: &Push, notices: &Notices, subs: &[Subscription
         let outcome = match &send.message {
             Message::Ring(n) => ring(push, sub, n, inbox, details, now).await,
             Message::Close { .. } if !silent_push_allowed(&sub.endpoint) => None,
-            Message::Close { id } => Some(push.deliver(sub, &push_id(id), &close_payload(id)).await),
+            Message::Close { id } => Some(push.send(sub, &push_id(id), &close_payload(id)).await),
         };
         if outcome.is_some() {
             sent += 1;
         }
-        if outcome == Some(false) || outcome.is_none() && waiting(push, sub, send.message.clone()) {
+        if outcome == Some(PushOutcome::Rejected) || outcome.is_none() && waiting(push, sub, send.message.clone()) {
             let _ = lock(&notices.store).release(&send.key);
         }
     }
@@ -140,8 +154,9 @@ fn waiting(push: &Push, sub: &Subscription, message: Message) -> bool {
 }
 
 /// `None`: nothing to send on this device (it subscribed later, or it heard
-/// this question before); otherwise whether the push service took it.
-async fn ring(push: &Push, sub: &Subscription, n: &Notice, inbox: &BTreeMap<String, Value>, details: bool, now: i64) -> Option<bool> {
+/// this question before); otherwise the push service outcome. An unknown keeps the durable claim: the
+/// provider has no receipt API and another POST could ring the device twice.
+async fn ring(push: &Push, sub: &Subscription, n: &Notice, inbox: &BTreeMap<String, Value>, details: bool, now: i64) -> Option<PushOutcome> {
     match n.kind {
         Kind::Question => {
             // The device's own memory: a question older than the device, or
@@ -150,14 +165,14 @@ async fn ring(push: &Push, sub: &Subscription, n: &Notice, inbox: &BTreeMap<Stri
             if !claimed {
                 return None;
             }
-            Some(push.deliver(sub, &n.id, &question_payload(n, inbox.get(&n.id), details)).await)
+            Some(push.send(sub, &n.id, &question_payload(n, inbox.get(&n.id), details)).await)
         }
         Kind::Finished => {
             let since = push.store.lock().ok().and_then(|s| s.since(&sub.endpoint).ok()).flatten().unwrap_or(0);
             if n.at < since {
                 return None;
             }
-            Some(push.deliver(sub, &push_id(&n.id), &notice_payload(n, details)).await)
+            Some(push.send(sub, &push_id(&n.id), &notice_payload(n, details)).await)
         }
     }
 }
@@ -200,9 +215,13 @@ mod tests {
         assert_eq!(p["asked_at"], "2026-12-29T07:00:00+00:00");
         let quiet = notice_payload(&finished, false);
         assert_eq!(quiet["notification"]["title"], "Пастух");
-        let unknown = notice("codex:abc", Kind::Question, &format!("{UNKNOWN_MARK}. Release?"));
+        let mut unknown = notice("codex:abc", Kind::Question, &format!("{UNKNOWN_MARK}. Release?"));
+        unknown.whose = Whose::Unknown;
         let inbox = json!({"web_push":8030,"id":"codex:abc","notification":{"title":"T","body":"Release?"}});
-        assert_eq!(question_payload(&unknown, Some(&inbox), true)["notification"]["body"], format!("{UNKNOWN_MARK}. Release?"));
+        let projected = question_payload(&unknown, Some(&inbox), true);
+        assert_eq!(projected["notification"]["body"], format!("{UNKNOWN_MARK}. Release?"));
+        assert_eq!(projected["notification"]["title"], "T · agent-herder");
+        assert_eq!(projected["asked_at"], p["asked_at"]);
         assert_eq!(push_id("codex:abc"), "codex:abc");
         let close = close_payload("codex:abc");
         assert_eq!(close, json!({"kind":"close","id":"codex:abc"}));

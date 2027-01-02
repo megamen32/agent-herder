@@ -6,13 +6,14 @@
 use super::{actions::labels, Panel};
 use herder::application::{
     owner_notices::{
-        finished::{owner_session_finished, Extra, Finished},
-        model::{Kind, Settings, State},
+        finished::{owner_session_finished, notice_id, Extra, Finished, SessionView},
+        model::{Kind, Notice, Settings, State},
         ring::{question_ring, Ring},
         store::Store,
     },
     started_by::chosen,
 };
+use futures_util::{StreamExt, stream};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +23,8 @@ use std::{
     sync::Mutex,
 };
 
+mod continuation;
+mod guard;
 pub(crate) mod routes;
 pub(crate) mod views;
 
@@ -66,7 +69,14 @@ pub(crate) fn configured_dir() -> Option<PathBuf> {
 
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    let mut file = fs::File::create(&tmp)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(tmp, path)
@@ -113,13 +123,13 @@ impl Notices {
         rows
     }
     /// Most listings carry no last answer: ask the session itself, once, for
-    /// an end that is about to ring.
+    /// a new end (including one that only appears on the page).
     pub async fn complete_texts(&self, panel: &Panel) {
         let bare: Vec<(String, String)> = lock(&self.store)
             .data()
             .notices
             .iter()
-            .filter(|n| n.kind == Kind::Finished && n.state == State::Open && n.ring_at.is_some() && n.text.is_empty())
+            .filter(|n| n.kind == Kind::Finished && n.state == State::Open && n.text.is_empty())
             .map(|n| (n.id.clone(), n.session.clone()))
             .collect();
         for (id, session) in bare {
@@ -132,15 +142,81 @@ impl Notices {
         lock(&self.extras).insert(session, extra);
     }
 
+    pub async fn look_live(&self, panel: &Panel, inbox: &Value, now: i64) {
+        let rows = self.rows(panel, inbox, now).await;
+        self.look_observed(panel, inbox, &rows, &|_| Some(now), now).await;
+    }
+
+    pub(super) async fn look_observed(
+        &self,
+        panel: &Panel,
+        inbox: &Value,
+        rows: &[Value],
+        first_seen: &(dyn Fn(&str) -> Option<i64> + Sync),
+        now: i64,
+    ) {
+        self.look_questions(inbox, rows, first_seen, now);
+        let candidates = self.finish_candidates(inbox, rows, now);
+        if candidates.is_empty() {
+            let _ = lock(&self.store).prune(now);
+            return;
+        }
+        let activity: BTreeMap<_, _> = rows.iter().filter_map(|row| {
+            Some((views::row_token(row)?, views::seconds(&row["lastActivity"])))
+        }).collect();
+        let activity = &activity;
+        let mut verified = stream::iter(candidates).map(|notice| async move {
+            let at = activity.get(&notice.session).copied().flatten();
+            (!guard::blocks(panel, &notice.session, at).await).then_some(notice)
+        }).buffer_unordered(8);
+        while let Some(notice) = verified.next().await {
+            if let Some(notice) = notice {
+                self.publish_finish(notice);
+            }
+        }
+        let _ = lock(&self.store).prune(now);
+    }
+
+    fn finish_candidates(&self, inbox: &Value, rows: &[Value], now: i64) -> Vec<Notice> {
+        let settings = self.settings();
+        let asking: Vec<String> = pending_rows(inbox).map(views::question_token).collect();
+        let store = lock(&self.store);
+        let extras = lock(&self.extras);
+        views::session_views(rows, &asking).iter().filter_map(|view| {
+            if store.data().silenced.contains(&view.session) { return None; }
+            let Finished::Notice(notice) = owner_session_finished(
+                view, &settings, self.started_at, extras.get(&view.session), now,
+            ) else { return None };
+            (!known_finish(&store, view, &notice)).then_some(notice)
+        }).collect()
+    }
+
+    fn publish_finish(&self, notice: Notice) {
+        let mut store = lock(&self.store);
+        // «Не моя» may have been pressed while the checks were in flight.
+        if !store.data().silenced.contains(&notice.session) && store.publish(notice.clone()).unwrap_or(false) {
+            lock(&self.extras).remove(&notice.session);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn look(&self, inbox: &Value, sessions: &[Value], first_seen: &(dyn Fn(&str) -> Option<i64> + Sync), now: i64) {
+        self.look_questions(inbox, sessions, first_seen, now);
+        for notice in self.finish_candidates(inbox, sessions, now) {
+            self.publish_finish(notice);
+        }
+        let _ = lock(&self.store).prune(now);
+    }
+
     /// One look. `inbox` is the question snapshot, `sessions` the listing
     /// rows (with the owner's choices applied), `first_seen` the first sighting
     /// of a question id (`Some(0)`: it waited before anyone listened, it only
     /// stands on the page; `None`: not decided yet, look again).
-    pub fn look(
+    fn look_questions(
         &self,
         inbox: &Value,
         sessions: &[Value],
-        first_seen: &dyn Fn(&str) -> Option<i64>,
+        first_seen: &(dyn Fn(&str) -> Option<i64> + Sync),
         now: i64,
     ) {
         let settings = self.settings();
@@ -151,12 +227,7 @@ impl Notices {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        let pending: Vec<&Value> = inbox["questions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|q| q["status"] == "pending")
-            .collect();
+        let pending: Vec<&Value> = pending_rows(inbox).collect();
         let mut store = lock(&self.store);
         let silenced = store.data().silenced.clone();
         let mut present = BTreeSet::new();
@@ -191,23 +262,19 @@ impl Notices {
             let _ = store.settle(&id, State::Answered);
             origins.remove(&id);
         }
-        let asking: Vec<String> = pending.iter().map(|q| views::question_token(q)).collect();
-        let mut extras = lock(&self.extras);
-        for view in views::session_views(sessions, &asking) {
-            if silenced.contains(&view.session) {
-                continue;
-            }
-            let extra = extras.get(&view.session).cloned();
-            if let Finished::Notice(notice) =
-                owner_session_finished(&view, &settings, self.started_at, extra.as_ref(), now)
-            {
-                if store.publish(notice).unwrap_or(false) {
-                    extras.remove(&view.session);
-                }
-            }
-        }
-        let _ = store.prune(now);
     }
+}
+
+fn pending_rows(inbox: &Value) -> impl Iterator<Item = &Value> {
+    inbox["questions"].as_array().into_iter().flatten().filter(|q| q["status"] == "pending")
+}
+
+fn known_finish(store: &Store, view: &SessionView, notice: &Notice) -> bool {
+    // Older releases used epoch seconds as the turn key even when the
+    // listing already carried a native turn ID.
+    store.notice(&notice.id).is_some()
+        || view.last_end.as_ref().is_some_and(|end|
+            store.notice(&notice_id(&view.session, &end.ended_at.to_string())).is_some())
 }
 
 async fn last_answer(panel: &Panel, session: &str) -> Option<String> {
@@ -258,8 +325,7 @@ pub(crate) async fn look_only(panel: &Panel, notices: &Notices) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let rows = notices.rows(panel, &inbox, now).await;
-    notices.look(&inbox, &rows, &|_| Some(now), now);
+    notices.look_live(panel, &inbox, now).await;
     notices.complete_texts(panel).await;
 }
 
@@ -302,8 +368,11 @@ mod tests {
         drop(notices);
         // A restart repeats nothing.
         let notices = open();
-        notices.look(&inbox(&[]), &sessions, &seen, T + 400);
-        assert_eq!(lock(&notices.store).data().notices.len(), 2);
+        let mut with_native_turn = sessions.clone();
+        with_native_turn[0]["meta"]["nativeLastTurn"] = json!({"turnId":"same-turn","status":"completed"});
+        notices.look(&inbox(&[]), &with_native_turn, &seen, T + 400);
+        assert_eq!(lock(&notices.store).data().notices.len(), 2,
+            "a newly available native turn ID does not repeat the timestamp-keyed notice");
     }
 
     #[test]

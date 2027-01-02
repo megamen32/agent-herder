@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 fn row(neighbour: &Neighbour, session: &Value) -> Option<Value> {
     let host = neighbour.host.as_deref()?;
     let mut row = Panel::source_row(session, neighbour.harness(session)?, host).ok()?;
+    row["instanceId"] = json!(neighbour.instance(session));
     row["remote"] = json!(true);
     row["hostLabel"] = json!(host);
     Some(row)

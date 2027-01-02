@@ -203,6 +203,27 @@ fn blocked_items_have_one_named_handler_through_mailbox_and_goal_list() {
 }
 
 #[test]
+fn goal_list_item_questions_does_not_build_a_general_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    for (topic, id, question) in [("t", "q", json!({"text":"Pick one","options":["A"]})),
+        ("other", "plain", Value::Null)] {
+        call(&store, "goal_set", json!({"topic":topic,"id":id,"me":"tester",
+            "title":"Short","text":"Long description","question":question}), &ctx("write")).unwrap();
+    }
+    let questions = || call(&store, "goal_list", json!({"itemQuestions":true}), &ctx("read")).unwrap();
+    let first = questions();
+    assert_eq!(first["complete"], true);
+    assert_eq!(first["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(first["tasks"][0]["title"], "Short");
+    assert_eq!(first["tasks"][0]["topic"], "t");
+    assert!(first.get("harnesses").is_none());
+    call(&store, "goal_set", json!({"topic":"t","id":"q","me":"owner",
+        "choice":{"question":"Pick one","answer":"A"}}), &ctx("answer")).unwrap();
+    assert_eq!(questions()["tasks"], json!([]));
+}
+
+#[test]
 fn goal_list_opt_in_questions_shows_only_current_unanswered_first_lines() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();

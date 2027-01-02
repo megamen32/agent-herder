@@ -15,8 +15,9 @@ open | answered | closed, whose, project, ring_at, options, chosen}`
 - Kept on disk in one JSON file (`store.rs`), written through a temp file,
   `fsync` and a rename; it survives a restart.
 - Each channel remembers what it sent per device (`ring` and `close` keys), so
-  nothing goes out twice per channel and device. A send is claimed before it
-  goes out and given back if it fails, so the next look retries it.
+  nothing goes out twice per channel and device. A Web Push send is claimed
+  before the POST. A definite rejection can be retried; a lost receipt keeps
+  the claim because there is no provider read-back and retrying could ring twice.
 - `ring_at: None` means the notice only stands on the page.
 - `project` and `at` tell apart chats with the same name.
 - Settled notices are forgotten after 7 days; open ones are kept.
@@ -43,15 +44,26 @@ with no further turn, no open question, no unfinished children or waits.
 - Never for a session the owner stopped, an agent's session, a turn that ended
   before herder started, or an instance in `finished_without` (default
   `["claude-web"]`: the Claude app notifies by itself).
-- The id is `finished:<session>:<turn>`, so one turn gives one notice.
+- The id is `finished:<session>:<turn>`. The source uses the native turn ID
+  where present, falling back to the observed activity time; existing notices
+  keyed by time still count. A due end rechecks activity and canonical waits
+  with its owner; a proven active wait, new turn or stop suppresses the notice.
+  If that read is unavailable, the loop logs a warning and uses the last observation.
 - The end of an unknown session never rings; it stands on the page under
   «Другие сессии».
 - Optional extra `{summary, options:[{label, text}]}` from the thread
   «Подсказывать, как продолжить сессию»: the summary replaces the line, the
   options stand on the page. Without it the notice goes out plain; it never
-  waits longer than `extra_wait_seconds` (default 0). A chosen option comes
-  out of `Store::choose` once, to be delivered with `deliver_message` into the
-  session as the owner's message.
+  waits longer than `extra_wait_seconds` (default 0). The first tap reserves
+  the option on disk. A successful send response can mean only admission.
+  The notice closes only when the durable receipt for that session and
+  request key confirms delivery. «Проверить доставку» checks the receipt
+  before resubmitting and sends the same option only if the key is still unused.
+  A terminal failure shows its reason. A rejection with durable proof that
+  nothing was sent releases the reservation so the owner can select another
+  option; the rejected key is never submitted again. If a turn already took
+  the input and then failed, the reservation is kept: open the session to
+  inspect the result rather than resending from the notice.
 
 ## Channels (`fanout.rs`)
 
@@ -83,14 +95,33 @@ Read on every look, no restart needed; broken text gives the defaults.
 
 ## Standing cost (`look.rs`, `human_questions/shared.rs`)
 
-The notice loop looks every 20 s. One question snapshot is shared between the
-loop and open pages: a snapshot younger than 15 s is handed out as it is, and
-an answer forgets it so the page never shows a question just answered
-(`shared.rs`, test `an_idle_minute_reads_the_sources_far_less_often`: 7 looks
-of an idle minute, at most 4 reads). The folder planner (`look::plan`, reread
-only folders whose sessions moved, a full look every 5 minutes; core test
-`an_idle_minute_costs_few_requests`, 57 requests down to 15) is not yet called
-inside the OpenCode source read: that is the next step.
+The notice loop looks every 20 s. The loop and open pages share one
+snapshot and coalesce concurrent refreshes. The loop accepts a result up to
+15 s old, the page up to 45 s. A reply still resolves against the live
+source; an answered question leaves the shared snapshot immediately.
+
+For OpenCode, each source reads active IDs and the newest session page.
+It only reads further pages to place unknown active IDs or on the five-minute
+full look. `look::plan` rereads form lists only for new or changed directories
+(the fingerprint contains every active session ID and revision). Failures
+are reported as partial and attempted again; an inactive session drops out
+without a form request. A form created without a revision change appears on
+the next full look. The idle-minute binary test replays seven independent
+looks for the baseline (7 activity reads + 14 session pages + 14 form reads),
+then runs the real loop plus page refreshes for a minute. It asserts 2–4
+incremental session pages and zero form reads after warm-up. The separate
+finished-session listing (60-second cache) uses the owner-scoped active
+registration and completeness checks; the raw active IDs from the question
+scan do not replace that authority check. The initial and minute-boundary
+listing can add up to two activity reads, two listing pages, and four
+per-session metadata probes for the two fake sessions. The test counts these
+separately and requires the measured total to stay below half the baseline.
+It counts requests on the isolated fake, not on production.
+
+For shared items `goal_list {itemQuestions:true}` lists just questions, not
+the goal board or hand-out model state. Topics are folded again only after
+the file changes or at the five-minute full look. An item uses its short title
+or first nonempty line of text, capped at 120 characters.
 
 ## In herder-http
 
@@ -105,9 +136,10 @@ inside the OpenCode source read: that is the next step.
   token, `s` + hex of `[host, harness, id]`, safe as a push id and decodable
   for `deliver_message`.
 - `panel/human_question_push/channel.rs`: the Web Push channel. It plans with
-  `fanout::plan`, claims each send per device, gives it back on failure.
-  A question also passes the device's own memory (asked after the device
-  subscribed, not heard before), so an upgrade or restart repeats nothing.
+  `fanout::plan`, claims each send per device and gives it back on a definite rejection.
+  A question also passes Web Push's existing subscription baseline and device
+  memory (asked after the device subscribed, not heard before). That rule is
+  channel-local: it does not prevent the source from recording the notice.
   An answer sends `{"kind":"close","id"}`; the service worker closes the shown
   notice, and a later tap opens the page, which says «Уже отвечено».
   Apple devices get no close message: Safari takes the permission away after a

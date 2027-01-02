@@ -10,10 +10,10 @@ pub const FULL_EVERY_SECONDS: i64 = 5 * 60;
 pub const SHARE_SECONDS: i64 = 15;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Memory {
+pub struct Memory<F = i64> {
     pub last_full: Option<i64>,
-    /// Folder -> the latest session change seen in it at the last look.
-    pub seen: BTreeMap<String, i64>,
+    /// Folder -> fingerprint of its sessions at the last successful read.
+    pub seen: BTreeMap<String, F>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,13 +24,14 @@ pub enum Look {
     Folders(Vec<String>),
 }
 
-/// `moved` is folder -> the latest session change in it, from the cheap
-/// listing. A folder rereads when it is new or its time moved.
-pub fn plan(moved: &BTreeMap<String, i64>, memory: &Memory, now: i64) -> Look {
-    let due = memory
-        .last_full
-        .is_none_or(|t| now.saturating_sub(t) >= FULL_EVERY_SECONDS);
-    if due {
+/// A full look is due even when the cheap listing has not changed.
+pub fn full_due(last_full: Option<i64>, now: i64) -> bool {
+    last_full.is_none_or(|t| !(0..FULL_EVERY_SECONDS).contains(&now.saturating_sub(t)))
+}
+
+/// Reread a folder when its session fingerprint is new or different.
+pub fn plan<F: PartialEq>(moved: &BTreeMap<String, F>, memory: &Memory<F>, now: i64) -> Look {
+    if full_due(memory.last_full, now) {
         return Look::Full;
     }
     Look::Folders(
@@ -43,7 +44,7 @@ pub fn plan(moved: &BTreeMap<String, i64>, memory: &Memory, now: i64) -> Look {
 }
 
 /// The memory after a look of `look` with the listing `moved`.
-pub fn remember(memory: &Memory, look: &Look, moved: &BTreeMap<String, i64>, now: i64) -> Memory {
+pub fn remember<F: Clone>(memory: &Memory<F>, look: &Look, moved: &BTreeMap<String, F>, now: i64) -> Memory<F> {
     Memory {
         last_full: if *look == Look::Full {
             Some(now)
@@ -111,6 +112,20 @@ mod tests {
             ),
         ] {
             assert_eq!(plan(&listing, &memory, now), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn full_due_and_remember_table() {
+        for (last, now, want) in [(None, 10, true), (Some(10), 9, true),
+            (Some(10), 10, false), (Some(10), 310, true)] {
+            assert_eq!(full_due(last, now), want);
+        }
+        let memory = Memory { last_full: Some(10), seen: moved(&[("a", 1)]) };
+        let observed = moved(&[("b", 2)]);
+        for (look, at) in [(Look::Full, 20), (Look::Folders(vec!["b".into()]), 10)] {
+            assert_eq!(remember(&memory, &look, &observed, 20),
+                Memory { last_full: Some(at), seen: observed.clone() });
         }
     }
 
