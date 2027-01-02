@@ -1,11 +1,9 @@
 #![allow(dead_code)]
-#[path = "../src/bin/herder_native_stdio/owner_extra_harnesses/ports.rs"]
-mod owner_extra_harnesses;
 use herder::{
     application::scoped_stop::mcp_read::ScopedMessageReader,
     domain::address::{InstanceRef, NodeRef, SessionAddress},
 };
-use owner_extra_harnesses::qoder::QoderReader;
+use herder::adapters::qoder::QoderReader;
 use std::fs;
 
 #[test]

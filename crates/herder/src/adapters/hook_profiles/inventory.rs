@@ -106,22 +106,6 @@ fn codex(listing: &Value, current: bool) -> Option<Inventory> {
     })
 }
 
-fn claude_installation(plugins: &[Value], current: bool) -> Installation {
-    let own: Vec<_> = plugins
-        .iter()
-        .filter(|plugin| plugin["id"] == proof::PLUGIN)
-        .collect();
-    if own.is_empty() {
-        Installation::Missing
-    } else if !own.iter().any(|plugin| plugin["enabled"] == true) {
-        Installation::Disabled
-    } else if current {
-        Installation::NoApprovalNeeded
-    } else {
-        Installation::NeedsUpdate
-    }
-}
-
 fn claude_entries(document: &Value, owner: Option<&str>, approval: Approval) -> Vec<ForeignHook> {
     document["hooks"]
         .as_object()
@@ -137,7 +121,83 @@ fn claude_entries(document: &Value, owner: Option<&str>, approval: Approval) -> 
         .collect()
 }
 
-fn read_document(path: &Path) -> Result<Option<Value>, ()> {
+type Document = Result<Option<Value>, ()>;
+
+enum ClaudePlugin<'a> {
+    Invalid,
+    Herder {
+        enabled: bool,
+        // Missing observation means the listing had no usable install path.
+        manifest_current: Option<bool>,
+    },
+    Foreign {
+        id: &'a str,
+        enabled: bool,
+        documents: [Document; 2],
+    },
+}
+
+fn claude_inventory(plugins: Vec<ClaudePlugin<'_>>, settings: Vec<Document>) -> Inventory {
+    let mut incomplete = false;
+    let mut foreign = Vec::new();
+    let mut own_enabled = None;
+    let mut current = false;
+    for plugin in plugins {
+        match plugin {
+            ClaudePlugin::Invalid => incomplete = true,
+            ClaudePlugin::Herder {
+                enabled,
+                manifest_current,
+            } => {
+                own_enabled = Some(own_enabled.unwrap_or(false) || enabled);
+                current |= enabled && manifest_current == Some(true);
+                incomplete |= manifest_current.is_none();
+            }
+            ClaudePlugin::Foreign {
+                id,
+                enabled,
+                documents,
+            } => {
+                let approval = if enabled {
+                    Approval::NoApprovalNeeded
+                } else {
+                    Approval::Unknown
+                };
+                for document in documents {
+                    match document {
+                        Ok(Some(doc)) => {
+                            // Inline settings and the default file can both declare handlers.
+                            foreign.extend(claude_entries(&doc, Some(id), approval));
+                            incomplete |= doc["hooks"].is_string() || doc["hooks"].is_array();
+                        }
+                        Ok(None) => {}
+                        Err(()) => incomplete = true,
+                    }
+                }
+            }
+        }
+    }
+    for document in settings {
+        match document {
+            Ok(Some(doc)) => foreign.extend(claude_entries(&doc, None, Approval::NoApprovalNeeded)),
+            Ok(None) => {}
+            Err(()) => incomplete = true,
+        }
+    }
+    let installation = match own_enabled {
+        None => Installation::Missing,
+        Some(false) => Installation::Disabled,
+        Some(true) if current => Installation::NoApprovalNeeded,
+        Some(true) => Installation::NeedsUpdate,
+    };
+    Inventory {
+        installation,
+        foreign,
+        incomplete,
+    }
+}
+
+fn read_document(path: &Path) -> Document {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| ()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -148,6 +208,7 @@ fn read_document(path: &Path) -> Result<Option<Value>, ()> {
 /// Only the protected owner profile supplies these paths, never the browser.
 pub struct ClaudeProfile {
     executable: PathBuf,
+    path: String,
     home: PathBuf,
     config: PathBuf,
     cwd: PathBuf,
@@ -158,6 +219,10 @@ impl ClaudeProfile {
         let path = |key| env.get(key).filter(|s| !s.is_empty()).map(PathBuf::from);
         Self {
             executable: path("CLAUDE_BIN").unwrap_or_else(|| PathBuf::from("claude")),
+            path: env
+                .get("PATH")
+                .cloned()
+                .unwrap_or_else(|| "/usr/bin:/bin".into()),
             home: home.to_owned(),
             config: path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
             cwd: path("CLAUDE_CWD").unwrap_or_else(|| cwd.to_owned()),
@@ -168,7 +233,7 @@ impl ClaudeProfile {
         let mut command = Command::new(&self.executable);
         command
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", &self.path)
             .env("HOME", &self.home)
             .env("CLAUDE_CONFIG_DIR", &self.config)
             .current_dir(&self.cwd);
@@ -183,61 +248,37 @@ impl ClaudeProfile {
 }
 
 fn read_claude(listing: &Value, profile: &Path, cwd: &Path) -> Option<Inventory> {
-    let plugins = listing.as_array()?;
-    let mut incomplete = false;
-    let mut foreign = Vec::new();
-    let mut current = false;
-    for plugin in plugins {
-        let Some(id) = plugin["id"].as_str() else {
-            incomplete = true;
-            continue;
-        };
-        let Some(root) = plugin["installPath"]
-            .as_str()
-            .map(Path::new)
-            .filter(|p| p.is_absolute())
-        else {
-            incomplete = true;
-            continue;
-        };
-        let enabled = plugin["enabled"] == true;
-        if id == proof::PLUGIN {
-            current |= enabled && proof::same_manifest(root);
-            continue;
-        }
-        let approval = if enabled {
-            Approval::NoApprovalNeeded
-        } else {
-            Approval::Unknown
-        };
-        for file in ["hooks/hooks.json", ".claude-plugin/plugin.json"] {
-            match read_document(&root.join(file)) {
-                Ok(Some(doc)) => {
-                    // Inline settings and the default file can both declare handlers.
-                    foreign.extend(claude_entries(&doc, Some(id), approval));
-                    incomplete |= doc["hooks"].is_string() || doc["hooks"].is_array();
-                }
-                Ok(None) => {}
-                Err(()) => incomplete = true,
+    let plugins = listing
+        .as_array()?
+        .iter()
+        .map(|plugin| {
+            let id = plugin["id"].as_str();
+            let root = plugin["installPath"]
+                .as_str()
+                .map(Path::new)
+                .filter(|p| p.is_absolute());
+            let enabled = plugin["enabled"] == true;
+            match (id, root) {
+                (Some(proof::PLUGIN), root) => ClaudePlugin::Herder {
+                    enabled,
+                    manifest_current: root.map(|root| enabled && proof::same_manifest(root)),
+                },
+                (Some(id), Some(root)) => ClaudePlugin::Foreign {
+                    id,
+                    enabled,
+                    documents: ["hooks/hooks.json", ".claude-plugin/plugin.json"]
+                        .map(|file| read_document(&root.join(file))),
+                },
+                _ => ClaudePlugin::Invalid,
             }
-        }
-    }
+        })
+        .collect();
     let mut files = Profile::Claude.files(profile);
     files.extend(Profile::Claude.files(&cwd.join(".claude")));
     files.sort();
     files.dedup();
-    for file in files {
-        match read_document(&file) {
-            Ok(Some(doc)) => foreign.extend(claude_entries(&doc, None, Approval::NoApprovalNeeded)),
-            Ok(None) => {}
-            Err(()) => incomplete = true,
-        }
-    }
-    Some(Inventory {
-        installation: claude_installation(plugins, current),
-        foreign,
-        incomplete,
-    })
+    let settings = files.iter().map(|file| read_document(file)).collect();
+    Some(claude_inventory(plugins, settings))
 }
 
 #[cfg(test)]
@@ -288,6 +329,7 @@ mod tests {
         let cwd = Path::new("/project");
         let defaults = ClaudeProfile::from_settings(home, cwd, &BTreeMap::new());
         assert_eq!(defaults.config, home.join(".claude"));
+        assert_eq!(defaults.path, "/usr/bin:/bin");
         assert_eq!(defaults.cwd, cwd);
         let configured = ClaudeProfile::from_settings(
             home,
@@ -303,32 +345,164 @@ mod tests {
         assert_eq!(configured.cwd, Path::new("/another/project"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_inventory_runs_executable_from_profile_path() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let profile_dir = tempfile::tempdir().unwrap();
+        let root = profile_dir.path();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let executable = bin.join("claude");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+[ "$*" = "plugin list --json" ] || exit 1
+: > ran-profile-claude
+printf '%s\n' '[]'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = ClaudeProfile::from_settings(
+            root,
+            root,
+            &BTreeMap::from([("PATH".into(), bin.to_str().unwrap().into())]),
+        );
+
+        assert_eq!(
+            profile.read().await,
+            Some(Inventory {
+                installation: Installation::Missing,
+                foreign: vec![],
+                incomplete: false,
+            })
+        );
+        assert!(root.join("ran-profile-claude").is_file());
+    }
+
     #[test]
-    fn claude_uses_the_installed_manifest_and_has_no_approval_button() {
-        assert_eq!(claude_installation(&[], false), Installation::Missing);
-        let mut plugins = [json!({"id":proof::PLUGIN,"enabled":false})];
-        assert_eq!(claude_installation(&plugins, false), Installation::Disabled);
-        plugins[0]["enabled"] = json!(true);
-        assert_eq!(
-            claude_installation(&plugins, false),
-            Installation::NeedsUpdate
-        );
-        assert_eq!(
-            claude_installation(&plugins, true),
-            Installation::NoApprovalNeeded
-        );
-        let entries = claude_entries(
-            &json!({"hooks":{"Stop":[{"hooks":[{"command":"secret"}]}]}}),
-            Some("memory@tools"),
-            Approval::NoApprovalNeeded,
-        );
-        assert_eq!(
-            entries,
-            [ForeignHook {
-                event: "Stop".into(),
-                owner: Some("memory@tools".into()),
-                approval: Approval::NoApprovalNeeded
-            }]
-        );
+    fn claude_inventory_decides_installation_from_observations() {
+        let own = |enabled, manifest_current| ClaudePlugin::Herder {
+            enabled,
+            manifest_current,
+        };
+        for (case, plugins, installation, incomplete) in [
+            ("absent", vec![], Installation::Missing, false),
+            (
+                "malformed listing entry",
+                vec![ClaudePlugin::Invalid],
+                Installation::Missing,
+                true,
+            ),
+            (
+                "disabled",
+                vec![own(false, Some(false))],
+                Installation::Disabled,
+                false,
+            ),
+            (
+                "stale",
+                vec![own(true, Some(false))],
+                Installation::NeedsUpdate,
+                false,
+            ),
+            (
+                "no usable install path",
+                vec![own(true, None)],
+                Installation::NeedsUpdate,
+                true,
+            ),
+            (
+                "one enabled manifest matches",
+                vec![
+                    own(false, Some(false)),
+                    own(true, Some(false)),
+                    own(true, Some(true)),
+                ],
+                Installation::NoApprovalNeeded,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                claude_inventory(plugins, vec![]),
+                Inventory {
+                    installation,
+                    foreign: vec![],
+                    incomplete
+                },
+                "{case}",
+            );
+        }
+    }
+
+    #[test]
+    fn claude_inventory_reports_visible_hooks_and_incomplete_reads() {
+        let doc = || json!({"hooks":{"Stop":[{"hooks":[{"command":"secret"}]}]}});
+        let hook = |owner: Option<&str>, approval| ForeignHook {
+            event: "Stop".into(),
+            owner: owner.map(str::to_owned),
+            approval,
+        };
+        use Approval::{NoApprovalNeeded, Unknown};
+        for (case, enabled, documents, settings, foreign, incomplete) in [
+            (
+                "both plugin documents and owner settings contribute",
+                true,
+                [Ok(Some(doc())), Ok(Some(doc()))],
+                vec![Ok(Some(doc())), Ok(None)],
+                vec![
+                    hook(Some("memory@tools"), NoApprovalNeeded),
+                    hook(Some("memory@tools"), NoApprovalNeeded),
+                    hook(None, NoApprovalNeeded),
+                ],
+                false,
+            ),
+            (
+                "disabled plugin is visible; a referenced file makes inventory partial",
+                false,
+                [
+                    Ok(Some(doc())),
+                    Ok(Some(json!({"hooks":"./elsewhere.json"}))),
+                ],
+                vec![],
+                vec![hook(Some("memory@tools"), Unknown)],
+                true,
+            ),
+            (
+                "plugin file error does not hide owner settings",
+                true,
+                [Err(()), Ok(None)],
+                vec![Ok(Some(doc()))],
+                vec![hook(None, NoApprovalNeeded)],
+                true,
+            ),
+            (
+                "settings error does not hide foreign hook",
+                true,
+                [Ok(Some(doc())), Ok(None)],
+                vec![Err(())],
+                vec![hook(Some("memory@tools"), NoApprovalNeeded)],
+                true,
+            ),
+        ] {
+            assert_eq!(
+                claude_inventory(
+                    vec![ClaudePlugin::Foreign {
+                        id: "memory@tools",
+                        enabled,
+                        documents
+                    }],
+                    settings,
+                ),
+                Inventory {
+                    installation: Installation::Missing,
+                    foreign,
+                    incomplete
+                },
+                "{case}",
+            );
+        }
     }
 }

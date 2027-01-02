@@ -38,6 +38,16 @@ impl Schedule {
             .is_some_and(|due| *due > now)
     }
 
+    pub(super) fn next(&self, after: u64) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .copied()
+            .filter(|&due| due > after)
+            .min()
+    }
+
     pub(super) fn filter(&self, rows: &mut Vec<String>, now: u64) {
         let mut schedule = self.0.lock().unwrap_or_else(|e| e.into_inner());
         schedule.retain(|_, due| *due > now);
@@ -53,4 +63,6 @@ fn idle_chats_do_not_consume_the_due_batch() {
     schedule.filter(&mut rows, 11);
     assert_eq!(rows, ["ready"]);
     assert!(!schedule.waiting("quiet", 12));
+    assert_eq!(schedule.next(11), Some(12));
+    assert_eq!(schedule.next(12), None);
 }
