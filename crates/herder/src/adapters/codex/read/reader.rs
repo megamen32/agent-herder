@@ -76,6 +76,23 @@ impl CodexReader {
         })
     }
 
+    /// Re-read all native skills, including those installed by a plugin or bundled with Codex.
+    pub fn skills(&mut self, project: Option<&str>) -> Result<Value, CodexReadError> {
+        let cwd = project.map(PathBuf::from).unwrap_or_else(|| self.instance.cwd.clone());
+        Ok(self.connection.request(
+            "skills/list", json!({"cwds":[cwd],"forceReload":true}), self.timeout,
+        )?)
+    }
+
+    /// Read native approval and ownership metadata for this instance's configured directory.
+    pub fn hooks(&mut self) -> Result<Value, CodexReadError> {
+        Ok(self.connection.request(
+            "hooks/list",
+            json!({"cwds":[self.instance.cwd]}),
+            self.timeout,
+        )?)
+    }
+
     #[cfg(test)] pub(crate) fn set_test_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
     pub fn reopen(&mut self) -> Result<(), CodexReadError> {
         self.reopen_with_deadline(None)
@@ -152,6 +169,22 @@ impl CodexReader {
             self.receipt_cursors.insert(binding, cursor);
         }
         result
+    }
+
+    pub fn observe_workflow_turn(
+        &mut self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        last_message_id: Option<&str>,
+    ) -> crate::workflows::AskObservation {
+        use crate::workflows::{AskObservation, codex_ask_observation, workflow_read_error};
+        match self.read_workflow_turn(thread_id, turn_id) {
+            Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
+            Err(error) => AskObservation {
+                read_error: Some(workflow_read_error(error)),
+                ..AskObservation::default()
+            },
+        }
     }
 
     /// Bounded workflow read. Summary turns omit item progress and can omit

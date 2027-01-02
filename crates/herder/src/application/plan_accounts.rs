@@ -1,26 +1,31 @@
 //! Coding-plan quota windows that the local OmniRoute router already keeps per
 //! account. The provider's own quota endpoint answers only for the one key
 //! herder holds; OmniRoute polls every connected account, so its snapshots are
-//! the fact for the pool. Keys, names and e-mails never leave this module:
-//! accounts are published by an opaque `backend_id` only.
+//! the fact for the pool. Keys never leave this module, e-mails only into
+//! `account_names`: accounts are published by an opaque `backend_id`.
+use super::read_cache::{self, Memo, sqlite_files};
 use super::router_quota::{backend_id, path};
 use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 /// OmniRoute refreshes snapshots about every five minutes; three missed
 /// refreshes make a window stale rather than a fact.
 const FRESH_MS: i64 = 900_000;
 const MAX_ACCOUNTS: usize = 64;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Account {
     pub id: String,
     pub status: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub connection_id: String,
     pub window_key: String,
@@ -314,8 +319,79 @@ fn load(db: &Connection, provider: &str) -> rusqlite::Result<(Vec<Account>, Vec<
     Ok((accounts, snapshots))
 }
 
+/// The router names a connection by its e-mail, in one column or the other.
+fn mails(db: &Connection, provider: &str) -> rusqlite::Result<super::account_names::Found> {
+    db.prepare("SELECT id, coalesce(email, ''), coalesce(name, '') FROM provider_connections WHERE provider=?1 AND is_active=1")?
+        .query_map([provider], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .filter_map(|row| {
+            row.map(|(id, email, name)| {
+                let mail = [email, name].iter().find_map(|text| super::account_names::email(text))?;
+                Some((format!("{provider}:{}", backend_id("omni", &id)), mail))
+            })
+            .transpose()
+        })
+        .collect()
+}
+
 /// Effectful edge: read the router store read-only and summarize. An absent or
 /// unreadable store yields `None`; it is not a fact about the provider.
+type Stored = (Vec<Account>, Vec<Snapshot>, super::account_names::Found);
+
+fn memo() -> &'static Memo<Stored> {
+    static MEMO: OnceLock<Memo<Stored>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("omniroute quota store"))
+}
+
+fn period() -> Duration {
+    read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400)
+}
+
+/// A cheap change detector for appended snapshots and all connection fields
+/// used by load/mails. In-place edits of an existing snapshot are covered by
+/// the periodic full read; unrelated call_logs writes do not affect the probe.
+fn probe(db: &Connection, provider: &str) -> Option<String> {
+    db.query_row(
+        "SELECT json_array((SELECT max(id) FROM quota_snapshots),
+                    (SELECT json_group_array(json_array(id, test_status, priority, email, name))
+                     FROM (SELECT id, test_status, priority, email, name FROM provider_connections
+                           WHERE provider=?1 AND is_active=1 ORDER BY id)))",
+        [provider],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+fn read_store(
+    memo: &Memo<Stored>,
+    file: &std::path::Path,
+    provider: &str,
+    period: Duration,
+    now: Instant,
+) -> rusqlite::Result<Stored> {
+    memo.get_with_probe(
+        &format!("plan_accounts:{provider}"),
+        &sqlite_files(file),
+        period,
+        now,
+        || {
+            let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.busy_timeout(Duration::from_millis(150))?;
+            // Dropping this connection ends the read-only transaction. Both
+            // queries run within it, even if a writer commits in between.
+            db.execute_batch("BEGIN DEFERRED")?;
+            Ok(db)
+        },
+        (
+            |db: &Connection| probe(db, provider),
+            |db: &Connection| {
+                let (accounts, snapshots) = load(db, provider)?;
+                let found = mails(db, provider).unwrap_or_default();
+                Ok((accounts, snapshots, found))
+            },
+        ),
+    )
+}
+
 pub async fn read(provider: &'static str) -> Option<Value> {
     tokio::task::spawn_blocking(move || {
         let now = std::time::SystemTime::now()
@@ -326,9 +402,9 @@ pub async fn read(provider: &'static str) -> Option<Value> {
         if !file.is_file() {
             return None;
         }
-        let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        db.busy_timeout(Duration::from_millis(150)).ok()?;
-        let (accounts, snapshots) = load(&db, provider).ok()?;
+        let (accounts, snapshots, mails) =
+            read_store(memo(), &file, provider, period(), Instant::now()).ok()?;
+        super::account_names::remember(&format!("{provider}/router"), mails);
         summarize(provider, &accounts, &snapshots, now)
     })
     .await

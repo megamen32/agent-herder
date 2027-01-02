@@ -3,8 +3,8 @@
 use herder::{
     application::{
         coordination::{
-            Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox,
-            mailbox_home, notes::Actor,
+            Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox, mail_border,
+            mailbox_home, notes::Actor, refusal::Refusal,
         },
         fleet::meshd::{MeshdClient, MeshdFailure},
     },
@@ -55,8 +55,9 @@ impl MailHome {
     }
 }
 
-fn refused(code: &str) -> CallToolResult {
-    CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
+/// A refusal that says what was wrong with the call, so the next one succeeds.
+fn refused(code: &'static str) -> CallToolResult {
+    CallToolResult::structured_error(Refusal::from(code).json())
 }
 
 impl OwnerCoordination {
@@ -68,7 +69,7 @@ impl OwnerCoordination {
     }
 
     /// Reads files, also those of other harnesses, so it runs off the server's own thread.
-    async fn mailbox(&self, identity: &ConnectionIdentity, name: &str, args: Value) -> Option<CallToolResult> {
+    async fn mailbox(&self, identity: &ConnectionIdentity, name: &str, mut args: Value) -> Option<CallToolResult> {
         let Caller::Principal(principal) = identity.caller() else {
             return Some(refused("unauthorized"));
         };
@@ -88,7 +89,20 @@ impl OwnerCoordination {
             let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
             context.session = session;
             context.mark = mark;
-            let result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            // A project that bans accounts or models holds what its agent sends to a member on a banned
+            // or unknown account or model: its own letters, and herder's letters about an item it changes.
+            // A border that cannot be asked stops no mail: the log says so.
+            let border = mail_border::ask(&channels, &name, &mut args, &context).unwrap_or_else(|error| {
+                herder::qlog!("mail border could not be asked, the call goes on: {error}");
+                None
+            });
+            if let Some(border) = border.as_ref().filter(|border| border.none()) {
+                return Ok(border.warning());
+            }
+            let mut result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            if let Some(border) = border {
+                border.merge(&mut result);
+            }
             if name == "goal_list" {
                 for item in result["start"].as_array().into_iter().flatten() {
                     let local = item["route"].as_array().into_iter().flatten()
@@ -101,14 +115,14 @@ impl OwnerCoordination {
                     }
                 }
             }
-            Ok::<_, &'static str>(result)
+            Ok::<_, Refusal>(result)
         });
         Some(match answer.await {
             Ok(Ok(value)) => CallToolResult::structured(value),
-            Ok(Err(code)) => refused(code),
+            Ok(Err(refusal)) => CallToolResult::structured_error(refusal.json()),
             // The call broke midway: its line may already be in the file.
             Err(_) => CallToolResult::structured_error(
-                json!({"code":"coordination_unavailable","effect":"unknown"}),
+                json!({"code":"coordination_unavailable","effect":"unknown","message":"The call broke midway, so its line may already be in the file: read the topic before writing again."}),
             ),
         })
     }
@@ -130,9 +144,7 @@ impl OwnerCoordination {
             return None;
         }
         let Caller::Principal(principal) = identity.caller() else {
-            return Some(CallToolResult::structured_error(
-                json!({"code":"unauthorized","effect":"none"}),
-            ));
+            return Some(refused("unauthorized"));
         };
         let Some(store) = self.store.as_ref() else {
             return None;
@@ -147,7 +159,11 @@ impl OwnerCoordination {
                 Some("delete") => "coordination_note_delete",
                 _ => {
                     return Some(CallToolResult::structured_error(
-                        json!({"code":"invalid_arguments","effect":"none"}),
+                        Refusal {
+                            code: "invalid_arguments",
+                            message: "coordination_note needs action: create, list, get, update or delete.".into(),
+                        }
+                        .json(),
                     ));
                 }
             }
@@ -158,9 +174,7 @@ impl OwnerCoordination {
             && !is_read(name, &args)
             && (name.starts_with("coordination_") || name == "message_reaction")
         {
-            return Some(CallToolResult::structured_error(
-                json!({"code":"self_binding_required","effect":"none"}),
-            ));
+            return Some(refused("self_binding_required"));
         }
         let actor = Actor {
             principal: &principal.id.0,
@@ -199,7 +213,7 @@ impl OwnerCoordination {
                 CallToolResult::structured(value)
             }
             Err(Error(code)) => {
-                CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
+                CallToolResult::structured_error(Refusal::from(code).json())
             }
         })
     }
@@ -255,6 +269,9 @@ pub(super) fn mount(
     })
 }
 
+#[path = "owner_coordination/wait_resources.rs"]
+mod wait_resources;
+
 struct Mounted {
     inner: Arc<dyn ApplicationPort>,
     coordinator: OwnerCoordination,
@@ -270,7 +287,33 @@ impl ApplicationPort for Mounted {
         if let Request::Coordination { name, arguments } = request {
             Box::pin(async move {
                 if mailbox::TOOLS.contains(&name) {
-                    return self.coordinator.mailbox(identity, name, arguments).await;
+                    let mut arguments = arguments;
+                    let wait_resources = if name == "goal_list" {
+                        match arguments.as_object_mut().and_then(|a| a.remove("waitResources")) {
+                            None => false,
+                            Some(Value::Bool(value)) => value,
+                            Some(_) => return Some(refused("invalid_arguments")),
+                        }
+                    } else { false };
+                    let want_resources = wait_resources
+                        && ["start","hand","watch","results"].iter().all(|key| arguments[*key].is_null() || arguments[*key] == false);
+                    let mut answer = self.coordinator.mailbox(identity, name, arguments).await?;
+                    if want_resources && answer.is_error != Some(true) {
+                        // The same authenticated identity and existing resource
+                        // policy still decide access; failed/refused reads
+                        // never become an empty complete queue snapshot.
+                        let source = self.inner.call(identity, Request::Resource(herder::mcp::catalog::Resource::Status { resource_ref: None })).await;
+                        let (rows, complete) = wait_resources::project(source);
+                        if let Some(value) = answer.structured_content.as_mut().filter(|v| v.is_object()) {
+                            value["waitResources"] = json!(rows);
+                            value["waitResourcesComplete"] = json!(complete);
+                            value["waitResourcesScope"] = json!("authorized_resource_overview");
+                            if let Some(value) = answer.structured_content.take() {
+                                return Some(CallToolResult::structured(value));
+                            }
+                        }
+                    }
+                    return Some(answer);
                 }
                 self.coordinator.call(
                     identity,
@@ -292,3 +335,10 @@ impl ApplicationPort for Mounted {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "owner_coordination_mail_border_tests.rs"]
+mod mail_border_tests;
+#[cfg(test)]
+#[path = "owner_coordination_tests.rs"]
+mod tests;

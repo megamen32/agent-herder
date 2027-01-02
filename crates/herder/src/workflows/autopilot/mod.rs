@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 pub(super) use session_edge::{answer_of, list_request, read_archive_session};
 pub(super) use session_source::{last_activity_ms, row_time_ms};
-mod baseline; mod broken_turn; mod text_runs; mod finish; pub(super) mod followup; mod first_turn; mod effect_receipt; mod pace; mod working_reads; mod bezbrowser; mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron; mod chat_level; mod live; mod live_run; mod live_admit; pub(crate) mod settings; mod cron_state; mod production_edges; pub(super) mod ask_run; mod ask_delivery; mod production_ask; mod production_callback; mod tick_loop; mod chat_run; mod stop_receipt; mod role_guard; mod read_deadline; pub(crate) mod failure_text; pub(crate) mod role_chats; mod visibility; mod work_tabs; mod browser_tick; mod leader_silent; mod new_chat; mod stale_active; pub(super) mod tick_edge; mod session_source; mod chat_route; mod session_pages; mod prompts; mod declared; mod facts; mod session_edge; mod session_tick;
+mod baseline; mod broken_turn; mod text_runs; mod finish; pub(super) mod followup; mod first_turn; mod effect_receipt; mod pace; mod working_reads; mod bezbrowser; mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron; mod chat_level; mod live; mod live_run; mod live_admit; pub(crate) mod settings; mod cron_state; mod production_edges; pub(super) mod ask_run; mod ask_delivery; mod unknown_ask; mod production_ask; mod production_callback; mod tick_loop; mod chat_run; mod stop_receipt; mod role_guard; mod read_deadline; pub(crate) mod failure_text; pub(crate) mod role_chats; mod visibility; mod work_tabs; mod browser_tick; mod leader_silent; mod new_chat; mod stale_active; pub(super) mod tick_edge; mod session_source; mod chat_route; mod session_pages; mod prompts; mod declared; mod facts; mod session_edge; mod session_tick;
 #[cfg(test)]
 mod session_e2e_tests;
 #[cfg(test)]
@@ -56,7 +56,13 @@ impl Start {
             let asked = messages.find(|m| m.role == crate::adapters::chatgpt::Role::User)?;
             Some(text_runs::task(&asked.text))
         };
-        hint.or_else(asked).map(str::to_owned)
+        let task = hint.or_else(asked)?;
+        if self.moves > 0
+            && let Some(original) = new_chat::original_task(text_runs::task(task))
+        {
+            return Some(original);
+        }
+        Some(task.to_owned())
     }
 
     /// A queued start whose task opened the chat and whose first answer has not finished yet: it has
@@ -354,3 +360,5 @@ mod chatgpt_chain_tests;
 pub(super) use facts::pull;
 
 pub use bezbrowser::{InstanceSource, publish_running_source};
+#[cfg(unix)]
+pub(super) use bezbrowser::sources_from_process;

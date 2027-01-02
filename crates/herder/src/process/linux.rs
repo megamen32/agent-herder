@@ -130,7 +130,7 @@ fn direct_children(pid: u32) -> io::Result<Vec<u32>> {
 /// Some Linux execution environments expose proc stat but omit task/children.
 /// Enumeration is only used to find candidates: pidfds still pin every signal,
 /// and subreaper ECHILD remains the decisive proof that the tree has stopped.
-fn children_from_proc_scan(pid: u32) -> io::Result<Vec<u32>> {
+pub(super) fn children_from_proc_scan(pid: u32) -> io::Result<Vec<u32>> {
     let parent = proc_stat(pid)?;
     let mut children = Vec::new();
     for entry in fs::read_dir("/proc")? {
@@ -228,7 +228,7 @@ fn child_from_snapshot(
     })
 }
 /// Linux pidfds close the PID-reuse race between identity validation and signal.
-fn signal_identity(expected: &ProcessIdentity, signal: i32) -> io::Result<()> {
+pub(super) fn signal_identity(expected: &ProcessIdentity, signal: i32) -> io::Result<()> {
     if observe_process(expected) == ProcessObservation::Gone {
         return Ok(());
     }

@@ -120,6 +120,12 @@ pub(super) fn find(
             (owned || marked).then_some((id, owned))
         })
         .collect();
+    select(candidates)
+}
+
+/// An exact child-generation owner is stronger than a persisted turn marker.
+/// Neither tier may choose between two candidates.
+fn select(candidates: Vec<(String, bool)>) -> Option<String> {
     if candidates.iter().any(|(_, owned)| *owned) {
         return unambiguous(
             candidates
@@ -135,6 +141,32 @@ pub(super) fn find(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recovery_choice_prefers_one_owner_and_rejects_ambiguity() {
+        for (candidates, expected) in [
+            (vec![], None),
+            (vec![("marker", false)], Some("marker")),
+            (vec![("marker", false), ("other", false)], None),
+            (vec![("owner", true)], Some("owner")),
+            (vec![("marker", false), ("owner", true)], Some("owner")),
+            (
+                vec![("owner", true), ("marker", false), ("other", false)],
+                Some("owner"),
+            ),
+            (vec![("owner", true), ("other", true)], None),
+            (
+                vec![("owner", true), ("marker", false), ("other", true)],
+                None,
+            ),
+        ] {
+            let candidates = candidates
+                .into_iter()
+                .map(|(id, owned)| (id.to_owned(), owned))
+                .collect();
+            assert_eq!(select(candidates).as_deref(), expected);
+        }
+    }
 
     #[test]
     fn exact_owner_generation_and_turn_marker() {

@@ -1,5 +1,38 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum StartFailureEvidence {
+    Unknown,
+    NoEffect,
+    OwnerCreateRefused,
+}
+
+impl StartFailureEvidence {
+    pub(super) fn from_create(content: &Value) -> Self {
+        if !create_effect_is_none(content) {
+            Self::Unknown
+        } else if content["code"] == "owner_adapter_unavailable" {
+            Self::OwnerCreateRefused
+        } else {
+            Self::NoEffect
+        }
+    }
+}
+
+#[test]
+fn an_owner_create_refusal_requires_explicit_no_effect() {
+    use StartFailureEvidence::*;
+    for (response, expected) in [
+        (json!({"code": "owner_adapter_unavailable", "effect": "none"}), OwnerCreateRefused),
+        (json!({"code": "owner_adapter_unavailable", "effect": "unknown"}), Unknown),
+        (json!({"code": "owner_adapter_unavailable"}), Unknown),
+        (json!({"code": "unauthorized", "effect": "none"}), NoEffect),
+        (json!({"message": "owner_adapter_unavailable", "effect": "none"}), NoEffect),
+    ] {
+        assert_eq!(StartFailureEvidence::from_create(&response), expected, "{response}");
+    }
+}
+
 impl WorkflowApplication {
     /// Persist exact non-retryable admission even if STOP arrived mid-send.
     /// Returns true only for a saved admission whose ask may still conclude;
@@ -48,42 +81,53 @@ impl WorkflowApplication {
         allow_retry: bool,
         expected: Option<&Value>,
     ) {
-        self.finish_ask_failure(id, source, journal, call, error, allow_retry, expected, false);
+        self.finish_ask_failure(id, source, journal, call, error, allow_retry, expected, StartFailureEvidence::Unknown);
     }
 
     pub(super) fn finish_ask_failure(
         &self, id: &str, source: &str, journal: &Journal, call: &PendingCall,
-        error: &str, allow_retry: bool, expected: Option<&Value>, proven_unsent: bool,
+        error: &str, allow_retry: bool, expected: Option<&Value>, evidence: StartFailureEvidence,
     ) {
         let allow_retry = allow_retry && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
+        let owner_create_refused = evidence == StartFailureEvidence::OwnerCreateRefused;
+        let proven_unsent = evidence != StartFailureEvidence::Unknown;
+        let retry_here = allow_retry && !owner_create_refused;
         let class = classify(error);
         let now = unix_ms();
-        // A start refused at admission sent nothing: it waits for the node, whatever the retry cap.
-        let busy = allow_retry.then(|| {
+        // Delivery refusals may use bounded busy retries, but a proven owner-create
+        // refusal must move to the next owner instead of retrying this owner.
+        let busy = retry_here.then(|| {
             let started = self.jobs.get(id).ok().flatten().and_then(|job| job.result)
                 .and_then(|result| result["dispatch"][&call.key]["started_at"].as_u64());
             super::busy_retry::busy_step(error, proven_unsent, call.args["attempt"].as_u64().unwrap_or(1),
                 call.args["backoff_ms"].as_u64(), started.map_or(0, |started| now.saturating_sub(started)))
         }).flatten();
-        let next_at = match busy {
-            Some(super::busy_retry::Busy::Wait(pause)) => Some(now.saturating_add(pause)),
-            Some(super::busy_retry::Busy::GiveUp) => None,
-            None => allow_retry.then(|| retry_at(call, class, error, now, id)).flatten(),
-        };
-        let action = if !allow_retry {
-            "fail"
-        } else if next_at.is_some() {
-            "retry"
-        } else if busy.is_some() {
-            "fallback"
-        } else if error.starts_with("code: unsupported_model") {
-            "model_fallback"
-        } else if class != AskError::Permanent || error.starts_with("schema") {
-            "fallback"
+        let decision = if retry_here && error.starts_with(super::opencode_model_quota::EXHAUSTED) {
+            // The route should move now, not spend the ordinary retry budget on a
+            // skipped place. Only a last place with release enabled needs a wake-up.
+            if call.args["has_fallback"] != true && call.args["release_long_quota"] == true {
+                quota_reset_ms(error).map(RetryDecision::ReleaseLongQuota)
+            } else {
+                None
+            }
         } else {
-            "fail"
+            match busy {
+                Some(super::busy_retry::Busy::Wait(pause)) => {
+                    Some(RetryDecision::RetryAt(now.saturating_add(pause)))
+                }
+                Some(super::busy_retry::Busy::GiveUp) => None,
+                None => retry_here.then(|| retry_decision(call, class, error, now, id)),
+            }
         };
-        let class = match class {
+        let (next_at, resets_at) = match decision {
+            Some(RetryDecision::RetryAt(at)) => (Some(at), None),
+            Some(RetryDecision::ReleaseLongQuota(at)) => (None, Some(at)),
+            Some(RetryDecision::None) | None => (None, None),
+        };
+        // An expired first-letter retry reopens the item; it must not start another chat.
+        let delivery_busy_expired = busy == Some(super::busy_retry::Busy::GiveUp)
+            && error.starts_with("deliver failed: ");
+        let class_label = match class {
             _ if busy.is_some() => "busy",
             AskError::Transient => "transient",
             AskError::Quota => "quota",
@@ -105,11 +149,14 @@ impl WorkflowApplication {
                     result["dispatch"][key]["slot"] = Value::Null;
                 }
                 let dispatch = &mut result["dispatch"][&call.key];
+                // Guest retries have fresh call keys. Multiple dispatches under one key
+                // instead mean recovery, where an earlier send may have landed.
                 unsent = proven_unsent && dispatch["dispatched"] != true
                     && dispatch["attempts"] == 1
                     && dispatch["create_check_at"].is_null()
                     && !super::ask_accepted::reconcile::armed(dispatch)
-                    && (dispatch["session_ref"].is_null() || call.args["session"] == dispatch["session_ref"]);
+                    // A session this ask made stays empty while its first letter waits for a busy node.
+                    && (busy.is_some() || dispatch["session_ref"].is_null() || call.args["session"] == dispatch["session_ref"]);
                 if has_status(error, "429")
                     && let Ok(key) = serde_json::from_value::<SlotKey>(dispatch["slot"].clone())
                 {
@@ -129,7 +176,7 @@ impl WorkflowApplication {
                 dispatch["failed_at"] = json!(now);
                 dispatch["next_at"] = json!(next_at);
                 if next_at.is_some() {
-                    dispatch["retrying"] = json!(class);
+                    dispatch["retrying"] = json!(class_label);
                     dispatch["attempt"] = json!(call.args["attempt"].as_u64().unwrap_or(1));
                 }
             }
@@ -137,13 +184,39 @@ impl WorkflowApplication {
         if saved.is_err() || !active {
             return;
         }
+        let action = if !allow_retry || delivery_busy_expired {
+            "fail"
+        } else if owner_create_refused {
+            // A new refusal must not erase the unknown outcome of an earlier dispatch.
+            if unsent { "fallback" } else { "fail" }
+        } else if next_at.is_some() {
+            "retry"
+        } else if busy.is_some() {
+            "fallback"
+        } else if error.starts_with("code: unsupported_model") {
+            "model_fallback"
+        } else if class != AskError::Permanent || error.starts_with("schema") || error.contains("account_not_allowed") {
+            // An account the project does not take says nothing about the next place.
+            "fallback"
+        } else {
+            "fail"
+        };
+        let mut failure = json!({
+            "action": action,
+            "error": error,
+            "unsent": unsent,
+            "busy": unsent && busy.is_some(),
+        });
+        if let Some(resets_at) = resets_at {
+            failure["resetsAt"] = json!(resets_at);
+        }
         let mut failed = journal.clone();
         stamp_journal(
             &mut failed,
             call,
             JournalValue::Err {
                 ok: false,
-                error: format!("workflow_ask:{}", json!({"action":action,"error":error,"unsent":unsent,"busy":unsent && busy.is_some()})),
+                error: format!("workflow_ask:{failure}"),
                 rev: 0,
                 issued_rev: 0,
             },
@@ -277,9 +350,8 @@ impl WorkflowApplication {
         tokio::spawn(async move {
             let read = port.call(&identity, request);
             let response = match deadline {
-                Some(deadline) if deadline <= unix_ms() => None,
                 Some(deadline) => tokio::time::timeout(
-                    Duration::from_millis(deadline.saturating_sub(unix_ms())),
+                    Duration::from_millis(receipt_look_ms(deadline, unix_ms())),
                     read,
                 )
                 .await
@@ -287,6 +359,7 @@ impl WorkflowApplication {
                 .flatten(),
                 None => read.await,
             };
+            let answered = response.is_some();
             let mut rejected_original = false;
             let original_baseline = idle_key.is_none() && expected_dispatch["ask_delivery_baseline"].is_object();
             if let Some(content) = response.filter(|result| !original_baseline || result.is_error != Some(true))
@@ -378,7 +451,7 @@ impl WorkflowApplication {
                     &receipt_key, &read_port, &identity).await;
             }
             if !rejected_original
-                && deadline.is_some_and(|deadline| unix_ms() >= deadline)
+                && deadline.is_some_and(|deadline| receipt_given_up(deadline, answered, unix_ms()))
                 && application.ask_pending(&id, &call.key)
                 && application
                     .jobs

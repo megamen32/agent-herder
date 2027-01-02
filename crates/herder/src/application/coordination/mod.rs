@@ -15,6 +15,8 @@ pub mod coordinator;
 pub mod first_answer;
 pub mod first_facts;
 pub mod goals;
+#[cfg(unix)]
+mod wait_questions;
 mod goal_tree;
 mod goal_brief;
 pub mod hand_out;
@@ -28,6 +30,8 @@ pub mod lessons;
 pub mod limit_board;
 pub mod limit_relay;
 pub mod mailbox;
+#[cfg(unix)]
+pub mod mail_border;
 #[cfg(unix)]
 pub mod mailbox_address;
 pub mod mailbox_cold;
@@ -60,6 +64,8 @@ mod memory_format;
 #[cfg(unix)]
 mod memory_fs;
 #[cfg(unix)]
+pub(crate) mod memory_tidy;
+#[cfg(unix)]
 pub mod memory_import;
 pub mod memory_record;
 pub mod model_results;
@@ -70,6 +76,7 @@ mod model_results_tests;
 pub mod notes;
 #[cfg(unix)]
 pub mod project_memory;
+pub mod refusal;
 pub mod take;
 pub mod turn_end;
 pub mod worker_models;
@@ -144,3 +151,5 @@ fn fixture_path() -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }
+
+pub mod quota_targets;

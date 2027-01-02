@@ -44,6 +44,10 @@ pub struct Diagnostic {
     pub reason: Option<String>,
 }
 
+/// A recovered FastAgent generation could not start a replacement process.
+pub(crate) const FAST_AGENT_RESTART_UNAVAILABLE: &str =
+    "FastAgent was interrupted and could not restart the worker";
+
 /// Explicit admission and terminal turn failure; this is never a before-send refusal.
 pub(crate) fn admitted_turn_failure(body: &Value) -> bool {
     body["code"] == "native_turn_failed" && body["outcome"] == "turn_failed"
@@ -143,6 +147,9 @@ fn delivery_refusal_reason_is_bounded_and_redacted() {
     assert_eq!(delivery_refusal_reason("bad\nprivate prompt", "private prompt").as_deref(), Some("bad [redacted]"));
     assert_eq!(delivery_refusal_reason(&"я".repeat(201), "prompt").unwrap().chars().count(), 161);
     assert_eq!(delivery_refusal_reason(" ", "prompt"), None);
+    // Our own pause before the press: the stable code and the wait reach the caller unchanged.
+    assert_eq!(delivery_refusal_reason("deepseek_pace; retry after 3432071 ms", "Сверх лимита.").as_deref(),
+        Some("deepseek_pace; retry after 3432071 ms"));
     // The AHAP client drops control characters from a reason and cuts it before it gets here.
     let long = "line one\nline two\tand more words ".repeat(40);
     let echoed: String = format!("model refused: {long}").chars().filter(|c| !c.is_control()).take(512).collect();

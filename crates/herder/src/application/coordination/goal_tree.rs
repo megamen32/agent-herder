@@ -12,6 +12,11 @@ pub fn annotate(channel: &Channel, task: &Task, now_ms: i64, value: &mut Value) 
     if !path.is_empty() {
         value["path"] = json!(path);
     }
+    if let Some(topic) = value["topic"].as_str()
+        && let Some(handler) = super::channel::blocked::handler(channel, topic, task, now_ms)
+    {
+        value["blockedHandler"] = json!(handler);
+    }
     if tree::branch(channel, task) {
         let need = tree::need(channel, task, now_ms);
         value["need"] = json!(need.word());
@@ -45,7 +50,8 @@ pub fn with_link(mut brief: Value, base: &str, topic: Option<&str>) -> Value {
 /// The items of a topic once `task` is changed: the tree reads nothing else,
 /// and an answer must describe the item as it is now.
 pub fn after(channel: &Channel, task: &Task) -> Channel {
-    let mut next = Channel { tasks: channel.tasks.clone(), children: channel.children.clone(), members: channel.members.clone(), ..Channel::default() };
+    let mut next = Channel { tasks: channel.tasks.clone(), children: channel.children.clone(), members: channel.members.clone(),
+        addresses: channel.addresses.clone(), refused: channel.refused.clone(), ..Channel::default() };
     tree::record(&mut next, super::channel::task_key(&task.id), task.clone());
     next
 }

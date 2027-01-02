@@ -74,8 +74,8 @@ fn decisions_follow_changes_below() {
     assert!(matches!(assess(ROOT, now), Need::Decide { .. }));
     for state in ["done", "blocked", "open"] {
         let file = format!("{ROOT}{{\"type\":\"task\",\"id\":\"x\",\"parent\":\"G\",\"text\":\"x\",\"from\":\"a\",\"state\":\"{state}\",\"at\":\"2026-01-02\"}}\n");
-        assert_eq!(assess(&file, now) == Need::Moving, state == "open");
-        assert!(matches!(assess(&file, now + QUIET_MS), Need::Decide { .. }));
+        assert_eq!(assess(&file, now) == Need::Moving, state != "done");
+        assert_eq!(matches!(assess(&file, now + QUIET_MS), Need::Decide { .. }), state != "blocked");
         let decided = file + r#"{"type":"task","id":"g","from":"a","note":"decided","at":"2026-01-03"}
 "#;
         assert_eq!(assess(&decided, now + QUIET_MS), Need::Moving);
@@ -92,7 +92,7 @@ fn nested_decision_and_invalid_links() {
 {"type":"task","id":"b","from":"a","text":"b","parent":"a"}
 {"type":"task","id":"z","from":"a","text":"z","parent":"missing"}"#));
     assert_eq!(need(&c, &c.tasks["g"], 0), Need::Moving);
-    assert!(matches!(need(&c, &c.tasks["d"], 0), Need::Decide { .. }));
+    assert_eq!(need(&c, &c.tasks["d"], 0), Need::Moving, "its blocked child already has a handler");
     assert_eq!(gains(&c)["x"], Gain::Owner);
     assert_eq!(purpose(&c, &c.tasks["x"]).unwrap(), "What it is for: Grow > Reach");
     assert_eq!(offers(&c, "m", 0).len(), 3);
@@ -162,6 +162,14 @@ fn the_planner_prompt_names_the_condition() {
     let own = prompt(&c, "p", &c.tasks["x"], now);
     assert!(own.contains("when there are more limits") && own.contains("limits are short now"), "{own}");
     assert!(own.contains("ask the owner"), "{own}");
+    for evidence in [
+        "git --literal-pathspecs log -1 --follow",
+        "status --porcelain",
+        "a real edit event identifies the session",
+        "the local editor is unknown",
+    ] {
+        assert!(own.contains(evidence), "{own}");
+    }
     let branch = prompt(&c, "p", &c.tasks["g"], now);
     assert!(branch.contains("Put off x") && branch.contains("until: when there are more limits"), "{branch}");
 }

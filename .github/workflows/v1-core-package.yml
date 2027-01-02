@@ -1,7 +1,9 @@
 name: V1 core native package
 
 on:
+  workflow_call:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'deploy/fleet/build-v1-core.py'
       - 'deploy/fleet/test-build-v1-core.py'
@@ -12,11 +14,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: v1-core-native-package-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: v1-core-native-package-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   package:
+    if: (!github.event.pull_request.draft) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -27,12 +30,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Select package changes
+        id: package
+        run: |
+          needed=true
+          if [ "$GITHUB_REF" = refs/heads/integration ] &&
+             git diff --quiet origin/main...HEAD -- deploy/fleet/build-v1-core.py deploy/fleet/test-build-v1-core.py tests/native/test_build_v1_core.py .github/workflows/v1-core-package.yml; then
+            needed=false
+          fi
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
+        if: steps.package.outputs.needed == 'true'
         with:
           node-version: '22'
       - name: Synthetic package and native-command regressions
+        if: steps.package.outputs.needed == 'true'
         run: python3 -m unittest discover -s tests/native -p test_build_v1_core.py
       - name: Compile the real native adapters
+        if: steps.package.outputs.needed == 'true'
         run: |
           cargo build --locked --manifest-path crates/herder/Cargo.toml \
             --bin herder_native_stdio --bin herder_ahap_opencode \
@@ -40,6 +56,7 @@ jobs:
           cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml \
             --bin ahap-owner-bootstrap
       - name: Package exact build and initialize only against local fixtures
+        if: steps.package.outputs.needed == 'true'
         run: |
           set -eu
           bin="$CARGO_TARGET_DIR/debug"

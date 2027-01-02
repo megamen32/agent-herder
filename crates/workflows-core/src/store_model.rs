@@ -73,6 +73,9 @@ pub struct WorkflowAutomation {
     pub next_fire_at_ms: Option<u64>,
     #[serde(default)]
     pub last_fired_at_ms: Option<u64>,
+    /// Wall time of durable job admission, not the scheduled slot time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_admitted_at_ms: Option<u64>,
     #[serde(default)]
     pub last_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -15,11 +15,13 @@ use super::mailbox_session::{canonical, rebind, wake_json};
 use super::mailbox_session::asleep;
 use super::channel::address::local_to;
 use super::letter_judge::judged;
-use super::mailbox_view::{Ask, needs_introduction, read_line, read_view};
+use super::mailbox_view::{Ask, compact_members, needs_introduction, read_line, read_view};
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
 #[cfg(unix)]
 use super::offers::{ON_JOIN, ON_POST, free_work};
+#[cfg(unix)]
+use super::refusal::{self, Refusal};
 use crate::domain::unfinished::Listing;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -170,6 +172,7 @@ struct ReadArgs {
     topic: String,
     me: Option<String>,
     cursor: Option<u64>,
+    newest: Option<bool>,
     limit: Option<usize>,
     tags: Option<Vec<String>>,
     all: Option<bool>,
@@ -214,10 +217,6 @@ struct ListArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ShareArgs {
     topic: String,
-}
-
-fn decode<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, Code> {
-    serde_json::from_value(args).map_err(|_| "invalid_arguments")
 }
 
 /// Whom herder will try to notify about this letter. The others see it only when
@@ -269,6 +268,9 @@ pub fn post_outcome(
                 "post": post_json(&post),
                 "duplicate": false,
             });
+            if !wakes.is_empty() {
+                sent["wakeStatus"] = json!("requested");
+            }
             let sleepers = asleep(channel, &post);
             if !sleepers.is_empty() {
                 sent["asleep"] = json!(sleepers);
@@ -376,14 +378,16 @@ pub fn invite_key(store: &ChannelStore, ctx: &Context) -> Result<String, Code> {
 
 /// Runs one mailbox tool. A successful read, post or goal renews the caller's
 /// roles, best effort; a topic named by the call is the role's own topic.
+/// Only the code of a refusal: the caller inside herder has no use for its words.
 #[cfg(unix)]
 pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Result<Value, Code> {
-    call_with_jobs(store, name, args, ctx, None)
+    call_with_jobs(store, name, args, ctx, None).map_err(|refusal| refusal.code)
 }
 
+/// The same call for the MCP boundary, whose refusal says what was wrong with it.
 #[cfg(unix)]
 pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
-    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
     if matches!(name, "project_memory_read" | "project_memory_write") {
         return super::project_memory::call(name, args, ctx);
     }
@@ -391,8 +395,10 @@ pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &C
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
     let result = dispatch(store, name, args, ctx, jobs);
-    if let (Ok(_), Some(me)) = (&result, caller) {
-        if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set") {
+    if let (Ok(answer), Some(me)) = (&result, caller) {
+        if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set")
+            && answer["code"] != "ambiguous_goal"
+        {
             let _ = mailbox_address::renew_held(store, &me, topic.as_deref(), ctx.now_ms, &ctx.at);
         }
     }
@@ -401,31 +407,34 @@ pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &C
 
 #[cfg(unix)]
 fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
-    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
     let ctx = &super::mailbox_marks::recognise(store, &mut args, ctx);
     match name {
         "mailbox_list" => {
-            let args: ListArgs = decode(args)?;
+            let args: ListArgs = refusal::arguments(args)?;
             let mut topics = Vec::new();
             for topic in store.topics().map_err(io)? {
                 let channel = store.read(&topic_path(store, &topic)?).map_err(io)?;
-                let mut row = json!({
+                let roles = mailbox_address::roles_json(&channel, ctx.now_ms);
+                let coordinator = roles
+                    .get("coordinator")
+                    .and_then(|role| role.get("holder"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let row = json!({
                     "topic": topic,
                     "lastSeq": channel.last_seq,
                     "lastAt": channel.posts.last().and_then(|post| post.at.clone()),
                     "members": channel.members.len(),
                     "unread": args.me.as_deref().map(|me| unread_for(&channel, me, ctx.now_ms).len()),
+                    "coordinator": coordinator,
                 });
-                let roles = mailbox_address::roles_json(&channel, ctx.now_ms);
-                if roles.as_object().is_some_and(|roles| !roles.is_empty()) {
-                    row["roles"] = roles;
-                }
                 topics.push(row);
             }
             Ok(json!({"topics": topics, "root": store.root(), "note": NOT_APPROVAL}))
         }
         "mailbox_read" => {
-            let args: ReadArgs = decode(args)?;
+            let args: ReadArgs = refusal::arguments(args)?;
             validate_topic(&args.topic)?;
             let me = args.me.as_deref().map(validate_member).transpose()?;
             let path = topic_path(store, &args.topic)?;
@@ -433,13 +442,14 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             if let Some(role) = args.unread_role {
                 return store.transact(&path, |channel| Outcome {
                     line: None, result: super::mailbox_view::role_preview(channel, &role, limit, ctx.now_ms),
-                }).map_err(io);
+                }).map_err(io).map_err(Refusal::from);
             }
             let names = args.tags.unwrap_or_default();
             let tags: Vec<Tag> = names.iter().filter_map(|name| Tag::parse(name)).collect();
             let ask = Ask {
                 me,
                 cursor: args.cursor,
+                newest: args.newest.unwrap_or(false),
                 limit,
                 tags: &tags,
                 all: args.all.unwrap_or(false),
@@ -448,12 +458,13 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             if let Some(me) = me {
                 let _ = bind_caller(store, &path, me, ctx, false);
             }
-            let (introduce, mut view, roles) = store
+            let (introduce, mut view, roles, compact) = store
                 .transact(&path, |channel| {
                     let introduce = needs_introduction(channel, me, args.help == Some(true));
                     let mut view = read_view(channel, ask, ctx.now_ms);
                     let line = read_line(channel, ask, &view, ctx.now_ms, &ctx.at);
                     let roles = mailbox_address::roles_json(channel, ctx.now_ms);
+                    let compact = compact_members(channel.members.values());
                     if let Some(me) = me {
                         view["wake"] = wake_json(channel, &args.topic, me);
                     }
@@ -463,7 +474,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                     {
                         view["freeWork"] = work;
                     }
-                    Outcome { line, result: (introduce, view, roles) }
+                    Outcome { line, result: (introduce, view, roles, compact) }
                 })
                 .map_err(io)?;
             if let Some(unknown) = unknown_tags(names.iter().map(String::as_str)) {
@@ -474,6 +485,9 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                 view["file"] = json!(path);
                 view["guide"] = json!(guide(&args.topic, None, &path.display().to_string()));
                 view["roles"] = roles;
+                if args.help != Some(true) {
+                    view["members"] = compact;
+                }
             } else if let Some(fields) = view.as_object_mut() {
                 fields.remove("members");
                 fields.insert("help".into(), json!("help:true shows the instructions and the members again"));
@@ -481,7 +495,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             Ok(view)
         }
         "mailbox_post" => {
-            let args: PostArgs = decode(args)?;
+            let args: PostArgs = refusal::arguments(args)?;
             let path = topic_path(store, &args.topic)?;
             let _ = super::newcomers::introduce(store, &path, args.to.as_deref().unwrap_or_default(), &ctx.at);
             let mut sent = store
@@ -509,7 +523,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             Ok(sent)
         }
         "mailbox_join" => {
-            let args: JoinArgs = decode(args)?;
+            let args: JoinArgs = refusal::arguments(args)?;
             let path = topic_path(store, &args.topic)?;
             let extras = JoinExtras {
                 role: args.role.clone(),
@@ -553,9 +567,10 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                     }
                     joined
                 })
+                .map_err(Refusal::from)
         }
         "mailbox_share" => {
-            let args: ShareArgs = decode(args)?;
+            let args: ShareArgs = refusal::arguments(args)?;
             validate_topic(&args.topic)?;
             let key = topic_key(store, &args.topic, ctx)?;
             let link = topic_link(&ctx.public_base, &args.topic, &key);
@@ -569,7 +584,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             Ok(json!({"link": format!("{base}/mailbox/new?k={key}")}))
         }
         "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx, jobs),
-        _ => Err("unsupported"),
+        _ => Err("unsupported".into()),
     }
 }
 

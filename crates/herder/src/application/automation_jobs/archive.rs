@@ -34,6 +34,12 @@ fn cold(job: &JobRecord, now: u64, archivable: Archivable) -> bool {
         && archivable(job)
 }
 
+/// Whether a job in this state can be in the history. A listing of runs that
+/// wait or run need not open it at all.
+pub(crate) fn may_be_archived(state: Option<&str>) -> bool {
+    state.is_none_or(|state| matches!(state, "completed" | "failed" | "cancelled"))
+}
+
 /// `(live, finished)` when enough jobs are finished to move them.
 pub(super) fn split(jobs: &[Arc<JobRecord>], now: u64, archivable: Archivable) -> Option<(Vec<Arc<JobRecord>>, Vec<Arc<JobRecord>>)> {
     if jobs.iter().filter(|job| cold(job, now, archivable)).count() < BATCH {
@@ -126,6 +132,21 @@ struct Place {
     request_key: String,
     created_at_ms: u64,
     updated_at_ms: u64,
+    state: Option<String>,
+    workflow: Option<String>,
+}
+
+/// What a listing filters by. Read apart from [`Identity`], so that a record of
+/// an odd shape stays in the index and is judged when it is read.
+#[derive(serde::Deserialize)]
+struct Filing {
+    state: Option<String>,
+    metadata: Option<Named>,
+}
+
+#[derive(serde::Deserialize)]
+struct Named {
+    workflow: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -136,6 +157,23 @@ struct Identity {
     created_at_ms: u64,
     #[serde(default)]
     updated_at_ms: u64,
+}
+
+/// What a listing asks for that the index can answer without reading a run.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Listed<'a> {
+    pub(crate) workflow: Option<&'a str>,
+    pub(crate) state: Option<&'a str>,
+}
+
+impl Listed<'_> {
+    /// Whether a run filed like this can be one of the listing. What the index
+    /// does not know never rules a run out.
+    pub(super) fn may(self, state: Option<&str>, workflow: Option<&str>, request_key: &str) -> bool {
+        let filed = workflow.or_else(|| request_key.split_once(':').map(|(saved, _)| saved));
+        self.state.zip(state).is_none_or(|(wanted, state)| wanted == state)
+            && self.workflow.is_none_or(|wanted| filed == Some(wanted))
+    }
 }
 
 /// Which time makes a job the newest.
@@ -156,8 +194,15 @@ impl Newest {
 
 /// The places of the archived jobs that are not in `live`, newest first; of two
 /// equally new ones, the one archived later.
-fn newest_places(at: &HashMap<String, Place>, by: Newest, live: &HashSet<&str>) -> Vec<Place> {
-    let mut places: Vec<_> = at.iter().filter(|(id, _)| !live.contains(id.as_str())).map(|(_, place)| place.clone()).collect();
+fn newest_places(
+    at: &HashMap<String, Place>,
+    by: Newest,
+    live: &HashSet<&str>,
+    matches: impl Fn(&Place) -> bool,
+) -> Vec<Place> {
+    let mut places: Vec<_> = at.iter().filter(|(id, place)| {
+        !live.contains(id.as_str()) && matches(place)
+    }).map(|(_, place)| place.clone()).collect();
     places.sort_by_key(|place| std::cmp::Reverse((by.of(place.created_at_ms, place.updated_at_ms), place.offset)));
     places
 }
@@ -191,7 +236,9 @@ impl Index {
             let at = &mut self.at;
             self.end = lines(file.try_clone()?, self.end, |offset, line| {
                 if let Ok(Identity { id, request_key, created_at_ms, updated_at_ms }) = serde_json::from_slice(line) {
-                    at.insert(id, Place { offset, length: line.len(), request_key, created_at_ms, updated_at_ms });
+                    let (state, workflow) = serde_json::from_slice::<Filing>(line)
+                        .map_or((None, None), |filing| (filing.state, filing.metadata.and_then(|named| named.workflow)));
+                    at.insert(id, Place { offset, length: line.len(), request_key, created_at_ms, updated_at_ms, state, workflow });
                 }
             })?;
         }
@@ -218,9 +265,20 @@ impl Index {
     }
 
     /// Where the archived jobs are, newest first, without those of `live`.
-    pub(super) fn newest(&mut self, store: &Path, by: Newest, live: &HashSet<&str>) -> io::Result<Option<Places>> {
+    pub(super) fn newest(
+        &mut self,
+        store: &Path,
+        by: Newest,
+        live: &HashSet<&str>,
+        time_matches: impl Fn(u64, u64) -> bool,
+        listed: Listed<'_>,
+    ) -> io::Result<Option<Places>> {
         let Some(file) = self.refresh(store)? else { return Ok(None) };
-        Ok(Some(Places { file, places: newest_places(&self.at, by, live) }))
+        let places = newest_places(&self.at, by, live, |place| {
+            time_matches(place.created_at_ms, place.updated_at_ms)
+                && listed.may(place.state.as_deref(), place.workflow.as_deref(), &place.request_key)
+        });
+        Ok(Some(Places { file, places }))
     }
 }
 
@@ -256,6 +314,40 @@ mod tests {
     }
 
     #[test]
+    fn table_a_listing_rules_out_only_what_is_surely_filed_elsewhere() {
+        for (wanted, state, workflow, key, expected) in [
+            ((None, None), Some("failed"), None, "a:1", true),
+            ((None, Some("failed")), Some("failed"), None, "a:1", true),
+            ((None, Some("failed")), Some("completed"), None, "a:1", false),
+            ((None, Some("failed")), None, None, "a:1", true),
+            ((Some("a"), None), None, Some("a"), "b:1", true),
+            ((Some("a"), None), None, Some("b"), "a:1", false),
+            ((Some("a"), None), None, None, "a:1", true),
+            ((Some("a"), None), None, None, "a", false),
+        ] {
+            let listed = Listed { workflow: wanted.0, state: wanted.1 };
+            assert_eq!(listed.may(state, workflow, key), expected, "{wanted:?} {state:?} {workflow:?} {key}");
+        }
+    }
+
+    #[test]
+    fn only_finished_states_may_be_in_the_history() {
+        for (state, expected) in [
+            (None, true),
+            (Some("completed"), true),
+            (Some("failed"), true),
+            (Some("cancelled"), true),
+            (Some("queued"), false),
+            (Some("running"), false),
+            (Some("waiting"), false),
+            (Some("interrupted"), false),
+            (Some("nonsense"), false),
+        ] {
+            assert_eq!(may_be_archived(state), expected, "{state:?}");
+        }
+    }
+
+    #[test]
     fn only_old_finished_archivable_jobs_are_cold() {
         let now = 2 * KEEP_MS;
         for (state, updated, archivable, expected) in [
@@ -278,7 +370,7 @@ mod tests {
         let at: HashMap<_, _> = [("a", 0, 3, 5), ("b", 10, 1, 9), ("c", 20, 3, 5), ("d", 30, 2, 7)]
             .into_iter()
             .map(|(id, offset, created_at_ms, updated_at_ms)| {
-                (id.to_owned(), Place { offset, length: 1, request_key: id.into(), created_at_ms, updated_at_ms })
+                (id.to_owned(), Place { offset, length: 1, request_key: id.into(), created_at_ms, updated_at_ms, state: None, workflow: None })
             })
             .collect();
         for (by, live, expected) in [
@@ -287,9 +379,13 @@ mod tests {
             (Newest::Created, vec!["c", "x"], vec![0, 30, 10]),
             (Newest::Updated, vec!["a", "b", "c", "d"], vec![]),
         ] {
-            let places = newest_places(&at, by, &live.iter().copied().collect());
+            let places = newest_places(&at, by, &live.iter().copied().collect(), |_| true);
             assert_eq!(places.iter().map(|place| place.offset).collect::<Vec<_>>(), expected, "{by:?} {live:?}");
         }
+        let filtered = newest_places(&at, Newest::Updated, &HashSet::new(), |place| {
+            place.created_at_ms >= 2 && place.updated_at_ms <= 7
+        });
+        assert_eq!(filtered.iter().map(|place| place.offset).collect::<Vec<_>>(), [30, 20, 0]);
     }
 
     #[test]

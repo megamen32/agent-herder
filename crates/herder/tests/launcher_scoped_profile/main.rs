@@ -28,6 +28,8 @@ mod codex_cloud;
 mod codex_links;
 mod codex_primary_shared;
 mod fake_opencode;
+mod fast_agent_hand_out_recovery;
+mod fast_agent_workflow;
 mod hand_out;
 mod opencode_archive;
 mod opencode_messages;

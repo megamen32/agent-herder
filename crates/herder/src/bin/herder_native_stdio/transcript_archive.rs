@@ -1,7 +1,13 @@
 //! All descendant filesystem operations use directory descriptors and single components.
 use super::transcript_digest::{digest, parse_document};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use herder::mcp::catalog::ExportOptions;
+use herder::{
+    application::{
+        found_keys::{map_strings, map_text_bytes},
+        found_keys_hook::with_redactor,
+    },
+    mcp::catalog::ExportOptions,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,7 +24,7 @@ use std::{
 
 const INLINE_CAP: usize = 8192;
 static SERIAL: AtomicU64 = AtomicU64::new(0);
-fn hash(bytes: &[u8]) -> String {
+pub(super) fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|v| format!("{v:02x}"))
@@ -182,7 +188,21 @@ fn rollout_file(home: &Path, path: &Path) -> io::Result<File> {
     }
     Err(io::Error::other("missing rollout"))
 }
-fn subdir(dir: &File, name: &str) -> io::Result<File> {
+pub(super) fn open_dir(path: &Path) -> io::Result<File> {
+    if !path.is_absolute() {
+        return Err(io::Error::other("expected an absolute directory"));
+    }
+    let mut dir = File::open("/")?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => dir = open(&dir, name, libc::O_DIRECTORY)?,
+            _ => return Err(io::Error::other("invalid directory path")),
+        }
+    }
+    Ok(dir)
+}
+pub(super) fn subdir(dir: &File, name: &str) -> io::Result<File> {
     let c = CString::new(name)?;
     if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o700) } < 0 {
         let e = io::Error::last_os_error();
@@ -192,7 +212,7 @@ fn subdir(dir: &File, name: &str) -> io::Result<File> {
     }
     open(dir, OsStr::new(name), libc::O_DIRECTORY)
 }
-fn publish(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
+pub(super) fn publish(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
     match regular(dir, OsStr::new(name)) {
         Ok(mut f) => {
             if f.metadata()?.len() == data.len() as u64 {
@@ -240,6 +260,38 @@ pub(super) struct Archive<'a> {
     pub id: &'a str,
     pub session_ref: &'a str,
 }
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn compressed_summary(archive: &Archive<'_>, bytes: &[u8], raw: &Value, status: &str) -> Value {
+    let records = parse_document(bytes, raw["source"]["format"].as_str().unwrap_or(""));
+    let mut summary = digest(&records, status, raw["currentTask"].as_str(), "", 8192);
+    if raw["source"]["kind"] == "observed-cli-output"
+        && let Ok(trace) = serde_json::from_slice::<Value>(bytes)
+        && trace["schema"] == "agent-herder.hermes-cli-trace.v1"
+    {
+        summary["outputExcerpt"] = json!({
+            "stdout": trace["stdout"].as_str().map(|text| text.chars().take(256).collect::<String>()),
+            "stderr": trace["stderr"].as_str().map(|text| text.chars().take(256).collect::<String>()),
+        });
+    }
+    json!({
+        "format": "agent-herder-session-summary-v1",
+        "source": {
+            "harness": archive.harness,
+            "host": archive.host,
+            "sessionId": archive.id,
+            "session_ref": archive.session_ref,
+            "native": raw["source"],
+            "lineage": raw["lineage"],
+        },
+        "complete": raw["complete"],
+        "timestampCoverage": raw["timestampCoverage"],
+        "summary": summary,
+    })
+}
+
 pub(super) fn validate(options: &ExportOptions) -> Result<usize, &'static str> {
     let budget = options.max_tokens.unwrap_or(1500);
     if !(512..=8192).contains(&budget) {
@@ -266,23 +318,38 @@ impl Archive<'_> {
         if !root.is_absolute() {
             return Err("workspace_unavailable");
         }
+        let (masked, mut metadata) = with_redactor(|redact| {
+            let metadata = json!({
+                "source":raw["source"],
+                "currentTask":raw["currentTask"],
+                "limitations":raw.get("limitations").cloned().unwrap_or(json!([])),
+            });
+            (map_text_bytes(bytes, redact), map_strings(&metadata, redact))
+        });
+        if masked.as_slice() != bytes
+            && let Some(notes) = metadata["limitations"].as_array_mut()
+        {
+            notes.push(json!("Recognized secrets were masked in the exported snapshot."));
+        }
+        let bytes = masked.as_slice();
         let harness = stem(self.harness);
         let file = stem(self.id);
         let directory = root.join(".agent-herder/transcripts").join(&harness);
         let name = format!("{file}.jsonl");
         let manifest = format!("{file}.manifest.json");
+        let summary_name = format!("{file}.summary.json");
         let path = directory.join(&name);
+        let summary_path = directory.join(&summary_name);
         let sha = hash(bytes);
-        let entry = json!({"harness":self.harness,"sessionId":self.id,"path":path,"sha256":sha,"source":raw["source"],"complete":raw["complete"],"timestampCoverage":raw["timestampCoverage"],"limitations":raw.get("limitations").cloned().unwrap_or(json!([]))});
+        let summary = compressed_summary(self, bytes, raw, status);
+        let summary_bytes =
+            serde_json::to_vec_pretty(&summary).map_err(|_| "summary_encode_failed")?;
+        let summary_sha = hash(&summary_bytes);
+        let entry = json!({"harness":self.harness,"sessionId":self.id,"path":path,"sha256":sha,"source":metadata["source"],"complete":raw["complete"],"timestampCoverage":raw["timestampCoverage"],"limitations":raw.get("limitations").cloned().unwrap_or(json!([])),
+            "compressedCopy": {"path": summary_path, "sha256": summary_sha, "format": "agent-herder-session-summary-v1"}});
+
         let persisted = (|| -> io::Result<()> {
-            let mut dir = File::open("/")?;
-            for component in root.components() {
-                match component {
-                    Component::RootDir => {}
-                    Component::Normal(name) => dir = open(&dir, name, libc::O_DIRECTORY)?,
-                    _ => return Err(io::Error::other("invalid workspace path")),
-                }
-            }
+            let mut dir = open_dir(root)?;
             for part in [".agent-herder", "transcripts", &harness] {
                 dir = subdir(&dir, part)?
             }
@@ -290,9 +357,11 @@ impl Archive<'_> {
                 return Err(io::Error::last_os_error());
             }
             publish(&dir, &name, bytes)?;
+            publish(&dir, &summary_name, &summary_bytes)?;
             let modified = regular(&dir, OsStr::new(&name))?.metadata()?.modified()?;
             let modified = chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339();
-            let manifest_data = json!({"format":"agent-herder-transcript-manifest-v1","workspaceRoot":root,"target":entry,"exported":[entry],"excluded":[],"modifiedAt":modified,"lineage":raw["lineage"]});
+            let manifest_data = json!({"format":"agent-herder-transcript-manifest-v1","workspaceRoot":root,"target":entry,"exported":[entry],"excluded":[],"modifiedAt":modified,"lineage":raw["lineage"],
+                "compressedCopies": [{"path": summary_path, "sha256": summary_sha, "format": "agent-herder-session-summary-v1"}]});
             publish(&dir, &manifest, &serde_json::to_vec_pretty(&manifest_data)?)?;
             dir.sync_all()
         })();
@@ -308,13 +377,15 @@ impl Archive<'_> {
         let code = format!(
             "const start=1,end=20;const r=await file({js_target}).read({js_path},{{start_line:start,end_line:end,max_bytes:8192}});if(!r.text_exact||r.source_sha256!=={js_hash})throw Error('snapshot changed');return await mcp.content.index(r.text,{{target:{js_target},tool:'file_editor',name:{js_path}}});"
         );
-        let handle = json!({"host":self.host,"path":path,"ref":{"tool":"exec","arguments":{"code":code}},"manifestPath":directory.join(manifest),"byteSize":bytes.len(),"lineCount":count,"sha256":sha,"hints":{"read":format!("sed -n '1,20p' -- {quoted}"),"search":format!("rg -n -- 'PATTERN' {quoted}")}});
+        let handle = json!({"host":self.host,"path":path,"ref":{"tool":"exec","arguments":{"code":code}},"manifestPath":directory.join(manifest),"compressedCopyPath":summary_path,"compressedCopySha256":summary_sha,
+            "byteSize":bytes.len(),"lineCount":count,"sha256":sha,"hints":{"read":format!("sed -n '1,20p' -- {quoted}"),"search":format!("rg -n -- 'PATTERN' {quoted} {}", shell_quote(&summary_path.display().to_string()))}});
         if options.inline && !inline_allowed(bytes.len()) {
             return Ok(
                 json!({"code":"inline_limit_exceeded","limitBytes":INLINE_CAP,"handle":handle}),
             );
         }
-        let mut result = json!({"format":"native","session_ref":self.session_ref,"handle":handle,"digest":digest(&parse_document(bytes,raw["source"]["format"].as_str().unwrap_or("")),status,raw["currentTask"].as_str(),options.query.as_deref().unwrap_or(""),budget),"complete":entry["complete"],"source":entry["source"],"timestampCoverage":entry["timestampCoverage"],"limitations":entry["limitations"]});
+        let mut result = json!({"format":"native","session_ref":self.session_ref,"handle":handle,"digest":digest(&parse_document(bytes,raw["source"]["format"].as_str().unwrap_or("")),status,metadata["currentTask"].as_str(),options.query.as_deref().unwrap_or(""),budget),"complete":entry["complete"],"source":entry["source"],"timestampCoverage":entry["timestampCoverage"],"limitations":entry["limitations"],"compressedCopy":entry["compressedCopy"]});
+
         if options.inline {
             result["bytes_base64"] = json!(STANDARD.encode(bytes));
             result["encoding"] = json!("base64")
@@ -385,6 +456,57 @@ mod tests {
         }
         std::fs::write(&path, text).unwrap();
         (home, path)
+    }
+
+    #[test]
+    fn compressed_summary_preserves_source_and_recent_messages() {
+        let archive = Archive {
+            workspace: Path::new("/tmp/workspace"),
+            harness: "codex",
+            host: "test-host",
+            id: "session-1",
+            session_ref: "session-ref",
+        };
+        let bytes = br#"{"type":"message","payload":{"role":"user","content":"make a skill"}}
+{"type":"message","payload":{"role":"assistant","content":"skill saved"}}"#;
+        let raw = json!({
+            "source": {"format": "jsonl", "path": "native/session-1"},
+            "lineage": {"adapter": "test"},
+            "complete": true,
+            "timestampCoverage": "complete",
+            "currentTask": "make a skill"
+        });
+        let summary = compressed_summary(&archive, bytes, &raw, "idle");
+        assert_eq!(summary["format"], "agent-herder-session-summary-v1");
+        assert_eq!(summary["source"]["harness"], "codex");
+        assert_eq!(summary["source"]["native"]["path"], "native/session-1");
+        assert_eq!(summary["source"]["lineage"]["adapter"], "test");
+        assert_eq!(summary["summary"]["status"], "idle");
+        assert_eq!(summary["summary"]["counts"]["messages"], 2);
+        assert_eq!(summary["summary"]["recent"][1]["text"], "skill saved");
+        assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
+    }
+
+    #[test]
+    fn compressed_summary_contains_bounded_hermes_cli_output() {
+        let archive = Archive {
+            workspace: Path::new("/workspace"),
+            harness: "hermes",
+            host: "test",
+            id: "native-id",
+            session_ref: "ref",
+        };
+        let bytes = serde_json::to_vec(&json!({
+            "schema":"agent-herder.hermes-cli-trace.v1",
+            "stdout":"Пр".repeat(300), "stderr":"failed"
+        }))
+        .unwrap();
+        let raw = json!({"source":{"kind":"observed-cli-output","format":"json"}});
+        let summary = compressed_summary(&archive, &bytes, &raw, "idle");
+        let output = &summary["summary"]["outputExcerpt"];
+        assert_eq!(output["stdout"].as_str().unwrap().chars().count(), 256);
+        assert_eq!(output["stderr"], "failed");
+        assert_eq!(summary["summary"]["counts"]["messages"], 0);
     }
 
     #[test]

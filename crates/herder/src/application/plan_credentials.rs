@@ -3,9 +3,12 @@
 //! and OpenCodex accounts. A token never leaves this module: an account is
 //! published under an opaque `backend_id`, only the `*_entries` readers do
 //! I/O, and every choice (dedupe, ordering, parsing) is a pure function.
+use super::account_names::email;
 use super::router_quota::backend_id;
+use crate::adapters::opencode_auth::Stored;
+use crate::application::read_cache::{self, Memo, sqlite_files};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock, time::Instant};
 
 /// One provider read runs per account; a runaway store must not turn one lens
 /// reading into a request storm.
@@ -19,14 +22,29 @@ pub struct Credential {
     /// The herder-own key (env, file or OpenCode) whose answer is today's
     /// headline; store-discovered accounts never take that place.
     pub primary: bool,
+    /// The name its store gives it, never an e-mail.
+    pub label: Option<String>,
+    pub email: Option<String>,
 }
 
 /// One store row reduced to a token and, for Codex, the ChatGPT account id.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Entry {
     pub id: String,
     pub token: Option<String>,
     pub account: Option<String>,
+    pub label: Option<String>,
+    pub email: Option<String>,
+}
+
+impl Entry {
+    /// Under the name of its store, which people also use for the e-mail.
+    fn named(mut self, name: Option<&str>) -> Self {
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        self.email = name.and_then(email).or(self.email);
+        self.label = name.filter(|n| !n.contains('@')).map(str::to_owned).or(self.label);
+        self
+    }
 }
 
 fn setting(name: &str) -> Option<String> {
@@ -41,16 +59,21 @@ fn cred(entry: Entry, primary: bool) -> Option<Credential> {
         token,
         account: entry.account,
         primary,
+        label: entry.label,
+        email: entry.email,
     })
 }
 
 /// Pure: the same token found in several stores is one account; the first
-/// (highest-priority) source wins, order preserved, pool size capped.
+/// (highest-priority) source wins, order preserved, pool size capped. A name
+/// or an e-mail only a later source knows is kept.
 pub fn dedupe(entries: Vec<Credential>) -> Vec<Credential> {
-    let mut seen = std::collections::HashSet::new();
-    let mut rows = Vec::new();
+    let mut rows: Vec<Credential> = Vec::new();
     for entry in entries {
-        if seen.insert(entry.token.clone()) {
+        if let Some(first) = rows.iter_mut().find(|row| row.token == entry.token) {
+            first.label = first.label.take().or(entry.label);
+            first.email = first.email.take().or(entry.email);
+        } else {
             rows.push(entry);
         }
     }
@@ -59,9 +82,12 @@ pub fn dedupe(entries: Vec<Credential>) -> Vec<Credential> {
 }
 
 /// Pure: OmniRoute connection rows (id, access_token, api_key) -> entries.
-/// An OAuth row carries the access token, an apikey row the api key.
+/// An OAuth row carries the access token, an apikey row the api key. A key
+/// the router keeps encrypted is of no use here: its account is read by the
+/// router itself (`plan_accounts`).
 pub fn omni_entries(rows: &[(String, Option<String>, Option<String>)]) -> Vec<Entry> {
     rows.iter()
+        .filter(|(_, access, api)| ![access, api].into_iter().flatten().any(|t| t.starts_with("enc:")))
         .map(|(id, access, api)| Entry {
             id: id.clone(),
             token: access
@@ -75,7 +101,7 @@ pub fn omni_entries(rows: &[(String, Option<String>, Option<String>)]) -> Vec<En
                         .filter(|t| !t.is_empty())
                         .map(str::to_owned)
                 }),
-            account: None,
+            ..Entry::default()
         })
         .collect()
 }
@@ -98,50 +124,49 @@ pub fn ocx_entries(raw: &Value) -> Vec<Entry> {
                         .pointer("/credential/chatgptAccountId")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    ..Entry::default()
                 })
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// Pure: the ChatGPT account id carried by a Codex access token (JWT).
-pub fn chatgpt_account(token: &str) -> Option<String> {
+fn claims(token: &str) -> Option<Value> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let decoded = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
-    let claims: Value = serde_json::from_slice(&decoded).ok()?;
-    claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+    serde_json::from_slice(&decoded).ok()
+}
+
+/// Pure: the ChatGPT account id carried by a Codex access token (JWT).
+pub fn chatgpt_account(token: &str) -> Option<String> {
+    claims(token)?["https://api.openai.com/auth"]["chatgpt_account_id"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
-/// Pure: fill in the ChatGPT account id from the token when the store has none.
+/// Pure: fill in the ChatGPT account id from the token when the store has
+/// none, and the e-mail the token names.
 pub fn with_chatgpt_accounts(mut rows: Vec<Credential>) -> Vec<Credential> {
     for row in &mut rows {
         row.account = row
             .account
             .clone()
             .or_else(|| chatgpt_account(&row.token));
+        let named = claims(&row.token).and_then(|c| email(c["https://api.openai.com/profile"]["email"].as_str()?));
+        row.email = row.email.take().or(named);
     }
     rows
 }
 
-/// Pure: the GLM pool is herder's own key first, then OmniRoute api keys.
-pub fn collect_glm(herder_key: Option<String>, omni: Vec<Entry>) -> Vec<Credential> {
-    let mut rows = Vec::new();
-    if let Some(token) = herder_key {
-        rows.extend(cred(
-            Entry {
-                id: "herder".into(),
-                token: Some(token),
-                account: None,
-            },
-            true,
-        ));
-    }
-    for entry in omni {
-        rows.extend(cred(entry, false));
-    }
+/// Pure: a provider with plain keys: the one herder uses first, then every
+/// other OpenCode has, then the router's.
+pub fn collect_keys(own: Option<String>, opencode: &[Stored], omni: Vec<Entry>) -> Vec<Credential> {
+    let first = opencode.first().map(|row| row.key.clone());
+    let own = own.or(first).map(|token| Entry { id: "herder".into(), token: Some(token), ..Entry::default() });
+    let stored = opencode.iter().map(|row| Entry { id: row.integration.clone(), token: Some(row.key.clone()), ..Entry::default() }.named(Some(&row.label)));
+    let mut rows: Vec<Credential> = own.and_then(|entry| cred(entry, true)).into_iter().collect();
+    rows.extend(stored.chain(omni).filter_map(|entry| cred(entry, false)));
     dedupe(rows)
 }
 
@@ -199,6 +224,7 @@ pub fn codex_cli_entry(home: Option<&std::path::Path>) -> Option<Entry> {
         id: "codex-cli".into(),
         token: Some(token),
         account,
+        ..Entry::default()
     })
 }
 
@@ -222,19 +248,35 @@ fn load(db: &rusqlite::Connection, provider: &str) -> rusqlite::Result<Vec<Entry
 
 /// Effectful edge: OmniRoute's connection store, read-only. An absent or
 /// unreadable store yields no entries; it is not a fact about the provider.
+fn memo() -> &'static Memo<Vec<Entry>> {
+    static MEMO: OnceLock<Memo<Vec<Entry>>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("omniroute credentials"))
+}
+
 pub async fn omniroute_entries(provider: &'static str) -> Vec<Entry> {
     tokio::task::spawn_blocking(move || {
         let file = super::router_quota::path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")?;
         if !file.is_file() {
             return None;
         }
-        let db = rusqlite::Connection::open_with_flags(
-            file,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .ok()?;
-        db.busy_timeout(std::time::Duration::from_millis(150)).ok()?;
-        load(&db, provider).ok()
+        memo()
+            .get(
+                &format!("omniroute_entries:{provider}"),
+                &sqlite_files(&file),
+                read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400),
+                Instant::now(),
+                || {
+                    let db = rusqlite::Connection::open_with_flags(
+                        &file,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .map_err(|_| ())?;
+                    db.busy_timeout(std::time::Duration::from_millis(150))
+                        .map_err(|_| ())?;
+                    load(&db, provider).map_err(|_| ())
+                },
+            )
+            .ok()
     })
     .await
     .ok()

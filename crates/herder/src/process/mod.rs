@@ -9,6 +9,7 @@ use darwin as platform;
 #[cfg(target_os = "linux")]
 use linux as platform;
 pub mod arenas;
+pub(crate) mod durable_turn;
 pub mod isolation;
 mod native_io;
 mod native_spawn;
@@ -25,6 +26,13 @@ pub mod worker_cli;
 
 pub use native_spawn::run as run_isolated_child;
 pub use platform::{capture_process, observe_process};
+
+/// End only the recorded local process. The Linux backend pins its generation
+/// with a pidfd before signalling; never fall back to a bare numeric PID.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminate_recorded_process(process: &ProcessIdentity) -> std::io::Result<()> {
+    linux::signal_identity(process, libc::SIGKILL)
+}
 pub use remote_controller::{remote_source_evidence, remote_terminal_observed_at};
 pub use remote_deadline::run_deadline_watchdog;
 pub use remote_endpoint::remote_endpoint;

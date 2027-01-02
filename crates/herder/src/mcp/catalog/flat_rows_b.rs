@@ -33,7 +33,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "wait_register",
         tool: "wait",
         action: Some("register"),
-        description: "Register a durable wake: session dependencies await the running turn or, if idle, the next turn (explicit turn bindings join that turn); end your turn.",
+        description: "Register a durable wake: an idle session waits for its next turn, not its last completed turn; a running session waits for that turn. Given the exact turn ID, pass it in kind.binding.turns with kind.kind=sessions; end your turn.",
         read_only: false,
     },
     Flat {
@@ -110,7 +110,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "human_request_create",
         tool: "human_request",
         action: Some("create"),
-        description: "Create a durable request for a human answer.",
+        description: "Create a durable request for a human answer. Need the owner's choice: ask with this tool in plain Russian, with options (up to six, the advised one first). A worker of a hand-out asks its lead, not the owner.",
         read_only: false,
     },
     Flat {
@@ -159,14 +159,14 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_post",
         tool: "mailbox_post",
         action: None,
-        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Answer a letter: replyTo its number, or no call at all: a line `Answer <topic>#<number>: …` as the last words of your turn. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes lists members herder will try to wake; delivery is not confirmed. asleep lists those it cannot wake and why.",
+        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Answer a letter: replyTo its number, or no call at all: a line `Answer <topic>#<number>: …` as the last words of your turn. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes with wakeStatus=requested lists wake attempts, not delivery; a failed or unconfirmed wake is reported to the sender. asleep lists those it cannot wake and why. With project bans (pass cwd), held mail needs ownerSaid.",
         read_only: false,
     },
     Flat {
         name: "mailbox_list",
         tool: "mailbox_list",
         action: None,
-        description: "List shared mailbox topics with member counts (ids come from mailbox_read), last letter time and unread counts for me; roles show who the coordinator of each project is, its term and the letters waiting for it.",
+        description: "List shared mailbox topics with member counts (ids come from mailbox_read), last letter time, unread counts for me and the current coordinator; use mailbox_read with help:true for the full roster.",
         read_only: true,
     },
     Flat {
@@ -187,14 +187,14 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_set",
         tool: "goal_set",
         action: None,
-        description: "Personal goal: me, topic (or cwd), text, check, todos at start/on change. Updates only supplied fields; todos replaces the list, new text starts a new goal; no wake. Shared item: me, topic, state open, text, check and area (notifies its member); whenever filing an item include title (plain Russian, one line, up to 80 characters for the owner); add due for later. Take id/state active; finish state done + proof in note. Wait via follow:true on an item (or new one with assignee); closing wakes registered followers. Hand-out: goal_list first; size S/M/L, after dependencies. Final item: no size, assignee=me, follow:true, check wake.on. Plan tree: parent, level goal/direction, lead, measure (docs/goal-tree.md). Read skill://via-herder/SKILL.md.",
+        description: "Personal: new text adds a goal; goalId selects one to update or close. Updates only supplied fields; todos replaces the list. Shared: use id; file with state open and a one-line Russian title (80 chars max). Take with state active, finish with state done and proof in note. Use due for later, follow:true for a wake on close. An assignee your project bans is not filed until ownerSaid carries the owner's word. See skill://via-herder/SKILL.md and docs/goal-tree.md.",
         read_only: false,
     },
     Flat {
         name: "goal_list",
         tool: "goal_list",
         action: None,
-        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it; models: who to give it to by its size, the first choice first; a branch of the plan tree has need, reason and children counts, an item under one its path of ids; brief:true gives branches only, id one item), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
+        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it; models: who to give it to by its size, the first choice first; a branch of the plan tree has need, reason and children counts, an item under one its path of ids), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
         read_only: true,
     },
     Flat {

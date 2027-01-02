@@ -1,9 +1,9 @@
 //! FastAgent as a coding worker: the shared durable runner starts one `go` per turn.
 use crate::adapters::claude::worker::{
-    Driver, Outcome, TASK, atomic, ended, now, record_process, recovery_attempts, serve_driver,
-    supervise, uuid,
+    atomic, ended, now, record_process, recovery_attempts, serve_driver, supervise, uuid, Driver,
+    Outcome, TASK,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     env,
     fs::{self, File},
@@ -35,7 +35,7 @@ pub fn serve() -> io::Result<()> {
         home: "FAST_AGENT_HOME",
         default_model: "responses.gpt-6.3-astra?reasoning=low",
         punctuation: b"._-:?=&/+",
-        recovery_limit: RECOVERY_LIMIT,
+        interruption_failure: Some(crate::error::FAST_AGENT_RESTART_UNAVAILABLE),
         execute,
     };
     serve_driver(&driver, "", None)
@@ -244,7 +244,7 @@ fn usage(trace: &Value, session: &Value, spec: &str) -> Option<Value> {
 }
 
 fn load(path: &Path) -> io::Result<Value> {
-    Ok(serde_json::from_reader(File::open(path)?)?)
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
 fn execute(
@@ -352,12 +352,30 @@ fn execute_cli(dir: &Path, row: &mut Value) -> io::Result<Outcome> {
     let host = session::hostname();
     let started = chrono::Utc::now();
     let mut last_scan = None;
-    let mut child = cmd
+    let mut child = match cmd
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr.try_clone()?)
-        .spawn()?;
+        .spawn()
+    {
+        Ok(child) => child,
+        // A recovery generation never started a CLI; this exact boundary
+        // is not a failure of a running worker.
+        Err(_) if attempt != 0 => {
+            return Ok(Outcome::Failed(
+                crate::error::FAST_AGENT_RESTART_UNAVAILABLE.into(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // Persist both identities in the same write so the replacement runner
+        // can distinguish an orphan from a CLI whose supervisor is cleaning up.
+        row["fastAgentSupervisor"] =
+            json!(crate::process::capture_process(std::process::id(), "local").ok());
+    }
     record_process(dir, row, &mut child)?;
     let pid = child.id();
     let mut discover = |force| {

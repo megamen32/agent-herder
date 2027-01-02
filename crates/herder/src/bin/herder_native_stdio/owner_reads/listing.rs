@@ -122,6 +122,7 @@ pub(in super::super) fn registered_corpus_with_limit(
         .map_err(|_| "scope_unavailable")?;
     let mut sessions = Vec::new();
     for (session, native) in candidates {
+        herder::application::session_search_budget::checkpoint()?;
         if let Some((caller, stmt)) = mine.as_mut() {
             let raw: Option<String> = stmt
                 .query_row(
@@ -329,8 +330,11 @@ pub(in super::super) fn project_registered_listing(
             .query_row([&reference.0], |row| row.get(0))
             .optional()
             .map_err(|_| "scope_unavailable")?;
+        // Titles stay short in listings: 80 characters name a thread (2026-12-27 wish).
+        let title = native.get("name").or_else(|| native.get("title")).and_then(Value::as_str)
+            .map(|title| herder::application::scoped_stop::watchlist::excerpt(title, 80));
         let mut row = json!({"id":address.native_session_id,
-            "title":native.get("name").or_else(||native.get("title")),
+            "title":title,
             "status":native["status"].as_str().unwrap_or("unknown"), "model":native["model"],
             "lastActivity":native.get("lastActivityAt").or_else(||native.get("updated_at_ms")).or_else(||native.get("lastActivity")),
             "createdAt":created.and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
@@ -366,6 +370,22 @@ pub(in super::super) fn codex_registered_list(
     policy: &OwnerPolicy,
     reader: &std::sync::Mutex<herder::adapters::codex::read::CodexReader>,
 ) -> Option<CallToolResult> {
+    if let Some(result) = callback_status::scope_list(identity, policy, &policy.instance, request) {
+        let targets = wait_labels::targets(&result,identity,policy,&policy.instance);
+        let mut labels = BTreeMap::new();
+        // Optional titles must not hold up the actual graph behind a busy reader.
+        if !targets.is_empty() && let Ok(mut reader) = reader.try_lock()
+            && !reader.connection_unavailable() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+            for (reference,address) in targets {
+                if std::time::Instant::now() >= deadline {break}
+                if let Some(row) = reader.registered_thread_label(&address.native_session_id,deadline) {
+                    labels.insert(reference.clone(),wait_labels::metadata_label(&reference,&address.native_session_id,&row));
+                }
+            }
+        }
+        return Some(wait_labels::attach(result,&labels));
+    }
     let catalog::Request::Sessions(catalog::Sessions::List {
         project_ref,
         node_ref,

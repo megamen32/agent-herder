@@ -1,7 +1,7 @@
 //! One change an agent asks for: attach, detach, switch on or off an MCP server or a skill.
 //!
 //! Everything here is a decision on values; the adapter owns the harness files or pages.
-use super::extensions::{ExtensionCaps, ExtensionKind, ExtensionScope, valid_project};
+use super::extensions::{valid_project, ExtensionCaps, ExtensionKind, ExtensionScope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,6 +15,7 @@ pub enum ExtensionAction {
     Remove,
     Enable,
     Disable,
+    ProjectOnly,
 }
 
 impl ExtensionAction {
@@ -24,6 +25,7 @@ impl ExtensionAction {
             Self::Remove => "remove",
             Self::Enable => "enable",
             Self::Disable => "disable",
+            Self::ProjectOnly => "project_only",
         }
     }
 }
@@ -52,7 +54,11 @@ pub struct McpServer {
 /// Headers, environment and arguments may be secret, so logs only see the shape.
 impl std::fmt::Debug for McpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.url.is_some() { "McpServer(http)" } else { "McpServer(stdio)" })
+        f.write_str(if self.url.is_some() {
+            "McpServer(http)"
+        } else {
+            "McpServer(stdio)"
+        })
     }
 }
 
@@ -74,17 +80,26 @@ pub struct ExtensionChange {
 
 impl ExtensionChange {
     pub fn scope(&self) -> ExtensionScope {
-        if self.project.is_some() { ExtensionScope::Project } else { ExtensionScope::Global }
+        if self.project.is_some() {
+            ExtensionScope::Project
+        } else {
+            ExtensionScope::Global
+        }
     }
 }
 
 /// Also the name of a directory, so it can never leave the skills folder.
-fn valid_name(kind: ExtensionKind, name: &str) -> bool {
-    let letters = |extra: &str| name.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
+fn valid_name(kind: ExtensionKind, action: ExtensionAction, name: &str) -> bool {
+    let letters = |extra: &str| {
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
     (1..=64).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && match kind {
+            ExtensionKind::Skill if action == ExtensionAction::ProjectOnly => letters("-_"),
             ExtensionKind::Mcp => letters("-_."),
+            ExtensionKind::Skill if action != ExtensionAction::Add => letters("-_:"),
             ExtensionKind::Skill => letters("-_"),
         }
 }
@@ -99,7 +114,11 @@ fn valid_server(server: &McpServer) -> bool {
                 && !local
         }
         None => {
-            server.headers.is_empty() && server.command.first().is_some_and(|program| !program.trim().is_empty())
+            server.headers.is_empty()
+                && server
+                    .command
+                    .first()
+                    .is_some_and(|program| !program.trim().is_empty())
         }
     }
 }
@@ -112,16 +131,28 @@ fn valid_skill(name: &str, content: &str) -> bool {
         .and_then(|(header, _)| serde_yaml_ng::from_str::<serde_json::Value>(header).ok());
     content.len() <= SKILL_LIMIT
         && header.is_some_and(|header| {
-            header["name"] == name && header["description"].as_str().is_some_and(|text| !text.trim().is_empty())
+            header["name"] == name
+                && header["description"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
         })
 }
 
 /// What the harness declares decides; the code tells the agent what to change in its call.
 pub fn plan_change(caps: &ExtensionCaps, change: &ExtensionChange) -> Result<(), &'static str> {
+    if change.change == ExtensionAction::ProjectOnly
+        && (change.kind != ExtensionKind::Skill || change.project.is_none())
+    {
+        return Err("skill_and_project_required");
+    }
     let Some(support) = caps.kind(change.kind) else {
         return Err("not_declared");
     };
-    if !support.actions.iter().any(|action| action == change.change.key()) {
+    if !support
+        .actions
+        .iter()
+        .any(|action| action == change.change.key())
+    {
         return Err("action_unsupported");
     }
     let (scope, refusal) = match change.project {
@@ -131,10 +162,25 @@ pub fn plan_change(caps: &ExtensionCaps, change: &ExtensionChange) -> Result<(),
     if !support.scopes.iter().any(|declared| declared == scope) {
         return Err(refusal);
     }
-    if change.project.as_deref().is_some_and(|project| !valid_project(project)) {
+    if change
+        .project
+        .as_deref()
+        .is_some_and(|project| !valid_project(project))
+    {
         return Err("project_must_be_an_absolute_directory");
     }
-    if !valid_name(change.kind, &change.name) {
+    // Only an adapter that resolves a saved MCP by display name may accept this form.
+    let display_name = support.enable_by_display_name
+        && change.kind == ExtensionKind::Mcp
+        && change.change == ExtensionAction::Enable;
+    let valid = if display_name {
+        change.name.len() <= 256
+            && !change.name.trim().is_empty()
+            && !change.name.chars().any(char::is_control)
+    } else {
+        valid_name(change.kind, change.change, &change.name)
+    };
+    if !valid {
         return Err("invalid_name");
     }
     let wanted = match (change.change, change.kind) {
@@ -148,7 +194,9 @@ pub fn plan_change(caps: &ExtensionCaps, change: &ExtensionChange) -> Result<(),
         ((false, _), Some(_), _) => Err("server_not_expected"),
         ((_, false), _, Some(_)) => Err("content_not_expected"),
         (_, Some(server), _) if !valid_server(server) => Err("server_needs_url_or_command"),
-        (_, _, Some(content)) if !valid_skill(&change.name, content) => Err("skill_header_needs_name_and_description"),
+        (_, _, Some(content)) if !valid_skill(&change.name, content) => {
+            Err("skill_header_needs_name_and_description")
+        }
         _ => Ok(()),
     }
 }

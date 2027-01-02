@@ -1,9 +1,34 @@
 //! Resolve OpenCode model aliases before pricing or selecting reachable accounts.
 use super::{backend_id, model_plan, path};
 use crate::adapters::{opencode_auth, quota_providers};
-use crate::application::coordination::worker_models::WorkerModels;
+use crate::application::coordination::worker_models::{WorkerModels, pick};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Translate local provider namespaces to the vendor namespace used by public
+/// model catalogs. This does not resolve or modify the model version.
+pub(crate) fn catalog_provider(provider: &str) -> &str {
+    match provider {
+        "opencodex" | "codex" | "ocx" => "openai",
+        "claude-code" | "claude" => "anthropic",
+        "zai-coding-plan" | "zhipuai-coding-plan" | "zhipuai" | "zhipu" | "zai" | "glm" => "z-ai",
+        "minimax-coding-plan" => "minimax",
+        other => other,
+    }
+}
+
+#[test]
+fn catalog_provider_preserves_unrelated_namespaces() {
+    for (provider, vendor) in [
+        ("opencodex", "openai"),
+        ("claude-code", "anthropic"),
+        ("zhipuai-coding-plan", "z-ai"),
+        ("minimax-coding-plan", "minimax"),
+        ("another", "another"),
+    ] {
+        assert_eq!(catalog_provider(provider), vendor);
+    }
+}
 
 #[test]
 fn pins_and_prices_follow_model_id() {
@@ -44,6 +69,32 @@ fn pins_and_prices_follow_model_id() {
 }
 
 #[test]
+fn a_distinct_provider_key_keeps_its_named_account_in_quota_reads() {
+    let routes = Routes::with_config(json!({"providers": {
+        "zhipuai-coding-plan": {"models": {
+            "zhipu/glm-5.3-flash": {"modelID": "glm-5.3-flash"}
+        }}
+    }}));
+    let plan = json!({"provider":"glm","accounts":[
+        {"backend_id":"key-other","plan_type":"Pro","windows":[{"window":"weekly","used_percent":20}]},
+        {"backend_id":"key-pinned","plan_type":"Pro","windows":[{"window":"weekly","used_percent":10}]}
+    ]});
+    let settings: WorkerModels = serde_json::from_value(json!({
+        "accounts": {"zhipu": {"zai-coding-plan": "key-pinned"}},
+        "accountProviders": {"zhipu": {"zai-coding-plan": "zhipuai-coding-plan"}},
+        "accountPlans": {"zhipu": "pro"}
+    })).unwrap();
+    let selected = routes.reachable(&plan, "zhipuai-coding-plan/zhipu/glm-5.3-flash", &BTreeMap::new(), &settings);
+    assert_eq!(selected["accounts"][0]["backend_id"], "zhipu");
+    assert_eq!(selected["accounts"][0]["quota_target_id"], "key-pinned");
+    assert_eq!(selected["accounts"][0]["windows"][0]["used_percent"], 10);
+    let absent = routes.reachable(&json!({"provider":"glm"}), "zhipuai-coding-plan/zhipu/glm-5.3-flash", &BTreeMap::new(), &settings);
+    assert_eq!(absent["accounts"][0]["backend_id"], "zhipu");
+    assert!(absent["accounts"][0]["windows"].is_null());
+    assert_eq!(selected["accounts"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn effort_follows_the_model_settings_and_its_variant() {
     let config = json!({"providers":{"opencodex":{"models":{
         "gpt-6-luna":{"modelID":"main/gpt-6-luna","settings":{"reasoningEffort":"medium"}},
@@ -61,6 +112,27 @@ fn effort_follows_the_model_settings_and_its_variant() {
         ("bare", None),
     ] {
         assert_eq!(routes.effort(model).as_deref(), expected, "{model}");
+    }
+}
+
+#[test]
+fn an_effort_in_the_name_keeps_the_account_and_the_price_of_the_model() {
+    let config = json!({"providers":{"opencodex":{"models":{
+        "maha/terra":{"modelID":"main/terra","settings":{"reasoningEffort":"low"}},
+        "terra":{"modelID":"p4a08eb/terra"},
+        "sol-high":{"modelID":"p4a08eb/sol","settings":{"reasoningEffort":"max"}},
+        "sol":{"modelID":"main/sol"}}}}});
+    let routes = Routes { config, ..Default::default() };
+    for (model, prefix, real, effort) in [
+        ("opencodex/maha/terra-high", "main", "opencodex/terra", Some("high")),
+        ("opencodex/terra-medium", "p4a08eb", "opencodex/terra", Some("medium")),
+        ("opencodex/terra", "p4a08eb", "opencodex/terra", None),
+        ("opencodex/sol-high", "p4a08eb", "opencodex/sol", Some("max")),
+        ("opencodex/terra-fast", "", "opencodex/terra-fast", None),
+        ("opencodex/luna-high", "", "opencodex/luna-high", None),
+    ] {
+        assert_eq!(routes.resolve(model), (prefix.to_owned(), real.to_owned()), "{model}");
+        assert_eq!(routes.effort(model).as_deref(), effort, "{model}");
     }
 }
 
@@ -91,6 +163,8 @@ pub(crate) fn tier(provider: &str, name: &str) -> Option<String> {
         .max_by_key(|k| k.len())
         .cloned()
 }
+
+const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Default)]
 pub(crate) struct Routes {
@@ -132,21 +206,36 @@ impl Routes {
         Self { config, direct }
     }
 
+    /// The settings of a model, the id they are listed under and the effort its name adds.
+    /// FastAgent takes `gpt-6.1-terra-high` without an entry of its own: it is `gpt-6.1-terra`.
+    fn entry<'a>(&'a self, provider: &str, id: &'a str) -> (&'a Value, &'a str, Option<&'a str>) {
+        let find = |id: &str| {
+            let own = |section: &str| self.config[section][provider]["models"].get(id);
+            own("providers").or_else(|| own("provider"))
+        };
+        if let Some(entry) = find(id) {
+            return (entry, id, None);
+        }
+        id.rsplit_once('-')
+            .filter(|(_, effort)| EFFORTS.contains(effort))
+            .and_then(|(base, effort)| Some((find(base)?, base, Some(effort))))
+            .unwrap_or((&Value::Null, id, None))
+    }
+
     pub(crate) fn resolve(&self, model: &str) -> (String, String) {
         let Some((provider, id)) = model.split_once('/') else {
             return (String::new(), model.to_owned());
         };
         let id = id.split('#').next().unwrap_or(id);
-        let entry = self.config["providers"][provider]["models"]
-            .get(id)
-            .unwrap_or(&self.config["provider"][provider]["models"][id]);
+        let (entry, listed, _) = self.entry(provider, id);
         let resolved = entry["modelID"]
             .as_str()
             .or_else(|| entry["id"].as_str())
-            .unwrap_or(id);
+            .unwrap_or(listed);
         let (prefix, real) = resolved.rsplit_once('/').unwrap_or(("", resolved));
-        let provider = provider.split("-herder-").next().unwrap_or(provider);
-        (prefix.to_owned(), format!("{provider}/{real}"))
+        let (family, account) = provider.split_once("-herder-").unwrap_or((provider, ""));
+        let prefix = if !account.is_empty() && prefix.is_empty() { provider } else { prefix };
+        (prefix.to_owned(), format!("{family}/{real}"))
     }
 
     /// The effort OpenCode starts this model with, from its own settings or
@@ -154,9 +243,10 @@ impl Routes {
     pub(crate) fn effort(&self, model: &str) -> Option<String> {
         let (provider, id) = model.split_once('/')?;
         let (id, variant) = id.split_once('#').map_or((id, None), |(id, v)| (id, Some(v)));
-        let entry = self.config["providers"][provider]["models"]
-            .get(id)
-            .unwrap_or(&self.config["provider"][provider]["models"][id]);
+        let (entry, _, named) = self.entry(provider, id);
+        if named.is_some() {
+            return named.map(str::to_owned);
+        }
         let own = |entry: &Value| {
             let settings = if entry["settings"].is_object() { &entry["settings"] } else { &entry["options"] };
             settings["reasoningEffort"].as_str().or_else(|| entry["reasoningEffort"].as_str()).map(str::to_owned)
@@ -175,6 +265,17 @@ impl Routes {
         reported: &BTreeMap<String, String>,
         settings: &WorkerModels,
     ) -> Value {
+        if let Some((alias, key)) = pick::quota_account(settings, model) {
+            let is_key = |row: &&Value| row["backend_id"].as_str() == Some(key);
+            let found = plan["accounts"].as_array().and_then(|rows| rows.iter().find(is_key))
+                .or_else(|| Some(plan).filter(is_key));
+            let mut row = found.cloned().unwrap_or_else(|| json!({}));
+            if let Some(source) = found {
+                row["quota_target_id"] = json!(source["backend_id"].as_str().unwrap_or_else(|| model_plan(model)));
+            }
+            row["backend_id"] = json!(alias);
+            return json!({"provider":plan["provider"], "accounts":[row]});
+        }
         let provider = model_plan(model);
         let (prefix, _) = self.resolve(model);
         let base = model
@@ -187,7 +288,13 @@ impl Routes {
         let pinned = settings
             .accounts
             .iter()
-            .find(|(_, map)| !prefix.is_empty() && map.get(base) == Some(&prefix))
+            .find(|(alias, map)| {
+                !prefix.is_empty()
+                    && (map.get(base) == Some(&prefix)
+                        || settings.account_providers.get(*alias).is_some_and(|providers| {
+                            providers.values().any(|target| target == &prefix)
+                        }))
+            })
             .and_then(|(alias, _)| Some((alias, settings.account_plans.get(alias)?.as_str())))
             .filter(|(_, plan)| !plan.is_empty());
         let mut result = plan.clone();
@@ -207,6 +314,9 @@ impl Routes {
             // Do not fall back to the primary account when a pinned read failed.
             let mut row = found.cloned().unwrap_or_else(|| json!({}));
             row["plan_type"] = json!(found.map(|_| target));
+            if let Some(source) = found {
+                row["quota_target_id"] = json!(source["backend_id"].as_str().unwrap_or_else(|| model_plan(model)));
+            }
             row["backend_id"] = json!(alias);
             result["windows"] = Value::Null;
             result["pool"] = Value::Null;

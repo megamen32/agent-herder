@@ -65,7 +65,7 @@ impl WorkflowApplication {
                     config["native_session_id"].as_str().map(str::to_owned),
                 ))
             } else {
-                let model = leader_model(manifest::caps(host.reader.harness()), config["model"].as_str());
+                let model = leader_model(host.reader.model_at_create(), config["model"].as_str());
                 let request = catalog::Request::Create(catalog::Create::Named {
                     instance_ref: config["instance"]
                         .as_str()
@@ -117,6 +117,7 @@ impl WorkflowApplication {
                 };
                 let _ = application.jobs.update(&id, |job| {
                     let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                    metadata["leader"]["created_child"] = json!(true);
                     metadata["leader"]["session_ref"] = json!(session_ref);
                     metadata["leader"]["native_session_id"] = json!(native);
                 });

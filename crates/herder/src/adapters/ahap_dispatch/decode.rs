@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    adapters::ahap_contract::{Extension, ExtensionReceipt, HistoryOptions, HistorySpan, ListExtensionsOptions},
+    adapters::ahap_contract::{Extension, ExtensionReceipt, HistoryOptions, HistorySpan, ListExtensionsOptions, SkillSwitchOptions, SkillSwitchResult},
     domain::{extension_change::ExtensionChange, extensions::valid_project},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -36,15 +36,17 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         "validateTurnModel" => ("model", ""),
         "findNamedSessions" => ("name cwd", ""),
         "getSession" => ("id", "options"),
+        "observeTurn" => ("id", "turnId lastMessageId"),
         "getCoordinationMessageAdmission" => ("id inputId", ""),
         "getMessageAdmission" => ("id inputId", "cwd"),
         "getCodexHistoryPage" => ("id limit", "cursor"),
         "getSessionMessages" | "getSessionMessagesPage" => ("id", "limit"),
         "readModelCatalog" => ("", "forceRefresh"),
-        "createSession" | "createSessionWithOptions" | "applyExtension" | "listHistory" => ("options", ""),
+        "createSession" | "createSessionWithOptions" | "applyExtension" | "applySkillSwitch" | "listHistory" => ("options", ""),
         "renameSession" | "sendMessage" | "sendActiveMessage" | "compactSession"
         | "setPermissions" => ("id options", ""),
-        "stopSession" | "cancelTurn" => ("id", "inputId"),
+        "stopSession" => ("id", "inputId"),
+        "cancelTurn" => ("id", "inputId inputMessageId"),
         "recover" | "forkSession" => ("id", "message"),
         "respondPermission" => ("id permissionId response", "remember expectedDetail"),
         "setServiceTier" => ("id tier", ""),
@@ -79,6 +81,8 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
                     .is_none_or(|x| x.as_str().is_some_and(valid_project))
         }
         "applyExtension" => typed::<ExtensionChange>(o),
+        "applySkillSwitch" => typed::<SkillSwitchOptions>(o)
+            && o["changes"].as_array().is_some_and(|changes| (1..=256).contains(&changes.len())),
         "listHistory" => typed::<HistoryOptions>(o),
         "createSession" | "createSessionWithOptions" => {
             exact(&o["name"]) && o["cwd"].as_str().is_some_and(|s| s.starts_with('/'))
@@ -126,6 +130,7 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
         "listModels" => typed::<Vec<String>>(&v),
         "listExtensions" => typed::<Vec<Extension>>(&v),
         "applyExtension" => typed::<ExtensionReceipt>(&v),
+        "applySkillSwitch" => typed::<Vec<SkillSwitchResult>>(&v),
         "pollEvents" => v.is_object() && typed::<EventBatch>(&v),
         "getTranscript" | "getCoordinationActiveTurnId" => v.is_null() || v.is_string(),
         "listSessions" | "listActiveSessions" | "findNamedSessions" | "listProjects" => {
@@ -168,6 +173,14 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
         "getNativeWorkspaceDirectory" => {
             v.is_null() || (v["sessionId"].as_str() == id && exact(&v["cwd"]))
         }
+        "observeTurn" => {
+            typed::<crate::adapters::ahap_contract::ObserveTurnResult>(&v)
+                && v["sessionId"].as_str() == id
+                && match call.params.turn_id.as_deref() {
+                    Some(turn) => v["turnId"] == turn,
+                    None => v.get("turnId").is_none(),
+                }
+        }
         "getPermissionState" => v.is_null() || v["target"]["sessionId"].as_str() == id,
         // A confirmed fork names the new session, not the source of the call.
         "forkSession" => typed::<ControlResult>(&v)
@@ -188,6 +201,11 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
             v["state"].as_str(),
             Some("not_found" | "admitted" | "failed" | "unknown")
         ),
+        "cancelTurn" if call.params.input_message_id.is_some() => {
+            v["cancelled"].is_boolean()
+                && v["sessionId"].as_str() == id
+                && v["inputMessageId"].as_str() == call.params.input_message_id.as_deref()
+        }
         "readModelCatalog" => {
             v["models"].is_array() && matches!(v["source"].as_str(), Some("live" | "config"))
         }

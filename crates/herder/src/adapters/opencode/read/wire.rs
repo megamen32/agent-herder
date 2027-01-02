@@ -107,9 +107,14 @@ pub(super) enum MessageWire {
         id: String,
         #[serde(rename = "parentID")]
         parent_id: Option<String>,
+        #[serde(rename = "inputMessageIDs")]
+        input_message_ids: Option<Vec<String>>,
+        #[serde(rename = "executionTurnID")]
+        execution_turn_id: Option<String>,
         time: AssistantTimeWire,
         #[serde(default)]
         content: Vec<AssistantContentWire>,
+        model: Option<SessionModelWire>,
         finish: Option<String>,
         error: Option<serde_json::Value>,
     },

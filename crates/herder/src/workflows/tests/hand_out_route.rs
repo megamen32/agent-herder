@@ -54,6 +54,74 @@ fn a_model_out_of_quota_is_followed_by_the_models_after_a_dot() {
     }
 }
 
+/// The engine tells the workflow what each place answered.
+#[test]
+fn a_failed_item_names_every_place_that_was_tried() {
+    let source = compile_workflow("async function main() { try { await ask('x', { route: [{instance:'i',model:'a'},{instance:'i',model:'b'}] }); } catch (e) { return (e as any).tried; } }").unwrap();
+    let mut journal = Journal::new();
+    for _ in 0..4 {
+        match run_step(&source, &journal, &json!({})) {
+            StepResult::Completed(value) => return assert_eq!(json!(value), json!(["i/a: refused a", "i/b: refused b"])),
+            StepResult::Suspended(calls) => for call in calls {
+                let error = format!("workflow_ask:{}", json!({"action": "fallback", "error": format!("refused {}", call.args["model"].as_str().unwrap()), "unsent": true}));
+                journal.insert(call.key, JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 });
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("the ask does not end");
+}
+
+#[test]
+fn hand_out_reports_the_last_dispatch_error_even_with_only_one_place() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let places = [
+        ("fast-agent-local", "opencodex/pro100/gpt-6-luna", "workflow dispatch attempt limit reached: code: no room"),
+        ("other", "model", "code: account_not_allowed"),
+    ];
+    for count in [1, 2] {
+        let route = places[..count].iter().map(|(instance, model, _)| json!({"instance": instance, "model": model})).collect::<Vec<_>>();
+        let start = json!({"id": "unban-receipts-ci", "topic": "antiwhorebot", "me": "herder-hands-job",
+            "folder": "/srv/TelegramAuto/AntiWhoreBot", "prompt": "run CI", "route": route});
+        let (mut journal, mut report) = (Journal::new(), Value::Null);
+        for _ in 0..40 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let entry = if call.kind == "agent.ask" {
+                    let (_, _, last_error) = places.iter().find(|(_, model, _)| call.args["model"].as_str() == Some(*model)).unwrap();
+                    let (action, error) = if call.args["attempt"] == 1 {
+                        ("retry", "earlier transient error")
+                    } else {
+                        ("fallback", *last_error)
+                    };
+                    let error = format!("workflow_ask:{}", json!({"action": action, "error": error, "unsent": true}));
+                    JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 }
+                } else {
+                    let value = match call.args["tool"].as_str() {
+                        Some("goal_list") => json!({"start": [start], "held": []}),
+                        Some("goal_set") if call.args["args"]["answer"].is_object() => {
+                            report = call.args["args"]["answer"].clone();
+                            json!({})
+                        }
+                        _ => json!({}),
+                    };
+                    JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 }
+                };
+                journal.insert(call.key, entry);
+            }
+        }
+        assert_eq!(report["outcome"], "lost", "{report}");
+        let result = report["result"].as_str().unwrap();
+        let expected = places[..count].iter().map(|(instance, model, error)| format!("- {instance}/{model}: {error}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(result.split_once("\nPlaces tried:\n").map(|(_, details)| details), Some(expected.as_str()), "{result}");
+        assert!(!result.contains("earlier transient error"), "{result}");
+    }
+}
+
 /// What the free judge writes goes through the engine's own reader of structured answers,
 /// so an answer the engine cannot take shows here as a worker on the usual route.
 #[test]
@@ -100,6 +168,69 @@ fn the_free_judge_answer_is_read_by_the_engine_and_moves_the_item() {
     }
 }
 
+#[test]
+fn the_last_quota_model_holds_a_long_reset_but_waits_for_a_short_one() {
+    for (action, expected_due) in [("fallback", true), ("retry", false)] {
+        let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+        let start = json!({
+            "id": "one",
+            "topic": "plan",
+            "me": "herder-hands-job",
+            "folder": "/",
+            "prompt": "do it",
+            "route": [{"instance": "i", "model": "opus"}]
+        });
+        let (mut journal, mut sets) = (Journal::new(), vec![]);
+        let mut asks = 0;
+        for _ in 0..8 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let answer = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) => {
+                        asks += 1;
+                        Err(format!(
+                            "workflow_ask:{}",
+                            json!({
+                                "action": action,
+                                "error": "quota exhausted",
+                                "unsent": false,
+                                "busy": false,
+                                "resetsAt": 4102444800000u64
+                            })
+                        ))
+                    }
+                    (_, Some("goal_list")) => Ok(json!({"start": [start], "held": []})),
+                    (_, Some("goal_set")) => {
+                        sets.push(call.args["args"].clone());
+                        Ok(json!({}))
+                    }
+                    _ => Ok(json!({})),
+                };
+                journal.insert(call.key, match answer {
+                    Ok(value) => JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 },
+                    Err(error) => JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 },
+                });
+            }
+            if !expected_due && asks >= 2 {
+                break;
+            }
+        }
+
+        if expected_due {
+            let answer = &sets.last().unwrap()["answer"];
+            assert_eq!(answer["until"], 4_102_444_800_000u64, "{sets:?}");
+            assert_eq!((&answer["outcome"], &answer["result"]), (&json!("quota"), &json!("opus")));
+        } else {
+            assert!(sets.iter().all(|args| args["answer"].is_null()));
+            assert!(asks >= 2);
+        }
+    }
+}
+
 /// The fixture of two Dot runs, both recorded by the export. The review reads every fresh export
 /// once; a fault that repeats is listed with its sources, a fault seen once is only counted.
 #[test]
@@ -122,6 +253,7 @@ fn a_fixture_of_exports_lists_a_repeated_fault_with_its_sources() {
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-one-dot-1"));
                     assert!(call.args["prompt"].as_str().unwrap().contains("dot-actions-plan-two-dot-1"));
                     Ok(json!({"exports": [
+                        {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty", "result left empty"]},
                         {"id": "dot-actions-plan-one-dot-1", "faults": ["result left empty"]},
                         {"id": "dot-actions-plan-two-dot-1", "faults": ["result left empty", "pr named late"]},
                     ]}))
@@ -193,4 +325,150 @@ fn a_run_without_new_exports_reads_nothing_again() {
     let completed = completed.expect("the ordinary run still finishes");
     assert_eq!(completed[0]["outcome"], "done", "{completed}");
     assert_eq!((reviews, stores, listed), (0, 0, 0), "nothing is read again without fresh exports");
+}
+
+/// The sandbox has no `Date`: 30.12 every run that put an item off died with "not a function".
+#[test]
+fn an_item_put_off_gets_its_time_in_the_real_sandbox() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let start = json!({"id": "one", "topic": "plan", "me": "herder-hands-job", "folder": "/", "prompt": "do it",
+        "route": [{"instance": "i", "model": "luna"}]});
+    for (answer, due) in [
+        (json!({"outcome": "waits", "result": "checks", "checked": "nothing"}), "2027-01-01T05:59:59Z"),
+        (json!({"outcome": "done", "result": "draft", "checked": "nothing", "pr": "https://github.com/o/r/pull/1"}), "2027-01-01T20:59:59Z"),
+    ] {
+        let (mut journal, mut put_off) = (Journal::new(), None);
+        for _ in 0..12 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let args = &call.args["args"];
+                let value = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) => answer.clone(),
+                    // 2026-12-31T23:59:59Z
+                    ("now", _) => json!(1_798_761_599_000u64),
+                    (_, Some("goal_list")) => json!({"start": [start], "held": []}),
+                    (_, Some("goal_set")) => {
+                        if args["due"].is_string() { put_off = args["due"].as_str().map(str::to_owned); }
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                journal.insert(call.key, JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 });
+            }
+            if put_off.is_some() { break; }
+        }
+        assert_eq!(put_off.as_deref(), Some(due), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn the_recorded_opencode_switch_keeps_the_answer_and_offers_the_next_place() {
+    struct OpenCodeReplay(OpenCodeAnswerModel);
+    impl WorkflowCompletionReader for OpenCodeReplay {
+        fn completion(&self, native: &str, _: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {
+            Ok(Some(WorkflowCompletion { message_id: format!("{native}-answer"), text: native.into() }))
+        }
+
+        fn observe(&self, native: &str, _: Option<&str>, last: Option<&str>) -> AskObservation {
+            AskObservation {
+                opencode_answer_model: (native == "native-0").then(|| OpenCodeAnswerModel {
+                    model: self.0.model.clone(), completed_ms: self.0.completed_ms,
+                }),
+                terminal_turn: true,
+                outcome: self.completion(native, last),
+                ..AskObservation::default()
+            }
+        }
+    }
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/opencode-runner/model-switched.json"
+    )).unwrap();
+    let native = &fixture["data"][2];
+    let actual = format!("{}/{}", native["model"]["providerID"].as_str().unwrap(), native["model"]["id"].as_str().unwrap());
+    let requested = "opencode/deepseek-v4.1-flash-free";
+    let child = Arc::new(RetryingChild::default());
+    let directory = tempfile::tempdir().unwrap();
+    let application = retry_host(directory.path(), &child, Arc::new(OpenCodeReplay(OpenCodeAnswerModel {
+        model: actual.clone(), completed_ms: native["time"]["completed"].as_u64().unwrap(),
+    })));
+    let route = format!("[{{model:'{requested}',retries:2}},{{model:'next-place'}}]");
+    let source = format!("async function main() {{
+        const first = await ask('first item', {{route:{route}}});
+        const next = await ask('next item', {{route:{route}}});
+        return [first,next];
+    }}");
+    let run = application.start_run("opencode-switch".into(), source, Value::Null).unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    assert_eq!(done.result, Some(json!(["native-0","native-1"])), "{:?}", done.error);
+    assert_eq!(run_view::run_view(&done)["model_answers"], json!([
+        {"ask":"0:agent.ask","requested_model":requested,"actual_model":actual}
+    ]));
+    let events = child.0.lock().unwrap();
+    let created: Vec<_> = events.iter().filter(|event| event["op"] == "create")
+        .map(|event| event["model"].as_str().unwrap()).collect();
+    assert_eq!(created, [requested, "next-place"]);
+    assert_eq!(events.iter().filter(|event| event["op"] == "deliver").count(), 2);
+}
+
+/// Replay the durable hand-out transcript across the adapter failure boundary.
+/// A dead FastAgent and a lost/unconfirmed send are not interchangeable.
+#[test]
+fn restart_interruption_releases_the_item_without_spending_a_try() {
+    use crate::application::coordination::{
+        channel::{GoalState, Task},
+        hand_out::{self, Answer},
+    };
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let start = json!({"id":"one","topic":"plan","me":"herder-hands-job","folder":"/",
+        "prompt":"do it","route":[{"instance":"fast-agent-local","model":"gpt"}]});
+    for (error, reopens) in [
+        ("Interrupted before FastAgent confirmed a native session; task was not replayed", true),
+        ("FastAgent was interrupted and could not restart the worker", true),
+        ("delivery outcome unknown", false),
+    ] {
+        let mut journal = Journal::new();
+        let mut report = None;
+        for _ in 0..40 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Suspended(calls) => calls,
+                StepResult::Completed(_) => break,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let args = &call.args["args"];
+                let entry = if call.kind == "agent.ask" {
+                    JournalValue::Err { ok: false, issued_rev: 0, rev: 0, error: format!(
+                        "workflow_ask:{}", json!({"action":"fail","error":error,"unsent":false,"busy":false})
+                    ) }
+                } else {
+                    if args["answer"].is_object() {
+                        report = Some(args["answer"].clone());
+                    }
+                    let value = match call.args["tool"].as_str() {
+                        Some("goal_list") => json!({"start":[start],"held":[]}),
+                        _ => json!({}),
+                    };
+                    JournalValue::Ok { ok: true, issued_rev: 0, rev: 0, value }
+                };
+                journal.insert(call.key, entry);
+            }
+        }
+        let answer: Answer = serde_json::from_value(report.expect("hand-out reports its answer")).unwrap();
+        let task = Task { tries: 2, ..Task::default() };
+        let change = hand_out::change(&task, &answer, 0);
+        if reopens {
+            assert_eq!(change.state, GoalState::Open, "{change:?}");
+            assert_eq!(change.assignee.as_deref(), Some(""));
+            assert_eq!(change.tries, None);
+            assert_eq!(change.due, None);
+        } else {
+            assert_eq!(change.state, GoalState::Blocked, "{change:?}");
+            assert_eq!(change.tries, Some(3));
+        }
+    }
 }

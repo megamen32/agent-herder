@@ -8,6 +8,7 @@ use axum::{http::header, response::IntoResponse};
 
 mod dirs;
 mod facts;
+mod file_editor;
 mod page;
 mod verdict;
 
@@ -27,6 +28,7 @@ pub(super) fn routes() -> Router<Panel> {
 struct HostQuery {
     #[serde(alias = "runtimeHostId")]
     host_id: Option<String>,
+    file: Option<String>,
 }
 
 /// What the session pages read: the session, its transcript, its children.
@@ -73,8 +75,8 @@ async fn load(panel: Panel, harness: &str, host: Option<&str>, id: &str) -> Resu
         .pointer("/page/messages")
         .or_else(|| result.get("messages"))
         .and_then(Value::as_array)
-        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?
-        .clone();
+        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
+    let messages = messages.iter().map(herder_http::history::without_keys).collect();
     let complete = result.pointer("/page/complete") == Some(&Value::Bool(true));
     Ok(Loaded {
         session,
@@ -137,8 +139,18 @@ async fn inspect(
     Path((harness, id)): Path<(String, String)>,
     Query(query): Query<HostQuery>,
 ) -> Result<Json<Value>, Error> {
+    let local_host = panel.host.clone();
     let loaded = load(panel, &harness, query.host_id.as_deref(), &id).await?;
-    let worktree = worktree_files(loaded.session["cwd"].as_str().unwrap_or("")).await;
+    if let Some(file) = query.file.as_deref() {
+        let mut answer = file_editor::inspect(&loaded.session, &loaded.messages, loaded.complete, &local_host, file).await;
+        answer["identity"] = json!({"sessionId":loaded.session["id"],"harness":loaded.session["harness"],"hostId":loaded.session["hostId"]});
+        return Ok(Json(answer));
+    }
+    let worktree = if loaded.session["hostId"].as_str() == Some(local_host.as_str()) {
+        worktree_files(loaded.session["cwd"].as_str().unwrap_or("")).await
+    } else {
+        Vec::new()
+    };
     Ok(Json(facts::inspect_facts(
         &loaded.session,
         &loaded.messages,
@@ -193,7 +205,7 @@ mod tests {
         let panel = Panel {sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","codex",owner.clone())]),server:owner.into(),harness:"codex".into(),host:"fixture-host".into()};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}",listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap()});
+        let server = tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false,false)).await.unwrap()});
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let response = client.post(format!("{base}/api/sessions/codex/fixture-session/convert"))
             .json(&json!({"to":"opencode"})).send().await.unwrap();
@@ -208,3 +220,6 @@ mod tests {
         assert_eq!(query.host_id.as_deref(), Some("h1"));
     }
 }
+
+#[cfg(test)]
+mod file_editor_http_tests;

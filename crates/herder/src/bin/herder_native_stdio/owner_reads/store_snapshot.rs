@@ -81,6 +81,39 @@ fn pinned_reader_does_not_block_authority_commit() {
     assert_eq!(visible(&read_store(p).unwrap()), 1);
 }
 
+#[test]
+fn pooled_snapshot_does_not_inherit_the_previous_search_deadline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = super::tests::Fixture::new();
+    f.own();
+    let p = &f.policy;
+    let authority = ScopedAuthority::new(p.db.clone(), p.gate.clone(), p.generation.clone()).unwrap();
+    authority.enable_wal().unwrap();
+
+    // The first search returns while within budget. The clock moves past its
+    // deadline before the next request borrows the same pooled connection.
+    let expired = Arc::new(AtomicBool::new(false));
+    let search = read_store(p).unwrap();
+    let deadline = expired.clone();
+    search
+        .progress_handler(1_000, Some(move || deadline.load(Ordering::Relaxed)))
+        .unwrap();
+    drop(search);
+    expired.store(true, Ordering::Relaxed);
+
+    let next = read_store(p).unwrap();
+    let count: i64 = next
+        .query_row(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500) SELECT count(*) FROM n",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 500);
+    assert_eq!(authority.pool_stats().unwrap().reader_opens, 1);
+}
+
 pub(in super::super) fn read_store(
     policy: &OwnerPolicy,
 ) -> ReadResult<herder::store::authority::Lease> {

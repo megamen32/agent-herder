@@ -7,9 +7,18 @@ on:
       os:
         required: true
         type: string
+      runner:
+        # Optional hosted Mac label. Personal Macs are never registered with this repository.
+        type: string
+        default: ''
       macos_target:
         type: string
         default: ''
+      macos_archive:
+        # The release build takes 37 of a Mac job's 40 minutes, and GitHub gives few Macs. A pull request only checks
+        # that everything compiles there and runs the native tests; main, the night and a release build the archive.
+        type: boolean
+        default: true
       native_herder:
         type: boolean
         default: false
@@ -17,13 +26,11 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: read
-
 jobs:
   routing:
     name: ${{ inputs.os }}
-    runs-on: ${{ inputs.os }}
+    # Accept both the legacy JSON label list and the plain hosted label used by mac-ci.
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner || inputs.os }}
     # Intel runner 162174081818 finished all four release builds in ~55m
     # then hit the 60m job cap compiling the required native tests. Keep the
     # release/test gate intact and give that slower architecture a real budget.
@@ -32,6 +39,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       # TS/Node checks run on PRs only when the diff touches TS/JS or package manifests;
       # always on main/nightly/manual and on full-ci PRs. Pure function of the changed-file list.
       - name: Detect TS/Node changes
@@ -52,11 +60,13 @@ jobs:
           node-version: '22'
           cache: npm
       # The lockfile pins a public Git dependency using an SSH URL; hosted
-      # runners have no SSH identity, so fetch that public dependency over HTTPS.
-      - run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
-        if: steps.ts.outputs.run == 'true'
+      # Fetch that public dependency over HTTPS without changing the user’s Git config.
       - run: npm ci
         if: steps.ts.outputs.run == 'true'
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: url.https://github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: ssh://git@github.com/
       - run: npm run build:core
         if: steps.ts.outputs.run == 'true'
       - name: Typecheck Agent Herder source and tests
@@ -65,18 +75,20 @@ jobs:
       - name: Exercise the limit handover across cron ticks
         if: steps.ts.outputs.run == 'true'
         run: node --experimental-strip-types --test tests/limit-handover.test.mjs
+      - name: Skill review saved workflow I/O regression
+        run: node --experimental-strip-types --test tests/skill-review-workflow-io.test.mjs
       - name: Exercise the progress window against a fake chat
         if: steps.ts.outputs.run == 'true'
-        run: node --test tests/progress-window.test.mjs
+        run: node --test tests/progress-window.test.mjs tests/progress-waits.test.mjs
       - name: Exercise the nightly live path against a fake herder
         if: steps.ts.outputs.run == 'true'
         run: node --experimental-strip-types --test tests/nightly-live-path.test.mjs
       - name: Exercise daily-check fault detection against fake tools
         if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/workflow-daily-check.test.ts tests/workflow-ci-repair.test.ts tests/workflow-merge-green.test.ts tests/workflow-worktree-sweep.test.ts tests/workflow-bezbrowser-chat.test.ts
+        run: npx vitest run --root . --config vitest.config.ts tests/workflow-hand-out.test.ts tests/workflow-daily-check.test.ts tests/workflow-ci-repair.test.ts tests/workflow-merge-green.test.ts tests/workflow-worktree-sweep.test.ts tests/workflow-bezbrowser-chat.test.ts tests/workflow-np-repair.test.ts
       - name: Verify web UI controls, loading states, and message activity
         if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/autopilot-choice-status.test.tsx tests/web-ui-message-activity.test.ts tests/state-separation-rows-honest.test.ts tests/harness-mesh-protocol.test.ts tests/zcode-queue-resume-receipt.test.ts tests/native-permission-ui.test.ts tests/quota-recovery-controls.test.ts tests/autopilot-goal-panel.test.ts tests/composer-attachments.test.ts tests/l69-ui-label-hint.test.ts
+        run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/autopilot-choice-status.test.tsx tests/web-ui-message-activity.test.ts tests/state-separation-rows-honest.test.ts tests/harness-mesh-protocol.test.ts tests/zcode-queue-resume-receipt.test.ts tests/native-permission-ui.test.ts tests/quota-recovery-controls.test.ts tests/autopilot-goal-panel.test.ts tests/composer-attachments.test.ts tests/l69-ui-label-hint.test.ts tests/skills-section.test.tsx tests/extension-hooks.test.tsx tests/web-ui-design.test.ts
       - name: Verify logs console model
         if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/web-ui-logs.test.ts tests/web-ui-unfinished.test.ts tests/herder-http-transcript-contract.test.ts tests/remote-session-view-transcript.test.ts tests/mcp-connection-section.test.ts tests/session-source-unavailable.test.ts
@@ -85,6 +97,8 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_runner_config.py
           python3 -m unittest discover -s tests/native -p test_limit_requests.py
           python3 -m unittest discover -s tests/native -p test_platform_ci_needed.py
+          python3 -m unittest discover -s tests/native -p 'test_*prepush*.py'
+          python3 -m unittest discover -s tests/native -p test_mac_runner_guard.py
           python3 -m unittest discover -s tests/native -p test_build_v1_core.py
           python3 -m unittest discover -s tests/native -p test_candidate_release_gate.py
           python3 -m unittest discover -s tests/native -p test_merge_job_history.py
@@ -92,10 +106,14 @@ jobs:
           python3 -m unittest discover -s deploy/fleet -p test_http_process_pair.py
           python3 -m unittest discover -s deploy/codex-account-guard
           python3 -m unittest discover -s deploy/fast-agent
+          python3 -m unittest discover -s deploy/build-keeper -p "test_build_*.py"
+          python3 -m unittest discover -s deploy/pg-virtualenv
           python3 -m unittest discover -s tests/native -p test_release_channel.py
           python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py
           python3 -m unittest discover -s tests/native -p test_install_local.py
+          python3 -m unittest discover -s tests/native -p test_platform_service.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py
+          cargo test --locked --manifest-path scripts/harness-bench/report/Cargo.toml
           python3 -m unittest discover -s tests/native -p test_harness_bench.py
           python3 -m unittest discover -s tests/native -p test_main_compiles_mail.py
           python3 -m unittest discover -s tests/native -p test_codex_recovery_goal_timing.py
@@ -113,48 +131,30 @@ jobs:
         if: inputs.macos_target != ''
         shell: bash
         env:
+          EXPECTED_SHA: ${{ github.sha }}
           TARGET: ${{ inputs.macos_target }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+          ARCHIVE: ${{ inputs.macos_archive }}
         run: |
           set -euo pipefail
-          SOURCE_SHA="$(git rev-parse HEAD)"
-          test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
-          export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
-          args=(--source-sha "$SOURCE_SHA" --target "$TARGET" --web-dir dist/web-static
-            --output "$RUNNER_TEMP/macos-release-$TARGET")
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            export HERDER_RELEASE_VERSION="$GITHUB_REF_NAME"
-            args+=(--version "$GITHUB_REF_NAME")
-          fi
-          # Reuse the installed Node dependencies; build the static UI only once.
-          npx --no-install vite build --config vite.config.ts
-          time python3 scripts/package_macos.py "${args[@]}"
+          bash scripts/macos-native-check.sh build
       - name: Verify native macOS release tests
         if: inputs.macos_target != ''
         shell: bash
         env:
+          EXPECTED_SHA: ${{ github.sha }}
           TARGET: ${{ inputs.macos_target }}
           NATIVE_HERDER: ${{ inputs.native_herder }}
           NATIVE_WATCH: ${{ inputs.native_watch }}
+          # Same release profile, target and version as the package build; a pull request has no such build to reuse.
+          PROFILE: ${{ inputs.macos_archive && 'release' || 'dev' }}
+          CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
         run: |
           set -euo pipefail
-          SOURCE_SHA="$(git rev-parse HEAD)"
-          test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
-          export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            export HERDER_RELEASE_VERSION="$GITHUB_REF_NAME"
-          fi
-          # Same release profile, target and version as the package build.
-          # An actual failing platform test prevents the artifact handoff.
-          if [ "$NATIVE_HERDER" = "true" ]; then
-            time cargo test --release --locked --target "$TARGET" --manifest-path crates/herder/Cargo.toml --test process_supervision
-          fi
-          if [ "$NATIVE_WATCH" = "true" ]; then
-            time cargo test --release --locked --target "$TARGET" --manifest-path crates/load-watch/Cargo.toml
-          fi
+          bash scripts/macos-native-check.sh test
       - name: Retain verified exact-source macOS archive
-        if: inputs.macos_target != ''
+        if: inputs.macos_target != '' && inputs.macos_archive
         uses: actions/upload-artifact@v4
         with:
           name: macos-release-${{ inputs.macos_target }}
