@@ -70,6 +70,8 @@ pub struct Dispatch {
     pub model: String,
     #[serde(default)]
     pub actual_model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub at_ms: u64,
     pub answered_ms: Option<u64>,
     pub session: Option<String>,
@@ -104,6 +106,8 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub size: Size,
     pub outcome: Outcome,
     pub minutes: Option<f64>,
@@ -154,6 +158,9 @@ pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool)
             item: id.into(),
             model: model.into(),
             actual_model: d["actual_model"].as_str().map(str::to_owned),
+            effort: d["routing_effort"].as_str().or_else(|| {
+                (d["is_codex"] == true).then(|| d["effort"].as_str()).flatten()
+            }).map(str::to_ascii_lowercase),
             at_ms,
             answered_ms: d["last_activity_at"].as_u64().filter(|_| answered),
             // The cost reader knows chats by the id of their harness.
@@ -165,8 +172,11 @@ pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool)
     out
 }
 
-fn answering_model(ask: &Dispatch) -> &str {
-    ask.actual_model.as_deref().unwrap_or(&ask.model)
+fn answering_route(ask: &Dispatch) -> (&str, Option<&str>) {
+    let model = ask.actual_model.as_deref().unwrap_or(&ask.model);
+    // Without an exact match the requested effort does not describe the answering model.
+    let effort = if model == ask.model { ask.effort.as_deref() } else { None };
+    (model, effort)
 }
 
 /// A cut ask ends its try; so does the end of a run that saved how the item ended there.
@@ -202,7 +212,7 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
         for d in list {
             let Some(size) = size_at(sizes, d.at_ms) else { continue };
             match tries.last_mut() {
-                Some((s, asks)) if *s == size && answering_model(asks[0]) == answering_model(d) && !ends_try(asks.last().unwrap(), d) => asks.push(d),
+                Some((s, asks)) if *s == size && answering_route(asks[0]) == answering_route(d) && !ends_try(asks.last().unwrap(), d) => asks.push(d),
                 _ => tries.push((size, vec![d])),
             }
         }
@@ -229,8 +239,10 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
                 (Said::NotDone | Said::Failed, End::Unknown) => not_done,
             };
             let sessions: BTreeSet<_> = asks.iter().filter_map(|d| d.session.clone()).collect();
+            let (model, effort) = answering_route(asks[0]);
             rows.push(Row {
-                model: answering_model(asks[0]).to_owned(),
+                model: model.to_owned(),
+                effort: effort.map(str::to_owned),
                 size,
                 outcome,
                 minutes: last.answered_ms.map(|end| end.saturating_sub(asks[0].at_ms) as f64 / 60_000.),

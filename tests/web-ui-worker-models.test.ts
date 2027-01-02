@@ -34,8 +34,8 @@ function find(tree: React.ReactNode, label: string): any {
 
 test.each([
   { name: 'A', y: 125, expected: ['B', 'C', 'A'] },
-  { name: 'C', y: 75, expected: [['A', 'C', 'B']] },
-])('drag $name preserves unrelated levels', ({ name, y, expected }) => {
+  { name: 'C', y: 75, expected: ['A', 'C', 'B'] },
+])('drag $name preserves the fallback order from old nested lists', ({ name, y, expected }) => {
   const change = vi.fn();
   const draft = { ...models, sizes: { S: [['A', 'B'], 'C'] } };
   const handle = find(Cards({ models: draft, change, limits: {} }), `Переместить ${name}`);
@@ -46,21 +46,40 @@ test.each([
   expect(change.mock.calls[0][0].sizes.S).toEqual(expected);
 });
 
-test("join and split adjacent models", () => {
+test("the project can turn equality off; the page explains the server's chosen peer", () => {
   const change = vi.fn();
-  const click = (draft: typeof models) => find(Cards({ models: draft, change, limits: {} }), "B наравне с предыдущей").onChange();
-  click(models);
-  expect(change.mock.calls[0][0].sizes.S).toEqual([["A", "B"]]);
-  click(change.mock.calls[0][0]);
-  expect(change.mock.calls[1][0]).toEqual(models);
+  const status = { reason: "ready", room: 4500 } as const;
+  const routing = { "": { S: {
+    percent: 10,
+    levels: [[{ name: "A", rating: { base: 9500, score: 9500, samples: 0 }, status: { reason: "pastMark" } as const },
+      { name: "B", rating: { base: 9000, score: 9000, samples: 0 }, status }]],
+    winner: { name: "B", model: "pool/b", level: 1, status },
+  } } };
+  const page = renderToStaticMarkup(Cards({ models, change, limits: {}, routing }));
+  expect(page).toContain("Уровни силы · допуск 10%");
+  expect(page).toContain("Равные:");
+  expect(page).toContain("Наибольший известный запас в этом уровне");
+  expect(page).toContain("pool/b");
+  const input = find(Editor({ models, change, limits: {} }), "Допуск равенства моделей: app");
+  input.onChange({ target: { validity: { valid: true }, value: "0", valueAsNumber: 0 } });
+  expect(change.mock.calls[0][0].projects.app.equalPercent).toBe(0);
 });
 
-test("only a list with equal models says what decides between them", () => {
-  const rule = "Из равных берётся та, чья подписка сильнее отстаёт по времени";
-  const page = (sizes: object) => renderToStaticMarkup(Cards({ models: { ...models, sizes }, change: vi.fn(), limits: {} }));
-  expect(page({ S: [["A", "B"]], M: ["C"] }).split(rule)).toHaveLength(2);
-  expect(page({ S: ["A", "B"], M: ["C"] })).not.toContain(rule);
-  expect(renderToStaticMarkup(Editor({ models, change: vi.fn(), limits: {} }))).not.toContain("больше запаса");
+test("invalid equality tolerances restore the saved values on blur", () => {
+  const change = vi.fn();
+  const saved = { ...models, equalPercent: 14, projects: { app: { ...models.projects.app, equalPercent: 0 } } };
+  const editor = Editor({ models: saved, change, limits: {} });
+  for (const [label, invalid, expected] of [
+    ["Общий допуск равенства моделей", "101", "14"],
+    ["Допуск равенства моделей: app", "10.5", "0"],
+  ]) {
+    const input = find(editor, label);
+    const target = { value: invalid, valueAsNumber: Number(invalid), validity: { valid: false } };
+    input.onChange({ target });
+    input.onBlur({ target });
+    expect(target.value).toBe(expected);
+  }
+  expect(change).not.toHaveBeenCalled();
 });
 
 test("pointer drag, arrows, global switch and inherited project list", () => {

@@ -103,6 +103,11 @@ impl Pace {
         keys.map(|key| load(key)).max_by(|a, b| a.percent.total_cmp(&b.percent)).unwrap_or_else(|| load(model))
     }
 
+    /// Share already reserved for running items, in thousandths of a point.
+    pub fn reserved<'a>(&self, model: &str, accounts: impl Iterator<Item = &'a String>) -> i64 {
+        (self.load(accounts, model).percent * 1000.).round() as i64
+    }
+
     /// Whether the model may begin one more item by the mark.
     pub fn begins<'a>(&self, model: &str, accounts: impl Iterator<Item = &'a String>) -> bool {
         let share = self.shares.get(model);

@@ -11,6 +11,7 @@ fn ask(run: &str, item: &str, model: &str, at: u64, said: Said) -> Dispatch {
         item: item.into(),
         model: model.into(),
         actual_model: None,
+        effort: None,
         at_ms: at * MIN,
         answered_ms: (said != Said::Waiting).then_some((at + 10) * MIN),
         session: Some(format!("{run}-{item}-{at}")),
@@ -30,6 +31,22 @@ fn sized(item: &str, at: u64, size: Size) -> Sized {
 
 fn outcomes(rows: &[Row]) -> Vec<(String, Size, Outcome)> {
     rows.iter().map(|r| (r.model.clone(), r.size, r.outcome)).collect()
+}
+
+#[test]
+fn effort_changes_split_attempts_and_a_substitute_does_not_inherit_the_effort() {
+    let mut medium = ask("run", "a", "p/m", 1, Said::NotDone);
+    medium.effort = Some("medium".into());
+    let mut high = ask("run", "a", "p/m", 2, Said::NotDone);
+    high.effort = Some("high".into());
+    let mut substitute = ask("run", "a", "p/m", 3, Said::Done);
+    substitute.effort = high.effort.clone();
+    substitute.actual_model = Some("p/other".into());
+    let rows = super::model_results::attempts(&[medium, high, substitute], &[Sized {
+        topic: "p".into(), item: "a".into(), at_ms: 0, size: Size::S,
+    }]);
+    let keys: Vec<_> = rows.iter().map(|row| (row.model.as_str(), row.effort.as_deref())).collect();
+    assert_eq!(keys, [("p/m", Some("medium")), ("p/m", Some("high")), ("p/other", None)]);
 }
 
 #[test]
@@ -241,7 +258,7 @@ fn the_cost_page_report_gives_each_chat_its_price() {
 }
 
 fn row(model: &str, size: Size, outcome: Outcome, minutes: f64, session: &str) -> Row {
-    Row { model: model.into(), size, outcome, minutes: Some(minutes), sessions: vec![session.into()], started_ms: 0, has_all_sessions: true }
+    Row { model: model.into(), effort: None, size, outcome, minutes: Some(minutes), sessions: vec![session.into()], started_ms: 0, has_all_sessions: true }
 }
 
 #[test]
@@ -282,7 +299,7 @@ fn rows_become_a_table_of_models_and_sizes() {
 fn a_red_pr_is_not_solved_and_only_the_first_try_counts_as_solved() {
     let finals = json!([{"id": "a", "outcome": "done", "red": true}, {"id": "b", "outcome": "done"}]);
     assert_eq!((end_of(Some(&finals), true, "a"), end_of(Some(&finals), true, "b")), (End::NotDone, End::Done));
-    let row = |outcome| super::model_results::Row { model: "m".into(), size: Size::S, outcome, minutes: None, sessions: vec![], started_ms: 0, has_all_sessions: false };
+    let row = |outcome| super::model_results::Row { model: "m".into(), effort: None, size: Size::S, outcome, minutes: None, sessions: vec![], started_ms: 0, has_all_sessions: false };
     let rows = [Outcome::First, Outcome::Repaired, Outcome::NotDone, Outcome::GivenOn, Outcome::Cut].map(row);
     assert_eq!(super::model_results::tried(&rows), [(("m".to_owned(), Size::S), (1, 3))].into());
 }
@@ -290,7 +307,7 @@ fn a_red_pr_is_not_solved_and_only_the_first_try_counts_as_solved() {
 #[test]
 fn only_five_priced_finished_medium_items_make_a_usual_cost() {
     let row = |model: &str, size, outcome, session: &str| Row {
-        model: model.into(), size, outcome, minutes: None, sessions: vec![session.into()], started_ms: 10, has_all_sessions: true,
+        model: model.into(), effort: None, size, outcome, minutes: None, sessions: vec![session.into()], started_ms: 10, has_all_sessions: true,
     };
     let mut rows = vec![
         row("opencodex/gpt-6.2-sol", Size::M, Outcome::First, "one"),

@@ -1,6 +1,7 @@
 use super::{Place, Task, WorkerModels};
 use crate::workflows::JournalValue;
 use super::pace::Pace;
+use crate::application::coordination::{channel::Size, worker_models::{allowed, levels, pick}};
 use crate::application::coordination::quota_targets::Targets;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(in crate::application::coordination) struct Slots {
     limits: Value,
+    pub(in crate::application::coordination) scores: levels::Scores,
     left: BTreeMap<String, usize>,
     refused: Vec<Refused>,
-    /// None: the number of items per project decides, not the mark.
+    /// Running reservations also affect quota ranking when the mark is not an admission gate.
     pace: Option<Pace>,
     /// Topic and key of the items whose worker has answered: only the checks of the PR are awaited.
     answered: BTreeSet<(String, String)>,
@@ -18,6 +20,13 @@ pub(in crate::application::coordination) struct Slots {
     now: i64,
     /// Items the members of the mail still take. They cost no account and no number.
     member_room: usize,
+}
+
+#[derive(Default)]
+pub(in crate::application::coordination) struct RouteContext<'a> {
+    pub planner: bool,
+    pub urgent: bool,
+    pub folder: Option<&'a str>,
 }
 
 /// Over this share of its short (5 h) window an account takes no new item, so that the work
@@ -173,19 +182,22 @@ fn keys<'a>(limits: &'a Value, model: Option<&str>) -> impl Iterator<Item = &'a 
 
 impl Slots {
     #[cfg(test)]
-    fn new(models: &WorkerModels, limits: Value, now: i64) -> Self {
+    pub(in crate::application::coordination) fn new(models: &WorkerModels, limits: Value, now: i64) -> Self {
         Self::with_targets(models, limits, now, &Targets::default())
     }
 
-    fn with_targets(models: &WorkerModels, limits: Value, now: i64, targets: &Targets) -> Self {
+    pub(super) fn with_targets(models: &WorkerModels, limits: Value, now: i64, targets: &Targets) -> Self {
         let left = models
             .account_parallel
             .iter()
             .map(|(id, n)| (id.clone(), n.get()))
             .collect();
+        let reservation = limits.as_object().into_iter().flatten().any(|(_, limit)| {
+            limit["remainingPercent"].is_number() && limit["accounts"].is_object()
+        });
         let paced = Pace::with_targets(models, &limits, now, targets);
-        let pace = (models.by_mark || paced.has_targets()).then_some(paced);
-        Self { limits, left, refused: Vec::new(), pace, answered: BTreeSet::new(), now, member_room: 0 }
+        let pace = (models.by_mark || reservation || paced.has_targets()).then_some(paced);
+        Self { limits, scores: levels::Scores::default(), left, refused: Vec::new(), pace, answered: BTreeSet::new(), now, member_room: 0 }
     }
 
     /// Reads which places refused the sign-in lately; `fitting` passes them over.
@@ -278,41 +290,59 @@ impl Slots {
         Ok(slots)
     }
 
-    /// The places an item may begin at: those behind the mark of the time. With none the item
-    /// waits, it never goes on to a place past its mark. An urgent item needs no mark.
-    pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>, urgent: bool) -> Option<Vec<Place>> {
-        let open = self.open(route)?;
-        let Some(pace) = self.pace.as_ref().filter(|_| !urgent) else { return Some(open) };
-        let only = |keep: &dyn Fn(&str) -> bool| -> Vec<Place> {
-            open.iter().filter(|place| !place.members.is_empty() || keep(place.model.as_deref().unwrap_or(&place.instance))).cloned().collect()
-        };
-        let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
-        let behind = only(&|model| pace.begins(model, keys(&self.limits, Some(model))));
-        if modelled(&behind) || !modelled(&open) { return Some(behind); }
-        self.by_member(&behind).then_some(behind)
+    #[cfg(test)]
+    fn fitting(&self, route: Vec<Place>, urgent: bool) -> Option<Vec<Place>> {
+        let eligible = route.clone();
+        let route = route.into_iter()
+            .filter(|place| self.available(place) && (urgent || self.by_pace(place)))
+            .collect();
+        self.select(route, || eligible)
     }
 
-    /// The places whose account has room and refused neither the sign-in nor a request too many
-    /// lately, in their order.
-    /// An account at its parallel limit or with a nearly used short window has no room. Members of
-    /// the mail have no account, but may all be busy, so models alone hold the item back.
-    fn open(&self, route: Vec<Place>) -> Option<Vec<Place>> {
+    fn available(&self, place: &Place) -> bool {
+        let model = place.model.as_deref();
+        let limit = &self.limits[model.unwrap_or_default()];
+        let room = |id: &String| self.left.get(id) != Some(&0)
+            && !nearly_used(&limit["accounts"][id], self.now);
+        limit["accountUnavailable"].is_null()
+            && keys(&self.limits, model).all(room)
+            && !self.refused.iter().any(|refusal| refusal.holds(place, &self.limits))
+    }
+
+    fn by_pace(&self, place: &Place) -> bool {
+        let model = place.model.as_deref().unwrap_or(&place.instance);
+        !place.members.is_empty() || self.pace.as_ref()
+            .is_none_or(|pace| pace.begins(model, keys(&self.limits, Some(model))))
+    }
+
+    pub(in crate::application::coordination) fn plan(
+        &self, models: &WorkerModels, topic: &str, size: Size, names: &[String], context: RouteContext<'_>,
+    ) -> levels::Plan {
+        let status = |place: &Place| {
+            let model = place.model.as_deref().unwrap_or_default();
+            let mut standing = pick::standing(models, model);
+            if let Some(pace) = &self.pace {
+                standing.3 = standing.3.saturating_add(pace.reserved(model, keys(&self.limits, Some(model))));
+            }
+            let available = self.available(place);
+            let paced = !context.urgent && !self.by_pace(place);
+            levels::status(standing, available, paced)
+        };
+        let metered = |place: &Place| place.members.is_empty()
+            && place.model.as_deref().is_some_and(|model| self.limits[model]["remainingPercent"].is_number());
+        let eligible = |place: &Place| (!context.planner || place.members.is_empty())
+            && context.folder.is_none_or(|folder| allowed::refusal(models, &[folder.into()], &place.instance, place.model.as_deref()).is_none());
+        levels::plan(models, &self.scores, topic, size, names, eligible, status, metered)
+    }
+
+    /// Keep a mail-only route, but do not spin on a busy Dot if we also had
+    /// eligible model routes that are waiting for quota or a free slot.
+    pub(in crate::application::coordination) fn select(
+        &self, route: Vec<Place>, eligible: impl FnOnce() -> Vec<Place>,
+    ) -> Option<Vec<Place>> {
         let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
-        let had = modelled(&route);
-        let left: Vec<Place> = route
-            .into_iter()
-            .filter(|place| {
-                let model = place.model.as_deref();
-                let room = |id: &String| {
-                    let account = &self.limits[model.unwrap_or_default()]["accounts"][id];
-                    self.left.get(id) != Some(&0) && !nearly_used(account, self.now)
-                };
-                self.limits[model.unwrap_or_default()]["accountUnavailable"].is_null()
-                    && keys(&self.limits, model).all(room)
-                    && !self.refused.iter().any(|refusal| refusal.holds(place, &self.limits))
-            })
-            .collect();
-        (!left.is_empty() && (modelled(&left) || !had || self.by_member(&left))).then_some(left)
+        (!route.is_empty() && (modelled(&route) || self.by_member(&route) || !modelled(&eligible())))
+            .then_some(route)
     }
 
     /// A start takes a slot of the first model it can reach, also behind members of the mail.

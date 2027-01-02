@@ -1,6 +1,7 @@
 //! Read-only local usage inputs for the worker model settings.
 pub(crate) mod codex;
 pub mod jobs;
+pub(crate) mod hand_out_rating;
 mod routes;
 use super::quota_providers::model_plan;
 use crate::application::read_cache::{self, Memo, sqlite_files};
@@ -15,6 +16,11 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
+
+/// Read the effort of a configured OpenCode model at the adapter boundary.
+pub fn configured_effort(model: &str) -> Option<String> {
+    Routes::read().effort(model)
+}
 
 pub(crate) type Tokens = [f64; 4];
 pub(crate) struct Usage {

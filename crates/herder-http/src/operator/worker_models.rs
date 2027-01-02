@@ -149,10 +149,16 @@ async fn limits(State(store): State<Store>) -> Answer {
     let (models, _) = file::read(&store);
     let snapshot = worker_limits::snapshot(store.root(), &models).await;
     let (root, draft) = (store.root().to_owned(), models.clone());
-    let (strength, coding) = tokio::task::spawn_blocking(move || {
-        (strength::read(&root, &draft), Some(coding_rating::read(&root, &draft)))
-    }).await.unwrap_or_default();
+    let raw = snapshot["limits"].clone();
     let now = unix_now();
+    let (strength, coding, routing) = tokio::task::spawn_blocking(move || {
+        let strength = strength::read(&root, &draft);
+        let coding = Some(coding_rating::read(&root, &draft));
+        let routing = herder::application::coordination::hand_out::previews(&root, draft, raw, now);
+        (strength, coding, routing)
+    })
+    .await
+    .unwrap_or_default();
     let mut limits = json!({});
     for (name, model) in herder::application::coordination::worker_models::variants(&models) {
         if let Some(limit) = snapshot["limits"].get(&model) {
@@ -171,7 +177,7 @@ async fn limits(State(store): State<Store>) -> Answer {
         }
     }
     Ok(Json(
-        json!({"limits":limits,"strength":strength,"codingRating":coding,"checkedAt":snapshot["checkedAt"]}),
+        json!({"limits":limits,"strength":strength,"codingRating":coding,"routing":routing,"checkedAt":snapshot["checkedAt"]}),
     ))
 }
 

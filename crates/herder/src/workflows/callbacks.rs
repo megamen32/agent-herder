@@ -5,6 +5,11 @@ pub trait WorkflowCompletionReader: Send + Sync {
         manifest::DEFAULT
     }
 
+    /// Locally configured effort for a fresh child, when the adapter knows it.
+    fn configured_effort(&self, _model: &str) -> Option<String> {
+        None
+    }
+
     fn model_at_create(&self) -> bool {
         manifest::caps(self.harness()).model_at_create
     }

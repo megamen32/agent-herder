@@ -310,6 +310,20 @@ impl WorkflowApplication {
             return;
         }
         let native_session_id = native_session_id.unwrap_or_else(|| session_ref.clone());
+        let item = archive_policy::item(original);
+        // Ask the local reader about a fresh child only; never infer past efforts
+        // using today's settings when reusing a child or replaying a receipt.
+        let routing_effort = if item.is_none() || local.is_none() || is_codex {
+            None
+        } else if let Some(recorded) = current.get("routing_effort") {
+            recorded.as_str().map(str::to_owned)
+        } else if reuse && prior_session.is_some() {
+            previous["routing_effort"].as_str().map(str::to_owned)
+        } else if created_child {
+            asked_model.and_then(|model| host.reader.configured_effort(model))
+        } else {
+            None
+        };
         let mut active = false;
         if self
             .jobs
@@ -322,7 +336,8 @@ impl WorkflowApplication {
                     let dispatch = &mut result["dispatch"][&call.key];
                     dispatch["session_ref"] = json!(session_ref);
                     dispatch["created_child"] = json!(created_child);
-                    dispatch["hand_out_item"] = json!(archive_policy::item(original));
+                    dispatch["hand_out_item"] = json!(item);
+                    dispatch["routing_effort"] = json!(routing_effort);
                     dispatch["native_session_id"] = json!(native_session_id);
                     dispatch["child_instance"] = json!(instance);
                     dispatch["instance"] = json!(remote_instance);

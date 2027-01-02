@@ -308,17 +308,23 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
         let route = match folder { Some(folder) => hand_out::in_folder(models, route, folder), None => route };
+        let plan = slots.plan(models, topic, size, &names, hand_out::RouteContext {
+            planner: false, urgent: task.urgent, folder,
+        });
+        // The workflow uses `route` for permission after classification of an
+        // existing reservation; `modelChoice` is the live admission preview.
         value["route"] = json!(route);
+        value["modelChoice"] = json!(plan);
         value["folder"] = json!(folder);
         if value["standing"] == "free" {
             let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
-            if task.without_gpt && route.is_empty() && enabled {
+            if task.without_gpt && plan.levels.is_empty() && enabled {
                 value["notStarted"] = json!("GPT refused it (cyber_policy); it waits for a model that is not GPT.");
-            } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
+            } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !plan.levels.is_empty()) {
                 value["notStarted"] = json!(reason);
-            } else if slots.fitting(route, task.urgent).is_none() {
-                value["notStarted"] = json!("The accounts on this route are at the time mark of their week, at their own number of items, or have nearly used their short window. It begins by itself when the mark moves on; urgent: true begins it now.");
+            } else if slots.select(plan.route, || route).is_none() {
+                value["notStarted"] = json!("The accounts on this route have exhausted their quota, reached their time mark or slot limit, nearly used their short window, or recently refused sign-in. Hand-out tries again when a place becomes available; urgent only skips the time mark.");
             }
         }
     }
@@ -553,7 +559,21 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     let _ = super::mailbox::bind_caller(store, &path, &me, &caller, true);
                 }
                 let task = if decided.task.size.is_some() && decided.task.goal.state.open() {
-                    with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task, &Default::default())
+                    let models = worker_models::file::read(store).0;
+                    let (models, limits, targets) = super::worker_limits::cached_for_route(store, models, ctx.now_ms / 1000);
+                    let mut task = task;
+                    let mut slots = match hand_out::Slots::read(&models, limits.clone(), &targets, store, jobs, ctx.now_ms) {
+                        Ok(slots) => slots,
+                        Err(_) => {
+                            task["modelChoiceWarning"] = json!("Current account occupancy could not be read.");
+                            hand_out::Slots::read(&models, limits, &targets, store, None, ctx.now_ms).map_err(io)?
+                        }
+                    };
+                    if slots.read_refused(jobs, ctx.now_ms).is_err() {
+                        task["modelChoiceWarning"] = json!("Current sign-in refusals could not be read.");
+                    }
+                    slots.scores = hand_out::load_scores(store, &models, None);
+                    with_models(&Default::default(), task, &models, &topic, &decided.task, &slots)
                 } else { task };
                 let hint = follow_hint(&decided.task).filter(|_| follows)
                     .or(plan)
@@ -661,12 +681,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let (models, _) = worker_models::file::read(store);
             let (models, limits, targets) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {
                 super::worker_limits::for_start(store, models, ctx.now_ms / 1000)
-            } else { (models, Value::Null, Default::default()) };
+            } else { super::worker_limits::cached_for_route(store, models, ctx.now_ms / 1000) };
             let mut models = models;
             if let Some(jobs) = jobs.filter(|_| args.start.is_some() && models.ladder.is_some()) {
                 models.tried = super::model_results_read::tried(store, jobs);
             }
             let mut slots = hand_out::Slots::read(&models, limits, &targets, store, jobs, ctx.now_ms).map_err(io)?;
+            slots.scores = hand_out::load_scores(store, &models, jobs.filter(|_| args.start.is_some()));
             if let Some(requested) = args.start {
                 let members: std::collections::BTreeSet<String> = models.places.values().flat_map(|place| place.members.clone()).collect();
                 if !members.is_empty() {
@@ -699,6 +720,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }
                 return Ok(json!({"start": start, "held": held, "letters": letters}));
             }
+            let refusals_unread = slots.read_refused(jobs, ctx.now_ms).is_err();
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();
             let mut tasks = Vec::new();
@@ -726,7 +748,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
+                    let mut value = with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots);
+                    if refusals_unread && value.get("modelChoice").is_some() {
+                        value["modelChoiceWarning"] = json!("Current sign-in refusals could not be read.");
+                    }
+                    value
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| {

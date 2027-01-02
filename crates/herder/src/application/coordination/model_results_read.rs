@@ -5,7 +5,8 @@
 
 use super::channel::Size;
 use super::channel_store::ChannelStore;
-use super::model_results::{Dispatch, Said, Sized, attempts, dispatches, finished_medium_costs, table_with_costs};
+use super::model_results::{Dispatch, Outcome, Row, Said, Sized, attempts, dispatches, finished_medium_costs, table_with_costs};
+use super::worker_models::levels::{BenchRow, Quality};
 #[path = "model_result_costs.rs"]
 mod costs;
 use crate::application::automation_jobs::{JobRecord, JobRegistry};
@@ -148,6 +149,59 @@ fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized
     }
     let sizes: Vec<Sized> = items.iter().flat_map(|(topic, ids)| sizes_of(store, topic, ids)).collect();
     (asks, sizes, issues)
+}
+
+fn bench_rows(rows: Vec<Row>) -> Vec<BenchRow> {
+    let mut by_effort = BTreeMap::<_, Quality>::new();
+    for row in rows.into_iter().filter(|row| row.outcome != Outcome::Cut) {
+        let quality = by_effort.entry((row.model, row.size, row.effort)).or_default();
+        quality.samples = quality.samples.saturating_add(1);
+        if matches!(row.outcome, Outcome::First | Outcome::Repaired) {
+            quality.finished = quality.finished.saturating_add(1);
+        }
+    }
+    by_effort.into_iter().map(|((model, size, effort), quality)| BenchRow { model, size, effort, quality }).collect()
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    #[test]
+    fn attempts_are_counted_by_effort_and_cut_attempts_are_ignored() {
+        let row = |effort: Option<&str>, outcome| Row {
+            model: "p/m".into(), effort: effort.map(str::to_owned), size: Size::M,
+            outcome, minutes: None, sessions: vec![], started_ms: 0, has_all_sessions: false,
+        };
+        let rows = bench_rows(vec![
+            row(None, Outcome::First), row(Some("high"), Outcome::Repaired),
+            row(Some("high"), Outcome::GivenOn), row(Some("high"), Outcome::Cut),
+        ]);
+        let counts: Vec<_> = rows.iter().map(|row| (row.effort.as_deref(), row.quality.samples, row.quality.finished)).collect();
+        assert_eq!(counts, [(None, 1, 1), (Some("high"), 2, 1)]);
+    }
+}
+
+const QUALITY_FILE: &str = "model-results-quality.json";
+
+pub(super) fn cached_quality(root: &Path) -> Vec<BenchRow> {
+    serde_json::from_value(crate::adapters::worker_usage::load(&root.join(QUALITY_FILE))).unwrap_or_default()
+}
+
+/// Refresh at most hourly on the start path, without fetching prices or plans.
+/// The results page and the start path share the same bounded history reader.
+pub(super) fn quality(store: &ChannelStore, jobs: Option<&JobRegistry>) -> Vec<BenchRow> {
+    use crate::adapters::worker_usage::{fresh, save};
+    let root = store.root();
+    let file = root.join(QUALITY_FILE);
+    let Some(jobs) = jobs.filter(|_| !fresh(&file, 3600)) else { return cached_quality(root); };
+    let lock = fs::OpenOptions::new().create(true).append(true).open(root.join("model-results-quality.lock"));
+    let Ok(lock) = lock else { return cached_quality(root); };
+    if lock.try_lock().is_err() || fresh(&file, 3600) { return cached_quality(root); }
+    let (asks, sizes, _) = inputs(store, jobs);
+    let summary = bench_rows(attempts(&asks, &sizes));
+    save(&file, &json!(summary));
+    summary
 }
 
 /// The table of results per model, with what could not be read.

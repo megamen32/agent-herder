@@ -610,11 +610,22 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
             });
         }
     }
+    let models = with_limits(models, if inputs::fresh(&file, 900) { &limits } else { &Value::Null }, now);
+    (models, limits, targets)
+}
+
+pub(super) fn cached_for_route(store: &ChannelStore, models: WorkerModels, now: i64) -> (WorkerModels, Value, super::quota_targets::Targets) {
+    let file = store.root().join(CACHE);
+    let limits = inputs::load(&file)["limits"].take();
+    let models = with_limits(models, if inputs::fresh(&file, 900) { &limits } else { &Value::Null }, now);
+    let targets = super::quota_targets::Targets::read(store.root()).unwrap_or_default();
+    (models, limits, targets)
+}
+
+pub(super) fn with_limits(models: WorkerModels, limits: &Value, now: i64) -> WorkerModels {
     // Account identities outlive the quota measurements used to rank peers.
     let plans = models.account_plans.clone();
-    let plan = |alias: &str, model: &str| inputs::defaults(model_plan(model))[plans.get(alias)?].as_f64();
-    let models = ranked(models, if inputs::fresh(&file, 900) { &limits } else { &Value::Null }, now, plan);
-    (models, limits, targets)
+    ranked(models, limits, now, |alias, model| inputs::defaults(model_plan(model))[plans.get(alias)?].as_f64())
 }
 
 /// Every start to a place asks whether its account has nearly used its short window;
