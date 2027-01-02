@@ -577,7 +577,6 @@ fn registered_search_finds_position_2049_but_not_foreign_or_unproved_matches() {
         registered_corpus_with_limit(identity, policy, instance, REGISTRY_LIMIT, None)
     });
     let (result, after) = run(search_registry::search_corpus);
-    println!("full fixture search: before={before:?}; after={after:?}");
     assert_eq!(previous["registry_truncated"], true, "{previous}");
     assert_eq!(previous["coverage"], "partial", "{previous}");
     assert_eq!(previous["total_hits"], 0, "{previous}");
@@ -588,4 +587,12 @@ fn registered_search_finds_position_2049_but_not_foreign_or_unproved_matches() {
     assert!(result["hits"][0]["excerpt"].as_str().unwrap().contains("zirconneedle"));
     assert!(!result.to_string().contains("foreign"));
     assert!(!result.to_string().contains("unproved"));
+
+    // Default hosted CI captures the print macros even for a passing test.
+    use std::io::Write as _;
+    writeln!(
+        std::io::stderr().lock(),
+        "full fixture search: before={before:?}; after={after:?}"
+    )
+    .expect("record the registry-search fixture timings");
 }
