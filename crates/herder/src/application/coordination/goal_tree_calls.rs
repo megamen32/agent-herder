@@ -254,7 +254,7 @@ fn goal_list_questions_keep_each_unanswered_member_and_report_truncation() {
 }
 
 #[test]
-fn goal_list_watch_default_keeps_late_take_and_hands_back_at_thirty_minutes() {
+fn goal_list_watch_default_keeps_late_take_and_marks_miss_at_thirty_minutes() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path());
     let task_path = store.topic_path("watch-plan").unwrap();
@@ -280,7 +280,7 @@ fn goal_list_watch_default_keeps_late_take_and_hands_back_at_thirty_minutes() {
     };
     assert_eq!(watch(20)["step"], "wait");
     assert_eq!(watch(29)["step"], "wait");
-    assert_eq!(watch(30)["step"], "back");
+    assert_eq!(watch(30)["step"], "miss");
     assert_eq!(watch(30)["note"], "pro100-dot did not take it within 30 minutes.");
     let accepted = concat!(
         r#"{"from":"pro100-dot","replyTo":1,"text":"On it","at":"1970-01-01T00:20:00Z"}"#, "\n",
