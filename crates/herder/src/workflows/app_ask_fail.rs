@@ -208,7 +208,7 @@ impl WorkflowApplication {
             "error": error,
             "unsent": unsent,
             "busy": unsent && busy.is_some(),
-            "quota": allow_retry && busy.is_none() && class == "quota",
+            "quota": allow_retry && busy.is_none() && class == AskError::Quota,
         });
         if let Some(resets_at) = resets_at {
             failure["resetsAt"] = json!(resets_at);
