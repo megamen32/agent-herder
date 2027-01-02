@@ -343,3 +343,84 @@ fn goal_list_brief_keeps_the_same_wait_reason_in_each_topic() {
         assert_eq!(&entry["tree"][0]["why"], expected);
     }
 }
+
+#[test]
+fn goal_list_reserves_project_places_after_a_known_account_reset() {
+    const MIN: i64 = 60_000;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let path = store.topic_path("reset").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, concat!(
+        r#"{"type":"task","id":"a","from":"lead","text":"А","size":"S","gain":"owner"}"#, "\n",
+        r#"{"type":"task","id":"b","from":"lead","text":"Б","size":"S"}"#, "\n",
+        r#"{"type":"task","id":"c","from":"lead","text":"В","size":"M"}"#, "\n",
+    )).unwrap();
+    let save = |name, value: serde_json::Value| {
+        std::fs::write(dir.path().join(name), value.to_string()).unwrap();
+    };
+    save("worker-models.json", json!({
+        "byMark":false, "projects":{"reset":{"folder":dir.path(),"parallel":1}},
+        "sizes":{"S":["held"],"M":["ready"]},
+        "places":{"held":{"instance":"local","model":"held"},"ready":{"instance":"local","model":"ready"}}
+    }));
+    let now = 3 * MIN;
+    save("worker-limits.json", json!({"limits":{
+        "held":{"accounts":{"held-account":{"session":{"seenAt":now/1000,"used":95,"resetAt":(now+10*MIN)/1000}}}},
+        "ready":{"accounts":{"ready-account":{}}}
+    }}));
+    save("model-results-durations.json", json!({"S":60*MIN,"M":5*MIN}));
+    let mut context = ctx("after-reset");
+    context.now_ms = now;
+    let response = call(&store, "goal_list", json!({"topic":"reset","brief":false}), &context).unwrap();
+    let rows = response["tasks"].as_array().unwrap();
+    let why = |id: &str| &rows.iter().find(|row| row["id"] == id).unwrap()["why"];
+    assert_eq!(why("c")["aboutWhen"]["kind"], "next_minute");
+    assert_eq!(why("a")["kind"], "short_window");
+    assert_eq!(why("a")["aboutWhen"]["ms"], now + 11 * MIN);
+    assert_eq!(why("b")["kind"], "short_window");
+    assert_eq!(why("b")["aboutWhen"]["ms"], now + 71 * MIN);
+}
+
+#[test]
+fn goal_list_uses_saved_ladder_results_to_explain_an_available_route() {
+    use crate::application::{automation_jobs::JobRegistry, coordination::goals};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let path = store.topic_path("ladder").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, concat!(
+        r#"{"type":"task","id":"old","from":"lead","text":"Готово","state":"done","size":"M","at":"1970-01-01T00:00:01Z"}"#, "\n",
+        r#"{"type":"task","id":"next","from":"lead","text":"Новое дело","size":"M"}"#, "\n",
+    )).unwrap();
+    let save = |name, value: serde_json::Value| {
+        std::fs::write(dir.path().join(name), value.to_string()).unwrap();
+    };
+    save("worker-models.json", json!({
+        "byMark":false, "projects":{"ladder":{"folder":dir.path()}}, "sizes":{"M":["low"]},
+        "places":{
+            "low":{"instance":"local","model":"p/task-low"},
+            "medium":{"instance":"local","model":"p/task-medium"},
+            "max":{"instance":"local","model":"p/task-max"}
+        },
+        "ladder":{"measure":true,"models":[["low","medium","max"]]}
+    }));
+    let stopped = json!({"accounts":{"one":{"session":{"seenAt":1,"used":95,"resetAt":600}}}});
+    save("worker-limits.json", json!({"limits":{"p/task-low":stopped,"p/task-max":stopped}}));
+    let jobs = JobRegistry::open(dir.path().join("jobs.json")).unwrap();
+    let context = ctx("ladder-result");
+    let list_why = || {
+        let response = goals::call(
+            &store, "goal_list", json!({"topic":"ladder","id":"next","brief":false}), &context, Some(&jobs),
+        ).unwrap();
+        response["item"]["why"].clone()
+    };
+    assert_eq!(list_why()["kind"], "short_window");
+    save("model-results.json", json!({"reading":3,"runs":{"done-run":[{
+        "run":"done-run","topic":"ladder","item":"old","model":"p/task-medium","at_ms":2000,
+        "answered_ms":3000,"session":"fixture","said":"done","end":"done"
+    }]}}));
+    let why = list_why();
+    assert_eq!(why["kind"], "queue");
+    assert_eq!(why["aboutWhen"]["kind"], "next_minute");
+}
