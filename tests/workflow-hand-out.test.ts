@@ -6,6 +6,40 @@ beforeEach(() => vi.stubGlobal("log", async () => {}));
 
 const pr = "https://github.com/team/project/pull/8";
 const done = { outcome: "done", result: "pushed", pr };
+test.each([false, true])("a blocked review uses GitHub facts and saves a decision or a retry (%s)", async (offline) => {
+  const calls: any[] = [];
+  const item = { topic: "without-coordinator", id: "blocked", me: "herder-review-job" };
+  const replaced = "https://github.com/team/project/pull/9";
+  const schema = { type: "object" };
+  vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
+  vi.stubGlobal("herder", async (tool: string, args: any) => {
+    calls.push([tool, args]);
+    if (tool === "goal_list") return { start: [], reviews: [
+      { ...item, revision: "initial", route: [{ instance: "strong", model: "L" }], folder: null, repository: null },
+    ] };
+    if (!args.blockedReview?.answer) return { review: { revision: "held", prompt: "decide this one", pulls: [pr, replaced], schema } };
+    return { reviewed: true };
+  });
+  const git = vi.fn(async ({ url }) => {
+    if (url === replaced) throw new Error("offline");
+    return { url, state: "MERGED" };
+  });
+  vi.stubGlobal("git", git);
+  const close = { action: "close", note: `GitHub reports ${pr} merged` };
+  const judge = vi.fn(async () => { if (offline) throw new Error("model offline"); return close; });
+  vi.stubGlobal("ask", judge);
+  await main();
+  expect(git.mock.calls).toEqual([[{ op: "pull", url: pr }], [{ op: "pull", url: replaced }]]);
+  expect(judge).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining(JSON.stringify([{ url: pr, state: "MERGED" }, { url: replaced, state: "unknown" }])),
+    expect.objectContaining({ questions: false, schema }),
+  );
+  expect(calls.map(([tool]) => tool)).toEqual(["goal_list", "goal_set", "goal_set"]);
+  expect(calls[2][1]).toEqual({
+    ...item, blockedReview: { revision: "held", answer: offline ? expect.objectContaining({ action: "retry" }) : close },
+  });
+});
+
 const minutes = 60000;
 const wait = { deadlineMs: 100 * minutes, delayMs: 5 * minutes, errors: 0 };
 test.each([

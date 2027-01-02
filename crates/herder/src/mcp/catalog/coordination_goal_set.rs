@@ -95,4 +95,6 @@ pub(super) struct GoalSet {
     answer: Option<GoalAnswer>,
     /// With `answer`: the item revision answered.
     answer_revision: Option<String>,
+    /// Hand-out review receipt: {revision, answer?}. Without an answer, compare and claim the blocked item.
+    blocked_review: Option<serde_json::Value>,
 }

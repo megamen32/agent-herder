@@ -95,6 +95,7 @@ pub(super) struct SetArgs {
     follow: Option<bool>,
     answer: Option<hand_out::Answer>,
     answer_revision: Option<String>,
+    blocked_review: Option<hand_out::blocked::Request>,
 }
 
 #[cfg(unix)]
@@ -240,7 +241,7 @@ pub(super) fn item_decision(
         kind_by,
         kind_reason,
         follow: args.follow,
-        trial: None, tries: None,
+        trial: None, tries: None, blocked_review: None, split: vec![],
         without_gpt: None,
         goal: GoalLine {
             from: me.to_owned(),
@@ -504,6 +505,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?
                 .ok_or("topic_or_cwd_required")?;
             let path = store.topic_path(&topic).ok_or("invalid_topic")?;
+            if let Some(review) = args.blocked_review {
+                let id = args.id.as_deref().ok_or("invalid_task_id")?;
+                return Ok(hand_out::blocked::call(store, &path, &topic, id, &args.me, review, ctx)?);
+            }
             let shared = args.shared();
             let own_session = args.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(canonical);
             let line = GoalLine {
@@ -678,6 +683,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     .iter().filter_map(hand_out::refusal_letter).collect();
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
+                let mut reviews = Vec::new();
                 let mut held = Vec::new();
                 for topic in &hand_out::fair(topics, ctx.now_ms) {
                     let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
@@ -694,10 +700,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
                     let fitting = lessons::fitting(topic, lessons::read(topic), &common);
+                    let run = args.run_id.as_deref().unwrap_or(&ctx.new_id);
+                    reviews.extend(hand_out::blocked::startable(resolve, &channel, topic, &models, ctx.now_ms, run, &mut slots).into_iter().map(hand_out::blocked::Start::with_repository));
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), &fitting, &mut slots));
+                        ctx.now_ms, run, &fitting, &mut slots));
                 }
-                return Ok(json!({"start": start, "held": held, "letters": letters}));
+                return Ok(json!({"start": start, "held": held, "letters": letters, "reviews": reviews}));
             }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();

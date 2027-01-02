@@ -39,10 +39,16 @@ pub(super) fn normalize(status: &mut Value, messages: &mut Value, turn: Option<&
         row["role"] == "user", finished_row(row),
     )));
     items.truncate(1 + len);
-    if status["status"] == "idle" && items.iter().rev().find(|r| r["role"] == "assistant")
-        .is_some_and(|row| row["phase"] == "stop" && !row["completed"].is_null())
+    if let Some(row) = items.iter().rev().find(|r| r["role"] == "assistant")
+        && !row["completed"].is_null()
     {
-        status["event"] = Value::String("completed".into());
+        if row["terminal_failure"]["cause"] == "quota_exhausted" {
+            // The session summary may say only "failed". Preserve the bounded
+            // provider evidence from the assistant row for this exact prompt.
+            status["failure"] = row["terminal_failure"].clone();
+        } else if status["status"] == "idle" && row["phase"] == "stop" {
+            status["event"] = Value::String("completed".into());
+        }
     }
     true
 }
@@ -51,6 +57,19 @@ pub(super) fn normalize(status: &mut Value, messages: &mut Value, turn: Option<&
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn generic_failed_status_does_not_hide_the_bound_glm_max_quota_failure() {
+        let status = json!({"status":"failed","failure":"failed"});
+        let page = json!({"page":{"messages":[
+            {"id":"current","role":"user","created":100},
+            {"id":"final","role":"assistant","created":120,"completed":123,
+             "terminal_failure":{"cause":"quota_exhausted","httpStatus":429}}
+        ]}});
+        let error = super::super::remote_answer(&status, &page, None, Some("current")).unwrap_err();
+        assert_eq!(workflows_core::provider_error::classify(&error), workflows_core::provider_error::AskError::Quota);
+        assert_eq!(super::super::remote_answer(&status, &page, None, Some("different")).unwrap_err(), "failed");
+    }
 
     #[test]
     fn mail_during_ask_keeps_the_json_answer() {

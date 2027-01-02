@@ -89,6 +89,11 @@ pub struct TaskLine {
     /// Written by the hand-out only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<Trial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_review: Option<super::blocked::Review>,
+    /// Children of an atomic blocked-review split, written with the parent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split: Vec<TaskLine>,
     /// Runs of the hand-out that ended without a result; written by the hand-out only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tries: Option<u32>,
@@ -169,6 +174,9 @@ pub struct Task {
     /// First change into the current blocked state, not subsequent notes.
     #[serde(skip)]
     pub blocked_since: Option<String>,
+    /// Internal lease and retry state, reconstructed from task records.
+    #[serde(skip)]
+    pub blocked_review: Option<super::blocked::Review>,
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
@@ -244,6 +252,16 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
     }
     if line.until.as_deref().is_some_and(|until| until.len() > MAX_UNTIL_BYTES || until.chars().any(char::is_control)) {
         return Err("invalid_until");
+    }
+    if !line.split.is_empty() {
+        let ids: std::collections::BTreeSet<_> = line.split.iter().map(|child| task_key(&child.id)).collect();
+        if !(2..=6).contains(&line.split.len()) || ids.len() != line.split.len()
+            || ids.contains(&task_key(&line.id)) || line.goal.state != Some(GoalState::Open)
+            || line.split.iter().any(|child| child.parent.as_deref() != Some(line.id.as_str())
+                || !child.split.is_empty() || check_task_line(child).is_err())
+        {
+            return Err("blocked_review_invalid_children");
+        }
     }
     line.question.as_ref().map_or(Ok(()), owner_ask::check_ask)?;
     given(&line.area).map_or(Ok(()), |area| check_areas(&[area.into()]))
@@ -375,6 +393,9 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
                 Some(task) => task.blocked_since.clone(),
                 None => goal.at.clone(),
             }
+        }).flatten(),
+        blocked_review: (goal.state == GoalState::Blocked).then(|| {
+            line.blocked_review.or_else(|| current.and_then(|task| task.blocked_review.clone()))
         }).flatten(),
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
