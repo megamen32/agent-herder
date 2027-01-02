@@ -13,7 +13,7 @@ export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   jobs: { label: "Расписание", lead: "Что запустится само и что уже выполнено в фоне." },
   resources: { label: "Ресурсы", lead: "Что занято, кто ждёт и сколько памяти и ядер нужно сборкам." },
   search: { label: "Поиск", lead: "Находите нужные слова в разговорах с агентами." },
-  disks: { label: "Диски", lead: "Что занимает место на дисках." },
+  disks: { label: "Диски", lead: "Открыть в GrepMesh." },
   machines: { label: "Машины", lead: "Где работают агенты и есть ли с ними связь." },
   statistics: { label: "Статистика", lead: "Сколько работали агенты, на каких моделях и как долго." },
   quota: { label: "Лимиты", lead: "Сколько осталось у подписок и на что ушло." },
@@ -131,7 +131,7 @@ export const legacyPagePath = (search: string): string | undefined => {
 
 /** Что открыто на адресе страницы. Всегда открыт ровно один экран. */
 export const screensOf = (page: HerderPage) => ({
-  work: (["workflows", "unfinished", "logs", "questions", "resources", "disks"] as const).find(item => item === page),
+  work: (["workflows", "unfinished", "logs", "questions", "resources"] as const).find(item => item === page),
   settingsTab: SETTINGS_TABS.find(item => item === page),
   automation: AUTOMATION_PAGES.find(item => item === page),
   search: page === "search", fleet: page === "machines", jobs: page === "jobs", statistics: page === "statistics", quota: page === "quota",
@@ -186,7 +186,16 @@ const paths: Record<NavigationId, string> = {
 const labelOf = (id: NavigationId): string => id === "new" ? "Новый чат" : id === "menu" ? "Ещё" : SECTIONS[id].label;
 
 export function CodexNavigation(props: NavigationProps) {
-  const run = (id: NavigationId) => id === "new" ? props.onNew() : id === "menu" ? props.onMenu() : props.onSection(id);
+  const run = (id: NavigationId) => {
+    if (id === "disks") {
+      // The command palette uses the same server redirect as the anchor.
+      window.location.assign(sectionHref(id));
+      return;
+    }
+    if (id === "new") props.onNew();
+    else if (id === "menu") props.onMenu();
+    else props.onSection(id);
+  };
   const items = NAVIGATION_GROUPS.flat().map(id => ({ id, label: labelOf(id), action: () => run(id) }));
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [query, setQuery] = React.useState("");
@@ -220,7 +229,7 @@ export function CodexNavigation(props: NavigationProps) {
     // Настоящая ссылка: обычный клик переключает экран без перезагрузки,
     // а средний клик / «открыть в новой вкладке» открывает раздел по адресу.
     const link = <a key={id} href={sectionHref(id, window.location.pathname)} style={order} aria-current={selected ? "page" : undefined} aria-controls={id === "chat" ? "herder-chat-list" : undefined} className={className}
-      onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); run(id); }}>{content}</a>;
+      onClick={(event) => { if (id === "disks" || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); run(id); }}>{content}</a>;
     return id === "quota" ? <LimitPeek key={id} side="right">{link}</LimitPeek> : link;
   };
   return <><nav className="codex-navigation" aria-label="Основная навигация">

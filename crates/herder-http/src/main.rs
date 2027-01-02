@@ -66,6 +66,20 @@ fn sso_owner_subject(principal: &str, configured: Option<String>) -> String {
     configured.unwrap_or_else(|| principal.to_owned())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn disks_redirect() -> axum::response::Redirect {
+    // GrepMesh performs the owner check on the page and its APIs.
+    axum::response::Redirect::temporary("https://grep.bezrabotnyi.com/ui/disks")
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn old_disks_address_points_to_grepmesh() {
+    let response = disks_redirect().into_response();
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.headers()[header::LOCATION], "https://grep.bezrabotnyi.com/ui/disks");
+}
+
 #[cfg(test)]
 mod sso_owner_tests {
     #[test]
@@ -524,6 +538,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     }
     let mut routes = Router::new()
         .merge(cache_identity)
+        .route("/disks", axum::routing::get(|| async { disks_redirect() }))
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
         .nest_service("/mcp", service)
@@ -555,7 +570,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         // The UI is a small client-side app. Only its known page paths get the
         // shell; API, MCP and unknown paths keep their existing routes/404s.
         for path in [
-            "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines", "/disks",
+            "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines",
             "/statistics", "/limits", "/logs", "/projects", "/skills", "/settings", "/harnesses",
             "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
         ] {

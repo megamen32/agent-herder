@@ -885,7 +885,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);
-  React.useEffect(() => { const path = window.location.pathname === "/hooks" ? pagePath("skills") : window.location.pathname === "/" ? legacyPagePath(window.location.search) : undefined; if (!path) return; const url = new URL(window.location.href); url.pathname = path; url.searchParams.delete("page"); history.replaceState(null, "", url); }, []);
+  React.useEffect(() => { const path = window.location.pathname === "/hooks" ? pagePath("skills") : window.location.pathname === "/" ? legacyPagePath(window.location.search) : undefined; if (!path) return; if (path === pagePath("disks")) { window.location.replace(path); return; } const url = new URL(window.location.href); url.pathname = path; url.searchParams.delete("page"); history.replaceState(null, "", url); }, []);
   React.useEffect(() => {
     const followPage = () => {
       const next = readPage(); pageRef.current = next; goToRef.current(next);
@@ -1374,7 +1374,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
   // Один список настроек на весь экран: и меню чата, и шестерёнка в шапке
   // открывают один и тот же набор настроек.
   const menuLink = (page: HerderPage, label: string, note?: string) => <a className="quiet-button" key={page} href={pageLink(page)}
-    onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); goTo(page); }}>{label}{note && <small>{note}</small>}</a>;
+    onClick={(event) => { if (page === "disks" || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); goTo(page); }}>{label}{note && <small>{note}</small>}</a>;
   const chatMenuContent = (
     <>
       <div className="menu-sections"><span className="chat-menu-section">Разделы</span>{phoneMenuSections().map(id => menuLink(id, SECTIONS[id].label))}</div>
