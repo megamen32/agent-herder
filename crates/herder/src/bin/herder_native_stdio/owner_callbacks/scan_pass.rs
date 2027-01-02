@@ -284,7 +284,7 @@ struct LegacyAdmission {
     child: herder::domain::address::SessionRef,
     native_id: String,
     observed_at: u64,
-    open: bool,
+    running: bool,
     sent: Option<u64>,
     retry_at: u64,
 }
@@ -299,10 +299,34 @@ struct WorkResult {
     open: bool,
 }
 
-fn admission_needs_retry(admission: &Result<Result<completion::Admission,completion::OutboxError>,&'static str>) -> bool {
+type AdmissionResult = Result<Result<completion::Admission, completion::OutboxError>, &'static str>;
+
+fn admission_needs_retry(admission: &AdmissionResult) -> bool {
     // Only a local store failure is retried at the discovery edge. A
     // duplicate/conflict/invalid admission is not another send attempt.
     matches!(admission,Err(_) | Ok(Err(completion::OutboxError::StoreUnavailable|completion::OutboxError::InvalidRecord)))
+}
+
+enum AdmissionTransition {
+    Retry(LegacyAdmission),
+    Settle(read_backoff::Read),
+}
+
+/// Interpret the results of one retry. A gate veto means the turn is no
+/// longer eligible; only unresolved writes retain their exact outcome.
+fn after_admission_retry(
+    mut retry: LegacyAdmission,
+    attempts: Vec<(ObservedTurn, Option<AdmissionResult>)>,
+) -> AdmissionTransition {
+    let pending: Vec<_> = attempts.into_iter().filter_map(|(turn, attempt)| {
+        attempt.as_ref().is_some_and(admission_needs_retry).then_some(turn)
+    }).collect();
+    if pending.is_empty() {
+        AdmissionTransition::Settle(read_backoff::legacy_chat_read(retry.running, true))
+    } else {
+        retry.turns = Arc::new(pending);
+        AdmissionTransition::Retry(retry)
+    }
 }
 
 /// Admit an observed turn; only the durable outbox may deliver it.
@@ -313,7 +337,7 @@ fn admit_turn(
     child: &herder::domain::address::SessionRef,
     native_id: &str,
     turn: &ObservedTurn,
-) -> Result<Result<completion::Admission, completion::OutboxError>, &'static str> {
+) -> AdmissionResult {
     let TrackedChild { target, parent, completion, .. } = registration;
     let prefix = completion::callback_message_prefix();
     let body = if gate.cloud {
@@ -383,7 +407,7 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
     let TrackedChild { reference,parent,target,completion } = &registration;
     // Only selected pending work reaches this gate, never the whole inventory.
     let gate = readiness::gate(child_owner,reference,parent);
-    if let Some(retry) = &mut result.legacy_admission {
+    if let Some(retry) = &result.legacy_admission {
         let Ok((child, address, _)) = authorize_reference(&child_owner.identity, policy, &child_owner.instance, reference)
             else { return result; };
         if child != retry.child || address.native_session_id != retry.native_id {
@@ -391,13 +415,18 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
             result.legacy_admission = None;
             return result;
         }
-        let turns = Arc::make_mut(&mut retry.turns);
-        turns.retain(|turn| gate.admits(turn, None, &explicit, reference)
-            && admission_needs_retry(&admit_turn(&authority, &gate, &registration, &child, &address.native_session_id, turn)));
-        if turns.is_empty() {
-            let read = read_backoff::legacy_chat_read(retry.open, true);
-            read_backoff::settle_legacy(&key, read, retry.observed_at, retry.sent);
-            result.legacy_admission = None;
+        let attempts = retry.turns.iter().map(|turn| {
+            let admission = gate.admits(turn, None, &explicit, reference).then(|| {
+                admit_turn(&authority, &gate, &registration, &child, &address.native_session_id, turn)
+            });
+            (turn.clone(), admission)
+        }).collect();
+        match after_admission_retry(retry.clone(), attempts) {
+            AdmissionTransition::Retry(pending) => result.legacy_admission = Some(pending),
+            AdmissionTransition::Settle(read) => {
+                read_backoff::settle_legacy(&key, read, retry.observed_at, retry.sent);
+                result.legacy_admission = None;
+            }
         }
         return result;
     }
@@ -448,6 +477,7 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
             (observation,read_started)
         },
     ) else { return result; };
+    let running = observation.running;
     let terminal_seen = !observation.turns.is_empty();
     let mut pending = Vec::new();
     let wanted = observation.turns.into_iter().filter(|turn| {
@@ -474,13 +504,13 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
     }
     if legacy {
         if pending.is_empty() {
-            let read = read_backoff::legacy_chat_read(result.open, terminal_seen);
+            let read = read_backoff::legacy_chat_read(running, terminal_seen);
             read_backoff::settle_legacy(&key, read, read_started, sent);
         } else {
             result.legacy_admission = Some(LegacyAdmission {
                 turns: Arc::new(pending), instance: child_owner.instance.clone(),
                 child, native_id: address.native_session_id, observed_at: read_started,
-                open: result.open, sent,
+                running, sent,
                 retry_at: now().saturating_add(read_backoff::gap_ms(1)),
             });
         }

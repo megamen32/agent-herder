@@ -136,18 +136,21 @@ pub(super) fn legacy_chat_due(entry: Option<(u32, u64)>, now: u64, sent: Option<
     let recent_send = sent.is_none_or(|at| {
         now.saturating_sub(at) <= super::super::owner_callback_turns::RECENT_TURNS_MS
     });
-    recent_send && entry.is_none_or(|(attempts, at)| {
+    // Age limits starting a discovery watch, not finishing one already
+    // observed. A running turn may have an old send, and a transient miss
+    // while reading it still gets the bounded quiet retry budget.
+    entry.map_or(recent_send, |(attempts, at)| {
         attempts < SETTLED_FAILURES && due(Some((attempts, at)), now)
     })
 }
 
-/// A quiet poll can look open without yielding a turn. Only a terminal
-/// observation can settle discovery, after its callback work is resolved.
-pub(super) fn legacy_chat_read(open: bool, terminal_resolved: bool) -> Read {
-    match (open, terminal_resolved) {
-        (_, false) => Read::Failed,
+/// Only positive evidence of running work keeps discovery active. An empty
+/// poll can look open but spends the quiet budget; a resolved terminal settles.
+pub(super) fn legacy_chat_read(running: bool, terminal_resolved: bool) -> Read {
+    match (running, terminal_resolved) {
+        (true, _) => Read::Active,
         (false, true) => Read::Settled,
-        (true, true) => Read::Active,
+        (false, false) => Read::Failed,
     }
 }
 
@@ -156,14 +159,17 @@ fn after_legacy_read(
     entry: Option<(u32, u64)>, read: Read, now: u64, sent: Option<u64>,
 ) -> Option<(u32, u64)> {
     let prior = if sent_after(entry, sent) { None } else { entry };
-    after_read(prior, read, now)
+    match read {
+        Read::Active => Some((0, now)),
+        _ => after_read(prior, read, now),
+    }
 }
 
 #[test]
 fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send() {
     assert_eq!(legacy_chat_read(true, true), Read::Active);
     // The AHAP callback projection reports an empty successful read as open.
-    assert_eq!(legacy_chat_read(true, false), Read::Failed);
+    assert_eq!(legacy_chat_read(true, false), Read::Active);
     assert_eq!(legacy_chat_read(false, false), Read::Failed);
     let settled = after_legacy_read(None, legacy_chat_read(false, true), 100, Some(99));
     assert!(!legacy_chat_due(settled, 180_000, Some(99)));
@@ -173,7 +179,7 @@ fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send()
     let mut now = 0;
     for attempts in 1..=SETTLED_FAILURES {
         assert!(legacy_chat_due(entry, now, None));
-        entry = after_legacy_read(entry, legacy_chat_read(true, false), now, None);
+        entry = after_legacy_read(entry, legacy_chat_read(false, false), now, None);
         assert_eq!(entry, Some((attempts, now)));
         assert!(!legacy_chat_due(entry, now + gap_ms(attempts) - 1, None));
         now += gap_ms(attempts);
@@ -181,6 +187,27 @@ fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send()
     assert!(!legacy_chat_due(entry, now, None));
     assert!(legacy_chat_due(entry, now, Some(now)));
     assert_eq!(after_legacy_read(entry, Read::Failed, now, Some(now)), Some((1, now)));
+}
+
+#[test]
+fn observed_running_turns_stay_due_past_the_silent_cutoff_and_send_window() {
+    let running = legacy_chat_read(true, false);
+    let at = super::super::owner_callback_turns::RECENT_TURNS_MS - 1;
+    let sent = Some(0);
+    let mut entry = Some((SETTLED_FAILURES - 1, at - 1));
+    let mut now = at;
+    for _ in 0..=SETTLED_FAILURES {
+        entry = after_legacy_read(entry, running, now, sent);
+        assert_eq!(entry, Some((0, now)));
+        assert!(!legacy_chat_due(entry, now + gap_ms(0) - 1, sent));
+        now += gap_ms(0);
+        assert!(legacy_chat_due(entry, now, sent));
+    }
+    let missed = after_legacy_read(entry, Read::Failed, now, sent);
+    assert_eq!(missed, Some((1, now)));
+    assert!(legacy_chat_due(missed, now + gap_ms(1), sent));
+    entry = after_legacy_read(entry, legacy_chat_read(false, true), now, sent);
+    assert!(!legacy_chat_due(entry, now + gap_ms(SETTLED_FAILURES), sent));
 }
 
 pub(super) fn settle_legacy(key: &RegistrationKey, read: Read, now: u64, sent: Option<u64>) {

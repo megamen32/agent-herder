@@ -23,6 +23,7 @@ pub(super) struct CallbackObservation {
     pub index_enrichment: super::owner_reads::IndexEnrichment,
     /// The newest turn has not ended yet, as far as this read could see.
     pub open: bool,
+    pub running: bool,
 }
 
 /// How far back an earlier turn that ended is still reported: a restart, which
@@ -33,6 +34,12 @@ pub(super) const RECENT_TURNS_MS: u64 = 30 * 60_000;
 /// right after an end-of-turn event (the store lags the event by a moment).
 pub(super) fn newest_open(turns: &[herder::application::scoped_stop::NativeTurn]) -> bool {
     turns.last().is_none_or(|turn| !turn.status.terminal())
+}
+
+/// Unlike `newest_open`, an empty read is not proof of running work.
+fn newest_running(turns: &[herder::application::scoped_stop::NativeTurn]) -> bool {
+    use herder::application::scoped_stop::NativeTurnStatus;
+    turns.last().is_some_and(|turn| matches!(turn.status, NativeTurnStatus::Running))
 }
 
 fn observed_native_turn(
@@ -94,6 +101,7 @@ impl BoundOwner {
                 .callback_turn(&self.identity, session, enrolled_turn, since)?;
             return Ok(CallbackObservation {
                 open: newest_open(&turns),
+                running: newest_running(&turns),
                 turns: turns.into_iter().filter_map(observed_native_turn).collect(),
                 index_enrichment: super::owner_reads::IndexEnrichment::Unavailable,
             });
@@ -136,6 +144,7 @@ impl BoundOwner {
             turns: terminal_turns(&thread, &retries),
             index_enrichment,
             open: false,
+            running: false,
         })
     }
 }
@@ -251,6 +260,9 @@ mod tests {
             failure: None,
         };
         assert!(newest_open(&[]));
+        assert!(!newest_running(&[]));
+        assert!(newest_running(&[turn(NativeTurnStatus::Running)]));
+        assert!(!newest_running(&[turn(NativeTurnStatus::Running), turn(NativeTurnStatus::Completed)]));
         assert!(newest_open(&[turn(NativeTurnStatus::Completed), turn(NativeTurnStatus::Running)]));
         for status in [
             NativeTurnStatus::Completed,
