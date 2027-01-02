@@ -17,7 +17,27 @@ pub(in crate::application::coordination) fn claim_revision(task: &Task, me: &str
     }
     // Exact retained task, including its timestamp, not a guessed run clock.
     let bytes = serde_json::to_vec(task).ok()?;
-    Some(format!("{:x}", Sha256::digest(bytes)))
+    let digest: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(digest)
+}
+
+#[test]
+fn claim_revision_is_lowercase_sha256_hex() {
+    let me = format!("{HANDS}run-1");
+    let mut task = Task::default();
+    task.goal.state = GoalState::Active;
+    task.assignee = Some(me.clone());
+
+    let revision = claim_revision(&task, &me).unwrap();
+    assert_eq!(revision.len(), 64);
+    assert!(
+        revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
 }
 
 fn recorded_claim(metadata: &Value, topic: &str, task: &Task, me: &str) -> bool {
