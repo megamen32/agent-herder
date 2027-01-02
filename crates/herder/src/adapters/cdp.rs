@@ -40,6 +40,8 @@ impl CdpTargetIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CdpError {
     TabNotFound,
+    /// An explicit bridge refusal to create a tab before it was opened.
+    TabLimitReached,
     InvalidIdentity,
     InvalidEndpoint,
     Connect,

@@ -18,6 +18,7 @@ pub(in crate::adapters::browser) async fn call_mcp(
     tool: &'static str,
     args: Value,
 ) -> Result<Value, CdpError> {
+    let creating_tab = tool == "browser_tabs" && args["action"] == "create";
     tokio::task::spawn_blocking(move || timed(&*mcp, tool, args))
         .await
         .map_err(|_| CdpError::Closed)?
@@ -26,7 +27,7 @@ pub(in crate::adapters::browser) async fn call_mcp(
                 crate::adapters::chatgpt::diag_emit(&format!("chatgpt bridge refused: tab leased by another holder (no force) tool={tool}"));
             }
             crate::adapters::chatgpt::diag_emit(&super::super::refusal::refusal_line(tool, &error));
-            map_mcp_error(error)
+            super::super::refusal::map_call_error(error, creating_tab)
         })
 }
 

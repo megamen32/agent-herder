@@ -78,6 +78,30 @@ impl From<DeepSeekReadError> for RpcError {
     }
 }
 
+/// This proof belongs to a ChatGPT tab open, not to an arbitrary page error.
+fn tab_claim_error(error: crate::adapters::cdp::CdpError, new_chatgpt_tab: bool) -> (RpcError, Option<&'static str>) {
+    use crate::adapters::cdp::CdpError;
+    match error {
+        CdpError::TabLimitReached if new_chatgpt_tab => (RpcError::TabLimit([0; 8]), None),
+        CdpError::InvalidIdentity => (RpcError::Missing, Some("tab_identity_failed")),
+        _ => (RpcError::Unavailable, Some("tab_claim_failed")),
+    }
+}
+
+#[test]
+fn tab_limit_only_proves_the_chatgpt_open_was_refused() {
+    use crate::adapters::cdp::CdpError;
+    for (error, create, expected) in [
+        (CdpError::TabLimitReached, true, (RpcError::TabLimit([0; 8]), None)),
+        (CdpError::TabLimitReached, false, (RpcError::Unavailable, Some("tab_claim_failed"))),
+        (CdpError::Protocol, true, (RpcError::Unavailable, Some("tab_claim_failed"))),
+        (CdpError::OutcomeUnknown { request_id: 0 }, true, (RpcError::Unavailable, Some("tab_claim_failed"))),
+        (CdpError::InvalidIdentity, true, (RpcError::Missing, Some("tab_identity_failed"))),
+    ] {
+        assert_eq!(tab_claim_error(error, create), expected);
+    }
+}
+
 impl Page {
     pub(super) async fn anchor(config: &Config) -> Result<Self, RpcError> {
         match &config.extension {
@@ -128,7 +152,11 @@ impl Page {
             if let (Some(target), crate::adapters::cdp::CdpError::TabNotFound) = (target, &error) { super::dead_targets::mark(target); }
             error
         })
-        .map_err(|error| if matches!(error, crate::adapters::cdp::CdpError::InvalidIdentity) { super::cause::note("tab_identity_failed"); RpcError::Missing } else { super::cause::note("tab_claim_failed"); RpcError::Unavailable })?;
+        .map_err(|error| {
+            let (error, cause) = tab_claim_error(error, config.provider == Provider::ChatGpt && target.is_none());
+            if let Some(cause) = cause { super::cause::note(cause); }
+            error
+        })?;
         let created = connection.owns_target(); let mut page = Self::from_connection(config, connection, created);
         if let Err(error) = page.verify_scope(config).await {
             if !created {
