@@ -44,7 +44,9 @@ access; never run two writable serving releases on the same authority.
 If the DB, WAL, or SHM identity changes, Herder drains local and cooperating external leases
 and backs up the still-open SQLite connection to a fresh \`authority-rescue-*.db\`
 beside the database. If only the WAL name is missing, it checkpoints the original
-open WAL into the original pinned main inode and reopens normal service. Look
+open WAL into the original pinned main inode and reopens normal service. A busy
+checkpoint keeps the old handles and the same rescue copy for another attempt;
+the monitor retries after the reader releases its transaction. Look
 for one \`authority operation=rescue … status=resumed\` entry. If it cannot safely
 resume, \`state.db.herder-recovery-required\` points to the saved copy and prevents
 a subsequent Herder from silently serving the changed files. Reconcile under

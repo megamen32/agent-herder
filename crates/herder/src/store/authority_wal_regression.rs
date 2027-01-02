@@ -58,12 +58,28 @@ fn deleted_wal_writes_survive_authority_restart() {
             writer
                 .put_setting_once("test", expected[0], expected[0], "now")
                 .unwrap();
-            std::fs::remove_file(path.with_file_name("state.db-wal")).unwrap();
+            // The profile validator opens SQLite directly, outside the pool
+            // and the recovery lease. Keep its read transaction alive across
+            // the unlink and the first recovery attempt.
+            let validator = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+            validator.execute_batch("BEGIN").unwrap();
+            let _: i32 = validator
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+                .unwrap();
+
+            let wal = path.with_file_name("state.db-wal");
+            std::fs::remove_file(&wal).unwrap();
             run_phase(TEST, DB, PHASE, &path, "detached-client");
             writer
                 .put_setting_once("test", expected[1], expected[1], "now")
                 .unwrap();
             drop(writer);
+            assert!(!wal.exists(), "reopened while the reader blocked checkpoint");
+            assert!(!path.with_file_name("state.db.herder-recovery-required").exists());
+            drop(validator);
+            drop(Writer::open_file(&path).unwrap());
+            assert!(wal.exists(), "did not retry recovery after the reader closed");
             run_phase(TEST, DB, PHASE, &path, "client");
         } else {
             let verify = |file: &Path| {

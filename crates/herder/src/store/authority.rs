@@ -81,6 +81,7 @@ impl Role {
 struct State {
     files: Option<files::Files>,
     recovery_warned: bool,
+    recovery_snapshot: Option<PathBuf>,
     readers: Lane,
     writer: Lane,
     stats: Stats,
