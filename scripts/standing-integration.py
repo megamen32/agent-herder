@@ -67,8 +67,9 @@ def tick(github, mode, candidates, urgent):
                 rest = batch["rest"]
                 if conclusion == "failure":
                     if len(group) == 1:
-                        github.publish(base, tip, [], rest, probe=group[0], failure_url=run["html_url"])
-                        return "checking the base before blaming #" + str(group[0][0])
+                        if github.publish(base, tip, [], rest, probe=group[0], failure_url=run["html_url"]):
+                            return "checking the base before blaming #" + str(group[0][0])
+                        return "base check was not published; retry at the next look"
                     doubtful = batch.get("unchecked", [])  # Nothing compiled them before the push.
                     rest = split(sorted(group, key=lambda p: p[0] not in doubtful)) + rest
                 else:
@@ -150,6 +151,23 @@ def queue_mode(repo):
     return "check" if repo.rsplit("/", 1)[-1] == "bezhands" else value or "merge"
 
 
+def eligible(members, pulls, repo):
+    """Decide whether the observed PRs still admit this pinned batch (no I/O)."""
+    blocked_title = re.compile(r"\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|не (сливать|вливать|мерж)", re.I)
+    blocked_label = re.compile(r"\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|\bhold\b|не (сливать|вливать|мерж)", re.I)
+    blocked_body = re.compile(r"^[\s>*_#-]*(do not|don'?t) merge\b", re.I | re.M)
+    if len(members) != len(pulls):
+        return False
+    for (_, sha), pr in zip(members, pulls):
+        if (pr["state"] != "open" or pr["draft"] or pr["head"]["sha"] != sha
+                or (pr["head"]["repo"] or {}).get("full_name") != repo or pr["base"]["ref"] != "main"
+                or blocked_title.search(pr["title"])
+                or any(blocked_label.search(row["name"]) for row in pr["labels"])
+                or blocked_body.search(pr["body"] or "")):
+            return False
+    return True
+
+
 class GitHub:
     unchecked = ()  # Numbers of the candidates nothing compiled before the push.
 
@@ -206,17 +224,9 @@ class GitHub:
         return None
 
     def eligible(self, members):
-        for number, sha in members:
-            pr = self.api(f"pulls/{number}")
-            if (pr["state"] != "open" or pr["draft"] or pr["head"]["sha"] != sha
-                    or (pr["head"]["repo"] or {}).get("full_name") != self.repo or pr["base"]["ref"] != "main"
-                    or re.search(r"\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|не (сливать|вливать|мерж)",
-                                 pr["title"], re.I)
-                    or any(re.search(r"\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|\bhold\b|не (сливать|вливать|мерж)",
-                                     row["name"], re.I) for row in pr["labels"])
-                    or re.search(r"^[\s>*_#-]*(do not|don'?t) merge\b", pr["body"] or "", re.I | re.M)):
-                return False
-        return True
+        # Keep network reads at the edge; the complete admission decision is pure.
+        observed = [self.api(f"pulls/{number}") for number, _ in members]
+        return eligible(members, observed, self.repo)
 
     def latest_status(self, member):
         _, sha = member
@@ -249,6 +259,17 @@ class GitHub:
         ref = f"refs/heads/{branch}"
         if self.refs(branch).get(branch, "") == sha:
             return True
+        if branch == "integration":
+            # Revalidate the exact proposed tree's participants after joining:
+            # a PR can become a draft without changing its SHA. Do not replace
+            # a ref that already exists or cancel any already-running receipt.
+            message = self.git("log", "-1", "--format=%B", sha)[1]
+            if not message.startswith(MARKER):
+                raise CommandError("integration candidate has no batch manifest")
+            batch = json.loads(message[len(MARKER):])
+            members = batch["group"] + ([batch["probe"]] if batch["probe"] else [])
+            if not self.eligible(members):
+                return False
         try:
             self.git("push", "--quiet", f"--force-with-lease={ref}:{expected}", "origin", f"{sha}:{ref}")
         except CommandError as error:
@@ -332,6 +353,10 @@ class GitHub:
         number, sha = member
         if not SHA.fullmatch(sha) or not isinstance(number, int) or number < 1:
             raise CommandError("invalid pinned PR")
+        # The hand-out snapshot may be stale even if the head pin still agrees.
+        # A failed lookup propagates without publishing or assigning blame.
+        if not self.eligible([member]):
+            return False
         self.git("fetch", "--quiet", "--no-tags", "--filter=blob:none", "origin", f"refs/pull/{number}/head")
         if self.git("rev-parse", "FETCH_HEAD")[1] != sha:
             return False
