@@ -90,7 +90,11 @@ fn hand_out_prefers_fitting_unlimited_models_by_rating_at_every_size() {
         },
         "projects": {"p": {"folder": "/srv/p", "without": ["Blocked"]}}
     })).unwrap());
-    worker_models::unlimited::rank(&mut models, &json!({"vendor/e": {"remainingPercent": 50}}), |name| match name {
+    let limits = json!({
+        "vendor/b": {"accounts": {"account": {"name": null, "reported": false, "options": []}}},
+        "vendor/e": {"remainingPercent": 50}
+    });
+    worker_models::unlimited::rank(&mut models, &limits, |name| match name {
         "First" => Some(70.),
         "Second" | "Tie" => Some(85.),
         "Claimed" | "Unlisted" | "Blocked" | "Quota" => Some(99.),

@@ -23,7 +23,9 @@ pub(in crate::application::coordination) fn rank(
             let place = models.places.get(name)?;
             if place.members.is_empty() {
                 let ids = pick::every(models, place.model.as_deref()?);
-                if ids.is_empty() || ids.iter().any(|id| limits.get(id).is_some_and(|v| !v.is_null())) {
+                // Every measured window contributes a remainingPercent reading.
+                // Account metadata alone does not contradict declared unlimited quota.
+                if ids.is_empty() || ids.iter().any(|id| limits[id]["remainingPercent"].is_number()) {
                     return None;
                 }
             }
