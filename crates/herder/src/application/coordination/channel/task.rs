@@ -15,7 +15,7 @@ use super::plan::{Gain, Size, released, results, starter, waited_for};
 use super::tag::Tag;
 use super::trial::Trial;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeMap};
 
 /// The member with this area gets whatever nobody else has declared.
 pub const ANY_AREA: &str = "*";
@@ -157,6 +157,10 @@ pub struct Task {
     pub due_for_hand_out: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// When each qualified edge was installed for this state and assignee.
+    /// A missing event time stays unknown through unrelated edits.
+    #[serde(skip)]
+    pub(crate) after_since: BTreeMap<String, Option<i64>>,
     /// A condition in words; its branch's planner looks at it again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
@@ -292,6 +296,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     } else {
         last_close.cloned()
     };
+    let event_at = line.goal.at.as_deref().and_then(parse_due);
     let goal = match current {
         None => next_goal(
             None,
@@ -368,6 +373,24 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let new_kind_reason = if kind_set { line.kind_reason.clone() } else { line.kind_reason.clone().or_else(|| current.and_then(|task| {
         (!text_changed || task.kind_by.is_none()).then(|| task.kind_reason.clone()).flatten()
     })) };
+    let after = line
+        .after
+        .unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone()));
+    let same_offer = current.filter(|task| {
+        task.goal.state == goal.state && task.assignee.as_deref() == assignee
+    });
+    let after_since = after
+        .iter()
+        .filter(|reference| reference.contains('/'))
+        .map(|reference| {
+            let key = super::scoped_plan::reference_key("", reference);
+            let at = same_offer
+                .and_then(|task| task.after_since.get(&key))
+                .copied()
+                .unwrap_or(event_at);
+            (key, at)
+        })
+        .collect();
     Some(Task {
         id: current.map_or(line.id, |task| task.id.clone()),
         title: kept(&line.title, current.and_then(|task| task.title.clone())),
@@ -384,7 +407,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
             Some(_) => line.due_for_hand_out && given(&line.due).is_some(),
             None => current.is_some_and(|task| task.due_for_hand_out),
         },
-        after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
+        after,
+        after_since,
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
         remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),

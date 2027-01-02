@@ -27,14 +27,15 @@ fn release<'a>(
     {
         return None;
     }
-    let changed = parse_due(task.goal.at.as_deref()?)?;
     let latest = task
         .after
         .iter()
         .filter_map(|reference| {
             let remote = scope.remote_closed(reference)?;
             let at = parse_due(remote.last_close.as_ref()?.at.as_deref()?)?;
-            (at >= changed && scope.was_blocker(task, remote)).then_some((at, remote))
+            let key = key_of(&remote.topic, &remote.id);
+            let waiting_since = task.after_since.get(&key).copied().flatten()?;
+            (at >= waiting_since && scope.was_blocker(task, remote)).then_some((at, remote))
         })
         .max_by(|(a, x), (b, y)| (a, &x.topic, &x.id).cmp(&(b, &y.topic, &y.id)))?;
     // A later (or tied) local closure already sends the ordinary release.
@@ -110,6 +111,34 @@ mod tests {
     };
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn editing_the_dependent_before_the_first_sweep_preserves_its_release() {
+        let raw = r#"{"type":"task","id":"ship","from":"a","text":"ship","after":["other/API"],"assignee":"a","at":"2026-01-01"}
+{"type":"task","id":"retro","from":"a","text":"retro","assignee":"a","at":"2026-01-01"}
+{"type":"task","id":"ship","from":"a","note":"edited before scan","at":"2026-01-03"}
+{"type":"task","id":"retro","from":"a","after":["other/api"],"at":"2026-01-03"}"#;
+        let b = fold(
+            r#"{"type":"task","id":"api","from":"b","text":"api","at":"2026-01-01"}
+{"type":"task","id":"api","from":"b","state":"done","at":"2026-01-02","note":"ready"}"#,
+        );
+        let replay = |raw: &str| {
+            let mut a = fold(raw);
+            let plan = Arc::new(Plan::from_channels([("app", &a), ("other", &b)]));
+            a.scope = Some(Scope::new("app", plan, &a));
+            a
+        };
+        let clock = Clock {
+            now_ms: parse_due("2026-01-03").unwrap(),
+            at: "2026-01-03",
+            new_id: "unused",
+        };
+        let posted = letters(&replay(raw), &clock);
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].contains("other/api closed. ready"));
+        assert!(posted[0].contains("ship"));
+        assert!(letters(&replay(&format!("{raw}\n{}", posted[0])), &clock).is_empty());
+    }
 
     #[test]
     fn closure_releases_once_per_episode_even_after_a_result_edit() {
