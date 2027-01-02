@@ -21,6 +21,30 @@ impl JobRegistry {
         Ok(store.jobs.iter().find(|job| job.id == id).map(|job| JobRecord::clone(job)))
     }
 
+    /// The hand-out may observe a terminal run while checking its exact task
+    /// claim. Reopening this same ID must acquire the existing per-run owner
+    /// lease, so keep that lease (not the job-store lock) through the caller's
+    /// task transaction. Unknown, changed, or owned jobs are not recoverable.
+    pub(crate) fn observe_terminal_for_recovery(&self, id: &str) -> io::Result<Option<(JobRecord, std::fs::File)>> {
+        let eligible = |job: &JobRecord| job.kind == "workflow"
+            && matches!(job.state, JobState::Completed | JobState::Failed | JobState::Cancelled);
+        let Some(before) = self.get(id)?.filter(eligible) else { return Ok(None) };
+        let owned = self.owned.lock().map_err(lock_error)?;
+        if owned.contains_key(id) { return Ok(None); }
+        let owner = self.owner_file(id)?;
+        match owner.try_lock() {
+            Ok(()) => (),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        // Never hold the ownership-map mutex while loading the job store.
+        // Another reopen cannot acquire this independently opened owner file.
+        drop(owned);
+        let Some(current) = self.get(id)?.filter(eligible) else { return Ok(None) };
+        if current != before { return Ok(None); }
+        Ok(Some((current, owner)))
+    }
+
     /// Check peer jobs and claim an effect-free queued job in one transaction.
     pub(crate) fn claim_queued(
         &self,

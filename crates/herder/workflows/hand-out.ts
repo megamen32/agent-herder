@@ -77,10 +77,21 @@ export function verdict(pull: Pick<GitPull, "state" | "checks">): "green" | "red
 // Pure: the places that a judge's answer or herder still allows, in the order of `route`.
 const AFRESH = "\n\nAn earlier try of another model did not solve this. Begin anew from the newest main branch in a fresh worktree; leave its branch and PR alone and do not read them.";
 
-type Held = { topic: string; id: string; me: string; run_id: string };
+type Held = { topic: string; id: string; me: string; run_id: string; revision: string };
 export function deadRunNote(item: Held, run: any): string | undefined {
   if (!item.me.startsWith("herder-hands-") || item.me !== `herder-hands-${item.run_id}`
-      || !["failed", "cancelled"].includes(run?.state)) return;
+      || run?.id !== item.run_id || run.kind !== "workflow") return;
+  if (run.state === "completed") {
+    const name = run.metadata?.workflow_name;
+    const rows = Array.isArray(run.result) ? run.result : run.result?.value;
+    if (typeof name !== "string" || !name || run.metadata?.workflow !== name
+        || !Array.isArray(rows)
+        || !rows.every((row: any) => typeof row?.id === "string" && row.id && row.id !== item.id)) return;
+    // The host checks the persisted claim receipt and current revision before
+    // opening the item. Missing receipt/changed holder refuses this request.
+    return `Hand-out run ${item.run_id} ended completed: no answer recorded`;
+  }
+  if (!["failed", "cancelled"].includes(run.state)) return;
   const error = run.error || run.result?.error || "no error recorded";
   const text = typeof run.result === "string" ? run.result : JSON.stringify(run.result ?? "");
   const pr = text.match(/https:\/\/github\.com\/[^\s)]+\/pull\/\d+/)?.[0];
@@ -542,7 +553,10 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
+      const gone = (error as any)?.workerGone === true;
+      answer = gone
+        ? { outcome: "worker_gone", result: [answer?.result, answer?.pr, failure(error)].filter(Boolean).join(" ") }
+        : quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
     }
     if (answer.outcome === "waits") {
       await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), dueForHandOut: true, note: `Waits, nothing to do until then: ${answer.result}` });
@@ -570,7 +584,8 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     try {
       const run = (await herder("workflow_status", { run_id: item.run_id }))?.run;
       const note = deadRunNote(item, run);
-      if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
+      if (note && typeof item.revision === "string" && item.revision)
+        await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note, recoverRevision: item.revision });
     } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
   }
   const results = await started;

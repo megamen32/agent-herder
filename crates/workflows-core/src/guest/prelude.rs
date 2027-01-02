@@ -119,6 +119,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           everyUnsent = everyUnsent && failure.unsent === true;
           lastBusy = failure.busy === true;
           if (failure.action !== "retry") tried.push(`${[step.instance, step.model].filter(Boolean).join("/") || "default"}: ${lastError}`);
+          if (failure.workerGone === true) throw Object.assign(new Error(lastError), {workerGone:true});
           if (mutating) throw new Error(lastError);
           if (guarded && failure.unsent !== true) throw new Error(lastError);
           if (failure.action === "retry") continue;

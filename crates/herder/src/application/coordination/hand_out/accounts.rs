@@ -14,6 +14,8 @@ pub(in crate::application::coordination) struct Slots {
     pace: Option<Pace>,
     /// Topic and key of the items whose worker has answered: only the checks of the PR are awaited.
     answered: BTreeSet<(String, String)>,
+    /// The exact active runs; the age of their claims does not make them free.
+    live: BTreeSet<String>,
     /// Unix seconds of the decision.
     now: i64,
     /// Items the members of the mail still take. They cost no account and no number.
@@ -185,7 +187,7 @@ impl Slots {
             .collect();
         let paced = Pace::with_targets(models, &limits, now, targets);
         let pace = (models.by_mark || paced.has_targets()).then_some(paced);
-        Self { limits, left, refused: Vec::new(), pace, answered: BTreeSet::new(), now, member_room: 0 }
+        Self { limits, left, refused: Vec::new(), pace, answered: BTreeSet::new(), live: BTreeSet::new(), now, member_room: 0 }
     }
 
     /// Reads which places refused the sign-in lately; `fitting` passes them over.
@@ -221,6 +223,16 @@ impl Slots {
         self.answered.contains(&(topic.to_owned(), key(&task.id)))
     }
 
+    pub(super) fn holder_live(&self, task: &Task) -> bool {
+        task.assignee.as_deref().and_then(super::run_id).is_some_and(|id| self.live.contains(id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_live_holder(mut self, id: &str) -> Self {
+        self.live.insert(id.into());
+        self
+    }
+
     #[cfg(test)]
     pub(super) fn with_runs<'a>(runs: impl Iterator<Item = &'a Value>) -> Self {
         Self { answered: answered(&current(runs)), ..Self::default() }
@@ -245,6 +257,8 @@ impl Slots {
             Err(_) if slots.left.is_empty() => return Ok(slots),
             Err(error) => return Err(error),
         };
+        slots.live = live.iter().filter(|job| job.kind == "workflow" && !job.state.terminal())
+            .map(|job| job.id.clone()).collect();
         let runs = live
             .iter()
             .filter(|job| job.kind == "workflow" && !job.state.terminal())

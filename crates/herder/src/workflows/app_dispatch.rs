@@ -64,7 +64,7 @@ impl WorkflowApplication {
         let generation = saved_result["generations"][&call.key].as_u64().unwrap_or(0);
         let dispatch = &saved_result["dispatch"];
         let current = &dispatch[&call.key];
-        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, StartFailureEvidence::NoEffect);
+        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, StartFailureEvidence::NoEffect, false);
         let previous_key = args["continue_key"].as_str();
         let previous = previous_key
             .map(|key| &dispatch[key])
@@ -299,7 +299,7 @@ impl WorkflowApplication {
                 // A missing create receipt is ambiguous. A new journal key would authorize another create.
                 match StartFailureEvidence::from_create(&content) {
                     StartFailureEvidence::Unknown => reconcile_create(&error),
-                    evidence => self.finish_ask_failure(&id, &source, &journal, &call, &error, true, None, evidence),
+                    evidence => self.finish_ask_failure(&id, &source, &journal, &call, &error, true, None, evidence, false),
                 }
                 return;
             };

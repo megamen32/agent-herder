@@ -351,6 +351,7 @@ fn send_with(
         mark_unknown(&mut row);
     }
     row["info"]["failure"] = Value::Null;
+    row["info"]["workerGoneTurn"] = Value::Null;
     let mid = json!(uuid()?);
     let at = now();
     row["messages"].as_array_mut().unwrap().push(json!({

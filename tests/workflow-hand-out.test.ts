@@ -124,7 +124,7 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
     if (tool === "workflow_status") {
       const status = statuses[args.run_id];
       if (status instanceof Error) throw status;
-      return { run: status };
+      return { run: status && { id: args.run_id, kind: "workflow", ...status } };
     }
     sets.push(args);
     if (tool === "goal_set" && args.state === "active" && asked.length) {
@@ -184,18 +184,62 @@ test("a failed hand-out names what every tried place answered", () => {
 
 test("next pass reopens only a failed hand-out run and records its error and PR", async () => {
   const held = [
-    { topic: "p", id: "dead", me: "herder-hands-dead-run", run_id: "dead-run" },
-    { topic: "p", id: "live", me: "herder-hands-live-run", run_id: "live-run" },
-    { topic: "p", id: "person", me: "owner", run_id: "someone" },
+    { topic: "p", id: "dead", me: "herder-hands-dead-run", run_id: "dead-run", revision: "dead-revision" },
+    { topic: "p", id: "live", me: "herder-hands-live-run", run_id: "live-run", revision: "live-revision" },
+    { topic: "p", id: "person", me: "owner", run_id: "someone", revision: "person-revision" },
   ];
   const { sets } = await run([], [], undefined, held, {
     "dead-run": { state: "failed", error: "workflow read broke", result: "https://github.com/team/project/pull/8" },
     "live-run": { state: "running" },
   });
   expect(sets).toEqual([{
-    topic: "p", id: "dead", me: "herder-hands-dead-run", state: "open",
+    topic: "p", id: "dead", me: "herder-hands-dead-run", state: "open", recoverRevision: "dead-revision",
     note: "Hand-out run dead-run ended failed: workflow read broke; PR https://github.com/team/project/pull/8",
   }]);
+});
+
+test("completed hand-out without an answer requests only exact conditional recovery", async () => {
+  const held = ["ended", "foreign", "unknown", "alive", "answered", "wrong-kind"].map(id => ({
+    topic: "p", id, me: `herder-hands-${id}`, run_id: id, revision: `revision-${id}`,
+  }));
+  const status = (id: string, state: string) => ({
+    id, kind: "workflow", state, metadata: { workflow: "hand-out", workflow_name: "hand-out" }, result: [],
+  });
+  const { sets } = await run([], [], undefined, held, {
+    ended: status("ended", "completed"),
+    foreign: status("another-run", "completed"),
+    unknown: { ...status("unknown", "completed"), metadata: null },
+    alive: status("alive", "running"),
+    answered: { ...status("answered", "completed"), result: [{ id: "answered", outcome: "done" }] },
+    "wrong-kind": { ...status("wrong-kind", "completed"), kind: "process" },
+  });
+  expect(sets).toEqual([{
+    topic: "p", id: "ended", me: "herder-hands-ended", state: "open",
+    recoverRevision: "revision-ended",
+    note: "Hand-out run ended ended completed: no answer recorded",
+  }]);
+});
+
+// The workflow dispatcher wraps completed results if a run saved artifacts.
+test("an ended run with an artifact and no answer frees the exact active claim on the next pass", async () => {
+  const item = { topic: "agent-herder", id: "watchdog-tick-on-events", me: "herder-hands-ended", run_id: "ended", revision: "claim" };
+  const status = { state: "completed", metadata: { workflow: "hand-out", workflow_name: "hand-out" },
+    result: { value: [], artifacts: { "dot-action": { id: "dot-action" } } } };
+  const { sets } = await run([], [], undefined, [item], { ended: status });
+  expect(sets).toEqual([expect.objectContaining({ id: item.id, state: "open", recoverRevision: "claim" })]);
+  // Recorded for watchdog-tick-on-events at 16:58Z: a pending timer, not a dead run.
+  const waiting = await run([], [], undefined, [item], { ended: { ...status, state: "waiting",
+    result: { pending: [{ key: "218:sleep", kind: "sleep", args: { value: 3600000 } }] } } });
+  expect(waiting.sets).toEqual([]);
+});
+
+test("definitive worker exit is handed back distinctly from an unreadable worker", async () => {
+  const died = Object.assign(new Error("worker process exited without an answer"), { workerGone: true });
+  const { sets } = await run(["a"], [died]);
+  expect(sets.at(-1).answer).toMatchObject({
+    outcome: "worker_gone",
+    result: "Error: worker process exited without an answer",
+  });
 });
 
 test("an unknown holder status does not stop the pass or release that item", async () => {
@@ -203,14 +247,14 @@ test("an unknown holder status does not stop the pass or release that item", asy
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     if (tool === "goal_list") return { start: [{ id: "new", topic: "p", me: "herder-hands-current", prompt: "do new", route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }], held: [
-      { topic: "p", id: "unknown", me: "herder-hands-no-record", run_id: "no-record" },
-      { topic: "p", id: "dead", me: "herder-hands-dead", run_id: "dead" },
+      { topic: "p", id: "unknown", me: "herder-hands-no-record", run_id: "no-record", revision: "unknown-revision" },
+      { topic: "p", id: "dead", me: "herder-hands-dead", run_id: "dead", revision: "dead-revision" },
     ] };
     if (tool === "goal_set") { order.push(`set:${args.id}:${args.state}`); return { heldBy: null }; }
     if (tool === "workflow_status") {
       order.push(`status:${args.run_id}`);
       if (args.run_id === "no-record") throw new Error("unknown run id");
-      return { run: { state: "failed", error: "worker stopped" } };
+      return { run: { id: args.run_id, kind: "workflow", state: "failed", error: "worker stopped" } };
     }
     throw new Error(`unexpected ${tool}`);
   });
@@ -374,7 +418,7 @@ test.each([
   [{ topic: "p", id: "a", me: "person", run_id: "run-1" }, { state: "failed", error: "x" }, undefined],
   [{ topic: "p", id: "a", me: "other-agent", run_id: "run-1" }, { state: "failed", error: "x" }, undefined],
 ] as [any, any, string | undefined][]) ("only dead hand-out holders are released %#", (item, run, expected) => {
-  expect(deadRunNote(item, run)).toBe(expected);
+  expect(deadRunNote({ ...item, revision: "revision" }, { id: item.run_id, kind: "workflow", ...run })).toBe(expected);
 });
 
 test.each([
