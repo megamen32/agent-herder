@@ -67,6 +67,7 @@ pub(super) enum Outcome {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Item {
     pub id: String,
     pub state: String,

@@ -297,3 +297,9 @@ fn absent_or_stale_receipt_is_not_an_overdue_reading() {
         .unwrap()
         .contains(CARD));
 }
+
+#[test]
+fn goal_items_preserve_camel_case_owner_instructions() {
+    let value = item(json!({"id":"one","state":"open","from":"owner","ownerSaid":"keep this instruction"}));
+    assert_eq!(value.owner_said.as_deref(), Some("keep this instruction"));
+}

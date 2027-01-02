@@ -183,7 +183,7 @@ pub(super) async fn run(
                     None,
                     Some(rev),
                     Some(run_id),
-                    &call.key,
+                    &format!("{}:{}:{}", call.key, run_id, rev),
                     Some(revision),
                     false,
                 )
