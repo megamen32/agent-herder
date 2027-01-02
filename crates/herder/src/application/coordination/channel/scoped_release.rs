@@ -33,7 +33,7 @@ fn release<'a>(
         .iter()
         .filter_map(|reference| {
             let remote = scope.remote_closed(reference)?;
-            let at = parse_due(remote.at.as_deref()?)?;
+            let at = parse_due(remote.last_close.as_ref()?.at.as_deref()?)?;
             (at >= changed && scope.was_blocker(task, remote)).then_some((at, remote))
         })
         .max_by(|(a, x), (b, y)| (a, &x.topic, &x.id).cmp(&(b, &y.topic, &y.id)))?;
@@ -46,9 +46,9 @@ fn release<'a>(
         .any(|prior| {
             !prior.goal.state.open()
                 && prior
-                    .goal
-                    .at
-                    .as_deref()
+                    .last_close
+                    .as_ref()
+                    .and_then(|close| close.at.as_deref())
                     .and_then(parse_due)
                     .is_some_and(|at| at >= latest.0)
         });
@@ -63,12 +63,14 @@ pub fn letters(channel: &Channel, clock: &Clock) -> Vec<String> {
             let (topic, before) = release(channel, task, clock.now_ms)?;
             let to = starter(channel, task)?;
             let key = key_of(&before.topic, &before.id);
+            let close = before.last_close.as_ref()?;
             let nonce = format!(
                 "after-{}",
                 key_hash(&format!(
-                    "{topic}/{}\n{key}\n{}",
+                    "{topic}/{}\n{key}\n{}\n{}",
                     task.id,
-                    before.at.as_deref()?
+                    close.at.as_deref()?,
+                    close.episode,
                 ))
             );
             let rest = before.note.as_deref().map(start_of).unwrap_or_default();
@@ -110,27 +112,51 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn closure_releases_and_writes_one_letter_even_after_replay() {
+    fn closure_releases_once_per_episode_even_after_a_result_edit() {
         let raw = r#"{"type":"task","id":"ship","from":"a","text":"ship","after":["other/api"],"assignee":"a","at":"2026-01-01"}"#;
+        let closed = r#"{"type":"task","id":"api","from":"b","text":"api","state":"done","at":"2026-01-02","note":"ready"}"#;
         let mut a = fold(raw);
-        let b = fold(
-            r#"{"type":"task","id":"api","from":"b","text":"api","state":"done","at":"2026-01-02","note":"ready"}"#,
-        );
-        let attach = |a: &mut Channel| {
-            let plan = Arc::new(Plan::from_channels([("app", &*a), ("other", &b)]));
+        let attach = |a: &mut Channel, b: &Channel| {
+            let plan = Arc::new(Plan::from_channels([("app", &*a), ("other", b)]));
             a.scope = Some(Scope::new("app", plan, a));
         };
-        attach(&mut a);
-        let clock = Clock {
-            now_ms: parse_due("2026-01-02").unwrap(),
-            at: "2026-01-02",
+        let clock = |at: &'static str| Clock {
+            now_ms: parse_due(at).unwrap(),
+            at,
             new_id: "unused",
         };
-        let posted = letters(&a, &clock);
+        attach(&mut a, &fold(closed));
+        let first = clock("2026-01-02");
+        let posted = letters(&a, &first);
         assert_eq!(posted.len(), 1);
         assert!(posted[0].contains("other/api closed. ready"));
         let mut replayed = fold(&format!("{raw}\n{}", posted[0]));
-        attach(&mut replayed);
-        assert!(letters(&replayed, &clock).is_empty());
+        attach(&mut replayed, &fold(closed));
+        assert!(letters(&replayed, &first).is_empty());
+
+        let edit = r#"{"type":"task","id":"api","from":"b","note":"corrected result","at":"2026-01-03"}"#;
+        let edited = fold(&format!("{closed}\n{edit}"));
+        attach(&mut replayed, &edited);
+        let later = clock("2026-01-03");
+        assert!(letters(&replayed, &later).is_empty());
+        assert_eq!(
+            standing(&replayed, &replayed.tasks["ship"], later.now_ms),
+            Standing::Free
+        );
+
+        let reopen = r#"{"type":"task","id":"api","from":"b","state":"open","at":"2026-01-04"}"#;
+        let close_again = r#"{"type":"task","id":"api","from":"b","state":"done","note":"ready again","at":"2026-01-04"}"#;
+        let reopened = fold(&format!("{closed}\n{edit}\n{reopen}"));
+        let again = clock("2026-01-04");
+        attach(&mut replayed, &reopened);
+        assert_eq!(
+            standing(&replayed, &replayed.tasks["ship"], again.now_ms),
+            Standing::After
+        );
+        let reclosed = fold(&format!("{closed}\n{edit}\n{reopen}\n{close_again}"));
+        attach(&mut replayed, &reclosed);
+        let posted_again = letters(&replayed, &again);
+        assert_eq!(posted_again.len(), 1);
+        assert!(posted_again[0].contains("other/api closed. ready again"));
     }
 }

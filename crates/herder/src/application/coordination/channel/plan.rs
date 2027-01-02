@@ -64,14 +64,14 @@ pub fn blockers(channel: &Channel, task: &Task) -> Vec<String> {
 
 pub fn last_prerequisite_close(channel: &Channel, task: &Task) -> Option<i64> {
     task.after.iter().filter_map(|reference| {
-        let at = match &channel.scope {
+        let close = match &channel.scope {
             Some(scope) => match scope.local_id(reference) {
-                Some(id) => open_or_closed(channel, id)?.goal.at.as_deref()?,
-                None => scope.remote_closed(reference)?.at.as_deref()?,
+                Some(id) => &open_or_closed(channel, id)?.last_close,
+                None => &scope.remote_closed(reference)?.last_close,
             },
-            None => open_or_closed(channel, reference)?.goal.at.as_deref()?,
+            None => &open_or_closed(channel, reference)?.last_close,
         };
-        super::deferred::parse_due(at)
+        super::deferred::parse_due(close.as_ref()?.at.as_deref()?)
     }).max()
 }
 

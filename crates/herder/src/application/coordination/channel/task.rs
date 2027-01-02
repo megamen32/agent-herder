@@ -108,6 +108,13 @@ fn none_yet(tries: &u32) -> bool {
     *tries == 0
 }
 
+/// The recorded transition into a closed state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Closure {
+    pub at: Option<String>,
+    pub episode: usize,
+}
+
 /// `goal.from` is who filed it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +171,10 @@ pub struct Task {
     /// First change into the current blocked state, not subsequent notes.
     #[serde(skip)]
     pub blocked_since: Option<String>,
+    /// Replayed from state transitions, not from edits to a closed item.
+    /// Kept through reopening to distinguish closures recorded at the same time.
+    #[serde(skip)]
+    pub(crate) last_close: Option<Closure>,
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
@@ -265,6 +276,17 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         let title = line.title.as_ref().map_or_else(|| task.title.clone(), |_| given(&line.title).map(Into::into));
         return Some(Task { followers, title, ..task.clone() });
     }
+    let last_close = current.and_then(|task| task.last_close.as_ref());
+    let last_close = if asked.is_some_and(|state| !state.open())
+        && current.is_none_or(|task| task.goal.state.open())
+    {
+        Some(Closure {
+            at: line.goal.at.clone(),
+            episode: last_close.map_or(1, |close| close.episode + 1),
+        })
+    } else {
+        last_close.cloned()
+    };
     let goal = match current {
         None => next_goal(
             None,
@@ -367,6 +389,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
                 None => goal.at.clone(),
             }
         }).flatten(),
+        last_close,
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
         returned_by,

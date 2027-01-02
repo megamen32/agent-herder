@@ -1,6 +1,6 @@
 //! Topic-qualified reads of the existing `after` graph. This is a projection
 //! of the channel replay, not another persisted plan.
-use super::{task_key, validate_member, validate_topic, Channel, Task};
+use super::{task::Closure, task_key, validate_member, validate_topic, Channel, Task};
 use std::{collections::BTreeMap, sync::Arc};
 use work_graph::{Link, Lookup, Node};
 
@@ -39,7 +39,7 @@ fn link(topic: &str, task: &Task) -> Link {
 pub struct Item {
     pub topic: String,
     pub id: String,
-    pub at: Option<String>,
+    pub(super) last_close: Option<Closure>,
     pub note: Option<String>,
     link: Link,
 }
@@ -69,7 +69,7 @@ impl Plan {
                     Item {
                         topic: topic.into(),
                         id: task.id.clone(),
-                        at: task.goal.at.clone(),
+                        last_close: task.last_close.clone(),
                         note: task.goal.note.clone(),
                         link,
                     },
