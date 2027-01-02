@@ -10,7 +10,7 @@ use crate::application::coordination::{
     hand_out::{self, Slots},
     worker_models::{Place, WorkerModels},
 };
-use std::collections::BTreeMap;
+use std::{cmp::Reverse, collections::{BTreeMap, BinaryHeap}};
 
 pub(in crate::application::coordination) type Durations = BTreeMap<Size, i64>;
 
@@ -245,6 +245,38 @@ fn reserve_urgent(places: &mut Vec<Option<i64>>, next: i64, duration: Option<i64
     }
 }
 
+/// Forecast ordinary starts once both a project place and the account are
+/// available. Account gates cannot reserve a place before opening; among
+/// eligible items the original queue order still decides.
+fn after_gates<'a>(
+    places: &mut [Option<i64>],
+    limit: usize,
+    waiting: &[(i64, &'a str, Option<i64>)],
+) -> Vec<(&'a str, i64)> {
+    let mut gates: Vec<_> = (0..waiting.len()).collect();
+    gates.sort_unstable_by_key(|&i| (waiting[i].0, i));
+    let mut gates = gates.into_iter().peekable();
+    let mut eligible = BinaryHeap::<Reverse<usize>>::new();
+    let mut planned = Vec::new();
+    let mut time = i64::MIN;
+    while let Some((place, room)) = room_at(places, limit) {
+        time = time.max(room);
+        if eligible.is_empty() {
+            let Some(&next) = gates.peek() else { break };
+            time = time.max(waiting[next].0);
+        }
+        while let Some(&i) = gates.peek().filter(|&&i| waiting[i].0 <= time) {
+            gates.next();
+            eligible.push(Reverse(i));
+        }
+        let Some(Reverse(i)) = eligible.pop() else { break };
+        let (_, key, duration) = waiting[i];
+        places[place] = duration.map(|ms| time.saturating_add(ms));
+        planned.push((key, time));
+    }
+    planned
+}
+
 fn annotate_queue(
     channel: &Channel,
     topic: &str,
@@ -275,6 +307,7 @@ fn annotate_queue(
     places.resize(busy.saturating_add(idle), Some(next));
     let initial = room_at(&places, limit).map(|(_, at)| at);
     let mut simulated = slots.clone();
+    let mut future = Vec::new();
     for (key, task) in hand_out::queue_order(
         channel,
         candidates.keys().filter_map(|key| {
@@ -301,22 +334,25 @@ fn annotate_queue(
             o.facts.admission = Some(Kind::Places);
         }
         if c.route.is_none() {
-            // If two independent gates are known, the later one wins.
-            let room = if task.urgent {
-                Some(next)
-            } else {
-                room_at(&places, limit).map(|(_, at)| at)
-            };
-            if let Some(at) = c.at
-                && let Some(place) = room
-            {
-                o.facts.estimate = Some(at.saturating_add(MINUTE).max(place));
+            if let Some(at) = c.at {
+                let ready_at = at.saturating_add(MINUTE).max(next);
+                if task.urgent {
+                    o.facts.estimate = Some(ready_at);
+                } else {
+                    future.push((ready_at, key.as_str(), o.duration));
+                }
             }
             continue;
         }
         // Account capacity/pacing may be consumed by an item earlier in the
         // queue. Do not promise the next minute after that happens.
         if let Some(route) = ready {
+            if !by_member && !task.urgent
+                && room_at(&places, limit).is_none_or(|(_, room)| room > next)
+            {
+                future.push((next, key.as_str(), o.duration));
+                continue;
+            }
             let start = if by_member {
                 Some(next)
             } else if task.urgent {
@@ -331,6 +367,15 @@ fn annotate_queue(
             }
         }
         if o.facts.estimate.is_none() && !full {
+            o.facts.admission = Some(Kind::Places);
+        }
+    }
+    for (key, at) in after_gates(&mut places, limit, &future) {
+        observations.get_mut(key).expect("known task").facts.estimate = Some(at);
+    }
+    for (_, key, _) in future {
+        let o = observations.get_mut(key).expect("known task");
+        if o.facts.estimate.is_none() && o.facts.admission == Some(Kind::Queue) {
             o.facts.admission = Some(Kind::Places);
         }
     }

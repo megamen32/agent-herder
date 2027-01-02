@@ -661,10 +661,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             }
             if let Some(requested) = args.start {
                 let (models, _) = worker_models::file::read(store);
-                let (mut models, limits, targets) = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
-                if let Some(jobs) = jobs.filter(|_| models.ladder.is_some()) {
-                    models.tried = super::model_results_read::tried(store, jobs);
-                }
+                let (models, limits, targets) = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
+                let models = super::model_results_read::with_ladder_results(models, store, jobs);
                 let mut slots = hand_out::Slots::read(&models, limits, &targets, store, jobs, ctx.now_ms).map_err(io)?;
                 let members: std::collections::BTreeSet<String> = models.places.values().flat_map(|place| place.members.clone()).collect();
                 if !members.is_empty() {

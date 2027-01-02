@@ -384,7 +384,7 @@ fn goal_list_reserves_project_places_after_a_known_account_reset() {
 
 #[test]
 fn goal_list_uses_saved_ladder_results_to_explain_an_available_route() {
-    use crate::application::{automation_jobs::JobRegistry, coordination::goals};
+    use crate::application::{automation_jobs::JobRegistry, coordination::mailbox::call_with_jobs};
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path());
     let path = store.topic_path("ladder").unwrap();
@@ -410,7 +410,7 @@ fn goal_list_uses_saved_ladder_results_to_explain_an_available_route() {
     let jobs = JobRegistry::open(dir.path().join("jobs.json")).unwrap();
     let context = ctx("ladder-result");
     let list_why = || {
-        let response = goals::call(
+        let response = call_with_jobs(
             &store, "goal_list", json!({"topic":"ladder","id":"next","brief":false}), &context, Some(&jobs),
         ).unwrap();
         response["item"]["why"].clone()

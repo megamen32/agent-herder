@@ -110,6 +110,18 @@ fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<
     out
 }
 
+/// The same measured ladder for dispatch and read-only wait explanations.
+pub(super) fn with_ladder_results(
+    mut models: super::worker_models::WorkerModels,
+    store: &ChannelStore,
+    jobs: Option<&JobRegistry>,
+) -> super::worker_models::WorkerModels {
+    if let Some(jobs) = jobs.filter(|_| models.ladder.is_some()) {
+        models.tried = tried(store, jobs);
+    }
+    models
+}
+
 /// How often each model solved an item of each size at the first try, and how often not.
 pub fn tried(store: &ChannelStore, jobs: &JobRegistry) -> BTreeMap<(String, Size), (u32, u32)> {
     let (asks, sizes, _) = inputs(store, jobs);

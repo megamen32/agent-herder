@@ -109,6 +109,26 @@ fn project_room_counts_excess_and_does_not_assume_unknown_release_times() {
 }
 
 #[test]
+fn future_starts_follow_account_availability_then_queue_order() {
+    let waiting = [
+        (14, "first", Some(5)),
+        (11, "second", Some(5)),
+        (13, "third", None),
+        (15, "fourth", Some(5)),
+    ];
+    let mut places = [Some(1)];
+    assert_eq!(
+        after_gates(&mut places, 1, &waiting),
+        [("second", 11), ("first", 16), ("third", 21)],
+    );
+    let mut places = [Some(1), Some(1)];
+    assert_eq!(
+        after_gates(&mut places, 2, &waiting),
+        [("second", 11), ("third", 13), ("first", 16), ("fourth", 21)],
+    );
+}
+
+#[test]
 fn overbooked_project_predicts_the_release_that_actually_opens_room() {
     let events = concat!(
         r#"{"type":"task","id":"a","from":"herder-hands-a","state":"active","at":"1970-01-01T00:01:00Z","text":"А","size":"S"}"#,

@@ -66,6 +66,7 @@ impl Schedule {
         };
         let (models, _) = worker_models::file::read(store);
         let (models, limits, targets) = worker_limits::cached_for_explanation(store, models, now / 1000);
+        let models = model_results_read::with_ladder_results(models, store, jobs);
         let observed = Slots::read(&models, limits.clone(), &targets, store, jobs, now);
         let occupancy_unread = observed.is_err();
         let mut slots = observed
