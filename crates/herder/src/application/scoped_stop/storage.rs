@@ -18,12 +18,20 @@ impl ScopedAuthority {
         &self,
         wait: std::time::Duration,
     ) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
+        self.lock_bounded_with(wait, |_| GateError::Unavailable)
+    }
+
+    pub(super) fn lock_bounded_with(
+        &self,
+        wait: std::time::Duration,
+        store_error: fn(rusqlite::Error) -> GateError,
+    ) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
         if wait.is_zero() {
             return self.lock();
         }
         let deadline = std::time::Instant::now() + wait;
         loop {
-            match self.lock_queued(Wait::Until(deadline), |_| GateError::Unavailable) {
+            match self.lock_queued(Wait::Until(deadline), store_error) {
                 Err(GateError::Busy) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }

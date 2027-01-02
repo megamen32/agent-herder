@@ -22,6 +22,41 @@ clients, take an online backup, run `PRAGMA wal_checkpoint(TRUNCATE)` and verify
 the busy result is zero. Then run `PRAGMA journal_mode=DELETE` and verify `delete`
 on a fresh connection before starting the older binary. Never delete sidecars by hand.
 
+## Lost or replaced WAL
+
+The owner holds exclusive admission on \`state.db.herder-writer.lock\`, and other
+versions with this fence may only open the live store read-only. Do not remove the
+lock file while any process may be using it. The owner also keeps a SQLite
+connection open with a SHARED main-file lock. SQLite's \`sqlite3WalClose\` must get
+an EXCLUSIVE main-file lock before unlinking the WAL and SHM, so older binaries
+that do not know about the admission lock cannot remove them via last close.
+This does not make arbitrary legacy writes or shell file operations safe.
+
+The owner checks the device and inode of its main database, WAL and SHM on
+checkout, on writer return, and on the WAL mover's idle tick. A missing WAL is
+relinked from a private hard link only if the original database and SHM are still
+in place and nothing occupies the WAL name. Never copy a different WAL into
+place. If a file was replaced, the owner preserves the replacement and pauses
+store access rather than writing to two histories. The
+\`authority operation=recover\` report names the fresh SQLite snapshot; it is not
+automatically merged or promoted over the live database. Compare the snapshot and
+the named files before authorizing a restart with a replacement. A process killed
+before detecting an unlink can leave a private \`.herder-wal-pin-*/wal\` behind:
+retain it for reconciliation; never automatically replay an old pin. Only a
+\`recovered.sqlite\` file (not a \`.tmp\` file) is a published snapshot.
+
+### 31 December 2026 incident on server-100
+
+The rescued main database has an 08:42 MSK last-write timestamp. The reported
+first checkpoint I/O error is at 08:48, before the 08:59:59 start of release
+\`4f6c3653\`. In \`cad7d1f3e\`, \`store/authority_wal.rs::checkpoint\` opened a new
+read-write SQLite connection and there was no lifetime WAL admission fence.
+SQLite last-close cleanup is a possible deletion mechanism, not evidence that
+it happened in that interval: even that code needs an exclusive main-file
+lock to unlink the WAL. The retained system and command logs reviewed for
+08:42–08:48 did not identify an unlink, copy, or restore of the file. The
+retained audit logs do not reach the incident. Attribution remains unknown.
+
 ## PostgreSQL cutover
 
 Move when multiple hosts must write, or queue timeouts persist after long writer
