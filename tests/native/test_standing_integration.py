@@ -23,6 +23,8 @@ class FakeGitHub:
         self.merges = []
         self.conflicts = set()
         self.tip_age = 0
+        self.jobs = []
+        self.reruns = []
 
     def age(self, _tip):
         return self.tip_age
@@ -32,6 +34,13 @@ class FakeGitHub:
 
     def receipt(self, _tip):
         return self.run
+
+    def run_jobs(self, _run):
+        return self.jobs
+
+    def rerun_failed(self, run, _tip):
+        self.reruns.append(run["id"])
+        self.run = dict(run, status="queued", run_attempt=run["run_attempt"]+1)
 
     def certified(self, member, base):
         return self.statuses.get(tuple(member)) == ('success', 'Passed on ' + base)
@@ -197,6 +206,59 @@ class StandingIntegrationTest(unittest.TestCase):
         self.assertEqual(len(gh.published), 1)
         self.tick(gh, pushed)
         self.assertEqual(gh.published[-1]["group"], pushed)
+
+    def test_abandoned_runner_reruns_base_probe_once_without_blame(self):
+        gh = FakeGitHub()
+        members = pulls(1)
+        self.tick(gh, members)
+        gh.finish("failure")
+        self.tick(gh, members)
+        self.assertEqual(gh.manifest["group"], [])
+        gh.finish("failure")
+        gh.run.update(id=53326626832, run_attempt=1)
+        gh.jobs = [
+            dict(name="fleet / integration-macos / macos (macos-15, aarch64-apple-darwin) / hosted / macos-15",
+                 status="completed", conclusion="cancelled"),
+            dict(name="Browser fixture and ChatGPT recovery", status="completed", conclusion="failure"),
+            dict(name="fleet / Rust core tests", status="completed", conclusion="success"),
+        ]
+        result = queue.tick(gh, "merge", members, [])
+        self.assertIn("rerun", result)
+        self.assertEqual(gh.reruns, [53326626832])
+        self.assertEqual(gh.statuses, {})
+        self.assertEqual(len(gh.published), 2)
+        self.tick(gh, members)  # The next tick sees the same run queued.
+        self.assertEqual(gh.reruns, [53326626832])
+        gh.finish("failure")
+        gh.run.update(id=53326626832, run_attempt=2)
+        result = queue.tick(gh, "merge", members, [])
+        self.assertIn("fails without any PR", result)
+        self.assertEqual(gh.reruns, [53326626832])
+        self.assertEqual(gh.statuses, {})
+
+    def test_abandoned_runner_does_not_hide_a_real_failure_or_retest_stale_batch(self):
+        summary = dict(name="Browser fixture and ChatGPT recovery", status="completed", conclusion="failure")
+        cancelled = dict(name="fleet / integration-macos", status="completed", conclusion="cancelled")
+        for jobs, attempt, stale in [
+            ([summary, cancelled, dict(name="fleet / Rust core tests", status="completed", conclusion="failure")], 1, False),
+            ([summary, cancelled, dict(name="fleet / Browser fixture and ChatGPT recovery", status="completed", conclusion="failure")], 1, False),
+            ([summary], 1, False),
+            ([summary, cancelled], 2, False),
+            ([summary, cancelled], 1, True),
+        ]:
+            with self.subTest(jobs=jobs, attempt=attempt, stale=stale):
+                gh = FakeGitHub()
+                members = pulls(1)
+                self.tick(gh, members)
+                gh.finish("failure")
+                gh.run.update(id=17, run_attempt=attempt)
+                gh.jobs = jobs
+                if stale:
+                    gh.base = "moved"
+                self.tick(gh, members)
+                self.assertEqual(gh.reruns, [])
+                self.assertEqual(len(gh.published), 2)
+                self.assertEqual(gh.statuses, {})
 
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()
