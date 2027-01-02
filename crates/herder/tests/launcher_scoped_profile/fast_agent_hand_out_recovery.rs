@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 /// original admitted turn, not adopt an unrelated session or repeat the item.
 #[test]
 fn trusted_owner_other_ahap_types_fast_agent_hand_out_keeps_the_admitted_turn_across_worker_cut() {
-    for case in ["lease", "marker", "worktree", "missing"] {
+    for case in ["lease", "marker", "worktree", "missing", "missing-expired"] {
         let f = Fixture::new();
         f.migrate_v4();
         let workspace = f.root.join("workspace");
@@ -73,7 +73,7 @@ if not (home/'started').exists():
         snapshot(sid, raw)
     (home/'cutting').touch()
     os.kill(os.getpid(), signal.SIGKILL)
-assert case != 'missing'
+assert not case.startswith('missing')
 assert row()['turn'] == (home/'original-turn').read_text()
 assert (work/'saved-work').read_text() == 'first generation'
 assert 'Your turn was cut off' in raw and 'fixture original brief' in raw
@@ -157,8 +157,28 @@ print(json.dumps({'outcome':'done','result':'resumed fixture work',
             std::thread::sleep(Duration::from_millis(25));
         };
         stop_opencode_fixture_owner(owner);
-        if case == "missing" {
+        if case.starts_with("missing") {
             fs::rename(&workspace, f.root.join("moved-workspace")).unwrap();
+        }
+        if case == "missing-expired" {
+            // Simulate elapsed downtime at the persisted dispatch boundary.
+            // A stop retry is already deferred; the first poll must report
+            // what happened to the admitted turn, not issue a new stop.
+            WorkflowApplication::open_jobs(&f.db)
+                .unwrap()
+                .update(id, |job| {
+                    let calls = job.result.as_mut().unwrap()["dispatch"]
+                        .as_object_mut()
+                        .unwrap();
+                    let dispatch = calls
+                        .values_mut()
+                        .find(|call| call["turn_id"].is_string())
+                        .unwrap();
+                    dispatch["started_at"] = json!(0);
+                    dispatch["stop_retry_at"] = json!(u64::MAX);
+                })
+                .unwrap()
+                .expect("admitted hand-out still exists");
         }
         // The fake CLI only cuts its own verified parent and itself.
         fs::write(f.root.join("cut"), "").unwrap();
@@ -195,7 +215,7 @@ print(json.dumps({'outcome':'done','result':'resumed fixture work',
             }),
             "{case}: {trail}"
         );
-        if case == "missing" {
+        if case.starts_with("missing") {
             assert_eq!(task["standing"], "free", "{task}");
             assert!(
                 task["note"]
