@@ -191,4 +191,15 @@ function whoDoesWhat(box, { live, done }, tasks, work, { el, track, link, folded
   folded(part, "Готово за последние 24 часа", done, row => person(row, el, openChat));
   box.append(part);
 }
+function showWorking(box, work, noRuns, { folded, line, el, track, link }) {
+  folded(box, "Сейчас в работе", work, r => {
+    const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
+    if (!noRuns && r.step !== null) {
+      li.append(track(r));
+      if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));
+      if (r.pr) li.append(link(r.pr));
+    }
+    return li;
+  }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
+}
 </script>

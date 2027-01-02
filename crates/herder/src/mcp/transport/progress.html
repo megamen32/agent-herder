@@ -163,7 +163,7 @@ function view(tasks, waiting, running, failed, now, project) {
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
   const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id)), byKey = keyed(all);
   const serves = t => { const up = arr(t.path).at(-1); return up ? titleOf(byKey.get(keyOf(t.topic, up))) || up : ""; };
-  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), kind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
+  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), kind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t), deferral: dateLabel(t) });
   const out = { asks: [], answered: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
     const active = statusOf(t) === "в работе";
@@ -212,7 +212,10 @@ const keyed = tasks => new Map(arr(tasks).map(t => [keyOf(t.topic, t.id), t]));
 const titleOf = t => { const label = t && itemLabel(t); return label?.title || label?.what || ""; };
 const dateOf = due => { const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(due || "")); return m ? m[3] + "." + m[2] + "." + m[1] : ""; };
 const NEED = { owner: "ждёт вас", decide: "решается следующий шаг", moving: "движется", closed: "цель достигнута" };
-const later = t => dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено";
+const dateLabel = t => t.dueBy === "agent_advisory" ? later(t, "отложил агент") + " (не задерживает раздачу)"
+  : t.standing === "later" || t.need === "later"
+    ? later(t, { owner: "отложил владелец", agent: "отложил агент", hand_out: "пауза раздачи" }[t.dueBy] || (t.remind ? "отложил владелец" : "")) : "";
+const later = (t, label = "отложено") => label && (dateOf(t.due) ? label + " до " + dateOf(t.due) : label);
 function statusOf(t) {
   if (t.blockedHandler) return t.blockedHandler.kind === "owner" ? "ждёт вас" : "застряло";
   if (t.needsOwner || t.need === "owner") return "ждёт вас";
@@ -318,7 +321,7 @@ function plan(tasks, project) {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
     return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: Math.min(rankOf(status), ...kids.map(k => k.rank)), branch: !!(t.level || t.need || kids.length),
-      limb: isLimb(t), detail: itemLabel(t).detail, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
+      limb: isLimb(t), detail: itemLabel(t).detail, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), deferral: dateLabel(t), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
@@ -543,7 +546,7 @@ const knot = (n, cls, onOpen = () => {}) => {
     if (did > 24) dots.append(el("span", "dim did", "+" + (did - 24)));
     rest.forEach(kind => dots.append(mark(kind, " rest"))); box.append(dots);
   }
-  [!n.context && n.status + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note, n.detail].filter(Boolean)
+  [!n.context && n.status + (n.counts ? ": " + n.counts : ""), !n.context && n.deferral, n.measure, n.note && "Решение: " + n.note, n.detail].filter(Boolean)
     .forEach(text => more.append(el("p", "what detail", text)));
   more.append(sayTo(n)); box.append(more);
   toggles(face, n.key, open => { more.hidden = !open; box.classList.toggle("open", open); onOpen(open); });
@@ -555,7 +558,7 @@ const twigs = (key, kids) => {
   kids.forEach((k, i) => {
     const li = el("li"), face = el("button", "leaf"), note = el("div", "more");
     if (!k.context) face.append(mark(k.kind));
-    face.append(el("span", "", k.title || k.id));
+    face.append(el("span", "", !k.context && k.deferral ? (k.title || k.id) + " · " + k.deferral : k.title || k.id));
     if (!k.context) face.append(el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
     [!k.context && k.status, k.measure, k.note, k.detail].filter(Boolean).forEach(text => note.append(el("p", "what detail", text)));
     toggles(face, k.key, open => { note.hidden = !open; });
@@ -647,17 +650,9 @@ function draw() {
   const distinct = rows => rows.filter(r => !activityNow.mirrored.has(activityKey(r.topic, r.id)));
   whoDoesWhat(box, activityNow, got.tasks, noRuns ? [] : seen.work, { el, track, link, folded, openChat: url => ask("ui/open-link", { url }).catch(() => {}) });
   planned(box, filterPlan(roots, hidden));
-  folded(box, "Сейчас в работе", distinct(v.work), r => {
-    const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
-    if (!noRuns && r.step !== null) {
-      li.append(track(r));
-      if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));
-      if (r.pr) li.append(link(r.pr));
-    }
-    return li;
-  });
+  showWorking(box, distinct(v.work), noRuns, { folded, line, el, track, link });
   folded(box, "Застряло", distinct(v.stuck), r => { const li = line({ ...r, detail: [r.note, r.detail].filter(Boolean).join("\n") }, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); return li; });
-  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
+  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); if (r.deferral) li.append(el("p", "dim", r.deferral)); return li; };
   folded(box, "В очереди", v.queue.filter(r => r.kind === "open"), waiting);
   folded(box, "Отложено", v.queue.filter(r => r.kind === "later"), waiting);
   folded(box, "Агенты ведут сами", distinct(v.rest), waiting);

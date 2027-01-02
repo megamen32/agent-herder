@@ -203,6 +203,77 @@ fn blocked_items_have_one_named_handler_through_mailbox_and_goal_list() {
 }
 
 #[test]
+fn only_owner_puts_off_a_wish_in_hand_out() {
+    use crate::application::coordination::timestamp;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let settings = json!({
+        "sizes":{"S":["small"]}, "places":{"small":{"instance":"oc"}},
+        "projects":{"t":{"folder":dir.path()}}
+    });
+    std::fs::write(dir.path().join("worker-models.json"), settings.to_string()).unwrap();
+    let run = |ms: i64, mut args: serde_json::Value| {
+        let name = if args.get("me").is_some() { "goal_set" } else { "goal_list" };
+        args["topic"] = json!("t");
+        let mut context = ctx(&format!("date-{ms}"));
+        context.at = timestamp(ms);
+        context.now_ms = ms;
+        call(&store, name, args, &context).unwrap()
+    };
+    let agent = run(1, json!({
+        "id":"agent-date","me":"agent","text":"Owner’s first wish","gain":"owner","size":"S",
+        "state":"open","due":"1970-01-08","remind":true,"until":"when convenient"
+    }));
+    assert_eq!(agent["task"]["due"], "1970-01-08");
+    assert_eq!(agent["task"]["dueBy"], "agent_advisory");
+    assert_eq!(agent["task"]["standing"], "free");
+    assert_ne!(agent["task"]["remind"], true);
+    assert!(agent["hint"].as_str().unwrap().contains("отложил агент"));
+    let owner = run(2, json!({
+        "id":"owner-date","me":"agent","text":"Owner’s other wish","gain":"owner","size":"S",
+        "state":"open","due":"1970-01-08","ownerDue":"«Начинайте 8 января»"
+    }));
+    assert_eq!(owner["task"]["due"], "1970-01-08");
+    assert_eq!(owner["task"]["dueBy"], "owner");
+    assert_eq!(owner["task"]["standing"], "later");
+    let batch = run(3, json!({"start":4}))["start"].clone();
+    assert_eq!(batch.as_array().unwrap().len(), 1);
+    assert_eq!(batch[0]["id"], "agent-date");
+    assert_eq!(run(4, json!({"me":batch[0]["me"], "id":"agent-date","state":"active"}))["task"]["state"], "active");
+    let ci = run(5, json!({
+        "id":"agent-date","me":batch[0]["me"],"state":"open","assignee":"",
+        "due":"1970-01-09","note":"GitHub compiles its draft PR"
+    }));
+    assert_eq!(ci["task"]["dueBy"], "hand_out");
+    assert_eq!(ci["task"]["standing"], "later");
+    assert!(ci["task"]["until"].is_null());
+    assert_eq!(run(6, json!({"start":4}))["start"], json!([]));
+}
+
+#[test]
+fn only_owner_puts_off_closing_a_plan_names_uncovered_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let set = |mut args: serde_json::Value, nonce: &str| {
+        args["topic"] = json!("t");
+        args["me"] = json!("lead");
+        call(&store, "goal_set", args, &ctx(nonce)).unwrap()
+    };
+    set(json!({"id":"plan","level":"direction","text":"ExManager specification","planPoints":[
+        {"text":"Covered point","item":"child"},
+        {"text":"Skipped point","notDoneBecause":"Replaced by a built-in feature"},
+        {"text":"Event inventory"},
+        {"text":"Event handoff","item":"missing"}
+    ]}), "plan");
+    set(json!({"id":"child","parent":"plan","text":"Implementation","state":"done","note":"verified"}), "child");
+    let closed = set(json!({"id":"plan","state":"done","note":"Outcome verified"}), "close");
+    assert_eq!(closed["task"]["state"], "done");
+    let hint = closed["hint"].as_str().unwrap();
+    assert!(hint.contains("Event inventory") && hint.contains("Event handoff"), "{hint}");
+    assert!(!hint.contains("Covered point") && !hint.contains("Skipped point"), "{hint}");
+}
+
+#[test]
 fn goal_list_opt_in_questions_shows_only_current_unanswered_first_lines() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();

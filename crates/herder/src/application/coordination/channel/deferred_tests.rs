@@ -89,6 +89,30 @@ fn work_put_off_wakes_its_author_first_and_then_is_free() {
 }
 
 #[test]
+fn agent_advisory_date_keeps_a_mailed_member_reserved() {
+    let mut advisory = put_off("author");
+    advisory.due_by = Some(super::super::DueBy::AgentAdvisory);
+    let file = step("", at(-HOUR), advisory);
+    assert_eq!(now_standing(&file, at(-HOUR)), Standing::Free, "advisory dates do not delay hand-out");
+
+    let claimed = step(&file, at(-HOUR), line("herder-hands-run-1", "keys", Some(GoalState::Active)));
+    let transfer = TaskLine {
+        assignee: Some("member".into()),
+        ..line("member", "keys", Some(GoalState::Open))
+    };
+    let file = step(&claimed, at(0), transfer);
+    let channel = fold(&file);
+    assert_eq!(channel.tasks["keys"].due_by, Some(super::super::DueBy::AgentAdvisory));
+    assert!(channel.tasks["keys"].member_reservation);
+
+    assert_eq!(standing(&channel, &channel.tasks["keys"], at(2 * HOUR)), Standing::Asked);
+    assert!(offers(&channel, "other", at(2 * HOUR)).is_empty());
+    assert_eq!(offers(&channel, "member", at(2 * HOUR)).len(), 1);
+    assert_eq!(standing(&channel, &channel.tasks["keys"], at(HOLD_MS)), Standing::Free);
+    assert_eq!(offers(&channel, "other", at(HOLD_MS)).len(), 1, "an expired reservation frees the task");
+}
+
+#[test]
 fn putting_off_again_moves_the_time_and_asks_the_one_who_did_it() {
     let file = step(DOT, at(-HOUR), put_off("author"));
     let (file, _) = remind(&file, at(0));

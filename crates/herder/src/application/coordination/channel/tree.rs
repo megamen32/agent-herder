@@ -184,7 +184,7 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if let Some(at) = look_at(task) {
         return if at > now_ms { Need::Later } else { Need::Decide { reason: CONDITION } };
     }
-    if ms(&task.due).is_some_and(|due| due > now_ms) {
+    if waits_for_time(task, now_ms) {
         return Need::Later;
     }
     let under = children(channel, task);
@@ -276,6 +276,10 @@ pub fn hint(channel: &Channel, task: &Task) -> Option<String> {
         }
     }
     if !task.goal.state.open() {
+        let missing = super::plan_points::uncovered(channel, task);
+        if !missing.is_empty() {
+            parts.push(format!("Closed with uncovered plan points:\n- {}", missing.join("\n- ")));
+        }
         let open: Vec<String> = below(channel, task).iter().filter(|child| child.goal.state.open()).map(|child| child.id.clone()).collect();
         if !open.is_empty() {
             parts.push(format!("Closed with open items under it: {}. Close or move them.", open.join(", ")));

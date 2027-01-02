@@ -9,6 +9,8 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 - Choose by gain to the owner: what they notice or asked for (`gain: owner` in the shared list), then what keeps herder working, tidying last. Set `gain` in `goal_set`. [Details](docs/agents/delivery.md#what-to-do-first)
 - Use the shared goal tree as the only list of wishes. In the same turn use `goal_set` (topic `agent-herder`, `parent`), with the owner’s own words first in `text`, the date and source link if available, and `gain: owner`. Always set `due` when putting work off; also set `remind: true` when the owner put it off. Start agent proposals with «Предложение агента <name>». Put standing requirements in this file. [Details](docs/goal-tree.md#wishes)
 
+- When turning a plan or spec into shared items, keep every source point in the parent's `planPoints` with its descendant item or the reason it is not done. For a date the owner gave, put their quote or message link in `ownerDue`. [Details](docs/goal-tree.md#put-off-work)
+
 ## Strict rules
 
 <!-- owner-rule:no-personal-phone-tests:2026-10-23:begin -->

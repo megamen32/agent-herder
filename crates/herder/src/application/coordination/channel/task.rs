@@ -61,6 +61,14 @@ pub struct TaskLine {
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_by: Option<super::DueBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_due: Option<String>,
+    #[serde(skip)]
+    pub date_from_goal_set: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_points: Option<Vec<super::PlanPoint>>,
     /// The hand-out's own look-again time, not a requested deferral.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub due_for_hand_out: bool,
@@ -146,6 +154,10 @@ pub struct Task {
     pub owner_said: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_by: Option<super::DueBy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plan_points: Vec<super::PlanPoint>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub due_for_hand_out: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -238,6 +250,16 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
     if given(&line.due).is_some_and(|due| parse_due(due).is_none()) {
         return Err("invalid_due");
     }
+    if line.owner_due.as_ref().is_some_and(|words| words.len() > 2048) {
+        return Err("invalid_owner_due");
+    }
+    if line.plan_points.as_ref().is_some_and(|points| points.len() > 200 || points.iter().any(|point|
+        point.text.trim().is_empty() || point.text.len() > 2048 ||
+        point.item.as_deref().is_some_and(|id| validate_member(id).is_err()) ||
+        point.not_done_because.as_ref().is_some_and(|why| why.len() > 2048)))
+    {
+        return Err("invalid_plan_points");
+    }
     let after = line.after.as_deref().unwrap_or_default();
     if after.len() > MAX_AFTER || after.iter().any(|id| validate_member(id).is_err()) {
         return Err("invalid_after");
@@ -311,7 +333,9 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         (Some(_), _) => assigned,
         (None, Some(GoalState::Active)) => Some(from.as_str()),
         // Who puts work off knows it best and is asked first when it is due.
-        (None, Some(GoalState::Open)) => due.map(|_| from.as_str()),
+        (None, Some(GoalState::Open)) => due
+            .filter(|_| line.due_by != Some(super::DueBy::AgentAdvisory))
+            .map(|_| from.as_str()),
         (None, Some(_)) => holder.or(Some(from.as_str())),
         (None, None) => holder,
     };
@@ -358,12 +382,20 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         member_reservation,
         tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
+        due_by: match &line.due {
+            Some(_) => given(&line.due).and(line.due_by),
+            None => current.and_then(|task| task.due_by),
+        },
+        plan_points: line.plan_points.unwrap_or_else(|| current.map_or_else(Vec::new, |task| task.plan_points.clone())),
         due_for_hand_out: match &line.due {
             Some(_) => line.due_for_hand_out && given(&line.due).is_some(),
             None => current.is_some_and(|task| task.due_for_hand_out),
         },
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
-        until: kept(&line.until, current.and_then(|task| task.until.clone())),
+        until: kept(&line.until, current
+            .filter(|task| !(line.due_by == Some(super::DueBy::HandOut)
+                && task.due_by == Some(super::DueBy::AgentAdvisory)))
+            .and_then(|task| task.until.clone())),
         remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
@@ -424,7 +456,7 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskDecision {
     pub task: Task,
-    /// This change saved herder's default date for put-off work.
+    /// Herder chose a date because the item was put off without a future date.
     pub defaulted_due: bool,
     /// Somebody else is on it, so nothing changed.
     pub held_by: Option<String>,
@@ -530,6 +562,8 @@ pub fn decide_task(
         line.due = Some(String::new());
     }
     let (mut line, defaulted_due) = super::remind::dated(current, line, clock.now_ms);
+    line = super::date_origin::classify(channel, current, line, clock.now_ms);
+    line.date_from_goal_set = false;
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;
     let unchanged = |held_by: Option<&str>| {

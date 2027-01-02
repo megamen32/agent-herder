@@ -14,7 +14,8 @@ pub mod address;
 mod attend;
 pub mod blocked;
 mod decide;
-mod deferred;
+mod date_origin;
+pub(super) mod deferred;
 mod follow;
 mod gather;
 mod goal;
@@ -26,6 +27,7 @@ mod owner_ask;
 mod owner_say;
 mod parse;
 mod plan;
+mod plan_points;
 pub mod planner;
 mod remind;
 pub mod session;
@@ -45,6 +47,8 @@ pub use decide::{
 /// Internal provenance for directed reports that are only read in the mailbox.
 pub(crate) const READ_ONLY_REPORT_VIA: &str = "mailbox-only";
 
+pub use date_origin::DueBy;
+pub use plan_points::PlanPoint;
 pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
 pub use follow::follow_hint;
 pub use gather::About;

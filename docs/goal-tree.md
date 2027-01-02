@@ -58,6 +58,8 @@ Put off means open, with a reason in `note` and what brings it back: a date (`du
 
 Put-off work always has a date, so that nothing is put off for ever: `until` or `remind` without a `due` that is still ahead gets one a week later, at 10:00 in Moscow (`remind.rs`). The answer of `goal_set` and the board show it («отложено до …»), and `due` changes it.
 
+**Whose date it is.** Give `ownerDue` with the owner's words setting this date or a link to their message setting it. The original wish alone is not evidence that the owner put it off. For `gain: owner` (also inherited), a date more than 24 hours away without this evidence is saved but advisory: `goal_set` warns, the board says «отложил агент», and the date and its associated reminder or condition do not hold hand-out. Other blockers still apply. The hand-out's own operational pause, for example while CI runs, is not a postponement of a wish. Existing dates are not reclassified on replay.
+
 If `goal_set` sets the date for you, its `hint` tells you the date and how to override it with `due`. The date is visible in the shared list.
 
 **What the owner put off** (`remind: true`) comes back to the owner. On its day herder writes the question «Вы откладывали: … Что делаем?» on the item, once; from then on it is an ordinary question of the board, and nobody starts the item meanwhile. «Делаем сейчас» frees it for the hand-out, «Напомнить через неделю» moves the date, «Больше не нужно» cancels it. Words of the owner's own go to whoever filed it, and until those are acted on the owner is asked again the next day. Whoever starts the item ends the reminder.
@@ -89,7 +91,7 @@ The end goal of herder, in the owner's words: one main coordinator that looks af
 
 ## Rules that follow
 
-- Closing a branch with open items under it works and names them in `hint`.
+- When turning a plan or specification into shared items, register every source point on the parent with `planPoints` (the whole inventory): `{"text":"<point>","item":"<descendant-id>"}` or `{"text":"<point>","notDoneBecause":"<why>"}`. Leave points that have neither in the inventory as `{"text":"<point>"}`, not out of the list. Closing the parent succeeds and names the uncovered points in `hint`, including those whose linked item does not exist under it. Closing with open descendants still names them separately.
 - Open items below a cancelled branch are not handed out. Opening the branch again brings them back.
 - An item without `gain` takes that of the nearest branch above it.
 - A worker's prompt says in one line per level what its item is for.

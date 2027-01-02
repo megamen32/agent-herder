@@ -72,6 +72,8 @@ pub(super) struct SetArgs {
     choice: Option<Choice>,
     say: Option<String>,
     due: Option<String>,
+    owner_due: Option<String>,
+    plan_points: Option<Vec<super::channel::PlanPoint>>,
     #[serde(default)]
     due_for_hand_out: bool,
     after: Option<Vec<String>>,
@@ -228,6 +230,10 @@ pub(super) fn item_decision(
         choice: args.choice.clone().filter(|choice| !choice.answer.trim().is_empty()),
         owner_said: args.say.clone(),
         due: args.due.clone(),
+        due_by: None,
+        owner_due: args.owner_due.clone(),
+        date_from_goal_set: args.due.is_some() || args.remind == Some(true) || args.until.is_some(),
+        plan_points: args.plan_points.clone(),
         due_for_hand_out: args.due_for_hand_out && hand_out::is_hands(me),
         after: args.after.clone(),
         until: args.until.clone(),
@@ -354,11 +360,11 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     }
     // A planner's answer on a branch or an item put off `until` is a decision,
     // not proof of work. A lost planner (no brief revision) keeps its normal retry.
-    if (!worker_lost || expected.is_none()) && (super::channel::tree::branch(channel, task) || task.until.is_some()) {
+    if (!worker_lost || expected.is_none()) && (super::channel::tree::branch(channel, task) || super::channel::deferred::look_at(task).is_some()) {
         let mut goal = line.goal;
         if task.goal.state == super::channel::GoalState::Active {
             goal.state = Some(super::channel::GoalState::Open);
-            if task.needs_owner || task.due.as_deref().and_then(super::channel::parse_due).is_some_and(|due| due > now_ms) {
+            if task.needs_owner || super::channel::deferred::waits_for_time(task, now_ms) {
                 goal.note = task.goal.note.clone();
             } else {
                 goal.note = Some(answer.result.clone());
@@ -369,15 +375,18 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let change = hand_out::change(task, answer, now_ms);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
+    let internal = change.due.is_some();
+    let due_by = if internal { Some(super::channel::DueBy::HandOut) } else { line.due_by };
+    let date_from_goal_set = !internal && line.date_from_goal_set;
     // The unchecked draft is herder's own recheck timer. A lost worker's
     // safety pause or a provider's quota hold is not a check wait.
-    let due_for_hand_out = if change.due.is_some() {
+    let due_for_hand_out = if internal {
         answer.outcome == hand_out::Ended::Unchecked
     } else {
         line.due_for_hand_out
     };
     let due = change.due.or(line.due);
-    TaskLine { size: change.size, assignee: change.assignee, due, due_for_hand_out, trial, tries: change.tries, without_gpt, goal, ..line }
+    TaskLine { size: change.size, assignee: change.assignee, due, due_by, date_from_goal_set, due_for_hand_out, trial, tries: change.tries, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -555,26 +564,19 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let task = if decided.task.size.is_some() && decided.task.goal.state.open() {
                     with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task, &Default::default())
                 } else { task };
-                let hint = follow_hint(&decided.task).filter(|_| follows)
-                    .or(plan)
-                    .or_else(|| owner_hint(&decided.task))
-                    .or_else(|| missing_context(&decided.task).map(Into::into));
-                let hint = match decided.task.due.as_deref().filter(|_| decided.defaulted_due) {
-                    Some(due) => {
-                        let date_hint = format!("Herder set the review date to {due} (one week ahead). Pass `due` to choose another date (YYYY-MM-DD or RFC 3339).");
-                        Some(match hint {
-                            Some(hint) => format!("{date_hint}\n{hint}"),
-                            None => date_hint,
-                        })
-                    }
-                    None => hint,
-                };
+                let hint = follow_hint(&decided.task).filter(|_| follows);
+                let warning = (decided.task.due_by == Some(super::channel::DueBy::AgentAdvisory))
+                    .then(|| "Saved as an agent's suggested date (отложил агент), not an owner's deferral. It does not delay hand-out.".to_owned());
+                let date_hint = decided.task.due.as_deref().filter(|_| decided.defaulted_due)
+                    .map(|due| format!("Herder set the review date to {due} (one week ahead). Pass `due` to choose another date (YYYY-MM-DD or RFC 3339)."));
+                let hints: Vec<_> = [warning, date_hint, plan, hint].into_iter().flatten().collect();
+                let hint = (!hints.is_empty()).then(|| hints.join("\n"));
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({
                     "task": task,
                     "told": decided.told,
                     "wake": wake,
-                    "hint": hint,
+                    "hint": hint.or_else(|| owner_hint(&decided.task)).or_else(|| missing_context(&decided.task).map(Into::into)),
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
@@ -583,7 +585,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.due_for_hand_out || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.due_for_hand_out || args.owner_due.is_some() || args.plan_points.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required".into());
             }
             let session = ctx.session.as_deref().map(canonical).or(own_session);

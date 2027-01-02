@@ -54,7 +54,7 @@ pub fn parse_due(due: &str) -> Option<i64> {
 }
 
 fn due_ms(task: &Task) -> Option<i64> {
-    task.due.as_deref().and_then(parse_due)
+    task.due.as_deref().filter(|_| task.due_by != Some(super::DueBy::AgentAdvisory)).and_then(parse_due)
 }
 
 fn changed_ms(task: &Task) -> Option<i64> {
@@ -65,6 +65,7 @@ fn changed_ms(task: &Task) -> Option<i64> {
 /// its date when that was set after its last change, else a week after that
 /// change. `None`: it has no condition.
 pub fn look_at(task: &Task) -> Option<i64> {
+    if task.due_by == Some(super::DueBy::AgentAdvisory) { return None; }
     task.until.as_deref().map(str::trim).filter(|until| !until.is_empty())?;
     let changed = changed_ms(task).unwrap_or_default();
     Some(due_ms(task).filter(|due| *due > changed).unwrap_or(changed + LOOK_AGAIN_MS))
@@ -202,6 +203,7 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
             letters.push((to, text, nonce, About::of(&task.id, true)));
             continue;
         }
+        if due_ms(task).is_none() { continue; }
         let Some(due) = task.due.as_deref() else { continue };
         let free = match standing(channel, task, clock.now_ms) {
             _ if task.goal.state != GoalState::Open => continue,
