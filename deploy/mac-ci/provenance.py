@@ -101,23 +101,33 @@ def public_api(path=""):
         return json.loads(data)
 
 
-def verify_run(run_id, attempt, source, watch, *, api=public_api, fresh=False, now=None):
+def select_batch_job(jobs, source, watch, *, now, fresh):
+    """Select the actual in-progress batch offer; all observations are explicit."""
     try:
-        repository = api()
-        run = api(f"actions/runs/{run_id}")
-        if not (run["id"] == run_id and run["run_attempt"] == attempt and run["head_sha"] == source):
-            return None
         name = f"Mac request aarch64-apple-darwin batch {source} false {watch}"
-        jobs = api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
         job = next((x for x in jobs if x["name"].rsplit(" / ", 1)[-1] == name
                     and x["status"] == "in_progress"), None)
         if job is None:
             return None
         if fresh:
             started = datetime.fromisoformat(job["started_at"].replace("Z", "+00:00"))
-            clock = now or datetime.now(timezone.utc)
-            if not 0 <= (clock - started).total_seconds() <= 90:
+            if not 0 <= (now - started).total_seconds() <= 90:
                 return None
+        return job
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def verify_run(run_id, attempt, source, watch, *, api=public_api, fresh=False, now=None):
+    try:
+        repository = api()
+        run = api(f"actions/runs/{run_id}")
+        if not (run["id"] == run_id and run["run_attempt"] == attempt and run["head_sha"] == source):
+            return None
+        jobs = api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+        clock = now if now is not None else datetime.now(timezone.utc)
+        if select_batch_job(jobs, source, watch, now=clock, fresh=fresh) is None:
+            return None
         return collect(api, run, repository)
     except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError):
         return None

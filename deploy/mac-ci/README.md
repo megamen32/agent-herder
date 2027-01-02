@@ -49,8 +49,8 @@ Mac is unavailable, the ordinary hosted job runs the entire leg.
 
 ## Install / disable
 
-1. On the Mac, copy `install.sh`, `worker.py`, and `uninstall.sh` into a
-   staging directory under `~/.herder-mac-ci` and run
+1. On the Mac, copy `install.sh`, `worker.py`, `provenance.py`, and
+   `uninstall.sh` into a staging directory under `~/.herder-mac-ci` and run
    `bash install.sh macbook-m1-node arm64 2 "$HOME/.local/bin"` there. Remove
    the staging copies. This stages the worker and settings only.
 2. On server-100, verify the existing host-key-pinned SSH route, without a
