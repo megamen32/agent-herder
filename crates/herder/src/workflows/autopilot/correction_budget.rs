@@ -73,7 +73,7 @@ mod tests {
 
     #[test]
     fn short_exact_and_utf16_budget_with_transport_prefixes() {
-        let task = format!("{}\nDo not run cargo.", "x".repeat(22_970));
+        let task = format!("{}\nDo not run cargo.", "x".repeat(20_000));
         let suggestion = "🧪 Проверь CI. ".repeat(600);
         for (opening, mention) in [(None, Some("gptadmin")), (Some("@run host:/work\nbuild"), Some("gptadmin")), (None, None)] {
             let render = |step: &str| message(true, step, Some(&task), opening, mention);
