@@ -7,12 +7,12 @@ NOT_BY_HAND_ON_MAIN = "(github.event_name != 'workflow_dispatch' || github.ref !
 
 
 def jobs_without_guard(text: str) -> list:
-    """Pure: jobs that a manual run on main would start. PR-only jobs never start there."""
+    """Pure: jobs that a manual run on main would start. PR- and push-only jobs never start there."""
     jobs = re.split(r"^  (?=[\w-]+:\n)", text.split("\njobs:\n", 1)[1], flags=re.M)[1:]
     conditions = {job.split(":", 1)[0]: re.search(r"^    if: (.+)$", job, re.M) for job in jobs}
     return [name for name, found in conditions.items()
             if not found or not (NOT_BY_HAND_ON_MAIN in found[1]
-                                 or re.search(r"^(?:\$\{\{ )?github\.event_name == 'pull_request'( &&|$)", found[1]))]
+                                 or re.search(r"^(?:\$\{\{ )?github\.event_name == '(?:pull_request|push)'( &&|$)", found[1]))]
 
 
 def test_rule():

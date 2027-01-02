@@ -31,4 +31,4 @@ jobs:
       - name: Run native tests
         run: |
           python3 -m pip install --quiet pytest
-          python3 -m pytest -q tests/native/test_ci_marks.py tests/native/test_check_replaced_code.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_standing_integration.py tests/native/test_ci_docs_only.py tests/native/test_full_build_once.py tests/native/test_called_workflow_permissions.py tests/native/test_tested_tree.py tests/native/test_traz.py
+          python3 -m pytest -q tests/native/test_ci_marks.py tests/native/test_ci_marks_future.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_standing_integration.py tests/native/test_ci_docs_only.py tests/native/test_full_build_once.py tests/native/test_called_workflow_permissions.py tests/native/test_tested_tree.py tests/native/test_traz.py

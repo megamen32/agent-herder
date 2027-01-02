@@ -167,12 +167,22 @@ fn herder_speaks_plain_mcp_over_meshd() { ... }
 run = "cargo test -p herder --lib -- --ignored --exact {name}"   # {name} is the full path, e.g. adapters::meshd::tests::speaks_plain_mcp
 ```
 
-The full check on main (once per batch, where the build is already warm) runs every future test in a job that cannot fail the batch, and writes pass or fail into the report. Two roles:
+The advisory job of the full check on main runs `python3 scripts/ci_marks.py future`
+and uploads its JSON as the `ci-marks-report` artifact. PR checks lint the name
+and skip reason without running the future test. Two roles:
 
 - `when=test:X`: somebody else's work makes X pass. That day the mark fires: "the way is free, finish and remove the old". The author of the PR that made it pass is not stopped and owes nothing.
 - `done=test:X`: X is the acceptance of the mark's own work. It becomes the `check` of the item. The PR that does the work switches the test on for good and removes the mark.
 
 Lint: a named test must exist and must be switched off with that id. The runner reports `pass` only when exactly the named test ran and passed; a run that executed no test is `not_run`, never `pass`, so a wrong name cannot open dependent work. A future test whose mark is gone must be switched on in the same PR; deleting it instead needs the exemption line.
+
+Runner configuration is an argument string (no shell expansion) with one
+`{name}`. The command gets `CI_MARKS_FUTURE=1`; ordinary tests do not.
+Rust libtest and Python `unittest -v` output are recognized. Other runners
+can use a wrapper that checks machine-readable results and prints
+`CI-MARK-RESULT <exact-name> pass|fail` only if exactly that test ran. Use full
+names to disambiguate tests. A startup failure or a skipped, unmatched or
+wrongly named test reports `not_run`, not `pass`.
 
 ## 5. Where it is red, and for whom
 
@@ -264,7 +274,7 @@ A red PR is late: the code is already written. Three earlier places, cheapest fi
 
 ## 9. The parts
 
-- **Scanner**: one Python file, standard library only, `scripts/ci_marks.py` in agent-herder (the repository is public), with `tests/native/test_ci_marks.py`. Pure functions: `parse_line`, `parse_manifest`, `scope_of`, `count_matches`, `when_true`, `state_of`, `pr_findings(base_marks, head_marks, diff)`, `release_findings`. Effects only in `main`: git calls and printing. Commands: `scan`, `pr`, `release`, `list`, `touch`, `future`.
+- **Scanner**: a standard-library Python CLI, `scripts/ci_marks.py` in agent-herder (the repository is public), with `tests/native/test_ci_marks.py`. Pure functions: `parse_line`, `parse_manifest`, `scope_of`, `count_matches`, `when_true`, `state_of`, `pr_findings(base_marks, head_marks, diff)`, `release_findings`. Effects only in `main`: git calls and printing. Commands: `scan`, `pr`, `release`, `list`, `touch`, `future`.
 - **Action**: `.github/actions/ci-marks/action.yml` in agent-herder. Another repository connects with one step, `uses: megamen32/agent-herder/.github/actions/ci-marks@main`, and an optional `ci-marks.toml`.
 - **Workflow** `ci-marks` in herder with the pure `plan` function and its unit tests.
 - **Skill** `ci-marks`: the kinds with one example each, the rule "delete now if you can", how to connect a repository, what it is not. Found by: CI-метки, метки в коде, поставь метку, план в коде, удалить после, больше не развивать, больше не использовать, REMOVE_AFTER.
@@ -340,6 +350,6 @@ Acceptance of the whole item is its own `check`: a real mark came due, the workf
 
 - `unused:`, `sym` and `count` match text, not meaning. A false red is answered by the exemption line and counted; if one mark collects many, narrow its pattern.
 - A block scope can be dodged by writing new code just outside it. Prefer file scope or a counted pattern for anything agents are likely to extend.
-- `by=version:` needs the repository to say where its version is (`[version] file` and pattern in `ci-marks.toml`).
+- `by=version:` needs the repository to say where its version is (`[version] file` and pattern in `ci-marks.toml`; the pattern must capture the version exactly once).
 - Future tests cost full-check time on main; keep each one small. A future test that cannot be made cheap becomes a `probe`.
 - Not decided here, for the executor of item 1 to settle in its PR: the exact Russian title template of filed items.

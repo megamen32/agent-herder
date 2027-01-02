@@ -8,6 +8,7 @@ on:
       - 'crates/**'
       - '.cargo/**'
       - 'Cargo.*'
+      - 'ci-marks.toml'
       - 'packages/**'
       - 'integrations/chrome/**'
       - 'tests/**'
@@ -336,6 +337,29 @@ jobs:
           name: tested-core-${{ env.TESTED_TREE }}
           path: ${{ runner.temp }}/tested-tree
           retention-days: 3
+
+  future-ci-marks:
+    # Main-only, even when the ordinary full tests can reuse a tested tree.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: CI marks — future tests (advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run marked tests and write the report
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-marks"
+          python3 scripts/ci_marks.py future > "$RUNNER_TEMP/ci-marks/report.json"
+          python3 -c 'import json,sys; assert isinstance(json.load(open(sys.argv[1]))["marks"], list)' "$RUNNER_TEMP/ci-marks/report.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-marks-report
+          path: ${{ runner.temp }}/ci-marks/report.json
+          if-no-files-found: error
+          retention-days: 30
 
   rust-fast:
     # Fast tier for PRs: debug check + unit tests only for crates the diff touches
