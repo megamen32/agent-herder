@@ -154,15 +154,17 @@ function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], r
   const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
   const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
   const keys = new Set(live.map(t => keyOf(t.topic, t.id)));
+  /* Ветка плана не дело на карте, но она есть: ждущий её не ждёт пропавшего. */
+  const branches = new Set(arr(tasks).filter(t => ["branch", "decide"].includes(t.standing)).map(t => keyOf(t.topic, t.id)));
   const items = live.map(t => {
     const key = keyOf(t.topic, t.id), named = arr(t.after).map(id => full(t, id)), broken = lost.has(key);
-    const dead = t.standing === "after" && !named.some(k => keys.has(k));
+    const dead = t.standing === "after" && !named.some(k => keys.has(k) || branches.has(k));
     const pull = t.pullWait && !t.needsOwner;
     const stuck = !pull && !t.needsOwner && (t.state === "blocked" || broken || dead);
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
     const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
     const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
-    return { key, id: t.id, topic: t.topic, title: t.title || titleOf(t) || t.id, detail: itemLabel(t).detail,
+    return { key, id: t.id, topic: t.topic, title: titleOf(t) || t.id, detail: itemLabel(t).detail,
       filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
       who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
       kind: t.needsOwner ? "ask" : pull ? "pull" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",

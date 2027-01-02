@@ -56,14 +56,6 @@ pub(crate) fn delivery(result: &str) -> Option<PullWait> {
     Some(PullWait::new(url, false, rollout))
 }
 
-fn one_pull(text: &str) -> Option<String> {
-    let mut urls = text
-        .match_indices("https://github.com/")
-        .filter_map(|(i, _)| crate::workflows::autopilot::pull_url(&text[i..]));
-    let first = urls.next()?;
-    urls.all(|url| url == first).then_some(first)
-}
-
 /// Only complete, known conditions can be cleared automatically. Extra
 /// requirements (even if they mention the same PR) belong to the planner.
 fn dependency(until: &str) -> Option<PullWait> {
@@ -135,6 +127,16 @@ pub(crate) fn draft_check(task: &Task, now_ms: i64) -> Option<PullWait> {
     })
 }
 
+fn dependency_with_stage(task: &Task, condition: &str) -> Option<PullWait> {
+    let mut wait = dependency(condition)?;
+    if let Some(saved) = &task.pull_wait {
+        if saved.start && saved.url == wait.url && saved.rollout == wait.rollout {
+            wait.stage = saved.stage;
+        }
+    }
+    Some(wait)
+}
+
 pub(crate) fn current(task: &Task, now_ms: i64) -> Option<PullWait> {
     if !matches!(task.goal.state, GoalState::Open | GoalState::Blocked)
         || task.needs_owner
@@ -151,19 +153,12 @@ pub(crate) fn current(task: &Task, now_ms: i64) -> Option<PullWait> {
         .and_then(super::parse_due)
         .is_some_and(|at| at > now_ms);
     if let Some(until) = &task.until {
-        let mut wait = dependency(until)?;
-        if let Some(saved) = &task.pull_wait {
-            if saved.start && saved.url == wait.url && saved.rollout == wait.rollout {
-                wait.stage = saved.stage;
-            }
-        }
-        return Some(wait);
+        return dependency_with_stage(task, until);
     }
     if let Some(wait) = &task.pull_wait {
-        if wait.start && !timed_pause {
-            return None;
-        }
-        if crate::workflows::autopilot::pull_url(&wait.url).as_ref() == Some(&wait.url) {
+        if !wait.start
+            && crate::workflows::autopilot::pull_url(&wait.url).as_ref() == Some(&wait.url)
+        {
             return Some(wait.clone());
         }
     }
@@ -177,9 +172,9 @@ pub(crate) fn current(task: &Task, now_ms: i64) -> Option<PullWait> {
         .note
         .as_deref()?
         .strip_prefix("Waits, nothing to do until then:")?;
-    let url = one_pull(note)?;
-    let rollout = url.starts_with(HERDER_REPO);
-    Some(PullWait::new(url, true, rollout))
+    // A worker's report is free text. As with `until`, the entire condition
+    // must be known, even if a previous pass recorded a PR stage for it.
+    dependency_with_stage(task, note)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

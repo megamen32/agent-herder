@@ -94,13 +94,69 @@ fn a_saved_stage_cannot_take_over_a_compound_condition() {
 }
 
 #[test]
+fn a_worker_pause_only_watches_a_complete_pr_condition() {
+    let other = "https://github.com/o/r/pull/42";
+    for (report, expected) in [
+        (format!("{other} is merged"), Some((other, false))),
+        (format!("{PR} is merged and rolled out"), Some((PR, true))),
+        (
+            format!("Waiting for {other} to be deployed and approved"),
+            None,
+        ),
+        (format!("{other} is merged and approved"), None),
+        (format!("{other} is deployed"), None),
+        (other.to_owned(), None),
+    ] {
+        for have_saved_stage in [false, true] {
+            let mut input = json!({
+                "type":"task", "id":"a", "text":"wait for the actual condition", "from":"planner",
+                "state":"open", "size":"S", "at":AT, "due":"2027-01-06", "assignee":"",
+                "note":format!("Waits, nothing to do until then: {report}")
+            });
+            if have_saved_stage {
+                // Older versions could cache a PR based on the link alone.
+                let mut saved = PullWait::new(
+                    if report.contains(PR) { PR } else { other }.into(),
+                    true,
+                    report.contains(PR),
+                );
+                saved.stage = Stage::Merge;
+                input["pullWait"] = json!(saved);
+            }
+            let channel = fold(&input.to_string());
+            let task = &channel.tasks["a"];
+            let wait = current(task, NOW);
+            assert_eq!(
+                wait.as_ref().map(|w| (w.url.as_str(), w.rollout)),
+                expected,
+                "{report}; saved stage: {have_saved_stage}"
+            );
+            if let Some(wait) = wait {
+                let stage = if have_saved_stage {
+                    Stage::Merge
+                } else {
+                    Stage::Unknown
+                };
+                assert_eq!(wait.stage, stage);
+                assert_eq!(standing(&channel, task, NOW), Standing::Pull);
+            } else {
+                assert_eq!(standing(&channel, task, NOW), Standing::Later);
+            }
+            let due = super::super::parse_due("2027-01-06").unwrap();
+            assert!(current(task, due).is_none());
+            assert_eq!(standing(&channel, task, due), Standing::Free);
+        }
+    }
+}
+
+#[test]
 fn a_worker_pause_with_a_closed_pr_expires_on_its_retry_date() {
     // An ordinary dated pause asks its filer first unless explicitly released.
     // The PR wait must expire in both cases without overriding that rule.
     for (released, expected) in [(true, Standing::Free), (false, Standing::Asked)] {
         let mut input = json!({
             "type":"task", "id":"a", "text":"retry", "from":"planner", "state":"open",
-            "size":"S", "due":"2027-01-06", "note":format!("Waits, nothing to do until then: {PR}")
+            "size":"S", "due":"2027-01-06", "note":format!("Waits, nothing to do until then: {PR} is merged and rolled out")
         });
         if released {
             input["assignee"] = json!("");
