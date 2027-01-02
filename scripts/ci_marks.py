@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from fnmatch import fnmatchcase
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
@@ -347,6 +347,16 @@ def list_lines(report: dict, marks: list[Mark], path: str | None) -> list[str]:
     ]
 
 
+def touch_lines(marks: list[Mark], path: str) -> list[str]:
+    duplicates = Counter(mark.ident for mark in marks)
+    return [
+        f"CI mark {mark.ident}: {path} is marked {mark.kind}; new work goes to "
+        + " ".join(mark.keys["to"].split()) + "."
+        for mark in marks
+        if mark.kind in FROZEN and scope_of(mark, path) and not problems_of(mark, duplicates)
+    ]
+
+
 def line_edits(base: Tree, head: Tree, paths: set[str]) -> list[Edit]:
     edits = []
     for path in sorted(paths):
@@ -567,6 +577,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("scan").add_argument("--json", action="store_true")
     commands.add_parser("list").add_argument("path", nargs="?")
+    commands.add_parser("touch").add_argument("path")
     pr = commands.add_parser("pr")
     pr.add_argument("base", nargs="?", default="HEAD~1")
     pr.add_argument("--head", default="HEAD")
@@ -581,9 +592,11 @@ def main(argv: list[str] | None = None) -> int:
     def revision(ref: str) -> str:
         return git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
 
-    def tree(commit: str, cache: dict[str, str | None]) -> Tree:
+    def tree(commit: str, cache: dict[str, str | None], paths: tuple[str, ...] = ()) -> Tree:
         entries = {}
-        for record in git("ls-tree", "-r", "-z", commit).split(b"\0"):
+        selection = ("--", *paths) if paths else ()
+        recursion = () if paths else ("-r",)
+        for record in git("--literal-pathspecs", "ls-tree", *recursion, "-z", "--full-tree", commit, *selection).split(b"\0"):
             if not record:
                 continue
             meta, path = record.split(b"\t", 1)
@@ -650,6 +663,21 @@ def main(argv: list[str] | None = None) -> int:
                 base = git("merge-base", revision(args.base), head).decode().strip()
                 blocked = show_findings(base, head, args.text)
             return args.violation_exit_code if blocked else 0
+        if args.command == "touch":
+            root = Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve()
+            try:
+                path = Path(args.path).resolve().relative_to(root).as_posix()
+            except ValueError:
+                return 0
+            if path == ".":
+                return 0
+            # A pre-edit hint only needs the manifest and the exact candidate file.
+            # Do not scan unrelated blobs or execute future tests on this fast path.
+            snapshot = tree(head, cache, (MANIFEST, path))
+            marks, _ = collect_marks(snapshot)
+            for line in touch_lines(marks, path):
+                print(line)
+            return 0
         snapshot = tree(head, cache)
         marks, _ = collect_marks(snapshot)
         repo = PurePosixPath(git("rev-parse", "--show-toplevel").decode().strip()).name

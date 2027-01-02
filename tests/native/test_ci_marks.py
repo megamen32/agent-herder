@@ -29,6 +29,43 @@ class PureTests(unittest.TestCase):
         self.assertTrue(any(f"({rule}," in line for line in findings), findings)
         return "\n".join(findings)
 
+    def test_touch_cli_warns_only_for_frozen_or_remove_paths(self):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+            (root / "old.py").write_text(FROZEN + "old()\n")
+            (root / "fresh.py").write_text("new()\n")
+            (root / "other.py").write_text("# CI-MARK no-new-use other size=S to=new sym=Old -- avoid\n")
+            (root / "nested").mkdir()
+            (root / "nested/legacy.py").write_text("old()\n")
+            (root / "ci-marks.toml").write_text(
+                '[[mark]]\nkind="remove"\nid="legacy"\nsize="M"\nto="replacement.py"\n'
+                'paths=["nested/**/*.py"]\n')
+            subprocess.run(["git", "add", "."], cwd=root, env=env, check=True)
+            subprocess.run(["git", "-c", "user.name=CI fixture", "-c",
+                            "user.email=ci@invalid", "-c", "commit.gpgsign=false",
+                            "commit", "-qm", "base"], cwd=root, env=env, check=True)
+            for cwd, path, expected in [
+                (root, "old.py", "new.py"),
+                (root / "nested", "../old.py", "new.py"),
+                (root, str(root / "nested/legacy.py"), "replacement.py"),
+                (root, "nested/new.py", "replacement.py"),
+                (root, "fresh.py", ""),
+                (root, "other.py", ""),
+                (root, "../outside.py", ""),
+            ]:
+                with self.subTest(path=path):
+                    result = subprocess.run([sys.executable, ci.__file__, "touch", path],
+                                            cwd=cwd, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    if expected:
+                        self.assertIn(expected, result.stdout)
+                        self.assertEqual(len(result.stdout.splitlines()), 1)
+                    else:
+                        self.assertEqual(result.stdout, "")
+
     def test_parse_line_and_validate(self):
         mark = ci.parse_line('//! CI-MARK frozen old size=S to="new API" -- fake=key -- rest', "x.rs", 7)
         self.assertEqual((mark.kind, mark.ident, mark.path, mark.line), ("frozen", "old", "x.rs", 7))
