@@ -119,11 +119,32 @@ class MacRunner(unittest.TestCase):
         self.assertIsNotNone(provenance.verify_run(71, 1, tip, "false", api=api, fresh=True, now=NOW))
         self.assertIsNone(provenance.verify_run(71, 2, tip, "false", api=api))
         self.assertIsNone(provenance.verify_run(71, 1, tip, "true", api=api))
-        self.assertIsNone(provenance.verify_run(71, 1, tip, "false", api=api, fresh=True,
-                                                now=NOW + timedelta(seconds=91)))
+        for seconds, allowed in [(0, True), (90, True), (90.001, False), (-0.001, False)]:
+            with self.subTest(worker_freshness_seconds=seconds):
+                evidence = provenance.verify_run(71, 1, tip, "false", api=api, fresh=True,
+                                                 now=NOW + timedelta(seconds=seconds))
+                self.assertEqual(evidence is not None, allowed)
         responses[f"commits/{tip}/statuses?per_page=100"] = []
         self.assertIsNone(provenance.verify_run(71, 1, tip, "false", api=api))
 
+
+    def test_batch_job_selection_is_pure_and_includes_exact_freshness_bounds(self):
+        source = "e" * 40
+        name = f"fleet / Mac request {ARM} batch {source} false false"
+        def job(started, **changes):
+            return {"name": name, "status": "in_progress", "started_at": started.isoformat(), **changes}
+
+        for seconds, expected in [(0, True), (90, True), (90.001, False), (-0.001, False)]:
+            selected = job(NOW - timedelta(seconds=seconds))
+            with self.subTest(seconds=seconds):
+                self.assertEqual(provenance.select_batch_job([selected], source, "false",
+                                                            fresh=True, now=NOW) is selected, expected)
+        stale = job(NOW - timedelta(seconds=120))
+        self.assertIs(provenance.select_batch_job([stale], source, "false", fresh=False, now=NOW), stale)
+        for candidate in (job(NOW, status="completed"), job(NOW, name="arbitrary"),
+                          job(NOW, started_at="not-a-time"), job(NOW, started_at=None)):
+            self.assertIsNone(provenance.select_batch_job([candidate], source, "false", fresh=True, now=NOW))
+        self.assertIsNone(provenance.select_batch_job([job(NOW)], source, "true", fresh=True, now=NOW))
 
     def test_batch_replay_checks_tree_not_just_parents(self):
         base, head, merged, tree = (c * 40 for c in "abcd")
