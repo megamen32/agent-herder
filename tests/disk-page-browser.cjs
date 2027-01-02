@@ -360,3 +360,75 @@ test('disks: navigation, safe copy marks, and receipt recovery', async () => {
     await rm(cacheDir, { recursive: true, force: true });
   }
 });
+
+test('disks: pages and old coverage stay honest when a catalog rotates', async () => {
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'disk-page-paging-'));
+  let browser, server;
+  try {
+    server = await (await import('vite')).createServer({
+      configFile: 'vite.config.ts', cacheDir, server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
+      plugins: [{
+        name: 'disk-paging-fixture', enforce: 'pre',
+        resolveId: id => id === 'node:crypto' ? '\0disk-fixture-crypto' : null,
+        load: id => id === '\0disk-fixture-crypto'
+          ? 'export const createHash = () => { throw new Error("Unexpected server digest in the browser") }'
+          : null,
+      }],
+    });
+    await server.listen();
+    browser = await chromium.launch({ executablePath: process.env.CHROME });
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const oldest = { ...measured, hours_ago: 0, oldest_age_seconds: 691200, missing: { mount_boundaries: 1 } };
+    const cursor = { started: '1', folder: '/', after_bytes: 1073741824, after_path: '/child-79' };
+    const children = Array.from({ length: 80 }, (_, i) => item('/child-' + i, 1, 0, true));
+    let rotated = false;
+    const calls = [];
+    await page.route('**/api/**', route => {
+      const req = route.request(), url = new URL(req.url());
+      if (url.pathname === '/api/disks/review')
+        return route.fulfill({ json: { proposals: [], batches: [], receipt: null } });
+      if (url.pathname !== '/api/disks')
+        return route.fulfill({ status: 404, json: { error: 'not_in_fixture' } });
+      assert.equal(req.method(), 'GET');
+      const host = url.searchParams.get('host'), folder = url.searchParams.get('path');
+      if (!folder) return route.fulfill({ json: { host, disks: [{ measured: oldest }] } });
+      assert.equal(folder, '/');
+      const token = url.searchParams.get('cursor');
+      calls.push(token);
+      if (token) {
+        assert.deepEqual(JSON.parse(token), cursor);
+        if (rotated) return route.fulfill({ status: 409, json: { error: 'disk_snapshot_changed' } });
+        return route.fulfill({ json: { host, measured: oldest, folder: {
+          path: '/', gib: 82, other_gib: 81, next_cursor: null, children: [item('/last-file', 1, 0, false)],
+        } } });
+      }
+      return route.fulfill({ json: { host, measured: oldest, folder: rotated
+        ? { path: '/', gib: 1, other_gib: 0, children: [item('/fresh', 1, 0, true)] }
+        : { path: '/', gib: 82, other_gib: 2, next_cursor: cursor, children },
+      } });
+    });
+    await page.goto(new URL('/disks', server.resolvedUrls.local[0]).href);
+    const list = page.getByRole('region', { name: 'Содержимое папки' });
+    await list.getByRole('button', { name: 'Загрузить ещё' }).click();
+    await list.getByRole('button', { name: /last-file/ }).click();
+    assert.equal(await list.locator('li').count(), 81);
+    assert.equal(await page.getByRole('button', { name: 'Открыть папку' }).isDisabled(), true);
+    await page.getByText('Старейшие данные: 192 ч назад').waitFor();
+    await page.getByText('Пропущено границ других файловых систем: 1.').waitFor();
+    assert.deepEqual(calls, [null, JSON.stringify(cursor)]);
+    await page.reload();
+    await list.getByRole('button', { name: 'Загрузить ещё' }).waitFor();
+    rotated = true;
+    await list.getByRole('button', { name: 'Загрузить ещё' }).click();
+    await page.getByText('Снимок изменился. Открыта первая страница нового снимка.').waitFor();
+    await list.getByRole('button', { name: /fresh/ }).waitFor();
+    assert.equal(await list.locator('li').count(), 1);
+    assert.equal(await list.getByRole('button', { name: 'Загрузить ещё' }).count(), 0);
+    await page.getByText('Удаление файлов пока недоступно. Отметки не меняют файлы.', { exact: true }).waitFor();
+    assert.deepEqual(calls.slice(-3), [null, JSON.stringify(cursor), null]);
+  } finally {
+    await browser?.close();
+    await server?.close();
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+});

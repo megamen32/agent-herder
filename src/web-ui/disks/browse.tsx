@@ -6,7 +6,7 @@ import { resolveEntry, type ReadTarget } from "./location.js";
 import { type createApi } from "../codex-navigation.js";
 import {
   type DiskItem, type Group, type Machine, type Level, type Measured,
-  diskProblem, diskUrl, idle, KINDS, kindOf, listAction, mapItems, nameOf, parentOf, rectangles, share, size, sortedItems,
+  appendFolderPage, coverageWarnings, diskProblem, diskUrl, idle, oldestAge, KINDS, kindOf, listAction, mapItems, nameOf, parentOf, rectangles, share, size, sortedItems,
 } from "./model.js";
 
 export type RequestDisk = ReturnType<typeof createApi>;
@@ -16,7 +16,8 @@ export function SnapshotFigures({ measured, folderGib }: { measured: Measured; f
     <div className="tile"><span>Свободно</span><strong>{measured.free_bytes == null ? "Нет данных"
       : measured.free_bytes === 0 ? "0 ГиБ" : size(measured.free_bytes / 2 ** 30)}</strong></div>
     <div className="tile"><span>Размер папки</span><strong>{folderGib == null ? "Нет данных" : size(folderGib)}</strong></div>
-    <div className="tile"><span>Снимок</span><strong>{measured.hours_ago < 1 ? "Меньше часа назад" : `${measured.hours_ago} ч назад`}</strong></div>
+    <div className="tile"><span>Снимок завершён</span><strong>{measured.hours_ago < 1 ? "Меньше часа назад" : `${measured.hours_ago} ч назад`}</strong>
+      {oldestAge(measured) && <small>Старейшие данные: {oldestAge(measured)} назад</small>}</div>
   </div>;
 }
 
@@ -53,7 +54,7 @@ function DiskMap({ items, groups, other, selected, copies, select }: {
   </section>;
 }
 
-type ReadIssue = { target: ReadTarget; message: string };
+type ReadIssue = { target: ReadTarget; message: string; base?: Level };
 
 export function DiskBrowser({ host, measured, groups, request, marks, copiesView, jump }: {
   host: Machine; measured: Measured; groups: Group[]; request: RequestDisk; marks: Marks;
@@ -63,6 +64,7 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
   const [level, setLevel] = React.useState<Level>();
   const [selected, setSelected] = React.useState<string>();
   const [issue, setIssue] = React.useState<ReadIssue>();
+  const [restarted, setRestarted] = React.useState(false);
   const [missingEntry, setMissingEntry] = React.useState<string>();
   const [pending, setPending] = React.useState(false);
   const active = React.useRef<AbortController | null>(null);
@@ -70,22 +72,43 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
   const list = React.useRef<HTMLElement>(null);
   const buttons = React.useRef(new Map<string, HTMLButtonElement>());
 
-  const read = React.useCallback((target: ReadTarget) => {
+  const read = React.useCallback((target: ReadTarget, base?: Level) => {
     active.current?.abort();
     const controller = new AbortController();
     active.current = controller;
     setIssue(undefined);
+    setRestarted(false);
     setMissingEntry(undefined);
     setPending(true);
-    void request<Level>(diskUrl(host, target.path), { signal: controller.signal }).then(data => {
+    void request<Level>(diskUrl(host, target.path, base?.folder.next_cursor ?? undefined), { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
-      focusNext.current = target.focusList === true;
-      const entry = target.entry && resolveEntry(data.folder.children, target.entry);
+      const folder = base ? appendFolderPage(base.folder, data.folder) : data.folder;
+      focusNext.current = !base && target.focusList === true;
+      const entry = target.entry && resolveEntry(folder.children, target.entry);
       setMissingEntry(entry?.missing);
-      setLevel(data);
-      setSelected(entry?.selected ?? target.select);
-    }).catch(error => {
-      if (!controller.signal.aborted) setIssue({ target, message: diskProblem(error) });
+      setLevel({ ...data, folder });
+      if (!base || entry?.selected) setSelected(entry?.selected ?? target.select);
+    }).catch(async error => {
+      if (controller.signal.aborted) return;
+      if (base && error instanceof Error && error.message === "disk_snapshot_changed") {
+        // Never append to an obsolete generation. Restart once from the first
+        // page; another failure is shown normally rather than retried forever.
+        setLevel(undefined);
+        setSelected(undefined);
+        try {
+          const fresh = await request<Level>(diskUrl(host, target.path), { signal: controller.signal });
+          if (controller.signal.aborted) return;
+          const entry = target.entry && resolveEntry(fresh.folder.children, target.entry);
+          setLevel(fresh);
+          setSelected(entry?.selected ?? target.select);
+          setMissingEntry(entry?.missing);
+          setRestarted(true);
+        } catch (restartError) {
+          if (!controller.signal.aborted) setIssue({ target, message: diskProblem(restartError) });
+        }
+      } else {
+        setIssue({ target, base, message: diskProblem(error) });
+      }
     }).finally(() => {
       if (!controller.signal.aborted) setPending(false);
     });
@@ -118,8 +141,8 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
 
   return <>
     <SnapshotFigures measured={level?.measured ?? measured} folderGib={folder?.gib} />
-    {(level?.measured ?? measured).unreadable_folders > 0 &&
-      <p className="notice wait">Некоторые папки не удалось прочитать. Их размер мог не попасть в снимок.</p>}
+    {coverageWarnings(level?.measured ?? measured).map(warning =>
+      <p key={warning} className="notice wait">{warning}</p>)}
     <div className="disk-folder-bar">
       <button className="btn" type="button" disabled={!up || pending} onClick={() => goUp()}>На уровень выше</button>
       <span className="disk-current-path" title={path}>{path}</span>
@@ -128,8 +151,9 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
       {choice && !pending && <DecisionPicker path={choice.path} marks={marks} measured={{ root: level?.measured.root ?? root, gib: choice.gib }} />}
     </div>
     {pending && <p className="hint" role="status">Читаем снимок…</p>}
+    {restarted && <p className="notice wait" role="status">Снимок изменился. Открыта первая страница нового снимка.</p>}
     {issue && <div className="notice bad" role="alert">{issue.message}{" "}
-      <button className="btn" type="button" onClick={() => read(issue.target)}>Повторить</button>
+      <button className="btn" type="button" onClick={() => read(issue.target, issue.base)}>{issue.base ? "Повторить страницу" : "Повторить"}</button>
     </div>}
     {folder && <div className="disk-panels">
       <section ref={list} tabIndex={0} className="card disk-list-card" aria-label="Содержимое папки"
@@ -150,7 +174,8 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
         <h2 className="section-title">Содержимое папки</h2>
         <p className="hint disk-keyboard">↑ ↓ выбор · → открыть · ← вернуться</p>
         <p className="hint">Доля от размера папки. Время — с последнего изменения, не с открытия.</p>
-        {missingEntry && <p className="notice wait" role="status">{missingEntry}</p>}
+        {missingEntry && <p className="notice wait" role="status">{folder.next_cursor != null
+          ? "Путь не найден на загруженных страницах. Загрузите ещё." : missingEntry}</p>}
         {items.length > 0 ? <ul className="rows disk-list">
           {items.map(item => {
             const kind = kindOf(item.path, groups), percent = share(item.gib, folder.gib);
@@ -169,6 +194,13 @@ export function DiskBrowser({ host, measured, groups, request, marks, copiesView
             </button></li>;
           })}
         </ul> : <p className="empty">В снимке нет отдельных записей внутри этой папки.</p>}
+        {folder.next_cursor != null && <button className="btn" type="button" disabled={pending}
+          onClick={() => read({ path, entry: jump?.path === path ? jump.entry : undefined }, level)}>
+          Загрузить ещё
+        </button>}
+        {folder.next_cursor == null && (folder.pagination === "legacy_unavailable"
+          || (folder.pagination == null && folder.children.length === 80 && folder.other_gib > 0)) &&
+          <p className="hint">Старый снимок: следующие страницы недоступны.</p>}
       </section>
       <DiskMap items={items} groups={groups} other={folder.other_gib} selected={selected} copies={copies} select={next => {
         setSelected(next);

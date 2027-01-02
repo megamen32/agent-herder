@@ -4,7 +4,7 @@ import { expect, test } from "vitest";
 import { copyLabels, copyScopes, knownCopyInLevel, newestCopy, type CopyGroup } from "../src/web-ui/disks/copies-model.js";
 import { comparablePath, resolveEntry, snapshotDestination } from "../src/web-ui/disks/location.js";
 import {
-  type DiskItem, type Folder, candidateKind, diskProblem, diskUrl, idle, kindOf, listAction,
+  type DiskItem, type Folder, appendFolderPage, coverageWarnings, oldestAge, candidateKind, diskProblem, diskUrl, idle, kindOf, listAction,
   mapItems, nameOf, parentOf, rectangles, share, size, sortedItems,
 } from "../src/web-ui/disks/model.js";
 import { snapshotWarnings } from "../src/web-ui/disks/snapshot-warnings.js";
@@ -276,4 +276,28 @@ test("suggests the most recently changed copy only when the displayed level has 
   expect(newestCopy(group, "server-100", [file, { ...second, idle_days: file.idle_days }])).toBeUndefined();
   expect(newestCopy(group, "mac-mini", [file, second])).toBeUndefined();
   expect(newestCopy(group, "server-100", [file, { ...second, dir: true }])).toBeUndefined();
+});
+
+test("reads the second catalog page without inflating the size map or hiding old coverage", () => {
+  const cursor = { started: "7", folder: "/fixture", after_bytes: 1, after_path: "/fixture/child-79" };
+  const page: Folder = { path: "/fixture", gib: 82, other_gib: 2, next_cursor: cursor,
+    children: Array.from({ length: 80 }, (_, i) => ({ path: "/fixture/child-" + i, gib: 1, idle_days: 0, dir: true })) };
+  const token = new URL(diskUrl("server-100", page.path, cursor), "https://example.test").searchParams.get("cursor");
+  expect(JSON.parse(token!)).toEqual(cursor);
+  const immutable = new URL(diskUrl("server-100", page.path, "opaque"), "https://example.test").searchParams.get("cursor");
+  expect(JSON.parse(immutable!)).toBe("opaque");
+  const second: Folder = { path: page.path, gib: 82, other_gib: 81, next_cursor: null,
+    children: [{ path: "/fixture/last-file", gib: 1, idle_days: 1, dir: false }] };
+  const all = appendFolderPage(page, second);
+  expect(all.children).toHaveLength(81);
+  expect(all.other_gib).toBe(1);
+  expect(mapItems(sortedItems(all), all.other_gib, []).reduce((sum, item) => sum + item.gib, 0)).toBe(82);
+  expect(listAction("ArrowRight", all.children, second.children[0].path)).toBeUndefined();
+  expect(() => appendFolderPage(page, page)).toThrow("disk_snapshot_changed");
+  expect(() => appendFolderPage(page, { ...second, path: "/elsewhere" })).toThrow("disk_snapshot_changed");
+  const old = { root: page.path, hours_ago: 0, unreadable_folders: 0, oldest_age_seconds: 691200,
+    missing: { mount_boundaries: 1, entries_below_file_threshold: 2 } };
+  expect(oldestAge(old)).toBe("192 ч");
+  expect(coverageWarnings(old)).toEqual(["Пропущено границ других файловых систем: 1.", "Мелких записей не показано в списке: 2."]);
+  expect(oldestAge({ root: "/", hours_ago: 1, unreadable_folders: 0 })).toBeUndefined();
 });

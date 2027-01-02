@@ -9,10 +9,24 @@ export type Measured = {
   hours_ago: number;
   unreadable_folders: number;
   free_bytes?: number | null;
+  oldest_age_seconds?: number | null;
+  missing?: {
+    unreadable?: number;
+    unreadable_directories?: number;
+    excluded?: number;
+    mount_boundaries?: number;
+    vanished_or_unrepresentable?: number;
+    entries_below_file_threshold?: number;
+  } | null;
 };
 
 export type DiskItem = { path: string; gib: number; idle_days: number; dir?: boolean | null };
-export type Folder = { path: string; gib: number; other_gib: number; children: DiskItem[] };
+export type Cursor = string | Record<string, unknown>;
+export type Folder = {
+  path: string; gib: number; other_gib: number; children: DiskItem[];
+  next_cursor?: Cursor | null;
+  pagination?: string | null;
+};
 export type Group = { kind: string; items: DiskItem[] };
 export type Disk = {
   root?: string;
@@ -85,10 +99,42 @@ export function sortedItems(folder: Folder): DiskItem[] {
   return [...folder.children].sort((a, b) => b.gib - a.gib || a.path.localeCompare(b.path));
 }
 
-export function diskUrl(host: Machine, path?: string): string {
+export function diskUrl(host: Machine, path?: string, cursor?: Cursor): string {
   const query = new URLSearchParams({ host });
   if (path !== undefined) query.set("path", path);
+  if (cursor !== undefined) query.set("cursor", JSON.stringify(cursor));
   return `/api/disks?${query}`;
+}
+
+// The catalog reports the remainder of *this page*, not of every page loaded.
+export function appendFolderPage(previous: Folder, next: Folder): Folder {
+  const paths = new Set(previous.children.map(item => item.path));
+  if (previous.path !== next.path || previous.gib !== next.gib
+      || next.children.some(item => paths.has(item.path))
+      || (next.next_cursor != null && JSON.stringify(next.next_cursor) === JSON.stringify(previous.next_cursor))) {
+    throw new Error("disk_snapshot_changed");
+  }
+  const earlier = previous.children.reduce((sum, item) => sum + Math.max(0, item.gib), 0);
+  return { ...next, children: [...previous.children, ...next.children],
+    other_gib: Math.max(0, next.other_gib - earlier) };
+}
+
+export function oldestAge(measured: Measured): string | undefined {
+  const seconds = measured.oldest_age_seconds;
+  if (seconds == null || !Number.isFinite(seconds)) return;
+  return seconds < 3600 ? "меньше часа" : `${Math.floor(seconds / 3600)} ч`;
+}
+
+export function coverageWarnings(measured: Measured): string[] {
+  const missing = measured.missing;
+  const rows: Array<[number | undefined, string]> = [
+    [missing?.unreadable ?? missing?.unreadable_directories ?? measured.unreadable_folders, "Не прочитано папок"],
+    [missing?.mount_boundaries, "Пропущено границ других файловых систем"],
+    [missing?.excluded, "Исключено записей настройками"],
+    [missing?.vanished_or_unrepresentable, "Исчезло или не удалось представить записей"],
+    [missing?.entries_below_file_threshold, "Мелких записей не показано в списке"],
+  ];
+  return rows.flatMap(([count, label]) => count != null && count > 0 ? [`${label}: ${count}.`] : []);
 }
 
 export function diskProblem(error: unknown): string {
@@ -98,6 +144,7 @@ export function diskProblem(error: unknown): string {
     case "owner_sso_unavailable": return "Не удалось проверить вход. Попробуйте ещё раз.";
     case "disk_review_unavailable": return "Не удалось получить предложения. Попробуйте ещё раз.";
     case "disk_snapshot_unavailable": return "Снимок этой машины пока недоступен.";
+    case "disk_snapshot_changed": return "Снимок изменился. Откройте первую страницу заново.";
     case "disk_folder_unavailable": return "В снимке нет содержимого этой папки: возможно, это файл или папка не попала в снимок.";
     default: return "Не удалось прочитать снимок. Попробуйте ещё раз.";
   }

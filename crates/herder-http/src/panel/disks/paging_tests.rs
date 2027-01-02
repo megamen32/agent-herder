@@ -36,30 +36,65 @@ async fn catalog_pages_preserve_cursor_type_and_snapshot_truth() {
     let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/api/disks", local.local_addr().unwrap());
     let service = tokio::spawn(async move {
-        axum::serve(local, read_routes(Source::new(endpoint).unwrap())).await.unwrap()
+        axum::serve(local, read_routes(Source::new(endpoint).unwrap()))
+            .await
+            .unwrap()
     });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let first: Value = client.get(&url).query(&[("host","server-100"),("path","/fixture")])
-        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(first["folder"]["children"].as_array().unwrap().len(),80);
-    assert_eq!(first["folder"]["children"][0]["dir"],true);
-    assert_eq!(first["measured"]["oldest_age_seconds"],691200);
-    assert_eq!(first["measured"]["missing"]["mount_boundaries"],1);
+    let first: Value = client
+        .get(&url)
+        .query(&[("host", "server-100"), ("path", "/fixture")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["folder"]["children"].as_array().unwrap().len(), 80);
+    assert_eq!(first["folder"]["children"][0]["dir"], true);
+    assert_eq!(first["measured"]["oldest_age_seconds"], 691200);
+    assert_eq!(first["measured"]["missing"]["mount_boundaries"], 1);
     let cursor = first["folder"]["next_cursor"].clone();
     assert!(cursor.is_object());
     for cursor in [cursor, json!("immutable-token")] {
         let wire = cursor.to_string();
-        let second: Value = client.get(&url).query(&[("host","server-100"),("path","/fixture"),("cursor",&wire)])
-            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-        assert_eq!(second["folder"]["children"].as_array().unwrap().len(),1);
-        assert_eq!(second["folder"]["children"][0]["path"],"/fixture/child-80");
-        assert_eq!(second["folder"]["children"][0]["dir"],false);
+        let second: Value = client
+            .get(&url)
+            .query(&[
+                ("host", "server-100"),
+                ("path", "/fixture"),
+                ("cursor", &wire),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(second["folder"]["children"].as_array().unwrap().len(), 1);
+        assert_eq!(second["folder"]["children"][0]["path"], "/fixture/child-80");
+        assert_eq!(second["folder"]["children"][0]["dir"], false);
         assert!(second["folder"]["next_cursor"].is_null());
     }
-    let response = client.get(&url).query(&[("host","server-100"),("path","/fixture"),("cursor","\"stale\"")])
-        .send().await.unwrap();
-    assert_eq!(response.status(),StatusCode::CONFLICT);
-    assert_eq!(response.json::<Value>().await.unwrap()["error"],"disk_snapshot_changed");
+    let response = client
+        .get(&url)
+        .query(&[
+            ("host", "server-100"),
+            ("path", "/fixture"),
+            ("cursor", "\"stale\""),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        "disk_snapshot_changed"
+    );
     service.abort();
     upstream.abort();
 }
