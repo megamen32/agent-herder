@@ -310,6 +310,16 @@ impl ApplicationPort for OwnerApp {
                             grants,
                             self.interrupt.clone(),
                         )
+                        .with_background_stop({
+                            let connection = self.interrupt.control.connection().clone();
+                            std::sync::Arc::new(move |target| {
+                                super::native_control::thread_block_on(
+                                    herder::adapters::opencode::background::stop_background_commands(
+                                        &connection, target,
+                                    ),
+                                )
+                            })
+                        })
                         .call(identity, request)
                         .await
                     }

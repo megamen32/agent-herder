@@ -3,6 +3,8 @@
 //! Authentication belongs to ingress; this application never interprets MCP
 //! metadata as identity. Native interruption is reported only from the exact
 //! Rust owner port and its durable receipt binding.
+mod background;
+pub use background::{BackgroundCommandStop, BackgroundCommands};
 mod browser_input;
 pub(super) use browser_input::latest_input;
 pub(super) mod stall;
@@ -33,6 +35,7 @@ pub struct ScopedStopApplication<C = NoNativeInterrupt> {
     instance: InstanceRef,
     grants: Vec<Grant>,
     control: StopControl<C>,
+    background_stop: Option<Arc<BackgroundCommandStop>>,
 }
 enum StopControl<C> {
     HoldOnly,
@@ -57,6 +60,7 @@ impl ScopedStopApplication<NoNativeInterrupt> {
             instance,
             grants,
             control: StopControl::HoldOnly,
+            background_stop: None,
         }
     }
 
@@ -71,6 +75,7 @@ impl ScopedStopApplication<NoNativeInterrupt> {
             instance,
             grants,
             control: StopControl::BrowserInput(control),
+            background_stop: None,
         }
     }
 }
@@ -88,7 +93,13 @@ impl<C> ScopedStopApplication<C> {
             instance,
             grants,
             control: StopControl::Turn(control),
+            background_stop: None,
         }
+    }
+
+    pub fn with_background_stop(mut self, control: Arc<BackgroundCommandStop>) -> Self {
+        self.background_stop = Some(control);
+        self
     }
 }
 
@@ -163,8 +174,9 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                     expected_delivery_key.as_deref(),
                 )
             };
+            let hold_only = crate::mcp::transport::hold_only_stop();
             let result = match &self.control {
-                _ if crate::mcp::transport::hold_only_stop() => stop_exact(None),
+                _ if hold_only => stop_exact(None),
                 StopControl::HoldOnly => stop_exact(None),
                 StopControl::BrowserInput(control) => stop_exact(Some(control.as_ref())),
                 StopControl::Turn(control) => {
@@ -213,7 +225,8 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                     }
                 }
             };
-            match result {
+            let stopped = result.is_ok();
+            let mut response = match result {
                 Ok(InterruptDisposition::HeldBeforeHandoff) => Some(CallToolResult::structured(
                     json!({"session_ref":session.0,"hold":"active","native_interrupt":"not_attempted_no_known_handoff"}),
                 )),
@@ -234,7 +247,22 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                 Err(_) => Some(CallToolResult::structured_error(
                     json!({"code":"stop_unavailable","effect":"unknown"}),
                 )),
+            };
+            if stopped
+                && let Some(control) = &self.background_stop
+                && let Some(mut content) = response.as_mut().and_then(|r| r.structured_content.take())
+            {
+                let jobs = if hold_only {
+                    BackgroundCommands::Unverified.receipt()
+                } else {
+                    self.stop_background_commands(
+                        identity, &session, &request_key, expected_delivery_key.as_deref(), &now, control.as_ref(),
+                    ).unwrap_or_else(|_| BackgroundCommands::Unverified.receipt())
+                };
+                content["background_commands"] = jobs;
+                response = Some(CallToolResult::structured(content));
             }
+            response
         })
     }
 }
@@ -259,17 +287,28 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         };
         let (_gate, writer) = self.lock_wait()?;
-        let latest = browser_input::latest_input(writer.connection(), &session.0)?;
-        let sent = writer.connection().query_row(
+        delivery_superseded_at(writer.connection(), &principal.id.0, session, expected)
+    }
+}
+
+fn delivery_superseded_at(
+    conn: &rusqlite::Connection,
+    principal: &str,
+    session: &SessionRef,
+    expected: &str,
+) -> Result<bool, GateError> {
+    let latest = browser_input::latest_input(conn, &session.0)?;
+    let sent = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM intents i JOIN humanstop_dispatches d ON d.intent_id=i.intent_id
              WHERE i.principal=?1 AND i.target=?2 AND i.request_key=?3
                AND i.state IN ('dispatching','admitted','confirmed','unknown') AND d.phase IN ('handing_off','finished'))",
-            params![principal.id.0, session.0, expected],
-            |row| row.get(0),
-        ).map_err(|_| GateError::Store)?;
-        Ok(superseded(latest.as_ref().map(|(_, key, _, _)| key.as_str()), expected, sent))
-    }
+        params![principal, session.0, expected],
+        |row| row.get(0),
+    ).map_err(|_| GateError::Store)?;
+    Ok(superseded(latest.as_ref().map(|(_, key, _, _)| key.as_str()), expected, sent))
+}
 
+impl ScopedAuthority {
     /// Interrupt an exact automated delivery without creating or releasing a human hold.
     pub(super) fn watchdog_interrupt_browser(
         &self,

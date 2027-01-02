@@ -471,7 +471,7 @@ jobs:
     if: ${{ !inputs.recovery-head && ((github.event_name != 'pull_request' || (needs.scope.result != 'skipped' && needs.scope.outputs.docs-only != 'true')) && needs.tested.outputs.native != 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version) && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off') && (!inputs.integration || (needs.routing.result == 'success' && needs.architecture.result == 'success' && needs.rust-fast.result == 'success'))) }}
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -495,16 +495,21 @@ jobs:
           fi
           npm install --prefix "$RUNNER_TEMP/herder-recovery-cli" --ignore-scripts --no-save --no-audit --no-fund \
             'codex-native@npm:@openai/codex@0.170.0-linux-x64' '@opencode/cli-linux-x64@2.3.0' 'playwright-core@1.61.1'
+          npm install --prefix "$RUNNER_TEMP/stopped-session-cli" --ignore-scripts --no-save --no-audit --no-fund \
+            '@opencode/cli-linux-x64@2.6.7'
       # The cache of the browser fixture on main: same crate, same profile.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             crates/herder -> ../../target-browser
+            crates/herder-http -> ../../target-browser
             deploy/fleet/owner-bootstrap -> ../../../target-browser
           shared-key: browser-debug
           save-if: false
-      - name: Build the Rust owner
-        run: cargo build --locked --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio --bin herder-browser
+      - name: Build the Rust owner and HTTP boundary
+        run: |
+          cargo build --locked --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio --bin herder-browser
+          cargo build --locked --manifest-path crates/herder-http/Cargo.toml --bin herder-http
       - name: Verify Codex recovery after 429, fallback and restart
         shell: bash
         run: |
@@ -528,6 +533,16 @@ jobs:
           /usr/bin/python3 -uB tests/native/launch.py --ro-bind "$owner_bin" --ro-bind "$schema_dir" -- \
             /usr/bin/python3 -uB "$PWD/tests/native/opencode_recovery_stand.py" \
             --opencode "$opencode_bin" --core "$owner_bin" --schema-dir "$schema_dir"
+      - name: Verify the stopped-session boundary runner path
+        run: python3 -B -m unittest discover -s tests/native -p test_opencode_stopped_session_workflow.py
+      - name: Check four isolated OpenCode 2.6.7 stop and archive sessions through herder-http
+        shell: bash
+        run: |
+          opencode_bin="$RUNNER_TEMP/stopped-session-cli/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          schema_dir="$PWD/crates/herder/src/store"
+          /usr/bin/python3 -uB tests/native/launch.py --ro-bind "$schema_dir" -- \
+            /usr/bin/python3 -uB "$PWD/tests/native/opencode_stopped_session_probe.py" \
+            --opencode "$opencode_bin" --http "$CARGO_TARGET_DIR/debug/herder-http" --schema-dir "$schema_dir"
       - name: Remember which files passed
         if: github.event_name == 'pull_request' || inputs.integration
         run: echo "TESTED_TREE=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_ENV" "$RUNNER_TEMP/tested-tree"

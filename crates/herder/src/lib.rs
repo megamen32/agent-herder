@@ -87,6 +87,7 @@ pub mod adapters {
         pub mod connection;
         pub mod control;
         pub mod archive;
+        pub mod background;
         pub mod interrupt;
         pub mod create;
         pub mod extension_edit;

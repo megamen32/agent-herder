@@ -89,6 +89,7 @@ pub struct OpenCodeApiDescription {
     pub has_session_create: bool,
     pub has_event_stream: bool,
     pub has_synthetic_queue: bool,
+    pub has_quiet_job_cancel: bool,
     /// The prompt route takes `{"prompt":{"text"},"delivery"}` (OpenCode 1.x)
     /// instead of `{"text","delivery","metadata"}`.
     pub nested_prompt: bool,
@@ -128,6 +129,10 @@ fn describe(document: &[u8]) -> Option<OpenCodeApiDescription> {
         has_session_create: route("/api/session", "post").is_some(),
         has_event_stream: route("/api/event", "get").is_some(),
         has_synthetic_queue: route("/api/session/{sessionID}/synthetic", "post").is_some(),
+        has_quiet_job_cancel: route("/api/experimental/job", "get").is_some()
+            && route("/api/experimental/job/{id}/cancel", "post")
+                .and_then(|op| op.get("parameters").and_then(Value::as_array))
+                .is_some_and(|params| params.iter().any(|p| p["in"] == "query" && p["name"] == "quiet")),
         nested_prompt,
         openapi_version: wire.openapi,
     })
@@ -229,6 +234,7 @@ impl OpenCodeConnection {
                 has_session_create: false,
                 has_event_stream: false,
                 has_synthetic_queue: false,
+                has_quiet_job_cancel: false,
                 nested_prompt: false,
             },
         };
@@ -465,6 +471,17 @@ mod description_tests {
                 "application/json":{"schema":prompt_schema}}}}}}})
         .to_string()
         .into_bytes()
+    }
+
+    #[test]
+    fn only_a_declared_quiet_parameter_enables_background_cancellation() {
+        let mut wire = json!({"openapi":"3.1.0","paths":{
+            "/api/experimental/job":{"get":{}},
+            "/api/experimental/job/{id}/cancel":{"post":{"parameters":[{"in":"query","name":"quiet"}]}}
+        }});
+        assert!(describe(&serde_json::to_vec(&wire).unwrap()).unwrap().has_quiet_job_cancel);
+        wire["paths"]["/api/experimental/job/{id}/cancel"]["post"]["parameters"] = json!([]);
+        assert!(!describe(&serde_json::to_vec(&wire).unwrap()).unwrap().has_quiet_job_cancel);
     }
 
     #[test]
