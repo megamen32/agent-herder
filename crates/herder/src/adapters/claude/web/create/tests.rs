@@ -42,6 +42,17 @@ fn owner_and_repository_coverage() {
     assert!(payload("marker", &[], &"x".repeat(65536)).is_err());
 }
 
+#[test]
+fn repositoryless_source_selects_profile_routine_with_no_missing_repositories() {
+    let dir = Path::new("/tmp/claude-profile");
+    let tasks = [
+        task(dir, &["team/app"]),
+        task(Path::new("/tmp/other"), &["team/other"]),
+    ];
+    let row = json!({"session_context":{"sources":[]}});
+    assert_eq!(select(&tasks, dir, &row), Some((0, Vec::new())));
+}
+
 #[tokio::test]
 async fn routine_posts_once_then_only_reads() {
     let tmp = tempfile::tempdir().unwrap();

@@ -67,6 +67,12 @@ fn select(tasks: &[Task], dir: &Path, row: &Value) -> Option<(usize, Vec<String>
             )
         })
         .collect::<Option<Vec<_>>>()?;
+    if sources.is_empty() {
+        return tasks
+            .iter()
+            .position(|task| task.config_dir == dir)
+            .map(|index| (index, Vec::new()));
+    }
     let first = sources.first()?;
     let mut fallback = None;
     for (index, task) in tasks
