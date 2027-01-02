@@ -269,10 +269,11 @@ class GitTest(unittest.TestCase):
             runner.mkdir()
             (runner / "python3").symlink_to(sys.executable)
 
-            def run_action(base, head, provider=action_path):
+            def run_action(base, head, provider=action_path, strict="false"):
                 action_env = {**env, "PATH": str(runner) + os.pathsep + env["PATH"],
                               "GITHUB_ACTION_PATH": str(provider), "CI_MARK_BASE": base,
-                              "CI_MARK_HEAD": head, "CI_MARK_PR_TEXT": "", "CI_MARK_JOINED": "false"}
+                              "CI_MARK_HEAD": head, "CI_MARK_PR_TEXT": "", "CI_MARK_JOINED": "false",
+                              "CI_MARK_STRICT": strict}
                 return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", action_script], cwd=root,
                                       env=action_env, capture_output=True, text=True, check=False)
 
@@ -313,6 +314,10 @@ class GitTest(unittest.TestCase):
             result = run("pr", base)
             self.assertEqual(result.returncode, 0)
             self.assertIn("warning: CI marks were not checked", result.stderr)
+            strict = run_action(base, git("rev-parse", "HEAD"), strict="true")
+            self.assertEqual(strict.returncode, 2, strict)
+            self.assertIn("error: CI marks were not checked", strict.stderr)
+
 
 
     def test_joined_prs_use_only_their_own_exemption_lines(self):

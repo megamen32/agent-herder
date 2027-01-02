@@ -11,6 +11,10 @@ inputs:
     description: Check each member of an agent-herder standing integration batch with its own PR body
     required: false
     default: 'false'
+  strict:
+    description: Fail the caller's gate if the comparison could not be completed
+    required: false
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -25,6 +29,10 @@ runs:
       run: |
         scanner="$GITHUB_ACTION_PATH/../../../scripts/ci_marks.py"
         if ! python3 -c 'import tomllib' 2>/dev/null || [[ ! -r "$scanner" ]]; then
+          if [[ "${CI_MARK_STRICT:-false}" == true ]]; then
+            echo "::error::CI marks were not checked: Python 3.11+ and the scanner are required"
+            exit 1
+          fi
           echo "::warning::CI marks were not checked: Python 3.11+ and the scanner are required"
           exit 0
         fi
@@ -33,7 +41,11 @@ runs:
           joined=(--joined-repo="$GITHUB_REPOSITORY")
         fi
         status=0
-        # Only a deliberate policy finding may fail this step, not a Python startup error.
+        if [[ "${CI_MARK_STRICT:-false}" == true ]]; then
+          python3 "$scanner" pr "$CI_MARK_BASE" --head="$CI_MARK_HEAD" --text="$CI_MARK_PR_TEXT" --strict "${joined[@]}"
+          exit 0
+        fi
+        # In the default mode only a deliberate policy finding fails the step.
         python3 "$scanner" pr "$CI_MARK_BASE" --head="$CI_MARK_HEAD" --text="$CI_MARK_PR_TEXT" --violation-exit-code=3 "${joined[@]}" || status=$?
         case "$status" in
           0) exit 0 ;;
