@@ -108,3 +108,6 @@ mod receipt_tests;
 #[cfg(test)]
 #[path = "owner_launch_process_tests.rs"]
 mod process_composition_tests;
+#[cfg(test)]
+#[path = "owner_launch/file_evidence_tests.rs"]
+mod file_evidence_tests;
