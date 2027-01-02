@@ -41,8 +41,10 @@ python3 -uB tests/native/launch.py \
   --schema-dir "$PWD/crates/herder/src/store"
 ```
 
-The GitHub check **OpenCode stopped session boundary** builds and runs this
-HTTP path on pull requests affecting the feature. Use \`--core\` instead of
+The existing full CI job **Native Codex and OpenCode recovery with a fake model**
+builds and runs this HTTP path in its isolated native lane, including the standing
+integration batch. The pinned 2.6.7 binary is separate from the recovery fixture.
+There is no separate own-PR runner for these scenarios. Use \`--core\` instead of
 \`--http\` for the stdio boundary. Omitting both and \`--schema-dir\` exercises
 only the native API, not Herder's integration.
 
