@@ -28,11 +28,13 @@ use super::*;
     fn a_browser_chat_draft_id_resolves_as_it_was_bound() {
         let mut f = Fixture::new();
         f.policy.harness = "chatgpt".into();
-        for (reference, native) in [
-            ("asking-draft", "chatgpt::draft%3A77f9b410-2a81-42a9-a71f-9499640d58ee"),
-            ("asking-lasting", "chatgpt::c/6951aa70-0000-8000-8000-000000000001"),
+        for (reference, native, alias) in [
+            ("asking-draft", "chatgpt::draft%3A77f9b410-2a81-42a9-a71f-9499640d58ee", "draft:77f9b410-2a81-42a9-a71f-9499640d58ee"),
+            ("asking-lasting", "chatgpt::c/6951aa70-0000-8000-8000-000000000001", "c/6951aa70-0000-8000-8000-000000000001"),
         ] {
             f.create("alice", reference, &f.policy.instance, native);
+            // The display alias can also be the literal ID of a different bound session.
+            f.create("alice", &format!("{reference}-alias"), &f.policy.instance, alias);
             let (found, address, by_native) =
                 authorize_reference(&identity("alice"), &f.policy, &f.policy.instance, native)
                     .expect(native);

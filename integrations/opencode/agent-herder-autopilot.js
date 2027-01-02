@@ -6,8 +6,8 @@ const coordinationEndpoint = process.env.AGENT_HERDER_URL || "http://127.0.0.1:1
 // Native child sessions are associated through Session.Info.parentID, not cwd
 // text, prompt contents, or an agent-authored project label.
 const restrictedProjectRoots = new Set([
-  "/home/roomhacker/PycharmProjects/TelegramAuto",
-  "/home/roomhacker/PycharmProjects/video_watching",
+  "/PycharmProjects/TelegramAuto",
+  "/PycharmProjects/video_watching",
 ])
 // >>> agent-herder:leaf-launch-policy (generated; do not edit) >>>
 /**
@@ -230,7 +230,8 @@ async function restrictedNativeRoot(ctx, sessionID) {
     const parentID = nativeSessionParent(current)
     if (!parentID) {
       const directory = nativeSessionDirectory(current)
-      return directory && [...restrictedProjectRoots].some(root => directory === root || directory.startsWith(root + "/"))
+      const normalized = String(directory ?? "").replace(/\\/g, "/").replace(/\/+$/, "")
+      return directory && [...restrictedProjectRoots].some(root => normalized === root || normalized.endsWith(root) || normalized.includes(root + "/"))
         ? { known: true, restricted: true, root: current }
         : directory ? { known: true, restricted: false, root: current } : { known: false }
     }

@@ -14,6 +14,10 @@
 .tone-amber .limit-bar-fill { background: var(--status-waiting); }
 .tone-red .limit-bar-fill { background: var(--status-error); }
 .limit-bar-mark { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); }
+.limit-bar-target { background: var(--accent, #6d64d8); width: 3px; }
+.quota-target-control { margin: 0.35rem 0 0.8rem; }
+.quota-target-control form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.quota-target-control label { display: inline-flex; align-items: center; gap: 0.25rem; }
 .limit-bar-caption { justify-self: start; white-space: nowrap; font-size: var(--text-xs); color: var(--text-2); }
 .limit-bar-reset { font-size: var(--text-xs); color: var(--muted); }
 .limit-left { display: grid; min-width: 0; gap: var(--space-1); margin-top: var(--space-2); }

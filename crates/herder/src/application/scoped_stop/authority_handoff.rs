@@ -256,27 +256,25 @@ impl ScopedAuthority {
         if let Err(error) = crate::store::durability::reach_disk(&self.db) {
             crate::application::log_queue::line(format!("authority operation=reach_disk error={error}"));
         }
-        let refused = self.account_refusal(
-            &plan.target.instance,
-            message.settings.and_then(|settings| settings.model.as_deref()),
-            || control.session_place(&plan.target),
+        let refusal_for = |model: Option<&str>| self.account_refusal(
+            &plan.target.instance, model, || control.session_place(&plan.target),
         );
-        let (decision, outcome) = if let Some(reason) = refused {
-            (None, Err(SubmitError::DefinitelyNotSent { reason }))
-        } else if codex {
+        let (decision, outcome) = if codex {
             match codex_settings::decide(control, &plan.target, message) {
                 Ok(decision) => {
-                    let mut payload = message;
-                    payload.decision = Some(&decision.settings);
-                    let outcome = control.submit_bounded_payload(
-                        plan,
-                        payload,
-                        &RequestKey(b.request_key.into()),
-                    );
+                    let outcome = if let Some(reason) = refusal_for(decision.settings.model.as_deref()) {
+                        Err(SubmitError::DefinitelyNotSent { reason })
+                    } else {
+                        let mut payload = message;
+                        payload.decision = Some(&decision.settings);
+                        control.submit_bounded_payload(plan, payload, &RequestKey(b.request_key.into()))
+                    };
                     (Some(decision), outcome)
                 }
                 Err(error) => (None, Err(error)),
             }
+        } else if let Some(reason) = refusal_for(message.settings.and_then(|settings| settings.model.as_deref())) {
+            (None, Err(SubmitError::DefinitelyNotSent { reason }))
         } else {
             (
                 None,
