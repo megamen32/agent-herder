@@ -34,9 +34,20 @@ impl Count {
     fn fails(self) -> bool { self.weight() > 0. && self.share() <= FAILS }
 }
 
+/// Native history can spell the default effort explicitly; keep both keys
+/// without changing the model identities used by exports or start requests.
+fn default_effort_alias(id: &str) -> Option<String> {
+    let bare = id.strip_suffix("#default").unwrap_or(id);
+    if bare.contains('#') || model_figures::known_effort(bare) {
+        return None;
+    }
+    Some(if bare == id { format!("{bare}#default") } else { bare.to_owned() })
+}
+
 fn count(models: &WorkerModels, name: &str, size: Size, kind: Kind) -> Count {
     let Some(model) = models.places.get(name).and_then(|place| place.model.as_deref()) else { return Count::default() };
-    let ids = pick::every(models, model);
+    let ids: BTreeSet<_> = pick::every(models, model).into_iter()
+        .flat_map(|id| default_effort_alias(&id).into_iter().chain([id])).collect();
     let known = models.ladder.as_ref().and_then(|ladder| ladder.known.get(name));
     let logical = pick::unqualified(models, model);
     [Size::S, Size::M, Size::L].into_iter().fold(Count::default(), |mut sum, at| {
@@ -138,8 +149,26 @@ mod tests {
         })).unwrap();
         let pick = |models: &WorkerModels| climb(models, models.ladder.as_ref().unwrap(), Size::M, Kind::default(), |_| true);
         assert_eq!(pick(&models), ["Luna", "Luna max"]);
-        models.tried.insert(("opencodex/gpt-6-luna".into(), Size::M), (0, 20));
+        models.tried.insert(("opencodex/gpt-6-luna#high".into(), Size::M), (0, 20));
+        assert_eq!(pick(&models), ["Luna", "Luna max"]);
+        models.tried.insert(("opencodex/gpt-6-luna#default".into(), Size::M), (0, 19));
         assert_eq!(pick(&models), ["Luna max"]);
+        models.tried.insert(("opencodex/gpt-6-luna".into(), Size::M), (0, 1));
+        models.places.get_mut("Luna").unwrap().model = Some("opencodex/gpt-6-luna#default".into());
+        assert_eq!(count(&models, "Luna", Size::M, Kind::default()), Count { solved: 0., failed: 20. });
+    }
+
+    #[test]
+    fn only_default_effort_has_an_implicit_alias() {
+        for (id, expected) in [
+            ("pool/account/model", Some("pool/account/model#default")),
+            ("pool/account/model#default", Some("pool/account/model")),
+            ("pool/model#high", None),
+            ("pool/model-high", None),
+            ("pool/model-high#default", None),
+        ] {
+            assert_eq!(default_effort_alias(id).as_deref(), expected, "{id}");
+        }
     }
 
     #[test]
