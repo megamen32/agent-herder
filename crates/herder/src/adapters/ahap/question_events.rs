@@ -29,11 +29,13 @@ pub(super) fn consume(frame:&Value,armed:&AtomicBool)->bool{
 mod tests{
     use super::*;
     #[cfg(unix)]
+    use crate::local_owner::test_support::write_executable;
+    #[cfg(unix)]
     fn fixture(unsolicited:bool)->(tempfile::TempDir,super::super::AhapConfig,
         crate::auth::identity::VerifiedPrincipal,crate::domain::address::InstanceRef){
         use crate::{adapters::{ahap::AhapConfig,claude::owner_binding::install_verified_owner_metadata},
             auth::identity::{PrincipalId,VerifiedPrincipal},domain::address::{InstanceRef,NodeRef}};
-        use std::{fs,os::unix::fs::PermissionsExt,time::Duration};
+        use std::time::Duration;
         let dir=tempfile::tempdir().unwrap();
         let executable=dir.path().join("herder_claude_ahap");
         let script=r#"#!/usr/bin/python3
@@ -65,8 +67,7 @@ for line in sys.stdin:
         for _ in range(80): event({"kind":"message.updated","harness":"claude"})
         reply(r,{"id":"fixture","status":"idle"})
 "#;
-        fs::write(&executable,script).unwrap();
-        fs::set_permissions(&executable,fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(&executable, script);
         let principal=VerifiedPrincipal{id:PrincipalId("fixture-owner".into())};
         let instance=InstanceRef{node:NodeRef("fixture-host".into()),instance_id:"fixture-instance".into()};
         let mut env=Vec::new();
@@ -107,11 +108,11 @@ for line in sys.stdin:
         use std::{fs,time::Duration};
         let (dir,config,principal,instance)=fixture(false);
         let args=config.args.clone();
-        let source=config.executable.clone();
+        let script=fs::read(&config.executable).unwrap();
         let copy=|name:&str|{
             let path=dir.path().join("new").join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::copy(&source,&path).unwrap();
+            write_executable(&path, &script);
             path
         };
         let client=AhapClient::open_owned_claude_question_runner(
