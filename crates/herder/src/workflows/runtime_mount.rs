@@ -101,16 +101,57 @@ impl WorkflowStore {
                 Some(executor) => app.with_native_exec(executor),
                 None => app,
             }),
-            principal,
-            owner_jobs,
+            jobs: JobPort::Bound {
+                principal,
+                owner_jobs,
+            },
+            sync_at_startup: true,
+        }
+    }
+
+    /// Keep the workflow store mounted when the session adapter cannot start.
+    /// A personal cabinet can still schedule local workflows. An offline fleet
+    /// seat supplies no host and cannot claim its neighbours' cron or legacy jobs.
+    pub fn bind_unavailable(
+        self,
+        cabinet: Option<WorkflowHost>,
+        resume_untagged: bool,
+        native_exec: Option<Arc<NativeExec>>,
+    ) -> WorkflowRuntime {
+        let owns_legacy_jobs = unavailable_owns_legacy_jobs(cabinet.is_some(), resume_untagged);
+        let app = self.application.with_legacy_jobs(owns_legacy_jobs);
+        let app = match cabinet {
+            Some(host) => app.with_host(host),
+            None => app,
+        };
+        WorkflowRuntime {
+            application: Arc::new(match native_exec {
+                Some(executor) => app.with_native_exec(executor),
+                None => app,
+            }),
+            jobs: JobPort::WorkflowOnly,
+            sync_at_startup: false,
         }
     }
 }
 
+fn unavailable_owns_legacy_jobs(has_cabinet: bool, resume_untagged: bool) -> bool {
+    has_cabinet && resume_untagged
+}
+
 pub struct WorkflowRuntime {
     application: Arc<WorkflowApplication>,
-    principal: Option<String>,
-    owner_jobs: Option<PathBuf>,
+    jobs: JobPort,
+    sync_at_startup: bool,
+}
+
+enum JobPort {
+    // The application itself checks the caller and each stored job.
+    WorkflowOnly,
+    Bound {
+        principal: Option<String>,
+        owner_jobs: Option<PathBuf>,
+    },
 }
 
 impl WorkflowRuntime {
@@ -121,6 +162,7 @@ impl WorkflowRuntime {
         inner: Arc<dyn ApplicationPort>,
     ) -> (Arc<dyn ApplicationPort>, impl FnOnce() + Send + Sync) {
         let application = self.application.clone();
+        let sync_at_startup = self.sync_at_startup;
         let port: Arc<dyn ApplicationPort> = Arc::new(WorkflowPort {
             inner,
             runtime: self,
@@ -128,12 +170,14 @@ impl WorkflowRuntime {
         let reads = port.clone();
         let activate = move || {
             application.attach_reads(reads);
-            // These startup operations report failures without stopping Herder.
-            for line in application.sync_release_workflows_at_startup() {
-                crate::qlog!("{line}");
-            }
-            for line in application.register_autopilot_discovery_at_startup() {
-                crate::qlog!("{line}");
+            if sync_at_startup {
+                // These startup operations report failures without stopping Herder.
+                for line in application.sync_release_workflows_at_startup() {
+                    crate::qlog!("{line}");
+                }
+                for line in application.register_autopilot_discovery_at_startup() {
+                    crate::qlog!("{line}");
+                }
             }
             application.start_tick();
         };
@@ -145,14 +189,20 @@ impl WorkflowRuntime {
         identity: &ConnectionIdentity,
         request: Request,
     ) -> Option<CallToolResult> {
-        if self
-            .principal
+        let JobPort::Bound {
+            principal,
+            owner_jobs,
+        } = &self.jobs
+        else {
+            return self.application.call_jobs(identity, request).await;
+        };
+        if principal
             .as_deref()
             .is_none_or(|owner| native_exec::principal(identity) != Some(owner))
         {
             return Some(WorkflowApplication::error("unauthorized"));
         }
-        let Some(path) = &self.owner_jobs else {
+        let Some(path) = owner_jobs else {
             return self.application.call_jobs(identity, request).await;
         };
         let limit = match &request {
@@ -274,6 +324,98 @@ mod tests {
         ] {
             let request = dispatch(tool, args).unwrap().request;
             assert_eq!(route(&request), expected, "{tool}");
+        }
+    }
+
+    #[test]
+    fn unavailable_legacy_jobs_require_a_cabinet_and_resume_permission() {
+        for (has_cabinet, resume_untagged, expected) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            assert_eq!(
+                unavailable_owns_legacy_jobs(has_cabinet, resume_untagged),
+                expected,
+                "has_cabinet={has_cabinet}, resume_untagged={resume_untagged}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_fleet_mount_reads_saved_work_without_taking_over() {
+        use crate::auth::identity::{Caller, PrincipalId, VerifiedPrincipal};
+        use crate::mcp::catalog::WorkflowTrigger;
+
+        struct NoSessionAdapter;
+        impl ApplicationPort for NoSessionAdapter {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                _: Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async { panic!("workflow request escaped to the session adapter") })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let store = WorkflowStore::open(&db).unwrap();
+        let source = "export default async function main() { return 'saved'; }";
+        store
+            .application
+            .workflows
+            .save_source_with_triggers(
+                "saved",
+                source,
+                None,
+                Some(vec![WorkflowTrigger {
+                    cron: Some("0 0 * * *".into()),
+                    webhook: None,
+                    resource: None,
+                }]),
+                None,
+            )
+            .unwrap();
+        let schedules = store.application.workflows.list_automations(None).unwrap();
+        let due = schedules[0].next_fire_at_ms.unwrap();
+        let (job, _) = store
+            .jobs()
+            .admit(
+                "workflow",
+                "saved:fixture",
+                None,
+                Some(json!({"source": source, "owner_principal": "owner"})),
+                |_| false,
+            )
+            .unwrap();
+        drop(store);
+
+        let runtime = WorkflowStore::open(&db)
+            .unwrap()
+            .bind_unavailable(None, true, None);
+        assert!(!runtime.application.owns_job(&job));
+        runtime.application.tick_cron_automations_at(due);
+        assert_eq!(
+            runtime.application.workflows.list_automations(None).unwrap(),
+            schedules
+        );
+        let (port, _) = runtime.mount(Arc::new(NoSessionAdapter));
+        let identity = ConnectionIdentity::new(
+            Caller::Principal(VerifiedPrincipal {
+                id: PrincipalId("owner".into()),
+            }),
+            None,
+        );
+        for (tool, args, pointer, expected) in [
+            ("workflow_get", json!({"name":"saved"}), "/workflow/name", "saved"),
+            ("job_list", json!({}), "/jobs/0/id", job.id.as_str()),
+        ] {
+            let request = dispatch(tool, args).unwrap().request;
+            let response = port.call(&identity, request).await.unwrap();
+            let body = response.structured_content.unwrap();
+            assert_eq!(body.pointer(pointer).and_then(Value::as_str), Some(expected));
         }
     }
 
