@@ -594,12 +594,14 @@ impl ApplicationPort for MissingReceiptChat {
                         }
                     }
                     let ended = if state.sent.is_empty() || matches!(self.case, EvidenceCase::PendingAnswer | EvidenceCase::LateRead) { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };
-                    // Actual legacy owner's latest-window shape, intentionally
-                    // complete=false (older history is not claimed complete).
+                    // The OpenCode reader can verify a whole short history. Other
+                    // cases still exercise the legacy latest-window contract.
+                    let complete = matches!(self.case, EvidenceCase::LateRead);
+                    let limitations = if complete { json!([]) } else { json!([LATEST]) };
                     Some(CallToolResult::structured(json!({
                         "session_ref": SESSION, "requested_reference": SESSION,
                         "page":{"messages":state.rows,"ended_message_ids":ended,
-                            "next_cursor":null,"complete":false,"limitations":[LATEST]}
+                            "next_cursor":null,"complete":complete,"limitations":limitations}
                     })))
                 }
                 catalog::Request::Session(catalog::Session::Status { session_ref, .. }) => {

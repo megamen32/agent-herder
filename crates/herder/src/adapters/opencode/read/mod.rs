@@ -25,6 +25,7 @@ mod wire;
 mod workflow;
 
 pub use types::*;
+pub use wire::message_cursor_exhausted;
 pub use workflow::opencode_observation;
 use project::*;
 use wire::*;

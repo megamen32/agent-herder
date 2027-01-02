@@ -90,8 +90,8 @@ fn capture_anchor(value: &Value, requested: &str, before_send_ms: u64) -> Option
         return Some(json!({"scope":page.scope,"kind":"message","id":message_id(row)?,
             "digest":row_digest(row),"at_ms":at}));
     }
-    // A successful empty latest window is useful for positive evidence only:
-    // it does not certify complete history or prove that a later send failed.
+    // A successful empty window leaves no ID anchor. Only a later complete
+    // history can identify the prompt; this does not authorize a resend.
     Some(json!({"scope":page.scope,"kind":"empty"}))
 }
 
@@ -133,8 +133,7 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
             }
             (&page.rows[index + 1..], at)
         }
-        "empty" if page.tail_start.is_none()
-            && (page.complete || page.rows.first().is_some_and(|row| row["role"] == "user")) => (page.rows, 0),
+        "empty" if page.tail_start.is_none() && page.complete => (page.rows, 0),
         _ => return None,
     };
     // An empty window has no retained anchor ID: any older row makes
@@ -518,7 +517,15 @@ mod tests {
         // The serialized OpenCode reader also has a numeric creation time.
         page["page"]["messages"][0]["timestamp"] = Value::Null;
         page["page"]["messages"][0]["created"] = json!(1100);
+        // The original prompt might have fallen outside a latest-only window
+        // while a later identical user message remained in it.
+        assert!(reconcile(&known, &page, 1300).is_none());
+        page["page"]["complete"] = json!(true);
+        page["page"]["limitations"] = json!([]);
         assert_eq!(reconcile(&known, &page, 1300).unwrap()["prompt_id"], "prompt");
+        let mut duplicate = page.clone();
+        duplicate["page"]["messages"].as_array_mut().unwrap().push(row("duplicate", "user", PROMPT, 1200));
+        assert!(reconcile(&known, &duplicate, 1300).is_none());
         page["page"]["messages"].as_array_mut().unwrap().insert(0, row("old", "user", "old", 900));
         assert!(reconcile(&known, &page, 1300).is_none());
 

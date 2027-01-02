@@ -182,9 +182,30 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             if include_observation {
                 params["includeIndexObservation"] = json!(true);
             }
-            let messages = match native("getSessionMessages", params) {
-                Ok(messages) => messages,
-                Err(e) => return Ok(e.into().diagnostic(&instance.instance_id)),
+            // Older OpenCode adapters only serve the legacy read, which cannot
+            // attest that the latest window includes the start of the history.
+            let history = if policy.harness == "opencode" && !include_observation {
+                match native("getSessionMessagesPage", params.clone()).map_err(Into::into) {
+                    Ok(mut page) => {
+                        if page["sessionId"] != address.native_session_id || page["source"] != "native-db"
+                            || !page["messages"].is_array() {
+                            return Err("invalid_source_response");
+                        }
+                        let complete = page["complete"].as_bool().ok_or("invalid_source_response")?;
+                        Some((page["messages"].take(), complete))
+                    }
+                    Err(ReadFailure::Unsupported) => None,
+                    Err(error) => return Ok(error.diagnostic(&instance.instance_id)),
+                }
+            } else {
+                None
+            };
+            let (messages, complete) = match history {
+                Some(history) => history,
+                None => match native("getSessionMessages", params) {
+                    Ok(messages) => (messages, false),
+                    Err(e) => return Ok(e.into().diagnostic(&instance.instance_id)),
+                },
             };
             if messages["wait"].is_object() && messages["wait"]["readsPaused"] == true {
                 return Ok(json!({"session_ref":canonical.0,"native_session_id":address.native_session_id,
@@ -207,15 +228,18 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             if let Some(expected) = &revision {
                 observe_messages_at(identity, policy, &canonical, &rows, false, expected);
             }
-            let mut limitations = vec!["Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории.".to_owned()];
-            if limit < 200 {
-                limitations.push(format!("Requested at most {limit} newest messages; older messages may be omitted."));
+            let mut limitations = Vec::new();
+            if !complete {
+                limitations.push("Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории.".to_owned());
+                if limit < 200 {
+                    limitations.push(format!("Requested at most {limit} newest messages; older messages may be omitted."));
+                }
             }
             let mut result = json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
                     "native_session_id":address.native_session_id,
                     "page":{"messages":messages,"ended_message_ids":ended,"next_cursor":null,
-                    "complete":false,"limitations":limitations}});
+                    "complete":complete,"limitations":limitations}});
             if let Some(wait) = waiting { result["wait"] = wait; }
             Ok(herder::application::found_keys_hook::with_redactor(|redact| {
                 herder::application::found_keys::map_strings(&result, redact)

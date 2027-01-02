@@ -308,7 +308,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `getSessionMessages` | id, limit?:number, recoverInputId? (Claude) | SessionMessageView[]? | O | read |
 | `getArchiveObservation` | id | {messages: SessionMessageView[], index_observations: {id,metadata}[]} | O | read |
 | `listHistory` | options:{ids,fromMs,toMs,after?:{id:number}} | {entries:{id,atMs,role,text}[],read:id[],pending:id[],next?:{id:number}}: what the sessions said and which tools they called in the span; `pending` ones are ready on a later call, and `next` counts the entries already given of a session that goes on, to be passed back in `after` | O | read |
-| `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read |
+| `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? (`complete` only when the native page is exhaustive after applying the limit) | O | read |
 | `getFirstUserMessage` | id | SessionMessageView? | O | read |
 | `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read |
 | `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read |

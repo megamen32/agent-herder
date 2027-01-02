@@ -66,6 +66,26 @@ pub(super) struct SessionLocationWire {
     pub(super) directory: String,
 }
 
+/// A first native page is exhaustive only if the response explicitly ends the cursor.
+pub fn message_cursor_exhausted(value: &serde_json::Value) -> bool {
+    let cursor = &value["cursor"];
+    cursor.get("next") == Some(&serde_json::Value::Null) && cursor["previous"].is_null()
+}
+
+#[test]
+fn first_message_page_requires_an_explicit_cursor_end() {
+    use serde_json::json;
+    for (page, complete) in [
+        (json!({}), false),
+        (json!({"cursor":{}}), false),
+        (json!({"cursor":{"next":"older"}}), false),
+        (json!({"cursor":{"previous":"newer","next":null}}), false),
+        (json!({"cursor":{"previous":null,"next":null}}), true),
+    ] {
+        assert_eq!(message_cursor_exhausted(&page), complete, "{page}");
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct MessageListWire {
     pub(super) data: Vec<MessageWire>,

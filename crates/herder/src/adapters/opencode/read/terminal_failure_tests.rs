@@ -9,6 +9,7 @@ fn projected(completed: Option<f64>, running: bool, error: Option<Value>) -> Val
         "finish": "stop", "error": error
     });
     let page = OpenCodeSessionMessages {
+        complete: true,
         session_id: "session".into(),
         messages: vec![project_message(serde_json::from_value(message).unwrap()).unwrap()],
         previous: None,

@@ -4,7 +4,7 @@
 //! V1 read contract:
 //! - `sessions/list`: only registered principal+instance bindings, optionally
 //!   enriched by matching native IDs. `project_ref` is the observed native cwd.
-//! - `session/messages|recent`: bounded legacy message tail, `complete:false`;
+//! - `session/messages|recent`: bounded tail; complete only when the adapter verifies it;
 //!   `session/context`: explicit targets use exact ACL; implicit self requires
 //!   a verified binding. Native registrations never imply native root ancestry.
 //! - `export/native`: owner-local archive and bounded digest, `source`, `complete`,
