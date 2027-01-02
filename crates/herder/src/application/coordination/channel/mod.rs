@@ -45,7 +45,7 @@ pub use decide::{
 /// Internal provenance for directed reports that are only read in the mailbox.
 pub(crate) const READ_ONLY_REPORT_VIA: &str = "mailbox-only";
 
-pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
+pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing, waits_for_time};
 pub use follow::follow_hint;
 pub use gather::About;
 pub use known::{Way, taught, way};
@@ -56,7 +56,7 @@ pub use model::{
 pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases, decide_role, find_project, renewal};
 pub use tag::{TAGS, Tag};
 pub use measure::Measure;
-pub use plan::{Gain, Size, chains, gains, plan_hint, waited_for};
+pub use plan::{Gain, Size, chains, gains, plan_hint, unmet, waited_for};
 pub use task::{Clock, Task, TaskDecision, TaskLine, decide_task, task_key};
 pub use trial::Trial;
 pub use owner_ask::{Choice, OwnerAsk, owner_hint};

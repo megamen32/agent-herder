@@ -350,3 +350,17 @@ fn finished_medium_costs_group_claude_aliases_under_the_rate_model() {
     asks[0].at_ms -= 1;
     assert!(estimate(&asks).is_empty());
 }
+
+#[test]
+fn duration_uses_the_median_of_successes_at_the_same_size() {
+    let row = |size, outcome, minutes| Row {
+        model: "test".into(), size, outcome, minutes: Some(minutes), sessions: vec![],
+        started_ms: 10, has_all_sessions: false,
+    };
+    let rows = [
+        row(Size::S, Outcome::First, 8.), row(Size::S, Outcome::Repaired, 5.),
+        row(Size::S, Outcome::First, 31.), row(Size::S, Outcome::NotDone, 200.),
+        row(Size::M, Outcome::First, 140.), row(Size::L, Outcome::First, f64::NAN),
+    ];
+    assert_eq!(typical_duration(&rows), std::collections::BTreeMap::from([(Size::S, 8 * 60_000)]));
+}

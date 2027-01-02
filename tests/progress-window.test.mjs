@@ -407,3 +407,12 @@ test("paired wait snapshots render only after both sources update", async () => 
   await going;
   assert.deepEqual(seen, ["list", "runs", "show"]);
 });
+
+test("idle rows prefer the actual goal_list explanation over browser guesses", () => {
+  const reason = {kind: "due", line: "Отложил Вера · Когда: не знаю."};
+  const items = [task("queued", {size: "S", why: reason}), task("stuck", {state: "blocked", size: "S", why: reason}), task("rest", {assignee: "dot", standing: "later", why: reason}), task("asked", {needsOwner: true, question:{text:"Проверить?"}, why: reason})];
+  const out = page.view(items, [], [], [], now, "t");
+  for (const [section,id] of [["queue","queued"],["stuck","stuck"],["rest","rest"],["asks","asked"]]) {
+    assert.equal(out[section].find(r=>r.id===id)?.why, reason.line);
+  }
+});

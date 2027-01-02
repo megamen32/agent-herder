@@ -164,6 +164,12 @@ pub struct Task {
     /// First change into the current blocked state, not subsequent notes.
     #[serde(skip)]
     pub blocked_since: Option<String>,
+    #[serde(skip)]
+    pub(crate) deferral: Option<(String, Option<String>)>,
+    #[serde(skip)]
+    pub(crate) holder_at: Option<String>,
+    #[serde(skip)]
+    pub(crate) holder_started_at: Option<String>,
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
@@ -251,6 +257,7 @@ fn given(value: &Option<String>) -> Option<&str> {
 /// The item after a line, or `None` when there is nothing to change.
 pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
+    let event_note = line.goal.note.clone();
     let asked = line.goal.state;
     let freed = asked == Some(GoalState::Open) && !super::super::hand_out::is_hands(&from);
     let text_changed = current.is_some_and(|task| {
@@ -341,6 +348,17 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let new_kind_reason = if kind_set { line.kind_reason.clone() } else { line.kind_reason.clone().or_else(|| current.and_then(|task| {
         (!text_changed || task.kind_by.is_none()).then(|| task.kind_reason.clone()).flatten()
     })) };
+    let kept_due = kept(&line.due, current.and_then(|task| task.due.clone()));
+    let until = kept(&line.until, current.and_then(|task| task.until.clone()));
+    let scheduled = given(&line.due).is_some() || given(&line.until).is_some();
+    let deferral = if kept_due.is_none() && until.is_none() { None } else if scheduled {
+        Some((from.clone(), event_note))
+    } else { current.and_then(|task| task.deferral.clone()) };
+    let new_holder = assignee != current.and_then(|task| task.assignee.as_deref());
+    let started = goal.state == GoalState::Active
+        && (new_holder || current.is_none_or(|task| task.goal.state != GoalState::Active));
+    let holder_started_at = if started { goal.at.clone() } else { current.and_then(|task| task.holder_started_at.clone()) };
+    let holder_at = if assignee == Some(from.as_str()) || new_holder || started { goal.at.clone() } else { current.and_then(|task| task.holder_at.clone()) };
     Some(Task {
         id: current.map_or(line.id, |task| task.id.clone()),
         title: kept(&line.title, current.and_then(|task| task.title.clone())),
@@ -352,9 +370,12 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         assignee: assignee.map(Into::into),
         member_reservation,
         tries,
-        due: kept(&line.due, current.and_then(|task| task.due.clone())),
+        due: kept_due,
+        deferral,
+        holder_at,
+        holder_started_at,
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
-        until: kept(&line.until, current.and_then(|task| task.until.clone())),
+        until,
         remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
         size: line.size.or(current.and_then(|task| task.size)),

@@ -100,16 +100,24 @@ struct Branch<'a> {
 }
 
 /// The open branches of every readable topic, with the branch each is under.
-fn branches<'a>(topics: &'a [(String, Option<Channel>)], now_ms: i64) -> BTreeMap<Key, Branch<'a>> {
+fn branches<'a>(
+    topics: &'a [(String, Option<Channel>)],
+    now_ms: i64,
+    annotate: impl Fn(&str, &Channel, &mut Vec<(&Task, Value)>),
+) -> BTreeMap<Key, Branch<'a>> {
     let mut all: BTreeMap<Key, Branch> = BTreeMap::new();
     for (topic, channel) in topics {
         let Some(channel) = channel else { continue };
         let open = |task: &&Task| task.goal.state.open() && !tree::cancelled(channel, task);
         let branch = |task: &&Task| tree::branch(channel, task);
-        for task in channel.tasks.values().filter(open).filter(branch) {
+        let mut rows: Vec<_> = channel.tasks.values().filter(open).filter(branch)
+            .map(|task| (task, node(channel, task, now_ms))).collect();
+        if !rows.is_empty() {
+            annotate(topic, channel, &mut rows);
+        }
+        for (task, value) in rows {
             let up = tree::parent_of(channel, task).map(|parent| (topic.clone(), task_key(&parent.id)));
             let key = (topic.clone(), task_key(&task.id));
-            let value = node(channel, task, now_ms);
             all.insert(key, Branch { topic, task, channel, rank: rank(channel, task, now_ms), up, value });
         }
     }
@@ -227,8 +235,13 @@ fn with_above(all: &BTreeMap<Key, Branch>, order: &[Key], count: usize) -> BTree
 }
 
 /// The brief view of these topics in at most `budget` bytes of JSON.
-pub fn all(topics: &[(String, Option<Channel>)], now_ms: i64, budget: usize) -> Value {
-    let found = branches(topics, now_ms);
+fn all_with(
+    topics: &[(String, Option<Channel>)],
+    now_ms: i64,
+    budget: usize,
+    annotate: impl Fn(&str, &Channel, &mut Vec<(&Task, Value)>),
+) -> Value {
+    let found = branches(topics, now_ms, annotate);
     let mut order: Vec<Key> = found.keys().cloned().collect();
     let gains = |b: &Branch| tree::gain(b.channel, b.task);
     order.sort_by_cached_key(|key| {
@@ -245,8 +258,14 @@ pub fn all(topics: &[(String, Option<Channel>)], now_ms: i64, budget: usize) -> 
     view(topics, &found, &order, &with_above(&found, &order, low))
 }
 
+#[cfg(test)]
+fn all(topics: &[(String, Option<Channel>)], now_ms: i64, budget: usize) -> Value {
+    all_with(topics, now_ms, budget, |_, _, _| {})
+}
+
+#[cfg(test)]
 /// Every branch of one topic.
-pub fn topic(name: &str, channel: &Channel, now_ms: i64) -> Value {
+fn topic(name: &str, channel: &Channel, now_ms: i64) -> Value {
     all(&[(name.to_owned(), Some(channel.clone()))], now_ms, usize::MAX)
 }
 
@@ -270,17 +289,36 @@ pub fn wants_brief(topic: bool, id: bool, brief: Option<bool>, asks: bool) -> bo
 
 /// `goal_list` with `id` or `brief`: reads the topics and answers.
 #[cfg(unix)]
-pub fn read(store: &super::channel_store::ChannelStore, picked: Option<&str>, id: Option<&str>, now_ms: i64) -> Result<Value, super::channel::Code> {
+pub fn read(
+    store: &super::channel_store::ChannelStore, picked: Option<&str>, id: Option<&str>, now_ms: i64,
+    schedule: &super::why_not_running::Schedule,
+) -> Result<Value, super::channel::Code> {
     let load = |topic: &str| store.topic_path(topic).and_then(|path| store.read(&path).ok());
-    match (picked, id) {
-        (None, Some(_)) => Err("topic_or_cwd_required"),
-        (Some(topic), Some(id)) => item(topic, &load(topic).ok_or("coordination_unavailable")?, id, now_ms).ok_or("task_not_found"),
-        (Some(name), None) => Ok(topic(name, &load(name).ok_or("coordination_unavailable")?, now_ms)),
-        (None, None) => {
-            let names = store.topics().map_err(|_| "coordination_unavailable")?;
-            let topics: Vec<(String, Option<Channel>)> = names.into_iter().map(|name| (name.clone(), load(&name))).collect();
-            Ok(all(&topics, now_ms, BUDGET))
+    if let Some(id) = id {
+        let topic = picked.ok_or("topic_or_cwd_required")?;
+        let channel = load(topic).ok_or("coordination_unavailable")?;
+        let task = channel.tasks.get(&task_key(id)).ok_or("task_not_found")?;
+        let mut detail = item(topic, &channel, id, now_ms).ok_or("task_not_found")?;
+        let reasons = schedule.topic(&channel, topic);
+        reasons.annotate(task, &mut detail["item"]);
+        for child in detail["children"].as_array_mut().into_iter().flatten() {
+            if let Some(why) = child["id"].as_str().and_then(|id| reasons.get(id)) {
+                child["why"] = json!(why);
+            }
         }
+        return Ok(detail);
+    }
+    let annotate = |topic: &str, channel: &Channel, rows: &mut Vec<(&Task, Value)>| {
+        let reasons = schedule.topic(channel, topic);
+        for (task, row) in rows { reasons.annotate(task, row); }
+    };
+    if let Some(name) = picked {
+        let channel = load(name).ok_or("coordination_unavailable")?;
+        Ok(all_with(&[(name.into(), Some(channel))], now_ms, usize::MAX, annotate))
+    } else {
+        let names = store.topics().map_err(|_| "coordination_unavailable")?;
+        let topics: Vec<_> = names.into_iter().map(|name| { let channel = load(&name); (name, channel) }).collect();
+        Ok(all_with(&topics, now_ms, BUDGET, annotate))
     }
 }
 

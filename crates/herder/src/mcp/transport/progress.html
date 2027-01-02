@@ -163,7 +163,7 @@ function view(tasks, waiting, running, failed, now, project) {
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
   const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id)), byKey = keyed(all);
   const serves = t => { const up = arr(t.path).at(-1); return up ? titleOf(byKey.get(keyOf(t.topic, up))) || up : ""; };
-  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), kind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
+  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), kind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t), why: t.why?.line || "" });
   const out = { asks: [], answered: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
     const active = statusOf(t) === "в работе";
@@ -176,16 +176,16 @@ function view(tasks, waiting, running, failed, now, project) {
     if (t.state === "blocked" && t.blockedHandler) {
       const item = { ...row(t), note: "", plain: true };
       if (t.blockedHandler.kind === "owner" && t.question?.text) out.asks.push({ ...item, question: t.question.text, options: arr(t.question.options) });
-      else out.stuck.push({ ...item, why: blockedText(t) });
+      else out.stuck.push({ ...item, why: t.why?.line || blockedText(t) });
       continue;
     }
     /* Ветки плана показаны в «Плане»; вопрос ветки остаётся в «Ждёт вашего решения», работа планировщика — в «Сейчас в работе». */
     if (isLimb(t) && !t.question?.text && !active) continue;
     if (t.state === "active" && !hasHolder(t) && !t.needsOwner) {
-      out.rest.push({ ...row(t), why: "исполнителя нет" });
+      out.rest.push({ ...row(t), why: t.why?.line || "исполнителя нет" });
     } else if (!dealt && t.state !== "blocked") {
       const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
-      if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
+      if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why: t.why?.line || why });
     } else if (active && !t.needsOwner) {
       const ask = held && asks.get(t.topic + "/" + t.id);
       const fresh = now - Date.parse(t.at) < 5 * 60000;
@@ -193,13 +193,13 @@ function view(tasks, waiting, running, failed, now, project) {
         : following ? [2, "", false] : fresh ? [0, "", false] : [2, "запуск не найден, похоже, оборвался", true];
       out.work.push({ ...row(t), who: [held ? "herder" : t.assignee, t.session_id].filter(Boolean).join(" · "), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
     } else if (t.needsOwner && t.question?.text) out.asks.push({ ...row(t), question: t.question.text, options: arr(t.question.options) });
-    else if (t.needsOwner) out.stuck.push({ ...row(t), why: "разбирает координатор проекта" });
-    else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
+    else if (t.needsOwner) out.stuck.push({ ...row(t), why: t.why?.line || "разбирает координатор проекта" });
+    else if (t.state === "blocked") out.stuck.push({ ...row(t), why: t.why?.line || "вернулось без результата" });
     else if (t.state === "open") {
       const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
       const why = t.standing === "later" ? "отложено" : before.length ? "после: " + before.join(", ")
         : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assignee || "исполнителя"));
-      out.queue.push({ ...row(t), why });
+      out.queue.push({ ...row(t), why: t.why?.line || why });
     }
   }
   out.failed = arr(failed).filter(r => now - r.updated_at_ms < 864e5)
@@ -318,7 +318,7 @@ function plan(tasks, project) {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
     return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: Math.min(rankOf(status), ...kids.map(k => k.rank)), branch: !!(t.level || t.need || kids.length),
-      limb: isLimb(t), detail: itemLabel(t).detail, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
+      limb: isLimb(t), detail: itemLabel(t).detail, why: t.why?.line || "", kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
@@ -465,12 +465,12 @@ const choices = (li, r) => {
   li.append(box, own, said);
 };
 const decide = r => {
-  const key = JSON.stringify([r.topic, r.id, r.title, r.question, r.options]);
+  const key = JSON.stringify([r.topic, r.id, r.title, r.question, r.options, r.why]);
   if (forms.has(key)) return forms.get(key);
   const li = el("li");
   if (r.title) li.append(el("b", "", r.title), el("p", "dim", [r.topic, r.id, "ждёт " + r.age].filter(Boolean).join(" · ")), el("p", "ask", r.question));
   else li.append(el("p", "ask", r.question), el("p", "dim", about(r)));
-  choices(li, r);
+  if (r.why) li.append(el("p", "dim", r.why)); choices(li, r);
   forms.set(key, li);
   return li;
 };
@@ -534,7 +534,7 @@ const knot = (n, cls, onOpen = () => {}) => {
   const box = el("div", "knot" + (n.context ? "" : " k-" + n.kind) + cls), face = el("button", "face"), more = el("div", "more"), { did, rest } = dotsOf(n);
   if (!n.context) face.append(mark(n.kind));
   face.append(el("b", "", n.title || n.id));
-  if (!n.context) face.append(el("span", "sr", n.status));
+  if (!n.context) { face.append(el("span", "sr", n.status)); if (n.why) face.append(el("small", "dim", n.why)); }
   box.append(face);
   if (n.gauge) box.append(gaugeOf(n.gauge));
   if (cls !== " goal" && did + rest.length) {
@@ -556,7 +556,7 @@ const twigs = (key, kids) => {
     const li = el("li"), face = el("button", "leaf"), note = el("div", "more");
     if (!k.context) face.append(mark(k.kind));
     face.append(el("span", "", k.title || k.id));
-    if (!k.context) face.append(el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
+    if (!k.context) { face.append(el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status)); if (k.why) face.append(el("small", "dim", k.why)); }
     [!k.context && k.status, k.measure, k.note, k.detail].filter(Boolean).forEach(text => note.append(el("p", "what detail", text)));
     toggles(face, k.key, open => { note.hidden = !open; });
     li.append(face, note); if (k.kids.length) li.append(twigs(k.key, k.kids));
@@ -649,7 +649,7 @@ function draw() {
   planned(box, filterPlan(roots, hidden));
   section(box, "Сейчас в работе", distinct(v.work), r => {
     const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
-    if (!noRuns && r.step !== null) {
+    if (r.why) li.append(el("p", "dim", r.why)); if (!noRuns && r.step !== null) {
       li.append(track(r));
       if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));
       if (r.pr) li.append(link(r.pr));
