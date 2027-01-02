@@ -7,7 +7,7 @@ use super::{
     browser_backend, launch_decide,
     trust::{ExecutableError, invalid, trusted_executable},
     types::OwnerProfile,
-    AdapterStartup, OpenedOwner, Reader, THREAD_OWNER,
+    AdapterStartup, OpenedOwner, THREAD_OWNER,
 };
 use herder::{
     application::{
@@ -106,7 +106,7 @@ fn open_bound_owner(
     }
     let caps = adapter(&owner.kind);
     let mode = launch_decide::launch_mode(
-        caps.reader,
+        owner.ahap_args.is_some(),
         caps.thread_binding,
         caps.browser,
         caps.http_binding,
@@ -256,21 +256,12 @@ fn validate_launch_binding(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let caps = adapter(&owner.kind);
     match mode {
-        launch_decide::LaunchMode::Reader => {
-            if !launch_decide::reader_profile_valid(
-                caps.reader,
-                owner.ahap_base_url.is_some(),
-                owner.ahap_script.is_some(),
-                &owner.ahap_env,
-            ) {
+        launch_decide::LaunchMode::Direct => {
+            if !owner.ahap_args.as_deref().is_some_and(launch_decide::direct_args_valid) {
                 return Err(invalid().into());
             }
-            if launch_decide::reader_requires_trusted_executable(caps.reader) {
-                trusted_executable(&owner.executable)?;
-            }
-            if let Some(script) = &owner.ahap_script {
-                trusted_executable(script)?;
-            }
+            trusted_executable(&owner.executable)?;
+            validate_adapter_env(owner)?;
         }
         launch_decide::LaunchMode::ThreadNative => {}
         launch_decide::LaunchMode::BrowserNative => validate_native_browser(&owner)?,

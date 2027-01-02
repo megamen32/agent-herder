@@ -259,7 +259,7 @@ test("an item that only waits is put off for hours, not tried again at once", as
   expect(asked).toHaveLength(1);
   expect(asked[0].prompt).toContain("outcome waits");
   expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", state: "open", assignee: "",
-    due: "2026-12-30T16:00:00Z", note: "Waits, nothing to do until then: PR 8 waits for its checks" });
+    due: "2026-12-30T16:00:00Z", dueForHandOut: true, note: "Waits, nothing to do until then: PR 8 waits for its checks" });
 });
 
 test("a GPT cyber_policy refusal moves the item at once to the places that are not GPT", async () => {
