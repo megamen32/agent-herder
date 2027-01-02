@@ -164,7 +164,12 @@ pub(crate) fn opencode_delivery_refusal(
         refusal => refusal,
     };
     let provider = provider.unwrap_or("none recorded");
-    Some(format!("{} (OpenCode provider: {provider})", refusal.text()))
+    // Keep the observed provider ahead of the advice: public diagnostics are bounded.
+    Some(refusal.text().replacen(
+        "account_not_allowed:",
+        &format!("account_not_allowed: OpenCode provider: {provider};"),
+        1,
+    ))
 }
 
 fn provider_key(model: &str) -> Option<&str> {
@@ -307,7 +312,7 @@ mod tests {
         ] {
             let reason = refuse(settings, instance, requested, recorded).unwrap();
             assert!(reason.contains(expected), "{reason}");
-            assert!(reason.ends_with(&format!("(OpenCode provider: {provider})")), "{reason}");
+            assert!(reason.starts_with(&format!("account_not_allowed: OpenCode provider: {provider};")), "{reason}");
         }
     }
 

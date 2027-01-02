@@ -36,6 +36,14 @@ fn opencode_letter_admission_uses_the_recorded_provider_without_quota() {
         };
         let port = fake_opencode::start(move |request| match (request.method.as_str(), request.target.as_str()) {
             ("GET", "/api/session/ses_Interrupted") => Some((200, json!({"data":fake}))),
+            ("GET", "/api/session/ses_Interrupted/inbox") => {
+                // Only an accepted prompt creates a native receipt to read back.
+                let inbox: Vec<_> = seen.lock().unwrap().iter().map(|_: &Value| json!({
+                    "id":"msg_Letter", "sessionID":fake_opencode::SESSION,
+                    "type":"user", "delivery":"queue"
+                })).collect();
+                Some((200, json!({"data":inbox})))
+            }
             ("POST", "/api/session/ses_Interrupted/prompt") => {
                 seen.lock().unwrap().push(request.body.clone());
                 Some((200, json!({"data":{"id":"msg_Letter",
@@ -68,6 +76,7 @@ fn opencode_letter_admission_uses_the_recorded_provider_without_quota() {
             assert!(prompts.is_empty(), "{prompts:?}");
         } else {
             assert_eq!(reply["outcome"], "confirmed", "{reply}");
+            assert_eq!(reply["native_receipt_id"], "msg_Letter", "{reply}");
             assert_eq!(prompts.len(), 1, "{reply}: {prompts:?}");
             assert!(prompts[0].to_string().contains(letter), "{prompts:?}");
         }
