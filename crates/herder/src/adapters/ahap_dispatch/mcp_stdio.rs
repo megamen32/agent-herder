@@ -53,7 +53,7 @@ fn parse(line: &[u8]) -> Request {
         "server/discover" => Request::Reply(reply(
             id,
             Ok(json!({
-                "resultType":"complete","supportedVersions":[binding::VERSION],
+                "resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":[binding::VERSION],
                 "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"herder-ahap","version":env!("CARGO_PKG_VERSION")}},
                 "capabilities":{"tools":{}}
             })),
@@ -146,7 +146,7 @@ fn transition(
             let tools = std::iter::once(binding::describe_tool())
                 .chain(profile.methods.iter().map(|spec| binding::tool(spec)))
                 .collect::<Vec<_>>();
-            Step::Emit(reply(id, Ok(json!({"resultType":"complete","tools":tools}))))
+            Step::Emit(reply(id, Ok(json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":tools}))))
         }
         Request::Tool(id, name, args) if name == binding::DESCRIBE => {
             Step::Emit(reply(id, describe(profile, &args).map(binding::complete)))
