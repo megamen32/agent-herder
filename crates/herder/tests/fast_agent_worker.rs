@@ -350,3 +350,51 @@ fn send_right_after_reported_end_is_admitted() {
         .lock()
         .unwrap();
 }
+
+/// A run on a coding plan gets that plan's key, from where OpenCode keeps it, and no other.
+#[test]
+fn a_coding_plan_run_gets_the_key_of_its_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cli = root.join("fast-agent");
+    fs::write(&cli, r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv
+home = pathlib.Path(args[args.index('--home') + 1])
+sid = 'native-' + args[args.index('--model') + 1].split('/')[0]
+session = home / 'sessions' / sid
+session.mkdir(parents=True, exist_ok=True)
+(session / 'session.json').write_text(json.dumps({'session_id': sid}))
+pathlib.Path(args[args.index('--trajectory-output') + 1]).write_text(json.dumps({'session_id': sid}))
+print(sorted((k, v) for k, v in os.environ.items() if k.startswith('HERDER_') and k.endswith('_API_KEY')))
+"#).unwrap();
+    fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let opencode = root.join(".config/opencode");
+    fs::create_dir_all(&opencode).unwrap();
+    fs::write(opencode.join("side.key"), "file-value\n").unwrap();
+    let data = root.join(".local/share/opencode");
+    fs::create_dir_all(&data).unwrap();
+    rusqlite::Connection::open(data.join("opencode.db")).unwrap().execute_batch(
+        "CREATE TABLE credential(id TEXT, integration_id TEXT, label TEXT, value TEXT, connector_id TEXT, method_id TEXT, active INTEGER, time_created INTEGER, time_updated INTEGER);
+         INSERT INTO credential VALUES('1','minimax-coding-plan','m','{\"key\":\"database-value\"}',NULL,NULL,1,1,1);").unwrap();
+    let mut rpc = runner(root);
+    for (model, expected) in [
+        ("zai-coding-plan-herder-side/side/glm-x", "[('HERDER_SIDE_API_KEY', 'file-value')]"),
+        ("minimax-coding-plan/Model-1", "[('HERDER_MINIMAX_API_KEY', 'database-value')]"),
+        ("opencodex/side/gpt-x", "[]"),
+    ] {
+        let id = rpc("createSession", json!({"options":{"cwd":root,"name":"plan","model":model}}))["id"].clone();
+        rpc("sendMessage", json!({"id":id,"options":{"inputId":"one","message":"go"}}));
+        let mut row = Value::Null;
+        for _ in 0..500 {
+            row = rpc("getSession", json!({"id":id}));
+            if row["status"] != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(row["status"], "idle", "{row}");
+        let messages = rpc("getSessionMessages", json!({"id":id})).to_string();
+        assert!(messages.contains(expected), "{model}: {messages}");
+    }
+}
