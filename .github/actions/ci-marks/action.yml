@@ -1,0 +1,43 @@
+name: CI marks
+description: Check the caller's PR against its CI marks (requires checkout with fetch-depth 0)
+inputs:
+  base:
+    description: Base ref (defaults to the event's PR base or HEAD~1)
+    required: false
+  head:
+    description: Head ref (defaults to the event's PR head or HEAD)
+    required: false
+  joined:
+    description: Check each member of an agent-herder standing integration batch with its own PR body
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Check CI marks
+      shell: bash
+      env:
+        CI_MARK_BASE: ${{ inputs.base || github.event.pull_request.base.sha || 'HEAD~1' }}
+        CI_MARK_HEAD: ${{ inputs.head || github.event.pull_request.head.sha || 'HEAD' }}
+        CI_MARK_PR_TEXT: ${{ github.event.pull_request.body }}
+        CI_MARK_JOINED: ${{ inputs.joined }}
+        GH_TOKEN: ${{ inputs.joined == 'true' && github.token || '' }}
+      run: |
+        scanner="$GITHUB_ACTION_PATH/../../../scripts/ci_marks.py"
+        if ! python3 -c 'import tomllib' 2>/dev/null || [[ ! -r "$scanner" ]]; then
+          echo "::warning::CI marks were not checked: Python 3.11+ and the scanner are required"
+          exit 0
+        fi
+        joined=()
+        if [[ "$CI_MARK_JOINED" == true ]]; then
+          joined=(--joined-repo="$GITHUB_REPOSITORY")
+        fi
+        status=0
+        # Only a deliberate policy finding may fail this step, not a Python startup error.
+        python3 "$scanner" pr "$CI_MARK_BASE" --head="$CI_MARK_HEAD" --text="$CI_MARK_PR_TEXT" --violation-exit-code=3 "${joined[@]}" || status=$?
+        case "$status" in
+          0) exit 0 ;;
+          3) exit 1 ;;
+          *) echo "::warning::CI marks were not checked: scanner exited $status" ;;
+        esac
+        exit 0
