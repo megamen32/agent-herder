@@ -295,3 +295,36 @@ async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[
   });
   return {report:await main(),letters,calls};
 }
+
+test('partial discovery reports its failed peer and keeps the bounded tests for known hosts', async () => {
+  const linux = ['server-100','server-44','server-88'], peers = ['healthy-peer','offline-peer'];
+  const status = (ids:string[])=>ids.map(host_id=>({host_id,ok:true,state:'ok'}));
+  const {report,calls} = await regressionMorning({mesh:(tool,args)=>{
+    if (tool==='list_locations') return {partial:true,host_status:[
+      ...status([...linux,peers[0]]), {host_id:peers[1],ok:false,state:'failed',error:'peer unavailable'}
+    ]};
+    // Even if search has recovered, the failed discovery is still evidence.
+    return {state:'done',host_status:status(args.hosts)};
+  }});
+  expect(report.metrics).toMatchObject({hosts:5,meshFailures:1,meshPartial:0});
+  expect(report.faults.meshFailures).toContain('offline-peer (peer unavailable)');
+  expect(report.faults.grepmesh).toBeUndefined();
+  expect(calls.filter(([tool])=>tool==='search')).toEqual([
+    ['search',{hosts:linux,roots:['/etc'],path_globs:['**/hosts'],query:'localhost',mode:'literal',max_matches:3,wait_ms:3000}],
+    ['search',{hosts:peers,query:'nightly-live-path.ts',mode:'literal',max_matches:3,wait_ms:3000}],
+    ['search',{hosts:linux,roots:['/etc'],path_globs:['**/hosts'],query:'localhost',mode:'literal',max_matches:3,wait_ms:3000}],
+    ['search',{hosts:peers,query:'nightly-live-path.ts',mode:'literal',max_matches:3,wait_ms:3000}],
+  ]);
+});
+
+test('partial discovery with no accountable failed row is still a fault', async () => {
+  const hosts = ['server-100','server-44','server-88','healthy-peer'];
+  const status = (ids:string[])=>ids.map(host_id=>({host_id,ok:true,state:'ok'}));
+  const {report,calls} = await regressionMorning({mesh:(tool,args)=>{
+    if (tool==='list_locations') return {partial:true,host_status:status(hosts)};
+    return {state:'done',host_status:status(args.hosts)};
+  }});
+  expect(report.faults.grepmesh).toContain('unaccounted partial discovery');
+  expect(report.metrics).toMatchObject({hosts:4,meshFailures:0});
+  expect(calls.filter(([tool])=>tool==='search')).toHaveLength(4);
+});
