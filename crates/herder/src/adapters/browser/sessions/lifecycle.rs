@@ -332,14 +332,21 @@ impl Sessions {
 
     /// The chats and Dots the account's own lists named: what herder may register without being asked.
     pub(in crate::adapters::browser) async fn inventory(config: &Config) -> Value {
+        Self::unbound(config, &Self::refresh_inventory(config).await)
+    }
+
+    async fn refresh_inventory(config: &Config) -> super::super::seen_chats::Chats {
         let chats = super::super::seen_chats::refresh(config).await;
         super::tasks::look_behind(config, &chats);
-        Self::unbound(config, &chats)
+        chats
     }
 
     /// The same without waiting for the browser: the answer while a write holds the runner. The next one knows more.
     pub(in crate::adapters::browser) fn known_inventory(config: &Config) -> Value {
-        super::super::seen_chats::refresh_behind(config);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let config = config.clone();
+            runtime.spawn(async move { Self::refresh_inventory(&config).await; });
+        }
         Self::unbound(config, &super::super::seen_chats::known(config))
     }
 

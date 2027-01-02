@@ -39,8 +39,11 @@ pub fn awaiting_first_read(records: &[ChatRecord], listed: &[String], baseline: 
 }
 
 /// Pure: the work chat to open again in this tick, one a minute. Several take turns, so one that cannot be opened
-/// does not keep the others waiting.
+/// does not keep the others waiting. A failed account listing (None) is not evidence that a tab was closed.
 pub fn lost(working: &[String], listed: &[Option<String>], now_ms: u64) -> Option<String> {
+    if listed.iter().any(Option::is_none) {
+        return None;
+    }
     let lost: Vec<&String> = working.iter().filter(|chat| !listed.iter().flatten().any(|open| open == *chat)).collect();
     let turn = (now_ms / MINUTE_MS) as usize;
     (!lost.is_empty()).then(|| lost[turn % lost.len()].clone())
@@ -115,7 +118,9 @@ mod tests {
     #[test]
     fn autopilot_work_tabs_open_one_lost_chat_a_minute_in_turn() {
         let working = chats(&["a", "b", "c"]);
-        let listed = [None, Some("b".to_owned()), Some("other".to_owned())];
+        let listed = [Some("b".to_owned()), Some("other".to_owned())];
+        assert_eq!(lost(&working, &[None], 0), None);
+        assert_eq!(lost(&working, &[], 0).as_deref(), Some("a"));
         assert_eq!(lost(&working, &listed, 0).as_deref(), Some("a"));
         assert_eq!(lost(&working, &listed, 59_999).as_deref(), Some("a"));
         assert_eq!(lost(&working, &listed, 60_000).as_deref(), Some("c"));

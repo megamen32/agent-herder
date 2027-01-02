@@ -40,22 +40,29 @@ pub(in crate::adapters::browser) fn refuses(config: &Config, id: &str, method: &
     matches!(config.provider.parse_id(id), Ok(SessionId::Remote(remote)) if dot_tasks::is_session(remote)) && !matches!(method, "getSessionMessages" | "sendMessage")
 }
 
-/// Pure: which Dots are due for a look at `now`, given when each is due next.
-fn due(chats: &Chats, next: &HashMap<String, u64>, now: u64) -> Vec<String> {
-    chats.keys().filter(|id| dots::is_session(id) && next.get(*id).is_none_or(|at| *at <= now)).cloned().collect()
+type AccountKey = (std::path::PathBuf, String, String, String, String);
+type Schedule = HashMap<AccountKey, HashMap<String, u64>>;
+
+/// Pure: book due Dots in this account only, before handing the work to the browser.
+fn book(next: &mut Schedule, account: AccountKey, chats: &Chats, now: u64) -> Vec<String> {
+    let next = next.entry(account).or_default();
+    let mut due = Vec::new();
+    for id in chats.keys().filter(|id| dots::is_session(id)) {
+        if next.get(id).is_none_or(|at| *at <= now) {
+            next.insert(id.clone(), now + LOOK_RETRY_MS);
+            due.push(id.clone());
+        }
+    }
+    due
 }
 
-/// Pure: when a Dot whose look ended at `now` with `found` is looked at next. Only a busy tab is worth a soon retry: a page that
+/// Pure: when a Dot whose look ended at \`now\` with \`found\` is looked at next. Only a busy tab is worth a soon retry: a page that
 /// failed would be opened, and ask the site, over and over.
 fn next_look(found: Result<usize, &str>, now: u64) -> u64 {
     now + if found == Err(BUSY) { LOOK_RETRY_MS } else { LOOK_AGAIN_MS }
 }
 
-static NEXT: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-
-fn schedule(dot: &str, at: u64) {
-    NEXT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(dot.to_owned(), at);
-}
+static NEXT: std::sync::LazyLock<Mutex<Schedule>> = std::sync::LazyLock::new(Default::default);
 
 fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
@@ -63,12 +70,16 @@ fn now_ms() -> u64 {
 
 // The existing task look supplies display evidence independently of native
 // activity, which is still used for send/stop/recovery decisions.
-type DisplayKey = (std::path::PathBuf, String, String, String, String, String);
+type DisplayKey = (AccountKey, String);
 static DISPLAY: std::sync::LazyLock<Mutex<HashMap<DisplayKey, (u64, BrowserActivity)>>> = std::sync::LazyLock::new(Default::default);
 
-fn display_key(config: &Config, dot: &str) -> DisplayKey {
+fn account_key(config: &Config) -> AccountKey {
     (config.home.clone(), config.scope.clone(), config.identity.node_id.clone(), config.identity.instance_id.clone(),
-        config.identity.browser_context_id.clone(), dot.to_owned())
+        config.identity.browser_context_id.clone())
+}
+
+fn display_key(config: &Config, dot: &str) -> DisplayKey {
+    (account_key(config), dot.to_owned())
 }
 
 fn observe_display(config: &Config, dot: &str, at: u64, activity: BrowserActivity) {
@@ -103,20 +114,19 @@ pub(super) fn look_behind(config: &Config, chats: &Chats) {
     if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
         return;
     }
-    let now = now_ms();
-    let dots = due(chats, NEXT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default(), now);
+    let account = account_key(config);
+    let dots = book(&mut NEXT.lock().unwrap_or_else(|e| e.into_inner()), account.clone(), chats, now_ms());
     if dots.is_empty() {
         return;
     }
-    // Booked before the look: the next listing does not start another one.
-    dots.iter().for_each(|dot| schedule(dot, now + LOOK_RETRY_MS));
     let config = config.clone();
     tokio::spawn(async move {
         for dot in dots {
             let found = look(&config, &dot).await;
             if found.is_err() { observe_display(&config, &dot, now_ms(), BrowserActivity::Unknown); }
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt dot tasks looked at: {}", found.map_or_else(|why| format!("no ({why})"), |count| count.to_string())));
-            schedule(&dot, next_look(found, now_ms()));
+            NEXT.lock().unwrap_or_else(|e| e.into_inner()).entry(account.clone())
+                .or_default().insert(dot, next_look(found, now_ms()));
         }
     });
 }
@@ -270,16 +280,19 @@ mod tests {
     }
 
     #[test]
-    fn table_which_dots_are_looked_at() {
+    fn booking_dots_deduplicates_an_account_but_does_not_skip_another_account() {
         let dot = format!("dot_{}_{}", "a".repeat(64), "b".repeat(32));
         let chats = Chats::from([(dot.clone(), Seen::default()), ("chat".to_owned(), Seen::default()), (format!("dottask_{}", "c".repeat(32)), Seen::default())]);
-        for (name, next, expected) in [
-            ("never looked at", None, vec![dot.clone()]),
-            ("not yet", Some(11), vec![]),
-            ("due", Some(10), vec![dot.clone()]),
+        let account = |scope: &str| ("/fixture".into(), scope.to_owned(), "n".into(), "i".into(), "c".into());
+        let mut next = Schedule::new();
+        for (scope, now, expected) in [
+            ("a", 10, vec![dot.clone()]),
+            ("a", 10, vec![]),
+            ("b", 10, vec![dot.clone()]),
+            ("a", 9 + LOOK_RETRY_MS, vec![]),
+            ("a", 10 + LOOK_RETRY_MS, vec![dot.clone()]),
         ] {
-            let next = next.map(|at| (dot.clone(), at)).into_iter().collect();
-            assert_eq!(due(&chats, &next, 10), expected, "{name}");
+            assert_eq!(book(&mut next, account(scope), &chats, now), expected, "{scope} at {now}");
         }
     }
 

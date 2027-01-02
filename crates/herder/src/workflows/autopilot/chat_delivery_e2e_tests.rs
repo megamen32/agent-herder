@@ -407,15 +407,16 @@ async fn a_question_that_waits_for_the_role_chat_is_named_by_the_sweep() {
 }
 
 /// Owner 24.12: «продолжай» goes out through the app of the account («продолжай через @gptadmin»). Its name is a
-/// runtime setting, since every user names the app their own way. Without the setting nothing is added.
+/// runtime setting, since users can name the app differently. Null disables it.
 /// Live 26.12: a task begun above Instant was to go on at Instant, since a correction named no model. The account's
 /// `model` goes with every correction, a repeated one too.
 #[test]
 fn a_correction_names_the_app_and_the_model_of_the_account_settings() {
     for (mention, model, start) in [
-        (json!("gptadmin"), Some("6.2 Sol Medium"), "Продолжай через @gptadmin.\n\n"),
-        (json!("@GPTAdmin"), None, "Продолжай через @GPTAdmin.\n\n"),
-        (Value::Null, None, ""),
+        (Some(json!("gptadmin")), Some("6.2 Sol Medium"), "Продолжай через @gptadmin.\n\n"),
+        (Some(json!("@GPTAdmin")), Some("6.2 Sol High"), "Продолжай через @GPTAdmin.\n\n"),
+        (None, None, "Продолжай через @GPT Admin.\n\n"),
+        (Some(Value::Null), None, ""),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let owner = Arc::new(Owner { answers: Mutex::new([Answer::Refused, Answer::Sent].into()), ..Owner::default() });
@@ -439,8 +440,12 @@ fn a_correction_names_the_app_and_the_model_of_the_account_settings() {
         }];
         assert!(store.compare_and_set(&asked, token).unwrap());
 
-        let section = json!({"enabled": true, "accounts": [{"profile": "maha", "account": "acct", "worker": "w", "mention": mention, "model": model,
-            "summarizer": "session:658205bab6d4f8df9448eb1a0a302521", "leader": "session:3ad8faa4d779dcaaec0f19e9c892814d"}]});
+        let mut account = json!({"profile": "maha", "account": "acct", "worker": "w", "model": model,
+            "summarizer": "session:658205bab6d4f8df9448eb1a0a302521", "leader": "session:3ad8faa4d779dcaaec0f19e9c892814d"});
+        if let Some(mention) = &mention {
+            account["mention"] = mention.clone();
+        }
+        let section = json!({"enabled": true, "accounts": [account]});
         let parsed = settings::parse(&section);
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         let messages = start_of_run.preceding.iter().cloned().chain([answer]).collect();
@@ -454,8 +459,8 @@ fn a_correction_names_the_app_and_the_model_of_the_account_settings() {
         }
         let sent: Vec<String> = owner.calls.lock().unwrap().iter().map(|(_, _, text)| text.clone()).collect();
         let expected = format!("{start}{}", prompts::correction_text_with_task(true, "Выполни шаг 2", start_of_run.task().as_deref()));
-        assert_eq!(sent, vec![expected.clone(), expected], "{mention}");
-        assert_eq!(*owner.models.lock().unwrap(), vec![Some(model.unwrap_or("6.2 Sol Instant").to_owned()); 2], "{mention}");
+        assert_eq!(sent, vec![expected.clone(), expected], "{mention:?}");
+        assert_eq!(*owner.models.lock().unwrap(), vec![Some(model.unwrap_or("6.2 Sol Instant").to_owned()); 2], "{mention:?}");
         // The leader's list of sent corrections keeps its own words.
         assert_eq!(record(&app).runtime.run.unwrap().state.corrections[0].text, "Выполни шаг 2");
     }
