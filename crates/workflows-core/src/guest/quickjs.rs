@@ -11,7 +11,7 @@ use std::time::Instant;
 /// One replay step: runs `main(args)` against the journal; a missing entry suspends the step.
 pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResult {
     let ReplayInput { source, journal, args, key_scheme, tool_owners } = input;
-    let ReplayControls { cancelled, cpu, native_loader, synchronous_test_gate } = controls;
+    let ReplayControls { cancelled, cpu, native_loader, composite_call, synchronous_test_gate } = controls;
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => return StepResult::Failed(error.to_string()),
@@ -43,6 +43,9 @@ pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResul
         let mut state = host_state
             .lock()
             .expect("workflow host state is not poisoned");
+        if let Some(answer) = composite_call.and_then(|expand| expand(&mut state, &key, &kind, &parsed_args)) {
+            return serde_json::to_string(&answer).expect("workflow composite result serializes");
+        }
         let answer = match state.call(key, kind, parsed_args) {
             Call::Answer(answer) => answer,
             Call::ReadReceipt(read) => {

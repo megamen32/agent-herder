@@ -16,7 +16,10 @@ pub(super) fn run_step_with_ask_keys(
     stable_ask_keys: bool,
 ) -> StepResult {
     let scheme = KeyScheme { stable_asks: stable_ask_keys, ..KeyScheme::CURRENT };
-    run_replay(replay_input(source, journal, args, scheme), ReplayControls::default())
+    run_replay(replay_input(source, journal, args, scheme), ReplayControls {
+        composite_call: Some(super::blocked_review::expand),
+        ..Default::default()
+    })
 }
 
 pub(super) fn run_step_interruptible(
@@ -33,6 +36,7 @@ pub(super) fn run_step_interruptible(
         cancelled,
         cpu,
         native_loader,
+        composite_call: Some(super::blocked_review::expand),
         #[cfg(test)]
         synchronous_test_gate,
         ..Default::default()

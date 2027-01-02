@@ -73,7 +73,7 @@ pub(in crate::application::coordination) fn startable(
             if route.is_empty() {
                 return None;
             }
-            slots.take(&route);
+            slots.take_review(&route);
             Some(Start {
                 topic: topic.into(),
                 id: task.id.clone(),

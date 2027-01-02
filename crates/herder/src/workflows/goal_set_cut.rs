@@ -4,6 +4,9 @@ use super::*;
 /// Pure: a `goal_set` call that changes a shared item with an id.
 fn is_item_write(call: &PendingCall) -> bool {
     call.kind == "herder" && call.args["tool"] == "goal_set" && call.args["args"]["id"].is_string()
+        // The explicit blocked-review operation reads back its own exact lease
+        // and revision on replay, including the brief if the claim already landed.
+        && !(call.args["onCut"] == "repeat" && call.args["args"]["blockedReview"].is_object())
 }
 
 /// Pure: the arguments of the `goal_list` that reads the one item of that call.

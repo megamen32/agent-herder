@@ -565,29 +565,8 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
   for (const letter of list.letters ?? []) {
     try { await herder("mailbox_post", { ...letter, tag: "important" }); } catch (_) { /* the next run writes it */ }
   }
-  const review = async (start: any) => {
-    const item = { topic: start.topic, me: start.me, id: start.id };
-    const set = (blockedReview: object) => call("goal_set", { ...item, blockedReview });
-    const { review: job } = await set({ revision: start.revision, repository: start.repository });
-    if (!job) return;
-    let answer;
-    try {
-      const pulls = await Promise.all(job.pulls.map(async (url: string) => {
-        try { return await git({ op: "pull", url }); }
-        catch (_) { return { url, state: "unknown" }; }
-      }));
-      answer = await ask(job.prompt + "\n\nGitHub observations:\n" + JSON.stringify(pulls), {
-        route: start.route.map((place: Place) => ({ ...place, cwd: start.folder ?? undefined, retries: 0 })),
-        schema: job.schema, questions: false, maxMs: 150000, schemaRetries: 0,
-      });
-    } catch (error) {
-      await log(`blocked review ${start.topic}/${start.id}: ${String(error).slice(0, 300)}`);
-      answer = { action: "retry", note: "Не удалось получить решение от модели. Herder проверит дело снова." };
-    }
-    await set({ revision: job.revision, answer });
-  };
   const reviewing = Promise.all((list.reviews ?? []).map((start: any) =>
-    review(start).catch(error => log(`blocked review ${start.topic}/${start.id}: ${String(error).slice(0, 300)}`))));
+    herder("review_blocked_item", start)));
   const started = Promise.all(list.start.map((start: any) => work(start.topic, start)));
   for (const item of list.held ?? []) {
     try {
