@@ -248,4 +248,18 @@ mod tests {
         let closed = vec![letter(1, Some(Tag::Important), "x".repeat(9000)), item_letter(2, false, "y".repeat(9000))];
         assert_eq!(shown(closed).given, [1], "only an open item hands the reader its next item");
     }
+    #[test]
+    fn two_full_size_item_letters_do_not_overflow_the_notice() {
+        let letters = vec![
+            item_letter(1, true, "x".repeat(FULL_CHARS - 100)),
+            item_letter(2, true, "y".repeat(FULL_CHARS - 100)),
+        ];
+        let Notice { text, given } = shown(letters);
+        assert_eq!(given, [1], "the item letter wins; the second waits for another read");
+        assert!(text.contains(&format!("#1 from a1 [important]\n> {}", "x".repeat(FULL_CHARS - 100))));
+        assert!(text.contains("Too long to show here: #2 from a2 [important]"));
+        assert!(text.encode_utf16().count() <= 24_000, "a wake must fit ChatGPT's message limit");
+        assert_eq!(shown(vec![item_letter(1, true, "x".repeat(1000)), item_letter(2, true, "y".repeat(1000))]).given, [1,2], "both offers are shown when they fit");
+    }
+
 }
