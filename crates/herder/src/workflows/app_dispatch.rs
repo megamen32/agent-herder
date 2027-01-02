@@ -152,8 +152,8 @@ impl WorkflowApplication {
         let mut prompt = original.to_owned();
         if let Some(session_ref) = prior_session {
             if reuse {
-                // A proven-unsent busy retry is still the original turn, not a continuation.
-                if previous["retrying"] != "busy" || previous["dispatched"] == true {
+                // A proven-unsent delivery retries the original prompt, not a continuation.
+                if super::ask_accepted::continuation_brief(previous) {
                     prompt = format!(
                         "The previous turn ended with: {}. Continue the same task from where you stopped; do not restart; check git status first.",
                         previous["last_error"].as_str().unwrap_or("route retry"),

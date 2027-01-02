@@ -308,6 +308,9 @@ impl WorkflowApplication {
         ) else {
             return;
         };
+        if idle_key.is_none() && dispatch["late_receipt_retry_at"].as_u64().is_some_and(|at| at > unix_ms()) {
+            return;
+        }
         let inflight_key = format!("receipt:{id}:{}", call.key);
         {
             let mut inflight = self
@@ -446,6 +449,7 @@ impl WorkflowApplication {
                     }
                 }
             }
+            let can_read_session = observation_port.is_some();
             if !rejected_original && let Some(read_port) = observation_port {
                 application.observe_uncertain_ask(&id, &call, &expected_dispatch, generation,
                     &receipt_key, &read_port, &identity).await;
@@ -465,6 +469,24 @@ impl WorkflowApplication {
                                 result["dispatch"][&call.key]["awaiting_receipt"] == true)
                     })
             {
+                let count = expected_dispatch["late_receipt_checks"].as_u64().unwrap_or_default();
+                let wall = expected_dispatch["started_at"].as_u64().zip(call.args["max_ms"].as_u64())
+                    .map(|(start, max)| start.saturating_add(max));
+                if can_read_session && let Some(next) = late_receipt_retry_at(count, unix_ms(), wall) {
+                    let _ = application.jobs.update(&id, |job| {
+                        if !poll_matches(job, &call.key, &expected_dispatch) { return; }
+                        let result = job.result.as_mut().expect("pending receipt has result");
+                        if result["generations"][&call.key].as_u64().unwrap_or_default() != generation {
+                            return;
+                        }
+                        let dispatch = &mut result["dispatch"][&call.key];
+                        if !super::ask_accepted::delivery_uncertain(dispatch) { return; }
+                        dispatch["late_receipt_checks"] = json!(count.saturating_add(1));
+                        dispatch["late_receipt_retry_at"] = json!(next);
+                    });
+                    application.finish_host_operation(&inflight_key);
+                    return;
+                }
                 application.fail_ask_with_retry(
                     &id,
                     &source,

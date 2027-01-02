@@ -22,8 +22,13 @@ fn message_id(row: &Value) -> Option<&str> {
 }
 
 fn timestamp(row: &Value) -> Option<u64> {
-    let at = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok()?;
-    u64::try_from(at.timestamp_millis()).ok()
+    if let Some(at) = row["timestamp"].as_str() {
+        let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+        return u64::try_from(at.timestamp_millis()).ok();
+    }
+    // Legacy OpenCode serializes its creation times as JSON floats in ms.
+    let at = row["created"].as_f64()?;
+    (at >= 0.0 && at < u64::MAX as f64 && at.fract() == 0.0).then_some(at as u64)
 }
 
 fn row_digest(row: &Value) -> String {
@@ -53,6 +58,7 @@ fn page<'a>(value: &'a Value, requested: &str) -> Option<Page<'a>> {
     let complete = page["complete"].as_bool()?;
     if !page["next_cursor"].is_null() || !page["backwards_cursor"].is_null()
         || page["gap"] == true || page["omitted"] == true || page["truncated"] == true
+        || page["draft_history_unknown"] == true || value["wait"]["readsPaused"] == true
         || !complete && (page.get("next_cursor") != Some(&Value::Null)
             || page["limitations"] != json!([LATEST_LIMITATION])) {
         return None;
@@ -84,7 +90,9 @@ fn capture_anchor(value: &Value, requested: &str, before_send_ms: u64) -> Option
         return Some(json!({"scope":page.scope,"kind":"message","id":message_id(row)?,
             "digest":row_digest(row),"at_ms":at}));
     }
-    page.complete.then(|| json!({"scope":page.scope,"kind":"empty"}))
+    // An empty latest window anchors only a positive first-message match.
+    // It does not show that an uncertain send was never submitted.
+    Some(json!({"scope":page.scope,"kind":if page.complete {"empty"} else {"empty_latest"}}))
 }
 
 /// Pure: one baseline, including an unavailable marker. It is bound to the actual transformed
@@ -113,7 +121,8 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
     let page = page(value, requested)?;
     if anchor["scope"] != page.scope { return None; }
     let before_send = baseline["before_send_ms"].as_u64()?;
-    let (suffix, mut previous_at) = match anchor["kind"].as_str()? {
+    let kind = anchor["kind"].as_str()?;
+    let (suffix, mut previous_at) = match kind {
         "message" => {
             let id = short_id(&anchor["id"])?;
             let index = page.rows.iter().position(|row| message_id(row) == Some(id))?;
@@ -126,6 +135,7 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
             (&page.rows[index + 1..], at)
         }
         "empty" if page.complete && page.tail_start.is_none() => (page.rows, 0),
+        "empty_latest" if page.tail_start.is_none() || page.tail_start == Some(0) => (page.rows, 0),
         _ => return None,
     };
     let expected = baseline["prompt_digest"].as_str()?;
@@ -155,6 +165,9 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
         matching = Some((message_id(row)?, at));
     }
     let (id, at) = matching?;
+    if kind == "empty_latest" && suffix.first().and_then(message_id) != Some(id) {
+        return None;
+    }
     Some(json!({"source":SOURCE,"delivery_key":baseline["delivery_key"],
         "session_ref":requested,"generation":baseline["generation"],
         "baseline_digest":digest(baseline.to_string().as_bytes()),"prompt_id":id,"matched_at_ms":at}))
@@ -433,6 +446,18 @@ mod tests {
     }
 
     #[test]
+    fn readback_accepts_opencode_millisecond_dates_but_not_invalid_dates() {
+        for (row, expected) in [
+            (json!({"created":1100.0}), Some(1100)),
+            (json!({"created":1100.5}), None),
+            (json!({"created":-10}), None),
+            (json!({"created":1100,"timestamp":"invalid"}), None),
+        ] {
+            assert_eq!(timestamp(&row), expected);
+        }
+    }
+
+    #[test]
     fn anchored_latest_page_recovers_only_the_new_exact_wire_prompt() {
         let baseline = saved();
         assert_eq!(baseline["anchor"]["id"], "anchor");
@@ -476,10 +501,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_baseline_requires_complete_page_and_unavailable_marker_is_bound_to_key() {
+    fn empty_baselines_require_positive_evidence_and_are_bound_to_the_key() {
         let mut empty = latest(vec![]);
         let unknown = baseline(&empty, SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000);
-        assert!(unknown["anchor"].is_null());
+        assert_eq!(unknown["anchor"]["kind"], "empty_latest");
+        assert!(reconcile(&unknown, &empty, 1300).is_none());
+        let first = row("prompt", "user", PROMPT, 1100);
+        assert_eq!(reconcile(&unknown, &latest(vec![first.clone()]), 1300).unwrap()["prompt_id"], "prompt");
+        assert!(reconcile(&unknown, &latest(vec![row("other", "user", "other", 1050), first]), 1300).is_none());
         let bad = latest(vec![row("later","user","old",200),row("earlier","assistant","old",100)]);
         assert!(baseline(&bad,SESSION,KEY,3,&digest(PROMPT.as_bytes()),1000)["anchor"].is_null());
         assert!(baseline_matches(&unknown,SESSION,KEY,3,&digest(PROMPT.as_bytes())));
