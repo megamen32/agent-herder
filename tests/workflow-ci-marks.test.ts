@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { expect, test, vi } from "vitest";
 import main, { plan, emptyState, type Report, type Mark, type Item } from "../crates/herder/workflows/ci-marks";
 
@@ -114,8 +115,46 @@ test("planner has no dependency on Date in the deterministic workflow VM", () =>
   } finally { vi.unstubAllGlobals(); }
 });
 
-test("saved workflow reads back synthetic main reports, files once and closes with exact removing SHA", async () => {
-  let snapshot = report([mark()]), revision = 0, writes = 0;
+const scannedRuleReports = (): Report[] => JSON.parse(execFileSync("python3", ["-c", `
+from datetime import date
+import json
+import sys
+sys.path.insert(0, "scripts")
+from ci_marks import collect_marks, scan_report
+
+tree = {
+    "AGENTS.md": "- Use the legacy gate.",
+    "AGENTS.md.reasons.toml": """
+[[rule]]
+line = "- Use the legacy gate."
+why = "The gate prevents losing pending jobs."
+source = "issue #12"
+retire = "remove old-wire size=S to=native-gate when=gone:legacy.toml"
+""",
+    "legacy.toml": None,
+}
+reports = []
+for commit, parent in [("a" * 40, None), ("b" * 40, "a" * 40)]:
+    marks, _ = collect_marks(tree)
+    reports.append(dict(scan_report("agent-herder", commit, tree, marks, date(2027, 1, 2)), parent=parent))
+    tree.pop("legacy.toml", None)
+print(json.dumps(reports))
+`], { encoding: "utf8" }));
+
+test("an owner-authored rule asks one question, without assigning removal", () => {
+  const m = mark({ rule: "Owner's rule", who: "owner", rule_source: "Owner's message",
+    when: "gone:legacy.toml", when_true: true });
+  const first = run([m]);
+  const fields = action(first)!.fields;
+  expect(fields.question).toMatchObject({ options: ["Разрешаю проверить и снять", "Оставить правило"] });
+  expect(fields).not.toHaveProperty("size");
+  const present = item(id, { from: "ci-marks", note: fields.note as string });
+  expect(run([m], [present], first.next).actions).toEqual([]);
+});
+
+test.each(["code", "rule"])("saved workflow tracks %s without duplicate goal_set effects", async (kind) => {
+  const [unfired, fired] = kind === "rule" ? scannedRuleReports() : [];
+  let snapshot = unfired ?? report([mark()]), revision = 0, writes = 0;
   let stored: unknown = null;
   const items = new Map<string, Item>();
   vi.stubGlobal("now", async () => now);
@@ -139,15 +178,31 @@ test("saved workflow reads back synthetic main reports, files once and closes wi
   try {
     expect(await main({ source: "github", event: "push", payload: { ref: "refs/heads/other" } })).toEqual({ skipped: "not main" });
     expect(reader).not.toHaveBeenCalled();
+    if (fired) {
+      await main();
+      expect(writes).toBe(0);
+      snapshot = fired;
+    }
     await main();
     expect(items.get(id)?.state).toBe("open");
     expect(writes).toBe(1);
     await main();
     expect(writes).toBe(1);
-    snapshot = report([], b, a);
+    if (fired) {
+      expect(items.get(id)).toMatchObject({
+        text: expect.stringContaining("The gate prevents losing pending jobs."),
+        check: expect.stringContaining("исходный вред не вернулся"),
+        note: expect.stringContaining("gone:legacy.toml"),
+      });
+      snapshot = { ...report([], c, b), rule_problems: ["broken reasons"] };
+      await main();
+      expect(writes).toBe(1);
+    }
+    const removed = fired ? c : b;
+    snapshot = report([], removed, fired ? b : a);
     await main();
-    expect(items.get(id)?.state).toBe("done");
-    expect(items.get(id)?.note).toContain(b);
+    expect(items.get(id)?.state).toBe(fired ? "open" : "done");
+    expect(items.get(id)?.note).toContain(removed);
     expect(writes).toBe(2);
   } finally { vi.unstubAllGlobals(); }
 });

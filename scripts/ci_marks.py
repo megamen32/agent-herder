@@ -16,6 +16,8 @@ import subprocess
 import sys
 import tomllib
 
+from rule_reasons import SUFFIX, read_rules
+
 KINDS = {"change", "no-new-use", "frozen", "remove"}
 FROZEN = {"frozen", "remove"}
 INLINE_KEYS = {"size", "to", "by", "when", "done", "parent", "item", "sym", "moved"}
@@ -46,6 +48,9 @@ class Mark:
     carrier: bool = False
     problems: tuple[str, ...] = ()
     source: str = ""  # compare declarations independently of their line numbers
+    rule: str | None = None
+    rule_source: str | None = None
+    owner: bool = False
 
 
 @dataclass(frozen=True)
@@ -140,6 +145,30 @@ def carrier_marks(path: str, text: str) -> list[Mark]:
     return marks
 
 
+def rule_marks(tree: Tree, sidecar: str) -> tuple[list[Mark], list[str]]:
+    path = sidecar.removesuffix(SUFFIX)
+    rules, problems = read_rules(path, tree.get(path), tree.get(sidecar))
+    marks = []
+    for rule in rules:
+        if not rule.retire:
+            continue
+        mark = parse_line(f"# CI-MARK {rule.retire} -- {rule.why}", path, rule.where)
+        assert mark is not None
+        when = mark.keys.get("when", "")
+        if (mark.kind != "remove" or not re.fullmatch(r"(gone|unused|mark|item|test|probe):\S+", when)
+            or "item" in mark.keys or "by" in mark.keys):
+            mark = replace(mark, problems=mark.problems + (
+                "rule retirement needs remove with when=; do not adopt an item or invent a date",))
+        if when.startswith("gone:"):
+            path_to_check = PurePosixPath(when[5:])
+            if (not path_to_check.parts or path_to_check.is_absolute() or ".." in path_to_check.parts
+                or str(path_to_check) != when[5:].rstrip("/")):
+                mark = replace(mark, problems=mark.problems + ("gone: must name a repository path",))
+        marks.append(replace(mark, rule=rule.line, rule_source=rule.source, owner=rule.owner,
+                             source=repr((rule.line, rule.retire, rule.why, rule.source, rule.owner))))
+    return marks, problems
+
+
 def collect_marks(tree: Tree) -> tuple[list[Mark], bool]:
     manifest = tree.get(MANIFEST)
     if MANIFEST in tree and manifest is None:
@@ -147,6 +176,9 @@ def collect_marks(tree: Tree) -> tuple[list[Mark], bool]:
     marks, switches = parse_manifest(manifest) if manifest is not None else ([], False)
     for path, text in tree.items():
         if text is None or path == MANIFEST:
+            continue
+        if path.endswith(SUFFIX):
+            marks.extend(rule_marks(tree, path)[0])
             continue
         if PurePosixPath(path).name == CARRIER:
             marks.extend(carrier_marks(path, text))
@@ -269,6 +301,8 @@ def glob_matches(path: str, pattern: str) -> bool:
 
 
 def scope_of(mark: Mark, path: str, number: int | None = None) -> bool:
+    if mark.rule is not None:
+        return path == mark.path and (number is None or number == mark.line)
     if mark.path == MANIFEST:
         return any(glob_matches(path, glob) for glob in mark.paths)
     return path == mark.path and (mark.end is None or number is None or mark.line < number < mark.end)
@@ -302,17 +336,21 @@ def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt
     duplicates = Counter(mark.ident for mark in marks)
     rows = []
     for mark in marks:
+        when = str(mark.keys.get("when", ""))
         problems = problems_of(mark, duplicates, tree)
         scope_lines, uses, count = 0, None, None
         if not problems:
-            symbols = symbol_pattern(mark)
+            symbols = (symbol_pattern(replace(mark, keys={"sym": when[7:]}))
+                       if when.startswith("unused:") else symbol_pattern(mark))
             uses = 0 if symbols else None
             count = 0 if "count" in mark.keys else None
             for path, text in tree.items():
-                if text is None:
+                if text is None or path.endswith(SUFFIX):
                     continue
                 if scope_of(mark, path):
-                    if mark.end is not None:
+                    if mark.rule is not None:
+                        scope_lines += 1
+                    elif mark.end is not None:
                         scope_lines += mark.end - mark.line - 1
                     else:
                         scope_lines += len(text.splitlines()) - int(path == mark.path)
@@ -323,16 +361,27 @@ def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt
                                 if not scope_of(mark, path, n)
                                 and (path != mark.path or n not in (mark.line, mark.end))
                                 and not START.match(line))
+        ready = count == 0 if when in ("", "count0") else (
+            when[5:].rstrip("/") not in tree
+            and not any(p.startswith(when[5:].rstrip("/") + "/") for p in tree)
+            if when.startswith("gone:") else
+            uses == 0 if when.startswith("unused:") else False
+        )
         rows.append({
             "id": mark.ident, "kind": mark.kind,
             **{key: value if isinstance(value := mark.keys.get(key), str) else None
                for key in ("size", "to", "by", "when", "done", "parent", "item")},
             "moved": 0 if problems else int(mark.keys.get("moved", 0)),
             "where": f"{mark.path}:{mark.line}", "text": mark.text, "scope_lines": scope_lines,
-            "uses_left": uses, "count": count, "when_true": count == 0,
+            "uses_left": uses, "count": count, "when_true": ready and not problems,
+            **({"rule": mark.rule, "rule_source": mark.rule_source, "who": "owner" if mark.owner else None}
+               if mark.rule is not None else {}),
             "state": state_of(mark, today, problems), "problems": problems,
         })
-    return {"repo": repo, "commit": commit, "marks": rows, "future_tests": {}}
+    issues = [problem for path in sorted(tree) if path.endswith(SUFFIX)
+              for problem in rule_marks(tree, path)[1]]
+    return {"repo": repo, "commit": commit, "marks": rows, "future_tests": {},
+            **({"rule_problems": issues} if issues else {})}
 
 
 def list_lines(report: dict, marks: list[Mark], path: str | None) -> list[str]:
@@ -375,6 +424,8 @@ def line_edits(base: Tree, head: Tree, paths: set[str]) -> list[Edit]:
 
 
 def work_remains(mark: Mark, head: Tree, edits: list[Edit]) -> bool:
+    if mark.rule is not None:
+        return mark.rule in (head.get(mark.path) or "").splitlines()
     if "count" in mark.keys:
         return any(count_matches(mark, text) for path, text in head.items()
                    if text is not None and scope_of(mark, path))
@@ -512,7 +563,7 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
                 record("R4", current, "A later deadline needs a higher moved value and a reason in the mark text")
 
     for mark in active:
-        if mark.kind == "change":
+        if mark.kind == "change" or mark.rule is not None:
             continue
         symbols = symbol_pattern(mark)
         count = re.compile(mark.keys["count"]) if "count" in mark.keys else None
@@ -540,6 +591,11 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
         for path in sorted({locations[line] for line in additions - removals}):
             record("R2", mark, f"{path} adds a line that matches the marked count")
     blocked = list(findings.values())
+    for sidecar in sorted(path for path in base.keys() | head.keys() if path.endswith(SUFFIX)):
+        path = sidecar.removesuffix(SUFFIX)
+        if not ({path, sidecar} & changed) or (path not in head and sidecar not in head):
+            continue
+        blocked.extend(rule_marks(head, sidecar)[1])
     if base_switches or head_switches:
         blocked.extend(disabled_switches(edited))
     return blocked, sorted(used)

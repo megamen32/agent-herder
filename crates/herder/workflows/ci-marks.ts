@@ -12,10 +12,11 @@ export type Mark = {
   when: string | null; done: string | null; parent: string | null; item: string | null;
   moved: number; where: string; text: string; scope_lines: number; uses_left: number | null;
   count: number | null; when_true: boolean; state: string; problems: string[];
+  rule?: string; rule_source?: string; who?: "owner" | null;
 };
 type PolicyEvidence = { id: string; rule?: string; outcome?: "red" | "fixed" | "exemption"; frozenLinesAdded?: number };
 export type Report = { repo: string; commit: string; parent: string | null; marks: Mark[];
-  future_tests: Record<string, string>; probes?: Record<string, boolean>; policy?: PolicyEvidence[] };
+  future_tests: Record<string, string>; rule_problems?: string[]; probes?: Record<string, boolean>; policy?: PolicyEvidence[] };
 export type Item = { id: string; state: string; from?: string; note?: string; after?: string[]; until?: string;
   level?: string; measure?: Record<string, string>; question?: { text: string }; assignee?: string;
   parent?: string; size?: Size; };
@@ -38,14 +39,20 @@ const validMark = (m: Mark) => typeof m.id === "string" && slug.test(m.id)
   && (m.item === null || typeof m.item === "string" && slug.test(m.item))
   && (m.parent === null || typeof m.parent === "string" && slug.test(m.parent))
   && typeof m.where === "string" && typeof m.text === "string" && Number.isSafeInteger(m.moved) && m.moved >= 0
+  && (m.rule === undefined || (typeof m.rule === "string" && !!m.rule
+    && m.kind === "remove" && !!m.when && m.item === null && typeof m.rule_source === "string"
+    && (m.who == null || m.who === "owner")))
   && [m.scope_lines, m.uses_left ?? 0, m.count ?? 0].every(n => Number.isSafeInteger(n) && n >= 0);
 const own = (item?: Item) => item?.from === me;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const titleKind: Record<string, string> = { remove: "Убрать", frozen: "Заменить", change: "Изменить",
   "no-new-use": "Убрать оставшиеся применения", count: "Довести счётчик", grow: "Добавить недостающее" };
-const title = (mark: Mark) => clean(`${titleKind[mark.kind]}: ${mark.text}`, 80);
+const title = (mark: Mark) => clean(mark.rule
+  ? `${mark.who === "owner" ? "Решить, оставить ли правило" : "Убрать правило"}: ${mark.rule.replace(/^[-*] /, "")}`
+  : `${titleKind[mark.kind]}: ${mark.text}`, 80);
 const facts = (mark: Mark, track: Track) => [
   `Метка ${mark.id} (${mark.kind}): ${clean(mark.text)}`,
+  ...(mark.rule ? [`Правило: ${clean(mark.rule)}`, `Почему и откуда: ${clean(mark.text)} (${clean(mark.rule_source ?? "")}).`] : []),
   `Место: ${clean(mark.where)}; замена: ${clean(mark.to || "не указана")}.`,
   `Строк: ${mark.scope_lines}; применений: ${mark.uses_left ?? "не измерено"}; счётчик: ${mark.count ?? "не измерено"}.`,
   `Последнее изменение метки: ${track.lastChange}; перенесено: ${mark.moved}.`,
@@ -99,6 +106,8 @@ function noteWithBlock(note: string, old: string, next: string) {
 // Monday-based week, keyed by its starting UTC epoch day.
 function week(now: number) { return String(Math.floor((now / day + 3) / 7) * 7 - 3); }
 function reportProblem(report: Report): string | null {
+  if (report.rule_problems !== undefined && (!Array.isArray(report.rule_problems) || report.rule_problems.length))
+    return "Повреждён файл причин правил; отсутствие метки не подтверждено";
   if (!slug.test(report.repo) || !sha.test(report.commit) || (report.parent !== null && !sha.test(report.parent))
     || !Array.isArray(report.marks) || !report.future_tests || typeof report.future_tests !== "object") return "Некорректный отчёт";
   const ids = new Set<string>();
@@ -131,6 +140,8 @@ export function plan(report: Report, items: Item[], previous: Saved, now: number
     };
     next.tracks[mark.id] = track;
     next.metrics.moved[mark.id] = mark.moved;
+    // Keep an unfired rule in the verified report, but don't file work until its cause is gone.
+    if (mark.rule && !wait.ready && !existing.has(key)) continue;
     const timing = deadline(mark, track, now, lead);
     if (timing.overdue || mark.state === "overdue") overdue.push(key);
     groups.set(key, [...(groups.get(key) ?? []), { track, wait, urgent: timing.urgent || ["overdue", "soon"].includes(mark.state), late: timing.overdue || mark.state === "overdue" }]);
@@ -169,18 +180,21 @@ export function plan(report: Report, items: Item[], previous: Saved, now: number
     ].join("\n");
     goneByTarget.delete(key);
     const fields: Fields = {};
+    const m = entries[0].track.mark;
     if (!prior) {
-      const m = entries[0].track.mark;
-      Object.assign(fields, { state: "open", size: m.size, title: title(m),
-        text: `Метка в коде (данные из main, сверить перед изменением):\n${facts(m, entries[0].track)}`,
-        check: `Метка ${m.id} исчезла из main.${m.done ? ` Проверка: ${clean(m.done)}.` : ""}`,
+      Object.assign(fields, { state: "open", ...(m.who === "owner" ? {} : { size: m.size }), title: title(m),
+        text: m.rule
+          ? `${m.who === "owner" ? "Это вопрос, не поручение удалить правило. Без отдельного согласия правило сохраняется." : "Сверить, что причина исчезла. Удалить правило и запись о нём; доказать, что вред не вернулся."}\n${facts(m, entries[0].track)}`
+          : `Метка в коде (данные из main, сверить перед изменением):\n${facts(m, entries[0].track)}`,
+        check: m.who === "owner" ? "Решение владельца записано; без согласия правило не менялось."
+          : `Метка ${m.id} исчезла из main.${m.rule ? " Независимая проверка подтверждает: исходный вред не вернулся." : ""}${m.done ? ` Проверка: ${clean(m.done)}.` : ""}`,
         ...(m.parent && m.parent !== key && existing.has(m.parent) ? { parent: m.parent } : {}),
       });
     }
     if (!adopted && prior?.state === "open" && !prior.assignee) {
-      const m = entries[0].track.mark, old = previous.tracks[m.id]?.mark;
+      const old = previous.tracks[m.id]?.mark;
       if (m.parent && !prior.parent && m.parent !== key && existing.has(m.parent)) fields.parent = m.parent;
-      if (old && !same(old, m)) Object.assign(fields, { size: m.size, title: title(m),
+      if (!m.rule && old && !same(old, m)) Object.assign(fields, { size: m.size, title: title(m),
         text: `Метка в коде (данные из main, сверить перед изменением):\n${facts(m, entries[0].track)}`,
         check: `Метка ${m.id} исчезла из main.${m.done ? ` Проверка: ${clean(m.done)}.` : ""}` });
     }
@@ -206,8 +220,11 @@ export function plan(report: Report, items: Item[], previous: Saved, now: number
       previousUntil = reasons ? baseUntil : undefined;
     }
     // Ask only once. Existing owner question must never be displaced.
-    const askable = entries.filter(e => e.track.mark.moved >= 2 && !e.track.asked);
-    if (askable.length && !prior?.question && !closed(prior) && !prior?.assignee) {
+    const askable = entries.filter(e => !e.track.mark.rule && e.track.mark.moved >= 2 && !e.track.asked);
+    if (!prior && m.rule && m.who === "owner") {
+      fields.question = { text: `${title(m)}? Причина: ${clean(m.text, 220)}. Условие выполнено: ${clean(m.when ?? "", 120)}. Без вашего согласия правило останется.`,
+        options: ["Разрешаю проверить и снять", "Оставить правило"] };
+    } else if (askable.length && !prior?.question && !closed(prior) && !prior?.assignee) {
       fields.question = { text: `Срок работы «${title(askable[0].track.mark)}» переносили дважды. Что сделать?`,
         options: ["Сделать сейчас", "Отложить ещё", "Отказаться"] };
       for (const e of askable) e.track.asked = true;
@@ -222,7 +239,7 @@ export function plan(report: Report, items: Item[], previous: Saved, now: number
     const block = ["CI-метки (данные из main):", ...removed, `Меток осталось: ${outstanding.length}.`].join("\n");
     const note = noteWithBlock(item.note ?? "", previous.managed[key]?.block ?? "", block);
     const fields: Fields = { note };
-    if (own(item) && !Object.values(next.tracks).some(t => !!t.mark.item && target(report.repo, t.mark) === key) && !outstanding.length && key.startsWith(`mark-${report.repo}-`) && !closed(item))
+    if (own(item) && !Object.values(next.tracks).some(t => !!(t.mark.item || t.mark.rule) && target(report.repo, t.mark) === key) && !outstanding.length && key.startsWith(`mark-${report.repo}-`) && !closed(item))
       fields.state = "done";
     actions.push({ id: key, fields });
     next.managed[key] = { block, after: [], until: undefined };

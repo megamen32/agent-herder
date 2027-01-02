@@ -1,0 +1,216 @@
+# Read by the CI marks scanner, not by the agent prompt.
+
+[[rule]]
+line = "# Rules for every agent in this repository"
+why = "Distinguish repository instructions from fleet-wide defaults."
+source = "8d5c8647d5"
+
+[[rule]]
+line = "One line per topic. Read the linked page before you do that kind of work. Whoever hands out work passes the rules on in the brief. Write agent texts in English; what the owner reads is in Russian. Record rule reasons in [the sidecar](docs/ci-marks.md#rule-reasons)."
+why = "Keep instructions short and deliver linked context to the worker before it acts."
+source = "8d5c8647d5; owner cmsg_014JADyr4bYBVmxFEcaAgG3gX3FhB4HVQUhw9sQC9P8pTd"
+
+[[rule]]
+line = "## Before you start"
+why = "Group checks that prevent starting on stale or duplicate work."
+source = "8d5c8647d5"
+
+[[rule]]
+line = "- State: read [the current state](docs/AGENT-HERDER-CURRENT-STATE.md); check the installed version and saved results before you repeat a check. First isolated run from source: [dev-instance](docs/dev-instance.md). What herder can do: [overview](docs/overview.md)."
+why = "Avoid retesting stale code or mistaking production for a dev instance."
+source = "docs/AGENT-HERDER-CURRENT-STATE.md; docs/dev-instance.md"
+
+[[rule]]
+line = "- Continue existing work in its isolated checkout: first find its owner and saved results, then fix confirmed review findings there. No duplicates."
+why = "Avoid concurrent fixes of the same review findings and lost receipts."
+source = "8d5c8647d5"
+
+[[rule]]
+line = "- Choose by gain to the owner: what they notice or asked for (`gain: owner` in the shared list), then what keeps herder working, tidying last. Set `gain` in `goal_set`. [Details](docs/agents/delivery.md#what-to-do-first)"
+why = "Do not spend the owner's model budget on cleanup ahead of visible gains."
+source = "docs/agents/delivery.md#what-to-do-first; 3b285bfa19"
+
+[[rule]]
+line = "- Use the shared goal tree as the only list of wishes. In the same turn use `goal_set` (topic `agent-herder`, `parent`), with the owner’s own words first in `text`, the date and source link if available, and `gain: owner`. Use `due` only for a real date; set `remind: true` when the owner put it off. Start agent proposals with «Предложение агента <name>». Put standing requirements in this file. [Details](docs/goal-tree.md#wishes)"
+why = "Keep wishes, provenance and reminders in the tree rather than losing them in chat or parallel lists."
+source = "aecc47909b; docs/goal-tree.md"
+
+[[rule]]
+line = "## Strict rules"
+why = "Make requirements with consequences outside the patch easy to find."
+source = "8d5c8647d5"
+
+[[rule]]
+line = "<!-- owner-rule:no-personal-phone-tests:2026-10-23:begin -->"
+why = "Bound the owner-approved Matrix test isolation wording."
+source = "owner-rule:no-personal-phone-tests:2026-10-23"
+
+[[rule]]
+line = "- **Test calls go only through Matrix, between test bots in an isolated test room.** Never call or ring the real phone of the owner or anyone else for a test, demo or acceptance, by any route or fallback, at any hour. \"Test it end to end\" is no permission. If isolation is unknown, don't call. Before any work on calls or notifications read [test-calls](docs/agents/test-calls.md)."
+why = "Prevent test calls or fallbacks from ringing a real person."
+source = "owner-rule:no-personal-phone-tests:2026-10-23; docs/agents/test-calls.md"
+owner = true
+
+[[rule]]
+line = "<!-- owner-rule:no-personal-phone-tests:2026-10-23:end -->"
+why = "End the owner-approved Matrix test isolation wording."
+source = "owner-rule:no-personal-phone-tests:2026-10-23"
+
+[[rule]]
+line = "- **Fail open.** In doubt, in an unknown state or after a failure don't refuse by yourself: ask through `human_request` and go on once confirmed, or go on with a clear warning. Before data is lost for good, ask for specific consent. Fail closed only to protect secrets and access rights, and even there offer a clear regular way to confirm that doesn't bypass the rights check. A refusal nobody can confirm away needs its own reason in the PR. Don't repeat a send that may have happened: check its receipt."
+why = "Keep recoverable work moving without losing data, bypassing access or duplicating delivery."
+source = "docs/agents/together.md; docs/functional-core.md"
+
+[[rule]]
+line = "- **Guard only your own effects.** Let harmless replays through or consult the component that owns the state. Keep and log fences for harmful repeats under an exact event identity, not a chat, person or payload. Preserve sign-in, permissions, and owner limits."
+why = "Prevent unrelated policy guards from silently swallowing distinct events or duplicating fences."
+source = "248b210115"
+
+[[rule]]
+line = "- **New code is Rust.** Exceptions: browser UI (`src/web-ui/`: TSX, HTML, CSS) and build or docs-check scripts outside `src/`. Never create or grow a `.ts` anywhere in `src/`, UI included. [Details](docs/agents/code-rules.md#architecture)"
+why = "Avoid growing the old TS service implementation while moving to one Rust core."
+source = "docs/agents/code-rules.md#architecture"
+
+[[rule]]
+line = "- **Harnesses are optional and independent.** Herder’s shared list, mail, workflows and pages must work with no harness or with any one harness; a broken adapter leaves the others’ lists and operations working; name what is missing."
+why = "Keep core features and healthy adapters usable when some or all harnesses are absent."
+source = "99ec9d21e5; fd00d3b366"
+
+[[rule]]
+line = "- **New harnesses connect only as an external process through [AHAP](docs/external-adapter-protocol.md)**, never built in or around it. A method is missing: extend the protocol first. [Details](docs/agents/code-rules.md#architecture)"
+why = "Avoid adapter paths that bypass the single complete harness contract."
+source = "docs/external-adapter-protocol.md"
+
+[[rule]]
+line = "<!-- owner-rule:functional-style:2026-12-10:begin -->"
+why = "Bound the owner's functional-style wording."
+source = "owner-rule:functional-style:2026-12-10"
+
+[[rule]]
+line = "- **Functional core, imperative shell.** Pure functions decide (no I/O, clock, environment or randomness inside; time and settings are arguments), thin adapters at the edges do effects. A unit test without I/O for every pure function; as few integration tests as possible, each with its own unique temp folder. Code that breaks this is not merged. [Details](docs/agents/code-rules.md#functional-style)"
+why = "Make decisions reproducible in unit tests without live effects."
+source = "owner-rule:functional-style:2026-12-10; docs/functional-core.md"
+owner = true
+
+[[rule]]
+line = "<!-- owner-rule:functional-style:2026-12-10:end -->"
+why = "End the owner's functional-style wording."
+source = "owner-rule:functional-style:2026-12-10"
+
+[[rule]]
+line = "<!-- owner-rule:file-size:2026-12-12:begin -->"
+why = "Bound the owner's file-size wording."
+source = "owner-rule:file-size:2026-12-12"
+
+[[rule]]
+line = "- **File size:** aim for 400–600 lines, hard limit 800, tests included. Never grow a file past the limit, even one already over it: put new code in its own module. [Details](docs/agents/code-rules.md#file-size)"
+why = "Reduce collisions and keep code reviewable in parallel changes."
+source = "owner-rule:file-size:2026-12-12; docs/agents/code-rules.md#file-size"
+owner = true
+
+[[rule]]
+line = "<!-- owner-rule:file-size:2026-12-12:end -->"
+why = "End the owner's file-size wording."
+source = "owner-rule:file-size:2026-12-12"
+
+[[rule]]
+line = "<!-- owner-rule:ts-removal-with-port:2026-12-18:begin -->"
+why = "Bound the owner's TS-port removal wording."
+source = "owner-rule:ts-removal-with-port:2026-12-18"
+
+[[rule]]
+line = "- **A PR that ports TS to Rust deletes the replaced TS, its tests and every reference to them** in the same PR. [Details](docs/agents/code-rules.md#porting-ts-to-rust)"
+why = "Prevent obsolete TS implementations, tests and checks from surviving a completed Rust port."
+source = "owner-rule:ts-removal-with-port:2026-12-18"
+owner = true
+
+[[rule]]
+line = "<!-- owner-rule:ts-removal-with-port:2026-12-18:end -->"
+why = "End the owner's TS-port removal wording."
+source = "owner-rule:ts-removal-with-port:2026-12-18"
+
+[[rule]]
+line = "- **At most three review rounds.** Fix findings in the same PR; approved and green: merge."
+why = "Avoid repeated review loops when a change is already approved and green."
+source = "8d5c8647d5"
+
+[[rule]]
+line = "- **Don't get round restrictions.** Saw a violation: add an item to [ROADMAP.md](ROADMAP.md)."
+why = "Fix a broken or bypassed guard visibly rather than normalize the workaround."
+source = "8d5c8647d5; ROADMAP.md"
+
+[[rule]]
+line = "## Checking, merging, releasing"
+why = "Group the evidence needed to land and deliver work."
+source = "8d5c8647d5"
+
+[[rule]]
+line = "- Build and test with the ordinary command (`cargo test`, `go build`, `npm test`, `pytest`): on server-100 it takes its share of the machine itself, waits for room or sends you to GitHub Checks. Never go round it by a full path. Compile nothing on server-88 and 44. Flaky tests, binaries and live checks: [checking Rust](docs/agents/delivery.md#checking-rust)."
+why = "Avoid exhausting shared machines or bypassing the build budget."
+source = "947798575e; docs/agents/delivery.md#checking-rust"
+
+[[rule]]
+line = "- `main` is the integration branch and channel `dev`; `stable` is the `vX.Y.Z` tags. Short CI on a PR, full on `main` and at release: [release-channels](docs/release-channels.md)."
+why = "Keep the integration channel and published stable tag distinct."
+source = "docs/release-channels.md"
+
+[[rule]]
+line = "- Every PR begins with whose request it is: the owner's words or the item (`topic/id`, who filed it), a link to the thread or session, and one line on what the user gets."
+why = "Make a change traceable to the request and its useful result."
+source = "214388cff1"
+
+[[rule]]
+line = "- The workflow `merge-green` merges finished PRs; keep an unfinished one a draft: a draft is only compiled with its unit tests, on one machine; marking it ready starts the checks. Checks wanted, merge not yet: ready with the label `hold`. Never close a PR as useless yourself: propose it with proof as an item in the topic `pr-second-look`, where Sonnet decides."
+why = "Land finished work automatically; avoid spending full CI on drafts or dropping work without review."
+source = "954bcae137; 214388cff1"
+
+[[rule]]
+line = "- Own ready PRs wait as PRs, not runner jobs, in repositories using standing `integration` CI; send early checks to the worker's own checkout. Setup and rollback: [project-ci](docs/project-ci.md)."
+why = "Prevent one expensive check per ready PR from occupying the queue."
+source = "3654f3ff7d; docs/project-ci.md"
+
+[[rule]]
+line = "- If you merge by hand, merge ready green PRs in a batch, after one joint `cargo check --lib --tests`; an urgent fix doesn't wait. [Details](docs/agents/delivery.md#merging-in-a-batch)"
+why = "Detect regressions in the combined batch without redundant builds."
+source = "214388cff1; docs/agents/delivery.md#merging-in-a-batch"
+
+[[rule]]
+line = "- Add an MCP tool only if no existing one covers the need. Give deprecated things a removal date: a tool in `flat_rows_retired.rs`, other code by a comment `CI-MARK remove <id> size=S to=<replacement> by=YYYY-MM-DD -- what to delete and what replaces it`. A PR is red only when its own diff violates a mark; delete overdue code or record a reason."
+why = "Avoid redundant tool surface and deprecations that outlive their replacement."
+source = "4f5bbfcbc2; docs/ci-marks.md"
+
+[[rule]]
+line = "- Do not accept your own work without an independent check against the goal and the facts. Done means accepted live on the user's real path; PR, CI, artifact and deploy alone are not. Nobody accepts their own work on their word alone: the proof is something another can check. Only the owner's explicit exception allows skipping merge or deploy. Multi-step delivery: [workflow](docs/agents/delivery.md#multi-step-delivery)."
+why = "Require independent evidence that the owner's real path works, not self-certification in a PR."
+source = "fd00d3b366; aecc47909b; docs/agents/delivery.md#multi-step-delivery"
+owner = true
+
+[[rule]]
+line = "- Repeated wake-ups belong to the [workflow recipe](docs/cadence-scheduler.md). The old file is only for migration and rollback; never run two owners at once."
+why = "Prevent two schedulers sending the same recurring wake-up."
+source = "ea1c97025b; docs/cadence-scheduler.md"
+
+[[rule]]
+line = "## Working beside other agents"
+why = "Group cooperation rules for effects other agents may share."
+source = "8d5c8647d5"
+
+[[rule]]
+line = "- Before a herder or bezbrowser restart, a run on a Chrome profile or work with a phone: `resource_acquire`; afterwards `resource_lease_release`. It warns and never blocks. [Details](docs/agents/together.md#shared-resources)"
+why = "Warn other workers before a shared runtime, profile or device is touched."
+source = "docs/agents/together.md#shared-resources"
+
+[[rule]]
+line = "- What can be undone (merge, rollout, restart) you do at once and silently; roll out yourself with `herder-rollout apply`. Write a letter only when something others use is broken (`important`) or your work stands still without the answer (`question`), with the whole context in it. Only the owner can forbid or order waiting. Ask them before deleting data, spending, changing keys or stopping a shared service."
+why = "Avoid noisy handoffs or delays while preserving consent for irreversible actions."
+source = "docs/agents/together.md; 8d5c8647d5"
+
+[[rule]]
+line = "- Scenario outcomes for reversible actions, irreversible actions and an explicit owner prohibition: [coordination decision checks](docs/agents/together.md#coordination-decision-checks)."
+why = "Use recorded examples when the coordination decision is ambiguous."
+source = "4d40269322"
+
+[[rule]]
+line = "- Waiting for somebody's work: `goal_set` with `follow: true` on its item, no polling. [Details](docs/agents/together.md#waiting-for-other-work)"
+why = "Wake on the dependency's change rather than burning runs polling for it."
+source = "docs/agents/together.md#waiting-for-other-work"
