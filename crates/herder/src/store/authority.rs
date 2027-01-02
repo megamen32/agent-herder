@@ -1,6 +1,8 @@
-//! Connection ownership for registered owner databases. Provisioning and migration
-//! tools which have not started an owner continue to use independent connections.
+//! Connection ownership for registered owner databases. Standalone maintenance
+//! writers are admitted only when no live owner has the writer lease.
 use super::Writer;
+#[path = "authority_files.rs"]
+mod files;
 #[path = "authority_usage.rs"]
 mod usage;
 #[path = "authority_wal.rs"]
@@ -54,7 +56,7 @@ pub(crate) struct Stats {
 #[derive(Default)]
 struct Lane {
     active: usize,
-    idle: Vec<Connection>,
+    idle: Vec<(u64, Connection)>,
     queue: VecDeque<u64>,
     next: u64,
 }
@@ -104,27 +106,40 @@ fn identity(_: &Path) -> Option<Identity> {
 }
 
 struct Pool {
-    file: Identity,
+    live: Option<files::Live>,
     state: Mutex<State>,
     ready: Condvar,
 }
+impl Pool {
+    fn epoch(&self) -> u64 {
+        self.live.as_ref().map_or(0, files::Live::epoch)
+    }
+
+    fn discard_relinked(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.epoch();
+        for role in [Role::Reader, Role::Writer] {
+            state.lane(role).idle.retain(|(opened, _)| *opened == epoch);
+        }
+    }
+}
+
 static POOLS: LazyLock<Mutex<HashMap<PathBuf, Arc<Pool>>>> = LazyLock::new(Default::default);
 
 pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
     if identity(path) != Some(file) {
         return Err(Error::InvalidPath(path.into()));
     }
-    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if pools.get(path).is_none_or(|p| p.file != file) {
-        pools.insert(
-            path.into(),
-            Arc::new(Pool {
-                file,
-                state: Default::default(),
-                ready: Condvar::new(),
-            }),
-        );
+    let existing = POOLS.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned();
+    if let Some(pool) = existing {
+        return pool.live.as_ref().map_or(Ok(()), files::Live::check);
     }
+    wal::ensure_started()?;
+    let live = files::Live::start(path, file)?;
+    POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        path.into(),
+        Arc::new(Pool { live: Some(live), state: Default::default(), ready: Condvar::new() }),
+    );
     Ok(())
 }
 
@@ -360,12 +375,33 @@ impl Reservation {
         let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
         remaining()?;
         let read = self.role == Role::Reader;
+        // A filesystem alias must not get a different lockfile for the same
+        // SQLite database. Registered paths were pinned at owner startup.
+        let canonical;
+        let path = if self.pool.is_none() {
+            canonical = path.canonicalize().map_err(files::refusal)?;
+            canonical.as_path()
+        } else {
+            path
+        };
+        let standalone_lock = match (self.pool.is_none(), read) {
+            (true, false) => Some(files::standalone_writer(path)?),
+            (true, true) => {
+                files::check_saved_wal(path)?;
+                None
+            }
+            (false, _) => None,
+        };
+        let mut epoch = 0;
         let cached = if let Some(pool) = &self.pool {
-            if identity(path) != Some(pool.file) {
-                return Err(Error::InvalidPath(path.into()));
+            if let Some(live) = &pool.live {
+                live.check()?;
             }
             let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-            let db = state.lane(self.role).idle.pop();
+            epoch = pool.epoch();
+            let lane = state.lane(self.role);
+            lane.idle.retain(|(opened, _)| *opened == epoch);
+            let db = lane.idle.pop().map(|(_, db)| db);
             if db.is_some() {
                 state.stats.reuses += 1;
             } else {
@@ -395,6 +431,7 @@ impl Reservation {
                         OpenFlags::SQLITE_OPEN_READ_WRITE
                     },
                 )?;
+                files::keep_sidecars(&db)?;
                 if self.pool.is_some() && !read {
                     observe_transactions(&db);
                     wal::defer(&db);
@@ -417,17 +454,15 @@ impl Reservation {
         remaining()?;
         let db = Writer::configure(db, version)?;
         db.busy_timeout(remaining()?)?;
-        if self
-            .pool
-            .as_ref()
-            .is_some_and(|p| identity(path) != Some(p.file))
-        {
-            return Err(Error::InvalidPath(path.into()));
+        if let Some(live) = self.pool.as_ref().and_then(|pool| pool.live.as_ref()) {
+            live.check()?;
         }
         Ok(Writer {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
+                _standalone_lock: standalone_lock,
+                epoch,
             },
         })
     }
@@ -477,12 +512,16 @@ impl Drop for Reservation {
 pub(crate) struct Lease {
     db: Option<Connection>,
     permit: Option<Reservation>,
+    _standalone_lock: Option<std::fs::File>,
+    epoch: u64,
 }
 impl From<Connection> for Lease {
     fn from(db: Connection) -> Self {
         Self {
             db: Some(db),
             permit: None,
+            _standalone_lock: None,
+            epoch: 0,
         }
     }
 }
@@ -519,12 +558,10 @@ impl Drop for Lease {
         if std::thread::panicking() || !db.is_autocommit() || super::durability::wait_again(&db).is_err() {
             return;
         }
-        pool.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lane(permit.role)
-            .idle
-            .push(db);
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.epoch == pool.epoch() {
+            state.lane(permit.role).idle.push((self.epoch, db));
+        }
     }
 }
 
@@ -609,7 +646,7 @@ fn opening_site_counts_only_real_opens() {
 #[test]
 fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
     let pool = Arc::new(Pool {
-        file: (0, 0),
+        live: None,
         state: Default::default(),
         ready: Condvar::new(),
     });
