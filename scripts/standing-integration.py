@@ -68,8 +68,9 @@ def tick(github, mode, candidates, urgent):
                 and abandoned_runner(github.run_jobs(run))):
             # The run attempt is GitHub's durable one-rerun budget. Never
             # republish the batch, cancel work or blame members on this tick.
-            github.rerun_failed(run, tip)
-            return f"{tip}: abandoned runner; rerun failed jobs once, no member blamed"
+            if github.rerun_failed(run, base, tip):
+                return f"{tip}: abandoned runner; rerun failed jobs once, no member blamed"
+            return f"{tip}: abandoned runner; refs or attempt changed, no member blamed"
         if awaits_rerun(conclusion, base, batch["base"], tip):
             return f"{tip}: {conclusion}; rerun the integration workflow, no member blamed"
         group = batch["group"]
@@ -237,14 +238,16 @@ class GitHub:
             raise CommandError("incomplete integration attempt job list")
         return jobs
 
-    def rerun_failed(self, run, tip):
-        # A concurrent/manual rerun or a changed integration ref wins.
-        if self.refs("integration").get("integration") != tip:
-            return
+    def rerun_failed(self, run, base, tip):
+        # A concurrent/manual rerun or a changed ref wins.
+        if self.refs("main", "integration") != {"main": base, "integration": tip}:
+            return False
         current = self.api(f"actions/runs/{run['id']}")
         if (current.get("head_sha") == tip and current.get("status") == "completed"
                 and current.get("conclusion") == "failure" and current.get("run_attempt") == 1):
             self.api(f"actions/runs/{run['id']}/rerun-failed-jobs", "-X", "POST")
+            return True
+        return False
 
     def eligible(self, members):
         for number, sha in members:

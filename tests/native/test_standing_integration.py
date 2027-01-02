@@ -38,9 +38,10 @@ class FakeGitHub:
     def run_jobs(self, _run):
         return self.jobs
 
-    def rerun_failed(self, run, _tip):
+    def rerun_failed(self, run, _base, _tip):
         self.reruns.append(run["id"])
         self.run = dict(run, status="queued", run_attempt=run["run_attempt"]+1)
+        return True
 
     def certified(self, member, base):
         return self.statuses.get(tuple(member)) == ('success', 'Passed on ' + base)
@@ -243,6 +244,8 @@ class StandingIntegrationTest(unittest.TestCase):
             ([summary, cancelled, dict(name="fleet / Rust core tests", status="completed", conclusion="failure")], 1, False),
             ([summary, cancelled, dict(name="fleet / Browser fixture and ChatGPT recovery", status="completed", conclusion="failure")], 1, False),
             ([summary], 1, False),
+            ([summary, cancelled, dict(name="fleet / Rust core tests", status="completed", conclusion="timed_out")], 1, False),
+            ([summary, cancelled, dict(name="unknown", status="queued", conclusion=None)], 1, False),
             ([summary, cancelled], 2, False),
             ([summary, cancelled], 1, True),
         ]:
@@ -259,6 +262,39 @@ class StandingIntegrationTest(unittest.TestCase):
                 self.assertEqual(gh.reruns, [])
                 self.assertEqual(len(gh.published), 2)
                 self.assertEqual(gh.statuses, {})
+
+    def test_attempt_job_list_cannot_omit_a_page(self):
+        gh = object.__new__(queue.GitHub)
+        run = dict(id=17, run_attempt=1)
+        gh.api = Mock(return_value=[
+            dict(total_count=2, jobs=[dict(name="summary")]),
+            dict(total_count=2, jobs=[dict(name="runner")]),
+        ])
+        self.assertEqual(gh.run_jobs(run), [dict(name="summary"), dict(name="runner")])
+        gh.api.assert_called_once_with("actions/runs/17/attempts/1/jobs?per_page=100",
+                                      "--paginate", "--slurp")
+        gh.api.return_value = [dict(total_count=2, jobs=[dict(name="summary")])]
+        with self.assertRaisesRegex(queue.CommandError, "incomplete"):
+            gh.run_jobs(run)
+
+    def test_rerun_boundary_checks_both_refs_and_current_attempt(self):
+        gh = object.__new__(queue.GitHub)
+        run = dict(id=17, run_attempt=1)
+        gh.refs = Mock(return_value={"main": "base", "integration": "tip"})
+        gh.api = Mock(return_value=dict(head_sha="tip", status="completed",
+                                        conclusion="failure", run_attempt=1))
+        self.assertTrue(gh.rerun_failed(run, "base", "tip"))
+        gh.api.assert_any_call("actions/runs/17/rerun-failed-jobs", "-X", "POST")
+        for refs, attempt in [({"main":"moved", "integration":"tip"}, 1),
+                              ({"main":"base", "integration":"moved"}, 1),
+                              ({"main":"base", "integration":"tip"}, 2)]:
+            with self.subTest(refs=refs, attempt=attempt):
+                gh.api.reset_mock()
+                gh.refs.return_value = refs
+                gh.api.return_value["run_attempt"] = attempt
+                self.assertFalse(gh.rerun_failed(run, "base", "tip"))
+                self.assertFalse(any(call.args[0].endswith("rerun-failed-jobs")
+                                     for call in gh.api.call_args_list))
 
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()
