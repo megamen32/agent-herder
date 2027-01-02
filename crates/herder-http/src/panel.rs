@@ -21,7 +21,6 @@ mod listing_integration;
 pub use listing::{Source, Sources, matches_owner};
 #[cfg(test)]
 pub use listing::fixed_sources;
-mod disks;
 mod events;
 mod inspect;
 mod progress;
@@ -557,7 +556,6 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
     let questions = if let Some(oauth)=workflow_sso.clone() {
         questions.route_layer(middleware::from_fn_with_state(oauth,human_question_owner))
     } else { questions };
-    let disks = disks::routes(panel.clone(), workflow_sso);
     Router::new()
         .merge(readiness)
         .merge(sessions)
@@ -566,7 +564,6 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
         .layer(axum::Extension(events::Journal::new()))
         .layer(axum::Extension(dir))
         .with_state(panel)
-        .merge(disks)
 }
 
 #[cfg(test)]

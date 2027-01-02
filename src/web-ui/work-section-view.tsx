@@ -1,5 +1,4 @@
 import { type createApi, PageFrame, type screensOf } from "./codex-navigation.js";
-import { DisksPage } from "./disks/page.js";
 import { HumanQuestionInbox } from "./human-question-inbox.js";
 import { LogsConsole } from "./logs-console.js";
 import { ResourcesPage } from "./resources/page.js";
@@ -11,8 +10,7 @@ type WorkSection = NonNullable<ReturnType<typeof screensOf>["work"]>;
 
 export function WorkSectionView({ section, request, cache, scope }: { section: WorkSection; request: ReturnType<typeof createApi>; cache: SessionViewCache; scope: string }) {
   return <PageFrame section={section}>
-    {section === "disks" ? <DisksPage request={request} />
-      : section === "workflows" ? <WorkflowScreen />
+    {section === "workflows" ? <WorkflowScreen />
       : section === "logs" ? <LogsConsole />
       : section === "questions" ? <HumanQuestionInbox request={request} />
       : section === "resources" ? <ResourcesPage request={request} />
