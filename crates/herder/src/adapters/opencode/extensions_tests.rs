@@ -46,7 +46,10 @@ fn scope_follows_the_directory_that_owns_the_file() {
     }
     let worktree = "/home/u/.claude/worktrees/x";
     assert_eq!(
-        scope("/home/u/.claude/worktrees/x/.opencode/opencode.json", &at(worktree)),
+        scope(
+            "/home/u/.claude/worktrees/x/.opencode/opencode.json",
+            &at(worktree)
+        ),
         Project
     );
     assert_eq!(scope("/home/u/opencode.json", &at(HOME)), Global);
@@ -56,13 +59,19 @@ fn scope_follows_the_directory_that_owns_the_file() {
 fn only_origins_survive_in_text() {
     for (text, expected) in [
         ("plain failure", "plain failure"),
-        ("HTTP 401 at https://u:p@h.example/a/b?k=SECRET", "HTTP 401 at https://h.example"),
+        (
+            "HTTP 401 at https://u:p@h.example/a/b?k=SECRET",
+            "HTTP 401 at https://h.example",
+        ),
         ("(url=http://127.0.0.1:9/x?t=1)", "(url=http://127.0.0.1:9"),
         ("://broken", "[url]"),
     ] {
         assert_eq!(without_url_details(text), expected);
     }
-    assert_eq!(without_url_details(&"я".repeat(900)).chars().count(), TEXT_LIMIT);
+    assert_eq!(
+        without_url_details(&"я".repeat(900)).chars().count(),
+        TEXT_LIMIT
+    );
     let server = json!({"command":["/bin/x","--key=abc"],"environment":{"T":"tok en-value"}});
     assert_eq!(
         public_error("spawn (/bin/x --key=resolved)", Some(&server)),
@@ -78,7 +87,11 @@ fn only_origins_survive_in_text() {
 #[test]
 fn rows_join_live_status_with_the_file_that_declares_the_server() {
     let shapes = recorded();
-    let rows = mcp_rows(&shapes["mcp_project"], &shapes["config_project"], &at(PROJECT));
+    let rows = mcp_rows(
+        &shapes["mcp_project"],
+        &shapes["config_project"],
+        &at(PROJECT),
+    );
     let view: Vec<_> = rows
         .iter()
         .map(|row| {
@@ -96,9 +109,27 @@ fn rows_join_live_status_with_the_file_that_declares_the_server() {
         view,
         [
             ("both", Project, "disabled", Some("stdio"), Some("true")),
-            ("glob", Global, "disabled", Some("http"), Some("http://127.0.0.1:9")),
-            ("nobin", Project, "failed", Some("stdio"), Some("absent-bin")),
-            ("proj", Project, "failed", Some("http"), Some("http://127.0.0.1:9")),
+            (
+                "glob",
+                Global,
+                "disabled",
+                Some("http"),
+                Some("http://127.0.0.1:9")
+            ),
+            (
+                "nobin",
+                Project,
+                "failed",
+                Some("stdio"),
+                Some("absent-bin")
+            ),
+            (
+                "proj",
+                Project,
+                "failed",
+                Some("http"),
+                Some("http://127.0.0.1:9")
+            ),
             ("rt", Runtime, "disabled", None, None),
         ]
     );
@@ -147,11 +178,20 @@ fn a_listing_settles_after_two_equal_looks_with_every_server_known() {
     for (name, previous, now, expected) in [
         ("only one look", &empty, &full, false),
         ("the list has grown", &first, &full, false),
-        ("equal, but enabled servers are missing", &first, &first, false),
+        (
+            "equal, but enabled servers are missing",
+            &first,
+            &first,
+            false,
+        ),
         ("equal, but one is connecting", &pending, &pending, false),
         ("equal and complete", &full, &full, true),
     ] {
-        assert_eq!(settled(previous, now, config, Some(PROJECT)), expected, "{name}");
+        assert_eq!(
+            settled(previous, now, config, Some(PROJECT)),
+            expected,
+            "{name}"
+        );
     }
 }
 
@@ -164,11 +204,26 @@ fn skills_take_their_scope_from_their_path() {
         {"name":"c","path":"/home/u/work/proj/.opencode/skills/c/SKILL.md"},
         {"id":"d"},
         {"path":"/nameless/SKILL.md"}]});
-    let rows = skill_rows(&skills, &at(PROJECT));
-    let view: Vec<_> = rows.iter().map(|row| (row.name.as_str(), row.scope)).collect();
-    assert_eq!(view, [("a", Builtin), ("b", Global), ("c", Project), ("d", Runtime)]);
+    let permissions =
+        SkillPermissions::from_json(r#"{"permission":{"skill":{"b*":"allow","b":"deny"}}}"#)
+            .unwrap();
+    let rows = skill_rows(&skills, &at(PROJECT), &permissions);
+    let view: Vec<_> = rows
+        .iter()
+        .map(|row| (row.name.as_str(), row.scope))
+        .collect();
+    assert_eq!(
+        view,
+        [
+            ("a", Builtin),
+            ("b", Global),
+            ("c", Project),
+            ("d", Runtime)
+        ]
+    );
     assert_eq!(rows[0].description.as_ref().unwrap().len(), TEXT_LIMIT);
     assert_eq!(rows[0].status, "loaded");
+    assert_eq!(rows[1].status, "disabled");
 }
 
 #[test]
@@ -177,9 +232,15 @@ fn without_a_project_its_rows_are_left_out() {
     let config = &shapes["config_project"];
     let now = look(&shapes, "project");
     let names = |project| -> Vec<String> {
-        rows(&now, config, project).into_iter().map(|row| row.name).collect()
+        rows(&now, config, &SkillPermissions::default(), project)
+            .into_iter()
+            .map(|row| row.name)
+            .collect()
     };
-    assert_eq!(names(None), ["glob", "rt", "opencode", "report", "browser", "ga"]);
+    assert_eq!(
+        names(None),
+        ["glob", "rt", "opencode", "report", "browser", "ga"]
+    );
     assert_eq!(names(Some(PROJECT)).len(), 10);
 }
 
@@ -245,7 +306,9 @@ async fn stand(looks: Arc<Mutex<Vec<String>>>) -> OpenCodeConnection {
 #[tokio::test]
 async fn a_listing_waits_for_the_location_and_never_shows_private_values() {
     let peer = stand(Arc::default()).await;
-    let project = list(&peer, &ExtensionKind::ALL, Some(PROJECT)).await.unwrap();
+    let project = list(&peer, &ExtensionKind::ALL, Some(PROJECT))
+        .await
+        .unwrap();
     let names: Vec<_> = project.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(
         names,
@@ -255,10 +318,16 @@ async fn a_listing_waits_for_the_location_and_never_shows_private_values() {
     assert!(!text.contains("SECRET") && !text.contains("BODY"), "{text}");
 
     let global = list(&peer, &[ExtensionKind::Mcp], None).await.unwrap();
-    let global: Vec<_> = global.iter().map(|row| (row.name.as_str(), row.scope)).collect();
+    let global: Vec<_> = global
+        .iter()
+        .map(|row| (row.name.as_str(), row.scope))
+        .collect();
     assert_eq!(
         global,
-        [("both", ExtensionScope::Global), ("glob", ExtensionScope::Global)]
+        [
+            ("both", ExtensionScope::Global),
+            ("glob", ExtensionScope::Global)
+        ]
     );
     assert_eq!(
         list(&peer, &[ExtensionKind::Mcp], Some("/nonexistent/x")).await,

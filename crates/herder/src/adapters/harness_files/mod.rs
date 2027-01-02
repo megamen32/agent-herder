@@ -4,12 +4,14 @@
 //! `extension_set`. Decisions are pure functions over text (`codex_toml`, `zcode_json`,
 //! `plan`); `apply` is the one place that reads and writes the disk.
 pub mod apply;
+mod codex_scope;
+pub mod codex_skills;
 pub mod codex_toml;
 pub mod plan;
 pub mod zcode_json;
 
 use reqwest::Url;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 const TEXT_LIMIT: usize = 200;
@@ -34,11 +36,19 @@ pub struct FileHarness {
 
 impl FileHarness {
     pub fn codex(code_home: PathBuf, home: PathBuf) -> Self {
-        Self { harness: Harness::Codex, home, config_home: code_home }
+        Self {
+            harness: Harness::Codex,
+            home,
+            config_home: code_home,
+        }
     }
 
     pub fn zcode(home: PathBuf) -> Self {
-        Self { harness: Harness::Zcode, home: home.clone(), config_home: home }
+        Self {
+            harness: Harness::Zcode,
+            home: home.clone(),
+            config_home: home,
+        }
     }
 }
 
@@ -47,10 +57,14 @@ pub fn capabilities(harness: Harness) -> Value {
     let transports = match harness {
         Harness::Codex | Harness::Zcode => json!(["stdio", "http"]),
     };
+    let skill_actions = match harness {
+        Harness::Codex => json!(["list", "add", "remove", "enable", "disable", "project_only"]),
+        Harness::Zcode => json!(["list", "add", "remove"]),
+    };
     json!({"extensions":{
         "mcp":{"scopes":["global","project"],"transports":transports,
             "actions":["list","add","remove","enable","disable"]},
-        "skill":{"scopes":["global","project"],"actions":["list","add","remove"]}}})
+        "skill":{"scopes":["global","project"],"actions":skill_actions}}})
 }
 
 /// One declared server as anyone may see it: never arguments, headers, environment or a path of a URL.
@@ -80,12 +94,22 @@ fn origin(url: &str) -> Option<String> {
 pub(crate) fn shape(name: &str, url: Option<&str>, command: Option<&str>) -> Server {
     let (transport, target) = match (url, command) {
         (Some(url), _) => ("http", origin(url)),
-        (None, Some(program)) => {
-            ("stdio", program.split_whitespace().next().and_then(|p| p.rsplit('/').next()).map(clipped))
-        }
+        (None, Some(program)) => (
+            "stdio",
+            program
+                .split_whitespace()
+                .next()
+                .and_then(|p| p.rsplit('/').next())
+                .map(clipped),
+        ),
         (None, None) => ("unknown", None),
     };
-    Server { name: name.to_owned(), transport, target, enabled: true }
+    Server {
+        name: name.to_owned(),
+        transport,
+        target,
+        enabled: true,
+    }
 }
 
 /// `{env:NAME}`: take the value from the harness's environment.
@@ -103,17 +127,31 @@ mod tests {
 
     #[test]
     fn a_shape_never_carries_a_path_query_or_argument() {
-        let remote = shape("a", Some("https://u:p@mcp.example:8443/secret/path?token=1"), None);
+        let remote = shape(
+            "a",
+            Some("https://u:p@mcp.example:8443/secret/path?token=1"),
+            None,
+        );
         assert_eq!(remote.target.as_deref(), Some("https://mcp.example:8443"));
         let local = shape("b", None, Some("/opt/bin/server --token=abc"));
-        assert_eq!((local.transport, local.target.as_deref()), ("stdio", Some("server")));
+        assert_eq!(
+            (local.transport, local.target.as_deref()),
+            ("stdio", Some("server"))
+        );
         assert_eq!(shape("c", Some("not a url"), None).target, None);
     }
 
     #[test]
     fn only_plain_variable_names_are_references() {
         assert_eq!(env_reference("{env:MCP_TOKEN}"), Some("MCP_TOKEN"));
-        for not in ["MCP_TOKEN", "{env:}", "{env:1A}", "{env:A-B}", "x{env:A}", "{env:A} "] {
+        for not in [
+            "MCP_TOKEN",
+            "{env:}",
+            "{env:1A}",
+            "{env:A-B}",
+            "x{env:A}",
+            "{env:A} ",
+        ] {
             assert_eq!(env_reference(not), None, "{not}");
         }
     }
@@ -125,7 +163,10 @@ mod tests {
             let caps = ExtensionCaps::declared(&capabilities(harness));
             let mcp = caps.kind(ExtensionKind::Mcp).unwrap();
             assert_eq!(mcp.actions, ["list", "add", "remove", "enable", "disable"]);
-            assert_eq!(caps.kind(ExtensionKind::Skill).unwrap().scopes, ["global", "project"]);
+            assert_eq!(
+                caps.kind(ExtensionKind::Skill).unwrap().scopes,
+                ["global", "project"]
+            );
         }
     }
 }

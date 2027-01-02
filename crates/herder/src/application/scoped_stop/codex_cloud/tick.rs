@@ -12,6 +12,28 @@ use super::util::*;
 use crate::application::codex_cloud::{Status, transition};
 use std::sync::Arc;
 
+fn poll_deadline(job: &Job) -> Option<u64> {
+    (!job.delivered).then_some(job.poll_at)
+}
+
+pub(in crate::application::scoped_stop) fn next_poll(authority: &ScopedAuthority) -> Result<Option<u64>, &'static str> {
+    let reader = authority.read_snapshot().map_err(|_| "cloud_schedule_unavailable")?;
+    let mut statement = reader.connection().prepare(
+        "SELECT value_json FROM settings WHERE scope=?1 AND
+         CASE WHEN json_valid(value_json) THEN json_extract(value_json,'$.delivered') IS NOT 1 ELSE 0 END"
+    ).map_err(|_| "cloud_schedule_unavailable")?;
+    let rows = statement.query_map([SCOPE], |row| row.get::<_, String>(0))
+        .map_err(|_| "cloud_schedule_unavailable")?;
+    let mut due = None;
+    for row in rows {
+        let raw = row.map_err(|_| "cloud_schedule_unavailable")?;
+        if let Ok(job) = serde_json::from_str::<Job>(&raw) {
+            due = due.into_iter().chain(poll_deadline(&job)).min();
+        }
+    }
+    Ok(due)
+}
+
 /// The jobs to look at now, all from one snapshot. It takes no writer slot, so
 /// a busy writer does not hide a job, and it is given back before the slow calls.
 fn due_jobs(authority: &ScopedAuthority, at: u64) -> Vec<(String, u64, Job)> {
@@ -24,12 +46,12 @@ fn due_jobs(authority: &ScopedAuthority, at: u64) -> Vec<(String, u64, Job)> {
     rows.into_iter()
         .filter_map(|(id, raw)| {
             let hint = serde_json::from_str::<Job>(&raw).ok()?;
-            if hint.delivered || hint.poll_at > at {
+            if poll_deadline(&hint).is_none_or(|due| due > at) {
                 return None;
             }
             let (revision, raw) = reader.get_setting_versioned(SCOPE, &id).ok()??;
             let job = serde_json::from_str::<Job>(&raw).ok()?;
-            (!job.delivered && job.poll_at <= at).then_some((id, revision, job))
+            poll_deadline(&job).is_some_and(|due| due <= at).then_some((id, revision, job))
         })
         .collect()
 }
@@ -117,6 +139,13 @@ mod tests {
             message: None,
             delivered,
         }
+    }
+
+    #[test]
+    fn only_an_undelivered_job_has_a_poll_deadline() {
+        assert_eq!(poll_deadline(&job(Status::Completed, 0, true)), None);
+        assert_eq!(poll_deadline(&job(Status::Completed, 0, false)), Some(0));
+        assert_eq!(poll_deadline(&job(Status::Completed, 400, false)), Some(400));
     }
 
     #[test]

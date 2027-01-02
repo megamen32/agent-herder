@@ -3,7 +3,7 @@ import * as React from "react";
 import { LimitPeek } from "./quota-panel.js";
 
 /** Разделы сайта: название, пояснение и место в меню. Чистые данные, общие для меню и заголовков. */
-export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "settings";
+export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "resources" | "search" | "machines" | "disks" | "statistics" | "quota" | "logs" | "projects" | "skills" | "settings";
 
 export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   chat: { label: "Чаты", lead: "Разговоры с агентами на всех машинах." },
@@ -11,12 +11,15 @@ export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   questions: { label: "Вопросы", lead: "Что агенты ждут от вас. Ответьте здесь или откройте исходную сессию." },
   workflows: { label: "Процессы", lead: "Сценарии, которые пастух запускает и доводит до конца сам." },
   jobs: { label: "Расписание", lead: "Что запустится само и что уже выполнено в фоне." },
+  resources: { label: "Ресурсы", lead: "Что занято, кто ждёт и сколько памяти и ядер нужно сборкам." },
   search: { label: "Поиск", lead: "Находите нужные слова в разговорах с агентами." },
+  disks: { label: "Диски", lead: "Что занимает место на дисках." },
   machines: { label: "Машины", lead: "Где работают агенты и есть ли с ними связь." },
   statistics: { label: "Статистика", lead: "Сколько работали агенты, на каких моделях и как долго." },
   quota: { label: "Лимиты", lead: "Сколько осталось у подписок и на что ушло." },
   logs: { label: "Журнал", lead: "Что происходит внутри пастуха прямо сейчас." },
   projects: { label: "Проекты", lead: "Какие модели и среды можно запускать в каждом проекте." },
+  skills: { label: "Расширения", lead: "Хуки, скиллы и MCP-серверы на одной странице." },
   settings: { label: "Настройки", lead: "Как пастух раздаёт дела и что ему разрешено." },
 };
 
@@ -31,26 +34,42 @@ export const readProblem = (error: unknown): string => {
 };
 
 /** How long to wait before the same read again; nothing when it must not repeat: a write may already have happened. */
-export const readAgainAfter = (method: string | undefined, error: string | undefined, attempt: number): number | undefined =>
-  (method ?? "GET").toUpperCase() === "GET" ? workflowReadRetryDelay({ code: error }, attempt) : undefined;
+export const readAgainAfter = (method: string | undefined, error: unknown, attempt: number): number | undefined => {
+  if ((method ?? "GET").toUpperCase() !== "GET") return undefined;
+  const code = typeof error === "string" ? error : error instanceof Error ? error.message : undefined;
+  return workflowReadRetryDelay({ code }, attempt);
+};
 
-/** Reads and writes of the panel. A full server refuses a read at once, so the page asks again instead of the person. */
-export const createApi = (send: typeof fetch = (path, init) => fetch(path, init), wait = (ms: number) => new Promise<void>(done => setTimeout(done, ms))) =>
-  async <T,>(path: string, init?: RequestInit): Promise<T> => {
-    for (let attempt = 0; ; attempt++) {
-      const response = await send(path, { ...init, headers: { "content-type": "application/json", ...(init?.headers || {}) } });
-      if (response.ok) return response.json() as Promise<T>;
-      const failure = await response.json().catch(() => undefined) as { error?: string } | undefined;
-      const delay = init?.signal?.aborted ? undefined : readAgainAfter(init?.method, failure?.error, attempt);
-      if (delay === undefined) throw new Error(failure?.error || `${response.status} ${response.statusText}`);
+/** Ask again when the server refuses a read because it is busy. */
+export async function requestWithBusyRetry<T>(
+  request: () => Promise<T>,
+  init?: Pick<RequestInit, "method" | "signal">,
+  wait = (ms: number) => new Promise<void>(done => setTimeout(done, ms)),
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request();
+    } catch (error) {
+      const delay = init?.signal?.aborted ? undefined : readAgainAfter(init?.method, error, attempt);
+      if (delay === undefined) throw error;
       await wait(delay);
+      if (init?.signal?.aborted) throw error;
     }
-  };
+  }
+}
+
+export const createApi = (send: typeof fetch = (path, init) => fetch(path, init), wait?: (ms: number) => Promise<void>) =>
+  <T,>(path: string, init?: RequestInit): Promise<T> => requestWithBusyRetry(async () => {
+    const response = await send(path, { ...init, headers: { "content-type": "application/json", ...(init?.headers || {}) } });
+    if (response.ok) return response.json() as Promise<T>;
+    const failure = await response.json().catch(() => undefined) as { error?: string } | undefined;
+    throw new Error(failure?.error || `${response.status} ${response.statusText}`);
+  }, init, wait);
 
 export const NAVIGATION_GROUPS: readonly (readonly NavigationId[])[] = [
-  ["new", "chat", "questions", "unfinished", "workflows", "jobs"],
-  ["search", "machines", "statistics", "quota", "logs"],
-  ["projects", "settings", "menu"],
+  ["new", "chat", "questions", "unfinished", "workflows", "jobs", "resources"],
+  ["search", "machines", "disks", "statistics", "quota", "logs"],
+  ["projects", "skills", "settings", "menu"],
 ];
 /** На телефоне внизу помещаются пять кнопок, остальное открывает «Ещё». */
 export const PHONE_NAVIGATION: readonly NavigationId[] = ["chat", "questions", "new", "unfinished", "menu"];
@@ -63,15 +82,17 @@ export const PAGE_PATHS = {
   questions: "/questions",
   workflows: "/workflows",
   jobs: "/jobs",
+  resources: "/resources",
   search: "/search",
   machines: "/machines",
+  disks: "/disks",
   statistics: "/statistics",
   quota: "/limits",
   logs: "/logs",
   projects: "/projects",
   settings: "/settings",
   harnesses: "/harnesses",
-  hooks: "/hooks",
+  skills: "/skills",
   autopilot: "/autopilot",
   autocontinue: "/autocontinue",
   "launch-policy": "/launch-policy",
@@ -82,21 +103,24 @@ export const pagePath = (page: HerderPage): string => PAGE_PATHS[page];
 /** Какой пункт меню подсветить для адреса страницы. */
 export function sectionOfPage(page: string): SectionId {
   if (page in SECTIONS) return page as SectionId;
-  return ["harnesses", "hooks"].includes(page) ? "settings" : "chat";
+  if (page === "hooks") return "skills";
+  return page === "harnesses" ? "settings" : "chat";
 }
 export const sectionHref = (id: SectionId, _path = "/"): string => pagePath(id);
 
-export const SETTINGS_TABS = ["projects", "settings", "harnesses", "hooks"] as const;
+export const SETTINGS_TABS = ["projects", "settings", "harnesses", "skills"] as const;
 export const AUTOMATION_PAGES = ["autocontinue", "autopilot", "launch-policy"] as const;
 export type HerderPage = SectionId | (typeof SETTINGS_TABS)[number] | (typeof AUTOMATION_PAGES)[number];
 
 export const pageFromSearch = (search: string): HerderPage => {
   const page = new URLSearchParams(search).get("page");
-  return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
+  if (page === "hooks") return "skills";
+  return ["statistics","search","machines","disks","projects","settings","harnesses","skills","jobs","resources","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
 };
 
 export const pageFromLocation = (pathname: string, search: string): HerderPage => {
   if (pathname === "/") return pageFromSearch(search);
+  if (pathname === "/hooks") return "skills";
   const entry = (Object.entries(PAGE_PATHS) as [HerderPage, string][]).find(([, path]) => path === pathname);
   return entry?.[0] ?? "chat";
 };
@@ -107,7 +131,7 @@ export const legacyPagePath = (search: string): string | undefined => {
 
 /** Что открыто на адресе страницы. Всегда открыт ровно один экран. */
 export const screensOf = (page: HerderPage) => ({
-  work: (["workflows", "unfinished", "logs", "questions"] as const).find(item => item === page),
+  work: (["workflows", "unfinished", "logs", "questions", "resources", "disks"] as const).find(item => item === page),
   settingsTab: SETTINGS_TABS.find(item => item === page),
   automation: AUTOMATION_PAGES.find(item => item === page),
   search: page === "search", fleet: page === "machines", jobs: page === "jobs", statistics: page === "statistics", quota: page === "quota",
@@ -144,12 +168,15 @@ const paths: Record<NavigationId, string> = {
   questions: "M4 4h16v13H11l-5 4v-4H4ZM9 8a3 3 0 1 1 3 3v1M12 14h.01",
   new: "M12 5v14M5 12h14",
   jobs: "M4 6h16v14H4ZM4 10h16M8 3v5M16 3v5M12 13v3l2 1",
+  resources: "M4 5h16v6H4ZM4 13h16v6H4ZM7 8h.01M7 16h.01",
   workflows: "M5 5h5v5H5ZM14 5h5v5h-5ZM9 15h6v5H9ZM10 7.5h4M16.5 10v3.5H12M7.5 10v3.5H12",
   unfinished: "M4 6l1.5 1.5L8 5M4 12.5 5.5 14 8 11.5M4 19l1.5 1.5L8 18M12 6.5h8M12 13h8M12 19.5h8",
   statistics: "M4 20V12M10 20V4M16 20V9M22 20H2",
+  disks: "M5 5h14l2 9v5H3v-5l2-9ZM3 14h18M16 16.5h2",
   machines: "M3 4h18v12H3ZM8 21h8M12 16v5",
   search: "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15ZM16 16l5 5",
   projects: "M3 6h7v6H3ZM14 6h7v6h-7ZM3 16h7v4H3ZM14 16h7v4h-7Z",
+  skills: "M8 3h8v5h5v8h-5v5H8v-5H3V8h5Z",
   settings: "M4 6h16M4 12h16M4 18h16M8 3v6M16 9v6M10 15v6",
   quota: "M4 18a8 8 0 1 1 16 0M12 18l4-6",
   logs: "M4 4h16v12H4ZM8 20h8M12 16v4M7 8h10M7 12h6",

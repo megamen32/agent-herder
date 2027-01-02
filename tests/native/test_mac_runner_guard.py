@@ -1,0 +1,143 @@
+import copy
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+DEPLOY = ROOT / "deploy/mac-ci"
+sys.path.insert(0, str(DEPLOY))
+import worker
+import watch
+
+NOW = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+ARM = "aarch64-apple-darwin"
+X64 = "x86_64-apple-darwin"
+
+
+class MacRunner(unittest.TestCase):
+    def test_worker_accepts_only_fresh_exact_native_jobs(self):
+        now = NOW.timestamp()
+        self.assertTrue(worker.valid_job("a" * 40, ARM, ARM, now + 75, ("true", "false"), now))
+        self.assertFalse(worker.valid_job("main", ARM, ARM, now + 75, ("true", "false"), now))
+        self.assertFalse(worker.valid_job("a" * 40, X64, ARM, now + 75, ("true", "false"), now))
+        self.assertFalse(worker.valid_job("a" * 40, ARM, ARM, now - 1, ("true", "false"), now))
+        self.assertFalse(worker.valid_job("a" * 40, ARM, ARM, now + 121, ("true", "false"), now))
+        self.assertFalse(worker.valid_job("a" * 40, ARM, ARM, now + 75, ("anything",), now))
+
+    def test_watcher_checks_actual_pr_head_and_merge_not_job_name(self):
+        run = {"event": "pull_request", "id": 42, "run_attempt": 2, "head_sha": "b" * 40,
+               "head_repository": {"id": 4}, "pull_requests": [{"number": 45}]}
+        pr = {"number": 45, "state": "open", "head": {"repo": {"id": 4}, "sha": "b" * 40},
+              "base": {"repo": {"id": 4}}, "merge_commit_sha": "a" * 40}
+        job = {"name": f"macos (macos-15, {ARM}) / Mac request {ARM} 45 {'a' * 40} true false",
+               "status": "in_progress", "started_at": NOW.isoformat()}
+        receipt = watch.candidate(run, job, pr, 4, NOW)
+        self.assertEqual(receipt["key"], f"mac-ci/{ARM}/42/2")
+        self.assertEqual(receipt["herder"], "true")
+        for path, replacement in [(("head", "repo"), {"id": 9}),
+                                  (("head", "sha"), "d" * 40),
+                                  (("base", "repo"), {"id": 9}),
+                                  (("merge_commit_sha",), "f" * 40)]:
+            other = copy.deepcopy(pr)
+            section = other if len(path) == 1 else other[path[0]]
+            section[path[-1]] = replacement
+            with self.subTest(path=path):
+                self.assertIsNone(watch.candidate(run, job, other, 4, NOW))
+        fork_run = {**run, "head_repository": {"id": 9}}
+        self.assertIsNone(watch.candidate(fork_run, job, pr, 4, NOW))
+        self.assertIsNone(watch.candidate({**run, "pull_requests": [{"number": 47}]}, job, pr, 4, NOW))
+        self.assertIsNone(watch.candidate(run, job, pr, 4, NOW + timedelta(seconds=91)))
+
+    def test_capacity_is_native_named_idle_with_disk_headroom(self):
+        free = 32 * worker.GIB
+        self.assertTrue(worker.eligible("arm64", ARM, free, True))
+        self.assertFalse(worker.eligible("arm64", X64, free, True))
+        self.assertFalse(worker.eligible("arm64", ARM, free - 1, True))
+        self.assertFalse(worker.eligible("arm64", ARM, free, False))
+        self.assertTrue(watch.capable(f"m1 {ARM} 32 GiB free", "m1", ARM))
+        self.assertFalse(watch.capable(f"m1 {ARM} 32 GiB free", "other", ARM))
+        self.assertFalse(watch.capable(f"m1 {ARM} 32 GiB free", "m1", X64))
+        self.assertFalse(watch.capable("", "m1", ARM))
+
+    def test_unavailable_is_hosted_fallback_not_false_pass(self):
+        for code, result in [(0, watch.PASS), (worker.BUILD_FAILURE, watch.FAIL), (1, watch.FALLBACK), (75, watch.FALLBACK), (255, watch.FALLBACK)]:
+            self.assertEqual(watch.disposition(code), result)
+
+    def test_missing_native_binding_retries_or_falls_back_before_build(self):
+        stub = """
+attempt=0
+npm() {
+    if [ "$1" = ci ]; then attempt=$((attempt + 1)); else echo build-core; fi
+}
+node() { [ "$attempt" -ge "$required" ]; }
+bash() { echo "$2"; [ "$2" != "$failing_phase" ]; }
+"""
+        # Shell stubs exercise the worker's actual command with no package or Rust build.
+        for required, phase, code, output in [
+                (2, "", 0, "build-core\nbuild\ntest\n"),
+                (3, "", worker.FALLBACK, ""),
+                (1, "test", worker.BUILD_FAILURE, "build-core\nbuild\ntest\n")]:
+            with self.subTest(required=required, phase=phase):
+                env = {"required": str(required), "failing_phase": phase}
+                result = subprocess.run(["bash", "-ec", stub + worker.CHECK_COMMAND],
+                                        env=env, text=True, capture_output=True)
+                self.assertEqual((result.returncode, result.stdout), (code, output),
+                                 result.stderr)
+
+    def test_mac_workflow_keeps_the_pr_queue_contract(self):
+        workflow = (ROOT / ".github/workflows/macos.yml").read_text()
+        types = next(line for line in workflow.splitlines() if "types:" in line)
+        for action in ("synchronize", "closed", "labeled", "unlabeled", "ready_for_review"):
+            self.assertIn(action, types)
+        group = next(line for line in workflow.splitlines() if "group:" in line)
+        self.assertIn("github.event.pull_request.number || github.ref", group)
+        self.assertIn("github.event.action == 'labeled' || github.event.action == 'unlabeled'", group)
+        self.assertIn("github.event.label.name != 'full-ci' && github.run_id || 'active'", group)
+        self.assertIn("cancel-in-progress: "+chr(36)+"{{ github.event_name == 'pull_request' }}", workflow)
+        select = next(line for line in workflow.splitlines() if line.startswith("    if:"))
+        self.assertIn("github.event.action != 'closed'", select)
+        self.assertIn("github.event.action != 'unlabeled'", select)
+        self.assertIn("github.event.label.name == 'full-ci'", select)
+        self.assertIn("!github.event.pull_request.draft", select)
+
+    def test_public_leg_has_only_hosted_runners(self):
+        workflow = (ROOT / ".github/workflows/macos-leg.yml").read_text()
+        self.assertIn("head.repo.id == github.event.repository.id", workflow)
+        self.assertNotIn("self-hosted", workflow)
+        self.assertIn("needs.request.outputs.handled != 'true'", workflow)
+        self.assertIn("${{ github.sha }} false ${{ inputs.native_watch }}", workflow)
+        self.assertIn("needs.request.result == 'success' && "
+                      "needs.request.outputs.handled == 'true' && inputs.native_herder", workflow)
+        self.assertIn("NATIVE_HERDER: 'true'", workflow)
+        self.assertIn("vars.MAC_ARM64_SSH_RUNNER == '1'", workflow)
+        self.assertIn("inputs.macos_target == 'aarch64-apple-darwin'", workflow)
+        self.assertIn("runner: ${{ inputs.macos_target == 'x86_64-apple-darwin' && "
+                      "(github.event_name != 'pull_request' || "
+                      "github.event.pull_request.head.repo.full_name == github.repository) && "
+                      "vars.MAC_INTEL_RUNNER || inputs.os }}", workflow)
+        self.assertNotIn("vars.MAC_INTEL_RUNNER", (ROOT / ".github/workflows/macos.yml").read_text())
+        for variable in watch.TARGETS.values():
+            self.assertIn(f"vars.{variable}", workflow)
+        routing = (ROOT / ".github/workflows/routing.yml").read_text()
+        self.assertNotIn("self-hosted", routing)
+        self.assertIn("startsWith(inputs.runner, '[')", routing)
+        self.assertIn("scripts/macos-native-check.sh build", routing)
+        self.assertIn("scripts/macos-native-check.sh test", routing)
+
+    def test_installers_parse_and_credentials_stay_on_broker(self):
+        for script in (*DEPLOY.glob("*.sh"), ROOT / "scripts/macos-native-check.sh"):
+            subprocess.run(["bash", "-n", str(script)], check=True)
+        args = watch.ssh("macm1", "probe")
+        self.assertIn("-a", args)
+        self.assertIn("StrictHostKeyChecking=yes", args)
+        self.assertNotIn("GH_TOKEN", watch.ssh_environment())
+        self.assertNotIn("SSH_AUTH_SOCK", watch.ssh_environment())
+        profile = worker.policy("/Users/user", "/Users/user/work", "/toolchain", "/node", "/npm")
+        self.assertIn('(deny file-read* (subpath "/Users/user"))', profile)
+        self.assertIn('(allow file-write* (subpath "/Users/user/work")', profile)
+
+
+if __name__ == "__main__":
+    unittest.main()

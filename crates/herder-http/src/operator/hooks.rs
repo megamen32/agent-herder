@@ -1,3 +1,4 @@
+mod parts;
 pub(super) mod store;
 mod timeouts;
 use axum::{
@@ -25,6 +26,7 @@ const KINDS: [&str; 5] = [
 ];
 struct Context {
     home: PathBuf,
+    host: String,
     dir: PathBuf,
     activity: Mutex<Activity>,
 }
@@ -34,7 +36,7 @@ struct Activity {
     flushed: Option<Instant>,
 }
 type C = Arc<Context>;
-pub(super) fn routes(home: PathBuf, _host: String) -> Router {
+pub(super) fn routes(home: PathBuf, host: String) -> Router {
     let dir = std::env::var("AGENT_HERDER_AUTOPILOT_STATE_DIR")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -43,10 +45,13 @@ pub(super) fn routes(home: PathBuf, _host: String) -> Router {
         .unwrap_or_else(|| home.join(".local/state/agent-herder/autopilot-live"));
     Router::new()
         .route("/api/hooks", get(panel))
+        .route("/api/hooks/parts", get(parts::read))
+        .route("/api/hooks/parts/{id}", post(parts::set))
         .route("/api/hooks/prohibitions", get(read).post(change))
         .route("/api/hooks/activity", post(record))
         .with_state(Arc::new(Context {
             home,
+            host,
             dir,
             activity: Mutex::default(),
         }))
@@ -126,6 +131,8 @@ fn view(c: &C) -> Value {
     s["hooks"] = json!(hooks);
     s["audit"] = json!(store::audit(&c.dir));
     s["timeouts"] = timeouts::contracts(&c.home);
+    use herder::application::harness_hook::settings;
+    s["plugin"] = settings::panel(&settings::directory(&c.home));
     s
 }
 async fn panel(State(c): State<C>) -> Response {

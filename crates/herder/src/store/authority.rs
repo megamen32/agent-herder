@@ -417,11 +417,12 @@ impl Reservation {
         remaining()?;
         let db = Writer::configure(db, version)?;
         db.busy_timeout(remaining()?)?;
-        let search_deadline = crate::search::deadline::current();
-        if let Some(deadline) = search_deadline {
-            // Abort expensive queries as well as native reads. The lease clears
-            // this per-request hook before the connection returns to the pool.
-            db.progress_handler(1_000, Some(move || Instant::now() >= deadline))?;
+        let search_budget = crate::application::session_search_budget::current();
+        if let Some(budget) = search_budget.as_ref() {
+            // Bound both expensive SQLite work and lock contention by the same
+            // request budget used by native readers. Lease cleanup removes both.
+            let progress_budget = budget.clone();
+            db.progress_handler(1_000, Some(move || progress_budget.remaining().is_none()))?;
             db.busy_handler(Some(search_busy))?;
         }
         if self
@@ -435,7 +436,7 @@ impl Reservation {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
-                search_limited: search_deadline.is_some(),
+                search_limited: search_budget.is_some(),
             },
         })
     }
@@ -483,13 +484,12 @@ impl Drop for Reservation {
 }
 
 fn search_busy(_: i32) -> bool {
-    let Some(left) = crate::search::deadline::current()
-        .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
-    else {
+    let Some(budget) = crate::application::session_search_budget::current() else {
         return false;
     };
+    let Some(left) = budget.remaining() else { return false };
     std::thread::sleep(left.min(Duration::from_millis(5)));
-    !crate::search::deadline::expired()
+    budget.remaining().is_some()
 }
 
 pub(crate) struct Lease {
@@ -528,9 +528,11 @@ impl Drop for Lease {
         let Some(permit) = &self.permit else { return };
         let Some(pool) = &permit.pool else { return };
         let Some(db) = self.db.take() else { return };
-        if self.search_limited
-            && (db.progress_handler(0, None::<fn() -> bool>).is_err()
-                || db.busy_handler(None).is_err())
+        // Clear request-local handlers before rollback or pool reuse. A failed
+        // reset discards the connection rather than leaking search cancellation.
+        if db.progress_handler(0, None::<fn() -> bool>).is_err()
+            || (self.search_limited
+                && db.busy_handler(None::<fn(i32) -> bool>).is_err())
         {
             return;
         }

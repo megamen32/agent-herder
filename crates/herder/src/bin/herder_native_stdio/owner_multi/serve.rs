@@ -74,11 +74,14 @@ fn list_configs(profiles: &[OpenedOwner]) -> HashMap<String, serde_json::Value> 
         .collect()
 }
 
+use herder::application::scoped_stop::mcp_task_server::node_list_slots::{NODE_READ_SLOTS, NODE_SLOTS};
+
 /// Node-wide limits shared by every owner of one canonical host, so an owner
 /// added later draws from the same semaphores as the owners at start.
 #[derive(Default)]
 pub(super) struct NodeLimits {
     slots: HashMap<String, Arc<tokio::sync::Semaphore>>,
+    read_slots: HashMap<String, Arc<tokio::sync::Semaphore>>,
     list_slots: HashMap<String, Arc<tokio::sync::Semaphore>>,
 }
 
@@ -92,7 +95,12 @@ impl NodeLimits {
         let slots = self
             .slots
             .entry(host.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(8)))
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(NODE_SLOTS)))
+            .clone();
+        let read_slots = self
+            .read_slots
+            .entry(host.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(NODE_READ_SLOTS)))
             .clone();
         let list_slots = self
             .list_slots
@@ -104,6 +112,7 @@ impl NodeLimits {
             })
             .clone();
         binding.server.set_node_slots(slots);
+        binding.server.set_node_read_slots(read_slots);
         binding.server.set_node_list_slots(list_slots);
     }
 }
@@ -130,7 +139,7 @@ fn build_one(
     let harness = profile.owner.kind.clone();
     let instance = profile.owner.instance.clone();
     let native_opencode = owner_launch::has_native_opencode_binding(&profile.owner);
-    let result = if profile.owner.is_extra_harness() {
+    let result = if profile.adapter_offline_at_launch() || profile.owner.is_extra_harness() {
         super::super::owner_unavailable::build(profile, registry.clone())
     } else if profile.owner.has_native_codex_binding() {
         owner_launch::build_with_registry(profile, registry.clone())
@@ -188,7 +197,7 @@ async fn assemble(
             || profile.owner.has_native_codex_binding()
             || owner_launch::has_native_opencode_binding(&profile.owner);
         if &profile.owner.principal != principal
-            || (!native_binding && !profile.owner.has_ahap_runner())
+            || (!native_binding && !profile.owner.has_ahap_runner() && !profile.adapter_offline_at_launch())
             || !instances.insert(profile.owner.instance.clone())
         {
             return Err(
@@ -345,6 +354,7 @@ impl LiveOwners {
         self.check_add(&binding.policy.principal.0, &binding.instance.instance_id)?;
         self.admit_new(&mut binding, &list_config)?;
         self.roster.push(binding);
+        self.waker.roster_changed();
         publish_running_source(source);
         super::port::FleetPort::attach(&self.roster);
         Ok(())
@@ -460,6 +470,7 @@ impl LiveOwners {
         );
         self.waker.admit(&binding);
         self.roster.replace_at(index, binding);
+        self.waker.roster_changed();
         publish_running_source(source);
         super::port::FleetPort::attach(&self.roster);
         Ok(())

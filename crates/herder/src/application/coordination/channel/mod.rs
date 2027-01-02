@@ -12,11 +12,14 @@
 
 pub mod address;
 mod attend;
+pub mod blocked;
 mod decide;
 mod deferred;
 mod follow;
 mod gather;
 mod goal;
+pub(crate) mod personal;
+mod graph;
 mod known;
 mod model;
 mod owner_ask;
@@ -39,19 +42,22 @@ pub use decide::{
     decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
     key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
 };
+/// Internal provenance for directed reports that are only read in the mailbox.
+pub(crate) const READ_ONLY_REPORT_VIA: &str = "mailbox-only";
+
 pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
 pub use follow::follow_hint;
 pub use gather::About;
 pub use known::{Way, taught, way};
-pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
+pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
 pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases, decide_role, find_project, renewal};
 pub use tag::{TAGS, Tag};
 pub use measure::Measure;
-pub use plan::{Gain, Size, chains, gains, plan_hint};
-pub use task::{Clock, Task, TaskLine, decide_task, task_key};
+pub use plan::{Gain, Size, chains, gains, plan_hint, waited_for};
+pub use task::{Clock, Task, TaskDecision, TaskLine, decide_task, task_key};
 pub use trial::Trial;
 pub use owner_ask::{Choice, OwnerAsk, owner_hint};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};

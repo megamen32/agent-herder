@@ -103,10 +103,17 @@ impl ScopedTaskServer {
             _=>None,
         }
     }
+    pub(crate) fn next_codex_cloud_poll(&self) -> Result<Option<u64>, &'static str> {
+        super::super::codex_cloud::next_poll(&self.authority)
+    }
+
     pub async fn poll_codex_cloud(&self) {
         super::super::codex_cloud::tick(self.authority.clone()).await;
     }
 
+    pub fn set_node_read_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
+        self.inner.set_node_read_slots(slots);
+    }
     pub fn set_node_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
         self.inner.set_node_slots(slots);
     }

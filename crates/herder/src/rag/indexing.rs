@@ -93,6 +93,13 @@ fn points(
     }
     Ok(points)
 }
+// Resolving an old indeterminate batch is progress, but when the latest
+// prepared snapshot contains a newer edit, it is not current coverage yet.
+fn completed_attempt(prepared: bool, target: &Points, desired: &Points, count: usize) -> Result<usize, &'static str> {
+    if prepared && target != desired { return Err("RAG latest revision pending"); }
+    Ok(count)
+}
+
 fn active(permit: &scope::SourcePermit, harness: &str) -> Result<(), &'static str> {
     if !enabled(harness) {
         return Err("indexing paused");
@@ -369,7 +376,7 @@ impl VectorIndex {
         }
         if state.committed!=target||state.pending.is_some(){return Err(RECONCILE);}
         permit.recheck()?;
-        Ok(changed.len()+deleted.len())
+        completed_attempt(prepared_at_ms.is_some(), &target, &desired, changed.len()+deleted.len())
     }
 
     /// A single exact batch receipt, not an entire source intent. Known
@@ -454,6 +461,20 @@ mod tests {
         state.pending=Some(Points::new());
         assert!(due(None,Some(&state),now));
         assert!(due(Some(&fp),Some(&state),now));
+    }
+    #[test]
+    fn a_recovered_old_batch_is_not_complete_current_coverage() {
+        let pending = Points::from([("old-batch".into(), "old-hash".into())]);
+        let latest = Points::from([("old-batch".into(), "old-hash".into()), ("new-edit".into(), "new-hash".into())]);
+        let result = completed_attempt(true, &pending, &latest, 1);
+        assert_eq!(result, Err("RAG latest revision pending"));
+        let mut coverage = super::super::coverage::Coverage::default();
+        coverage.due(false);
+        coverage.settle(super::super::coverage::outcome(result.map(|_| ())));
+        assert_eq!((coverage.indexed, coverage.waiting), (0, 1));
+        assert_eq!(completed_attempt(true, &latest, &latest, 1), Ok(1));
+        // Explicit snapshot callers retain the legacy exact effect count.
+        assert_eq!(completed_attempt(false, &pending, &latest, 1), Ok(1));
     }
     #[test]
     fn native_chunks_fit_operator_text_bound() {

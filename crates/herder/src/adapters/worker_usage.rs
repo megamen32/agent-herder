@@ -3,15 +3,17 @@ pub(crate) mod codex;
 pub mod jobs;
 mod routes;
 use super::quota_providers::model_plan;
+use crate::application::read_cache::{self, Memo, sqlite_files};
 use crate::application::router_quota::{backend_id, path};
-pub(crate) use routes::{Routes, tier};
+pub(crate) use routes::{Routes, catalog_provider, tier};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 pub(crate) type Tokens = [f64; 4];
@@ -148,14 +150,21 @@ pub(crate) async fn prices(root: &Path) -> Value {
 }
 
 fn opencode(db: &Connection, start: i64) -> rusqlite::Result<Vec<Usage>> {
+    // OpenCode keeps the requested session model in session_v2, but records the
+    // model that actually answered on each assistant message. Prefer the latter
+    // whenever it exists: automatic model switching must never charge the
+    // requested model. The aggregate session row remains the fallback for a
+    // session with no assistant usage row (older/newly-created schema variants).
     let mut query=db.prepare("SELECT model, coalesce(title LIKE 'hand-out %',0),tokens_input,tokens_output+tokens_reasoning,tokens_cache_read,tokens_cache_write
-        FROM session_v2 WHERE time_created>=?1 AND model IS NOT NULL
+        FROM session_v2 s
+        WHERE s.time_created>=?1 AND s.model IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM session_message m WHERE m.session_id=s.id AND m.type='assistant')
         UNION ALL
-        SELECT coalesce(json_extract(m.data,'$.model'),s.model,'{}'),0,
+        SELECT coalesce(json_extract(m.data,'$.model'),s.model,'{}'),coalesce(s.title LIKE 'hand-out %',0),
         json_extract(m.data,'$.tokens.input'),coalesce(json_extract(m.data,'$.tokens.output'),0)+coalesce(json_extract(m.data,'$.tokens.reasoning'),0),
         json_extract(m.data,'$.tokens.cache.read'),json_extract(m.data,'$.tokens.cache.write')
         FROM session_message m JOIN session_v2 s ON s.id=m.session_id
-        WHERE s.time_created<?1 AND m.time_created>=?1 AND m.type='assistant'").or_else(|_| db.prepare("SELECT coalesce(json_extract(m.data,'$.model'),'{}'),coalesce(s.title LIKE 'hand-out %',0),
+        WHERE m.time_created>=?1 AND m.type='assistant'").or_else(|_| db.prepare("SELECT coalesce(json_extract(m.data,'$.model'),'{}'),coalesce(s.title LIKE 'hand-out %',0),
         json_extract(m.data,'$.tokens.input'),coalesce(json_extract(m.data,'$.tokens.output'),0)+coalesce(json_extract(m.data,'$.tokens.reasoning'),0),
         json_extract(m.data,'$.tokens.cache.read'),json_extract(m.data,'$.tokens.cache.write')
         FROM session_message m JOIN session_v2 s ON s.id=m.session_id
@@ -198,6 +207,7 @@ pub(crate) fn usage(root: &Path, provider: &str, resets: &[i64]) -> Vec<Usage> {
     all
 }
 
+#[derive(Clone, PartialEq)]
 struct ConnectionPlan {
     provider: String,
     id: String,
@@ -205,26 +215,39 @@ struct ConnectionPlan {
     fallback: Option<String>,
 }
 
+fn connections_memo() -> &'static Memo<Vec<ConnectionPlan>> {
+    static MEMO: OnceLock<Memo<Vec<ConnectionPlan>>> = OnceLock::new();
+    MEMO.get_or_init(|| Memo::new("omniroute connections"))
+}
+
 fn connections() -> Option<Vec<ConnectionPlan>> {
-    let db = Connection::open_with_flags(
-        path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")?,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
-    let mut stmt=db.prepare("SELECT provider,id,coalesce(nullif(access_token,''),api_key,''),
-        CASE WHEN json_valid(provider_specific_data) THEN json_extract(provider_specific_data,'$.workspacePlanType') END
-        FROM provider_connections WHERE is_active=1 AND provider IN ('codex','glm','minimax','claude') LIMIT 64").ok()?;
-    stmt.query_map([], |r| {
-        Ok(ConnectionPlan {
-            provider: r.get(0)?,
-            id: r.get(1)?,
-            key_id: backend_id("key", &r.get::<_, String>(2)?),
-            fallback: r.get(3)?,
-        })
-    })
-    .ok()?
-    .collect::<Result<Vec<_>, _>>()
-    .ok()
+    let file = path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")?;
+    connections_memo()
+        .get(
+            "connections",
+            &sqlite_files(&file),
+            read_cache::settings_period("omnirouteStore", "reconcileSeconds", 1800, 60, 86400),
+            Instant::now(),
+            || {
+                let db = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|_| ())?;
+                let mut stmt=db.prepare("SELECT provider,id,coalesce(nullif(access_token,''),api_key,''),
+                    CASE WHEN json_valid(provider_specific_data) THEN json_extract(provider_specific_data,'$.workspacePlanType') END
+                    FROM provider_connections WHERE is_active=1 AND provider IN ('codex','glm','minimax','claude') LIMIT 64").map_err(|_| ())?;
+                stmt.query_map([], |r| {
+                    Ok(ConnectionPlan {
+                        provider: r.get(0)?,
+                        id: r.get(1)?,
+                        key_id: backend_id("key", &r.get::<_, String>(2)?),
+                        fallback: r.get(3)?,
+                    })
+                })
+                .map_err(|_| ())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ())
+            },
+        )
+        .ok()
 }
 
 fn router_client() -> Option<(reqwest::Client, u16, String)> {
@@ -292,6 +315,33 @@ fn only_new_messages_of_old_sessions_contribute() {
     let rows = opencode(&db, 1).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].tokens[0], 2.);
+}
+
+#[test]
+fn switched_session_usage_is_charged_to_the_recorded_assistant_model() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE session_v2(
+            id,title,model,time_created,tokens_input,tokens_output,tokens_reasoning,
+            tokens_cache_read,tokens_cache_write
+        );
+        CREATE TABLE session_message(session_id,type,data,time_created);
+        INSERT INTO session_v2 VALUES(
+            1,'hand-out item','{"providerID":"deepseek","id":"v4.1-flash-free"}',
+            1000,99,99,0,0,0
+        );
+        INSERT INTO session_message VALUES
+            (1,'model-switched','{"type":"model-switched","previous":{"providerID":"deepseek","id":"v4.1-flash-free"},"model":{"providerID":"zai-coding-plan","id":"glm-5.3-flash"}}',1500),
+            (1,'assistant','{"model":{"providerID":"zai-coding-plan","id":"glm-5.3-flash"},"tokens":{"input":5,"output":7}}',2000);"#,
+    )
+    .unwrap();
+
+    let rows = opencode(&db, 1).unwrap();
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].model, "zai-coding-plan/glm-5.3-flash");
+    assert_eq!(rows[0].tokens, [5., 7., 0., 0.]);
+    assert!(rows[0].item);
 }
 
 #[test]

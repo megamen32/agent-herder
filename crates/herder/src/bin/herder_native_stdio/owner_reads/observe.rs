@@ -133,7 +133,7 @@ pub(in super::super) fn observe_list<E: Into<ReadFailure>>(
 
 /// Pure: the source's rows of the registered sessions. A session registered by its bare id is also found by a row that
 /// names it `harness::id`; a row with the registered id itself wins, and two of those are no answer.
-fn rows_by_registered_id(registered: &BTreeSet<&str>, rows: &[Value]) -> ReadResult<BTreeMap<String, Value>> {
+pub(super) fn rows_by_registered_id(registered: &BTreeSet<&str>, rows: &[Value]) -> ReadResult<BTreeMap<String, Value>> {
     let (mut exact, mut by_bare_id) = (BTreeMap::new(), BTreeMap::new());
     for row in rows {
         let Some(id) = row.get("id").and_then(Value::as_str) else {
@@ -202,7 +202,7 @@ pub(in super::super) fn ingest(
     expected: Option<&herder::search::messages::ObservationRevision>,
 ) -> ReadResult<bool> {
     let snapshot = search_snapshot(raw)?;
-    herder::search::deadline::checkpoint()?;
+    herder::application::session_search_budget::checkpoint()?;
     let Caller::Principal(principal) = identity.caller() else {
         return Err("unauthorized");
     };

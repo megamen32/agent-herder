@@ -5,6 +5,12 @@ impl ScopedTaskServer {
         self.inner.set_node_list_slots(slots);
     }
 }
+/// Calls of one node that reads may hold together.
+pub const NODE_READ_SLOTS: usize = 8;
+/// All calls of one node: the two above the reads are for writes, so that slow
+/// reads never make a delivery or a stop fail with `node_busy`.
+pub const NODE_SLOTS: usize = NODE_READ_SLOTS + 2;
+
 pub fn configured_node_list_slots(profile: Option<&serde_json::Value>) -> usize {
     let configured = profile.map(ToString::to_string);
     let default = crate::mcp::limits::resolve_limit(

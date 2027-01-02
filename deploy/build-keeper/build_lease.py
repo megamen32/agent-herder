@@ -6,12 +6,19 @@ The agent only says `cargo test`. A light command passes at once. A heavy one st
 as soon as what it needs is free, beside others: how much memory and how many cores
 it needs is learned from its earlier runs in this project. No room: it waits, small
 ones may overtake it for a while; no room in time: CI builds it, where the project has
-CI. No build has a limit of its own: only when the server itself runs out of memory
+CI. A busy or unknown output disk limits admission to one build at a time.
+An operator can hold all builds with a reason in the file `quiet` beside the book. No build has a limit of its own: only when the
+server itself runs out of memory
 the youngest build is paused, and if that does not help ended and put back into the
 queue. Herder's list of shared resources (`resource_status`) shows what runs. Whatever
 fails in here is said and the command runs.
 """
 import contextlib, ctypes, fcntl, json, os, re, signal, subprocess, sys, time
+
+from pathlib import Path
+
+import build_lease_cargo as cargo_scratch
+import build_lease_disk as io_disk
 
 SCRIPT = re.compile(r"^(build|test|check|typecheck|e2e|bench|coverage)([:.-]|$)")
 NODE = {"gb": 3, "cores": 4, "words": {"test", "t", "tst", "build"}, "script": True}
@@ -31,6 +38,7 @@ HELD = "BUILD_LEASE_HELD"
 WITH_CI, WITHOUT_CI = 600, 3600  # seconds until "no room in time"
 OVERTAKEN = 300  # so long others may start before one that waits
 RESERVE = 0.12  # share of memory and cores that stays with K3s, databases and the system
+DISK_UTIL, DISK_LATENCY = 80, 20  # % busy and ms per I/O: wait beside existing builds
 SHORT, CALM, STALL = 0.04, 0.08, 20  # free share of memory from which the server is short, until it is calm again; or % of time all wait for memory
 PATIENT = 30  # seconds a paused build waits for the server to recover before it is ended
 RUNS = 10  # so many earlier runs are remembered
@@ -78,9 +86,10 @@ def build_of_run(name, tool, args):
 
 
 def project(folder, dot_git):
-    """Its name, the same for every worktree. `dot_git`: the text of a worktree's .git file, or None."""
+    """Its name, the same for every worktree and temporary copy. `dot_git`: the text of a worktree's .git file, or None."""
     found = re.match(r"gitdir: (.+)/\.git/worktrees/", dot_git or "")
-    return os.path.basename(found[1] if found else folder)
+    name = os.path.basename(found[1] if found else folder)
+    return re.sub(r"\.(?=\w*[A-Z0-9])\w{6,}$", "", name)  # the random end of a mktemp folder
 
 
 def key(name, tool, args, project):
@@ -114,12 +123,28 @@ def fits(need, room):
     return need["gb"] <= room["gb"] and need["cores"] <= room["cores"]
 
 
-def step(me, waiting, room, now, patience):
+def hold(readings, quiet, running=0):
+    """The operator can stop admissions; I/O alone must never keep the running set empty."""
+    if quiet or not running:
+        return quiet
+    if not readings or None in readings:
+        return "build output disk load is unknown; allowing one build at a time"
+    if any(util >= DISK_UTIL and (latency is None or latency >= DISK_LATENCY)
+           for util, latency in readings):
+        return "a build output disk is overloaded"
+    return None
+
+
+def step(me, waiting, room, now, patience, held=None, running=0, legacy_disk=False):
     """"run", "wait" or "late" for `me` in `waiting` (oldest first)."""
     waited = now - me["since"]
-    before = [one for one in waiting if (one["since"], one["pid"]) < (me["since"], me["pid"])]
-    held_back = any(now - one["since"] >= OVERTAKEN or fits(one, room) for one in before)
-    if fits(me, room) and not held_back:
+    # An unrelated disk must not block a healthy build through queue ordering.
+    before = [one for one in waiting if (one["since"], one["pid"]) < (me["since"], me["pid"])
+              and (not running or not one.get("disk_wait"))
+              # Wrappers already waiting at install time still use the old global hold.
+              and not (legacy_disk and "disk_wait" not in one)]
+    held_back = any(fits(one, room) or (running and now - one["since"] >= OVERTAKEN) for one in before)
+    if fits(me, room) and not held_back and not held:
         return "run"
     return "late" if waited >= patience else "wait"
 
@@ -129,7 +154,9 @@ def place(taken):
     return next(n for n in range(1, len(taken) + 2) if n not in taken)
 
 
-def reason(me, room, running):
+def reason(me, room, running, held=None):
+    if held:
+        return held
     beside = ", ".join(one["what"] for one in running) or "nothing of ours"
     return f"needs about {me['gb']:g} GB and {me['cores']:g} cores, free for builds {max(0, room['gb']):.0f} GB and {max(0, room['cores']):.0f} cores; running: {beside}"
 
@@ -241,20 +268,36 @@ def announce(action, me, host):
         subprocess.run([herder, "--named-lease"], input=json.dumps(body), text=True, capture_output=True, timeout=5)
 
 
-def wait(book, me, patience):
+def wait(book, me, patience, ci, devices):
     """True when the build may start; it is then in the book as running."""
     said = None
+    before = io_disk.sample(devices or ())
+    if before:
+        time.sleep(0.25)  # First counter interval, outside the queue lock.
     while True:
+        after = io_disk.sample(devices or ())
+        readings = [(0, 0)] if devices is None else [
+            io_disk.load(before.get(dev), after.get(dev)) for dev in devices
+        ]
+        before = after
         with book.open() as b:
             free, total, _ = server()
             space = room(free, total, os.cpu_count(), b["running"])
             now = time.time()
-            move = step(me, b["waiting"], space, now, patience)
+            still = quiet(os.path.join(os.path.dirname(book.path), "quiet"))
+            running = len(b["running"])
+            held = hold(readings, still, running)
+            me["disk_wait"] = bool(held and not still)
+            # With CI there is no point in waiting for an operator.
+            move = step(me, b["waiting"], space, now, 0 if still and ci else patience,
+                        held, running, legacy_disk=b.get("disk", False))
             b["waiting"] = [one for one in b["waiting"] if one["pid"] != me["pid"]] + ([me] if move == "wait" else [])
             if move == "run":
                 me["place"] = place({one["place"] for one in b["running"]})
                 b["running"].append({**me, "started": now})
-            text = reason(me, space, b["running"])
+            text = reason(me, space, b["running"], held)
+        if move == "late":
+            say(f"no room: {text}")
         if move != "wait":
             return move == "run"
         if said is None or now - said >= 60:
@@ -287,6 +330,16 @@ def signal_all(folder, sig):
         for pid in f.read().split():
             with contextlib.suppress(OSError):
                 os.kill(int(pid), sig)
+
+
+def quiet(path):
+    """The reason in the file by which an operator holds all new builds, or None. Whoever holds renews the file:
+    one left behind counts for half an hour."""
+    try:
+        with open(path) as f:
+            return f.read().strip() if time.time() - os.stat(path).st_mtime < 1800 else None
+    except OSError:
+        return None
 
 
 def server():
@@ -355,17 +408,39 @@ def main(name, args):
     book = Book(os.path.expanduser(os.environ.get("BUILD_LEASE_BOOK") or "~/.local/state/build-lease/book.json"))
     env = {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "CARGO_BUILD_JOBS": "8", "GOMAXPROCS": "8", **os.environ, HELD: "1"}
     compiled, code = build_of_run(name, tool, args), None
-    me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what}
+    me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what, "host": host}
+    at = command(tool, args)
+    scratch = (cargo_scratch.configured_root(folder, env) if
+               cargo_scratch.eligible(name, args[at] if at is not None else None, own(args), env, sys.platform)
+               else None)
+    if scratch:
+        try:
+            cargo_scratch.private_dir(Path(scratch), os.getuid())
+        except (OSError, ValueError) as exc:
+            say(f"using regular Cargo paths; disposable output is unavailable: {exc}")
+            scratch = None
+    build = [program, *(compiled or args)]
+    if scratch:
+        build = [sys.executable, cargo_scratch.__file__, scratch, *build]
     try:
+        devices = None if setting("IO", 1) == 0 else {
+            io_disk.device(path) for path in io_disk.outputs(name, program, compiled or args, os.getcwd(), env)
+        }
         while code is None:
             with book.open() as b:
                 me.update(need(b["learned"], what, tool, os.cpu_count()))
-            if not wait(book, me, setting("WAIT", WITH_CI if ci else WITHOUT_CI)):
+            if not wait(book, me, setting("WAIT", WITH_CI if ci else WITHOUT_CI), ci, devices):
                 say("no room on this machine in time. " + (
-                    "Commit, push your branch and open the PR: CI builds and tests it. Write \"not run locally\" and go on with your work."
+                    "Commit, push your branch, leave its PR a draft, say that nothing was compiled, and go on with your work."
                     if ci else "This project has no CI: do other work and run the same command again later."))
                 return 75
-            code, took = run([program, *(compiled or args)], env, book, me, host)
+            build_env = env
+            if scratch:
+                try:
+                    build_env = cargo_scratch.cache_env(Path(scratch), env)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    say(f"shared sccache unavailable; still using disposable output: {exc}")
+            code, took = run(build, build_env, book, me, host)
             with book.open() as b:
                 b["running"] = [one for one in b["running"] if one["pid"] != me["pid"]]
                 b["learned"] = learn(b["learned"], what, took) if took else b["learned"]

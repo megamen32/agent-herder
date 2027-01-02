@@ -48,8 +48,12 @@ impl Writer {
     /// adapter is inside a native handoff.
     #[track_caller]
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let end = crate::search::deadline::current().map_or(end, |search| end.min(search));
+        let started = std::time::Instant::now();
+        let end = started + std::time::Duration::from_secs(5);
+        let end = match crate::application::session_search_budget::current() {
+            Some(budget) => end.min(started + budget.remaining().unwrap_or_default()),
+            None => end,
+        };
         authority::store(path).reader(path, authority::Wait::Until(end))
     }
 

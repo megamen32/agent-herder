@@ -19,7 +19,25 @@ Run an OpenChamber Workflow that picks up existing work and confirmed operations
 
 ## Checking Rust
 
-On server-100 say the ordinary command: `cargo`, `go`, `npm`, `pnpm`, `yarn`, `npx` and `pytest` in PATH are [build_lease.py](../../deploy/build-keeper/build_lease.py). A heavy command starts as soon as the memory and cores it needs are free (learned from earlier runs), beside others. "no room yet": leave it running, it starts by itself. Exit code 75, "no room in time": push, GitHub Checks builds it, write "not run locally". Compile nothing on server-88 and 44.
+Never compile or test Rust on server-100, 88 or 44. Use GitHub Checks for Rust on those hosts. For permitted non-Rust work on server-100, use the ordinary command: `cargo`, `go`, `npm`, `pnpm`, `yarn`, `npx` and `pytest` in PATH are [build_lease.py](../../deploy/build-keeper/build_lease.py). A heavy command starts as soon as the memory and cores it needs are free (learned from earlier runs), beside others. "no room yet": leave it running, it starts by itself. Exit code 75, "no room in time": push, leave the PR a draft and say that nothing was compiled: a draft takes one machine at GitHub, which compiles it and runs the unit tests. Mark it ready when that is green. Compile nothing on server-88 and 44.
+
+### Text-mode runs on server-100
+
+An `@run` block is a shell script, not an exemption from the host or task rules.
+Check its commands before running: no Rust build, test, or helper that invokes
+Cargo (including a Rust-backed docs or architecture check). Use the checks for
+the exact GitHub PR head instead. If the permitted evidence does not cover a
+specific test, say that the test was not run locally and is not individually
+confirmed by CI; do not turn missing evidence into a request to build locally.
+
+The build lease controls capacity, not permission. The text-run wrapper does
+not inspect arbitrary Bash for nested builds. To investigate a suspected
+violation, match the assistant answer ID to
+`~/.cache/herder-run/<id>.{out,err,exit}` on the target host, and inspect the
+actual submitted block. Distinguish local Cargo output and local artifact paths
+from downloaded GitHub logs (for example, `/home/runner/work/…`); a bare
+`Compiling` or `Running unittests` line by itself does not prove a local build.
+These receipts are not a complete audit: a block can redirect its output.
 
 - Without the TypeScript module three engine tests don't compile their scripts; without a private `TMPDIR` the tests with a private folder fail on the folder's mode.
 - Three tests are flaky under load in a full run and green alone: `adapters::codex::create::tests::timeout_is_unknown_and_thread_start_is_not_repeated`, `application::lease_queue::tests::concurrent_writers_observe_a_single_holder`, `application::process_resources::tests::declarations_are_advisory_and_removal_checks_exact_principal`. Compare the set of failing tests with the base instead of expecting everything green.
