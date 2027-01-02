@@ -118,6 +118,12 @@ fn reply(path: &str) -> Option<Value> {
             {"id":note(ROOM, "Two"),"created_at":"2","body":"reply","has_thread":true},
             {"id":note(ROOM, "One"),"created_at":"1","body":"ask","author_account_id":"user_1"}]}),
         _ if of(FAR, "/timeline?limit=100") => json!({"data":[
+            {"id":note(FAR, "Five"),"created_at":"5","body":"newer"}],"next_cursor":"4"}),
+        _ if of(FAR, "/timeline?limit=100&cursor=4") => json!({"data":[
+            {"id":note(FAR, "Four"),"created_at":"4","body":"recent"}],"next_cursor":"3"}),
+        _ if of(FAR, "/timeline?limit=100&cursor=3") => json!({"data":[
+            {"id":note(FAR, "Three"),"created_at":"3","body":"older"}],"next_cursor":"2"}),
+        _ if of(FAR, "/timeline?limit=100&cursor=2") => json!({"data":[
             {"id":note(FAR, "Two"),"created_at":"2","body":"far reply","has_thread":true}]}),
         _ if path == "/v1/code/sessions/cse_01R/events?limit=100&sort_order=desc" => json!({"data":[
             {"payload":{"type":"result","is_error":true,"api_error":"usage_limit_reached","api_error_status":429}},
@@ -211,7 +217,7 @@ async fn everything_an_account_holds_is_listed_and_read() {
         rows.as_array().unwrap().iter().map(|row| row["text"].as_str().unwrap().to_owned()).collect()
     };
     assert_eq!(texts(ask("getSessionMessages", json!({"id":ROOM,"limit":10})).await.unwrap()), ["ask", "reply"]);
-    assert_eq!(texts(ask("getSessionMessages", json!({"id":FAR,"limit":10})).await.unwrap()), ["far reply"]);
+    assert_eq!(texts(ask("getSessionMessages", json!({"id":FAR,"limit":10})).await.unwrap()), ["far reply", "older", "recent", "newer"]);
     // The tail of a session is read without walking through all of it.
     let tail = ask("getSessionMessages", json!({"id":"session_01Long","limit":2})).await.unwrap();
     let times: Vec<_> = tail.as_array().unwrap().iter().map(|row| row["timestamp"].clone()).collect();

@@ -20,8 +20,6 @@ use tokio::time::Instant;
 /// Relative to the sessions endpoint, like every path of `Web`.
 const CHANNELS: &str = "../code/channels";
 const PAGES: usize = 20;
-/// A room lists no threads, so they are read off its recent messages.
-const ROOM_PAGES: usize = 3;
 /// How old the catalog may get before a listing starts to renew it.
 const FRESH: Duration = Duration::from_secs(90);
 /// Only the very first listing waits for the catalog, and not for long.
@@ -241,7 +239,9 @@ impl Web {
     /// One channel with its threads, and the channels it talks about.
     async fn explore(&self, channel: Value) -> (Vec<Value>, String) {
         let id = channel["id"].as_str().unwrap_or_default().to_owned();
-        let pages = if duet(&channel) { ROOM_PAGES } else { 1 };
+        // Duet has no separate thread list: only its timeline supplies thread roots.
+        // Use the same bounded cursor walk as the rest of the channel catalog.
+        let pages = if duet(&channel) { PAGES } else { 1 };
         let talk = self.talk(&format!("{CHANNELS}/{id}/timeline"), usize::MAX, pages).await.unwrap_or_default();
         let threads = if duet(&channel) {
             talk.iter().filter(|row| row["has_thread"] == true).cloned().collect()
