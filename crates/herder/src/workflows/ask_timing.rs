@@ -154,6 +154,84 @@ pub(crate) fn receipt_readback(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ObservationBackoff {
+    pub(crate) pause_ms: u64,
+    pub(crate) retry_at: u64,
+}
+
+/// Claim a due read by reserving the next slot before doing any I/O.
+pub(crate) fn claim_observation_read(
+    now_ms: u64,
+    retry_at: Option<u64>,
+    previous_pause_ms: Option<u64>,
+    cutoff: Option<u64>,
+) -> Option<ObservationBackoff> {
+    if retry_at.is_some_and(|at| at > now_ms) {
+        return None;
+    }
+    let pause_ms = previous_pause_ms
+        .unwrap_or_default()
+        .saturating_mul(2)
+        .clamp(REMOTE_POLL_MS, 60_000);
+    Some(ObservationBackoff {
+        pause_ms,
+        retry_at: observation_retry_at(now_ms, Some(pause_ms), cutoff),
+    })
+}
+
+/// After a failed read, anchor the same pause to read completion so slow
+/// reads do not consume their own backoff. The cutoff still bounds the wait.
+pub(crate) fn observation_retry_at(now_ms: u64, pause_ms: Option<u64>, cutoff: Option<u64>) -> u64 {
+    let next = now_ms.saturating_add(pause_ms.unwrap_or(REMOTE_POLL_MS));
+    cutoff.map_or(next, |end| next.min(end))
+}
+
+#[test]
+fn unreadable_transcript_uses_bounded_exponential_backoff() {
+    let mut previous = None;
+    let mut now_ms = 1_000;
+    for expected in [5_000, 10_000, 20_000, 40_000, 60_000, 60_000] {
+        let backoff = claim_observation_read(now_ms, Some(now_ms), previous, None).unwrap();
+        assert_eq!(backoff.pause_ms, expected);
+        assert_eq!(backoff.retry_at, now_ms + expected);
+        previous = Some(backoff.pause_ms);
+        now_ms = backoff.retry_at;
+    }
+}
+
+#[test]
+fn observation_read_claim_checks_retry_time_and_cutoff() {
+    let backoff = |pause_ms, retry_at| Some(ObservationBackoff { pause_ms, retry_at });
+    for (now_ms, retry_at, previous, cutoff, expected) in [
+        (1_000, None, None, None, backoff(5_000, 6_000)),
+        (1_000, None, None, Some(4_000), backoff(5_000, 4_000)),
+        (5_999, Some(6_000), Some(5_000), None, None),
+        (6_000, Some(6_000), Some(5_000), None, backoff(10_000, 16_000)),
+    ] {
+        assert_eq!(
+            claim_observation_read(now_ms, retry_at, previous, cutoff),
+            expected
+        );
+    }
+}
+
+#[test]
+fn failed_observation_read_restarts_the_pause_at_completion() {
+    let claim = claim_observation_read(1_000, None, None, None).unwrap();
+    assert_eq!(claim.retry_at, 6_000);
+    for (read_at, pause_ms, cutoff, expected) in [
+        (9_000, Some(claim.pause_ms), None, 14_000),
+        (9_000, Some(claim.pause_ms), Some(12_000), 12_000),
+        (9_000, Some(claim.pause_ms), Some(9_000), 9_000),
+        (9_000, Some(claim.pause_ms), Some(8_000), 8_000),
+        (9_000, None, None, 14_000),
+        (u64::MAX - 1, None, None, u64::MAX),
+    ] {
+        assert_eq!(observation_retry_at(read_at, pause_ms, cutoff), expected);
+    }
+}
+
 #[test]
 fn original_receipt_readback_respects_backoff_and_deadlines() {
     use ReceiptReadback::{Defer, Poll};

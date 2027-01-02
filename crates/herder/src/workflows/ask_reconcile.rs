@@ -274,10 +274,6 @@ async fn read_page(port: &Arc<dyn ApplicationPort>, identity: &ConnectionIdentit
         .and_then(|result| result.structured_content).unwrap_or(Value::Null)
 }
 
-fn next_observation_pause(previous: u64) -> u64 {
-    previous.saturating_mul(2).clamp(REMOTE_POLL_MS, 60_000)
-}
-
 fn wall_deadline(call: &PendingCall, started_at: u64) -> Option<u64> {
     call.args["max_ms"].as_u64().map(|max| started_at.saturating_add(max))
 }
@@ -392,12 +388,16 @@ impl WorkflowApplication {
         let saved = self.jobs.update(id, |job| {
             if !current(job) { return; }
             let dispatch = &mut job.result.as_mut().expect("active ask has result")["dispatch"][&call.key];
-            if dispatch["ask_observation_retry_at"].as_u64().is_some_and(|at| at > now) { return; }
-            let pause = dispatch["ask_observation_pause_ms"].as_u64().unwrap_or(0);
-            let pause = next_observation_pause(pause);
-            dispatch["ask_observation_pause_ms"] = json!(pause);
-            dispatch["ask_observation_retry_at"] = json!(readback_deadline
-                .map_or(now.saturating_add(pause), |end| end.min(now.saturating_add(pause))));
+            let Some(backoff) = claim_observation_read(
+                now,
+                dispatch["ask_observation_retry_at"].as_u64(),
+                dispatch["ask_observation_pause_ms"].as_u64(),
+                readback_deadline,
+            ) else {
+                return;
+            };
+            dispatch["ask_observation_pause_ms"] = json!(backoff.pause_ms);
+            dispatch["ask_observation_retry_at"] = json!(backoff.retry_at);
             claimed = true;
         });
         if saved.is_err() || !claimed { return; }
@@ -410,11 +410,11 @@ impl WorkflowApplication {
             if !current(job) { return; }
             let dispatch = &mut job.result.as_mut().expect("active ask has result")["dispatch"][&call.key];
             let Some(observation) = &observation else {
-                // Place the pause after the read, so a failed slow read does
-                // not consume its own backoff and immediately hit disk again.
-                let pause = dispatch["ask_observation_pause_ms"].as_u64().unwrap_or(REMOTE_POLL_MS);
-                let next = read_at.saturating_add(pause);
-                dispatch["ask_observation_retry_at"] = json!(readback_deadline.map_or(next, |end| end.min(next)));
+                dispatch["ask_observation_retry_at"] = json!(observation_retry_at(
+                    read_at,
+                    dispatch["ask_observation_pause_ms"].as_u64(),
+                    readback_deadline,
+                ));
                 return;
             };
             dispatch["observed_delivery"] = observation.clone();
@@ -532,15 +532,6 @@ mod tests {
         assert!(!baseline_matches(&unknown, SESSION, "new-key", 3, &digest(PROMPT.as_bytes())));
         assert!(!baseline_matches(&unknown, SESSION, KEY, 4, &digest(PROMPT.as_bytes())));
         assert!(!baseline_matches(&unknown, SESSION, KEY, 3, "different-prompt"));
-    }
-
-    #[test]
-    fn unreadable_transcript_uses_bounded_exponential_backoff() {
-        let mut pause = 0;
-        for expected in [5000, 10000, 20000, 40000, 60000, 60000] {
-            pause = next_observation_pause(pause);
-            assert_eq!(pause, expected);
-        }
     }
 
     #[test]
