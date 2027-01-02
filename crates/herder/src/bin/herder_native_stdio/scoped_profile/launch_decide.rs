@@ -4,7 +4,7 @@ use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LaunchMode {
-    Reader,
+    Direct,
     ThreadNative,
     BrowserNative,
     HttpNative,
@@ -26,7 +26,7 @@ pub(super) fn local_adapter(
     if placeholder || !executable_present {
         AdapterStartup::NotInstalled
     } else if executable_trusted
-        && (matches!(mode, LaunchMode::ThreadNative | LaunchMode::Reader)
+        && (matches!(mode, LaunchMode::ThreadNative | LaunchMode::Direct)
             || mode == LaunchMode::NativeRunner && no_runner_paths)
     {
         AdapterStartup::Ready
@@ -44,7 +44,7 @@ fn a_bare_local_profile_never_launches_an_absent_or_untrusted_adapter() {
         (ThreadNative, false, false, false, true, NotInstalled),
         (ThreadNative, false, true, false, true, NeedsConfiguration),
         (ThreadNative, false, true, true, true, Ready),
-        (Reader, false, true, true, true, Ready),
+        (Direct, false, true, true, true, Ready),
         (NativeRunner, false, true, true, true, Ready),
         (NativeRunner, false, true, true, false, NeedsConfiguration),
         (BrowserNative, false, true, true, true, NeedsConfiguration),
@@ -78,7 +78,7 @@ pub(super) fn owner_identity_valid(
 }
 
 pub(super) fn launch_mode(
-    reader: super::Reader,
+    direct: bool,
     thread_binding: bool,
     browser: bool,
     http_binding: bool,
@@ -90,9 +90,14 @@ pub(super) fn launch_mode(
     has_base_url: bool,
     env_empty: bool,
 ) -> LaunchMode {
-    use super::Reader;
-    if reader != Reader::None {
-        LaunchMode::Reader
+    if direct {
+        if has_script || has_base_url || thread_binding || browser || http_binding
+            || lease_writer || native_runner || native_queue || web_inventory
+        {
+            LaunchMode::Reject
+        } else {
+            LaunchMode::Direct
+        }
     } else if thread_binding && !has_script && !has_base_url && env_empty {
         LaunchMode::ThreadNative
     } else if browser && !has_script {
@@ -103,27 +108,15 @@ pub(super) fn launch_mode(
         LaunchMode::LeaseNative
     } else if native_runner && !has_script && !has_base_url {
         LaunchMode::NativeRunner
-    } else if http_binding || thread_binding || native_queue || web_inventory || browser {
+    } else if http_binding || thread_binding || native_queue || web_inventory || browser || has_script {
         LaunchMode::Scripted
     } else {
         LaunchMode::Reject
     }
 }
 
-pub(super) fn reader_profile_valid(
-    reader: super::Reader,
-    has_base_url: bool,
-    has_script: bool,
-    env: &std::collections::BTreeMap<String, String>,
-) -> bool {
-    use super::Reader;
-    !has_base_url
-        && (reader == Reader::External || !has_script)
-        && env.iter().all(|(key, value)| match (reader, key.as_str()) {
-            (Reader::Yaml, "FAST_AGENT_HOME") => std::path::Path::new(value).is_absolute(),
-            (Reader::External, "AHAP_HARNESS") => !value.is_empty(),
-            _ => false,
-        })
+pub(super) fn direct_args_valid(args: &[String]) -> bool {
+    args.len() <= 64 && args.iter().all(|arg| arg.len() <= 4096 && !arg.contains('\0'))
 }
 
 pub(super) fn script_path_valid(has_script: bool, is_absolute: bool) -> bool {
@@ -239,12 +232,6 @@ pub(super) fn should_read_codex_thread_id(stdio: bool, caller_session_present: b
     stdio && !caller_session_present
 }
 
-pub(super) fn reader_requires_trusted_executable(reader: super::Reader) -> bool {
-    matches!(
-        reader,
-        super::Reader::External | super::Reader::Acp | super::Reader::Mcp
-    )
-}
 
 pub(super) fn codex_native_binding_configured(
     thread_binding: bool,

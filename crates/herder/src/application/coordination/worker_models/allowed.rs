@@ -153,6 +153,40 @@ pub fn allowed_create_model<'a>(
     })
 }
 
+/// Only a fresh root can bind a catalog model; a child inherits its account.
+pub(crate) enum CreateCatalog<'a> {
+    NotApplicable,
+    Unread,
+    Models(&'a [String]),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CreateAdmission<'a> {
+    Proceed(Option<&'a str>),
+    ReadCatalog,
+    Refuse(StartRefusal),
+}
+
+/// Decide admission from the current rules and the catalog (if already read).
+pub(crate) fn create_admission<'a>(
+    models: &WorkerModels,
+    paths: &[PathBuf],
+    instance: &str,
+    model: Option<&str>,
+    catalog: CreateCatalog<'a>,
+) -> CreateAdmission<'a> {
+    use CreateAdmission::{Proceed, ReadCatalog, Refuse};
+    match (start_refusal(models, paths, instance, model), catalog) {
+        (None, _) => Proceed(None),
+        (Some(StartRefusal::Unknown { .. }), CreateCatalog::Unread) => ReadCatalog,
+        (Some(refusal @ StartRefusal::Unknown { .. }), CreateCatalog::Models(models_in_catalog)) => {
+            allowed_create_model(models, paths, instance, models_in_catalog)
+                .map_or(Refuse(refusal), |model| Proceed(Some(model)))
+        }
+        (Some(refusal), _) => Refuse(refusal),
+    }
+}
+
 /// Whether we need to ask the adapter for a session's folder at all.
 pub fn has_rules(models: &WorkerModels) -> bool {
     models.projects.values().any(|project| !project.only_accounts.is_empty() || !project.except_accounts.is_empty())
@@ -308,6 +342,32 @@ mod tests {
         let catalog = ["unmapped/gpt".into(), "pool/maha/gpt".into(), "pool/gpt".into()];
         assert_eq!(allowed_create_model(&set, &paths, "oc", &catalog), Some("pool/gpt"));
         assert_eq!(allowed_create_model(&set, &paths, "unmapped", &catalog), None);
+    }
+
+    #[test]
+    fn create_admission_distinguishes_an_unread_catalog_from_no_allowed_model() {
+        use CreateAdmission::{Proceed, ReadCatalog, Refuse};
+        use CreateCatalog::{Models, NotApplicable, Unread};
+        let set = models();
+        let paths = ["/w/video_watching".into()];
+        let catalog = ["pool/maha/gpt".into(), "pool/gpt".into()];
+        let unknown = Refuse(StartRefusal::Unknown { project: "video_watching".into() });
+
+        assert_eq!(create_admission(&set, &paths, "oc", None, Unread), ReadCatalog);
+        assert_eq!(
+            create_admission(&set, &paths, "oc", None, Models(&catalog)),
+            Proceed(Some("pool/gpt")),
+        );
+        assert_eq!(create_admission(&set, &paths, "oc", None, Models(&catalog[..1])), unknown);
+        assert_eq!(create_admission(&set, &paths, "oc", None, NotApplicable), unknown);
+        assert!(matches!(
+            create_admission(&set, &paths, "oc", Some("pool/maha/gpt"), Models(&catalog)),
+            Refuse(StartRefusal::Known(_)),
+        ));
+        assert_eq!(
+            create_admission(&set, &["/w/free".into()], "oc", None, Unread),
+            Proceed(None),
+        );
     }
 
     #[test]
