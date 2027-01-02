@@ -4,6 +4,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 import unittest.mock
 
@@ -27,6 +28,45 @@ class PlatformService(unittest.TestCase):
             r'Action: wscript.exe //B //Nologo "C:\Users\owner\AppData\Local\AgentHerder\hidden.vbs" "C:\Users\owner\AppData\Local\AgentHerder\hold-wsl.cmd"',
             result.stdout)
         self.assertNotIn('powershell.exe', result.stdout)
+
+    def test_wsl_update_restarts_the_running_user_service_without_a_visible_task(self):
+        # Mock only; the current link already points at the new release, but
+        # an active systemd unit is still running the previous release.
+        running = "previous"
+        calls = []
+
+        def run(argv, *, check):
+            nonlocal running
+            self.assertTrue(check)
+            calls.append(argv)
+            if argv == ["systemctl", "--user", "restart", MODULE.SERVICE]:
+                running = "current"
+            # enable --now does not restart an already running unit.
+            return subprocess.CompletedProcess(argv, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "install"
+            user = root / "user"
+            windows = root / "windows"
+            with unittest.mock.patch.dict(MODULE.os.environ, {"WSL_DISTRO_NAME": "Ubuntu"}), \
+                 unittest.mock.patch.object(MODULE.Path, "home", return_value=user), \
+                 unittest.mock.patch.object(MODULE, "windows_local_appdata", return_value=r"C:\Users\owner\AgentHerder"), \
+                 unittest.mock.patch.object(MODULE, "wsl_path", return_value=windows), \
+                 unittest.mock.patch.object(MODULE.subprocess, "run", side_effect=run):
+                MODULE.install_wsl(home)
+            self.assertEqual(running, "current")
+            self.assertEqual(calls[:3], [
+                ["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", MODULE.SERVICE],
+                ["systemctl", "--user", "restart", MODULE.SERVICE],
+            ])
+            self.assertEqual(calls[3], [
+                "schtasks.exe", "/Create", "/TN", MODULE.TASK, "/SC", "ONLOGON",
+                "/TR", MODULE.windows_plan(r"C:\Users\owner\AgentHerder")["action"], "/F",
+            ])
+            self.assertTrue((windows / "hidden.vbs").is_file())
+            self.assertTrue((windows / "hold-wsl.cmd").is_file())
 
     def test_wsl_unit_persists_the_installation_environment(self):
         environment = {'PATH': '/usr/local/bin:/usr/bin:/bin',

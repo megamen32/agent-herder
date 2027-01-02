@@ -395,6 +395,11 @@ jobs:
       - name: TypeScript for the workflow compiler tests
         if: steps.affected.outputs.crates != ''
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+      - name: Profile-only AHAP adapter on owner pages
+        if: matrix.part != 'herder' && contains(format(' {0} ', steps.affected.outputs.crates), ' herder-http ')
+        run: |
+          umask 077
+          cargo test --locked --manifest-path crates/herder-http/Cargo.toml --test adapter_refresh profile_only_ahap_adapter_creates_sends_answers_and_stops_on_owner_pages
       - name: Local cabinet without a harness and with each single harness
         if: matrix.part != 'herder' && contains(format(' {0} ', steps.affected.outputs.crates), ' herder-http ')
         env:
@@ -413,6 +418,9 @@ jobs:
         run: |
           for c in ${{ steps.affected.outputs.crates }}; do
             m="crates/$c/Cargo.toml"
+            if [ "$c" = herder ] && [ "${{ matrix.part }}" != others ]; then
+              cargo test --locked --manifest-path "$m" --test opencode_read_cli_smoke compiled_cli_reads_v2_fixture_over_jsonl_stdio -- --exact
+            fi
             if [ "${{ matrix.part }}" = draft ]; then
               lib=; [ ! -f "crates/$c/src/lib.rs" ] || lib=--lib
               cargo test --locked --manifest-path "$m" $lib --bins --no-fail-fast
@@ -533,6 +541,9 @@ jobs:
   integration-macos:
     needs: [routing, architecture, rust-fast]
     if: inputs.integration && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
+    permissions:
+      contents: read
+      statuses: read
     uses: ./.github/workflows/macos.yml
 
   integration-v1-package:

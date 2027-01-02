@@ -67,7 +67,7 @@ mod tests {
             native: Some("old".into()),
             text: None,
         });
-        topic.advance_group_user("old".into(), "already handled");
+        topic.advance_group_user("old".into(), "already handled", false);
         assert!(topic.pending_group_anchors.is_empty());
         topic.last = Some("missing".into());
         topic.record_delivery(Pair {
@@ -107,7 +107,7 @@ mod tests {
         let mut reset = plan.reset.unwrap();
         assert_eq!(reset.reply_to, None);
         assert_eq!(reset.last.as_deref(), Some("missing"));
-        reset.advance_group_user("new".into(), "confirmed");
+        reset.advance_group_user("new".into(), "confirmed", false);
         assert_eq!(reset.reply_to, Some(11));
         assert_eq!(reset.last.as_deref(), Some("new"));
 
@@ -118,6 +118,40 @@ mod tests {
         let reset = plan.reset.unwrap();
         assert_eq!(reset.reply_to, None);
         assert_eq!(reset.last.as_deref(), Some("answer"));
+    }
+
+    #[test]
+    fn hidden_letter_only_preserves_the_existing_group_anchor() {
+        const LETTER: &str = "Mail in herder (пастух), topic fixture, synthetic notice";
+        for (name, letters, text, prior, pair, expected) in [
+            ("hidden letter", false, LETTER, Some(11), None, Some(11)),
+            ("no anchor", false, LETTER, None, None, None),
+            ("shown letter", true, LETTER, Some(11), None, None),
+            ("local user", false, "local question", Some(11), None, None),
+            ("confirmed pair", false, LETTER, Some(11), Some((22, true)), Some(22)),
+            ("recognised pair", false, LETTER, Some(11), Some((22, false)), Some(22)),
+            ("nonpositive pair", false, LETTER, Some(11), Some((0, true)), None),
+        ] {
+            let mut topic = Topic {
+                last: Some("previous".into()),
+                reply_to: prior,
+                ..Default::default()
+            };
+            topic.record_delivery(Pair {
+                telegram: 33, native: Some("future".into()), text: None,
+            });
+            if let Some((telegram, native)) = pair {
+                topic.record_delivery(Pair {
+                    telegram,
+                    native: native.then(|| "row".into()),
+                    text: (!native).then(|| text.into()),
+                });
+            }
+            topic.advance_group_user("row".into(), text, letters);
+            assert_eq!(topic.reply_to, expected, "{name}");
+            assert_eq!(topic.last.as_deref(), Some("row"), "{name}");
+            assert_eq!(topic.pending_group_anchors.iter().copied().collect::<Vec<_>>(), vec![33], "{name}");
+        }
     }
 
     #[test]

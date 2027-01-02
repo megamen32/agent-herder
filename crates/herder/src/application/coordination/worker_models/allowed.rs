@@ -37,7 +37,7 @@ fn begins(whole: &str, part: &str) -> bool {
 
 /// The account of an instance and model; the most exact place wins. An account
 /// named inside the model id needs no place of its own.
-pub(super) fn account(models: &WorkerModels, instance: &str, model: Option<&str>) -> Option<String> {
+pub(in crate::application::coordination) fn account(models: &WorkerModels, instance: &str, model: Option<&str>) -> Option<String> {
     let place = model.map_or(instance.to_owned(), |model| format!("{instance}/{model}"));
     let (_, found) = models.account_places.iter()
         .flat_map(|(account, places)| places.iter().map(move |known| (known, account)))
@@ -47,13 +47,35 @@ pub(super) fn account(models: &WorkerModels, instance: &str, model: Option<&str>
     Some(named.map_or(found.clone(), |alias| format!("{}/{alias}", service(found))))
 }
 
-pub(super) fn service(account: &str) -> &str {
+pub(in crate::application::coordination) fn service(account: &str) -> &str {
     account.split_once('/').map_or(account, |(service, _)| service)
+}
+
+/// What a model id that a harness recorded for a session says about its
+/// account: the same model on every instance a place of `accountPlaces`
+/// names (`instance/...`) gives that account; one place for each of two
+/// accounts gives none, and so does a start the places name. A provider no
+/// place names is a service of its own: the rule of another service, say a
+/// ban on an account, says nothing about it. `(account, service)`.
+pub(in crate::application::coordination) fn recorded(models: &WorkerModels, model: &str) -> (Option<String>, Option<String>) {
+    let places = models.account_places.values().flatten().collect::<Vec<_>>();
+    let instances = places.iter().filter_map(|place| place.split_once('/')).map(|(instance, _)| instance).collect::<Vec<_>>();
+    let mut accounts = instances.iter()
+        .filter_map(|instance| account(models, instance, Some(model)))
+        .collect::<Vec<_>>();
+    accounts.sort();
+    accounts.dedup();
+    if let [one] = accounts.as_slice() {
+        return (Some(one.clone()), None);
+    }
+    let provider = model.split('/').next().unwrap_or(model);
+    let named = places.iter().any(|place| place.split_once('/').map_or(place.as_str(), |(_, start)| start).split('/').next() == Some(provider));
+    (!named).then(|| (None, Some(provider.to_owned()))).unwrap_or((None, None))
 }
 
 /// The names of one service limit only that service: `gpt/pro100` says
 /// nothing about Claude.
-fn permits(project: &Project, account: &str) -> bool {
+pub(in crate::application::coordination) fn permits(project: &Project, account: &str) -> bool {
     let allowed = &project.only_accounts;
     if project.except_accounts.iter().any(|name| name == account) { return false; }
     allowed.iter().any(|name| name == account) || !allowed.iter().any(|name| service(name) == service(account))
@@ -63,7 +85,7 @@ fn called(topic: &str, project: &Project, name: &str) -> bool {
     topic == name || project.parts.iter().any(|part| part == name)
 }
 
-fn holds(topic: &str, project: &Project, path: &Path) -> bool {
+pub(in crate::application::coordination) fn holds(topic: &str, project: &Project, path: &Path) -> bool {
     project.folder.as_deref().is_some_and(|folder| path.starts_with(folder))
         || path.components().any(|part| match part {
             Component::Normal(name) => name.to_str().and_then(topic_for_workspace).is_some_and(|name| called(topic, project, &name)),
@@ -129,6 +151,40 @@ pub fn allowed_create_model<'a>(
         account(models, instance, Some(model)).is_some()
             && refusal(models, paths, instance, Some(model)).is_none()
     })
+}
+
+/// Only a fresh root can bind a catalog model; a child inherits its account.
+pub(crate) enum CreateCatalog<'a> {
+    NotApplicable,
+    Unread,
+    Models(&'a [String]),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CreateAdmission<'a> {
+    Proceed(Option<&'a str>),
+    ReadCatalog,
+    Refuse(StartRefusal),
+}
+
+/// Decide admission from the current rules and the catalog (if already read).
+pub(crate) fn create_admission<'a>(
+    models: &WorkerModels,
+    paths: &[PathBuf],
+    instance: &str,
+    model: Option<&str>,
+    catalog: CreateCatalog<'a>,
+) -> CreateAdmission<'a> {
+    use CreateAdmission::{Proceed, ReadCatalog, Refuse};
+    match (start_refusal(models, paths, instance, model), catalog) {
+        (None, _) => Proceed(None),
+        (Some(StartRefusal::Unknown { .. }), CreateCatalog::Unread) => ReadCatalog,
+        (Some(refusal @ StartRefusal::Unknown { .. }), CreateCatalog::Models(models_in_catalog)) => {
+            allowed_create_model(models, paths, instance, models_in_catalog)
+                .map_or(Refuse(refusal), |model| Proceed(Some(model)))
+        }
+        (Some(refusal), _) => Refuse(refusal),
+    }
 }
 
 /// Whether we need to ask the adapter for a session's folder at all.
@@ -239,6 +295,26 @@ mod tests {
         assert_eq!(crate::error::delivery_refusal_reason(&found.text(), "hello"), Some(found.text()));
     }
 
+    /// What the model id recorded for a session says: an account by its start on one instance, a
+    /// service of its own where the places name the provider nowhere, nothing where two disagree.
+    #[test]
+    fn a_recorded_model_names_one_account_or_a_service_of_its_own() {
+        let set = models();
+        for (model, account, service) in [
+            ("pool/main/gpt-6", Some("gpt/maha"), None),
+            ("pool/gpt-6", Some("gpt/pro100"), None),
+            ("pool/maha/gpt-6", Some("gpt/maha"), None),
+            ("zai/glm", None, Some("zai")),
+            ("claude-web", None, Some("claude-web")),
+        ] {
+            assert_eq!(recorded(&set, model), (account.map(str::to_owned), service.map(str::to_owned)), "{model}");
+        }
+        let mut two = set.clone();
+        two.account_places.get_mut("gpt/pro100").unwrap().push("x/pool/main".into());
+        assert_eq!(recorded(&two, "pool/main/gpt-6"), (None, None), "two accounts on one start, and the places name that start");
+        assert_eq!(recorded(&two, "zai/glm").1.as_deref(), Some("zai"));
+    }
+
     #[test]
     fn a_part_belongs_to_the_project_with_the_rule() {
         let set = models();
@@ -266,6 +342,32 @@ mod tests {
         let catalog = ["unmapped/gpt".into(), "pool/maha/gpt".into(), "pool/gpt".into()];
         assert_eq!(allowed_create_model(&set, &paths, "oc", &catalog), Some("pool/gpt"));
         assert_eq!(allowed_create_model(&set, &paths, "unmapped", &catalog), None);
+    }
+
+    #[test]
+    fn create_admission_distinguishes_an_unread_catalog_from_no_allowed_model() {
+        use CreateAdmission::{Proceed, ReadCatalog, Refuse};
+        use CreateCatalog::{Models, NotApplicable, Unread};
+        let set = models();
+        let paths = ["/w/video_watching".into()];
+        let catalog = ["pool/maha/gpt".into(), "pool/gpt".into()];
+        let unknown = Refuse(StartRefusal::Unknown { project: "video_watching".into() });
+
+        assert_eq!(create_admission(&set, &paths, "oc", None, Unread), ReadCatalog);
+        assert_eq!(
+            create_admission(&set, &paths, "oc", None, Models(&catalog)),
+            Proceed(Some("pool/gpt")),
+        );
+        assert_eq!(create_admission(&set, &paths, "oc", None, Models(&catalog[..1])), unknown);
+        assert_eq!(create_admission(&set, &paths, "oc", None, NotApplicable), unknown);
+        assert!(matches!(
+            create_admission(&set, &paths, "oc", Some("pool/maha/gpt"), Models(&catalog)),
+            Refuse(StartRefusal::Known(_)),
+        ));
+        assert_eq!(
+            create_admission(&set, &["/w/free".into()], "oc", None, Unread),
+            Proceed(None),
+        );
     }
 
     #[test]

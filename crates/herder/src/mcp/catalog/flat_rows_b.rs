@@ -159,14 +159,14 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_post",
         tool: "mailbox_post",
         action: None,
-        description: "Post to a shared topic (created on first letter). me is your id; use a random nonce for retries. to/replyTo optional; always tag: important, question or an answer to a question requests a wake; others can wait. Reply via replyTo or end the turn with `Answer <topic>#<number>: …`. «Напиши координатору / главной сессии проекта X» means to coordinator@X; to also accepts member/alias/role IDs. addresses gives role holders. Omit topic to route to the role's project, else agents. wakeStatus=requested is an attempt, not delivery; failed/unconfirmed wakes report to sender; asleep lists unreachable recipients/reasons. Few letters, full context.",
+        description: "Post to a shared topic (created on first letter). me is your id; use a random nonce for retries. Always tag: important, question or an answer to a question requests a wake; others can wait. Reply via replyTo or end the turn with `Answer <topic>#<number>: …`. «Напиши координатору / главной сессии проекта X» means to coordinator@X; to also takes member/alias/role IDs. addresses gives role holders; omit topic to route to the role project, else agents. wakeStatus=requested is not delivery; failed/unconfirmed wakes report to sender; asleep lists unreachable recipients/reasons. With project bans (pass cwd), held mail needs ownerSaid.",
         read_only: false,
     },
     Flat {
         name: "mailbox_list",
         tool: "mailbox_list",
         action: None,
-        description: "List topics: members, last letter, unread. Main session of project X: write to coordinator@X. mailbox_read help:true gives roster/ids.",
+        description: "List topics: members, last letter, unread, coordinator. «Напиши координатору / главной сессии проекта X»: to coordinator@X. mailbox_read help:true gives roster/ids.",
         read_only: true,
     },
     Flat {
@@ -187,7 +187,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_set",
         tool: "goal_set",
         action: None,
-        description: "Personal: new text adds a goal; goalId selects one to update or close. Updates only supplied fields; todos replaces the list. Shared: use id; file with state open and a one-line Russian title (80 chars max). Take with state active, finish with state done and proof in note. Use due for later, follow:true for a wake on close. See skill://via-herder/SKILL.md and docs/goal-tree.md.",
+        description: "Personal: new text adds a goal; goalId selects one to update or close. Updates only supplied fields; todos replaces the list. Shared: use id; file with state open and a one-line Russian title (80 chars max). Take with state active, finish with state done and proof in note. Use due for later, follow:true for a wake on close. An assignee your project bans is not filed until ownerSaid carries the owner's word. See skill://via-herder/SKILL.md and docs/goal-tree.md.",
         read_only: false,
     },
     Flat {

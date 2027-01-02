@@ -142,7 +142,7 @@ mod tests {
             instance_ref:Some("i".into()), name:None, include_all:None, limit:None, cursor:None
         });
         let extensions = R::Discover(catalog::Discover::Extensions {
-            instance_ref:"i".into(), kind:None, project:None
+            instance_ref:"i".into(), hook_inventory:None, kind:None, project:None
         });
         let nodes = R::Discover(catalog::Discover::Nodes {});
         let instances = R::Discover(catalog::Discover::Instances { node_ref:None });

@@ -127,7 +127,9 @@ fn serve(mut stream: TcpStream, paths: &Arc<Mutex<Vec<String>>>) {
             json!({"id":"msg_final","parentID":"msg_last"}).to_string(),
         "/api/session/ses_fixture_001/message" => json!({"data":[
             {"type":"user","id":"msg_user_001","time":{"created":1700000000000.0},"text":"fixture question"},
-            {"type":"assistant","id":"msg_assistant_001","time":{"created":1700000001000.0,"completed":1700000002000.0},"content":[{"type":"text","text":"fixture answer"}]}
+            {"type":"assistant","id":"msg_assistant_001","inputMessageIDs":["msg_user_001","msg_steer"],
+             "executionTurnID":"turn_fixture","time":{"created":1700000001000.0,"completed":1700000002000.0},
+             "content":[{"type":"text","text":"fixture answer"}]}
         ],"cursor":{"previous":null,"next":null}}).to_string(),
         _ => String::new(),
     };
@@ -267,10 +269,18 @@ fn compiled_cli_reads_v2_fixture_over_jsonl_stdio() {
         responses[3]["result"]["messages"].as_array().unwrap().len(),
         2
     );
+    let user = &responses[3]["result"]["messages"][0];
+    let assistant = &responses[3]["result"]["messages"][1];
+    assert_eq!(assistant["text"], "fixture answer");
     assert_eq!(
-        responses[3]["result"]["messages"][1]["text"],
-        "fixture answer"
+        assistant["input_message_ids"],
+        json!([user["id"], "msg_steer"]),
+        "the adapter must preserve the exact receipt and any co-inputs"
     );
+    assert_eq!(assistant["execution_turn_id"], "turn_fixture");
+    assert!(assistant["parent_id"].is_null());
+    assert!(user.get("input_message_ids").is_none());
+    assert!(user.get("execution_turn_id").is_none());
     assert!(
         responses
             .iter()

@@ -1,5 +1,5 @@
 //! One-time import only. The runtime never reads these snapshots.
-//! REMOVE_AFTER(2027-02-01): delete the importer, its CLI arm and runbook after the shared-file cutover.
+//! CI-MARK remove memory-importer size=S to=shared-files by=2027-02-01 -- delete the importer, its CLI arm and runbook after the shared-file cutover.
 
 use super::{
     channel::{line_id, session},

@@ -136,6 +136,18 @@ fn context_orders_and_isolates_inputs() {
 }
 
 #[test]
+fn context_tells_the_leader_that_original_task_constraints_win() {
+    for prohibition in ["Do NOT run cargo or Rust builds here.", "Only GitHub CI may compile this project."] {
+        let task = format!("{}\n{prohibition}\n{}", "before ".repeat(650), "after ".repeat(650));
+        let text = review_context_with_task(
+            Some("goal"), Some("result"), &[], None, &[], 18, None, None, Some(&task),
+        );
+        assert!(text.contains(TASK_CONSTRAINTS_RULE));
+        assert!(text.contains(prohibition));
+    }
+}
+
+#[test]
 fn incomplete_context_forbids_done() {
     for (goal, result) in [
         (None, Some("result")),
@@ -204,6 +216,24 @@ fn a_long_context_fits_one_question() {
     let review = review_context(Some(&goal.repeat(5)), Some(&log), &corrections, Some(&log), &owner, 8, None, None);
     assert!(units(&review) <= QUESTION_UNITS, "{}", units(&review));
     assert_eq!(data(&review)["owner_messages"].as_array().unwrap().len(), 3, "the ids of the owner's messages stay");
+}
+
+#[test]
+fn leader_message_with_23k_original_task_keeps_worker_result_under_transport_limit() {
+    let (start, end) = ("original-task-start ", " original-task-end");
+    let original_task = format!("{start}{}{end}", "x".repeat(23_000 - start.len() - end.len()));
+    let worker_result = "worker-result-marker: completed the requested check";
+    let message = review_context_with_task(
+        Some("Summarized goal"), Some(worker_result), &[], None, &[], 5, None, None, Some(&original_task),
+    );
+    let (_, payload) = message.rsplit_once('\n').unwrap();
+    let data: serde_json::Value = serde_json::from_str(payload).unwrap();
+
+    assert!(units(&message) <= QUESTION_UNITS, "{}", units(&message));
+    assert_eq!(data["goal"], "Summarized goal");
+    assert_eq!(data["executor_model_result"], worker_result);
+    let shown = data["original_task"].as_str().unwrap();
+    assert!(shown.starts_with(start) && shown.ends_with(end));
 }
 
 #[test]
