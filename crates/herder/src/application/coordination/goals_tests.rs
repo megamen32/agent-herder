@@ -381,3 +381,16 @@ fn recent_board_keeps_personal_goal_ids_and_thread_boundaries() {
     let all = invoke(None, 7, 0, "goal_list", json!({"all":true,"recentGoals":true}));
     assert_eq!(all["goals"].as_array().unwrap().len(), 4);
 }
+
+#[test]
+fn a_confirmed_auth_refusal_of_an_old_brief_is_not_an_unknown_worker() {
+    let c = fold(r#"{"type":"task","id":"a","from":"lead","assignee":"w1","state":"active","size":"S","text":"do","check":"new check","note":"previous progress"}"#);
+    let version = hand_out::brief_revision("do", Some("old check"));
+    let answer = hand_out::Answer { outcome:hand_out::Ended::Lost,
+        result:r#"Error: {"kind":"auth","message":"Provider sign-in refused"}"#.into(),again:0,gpt_refused:false,until:None };
+    let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
+    let next = answered(&c,line,Some(&answer),Some(&version),0);
+    assert_eq!(next.goal.state,Some(GoalState::Open));
+    assert_eq!(next.assignee.as_deref(),Some(""));
+    assert_eq!(next.goal.note.as_deref(),Some("previous progress"));
+}

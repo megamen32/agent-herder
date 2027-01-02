@@ -15,13 +15,37 @@ pub enum AskError {
 /// The words a harness puts before the failure that ended its turn.
 const TURN_FAILURE: &str = "turn reported an error:";
 
-/// Pure: whether the harness itself ended the turn with a refused sign-in (its failure names
-/// the cause `auth`). A refusal read anywhere else is not the end of a turn.
+/// Canonical error for a typed, definitely rejected authentication attempt.
+pub const SIGN_IN_REFUSAL: &str = r#"{"kind":"auth","message":"Provider sign-in refused"}"#;
+/// A skipped route is not a new refusal and cannot renew its pause.
+pub const SIGN_IN_PAUSED: &str = r#"{"kind":"auth_paused","message":"Provider sign-in is paused"}"#;
+
+pub fn declared_sign_in_refusal(failure: &Value) -> bool {
+    (failure["cause"] == "auth" || failure["kind"] == "auth" || failure["code"] == "auth")
+        && (failure["effect"].is_null() || failure["effect"] == "none")
+}
+
+fn error_payload(error: &str) -> Option<Value> {
+    let payload = error.trim().strip_prefix("Error: ").unwrap_or(error.trim());
+    serde_json::from_str::<Value>(payload.trim()).ok()
+}
+
+/// A terminal harness failure or the exact typed adapter error—not free text,
+/// a quoted HTTP status, or a delivery with uncertain effect.
 pub fn sign_in_refused(error: &str) -> bool {
-    error
-        .split_once(TURN_FAILURE)
-        .and_then(|(_, failure)| serde_json::from_str::<Value>(failure.trim()).ok())
-        .is_some_and(|failure| failure["cause"] == "auth")
+    if let Some((_, failure)) = error.split_once(TURN_FAILURE) {
+        return serde_json::from_str::<Value>(failure.trim()).is_ok_and(|failure| failure["cause"] == "auth");
+    }
+    error_payload(error).is_some_and(|failure| declared_sign_in_refusal(&failure))
+}
+
+pub fn sign_in_paused(error: &str) -> bool {
+    error_payload(error).is_some_and(|failure| failure["kind"] == "auth_paused"
+        && failure["message"] == "Provider sign-in is paused")
+}
+
+pub fn sign_in_unavailable(error: &str) -> bool {
+    sign_in_refused(error) || sign_in_paused(error)
 }
 
 pub fn has_status(error: &str, status: &str) -> bool {
@@ -49,7 +73,7 @@ pub fn cyber_policy(error: &str) -> bool {
 }
 
 pub fn classify(error: &str) -> AskError {
-    if sign_in_refused(error) {
+    if sign_in_unavailable(error) {
         return AskError::SignIn;
     }
     let error = error.to_ascii_lowercase();
@@ -242,6 +266,26 @@ mod tests {
     fn missing_session_markers_are_case_insensitive() {
         for (message, expected) in [("THREAD NOT FOUND", true), ("Thread Is Archived", true), ("thread archived", true), ("Session Not Found", true), ("network timeout", false)] {
             assert_eq!(session_is_gone(message), expected, "{message}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_auth_tests {
+    use super::*;
+    #[test]
+    fn only_typed_terminal_or_proven_unsent_auth_errors_are_sign_in_failures() {
+        for error in [
+            r#"Error: {"kind":"auth","message":"sign-in refused: 401"}"#,
+            r#"{"code":"auth","effect":"none","message":"401"}"#,
+            r#"turn reported an error: {"cause":"auth","httpStatus":403}"#,
+        ] {
+            assert_eq!(classify(error), AskError::SignIn, "{error}");
+        }
+        for error in ["The user quoted HTTP 401", "401", "401 invalid request",
+            r#"{"kind":"auth","effect":"unknown","message":"401"}"#,
+            r#"{"code":"auth","effect":"accepted","message":"401"}"#] {
+            assert_ne!(classify(error), AskError::SignIn, "{error}");
         }
     }
 }

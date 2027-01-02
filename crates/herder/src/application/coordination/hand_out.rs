@@ -15,6 +15,8 @@ mod pace;
 mod route;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
+#[cfg(unix)] pub(crate) use accounts::{has_sign_in_fault, sign_in_paused};
+#[cfg(test)] #[path = "hand_out/signin_tests.rs"] mod signin_tests;
 
 mod pr;
 pub(super) use pr::{ASK_PR, pr_ask};
@@ -34,20 +36,17 @@ pub struct Letter {
     pub nonce: String,
 }
 
-/// Pure: the one letter about a place that refused the sign-in, to the coordinator of the topic that met it first.
+/// Pure: one owner fault line per credential episode; rate limits recover by themselves.
 pub(super) fn refusal_letter(refusal: &Refused) -> Option<Letter> {
-    // Too many requests pass by themselves: nobody has to do anything.
     let topic = refusal.topic.clone().filter(|_| !refusal.rate)?;
     let place = refusal.place();
-    let item = refusal.item.as_deref().map_or_else(String::new, |id| format!(" (first at the item {id})"));
+    let item = refusal.item.as_deref().map_or_else(String::new, |id| format!(" (первая задача: {id})"));
     Some(Letter {
         topic,
         me: REFUSALS.into(),
-        to: vec![super::channel::address::COORDINATOR.into()],
-        text: format!(
-            "{place}: sign-in refused{item}. Its provider refused the sign-in, so the hand-out gives the items to the next model of the same size and passes {place} over for an hour. Renew the sign-in of {place} to have it back."
-        ),
-        nonce: format!("sign-in-refused-{place}-{}", refusal.since_ms),
+        to: vec!["owner".into()],
+        text: format!("{place}: вход отклонён{item}. Задачи остаются свободными или уходят на другую модель того же размера; повторим после паузы. Проверьте вход в эту учётную запись."),
+        nonce: format!("sign-in-refused-{}-{}", refusal.auth_scope.as_ref()?.nonce_part(), refusal.since_ms),
     })
 }
 
@@ -399,6 +398,12 @@ const LOST_PAUSE_MS: i64 = 30 * 60_000;
 /// No place compiled the draft; it is tried again after this.
 const NO_BUILDS_PAUSE_MS: i64 = 6 * 3_600_000;
 
+/// A reported terminal auth refusal (or a proven skipped route) is not a lost receipt.
+pub(super) fn auth_ended(answer: &Answer) -> bool {
+    matches!(answer.outcome, Ended::Lost | Ended::Unsent)
+        && workflows_core::provider_error::sign_in_unavailable(answer.result.split_once("\nPlaces tried:\n").map_or(answer.result.as_str(), |(last, _)| last))
+}
+
 /// Closed, given to stronger models or a fresh worker, and after `RUNS` back to whoever filed it.
 pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
     let result = &answer.result;
@@ -420,6 +425,8 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None, tries: None },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None, tries: None },
         (Ended::NotDone, None) => again("Not finished by the strongest models", None),
+        (Ended::Lost | Ended::Unsent, _) if auth_ended(answer) =>
+            Change { due: Some(String::new()), ..free("The place's sign-in was refused; the next run tries an available place of the same size.".into()) },
         (Ended::Lost, _) => again("The worker did not answer; look for its branch or PR first and go on from there", time(now_ms + LOST_PAUSE_MS)),
         (Ended::Broken, _) => again("Its draft PR does not pass; go on in that PR, repair what is red, and mark it ready when its narrow tests pass", Some(String::new())),
         // No place answered, so it says nothing about the item and is not counted.
@@ -720,14 +727,14 @@ mod tests {
     }
 
     #[test]
-    fn one_letter_per_refused_place_to_the_coordinator() {
+    fn one_letter_per_credential_fault_for_the_owner() {
         let refusal = |topic: Option<&str>, item: Option<&str>| Refused {
             instance: Some("oc".into()), model: "p/flash".into(), topic: topic.map(str::to_owned),
-            item: item.map(str::to_owned), since_ms: 7, rate: false,
+            item: item.map(str::to_owned), since_ms: 7, rate: false, auth_scope: Some(accounts::Scope::Account("provider/work".into())),
         };
         for (given, wanted) in [
-            (refusal(Some("t"), Some("a")), Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-oc/p/flash-7"))),
-            (refusal(Some("t"), None), Some(("t", "oc/p/flash: sign-in refused.", "sign-in-refused-oc/p/flash-7"))),
+            (refusal(Some("t"), Some("a")), Some(("t", "provider/work: вход отклонён (первая задача: a).", "sign-in-refused-account:provider/work-7"))),
+            (refusal(Some("t"), None), Some(("t", "provider/work: вход отклонён.", "sign-in-refused-account:provider/work-7"))),
             (refusal(None, Some("a")), None),
             (Refused { rate: true, ..refusal(Some("t"), Some("a")) }, None),
         ] {
@@ -735,7 +742,7 @@ mod tests {
             assert_eq!(letter.as_ref().map(|l| l.topic.as_str()), wanted.map(|w| w.0));
             if let (Some(letter), Some((_, start, nonce))) = (letter, wanted) {
                 assert!(letter.text.starts_with(start), "{}", letter.text);
-                assert_eq!((letter.me.as_str(), letter.to, letter.nonce.as_str()), (REFUSALS, vec!["coordinator".to_owned()], nonce));
+                assert_eq!((letter.me.as_str(), letter.to, letter.nonce.as_str()), (REFUSALS, vec!["owner".to_owned()], nonce));
             }
         }
     }

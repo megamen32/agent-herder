@@ -333,7 +333,7 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
     let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
-    let worker_lost = answer.outcome == hand_out::Ended::Lost;
+    let worker_lost = answer.outcome == hand_out::Ended::Lost && !hand_out::auth_ended(answer);
     // The edit can also land after the worker replied (for example during PR checks).
     // Compare under the topic lock; never save the old answer or count it as a failed try.
     if expected.is_some_and(|version| {
@@ -674,7 +674,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     slots.free_members(hand_out_member::room(&hand_out_member::seen(&members, &all()?, &Default::default(), ctx.now_ms)));
                 }
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
-                let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
+                let letters: Vec<_> = slots.read_refused(jobs, &models, ctx.now_ms).map_err(io)?
                     .iter().filter_map(hand_out::refusal_letter).collect();
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
