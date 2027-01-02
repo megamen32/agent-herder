@@ -118,7 +118,14 @@ pub(crate) fn prepare(
 
 const TEXT: &str = "Расход Claude идёт быстрее недельной отметки. Для коротких шагов берите меньшую модель, если её хватает. Длинный остывший или почти полный тред лучше заменить новым с коротким брифом; то, что может подождать, вынесите в список дел. Сверить расход можно через discover_model_quotas {}. Это совет, работа не остановлена.";
 
-fn post(channel: &Channel, pick: &Pending, now: i64) -> Outcome<bool> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Delivered,
+    Retry,
+    Expired,
+}
+
+fn post(channel: &Channel, pick: &Pending, now: i64) -> Outcome<Delivery> {
     let nonce = format!("claude-usage-{}", pick.at);
     if channel.posts.iter().any(|p| {
         p.from == "herder"
@@ -126,15 +133,19 @@ fn post(channel: &Channel, pick: &Pending, now: i64) -> Outcome<bool> {
             && p.nonce.as_deref() == Some(nonce.as_str())
     }) {
         return Outcome {
-            result: true,
+            result: Delivery::Delivered,
             line: None,
         };
     }
-    // A retry can cross an hour boundary; only the original binding may
-    // receive this report. Keep the original timestamp as the receipt nonce.
+    if super::due(Some(pick.at), now) {
+        return Outcome {
+            result: Delivery::Expired,
+            line: None,
+        };
+    }
     if binding(channel, now) != Some((pick.recipient.clone(), pick.session.clone())) {
         return Outcome {
-            result: false,
+            result: Delivery::Retry,
             line: None,
         };
     }
@@ -153,24 +164,23 @@ fn post(channel: &Channel, pick: &Pending, now: i64) -> Outcome<bool> {
     };
     match decide_post(channel, input, now, &timestamp(now), &nonce) {
         Ok(PostDecision::Append { line, .. }) => Outcome {
-            result: true,
+            result: Delivery::Delivered,
             line: Some(line),
         },
         Ok(PostDecision::Duplicate(_)) => Outcome {
-            result: true,
+            result: Delivery::Delivered,
             line: None,
         },
         Err(_) => Outcome {
-            result: false,
+            result: Delivery::Retry,
             line: None,
         },
     }
 }
 
-/// `Ok(true)` confirms an append or an existing receipt. `Ok(false)`
-/// leaves the report pending for a later attempt. Receipt lookup and append
-/// use the channel's normal transaction lock.
-pub(crate) fn send(store: &ChannelStore, pick: &Pending, now: i64) -> io::Result<bool> {
+/// The durable pending delivery is kept on error. The next attempt first
+/// sees any prior receipt under the channel's normal append lock.
+pub(crate) fn send(store: &ChannelStore, pick: &Pending, now: i64) -> io::Result<Delivery> {
     let path = store
         .topic_path(&pick.topic)
         .ok_or_else(|| io::Error::other("invalid topic"))?;

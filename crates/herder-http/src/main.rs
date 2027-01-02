@@ -14,6 +14,10 @@ mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod caller;
+#[cfg(target_os = "linux")]
+mod cleanup_paths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cron_watch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
 mod hooks;
@@ -93,12 +97,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(result) = herder::cli::orphan_files::run(std::env::args_os().skip(1)) {
         return Ok(result?);
     }
+    #[cfg(target_os = "linux")]
+    if cleanup_paths::handle(std::env::args_os().nth(1).as_deref())? {
+        return Ok(());
+    }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
     let mut ownership = production::Ownership::default();
     // Drop the runtime (including blocking native calls) before releasing leases.
     let runtime = tokio::runtime::Runtime::new()?;
-    let result = runtime.block_on(run(&mut ownership));
+    let result = runtime.block_on(run(&mut ownership, std::env::args().collect()));
     ownership.drain.phase("runtime");
     drop(runtime);
     ownership.drain.phase("owner cleanup");
@@ -107,9 +115,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
-    let raw_args: Vec<String> = std::env::args().collect();
     if let [_, flag, path] = raw_args.as_slice()
         && matches!(
             flag.as_str(),
@@ -119,6 +126,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         return Ok(
             adapter_profile::serve(Path::new(path), flag == "--production-adapter-profile").await?,
         );
+    }
+    if let [_, flag, path, scope] = raw_args.as_slice()
+        && flag == "--watch-workflow-cron"
+    {
+        return cron_watch::run(Path::new(path), scope).await;
     }
     if let [_, flag, path] = raw_args.as_slice()
         && flag == "--check-workflow-store"
@@ -133,6 +145,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         return Ok(());
     }
     if herder::adapters::hook_profiles::cli::handle(&raw_args).await? {
+        return Ok(());
+    }
+    if raw_args.len() == 2 && raw_args[1] == "--skill-review-step" {
+        let input = serde_json::from_reader(std::io::stdin().lock())?;
+        println!("{}", herder::adapters::skill_review::workflow_step(input)?);
         return Ok(());
     }
     if let [_, flag, days] = raw_args.as_slice()
@@ -494,6 +511,11 @@ async fn serve_http<S: ServerHandler + 'static>(
             .with_allowed_hosts([host])
             .with_allowed_origins([origin.clone()]),
     );
+    if let Some(store) = herder::application::coordination::channel_store::ChannelStore::from_env() {
+        tokio::spawn(herder::application::coordination::worker_models::coding_rating::maintain(
+            store.root().to_owned(),
+        ));
+    }
     let mut routes = Router::new()
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
@@ -526,8 +548,8 @@ async fn serve_http<S: ServerHandler + 'static>(
         // The UI is a small client-side app. Only its known page paths get the
         // shell; API, MCP and unknown paths keep their existing routes/404s.
         for path in [
-            "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines",
-            "/statistics", "/limits", "/logs", "/projects", "/settings", "/harnesses",
+            "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines", "/disks",
+            "/statistics", "/limits", "/logs", "/projects", "/skills", "/settings", "/harnesses",
             "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
         ] {
             routes = routes.route_service(path, ServeFile::new(index.clone()));
@@ -674,3 +696,6 @@ async fn serve_http<S: ServerHandler + 'static>(
     Ok(())
 }
 
+
+#[cfg(test)]
+mod search_lifetime_test;

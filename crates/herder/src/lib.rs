@@ -42,6 +42,7 @@ pub mod adapters {
     pub mod quota_envelope;
     pub mod plan_pool;
     pub mod quota_providers;
+    pub mod session_record;
     pub mod skill_review;
     #[cfg(unix)]
     pub mod worker_accounts;
@@ -69,6 +70,7 @@ pub mod adapters {
     pub mod qoder_port;
     pub mod codex {
         pub mod ahap_projection;
+        pub(crate) mod cloud_cli;
         pub mod connection;
         pub mod control;
         pub mod create;
@@ -148,6 +150,7 @@ pub mod adapters {
 }
 pub mod application {
     pub mod lock_blip;
+    pub mod session_search_budget;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod adapter_lease;
     pub mod autopilot_hold;
@@ -218,6 +221,7 @@ pub mod application {
     pub mod project_release_bridge;
     #[cfg(unix)]
     pub mod provider_failure;
+    pub mod read_cache;
     pub mod recent;
     pub mod reconcile;
     pub mod resource;

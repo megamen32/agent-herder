@@ -25,6 +25,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
     search_metadata: &impl Fn(&Corpus) -> ReadResult<SearchMetadata>,
 ) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
+    if let Some(result) = callback_status::scope_list(identity, policy, instance, request) { return Some(result); }
     if let Some(result) = indexed_call(identity, request, policy, instance) {
         return Some(result);
     }
@@ -63,7 +64,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             let id = address.native_session_id;
             let row = native("getSession", json!({"id":id,"options":{"includeLimit":true}})).map_err(|_| "source_unavailable")?;
             if row["id"] != id { return Err("owner_profile_mismatch"); }
-            Ok(callback_status::observe(policy, &canonical.0, json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"],
+            Ok(callback_status::observe(identity, policy, instance, &canonical.0, json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"],
                 "model":row["model"],"lastActivityAt":row["lastActivity"],"status_authoritative":row["status_authoritative"],
                 "meta":{"contextTokens":row["meta"]["contextTokens"],"cutChars":row["meta"]["cutChars"],
                     "turnTimes":row["meta"]["turnTimes"]}})))
@@ -93,7 +94,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 let id = &address.native_session_id;
                 let read = native("watchdogObserve", json!({"id":id,"statusOnly":true})).map_err(Into::into);
                 let seen = owner_status::snapshot(&policy.harness, &instance.instance_id, id, read);
-                return Ok(callback_status::observe(policy, &canonical.0, seen));
+                return Ok(callback_status::observe(identity, policy, instance, &canonical.0, seen));
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
             let mut raw = match native("getRawTranscript", json!({"id":address.native_session_id})).map_err(Into::into) {
@@ -103,7 +104,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                     let id = &address.native_session_id;
                     let read = native("getSession", json!({"id":id})).map_err(Into::into);
                     let seen = owner_status::session_snapshot(&policy.harness, &instance.instance_id, id, read);
-                    return Ok(callback_status::observe(policy, &canonical.0, seen));
+                    return Ok(callback_status::observe(identity, policy, instance, &canonical.0, seen));
                 }
                 Err(_) => return Err("source_unavailable"),
             };
@@ -130,7 +131,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 options,
             )?;
             if options.observation_only {
-                return Ok(callback_status::observe(policy, &canonical.0, exported));
+                return Ok(callback_status::observe(identity, policy, instance, &canonical.0, exported));
             }
             exported["indexing"] = export_indexing_result(ingest(
                 identity,
@@ -307,6 +308,8 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             })
         }),
         Request::Search(search) => {
+            use herder::application::session_search_budget::checkpoint;
+            checkpoint()?;
             let (query, project_ref, cursor, rag) = match search {
                 Search::Search {
                     query,
@@ -332,12 +335,14 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             if !matches!(version, 4 | 5) {
                 return Err("search_index_unavailable");
             }
+            checkpoint()?;
             let SearchMetadata { rows: observed, complete: metadata_complete } =
                 if project_ref.is_some() || rag.is_none() {
                     search_metadata(&corpus)?
                 } else {
                     SearchMetadata { rows: BTreeMap::new(), complete: true }
                 };
+            checkpoint()?;
             let db = read_store(policy)?;
             let allowed_rows: Vec<_> = corpus
                 .sessions
@@ -362,6 +367,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             let readable = search_refresh_count(harness.search_refresh, allowed_rows.len());
             let turn = RefreshTurn::new(&policy.db, &instance.instance_id, readable);
             for (session, address) in turn.map(|n| allowed_rows[n]) {
+                checkpoint()?;
                 // Recheck before each exact read, even though enumeration already
                 // authorized this immutable binding. No discovery ID is granted.
                 let outcome = (|| {
@@ -372,6 +378,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                     let revision = observation_revision(identity, policy, session)?;
                     let raw = native("getRawTranscript", json!({"id":address.native_session_id}))
                         .map_err(|_| "source_unavailable")?;
+                    checkpoint()?;
                     ingest(identity, policy, instance, session, &raw, Some(&revision))
                 })();
                 match outcome {
@@ -382,6 +389,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                     Err(code) => failures.push(json!({"session_ref":session.0,"code":code})),
                 }
             }
+            checkpoint()?;
             let stage_start = std::time::Instant::now();
             let stages = rag
                 .map(|input| {
@@ -399,6 +407,11 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 .transpose()?;
             let semantic_ms = stage_start.elapsed().as_millis();
             let db = read_store(policy)?;
+            if let Some(budget) = herder::application::session_search_budget::current() {
+                // Lease cleanup clears this deadline before connection reuse.
+                db.progress_handler(1_000, Some(move || budget.remaining().is_none()))
+                    .map_err(|_| "scope_unavailable")?;
+            }
             let version: i64 = db
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .map_err(|_| "scope_unavailable")?;
@@ -412,6 +425,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             let mut allowed = Vec::new();
             let grants = policy.list_grants(&db, identity, instance)?;
             for (session, address) in &allowed_rows {
+                checkpoint()?;
                 let has_grant = grants(session)?.is_some();
                 let exact = if has_grant {
                     db.prepare_cached(
@@ -452,7 +466,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 .unwrap(),
             )
             .or_else(|error| {
-                if !search_failure_policy(rag.is_some(), &error).retry_literal {
+                if checkpoint().is_err() || !search_failure_policy(rag.is_some(), &error).retry_literal {
                     return Err(error);
                 }
                 let literal = search_index_query(query, true);
@@ -490,6 +504,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 }
                 let mut revisions = Vec::new();
                 for address in &allowed {
+                    checkpoint()?;
                     let key = serde_json::to_string(address).map_err(|_| "scope_unavailable")?;
                     let revision: Option<(String, bool)> = db.query_row(
                         "SELECT snapshot_id, content_truncated FROM session_search_state WHERE session_ref=?1",
@@ -577,7 +592,17 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 return Err("invalid_instance");
             }
             let corpus = registered_corpus(identity, policy, instance)?;
-            let observed = observe(&corpus, native)?;
+            // A native source that cannot be read still answers with its cause
+            // and the call that helps, never with a bare refusal (2026-12-27 wish).
+            let observed = match observe(&corpus, native) {
+                Ok(observed) => observed,
+                Err("source_unavailable") => {
+                    return Ok(herder::application::fleet::meshd::fanout::projects_unavailable(
+                        "No project is shown because the instance's native session list is unreachable right now.",
+                    ));
+                }
+                Err(code) => return Err(code),
+            };
             let paths = project_paths(observed.values().filter_map(project));
             let inventory = if paths.is_empty() { None } else { native("listProjects", json!({})).ok() };
             Ok(projects_response(&paths, inventory.as_ref()))

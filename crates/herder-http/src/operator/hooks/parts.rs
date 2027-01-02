@@ -1,9 +1,9 @@
-use super::{C, error};
+use super::{error, C};
 use axum::{
-    Extension, Json,
     extract::{ConnectInfo, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
+    Extension, Json,
 };
 use herder::application::harness_hook::settings;
 use serde::Deserialize;
@@ -11,11 +11,9 @@ use serde_json::json;
 use std::net::SocketAddr;
 
 pub(super) async fn read(State(c): State<C>) -> Response {
-    (
-        [("cache-control", "no-store")],
-        Json(settings::panel(&settings::directory(&c.home))),
-    )
-        .into_response()
+    let mut panel = settings::panel(&settings::directory(&c.home));
+    panel["machine"] = json!(c.host);
+    ([("cache-control", "no-store")], Json(panel)).into_response()
 }
 
 #[derive(Deserialize)]

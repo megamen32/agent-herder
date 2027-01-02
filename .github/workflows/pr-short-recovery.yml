@@ -1,0 +1,73 @@
+name: PR short CI recovery
+run-name: "Short CI recovery #${{ inputs.pr }} at ${{ inputs.head }}"
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open PR number
+        required: true
+        type: string
+      head:
+        description: Exact PR head SHA
+        required: true
+        type: string
+
+permissions: {}
+concurrency: pr-short-recovery-${{ inputs.pr }}-${{ inputs.head }}
+
+jobs:
+  receipt:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      statuses: write
+    outputs:
+      base: ${{ steps.verify.outputs.base }}
+    steps:
+      - id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD: ${{ inputs.head }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          base=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -r --arg head "$HEAD" --arg repo "$GITHUB_REPOSITORY" '
+            select(.state == "open" and .head.sha == $head and .head.repo.full_name == $repo) | .base.sha')
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=pending \
+            -f context='PR short CI / recovery' -f target_url="$RUN_URL" --silent
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+  short:
+    needs: receipt
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: read
+    uses: ./.github/workflows/fleet-session.yml
+    with:
+      recovery-head: ${{ inputs.head }}
+      recovery-base: ${{ needs.receipt.outputs.base }}
+
+  report:
+    if: always() && needs.receipt.result == 'success'
+    needs: [receipt, short]
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ inputs.head }}
+          RESULT: ${{ needs.short.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          case "$RESULT" in
+            success|failure) result=$RESULT ;;
+            *) result=error ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state="$result" \
+            -f context='PR short CI / recovery' -f target_url="$RUN_URL" --silent

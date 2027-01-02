@@ -1,4 +1,5 @@
 use super::*;
+use herder::application::session_search_budget::SearchBudget;
 
 #[derive(Clone)]
 pub(super) struct NativeControl {
@@ -31,6 +32,32 @@ pub(super) fn thread_block_on<T: Send>(future: impl Future<Output = T> + Send) -
             .spawn(|| block_on(future))
             .join()
             .expect("native OpenCode I/O thread")
+    })
+}
+
+pub(super) fn search_read<T: Send>(
+    budget: Option<&SearchBudget>,
+    read: impl Future<Output = Result<T, ReadError>> + Send,
+) -> Result<T, ReadError> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| ReadError(error.to_string()))?;
+                runtime.block_on(async {
+                    match budget {
+                        Some(budget) => budget
+                            .run_while_live(read)
+                            .await
+                            .ok_or_else(|| ReadError("search read stopped".into()))?,
+                        None => read.await,
+                    }
+                })
+            })
+            .join()
+            .map_err(|_| ReadError("search read unavailable".into()))?
     })
 }
 
@@ -152,6 +179,15 @@ impl BoundedSessionProbe for NativeControl {
 }
 
 impl BoundedFreshRootCreate for NativeControl {
+    fn default_create_folder(&self) -> Option<String> {
+        self.create.profile_directory()?.to_str().map(str::to_owned)
+    }
+
+    fn account_create_models(&self) -> Vec<String> {
+        thread_block_on(herder::application::models::opencode::read(self.create.connection()))
+            .unwrap_or_default().into_iter().map(|model| model.id).collect()
+    }
+
     fn create_root_with_options(
         &self,
         key: &str,

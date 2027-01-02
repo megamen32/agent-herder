@@ -5,6 +5,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}}
 use serde::Deserialize;
 use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
+mod turns;
 mod why;
 mod forms;
 mod common;
@@ -26,7 +27,7 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
             let options: Vec<_> = q["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             Some(json!({
                 "id":format!("workflow:{run_id}:{question_id}"),"kind":"user","question":text,
-                "source":"workflow","status":"pending","read_only":false,"title":run["metadata"]["workflow_name"].as_str().unwrap_or(run_id),
+                "source":"workflow","status":"pending","read_only":false,"title":run["metadata"]["workflow_name"],
                 "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true,"_key":q["form_key"],
                 "asked_at":q["created_at"]
             }))
@@ -47,14 +48,15 @@ async fn within<T>(work: impl std::future::Future<Output = T>, limit: std::time:
 /// `failed_sources`; `sources` lists every source asked.
 async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Error> {
     let sources = panel.sources();
+    let gate = &turns::gate();
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
-        within(source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten()
+        turns::read(gate,limit,||source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone())).await
     }));
     let codex = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Codex)).map(|source| async move {
-        (source,within(source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten())
+        (source,turns::read(gate,limit,||source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone())).await)
     }));
     let claude = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Claude)).map(|source| async move {
-        (source,within(source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten())
+        (source,turns::read(gate,limit,||source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone())).await)
     }));
     let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
     let goals=async {within(panel.call("goal_list",json!({"brief":false})),limit).await.and_then(Result::ok)};

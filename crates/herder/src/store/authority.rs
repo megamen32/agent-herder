@@ -508,6 +508,11 @@ impl Drop for Lease {
         let Some(permit) = &self.permit else { return };
         let Some(pool) = &permit.pool else { return };
         let Some(db) = self.db.take() else { return };
+        // A search deadline is request-local. Clear its handler before any
+        // cleanup SQL as well as before lending the connection to another read.
+        if db.progress_handler(0, None::<fn() -> bool>).is_err() {
+            return;
+        }
         if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
             return;
         }

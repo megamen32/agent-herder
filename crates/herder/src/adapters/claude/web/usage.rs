@@ -120,7 +120,8 @@ async fn run(state_dir: &Path, profiles: &BTreeMap<String, PathBuf>) -> io::Resu
         crate::qlog!("Claude Web usage: pending report receipt unavailable");
     }
     if !due(state.attempted, now) {
-        return Ok(state.attempted);
+        // Retry pending delivery without opening another provider scan.
+        return Ok(state.attempted.filter(|_| state.pending.is_none()));
     }
     state.attempted = Some(now);
     state
@@ -169,14 +170,16 @@ async fn run(state_dir: &Path, profiles: &BTreeMap<String, PathBuf>) -> io::Resu
         publish(&path, &state)?;
         flush(store, &path, &mut state, post_at)?;
     }
-    Ok(state.attempted)
+    Ok(state.attempted.filter(|_| state.pending.is_none()))
 }
 
 fn flush(store: &ChannelStore, path: &Path, state: &mut State, now: i64) -> io::Result<()> {
-    if let Some(pick) = &state.pending
-        && notice::send(store, pick, now)?
-    {
-        state.reported = Some(now);
+    if let Some(pick) = &state.pending {
+        match notice::send(store, pick, now)? {
+            notice::Delivery::Delivered => state.reported = Some(now),
+            notice::Delivery::Retry => return Ok(()),
+            notice::Delivery::Expired => {} // A stale report must not block later reports.
+        }
         state.pending = None;
         publish(path, state)?;
     }
@@ -360,12 +363,16 @@ mod tests {
 
         bind("chan_DEF", now);
         flush(&store, &path, &mut state, now).unwrap();
-        assert!(state.pending.is_some(), "a rejected send must remain pending");
+        assert!(
+            state.pending.is_some(),
+            "a rejected send must remain pending"
+        );
         assert_eq!(state.reported, None);
         assert_eq!(fs::read(&path).unwrap(), pending);
         assert!(store.read(&topic).unwrap().posts.is_empty());
 
-        let retry = now + HOUR_MS;
+        // The same binding can retry while the observation is still fresh.
+        let retry = now + 60_000;
         bind("chan_ABC", retry);
         let mut state: State = serde_json::from_slice(&pending).unwrap();
         flush(&store, &path, &mut state, retry).unwrap();
@@ -381,7 +388,46 @@ mod tests {
         let mut state: State = serde_json::from_slice(&pending).unwrap();
         flush(&store, &path, &mut state, retry + HOUR_MS).unwrap();
         assert!(state.pending.is_none());
+        assert_eq!(state.reported, Some(retry + HOUR_MS));
         assert_eq!(store.read(&topic).unwrap().posts.len(), 1);
+    }
+
+    #[test]
+    fn expired_usage_report_is_not_marked_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let topic = store.topic_path("usage-test").unwrap();
+        fs::create_dir_all(topic.parent().unwrap()).unwrap();
+        let now = 1_798_621_200_000;
+        let expired_at = now + HOUR_MS;
+        let reported = now - HOUR_MS;
+        // Even if the original coordinator returns, the old observation
+        // must not be sent after expiry or block the next report.
+        let join = json!({"type":"join", "from":"lead", "session":"chan_ABC"});
+        let role = json!({
+            "type":"address", "from":"owner", "name":"coordinator",
+            "kind":"role", "holder":"lead", "untilMs":expired_at + 100_000,
+            "atMs":expired_at
+        });
+        fs::write(&topic, format!("{join}\n{role}\n")).unwrap();
+        let path = dir.path().join(FILE);
+        let mut state: State = serde_json::from_value(json!({
+            "pending": {
+                "topic":"usage-test", "recipient":"lead",
+                "session":"claude-web:chan_ABC", "at":now
+            },
+            "reported": reported,
+            "accounts": {}
+        }))
+        .unwrap();
+        publish(&path, &state).unwrap();
+        flush(&store, &path, &mut state, expired_at).unwrap();
+        assert!(state.pending.is_none());
+        assert_eq!(state.reported, Some(reported));
+        assert!(store.read(&topic).unwrap().posts.is_empty());
+        let saved: State = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.pending.is_none());
+        assert_eq!(saved.reported, Some(reported));
     }
 
     #[test]

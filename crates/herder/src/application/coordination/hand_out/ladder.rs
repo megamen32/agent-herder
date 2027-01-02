@@ -5,10 +5,10 @@
 //! sizes count a little.
 
 use crate::application::coordination::{
-    channel::Size,
-    worker_models::{Ladder, WorkerModels, pick},
+    channel::{Size, Task},
+    worker_models::{self, Ladder, WorkerModels, pick},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a result says about a higher or lower step, or another size, against one of its own.
 const BORROWED: f64 = 0.3;
@@ -75,6 +75,35 @@ fn efforts(own: &[Count], measure: bool) -> Vec<usize> {
     path
 }
 
+/// Keep the provider, but ignore the account and a recognized effort suffix.
+fn model_key(models: &WorkerModels, name: &str) -> Option<String> {
+    let place = models.places.get(name).filter(|place| place.members.is_empty())?;
+    let id = pick::unqualified(models, place.model.as_deref()?);
+    let model = id.rsplit_once(['-', '#'])
+        .filter(|&(_, suffix)| matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+        .map_or(id.as_str(), |(base, _)| base);
+    Some(model.to_owned())
+}
+
+/// Measure only models named by the resolved size list. Exact-only mode keeps
+/// the existing routes for work already marked with a policy refusal.
+pub(super) fn steps_for(models: &WorkerModels, topic: &str, task: &Task, expand: bool) -> Vec<String> {
+    let Some((ladder, size)) = models.ladder.as_ref().zip(task.size).filter(|_| !task.urgent) else { return vec![] };
+    let eligible = super::names(models, topic, task, size);
+    let takes = |name: &str| worker_models::takes_kind(models, topic, task.kind.as_deref(), name);
+    let permitted: BTreeSet<_> = if expand && !task.without_gpt {
+        eligible.iter().filter(|name| takes(name.as_str())).filter_map(|name| model_key(models, name)).collect()
+    } else {
+        BTreeSet::new()
+    };
+    climb(models, ladder, size, |name| {
+        takes(name)
+            && models.places.get(name).is_some_and(|place| place.members.is_empty())
+            && (eligible.iter().any(|allowed| allowed == name)
+                || (!permitted.is_empty() && model_key(models, name).is_some_and(|key| permitted.contains(&key))))
+    })
+}
+
 /// The names an item of this size goes through, one after the other until it is solved.
 pub(super) fn climb(models: &WorkerModels, ladder: &Ladder, size: Size, fits: impl Fn(&str) -> bool) -> Vec<String> {
     ladder.models.iter().flat_map(|names| {
@@ -91,6 +120,61 @@ mod tests {
 
     fn counts(list: &[(u32, u32)]) -> Vec<Count> {
         list.iter().map(|(solved, failed)| Count { solved: f64::from(*solved), failed: f64::from(*failed) }).collect()
+    }
+
+    #[test]
+    fn size_list_admits_the_models_ladder_path_across_efforts_and_accounts() {
+        use super::super::{Slots, startable, steps};
+        use crate::application::coordination::channel::fold;
+
+        let mut models: WorkerModels = serde_json::from_value(json!({
+            "sizes": {"M": ["GPT Terra"], "L": ["Other"]},
+            "accounts": {"alt": {"pool": "alt"}},
+            "places": {
+                "GPT Terra": {"instance": "i", "model": "pool/alt/terra-low"},
+                "GPT Terra low": {"instance": "i", "model": "pool/terra-low"},
+                "GPT Terra medium": {"instance": "i", "model": "pool/terra-medium"},
+                "GPT Terra high": {"instance": "i", "model": "pool/terra-high"},
+                "GPT Terra xhigh": {"instance": "i", "model": "pool/terra-xhigh"},
+                "GPT Terra max": {"instance": "i", "model": "pool/terra-max"},
+                "Other": {"instance": "i", "model": "pool/other"},
+                "Other low": {"instance": "i", "model": "pool/other-low"},
+                "Other max": {"instance": "i", "model": "pool/other-max"}
+            },
+            "projects": {
+                "only-other": {"sizes": {"M": ["Other"]}},
+                "no-max": {"without": ["Terra max"]}
+            },
+            "router": {"kinds": {"review": {"without": ["Terra max"]}}},
+            "ladder": {"measure": true, "models": [
+                ["GPT Terra low", "GPT Terra medium", "GPT Terra high", "GPT Terra xhigh", "GPT Terra max"],
+                ["Other low", "Other max"]
+            ]}
+        })).unwrap();
+        let channel = fold(r#"{"type":"task","id":"a","from":"lead","text":"Work","size":"M"}"#);
+        let task = &channel.tasks["a"];
+        assert_eq!(steps(&models, "p", task), ["GPT Terra low", "GPT Terra max"]);
+        assert_eq!(steps(&models, "only-other", task), ["Other low", "Other max"]);
+        assert_eq!(steps(&models, "no-max", task), ["GPT Terra low", "GPT Terra xhigh"]);
+        let mut judged = task.clone();
+        judged.kind = Some("review".into());
+        assert_eq!(steps(&models, "p", &judged), ["GPT Terra low", "GPT Terra xhigh"]);
+        let mut refused = task.clone();
+        refused.without_gpt = true;
+        assert!(steps(&models, "p", &refused).is_empty());
+
+        let starts = startable(|_, _, _| Some("/srv/p".into()), &channel, "p", &models, 1, 0, "r", &[], &mut Slots::default());
+        let start = &starts[0];
+        assert_eq!(start.steps.len(), 2);
+        // No additional effort is sent to the existing refusal fallback.
+        assert!(start.away.iter().all(|place| matches!(place.model.as_deref(), Some("pool/terra-low" | "pool/alt/terra-low"))));
+        assert!(!start.away.is_empty());
+
+        models.ladder.as_mut().unwrap().known = [
+            ("GPT Terra low".into(), [(Size::M, (0, 1))].into()),
+            ("GPT Terra max".into(), [(Size::M, (1, 0))].into()),
+        ].into();
+        assert_eq!(steps(&models, "p", task), ["GPT Terra high", "GPT Terra max"]);
     }
 
     #[test]

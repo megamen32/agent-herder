@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn projects_unavailable_names_cause_and_the_call_that_helps() {
+    let answer = herder::application::fleet::meshd::fanout::projects_unavailable("cause");
+    assert_eq!(answer["projects"], json!([]));
+    assert_eq!(answer["reason"], "cause");
+    assert_eq!(answer["complete"], false);
+    assert!(answer["help"].as_str().unwrap().contains("discover_instances"));
+}
+
+#[test]
 fn project_values_only_include_normalized_observations() {
     let paths = project_paths(["/z", "/a/./b", "relative", "/a/b/", "/a/../x"]);
     assert_eq!(paths, ["/a/b", "/z"]);
@@ -15,7 +24,8 @@ fn project_values_only_include_normalized_observations() {
     }));
     assert_eq!(projects_response(&project_paths(["relative"]), None), json!({
         "projects":[],"complete":false,"scope":"authorized_registered_sessions",
-        "limitations":["No native project observed for the authorized registered corpus."]
+        "limitations":["No native project observed for the authorized registered corpus."],
+        "help": herder::application::fleet::meshd::fanout::PROJECTS_HELP,
     }));
 }
 
@@ -69,8 +79,12 @@ pub(super) fn projects_response(paths: &[String], inventory: Option<&Value>) -> 
     } else {
         "Only projects observed in authorized registered sessions are exposed; inventory is not globally exhaustive."
     };
-    json!({"projects":observed_projects(paths, inventory),"complete":false,
-        "scope":"authorized_registered_sessions","limitations":[limitation]})
+    let mut answer = json!({"projects":observed_projects(paths, inventory),"complete":false,
+        "scope":"authorized_registered_sessions","limitations":[limitation]});
+    if paths.is_empty() {
+        answer["help"] = json!(herder::application::fleet::meshd::fanout::PROJECTS_HELP);
+    }
+    answer
 }
 
 pub(in super::super) fn observed_projects(paths: &[String], inventory: Option<&Value>) -> Vec<Value> {

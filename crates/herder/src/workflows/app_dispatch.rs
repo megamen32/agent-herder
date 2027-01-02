@@ -1,4 +1,4 @@
-use super::*;
+use super::{app_ask_fail::StartFailureEvidence, *};
 
 impl WorkflowApplication {
     pub(super) async fn dispatch_agent(
@@ -64,7 +64,7 @@ impl WorkflowApplication {
         let generation = saved_result["generations"][&call.key].as_u64().unwrap_or(0);
         let dispatch = &saved_result["dispatch"];
         let current = &dispatch[&call.key];
-        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, true);
+        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, StartFailureEvidence::NoEffect);
         let previous_key = args["continue_key"].as_str();
         let previous = previous_key
             .map(|key| &dispatch[key])
@@ -72,10 +72,15 @@ impl WorkflowApplication {
         let remote_instance = args["instance"]
             .as_str()
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref);
-        let local = remote_instance.is_none().then(|| host.reader.harness());
-        let (harness, bound) = workflow_target(
-            local.map(|id| (id, manifest::caps(id))), args["harness"].as_str());
-        let is_codex = native_dispatch(harness, remote_instance.is_some());
+        let local = remote_instance.is_none().then(|| {
+            (host.reader.harness(), host.reader.model_at_create())
+        });
+        let (harness, bound) = workflow_target(local, args["harness"].as_str());
+        let is_codex = if remote_instance.is_some() {
+            native_dispatch(harness, true)
+        } else {
+            host.reader.local_native_workflow_turns(harness)
+        };
         if mutating && (!is_codex || remote_instance.is_some() || schema.is_some()) {
             fail("mutating ask requires a local Codex worker without schema corrections");
             return;
@@ -205,6 +210,11 @@ impl WorkflowApplication {
                 prompt.push_str(&super::handoff::note(work.as_ref(), last, super::handoff::clean));
             }
         }
+        if let Some(revised) = current["revised_brief"].as_str() {
+            // A new generation of this ask stays in the same child. Its new
+            // brief supersedes the original instructions and any retry text.
+            prompt = revised.to_owned();
+        }
         let inherited = if reuse { previous } else { &Value::Null };
         let existing = if current["session_ref"].is_string() {
             current
@@ -287,10 +297,9 @@ impl WorkflowApplication {
                 let error = create_error_text(&content)
                     .unwrap_or_else(|| "create session returned no session_ref".into());
                 // A missing create receipt is ambiguous. A new journal key would authorize another create.
-                if create_effect_is_none(&content) {
-                    unsent(&error);
-                } else {
-                    reconcile_create(&error);
+                match StartFailureEvidence::from_create(&content) {
+                    StartFailureEvidence::Unknown => reconcile_create(&error),
+                    evidence => self.finish_ask_failure(&id, &source, &journal, &call, &error, true, None, evidence),
                 }
                 return;
             };
@@ -391,7 +400,7 @@ impl WorkflowApplication {
         let now = unix_ms();
         let fields = json!({"dispatched":true,"dispatched_at":now,"last_activity_at":now,
             "delivery_key":request_key,"awaiting_receipt":true,"turn_id":null,
-            "last_message_id":inherited["last_message_id"],"effort":effort,"is_codex":is_codex,
+            "last_message_id":current.get("revised_brief").map_or(&inherited["last_message_id"], |_| &current["last_message_id"]),"effort":effort,"is_codex":is_codex,
             "schema_attempts":0,"schema_retries":schema_retries,"schema":schema,"questions":questions,
             "coordinator_topic":coordinator_topic,
             "sent_prompt":super::sent_prompt::mark(&prompt, now)});
@@ -506,7 +515,7 @@ impl WorkflowApplication {
                 dispatch["delivery_key"] = json!(request_key);
                 dispatch["awaiting_receipt"] = json!(needs_receipt);
                 dispatch["turn_id"] = json!(turn_id);
-                dispatch["last_message_id"] = inherited["last_message_id"].clone();
+                dispatch["last_message_id"] = fields["last_message_id"].clone();
                 dispatch["effort"] = json!(effort);
                 dispatch["is_codex"] = json!(is_codex);
                 dispatch["schema_attempts"] = json!(0);
