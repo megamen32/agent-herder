@@ -59,8 +59,10 @@ browser fallback when the CLI reports `cloud_session_not_found` or
 
 ## Channels, threads and Duet
 
-The `claude-web` instance registers everything the connected accounts hold by
-itself; `session_register` is only a fallback.
+The `claude-web` instance registers the chats and threads discovered in its
+connected accounts; `session_register` is a fallback. Background registration
+walks one inventory snapshot per sweep and skips stale entries without
+delaying other chats until the next sweep.
 
 - A channel (a project or a Duet room) is the session `chan_…`. It outlives the
   sessions that answer in it: reads take the channel's timeline, and a message
