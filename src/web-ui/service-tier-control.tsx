@@ -11,8 +11,9 @@ export type ServiceTierControlState = {
   change: (serviceTier: ServiceTier) => Promise<void>;
 };
 
-export function useServiceTierControl({ sessionId, hostId, request, enabled }: {
+export function useServiceTierControl({ sessionId, harness, hostId, request, enabled }: {
   sessionId: string;
+  harness: string;
   hostId: string;
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   enabled: boolean;
@@ -20,7 +21,7 @@ export function useServiceTierControl({ sessionId, hostId, request, enabled }: {
   const [state, setState] = React.useState<SessionServiceTierState>();
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
-  const path = `/api/sessions/codex/${encodeURIComponent(sessionId)}/service-tier`;
+  const path = `/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(sessionId)}/service-tier`;
   const refresh = React.useCallback(async () => {
     if (!enabled) return;
     setBusy(true);
@@ -31,7 +32,7 @@ export function useServiceTierControl({ sessionId, hostId, request, enabled }: {
   }, [enabled, path, hostId, request]);
   React.useEffect(() => { if (enabled) void refresh(); else setState(undefined); }, [enabled, refresh]);
   const change = React.useCallback(async (serviceTier: ServiceTier) => {
-    if (busy || !state?.canSet) return;
+    if (!enabled || busy || !state?.canSet) return;
     setBusy(true);
     setError("");
     try {
@@ -43,8 +44,8 @@ export function useServiceTierControl({ sessionId, hostId, request, enabled }: {
       setState(current => current && ({ ...current, serviceTier: result.serviceTier, nativeServiceTier: result.nativeServiceTier }));
     } catch (cause) { setError(`${(cause as Error).message}. Исход не подтверждён; автоматического повтора нет.`); }
     finally { setBusy(false); }
-  }, [busy, hostId, path, request, state?.canSet]);
-  return { state, busy, error, refresh, change };
+  }, [enabled, busy, hostId, path, request, state?.canSet]);
+  return { state: enabled ? state : undefined, busy, error, refresh, change };
 }
 
 function tierLabel(selected: ServiceTier | undefined): string {
@@ -54,7 +55,7 @@ function tierLabel(selected: ServiceTier | undefined): string {
 export function ServiceTierPanel({ model, embedded = false, state, busy, error, refresh, change }: ServiceTierControlState & { model?: string; embedded?: boolean }) {
   const selected = state?.serviceTier;
   const label = tierLabel(selected);
-  return <div className={`service-tier-popover${embedded ? " embedded" : ""}`} role="dialog" aria-label="Режим ответа Codex">
+  return <div className={`service-tier-popover${embedded ? " embedded" : ""}`} role="dialog" aria-label="Режим ответа">
     <div className="service-tier-heading">
       <span className="service-tier-spark" aria-hidden="true">ϟ</span>
       <div><strong>{label}</strong>{model && <small>{model} ›</small>}</div>

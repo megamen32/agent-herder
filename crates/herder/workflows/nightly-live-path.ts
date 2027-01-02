@@ -1,6 +1,6 @@
 // Once a night walks the live path on a real ChatGPT account: new chat, answer, second message,
 // answer, transcript, archive. A fault becomes one letter to the coordinator; a good night is silent.
-// Save a copy under your own name with a nightly cron. The request keys carry the date, so a second
+// Save a named copy with a nightly cron and set its workflow state account. The request keys carry the date, so a second
 // run of the same night cannot open a second chat. A write whose outcome is unknown is not repeated.
 export type Step = "create" | "first_answer" | "second_send" | "second_answer" | "transcript" | "archive";
 export type Observation = {
@@ -184,9 +184,12 @@ export function letter(check: Check, account: string, night: string, session?: s
     + `Chat: ${session ?? "not created"}, left open to look at. Reproduce it on the fake ChatGPT stand first.`;
 }
 
-export default async function main(args: { night?: string } = {}) {
+export default async function main(args: { night?: string; account?: string } = {}) {
   const target = "mcp:shell:server-100:agent-herder";
-  const account = "chatgpt-pro100-srv";
+  const account: unknown = args.account ?? await state.get("account");
+  if (typeof account !== "string" || !account.trim()) {
+    throw Error("Configure the test account in workflow state account, or pass args.account for a manual run");
+  }
   const night = args?.night ?? `day-${Math.floor(Number(await now()) / 86_400_000)}`;
   const { check, session } = await walk({
     call: async (tool, input) => {

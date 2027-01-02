@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { afterRead, answerAfter, classify, letter, receiptId, runRecorded, walk } from '../crates/herder/workflows/nightly-live-path.ts';
+import main, { afterRead, answerAfter, classify, letter, receiptId, runRecorded, walk } from '../crates/herder/workflows/nightly-live-path.ts';
 
 const good = [
   { step: 'create', atMs: 1, status: 'ok', messageId: 'prompt-1' },
@@ -83,6 +83,23 @@ test('a good night opens one chat, sends twice and archives it', async () => {
   const keys = herder.calls.map(([, args]) => args.request_key).filter(Boolean);
   assert.deepEqual(keys, ['create', 'second_send', 'archive'].map(step => `nightly-live-path:n1:${step}`));
   assert.equal(letter(check, 'account', 'n1', session), null);
+});
+test('a cron tick runs the nightly path on the account saved in workflow state', async () => {
+  const herder = fakeHerder();
+  const globals = {
+    state: { get: async key => key === 'account' ? 'saved-account' : undefined },
+    now: herder.world.now,
+    sleep: herder.world.sleep,
+    mcp: async (_target, tool, args) => herder.world.call(tool, args),
+  };
+  Object.assign(globalThis, globals);
+  try {
+    const result = await main({ source: 'cron', event: 'schedule', payload: { scheduled_at_ms: 0 } });
+    assert.deepEqual(result.check, { kind: 'ok' });
+    assert.equal(herder.calls[0][1].instance_ref, 'saved-account');
+  } finally {
+    for (const key of Object.keys(globals)) delete globalThis[key];
+  }
 });
 test('a lost reply to a send is reported and never sent again', async () => {
   const herder = fakeHerder({ on: { deliver_message: () => { throw new Error('gptadmin_deadline'); } } });

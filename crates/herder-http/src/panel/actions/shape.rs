@@ -236,14 +236,14 @@ pub(super) fn parse_queue_resume(body: &Value) -> Result<QueueResume, String> {
     })
 }
 
-pub(super) fn queue_get_args(host_id: &str, session_id: &str) -> Value {
-    json!({"hostId": host_id, "harness": "zcode", "sessionId": session_id})
+pub(super) fn queue_get_args(host_id: &str, harness: &str, session_id: &str) -> Value {
+    json!({"hostId": host_id, "harness": harness, "sessionId": session_id})
 }
 
-pub(super) fn queue_resume_args(request: &QueueResume, session_id: &str) -> Value {
+pub(super) fn queue_resume_args(request: &QueueResume, harness: &str, session_id: &str) -> Value {
     json!({
         "hostId": request.host_id,
-        "harness": "zcode",
+        "harness": harness,
         "sessionId": session_id,
         "inputId": request.input_id,
         "expectedRevision": request.expected_revision,
@@ -261,8 +261,8 @@ fn queue_native_state(state: &Value) -> bool {
 
 /// The owner replies synchronously: `outcome` is the final decision, `nativeState` its exact readback.
 /// Treat missing, foreign or inconsistent evidence as unknown, and never manufacture a pollable job.
-pub(super) fn queue_resume_answer(core: &Value, request: &QueueResume, session_id: &str) -> (StatusCode, Value) {
-    let target = queue_get_args(&request.host_id, session_id);
+pub(super) fn queue_resume_answer(core: &Value, request: &QueueResume, harness: &str, session_id: &str) -> (StatusCode, Value) {
+    let target = queue_get_args(&request.host_id, harness, session_id);
     let answer = |state: &str, outcome: Option<&str>, readback: Option<&Value>, error: &str| {
         let mut body = json!({"target":target,"inputId":request.input_id,"state":state,
             "nonRetryable":state != "not_attempted","error":error});

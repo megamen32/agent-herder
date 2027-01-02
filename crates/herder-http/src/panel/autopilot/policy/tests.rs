@@ -27,7 +27,8 @@ fn normalize_accepts_and_canonicalizes() {
     let cases = [
         (policy_with(true, json!(["claude", "codex", "claude"]), json!({"mode": "all_ingress"})), Ok(vec!["codex", "claude"])),
         (policy_with(false, json!([]), json!({"mode": "all_ingress"})), Ok(vec![])),
-        (policy_with(true, json!(["typo"]), json!({"mode": "all_ingress"})), Err(())),
+        (policy_with(true, json!(["fixture-adapter"]), json!({"mode": "all_ingress"})), Ok(vec!["fixture-adapter"])),
+        (policy_with(true, json!([" "]), json!({"mode": "all_ingress"})), Err(())),
         (policy_with(true, json!("codex"), json!({"mode": "all_ingress"})), Err(())),
     ];
     for (input, expected) in cases {
@@ -76,7 +77,7 @@ fn allowlist_selectors_are_validated_and_sorted() {
 
     let bad = [
         json!({"mode": "allowlist", "selectors": [codex_selector("a", "relative")]}),
-        json!({"mode": "allowlist", "selectors": [{"harness": "claude", "sessionId": "a", "conversationId": "a", "cwd": "/w", "ingressId": INGRESS_ID}]}),
+        json!({"mode": "allowlist", "selectors": [{"harness": "codex", "sessionId": "a", "conversationId": "a", "cwd": "/w", "ingressId": "wrong-hook"}]}),
         json!({"mode": "allowlist", "selectors": [{"harness": "codex", "sessionId": "a", "conversationId": "b", "cwd": "/w", "ingressId": INGRESS_ID}]}),
         json!({"mode": "allowlist"}),
     ];

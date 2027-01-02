@@ -171,7 +171,7 @@ fn real_rollout_status(expected: &str) {
     let f = Fixture::new();
     let exe = std::env::var("HERDER_TEST_CODEX_BIN").unwrap();
     let host = std::env::var("HERDER_WATCH_EXAMPLE_HOST").unwrap();
-    let profile = json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"principal":"watch-example","node":host,"instance":"local-snapshot","executable":exe,"code_home":f.root,"cwd":f.root}});
+    let profile = json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"kind":"codex","principal":"watch-example","node":host,"instance":"local-snapshot","executable":exe,"code_home":f.root,"cwd":f.root}});
     fs::write(&f.profile, profile.to_string()).unwrap();
     let mut ids = Vec::new();
     for path in paths {

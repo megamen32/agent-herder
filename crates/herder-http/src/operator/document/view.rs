@@ -1,4 +1,5 @@
 use super::{Result, storage, store::*};
+pub(super) use herder::adapters::profiles::operator_default_profiles as profiles;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 pub(super) const COMMON: [&str; 7] = [
@@ -27,12 +28,6 @@ pub(super) fn summary(v: Option<&Value>, private: bool) -> Value {
     }
     out
 }
-pub(super) fn profiles() -> Value {
-    json!([
-    {"id":"profile/codex","humanName":"Профиль Codex","action":"Среда codex с моделью по умолчанию.","scope":{"kind":"mesh"},"harness":"codex","model":"gpt-5.6-sol"},
-    {"id":"profile/opencode","humanName":"Профиль OpenCode","action":"Среда opencode через нативный маршрут OCX.","scope":{"kind":"mesh"},"harness":"opencode","model":"opencodex/gpt-6-luna"}])
-}
-
 #[cfg(test)]
 mod tests {
     use super::profiles;

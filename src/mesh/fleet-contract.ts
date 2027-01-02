@@ -16,11 +16,11 @@ export interface FleetScope {profileId:string;userId:string}
 export interface FleetHost extends FleetHostDefinition {
  state:"ready"|"offline"|"unavailable"|"stale";
  fetchedAt:number|null;expiresAt:number|null;generation:number|null;
- createHarnesses:FleetHarness[];reason?:string;unavailableInstances?:string[];
+ createHarnesses:string[];createOptions?:Record<string,{serviceTier?:boolean;reasoningEffort?:boolean;preferModelVariants?:boolean;browser?:boolean}>;reason?:string;unavailableInstances?:string[];
 }
 export interface FleetSession extends MeshSession {key:string}
 export interface FleetView {hosts:FleetHost[];sessions:FleetSession[];complete:boolean;limited:boolean}
-export interface FleetCreateRequest extends TaskOptions {hostId:string;harness:FleetHarness;name:string;cwd:string;model?:string;serviceTier?:"normal"|"fast";inputId:string;project?:string;projectReadinessContract?:"integrator-host-readiness-v1"}
+export interface FleetCreateRequest extends TaskOptions {hostId:string;harness:string;name:string;cwd:string;model?:string;serviceTier?:"normal"|"fast";inputId:string;project?:string;projectReadinessContract?:"integrator-host-readiness-v1"}
 /** The project-execution receipt of one created session. The harness and the model are the ones the project route designates, so the receipt of a route that is not codex names its own harness. */
 export interface FleetProjectExecutionReceipt {projectId:string;projectRoot:string;rootIdentity:string;policyRevision:string;runtimePolicyRevision:string;hostId:string;harness:FleetHarness;model:string;requiredTools:readonly string[];address:MeshAddress;launchCwd:string}
 export interface FleetCreateReceipt {effectiveSettings?:EffectiveSessionSettings;settingsDecision?:SettingsDecision;state:"created"|"not_attempted"|"unknown";inputId:string;address?:MeshAddress;launchCwd?:string;retryable:boolean;reason?:string;projectReadinessContract?:"integrator-host-readiness-v1";projectExecution?:FleetProjectExecutionReceipt}

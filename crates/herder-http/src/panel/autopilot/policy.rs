@@ -5,8 +5,7 @@
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, path::Path};
 
-pub(super) const HARNESSES: [&str; 7] = ["codex", "opencode", "claude", "hermes", "zcode", "chatgpt", "zai"];
-const INGRESS_ID: &str = "codex-stop-hook-v1";
+use herder::adapters::{LEGACY_AUTOPILOT_INGRESS as INGRESS_ID, LEGACY_AUTOPILOT_OWNER as LEGACY_OWNER, LEGACY_AUTOPILOT_SWITCHES as LEGACY_SWITCHES};
 const DEFAULT_MAX_CONTINUATIONS: u64 = 3;
 const MAX_CONTINUATIONS: u64 = 100;
 const DEFAULT_DELAY_MS: u64 = 30 * 60 * 1_000;
@@ -58,7 +57,7 @@ pub(super) fn default_policy() -> Value {
     json!({
         "schemaVersion": 1,
         "enabled": false,
-        "harnesses": HARNESSES,
+        "harnesses": LEGACY_SWITCHES,
         "scope": {"mode": "all_ingress"},
         "maxContinuationsPerSession": DEFAULT_MAX_CONTINUATIONS,
         "timeout": {"mode": "auto_continue", "delayMs": DEFAULT_DELAY_MS},
@@ -222,7 +221,7 @@ pub(super) fn state_view(effective: &Effective) -> Value {
 }
 
 pub(super) fn is_harness(name: &str) -> bool {
-    HARNESSES.contains(&name)
+    !name.is_empty() && name.len() <= MAX_TEXT && !name.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 pub(super) fn enabled(policy: &Value) -> bool {
@@ -233,40 +232,40 @@ pub(super) fn harness_names(policy: &Value) -> Vec<&str> {
     policy["harnesses"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
 }
 
-/// Whether the effective policy switches this session on. Codex selectors are matched exactly;
-/// other harnesses follow their harness switch. Legacy arming only ever covers Codex.
+/// A policy entry addresses a runtime adapter ID. The old environment is
+/// scoped to its original owner only; explicit stop-hook selectors also bind cwd.
 pub(super) fn allows(effective: &Effective, harness: &str, session_id: &str, cwd: &str) -> bool {
-    if harness == "codex" {
-        return match (&effective.legacy, effective.source) {
-            (_, "legacy") => effective
-                .legacy
-                .as_ref()
-                .is_some_and(|legacy| legacy.all_ingress || legacy.session_ids.iter().any(|id| id == session_id)),
-            _ => selector_allowed(&effective.policy, session_id, cwd),
-        };
+    if effective.source == "legacy" {
+        return harness == LEGACY_OWNER && effective.legacy.as_ref().is_some_and(|legacy| {
+            legacy.all_ingress || legacy.session_ids.iter().any(|id| id == session_id)
+        });
     }
-    effective.source != "legacy" && enabled(&effective.policy) && harness_names(&effective.policy).contains(&harness)
-}
-
-fn selector_allowed(policy: &Value, session_id: &str, cwd: &str) -> bool {
-    if !enabled(policy) || !harness_names(policy).contains(&"codex") {
+    if !enabled(&effective.policy) || !harness_names(&effective.policy).contains(&harness) {
         return false;
     }
-    if policy["scope"]["mode"].as_str() == Some("all_ingress") {
+    let scope = &effective.policy["scope"];
+    if scope["mode"] == "all_ingress" {
         return true;
     }
+    let mut scoped = false;
     let wanted = canonical_cwd(cwd);
-    policy["scope"]["selectors"].as_array().into_iter().flatten().any(|selector| {
-        selector["sessionId"].as_str() == Some(session_id)
+    for selector in scope["selectors"].as_array().into_iter().flatten().filter(|s| s["harness"] == harness) {
+        scoped = true;
+        if selector["sessionId"] == session_id
             && selector["cwd"].as_str().map(canonical_cwd).as_deref() == Some(wanted.as_str())
-    })
+        {
+            return true;
+        }
+    }
+    // Other adapters retain their harness switch unless the owner explicitly scoped it.
+    !scoped && harness != LEGACY_OWNER
 }
 
 pub(super) fn coverage_for(policy: &Value) -> &'static str {
     let harnesses = harness_names(policy);
     if !enabled(policy) || harnesses.is_empty() {
         "none"
-    } else if harnesses.iter().any(|h| *h != "codex") {
+    } else if harnesses.iter().any(|h| *h != LEGACY_OWNER) {
         "enabled-harnesses"
     } else if policy["scope"]["mode"].as_str() == Some("all_ingress") {
         "codex-ingress"
@@ -278,35 +277,37 @@ pub(super) fn coverage_for(policy: &Value) -> &'static str {
 fn legacy_policy(legacy: &Legacy) -> Value {
     let mut policy = default_policy();
     policy["enabled"] = json!(true);
-    policy["harnesses"] = json!(["codex"]);
+    policy["harnesses"] = json!([LEGACY_OWNER]);
     policy["scope"] = if legacy.all_ingress {
         json!({"mode": "all_ingress"})
     } else {
         let selectors: Vec<Value> = legacy
             .session_ids
             .iter()
-            .map(|id| json!({"harness": "codex", "sessionId": id, "conversationId": id, "cwd": "/", "ingressId": INGRESS_ID}))
+            .map(|id| json!({"harness": LEGACY_OWNER, "sessionId": id, "conversationId": id, "cwd": "/", "ingressId": INGRESS_ID}))
             .collect();
         json!({"mode": "allowlist", "selectors": selectors})
     };
     policy
 }
 
-fn harnesses(value: Option<&Value>) -> Result<Vec<&'static str>, String> {
+fn harnesses(value: Option<&Value>) -> Result<Vec<&str>, String> {
     let Some(value) = value else {
         // Policies written before the multi-harness UI were Codex-only.
-        return Ok(vec!["codex"]);
+        return Ok(vec![LEGACY_OWNER]);
     };
     let rows = value.as_array().ok_or("policy.harnesses must be an array")?;
     let mut chosen = Vec::new();
     for row in rows {
         let name = row
             .as_str()
-            .and_then(|s| HARNESSES.iter().copied().find(|h| *h == s))
+            .filter(|s| is_harness(s))
             .ok_or("policy.harnesses contains an unsupported harness")?;
         chosen.push(name);
     }
-    Ok(HARNESSES.into_iter().filter(|h| chosen.contains(h)).collect())
+    chosen.sort_unstable_by_key(|name| (LEGACY_SWITCHES.iter().position(|id| id == name).unwrap_or(usize::MAX), *name));
+    chosen.dedup();
+    Ok(chosen)
 }
 
 fn scope(value: &Value) -> Result<Value, String> {
@@ -333,8 +334,10 @@ fn scope(value: &Value) -> Result<Value, String> {
 fn selector(value: &Value) -> Result<Value, String> {
     let object = object_of(value, "selector")?;
     exact_keys(object, &["harness", "sessionId", "conversationId", "cwd", "ingressId"], "selector")?;
-    if field(object, "harness").as_str() != Some("codex") || field(object, "ingressId").as_str() != Some(INGRESS_ID) {
-        return Err("Codex selectors must use the installed Codex Stop ingress".into());
+    let harness = field(object, "harness").as_str().filter(|id| is_harness(id)).ok_or("invalid selector harness")?;
+    let ingress = text(field(object, "ingressId"), "selector.ingressId")?;
+    if harness == LEGACY_OWNER && ingress != INGRESS_ID {
+        return Err("selector must use the installed stop ingress".into());
     }
     let session_id = text(field(object, "sessionId"), "selector.sessionId")?;
     let conversation = text(field(object, "conversationId"), "selector.conversationId")?;
@@ -346,11 +349,11 @@ fn selector(value: &Value) -> Result<Value, String> {
         return Err("selector.cwd must be an absolute path".into());
     }
     Ok(json!({
-        "harness": "codex",
+        "harness": harness,
         "sessionId": session_id,
         "conversationId": conversation,
         "cwd": canonical_cwd(&cwd),
-        "ingressId": INGRESS_ID,
+        "ingressId": ingress,
     }))
 }
 

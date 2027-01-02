@@ -123,12 +123,13 @@ export function ragSearchWarning(evidence: RagSearchEvidence, readError?: string
   return `Результаты поиска неполные${reason ? `: ${reason}` : ""}`;
 }
 
-export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSession }: { initialQuery?: string; onInitialQueryApplied?: () => void; onOpenSession?: (harness: Harness, sessionId: string) => void }) {
+export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSession, searchHarnesses = [] }: { initialQuery?: string; onInitialQueryApplied?: () => void; onOpenSession?: (harness: Harness, sessionId: string) => void; searchHarnesses?: readonly Harness[] }) {
   const [savedPreferences] = React.useState(() => readAdvancedSearchPreferences(window.localStorage));
   const [linked] = React.useState(() => new URLSearchParams(window.location.search));
   const [settings, setSettings] = React.useState<RagSettings>();
   const [query, setQuery] = React.useState(initialQuery ?? savedPreferences.query);
-  const [selected, setSelected] = React.useState<Harness[]>(linked.has("harness") ? linked.getAll("harness").filter((h): h is Harness => ["codex","opencode","zcode"].includes(h)) : savedPreferences.harnesses);
+  const [selection, setSelection] = React.useState<Harness[] | null>(linked.has("harness") ? linked.getAll("harness") : savedPreferences.harnesses);
+  const selected = selection ?? searchHarnesses;
   const [from, setFrom] = React.useState(linked.has("q") ? linked.get("from") || "" : savedPreferences.from);
   const [to, setTo] = React.useState(linked.has("q") ? linked.get("to") || "" : savedPreferences.to);
   const [project, setProject] = React.useState(linked.has("q") ? linked.get("project") || "" : savedPreferences.project);
@@ -148,18 +149,18 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
     onInitialQueryApplied?.();
   }, [initialQuery, onInitialQueryApplied]);
   React.useEffect(() => {
-    writeAdvancedSearchPreferences(window.localStorage, { query, harnesses: selected, from, to, project });
+    writeAdvancedSearchPreferences(window.localStorage, { query, harnesses: selection, from, to, project });
     const url = new URL(window.location.href);
      url.pathname = "/search";
      url.searchParams.delete("page");
     url.searchParams.set("q", query);
     url.searchParams.delete("harness");
-    for (const harness of selected) url.searchParams.append("harness", harness);
+    for (const harness of selection ?? []) url.searchParams.append("harness", harness);
     for (const [key,value] of [["from",from],["to",to],["project",project]]) {
       if (value) url.searchParams.set(key,value); else url.searchParams.delete(key);
     }
     history.replaceState(null, "", url);
-  }, [query, selected, from, to, project]);
+  }, [query, selection, from, to, project]);
 
   const refresh = React.useCallback(async () => {
     try { setSettings(await api("/api/rag/settings")); }
@@ -172,12 +173,12 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
     return () => window.clearInterval(timer);
   }, [settings?.enabled, settings?.run?.status, refresh]);
 
-  const toggleHarness = (harness: Harness) => setSelected((current) => current.includes(harness) ? current.filter((item) => item !== harness) : [...current, harness]);
+  const toggleHarness = (harness: Harness) => setSelection(selected.includes(harness) ? selected.filter((item) => item !== harness) : [...selected, harness]);
   const search = async (event: React.FormEvent) => {
     event.preventDefault(); setBusy(true); setSearchStage("exact"); setTimings(undefined); setSearchEvidence(undefined); setExactResults([]); setSemanticResults([]); setError("");
     let evidence = initialSearchEvidence, streamStarted = false;
     try {
-      const input = { query, harnesses: selected, from: from || undefined, to: to || undefined, project: project || undefined, limit: 20 };
+      const input = { query, harnesses: selection ?? undefined, from: from || undefined, to: to || undefined, project: project || undefined, limit: 20 };
       const response = await fetch("/api/rag/search", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -243,7 +244,7 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
     } catch (reason) { const message = reason instanceof Error ? reason.message : "Поиск не выполнен"; setError(streamStarted ? ragSearchWarning(evidence, message) : message); }
     finally { setBusy(false); setSearchStage(null); }
   };
-  const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title || "Чат без названия"}</button></h3><p>{highlightSearchText(hit.text, query).map((part, partIndex) => part.match ? <mark key={partIndex}>{part.text}</mark> : part.text)}</p>{hit.directory && <small>Машина: {hit.directory.split(/[\\/]/).filter(Boolean).at(-1)}</small>}</article>);
+  const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{Object.hasOwn(labels, hit.harness) ? labels[hit.harness] : hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title || "Чат без названия"}</button></h3><p>{highlightSearchText(hit.text, query).map((part, partIndex) => part.match ? <mark key={partIndex}>{part.text}</mark> : part.text)}</p>{hit.directory && <small>Машина: {hit.directory.split(/[\\/]/).filter(Boolean).at(-1)}</small>}</article>);
   const exactPending = busy && searchStage === "exact" && !searchEvidence?.exact;
   const semanticPending = busy && searchStage !== null && !searchEvidence?.semantic;
 
@@ -252,7 +253,7 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
         <div className="rag-query-row"><input aria-label="Поиск по чатам" autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Найти слово или фразу в чатах…" /><button className="btn main" disabled={busy || !query.trim()}>{busy ? "Ищем…" : "Найти"}</button></div>
         {settings && !settings.enabled && <p className="rag-semantic-muted">Поиск по смыслу выключен. Поиск по словам работает.</p>}
         {settings?.activationProblem && <p className="rag-semantic-muted">Файл включения поиска по смыслу не принят: {settings.activationProblem}.</p>}
-        <details className="rag-filters"><summary>Фильтры</summary><div className="rag-filter-row"><fieldset><legend>Где искать</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset>
+        <details className="rag-filters"><summary>Фильтры</summary><div className="rag-filter-row"><fieldset><legend>Где искать</legend>{searchHarnesses.map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {Object.hasOwn(labels, harness) ? labels[harness] : harness}</label>)}</fieldset>
           <label className="field">Проект<input value={project} onChange={(event) => setProject(event.target.value)} placeholder="Любой проект" /></label>
           <label className="field">С даты<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
           <label className="field">По дату<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>

@@ -57,9 +57,7 @@ fn llm_policy(v: &Value, caps: &HarnessCaps) -> bool {
         || v.get("harnesses").is_some_and(|h| {
             !h.as_array().is_some_and(|a| {
                 a.iter().all(|entry| {
-                    entry.as_str().is_some_and(|id| {
-                        id == caps.harness || crate::adapters::legacy_autopilot_harness(id)
-                    })
+                    entry.as_str().is_some_and(|id| !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
                 })
             })
         })
@@ -138,7 +136,9 @@ fn mixed_selectors_validate_only_the_connected_ingress() {
         "timeout":{"mode":"hold","delayMs":0},"maxContinuationsPerSession":3,
         "card":{"includeUserMessage":true,"includeAssistantMessage":true,"includeReason":true}});
     assert!(llm_policy(&policy, &caps));
-    policy["harnesses"][0] = json!("typo");
+    policy["harnesses"][0] = json!("another");
+    assert!(llm_policy(&policy, &caps));
+    policy["harnesses"][0] = json!(" ");
     assert!(!llm_policy(&policy, &caps));
     policy["harnesses"] = json!([]);
     policy["scope"]["selectors"][0]["ingressId"] = json!("wrong");

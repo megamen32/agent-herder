@@ -15,12 +15,12 @@ import { JobsView, useJobs, type HerderJob } from "./scheduled-tasks.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
 import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalCopy, retainLocalDetailTail, canAdoptLocalDetailScope, cacheableLocalDetails, cacheableChatPage, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { useServiceTierControl } from "./service-tier-control.js";
-import { parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
+import { parseComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-permission.js";
 import { ComposerStack, useCreateSession, splitKey, outboxStatusUrl, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, sameAttachmentOwner, uploadComposerAttachments, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { pausesDetailPolling } from "./session-error-text.js";
-import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
+import { AutomationSettingsDialog, useAutomationSettings, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
 import "./tokens.css"; import "./styles.css"; import "./statistics-page.css"; import "./jobs-schedule.css";
 import "./codex-theme.css";
 import "./interface-polish.css";
@@ -450,8 +450,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
   const [stopError, setStopError] = React.useState<string>();
   const creation = useCreateSession(api);
   const {showCreateSession, setShowCreateSession} = creation;
-  // чип модели в композере: список моделей харнесса и результат смены
-  const [harnessAdapters, setHarnessAdapters] = React.useState<CabinetAdapter[]>([]);
+  const [harnessAdapters, setHarnessAdapters] = React.useState<CabinetAdapter[]>([]); const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === (activeKey && splitKey(activeKey).harness))?.capabilities;
   const [modelMenuOpen, setModelMenuOpen] = React.useState(false);
   const [modelOptions, setModelOptions] = React.useState<string[]>([]);
   const [modelOptionsLoading, setModelOptionsLoading] = React.useState(false);
@@ -628,10 +627,10 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
   // transcript is shown immediately; this light poll paints newer replies
   // without reloading the remote Chrome tab or clearing the old messages.
   React.useEffect(() => {
-    if (!activeKey || pausesDetailPolling(detailsError) || !/^(chatgpt|zai):/.test(activeKey)) return;
+    if (!activeKey || pausesDetailPolling(detailsError) || nativeCapabilities?.pollHistory !== true) return;
     const timer = window.setInterval(() => { void loadDetails(activeKey, false, false, true); }, 8_000);
     return () => window.clearInterval(timer);
-  }, [activeKey, loadDetails, detailsError]);
+  }, [activeKey, loadDetails, detailsError, nativeCapabilities?.pollHistory]);
   React.useEffect(() => {
     if(detailsReadGateRef.current.consumeScopeAdoption(linkedLocalKey,selectionRevision))return;
     if (!linkedLocalKey) {
@@ -806,7 +805,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
     }
   },[turnFocusKey,currentLocalTranscript,linkedTurnId,localTranscriptLoading,readLocalTranscript]);
   const {autopilotSession, autopilotSessionSaving, autopilotSessionError, toggleAutopilotSession, inheritAutopilotSession, refreshAutopilotSession,
-    sessionAutostart, sessionAutostartSaving, sessionAutostartError, toggleSessionAutostart, inheritSessionAutostart, refreshSessionAutostart} = useSessionAutomation(api, activeSession);
+    sessionAutostart, sessionAutostartSaving, sessionAutostartError, toggleSessionAutostart, inheritSessionAutostart, refreshSessionAutostart} = useSessionAutomation(api, activeSession, nativeCapabilities?.autopilot === true);
   const freshPage=chatPageRef.current?.key===query&&chatPageRef.current.scope===copyScope&&!(chatPage?.warming&&storedList)?chatPage:undefined, currentPage=freshPage??storedList?.value;
   const listOptions=chatPage?.options??{hosts:[],cwds:[],projects:[],harnesses:[]};
   const effectiveListSettings=currentPage?.applied??chatFilters(params,listOptions);
@@ -922,14 +921,14 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
         await loadDetails(activeKey);
         return;
       }
-      if (action === "resume" && ["codex", "zcode", "fast-agent"].includes(harness)) {
+      if (action === "resume" && nativeCapabilities?.continueByMessage === true) {
         const intent = planContinuation(continuationEntries(outboxRef.current, activeSession?.hostId), activeKey);
         if (!intent.alreadyPending && !messageDispatcherRef.current.hasPending(intent.inputId)) {
           await submitOutboxEntry(activeKey, intent.text, "queue", intent.inputId);
         }
         return;
       }
-      const result = await api<{ job?: HerderJob }>(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify({ humanRequested: action !== "stop", ...(action === "resume" && (harness === "codex" || harness === "zcode" || harness === "fast-agent") ? { message: "Продолжи текущую задачу в этой же сессии. Если задача уже завершена, кратко сообщи результат." } : {}) }) });
+      const result = await api<{ job?: HerderJob }>(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify({ humanRequested: action !== "stop" }) });
       if (action === "recover" && result.job) {
         setShowJobs(true);
         setShowStatistics(false);
@@ -963,11 +962,11 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
   }, []);
   const modelSwitchHarness = activeSession?.harness && modelSwitchSupported(harnessAdapters, activeSession.harness) ? activeSession.harness : undefined;
   const serviceTierControl = useServiceTierControl({
-    sessionId: activeSession?.id ?? "",
+    sessionId: activeSession?.id ?? "", harness: activeSession?.harness ?? "",
     hostId: directory.localHostId ?? "",
     request: api,
-    enabled: activeSession?.harness === "codex" && !remoteSelection && Boolean(directory.localHostId)
-      && (!activeSession.hostId || activeSession.hostId === directory.localHostId),
+    enabled: nativeCapabilities?.serviceTier === true && !remoteSelection && Boolean(directory.localHostId)
+      && (!activeSession?.hostId || activeSession.hostId === directory.localHostId),
   });
   const loadModelOptions = React.useCallback(async (harness: string) => {
     setModelOptionsLoading(true);
@@ -1032,8 +1031,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
   const currentImageProof = deliveredImageProof && deliveredImageProof.sessionKey === activeKey && deliveredImageProof.messages === details?.messages && deliveredImageProof.entries === scopedOutbox ? deliveredImageProof.matches : undefined;
   const chatDelivery = projectDeliveredChat(details?.session && keyOf(details.session) === activeKey ? details.messages : [], scopedOutbox, activeKey || '', currentImageProof);
   const activeOutbox = chatDelivery.pending.slice().sort((left, right) => right.createdAt - left.createdAt);
-  const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === activeSession?.harness)?.capabilities;
-  const supportsSteer = activeSession?.harness === "codex" || nativeCapabilities?.steer === true;
+  const supportsSteer = nativeCapabilities?.steer === true;
   const attachmentTarget = {hostId:activeSession?.hostId,harness:activeSession?.harness,sessionId:activeSession?.id};
   const attachmentControlRef = React.useRef<AttachmentControls>({imageInput:false,fileInput:false}), attachmentEpoch = useAttachmentEpoch(activeKey,draftHost);
   const {imageInput:supportsImages,fileInput:supportsFiles} = attachmentControlRef.current = attachmentControls(details?.attachmentDelivery, attachmentTarget, Boolean(!readOnlySession && details?.session && details.session.hostId === attachmentTarget.hostId && keyOf(details.session) === activeKey));
@@ -1120,7 +1118,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
     if(queueEdit){await saveQueueEdit();return;}
     if (attachmentsBlocked(attachmentControlRef.current, attachmentTarget, composerImages)) return setImageError(attachmentUnavailable);
     const draft = composer;
-    const text = draft.trim() || (activeSession?.harness === "chatgpt" && nativeCapabilities?.stableInputIdRequired ? "" : "Посмотрите прикреплённый файл.");
+    const text = draft.trim() || (nativeCapabilities?.attachmentCaptionRequired === false ? "" : "Посмотрите прикреплённый файл.");
     const images = composerImages; setComposerImages([]);
     setComposer((current) => current === draft ? "" : current);
     // Модель, с которой уходит это сообщение: выбранная пользователем иначе
@@ -1361,7 +1359,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
     setSessionSettingsReturn(undefined);
   };
 
-  const activeHarnessSupportsAutopilot = !activeSession || activeSession.harness in AUTOPILOT_HARNESS_LABELS;
+  const activeHarnessSupportsAutopilot = !activeSession || nativeCapabilities?.autopilot === true;
   const activeHarnessSupportsAutocontinue = !activeSession || AUTOCONTINUE_HARNESSES.has(activeSession.harness);
   const activeAutopilotEnabled = activeSession
     ? (autopilotSession?.enabled ?? false)
@@ -1399,10 +1397,10 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
   }, [goalScope]);
   const goalAllowed = !!goalScope && !showCreateSession && !readOnlySession && !archivedSession && !remoteSelection
     && (!activeSession?.hostId || activeSession.hostId === directory.localHostId);
-  const nativeGoalAllowed = goalAllowed && supportsComposerGoal(activeSession?.harness);
+  const nativeGoalAllowed = goalAllowed && nativeCapabilities?.composerGoal === true;
   const submitComposerGoal = (mode?: DeliveryMode) => {
     if (queueEdit) return false;
-    const decision = composerGoalDecision(composer, activeSession?.harness, goalAllowed);
+    const decision = composerGoalDecision(composer, nativeCapabilities?.composerGoal === true, goalAllowed);
     if (decision === "ordinary") return false;
     if (decision === "send") {
       setGoalCommandIssue(undefined);
@@ -1446,7 +1444,7 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
     {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={listStillComing(currentPage)} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{if(cachedDetails)setDetails(null);void viewCache.clear().then(()=>setCacheEpoch(n=>n+1));}} directoryStatus={(!freshPage&&storedList?storedCopyLabel(storedList.savedAt):"") || directory.error || (currentPage?.partial?"Показаны чаты машин, которые на связи.":"") ||(directory.pending?"Обновляю названия чатов…":directory.stale?"Показан сохранённый список, свежий подтягивается.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading&&!currentPage} refreshing={sessionsRefreshing && (!loading||!!currentPage)} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
       activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={openListed} />}
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
-{showSearch && <PageFrame section="search"><RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} /></PageFrame>}
+{showSearch && <PageFrame section="search"><RagSearchView searchHarnesses={harnessAdapters.filter(adapter => adapter.capabilities?.indexedSearch === true).map(adapter => adapter.id)} initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} /></PageFrame>}
     {showFleet && <PageFrame section="machines"><FleetCabinet defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} onNewChat={openCreateSession} onOpenChat={(chat) => { goTo("chat"); selectSession(`${chat.harness}:${chat.nativeSessionId}`, chat.hostId); }} activityRows={activity.snapshot.confirmed} /></PageFrame>}
     {remoteSelection&&remoteHost&&<RemoteSessionView key={JSON.stringify(remoteSelection)+copyScope+cacheEpoch} groupWork={groupThinkingTools} renderMessage={(message,elapsedMs)=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={remoteHost} scope={copyScope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
     {workSection && <WorkSectionView section={workSection} request={api} cache={viewCache} scope={copyScope} />}
@@ -1454,14 +1452,14 @@ function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSet
     {showQuota && <PageFrame section="quota"><ClaudeSigninPanel /><SubscriptionLimits request={api} /><ClaudeCoveragePanel request={api} /><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
     {showStatistics && <PageFrame section="statistics"><StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} /></PageFrame>}
     {!sectionPage && <section className="chat-pane" {...detailAttributes} style={remoteSelection?{display:'none'}:undefined}>
-      {activeSession?.hostId && !activeSession.remote && activeSession.meta?.humanStopHeld !== true && !remoteSelection && !showCreateSession &&
+      {nativeCapabilities?.autopilot === true && activeSession?.hostId && !activeSession.remote && activeSession.meta?.humanStopHeld !== true && !remoteSelection && !showCreateSession &&
         detailAttributes["data-details-verified"]==="true" && detailAttributes["data-host-id"]===activeSession.hostId && detailAttributes["data-harness"]===activeSession.harness && detailAttributes["data-native-session-id"]===activeSession.id &&
         <AutopilotChoiceStatus key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id])} target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}}/>}
-      {!detailsLoading && !cachedDetails && ["chatgpt", "zai"].includes(activeSession?.harness || "")
+      {!detailsLoading && !cachedDetails && nativeCapabilities?.pollHistory === true
         && ["unavailable","unknown-draft"].includes(details?.history?.source||"")
         && <ChatRead failure={details?.history?.source==='unknown-draft'?'Отправка первого сообщения не подтверждена.':'История чата недоступна.'} retry={()=>activeKey && void loadDetails(activeKey)}/>}
       <ChatHeader data={{showCreateSession, activeSession, showSessionList, loading, detailsLoading, detailsHydrating, setListSettings, setMobileView, setLayoutField, SHOW_DEBUG_TIMINGS, sessionsTimingMs, activeKey, latestTimingMs, hydrateTimingMs, remoteSelection, workTargetHosts, directory, layout, chatMenuContent, loadSessions, loadDetails, dedicatedSection, showInspector, setSessionSettingsReturn, setShowInspector}} />
-      {automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
+      {automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, autopilotHarnesses: new Set(harnessAdapters.filter(adapter => adapter.capabilities?.autopilot === true).map(adapter => adapter.id)), settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
       {!!details?.children?.length && <details className="subagents-panel"><summary>Субагенты <span>{details.children.length}</span></summary><div className="subagents-list">{details.children.map((child) => <button className="subagent-row" key={keyOf(child)} onClick={() => { selectSession(keyOf(child)); setMobileView("chat"); }}><span className={`status-dot status-${statusClass(child.status)}`} /><span><strong>{child.title || child.id}</strong><small>{typeof child.meta?.agentRole === "string" ? child.meta.agentRole : statusLabel(child.status)} · {child.id}</small></span></button>)}</div></details>}
       {!showCreateSession && <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
         onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlderLocalPage();}}>

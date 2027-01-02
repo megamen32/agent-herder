@@ -6,6 +6,40 @@ const ENROLL_OWNER: &str = "chatgpt";
 pub const THREAD_LINK: &str = "codex://";
 pub const WEB_HOST: &str = "claude-web";
 
+/// Shipped operator settings profiles, used when no owner profiles have been saved.
+pub fn operator_default_profiles() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "id": "profile/codex",
+            "humanName": "Профиль Codex",
+            "action": "Среда codex с моделью по умолчанию.",
+            "scope": {"kind": "mesh"},
+            "harness": THREAD_OWNER,
+            "model": "gpt-5.6-sol"
+        },
+        {
+            "id": "profile/opencode",
+            "humanName": "Профиль OpenCode",
+            "action": "Среда opencode через нативный маршрут OCX.",
+            "scope": {"kind": "mesh"},
+            "harness": HTTP_OWNER,
+            "model": "opencodex/gpt-6-luna"
+        }
+    ])
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reader {
+    #[default]
+    None,
+    Archive,
+    Yaml,
+    Store,
+    Mcp,
+    Acp,
+    External,
+}
+
 /// Harness names are opaque AHAP identifiers, not a closed enum.
 pub fn valid_harness_id(name: &str) -> bool {
     !name.is_empty() && name.len() <= 128

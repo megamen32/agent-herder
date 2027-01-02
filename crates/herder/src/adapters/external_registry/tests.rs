@@ -71,7 +71,7 @@ fn invalid_entries_fail_loudly() {
         json!([null]),
         json!([valid, valid]),
         json!(vec![valid.clone(); 13]),
-        json!([{"harness":"nope","command":"/bin/x"}]),
+        json!([{"harness":"../nope","command":"/bin/x"}]),
         json!([{"harness":"codex","command":"relative/path"}]),
         json!([{"harness":"codex","command":"/bin/x","env":{"A":1}}]),
         json!([{"harness":"codex","command":"/bin/x","env":{"A=B":"x"}}]),
@@ -80,6 +80,19 @@ fn invalid_entries_fail_loudly() {
         assert!(Registry::parse(Some(&bad.to_string())).is_err(), "{bad}");
     }
     assert!(serde_json::from_str::<Backend>("\"split\"").is_err());
+}
+
+#[test]
+fn registry_resolves_explicitly_configured_adapter_without_a_builtin_name() {
+    let harness = "fixture-adapter.v2";
+    let config = json!([{"harness":harness,"command":"/bin/fixture"}]).to_string();
+    let registry = Registry::parse(Some(&config)).unwrap();
+    let candidate = registry.resolve(harness, "fixture", Some(Backend::Rust), Path::new("/work"));
+    assert!(matches!(candidate, Ok(Route::Rust(Candidate(config))) if config.harness == harness));
+    assert!(registry.resolve("unconfigured", "fixture", Some(Backend::Rust), Path::new("/work")).is_err());
+    let declared = json!({"methods":["init","getSession"]});
+    assert!(admit(harness, &declared, &["getSession"]).is_ok());
+    assert!(matches!(admit(harness, &declared, &["sendMessage"]), Err(AhapError::Unsupported)));
 }
 
 #[test]

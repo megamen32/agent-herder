@@ -25,6 +25,7 @@ pub fn serve() -> io::Result<()> {
     }
     let driver = Driver {
         harness: HARNESS,
+        controls: controls,
         home: "FAST_AGENT_HOME",
         default_model: "responses.gpt-6.3-astra?reasoning=low",
         punctuation: b"._-:?=&/+",
@@ -105,6 +106,15 @@ fn failure(stderr: &str) -> Outcome {
     } else {
         lines.join("\n").chars().take(1024).collect()
     })
+}
+
+fn controls() -> Value {
+    json!({"continueByMessage":true})
+}
+
+#[test]
+fn declares_continuation_by_message() {
+    assert_eq!(controls()["continueByMessage"], true);
 }
 
 #[test]

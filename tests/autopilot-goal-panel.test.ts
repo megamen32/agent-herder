@@ -30,15 +30,15 @@ describe("the Rust goal-control replacement", () => {
 
 describe("native goal supervisor command routing", () => {
   it.each([
-    ["/goal ship", "opencode", true, "send"],
-    ["/goal\nship", "chatgpt", true, "send"],
-    ["/goal off", "chatgpt", true, "send"],
-    ["/goal ", "opencode", true, "local"],
-    ["/goal\tship", "chatgpt", true, "local"],
-    ["/goal ship", "codex", true, "local"],
-    ["/goal off", "opencode", false, "local"],
-    ["ordinary text /goal", "codex", true, "ordinary"],
-  ] as const)("routes %s for %s", (text, harness, allowed, expected) => expect(composerGoalDecision(text, harness, allowed)).toBe(expected));
+    ["/goal ship", true, true, "send"],
+    ["/goal\nship", true, true, "send"],
+    ["/goal off", true, true, "send"],
+    ["/goal ", true, true, "local"],
+    ["/goal\tship", true, true, "local"],
+    ["/goal ship", false, true, "local"],
+    ["/goal off", true, false, "local"],
+    ["ordinary text /goal", false, true, "ordinary"],
+  ] as const)("routes %s for %s", (text, capable, allowed, expected) => expect(composerGoalDecision(text, capable, allowed)).toBe(expected));
   it("prefills without discarding a current draft", () => {
     expect(prefillComposerGoal("")).toBe("/goal ");
     expect(prefillComposerGoal("existing draft")).toBe("/goal existing draft");

@@ -25,7 +25,7 @@ use axum::{
 use herder::application::fleet::{browser_scope, project_session, session_page, unavailable_page};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     pin::Pin,
     sync::Arc,

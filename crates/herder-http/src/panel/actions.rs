@@ -37,7 +37,7 @@ pub(super) fn routes() -> Router<Panel> {
         .route("/api/sessions/{harness}/{id}/stop", post(stop))
         .route("/api/sessions/{harness}/{id}/model", post(model))
         .route(
-            "/api/sessions/codex/{id}/service-tier",
+            "/api/sessions/{harness}/{id}/service-tier",
             get(service_tier_get).post(service_tier_set),
         )
         .route(
@@ -52,7 +52,7 @@ pub(super) fn routes() -> Router<Panel> {
         .route("/api/sessions/{harness}/{id}/rename", get(session_rename::get).post(session_rename::post))
         .route("/api/sessions/label", get(label_get).post(label_set))
         .route(
-            "/api/sessions/zcode/{id}/queue-processing",
+            "/api/sessions/{harness}/{id}/queue-processing",
             get(queue_get).post(queue_resume),
         )
 }
@@ -113,30 +113,58 @@ async fn model(
     }
 }
 
+fn control_declared(discovery: &Value, owner: &Value, key: &str) -> bool {
+    let mut matching = discovery["instances"].as_array().into_iter().flatten().filter(|row| {
+        !owner["instance_ref"].is_null() && row["instance_ref"] == owner["instance_ref"]
+            && row["node_ref"] == owner["node_ref"] && row["harness"] == owner["harness"]
+    });
+    matching.next().is_some_and(|row| row["capabilities"]["controlCapabilities"][key] == true)
+        && matching.next().is_none()
+}
+
+async fn tier_target(panel: Panel, harness: &str, host: &str, id: &str) -> Result<(Panel, Value), Error> {
+    let (panel, target) = panel.target(harness, Some(host), id).await?;
+    let discovery = panel.call("discover_instances", json!({"node_ref":host})).await?;
+    if !control_declared(&discovery, &target["owner"], "serviceTier") {
+        return Err(error(StatusCode::CONFLICT, "native_service_tier_unavailable"));
+    }
+    Ok((panel, target))
+}
+
 async fn service_tier_get(
     State(panel): State<Panel>,
-    Path(id): Path<String>,
+    Path((harness, id)): Path<(String, String)>,
     Query(query): Query<HostQuery>,
 ) -> Result<Answer, Error> {
     let host = required("hostId", query.host_id.as_deref()).map_err(|e| bad(&e))?;
-    let (panel, target) = panel.target("codex", Some(&host), &id).await?;
+    let (panel, target) = tier_target(panel, &harness, &host, &id).await?;
     let row = session_row(&panel, &target).await?;
     Ok(ok(tier_state(&row, &id)))
 }
 
 async fn service_tier_set(
     State(panel): State<Panel>,
-    Path(id): Path<String>,
+    Path((harness, id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Result<Answer, Error> {
     let tier = parse_tier(&body).map_err(|e| bad(&e))?;
-    let host = body["hostId"].as_str();
-    let (panel, target) = panel.target("codex", host, &id).await?;
+    let host = required("hostId", body["hostId"].as_str()).map_err(|e| bad(&e))?;
+    let (panel, target) = tier_target(panel, &harness, &host, &id).await?;
     let args = settings_args(&target["session_ref"], tier_settings(&tier));
     match panel.call("session_set_settings", args).await {
         Ok(receipt) => Ok(ok(tier_answer(&receipt, &tier))),
         Err(e) => Ok(failed(e)),
     }
+}
+
+#[test]
+fn service_tier_follows_the_exact_owner_declaration() {
+    let row = json!({"node_ref":"n","instance_ref":"i","harness":"fixture-adapter",
+        "capabilities":{"controlCapabilities":{"serviceTier":true}}});
+    let owner = |id| json!({"node_ref":"n","instance_ref":id,"harness":"fixture-adapter"});
+    assert!(control_declared(&json!({"instances":[row.clone()]}), &owner("i"), "serviceTier"));
+    assert!(!control_declared(&json!({"instances":[row.clone()]}), &owner("other"), "serviceTier"));
+    assert!(!control_declared(&json!({"instances":[row.clone(),row]}), &owner("i"), "serviceTier"));
 }
 
 async fn permissions_get(
@@ -246,32 +274,39 @@ async fn label_set(
     labels::handle(&panel,dir.map(|d|d.0.0),body["sessionId"].as_str(),body["harness"].as_str(),body["hostId"].as_str(),Some(patch)).await
 }
 
+async fn queue_target(panel: Panel, harness: &str, host: &str, id: &str) -> Result<Panel, Error> {
+    let (panel, target) = panel.target(harness, Some(host), id).await?;
+    let discovery = panel.call("discover_instances", json!({"node_ref":host})).await?;
+    if !control_declared(&discovery, &target["owner"], "queueProcessing") {
+        return Err(error(StatusCode::CONFLICT, "native_queue_processing_unavailable"));
+    }
+    Ok(panel)
+}
+
 async fn queue_get(
     State(panel): State<Panel>,
-    Path(id): Path<String>,
+    Path((harness, id)): Path<(String, String)>,
     Query(query): Query<HostQuery>,
 ) -> Result<Answer, Error> {
     let host = required("hostId", query.host_id.as_deref()).map_err(|e| bad(&e))?;
-    let (panel, _target) = panel.target("zcode", Some(&host), &id).await?;
-    let value = panel.call("session_queue_get", queue_get_args(&host, &id)).await?;
+    let panel = queue_target(panel, &harness, &host, &id).await?;
+    let value = panel.call("session_queue_get", queue_get_args(&host, &harness, &id)).await?;
     Ok(ok(value))
 }
 
 async fn queue_resume(
     State(panel): State<Panel>,
-    Path(id): Path<String>,
+    Path((harness, id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Result<Answer, Error> {
     let request = parse_queue_resume(&body).map_err(|e| bad(&e))?;
-    let (panel, _target) = panel
-        .target("zcode", Some(&request.host_id), &id)
-        .await?;
+    let panel = queue_target(panel, &harness, &request.host_id, &id).await?;
     match panel
-        .call("session_queue_resume", queue_resume_args(&request, &id))
+        .call("session_queue_resume", queue_resume_args(&request, &harness, &id))
         .await
     {
         Ok(core) => {
-            let (status, answer) = queue_resume_answer(&core, &request, &id);
+            let (status, answer) = queue_resume_answer(&core, &request, &harness, &id);
             Ok((status, Json(answer)))
         }
         Err(e) => Ok(failed(e)),

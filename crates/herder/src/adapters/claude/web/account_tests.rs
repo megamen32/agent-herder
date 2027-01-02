@@ -156,7 +156,7 @@ async fn an_interrupt_is_sent_once_to_the_owning_account() {
         }
         seen
     });
-    let profile = Profile::new("claude", &["init", "cancelTurn"]).unwrap().with_local_manifest().with_launcher_caps(&["quotaFallback"]);
+    let profile = Profile::new("claude", &["init", "cancelTurn"]).unwrap().with_declarations(crate::adapters::claude::web_declarations()).with_launcher_caps(&["quotaFallback"]);
     let input = br#"{"jsonrpc":"2.0","id":1,"method":"cancelTurn","params":{"id":"session_ABC"}}"#;
     let (_, Ok(Action::Invoke(call))) = profile.dispatch(Phase::Ready, input) else { panic!() };
     assert_eq!(across(&api, &dirs, &call).await.unwrap(), json!({"ok":true}));

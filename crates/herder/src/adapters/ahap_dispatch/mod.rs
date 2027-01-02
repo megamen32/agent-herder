@@ -10,7 +10,7 @@ pub mod connection;
 pub(crate) mod manifest;
 mod decode;
 pub mod stdio;
-pub use manifest::local_extensions;
+pub use manifest::{local_extensions, local_project_model_restrictions};
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Fault {
@@ -42,8 +42,7 @@ pub enum Phase {
 
 pub struct Profile<'a> {
     synthetic_queue: bool,
-    local_manifest: bool,
-    stop_hook: Option<&'a str>,
+    declared: serde_json::Map<String, Value>,
     launcher_caps: &'a [&'a str],
     quota_retry_429: bool,
     native_continuation: Option<&'static str>,
@@ -68,10 +67,9 @@ impl<'a> Profile<'a> {
         }
         Ok(Self {
             synthetic_queue: false,
-            local_manifest: false,
+            declared: serde_json::Map::new(),
             harness,
             methods,
-            stop_hook: None,
             launcher_caps: &[],
             quota_retry_429: false,
             native_continuation: None,
@@ -80,18 +78,14 @@ impl<'a> Profile<'a> {
         })
     }
 
-    pub(crate) fn with_stop_hook(mut self, ingress: &'a str) -> Self {
-        self.stop_hook = Some(ingress);
-        self
-    }
-
     pub fn with_synthetic_queue(mut self, supported: bool) -> Self {
         self.synthetic_queue = supported;
         self
     }
 
-    pub fn with_local_manifest(mut self) -> Self {
-        self.local_manifest = true;
+    /// Extra JSON fields declared by the adapter, not inferred from its identifier.
+    pub fn with_declarations(mut self, declared: Value) -> Self {
+        if let Value::Object(fields) = declared { self.declared.extend(fields); }
         self
     }
 
@@ -123,7 +117,7 @@ impl<'a> Profile<'a> {
     }
 
     pub(crate) fn initialize_result(&self) -> Value {
-        let mut caps = if self.local_manifest { manifest::declarations(self.harness) } else { json!({}) };
+        let mut caps = Value::Object(self.declared.clone());
         caps["methods"] = json!(self.methods.iter().map(|m| m.name).collect::<Vec<_>>());
         if let Some(value) = self.native_continuation {
             caps["nativeAutomaticContinuation"] = json!(value);
@@ -145,9 +139,6 @@ impl<'a> Profile<'a> {
         }
         for name in self.launcher_caps {
             caps[*name] = json!(true);
-        }
-        if let Some(id) = self.stop_hook {
-            caps["stopHook"] = json!({"ingressId":id});
         }
         if self.quota_retry_429 {
             caps["quotaWait"] = json!(true);

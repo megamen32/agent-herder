@@ -386,7 +386,7 @@ test.each([
 });
 
 /** A route of one Dot, then a model; `looks` are what herder says of the item given to the Dot. */
-async function member(looks: any[], answers: any[] = [], over: Record<string, any> = {}, available = true, run: "cron" | { takeMs?: number; lookMs?: number } = { lookMs: 1000 }) {
+async function member(looks: any[], answers: any[] = [], over: Record<string, any> = {}, available = true, run: "cron" | Parameters<typeof main>[0] = { lookMs: 1000 }, savedReviewRoute?: NonNullable<Parameters<typeof main>[0]>["reviewRoute"]) {
   let time = 0;
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("sleep", async (ms: number) => { time += ms; });
@@ -405,15 +405,32 @@ async function member(looks: any[], answers: any[] = [], over: Record<string, an
     return { heldBy: null };
   });
   vi.stubGlobal("artifact", async () => {});
-  vi.stubGlobal("state", { list: async () => [], set: async () => {} });
+  const reviewRoutes: unknown[] = [];
+  const readState = vi.fn(async (key: string) => key === "reviewRoute" ? savedReviewRoute : undefined);
+  vi.stubGlobal("state", { get: readState, list: async () => [], set: async () => {} });
   vi.stubGlobal("ask", async (prompt: string, options: any) => {
-    if (options.schema.properties.exports) return { exports: [] };
+    if (options.schema.properties.exports) {
+      reviewRoutes.push(options.route);
+      return { exports: [] };
+    }
     asked.push({ prompt, route: options.route });
     return answers.shift();
   });
   const result = await (run === "cron" ? main() : main(run));
-  return { result, calls, asked };
+  return { result, calls, asked, reviewRoutes, readState };
 }
+
+const savedReview = [{ instance: "saved-reviewer" }];
+const manualReview = [{ instance: "manual-reviewer" }];
+test.each([
+  ["cron uses the saved route", "cron", savedReview, savedReview, true],
+  ["manual route overrides saved state", { reviewRoute: manualReview }, savedReview, manualReview, false],
+  ["cron without a saved route keeps the default", "cron", undefined, [{ retries: 2 }], true],
+] satisfies [string, "cron" | Parameters<typeof main>[0], typeof savedReview | undefined, unknown, boolean][])("%s for Dot review", async (_name, run, saved, expected, readsState) => {
+  const { reviewRoutes, readState } = await member([{ step: "done", note: "checked" }], [], {}, true, run, saved);
+  expect(reviewRoutes).toEqual([expected]);
+  expect(readState.mock.calls).toEqual(readsState ? [["reviewRoute"]] : []);
+});
 
 test.each([
   ["cron", 30 * minutes],

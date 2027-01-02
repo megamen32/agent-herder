@@ -96,7 +96,7 @@ function world(answers: string[], loading = 0) {
 
 test("a message is claimed, worked on in its tab and answered once, although opening the chat was slow", async () => {
   const { calls, kept } = world(['{"actions":[{"do":"click","n":1}],"reply":""}', '{"actions":[],"reply":"1642 метра"}']);
-  expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["1642 метра"]);
+  expect(await main({ browsers: ["b"], accounts: ["fixture-account"], listenMs: 60000 })).toEqual(["1642 метра"]);
   const creates = calls.filter(c => c.name === "session_create");
   expect(creates).toHaveLength(2);
   expect(creates[0].args.request_key).toBe(creates[1].args.request_key);
@@ -105,9 +105,17 @@ test("a message is claimed, worked on in its tab and answered once, although ope
   expect(kept.get("chat:c1").session).toBe("s1");
 });
 
+test("a cron tick uses the permitted accounts from saved workflow state", async () => {
+  const { calls, kept } = world(['{"actions":[],"reply":"готово"}']);
+  kept.set("accounts", ["saved-account"]);
+  const tick = { source: "cron", event: "schedule", payload: { scheduled_at_ms: 0 }, browsers: ["b"] };
+  expect(await main(tick)).toEqual(["готово"]);
+  expect(new Set(calls.filter(c => c.name === "session_create").map(c => c.args.instance_ref))).toEqual(new Set(["saved-account"]));
+});
+
 test("a page that is still loading after a click is read again", async () => {
   const { calls } = world(['{"actions":[{"do":"click","n":1}],"reply":""}', '{"actions":[],"reply":"ок"}'], 2);
-  expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["ок"]);
+  expect(await main({ browsers: ["b"], accounts: ["fixture-account"], listenMs: 60000 })).toEqual(["ок"]);
   expect(calls.find(c => c.name === "deliver_message").args.message).toContain("text of the page");
 });
 
@@ -124,7 +132,7 @@ test.each([
 
 test("a second click waits for a new look at the page", async () => {
   const { calls } = world(['{"actions":[{"do":"click","n":1},{"do":"click","n":1}],"reply":""}', '{"actions":[],"reply":"ок"}']);
-  await main({ browsers: ["b"], listenMs: 60000 });
+  await main({ browsers: ["b"], accounts: ["fixture-account"], listenMs: 60000 });
   expect(calls.filter(c => c.name === "browser_locator")).toHaveLength(1);
   expect(calls.find(c => c.name === "deliver_message").args.message).toContain("1 more not done");
 });
@@ -132,9 +140,9 @@ test("a second click waits for a new look at the page", async () => {
 test("a conversation begun on an account no longer used goes on in a new chat on pro100", async () => {
   const { calls, kept } = world(['{"actions":[],"reply":"ок"}']);
   kept.set("chat:c1", { session: "old", account: "chatgpt-maha-srv", had: "x" });
-  expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["ок"]);
+  expect(await main({ browsers: ["b"], accounts: ["fixture-account"], listenMs: 60000 })).toEqual(["ок"]);
   expect(calls.filter(c => c.name === "deliver_message")).toEqual([]);
-  expect(new Set(calls.filter(c => c.name === "session_create").map(c => c.args.instance_ref))).toEqual(new Set(["chatgpt-pro100-srv"]));
+  expect(new Set(calls.filter(c => c.name === "session_create").map(c => c.args.instance_ref))).toEqual(new Set(["fixture-account"]));
 });
 
 test("a step on the page cut by a restart is not repeated: the model looks and goes on, and reads may be asked again", async () => {
@@ -145,7 +153,7 @@ test("a step on the page cut by a restart is not repeated: the model looks and g
     if (name === "browser_locator") throw "workflow_call_cut: herder stopped";
     return got;
   });
-  expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["уже открыто"]);
+  expect(await main({ browsers: ["b"], accounts: ["fixture-account"], listenMs: 60000 })).toEqual(["уже открыто"]);
   expect(calls.filter(c => c.name === "browser_locator").map(c => c.onCut)).toEqual(["throw"]);
   expect(calls.find(c => c.name === "deliver_message").args.message).toContain("it may have happened or not");
   const reads = calls.filter(c => ["browser_chat", "browser_dom_snapshot", "browser_content"].includes(c.name));

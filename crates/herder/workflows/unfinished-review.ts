@@ -4,8 +4,8 @@
 // state it has already read. The sessions are picked the way lead-sessions-stalled picks them:
 // running too long without activity, or ended without an answer. The list is the run result:
 // one call of workflow_result reads it back, sources included.
-// Save as unfinished-review on opencode-noticeplace-local.
-// args: { instance_ref?: string; parent?: string; stalled_minutes?: number; limit?: number }
+// Save as unfinished-review. Set the preferred reviewers in workflow state (reviewRoute).
+// args: { instance_ref?: string; parent?: string; stalled_minutes?: number; limit?: number; reviewRoute?: AskStep[] }
 //   parent           nativeSessionId of the sending lead: only its sessions are checked.
 //   stalled_minutes  how long a running session may stay silent (default 30).
 //   limit            how many of the most recently active sessions to check (default 100).
@@ -46,10 +46,6 @@ const minute = 60000;
 const perRun = 12;           // sessions of one chat: their data is small, their answers one line each
 const answerIn = 6 * minute; // the answers are short JSON about text already in the prompt
 const answerChars = 1200;    // of every last answer: the end tells what is left
-const route = [
-  { instance: "opencode-noticeplace-local", model: "opencodex/gpt-6-luna", retries: 2 },
-  { instance: "claude-code-local", model: "haiku", retries: 2 },
-];
 export const REVIEW = {
   type: "object", required: ["sessions"], additionalProperties: false, properties: { sessions: { type: "array", items: {
     type: "object", required: ["ref", "left"], additionalProperties: false,
@@ -111,7 +107,7 @@ export function join(batch: Stalled[], answers: Said[]): { left: Left[]; silent:
   return { left, silent: batch.map(one => one.session_ref).filter(ref => !left.some(row => row.ref === ref)) };
 }
 
-export default async function main(args: { instance_ref?: string; parent?: string; stalled_minutes?: number; limit?: number } = {}) {
+export default async function main(args: { instance_ref?: string; parent?: string; stalled_minutes?: number; limit?: number; reviewRoute?: AskStep[] } = {}) {
   const time = await now();
   const listing: { sessions?: SessionRow[] } = await herder("session_list", { instance_ref: args.instance_ref, parent: args.parent });
   const rows = (listing.sessions ?? [])
@@ -136,6 +132,7 @@ export default async function main(args: { instance_ref?: string; parent?: strin
   let answers: Said[] = [], failed: string | undefined;
   if (batch.length) {
     try {
+      const route: AskStep[] = args.reviewRoute ?? await state.get("reviewRoute") ?? [{ retries: 2 }];
       answers = (await ask<{ sessions: Said[] }>(question(batch), { route, schema: REVIEW, maxMs: answerIn, questions: false })).sessions;
     } catch (error) { failed = said(error); }
   }

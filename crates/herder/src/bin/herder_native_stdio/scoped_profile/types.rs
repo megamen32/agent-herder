@@ -1,4 +1,4 @@
-use super::{adapter, THREAD_OWNER};
+use super::adapter;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -52,7 +52,6 @@ pub struct OwnerProfile {
     pub executable: PathBuf,
     pub code_home: PathBuf,
     pub cwd: PathBuf,
-    #[serde(default = "codex_kind")]
     pub kind: String,
     #[serde(default)]
     pub ahap_script: Option<PathBuf>,
@@ -107,6 +106,13 @@ impl OwnerProfile {
                 .all(|name| self.ahap_env.contains_key(*name))
     }
 }
-pub(super) fn codex_kind() -> String {
-    THREAD_OWNER.into()
+
+#[test]
+fn owner_profile_does_not_infer_a_harness() {
+    use serde_json::{from_value, json};
+    let mut profile = json!({"principal":"fixture","node":"node","instance":"owner",
+        "executable":"/runner","code_home":"/home","cwd":"/work"});
+    assert!(from_value::<OwnerProfile>(profile.clone()).is_err());
+    profile["kind"] = json!("fixture-adapter");
+    assert_eq!(from_value::<OwnerProfile>(profile).unwrap().kind, "fixture-adapter");
 }

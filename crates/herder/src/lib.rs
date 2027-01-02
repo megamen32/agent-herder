@@ -48,7 +48,7 @@ pub mod adapters {
     pub mod worker_accounts;
     #[cfg(unix)]
     pub mod worker_usage;
-    pub(crate) use legacy_autopilot::legacy_autopilot_harness;
+    pub use legacy_autopilot::{LEGACY_AUTOPILOT_INGRESS, LEGACY_AUTOPILOT_OWNER, LEGACY_AUTOPILOT_SWITCHES};
     pub mod ahap;
     pub mod ahap_contract;
     pub mod ahap_dispatch;
@@ -84,6 +84,7 @@ pub mod adapters {
     pub mod harness_files;
     pub(crate) mod skill_scope;
     pub mod opencode {
+        pub mod create_manifest;
         pub mod connection;
         pub mod control;
         pub mod archive;

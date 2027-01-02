@@ -14,7 +14,7 @@ fn a_good_night_walks_the_whole_path_in_the_engine() {
     let source = compile_workflow(include_str!("../../../workflows/nightly-live-path.ts")).unwrap();
     let (mut journal, mut rows, mut ended, mut tools) = (Journal::new(), vec![], vec![], vec![]);
     for _ in 0..60 {
-        let calls = match run_step(&source, &journal, &json!({"night": "n1"})) {
+        let calls = match run_step(&source, &journal, &json!({"night": "n1", "account": "fixture-account"})) {
             StepResult::Completed(value) => {
                 assert_eq!(value["check"], json!({"kind": "ok"}));
                 assert_eq!(tools, ["session_create", "deliver_message", "session_archive"]);

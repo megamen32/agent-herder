@@ -4,6 +4,7 @@
 //! is `unknown` ("unverified"), never `denied`: the panel keeps its own check.
 use super::*;
 use axum::http::HeaderMap;
+use herder::adapters::ahap_dispatch::local_project_model_restrictions;
 
 /// Projects closed by the owner's rule, under the home of the user herder runs as.
 const RESTRICTED_PROJECT_RELATIVE: [&str; 2] = [
@@ -135,7 +136,7 @@ pub(super) fn verdicts(ask: &Ask) -> Value {
 }
 
 fn verdicts_in(ask: &Ask, roots: &[String]) -> Value {
-    let restricted = ask.harness == "opencode" && restricted_project_in(&ask.cwd, roots);
+    let restricted = local_project_model_restrictions(&ask.harness) && restricted_project_in(&ask.cwd, roots);
     let entry = if restricted {
         json!({"verdict": "unknown", "reason": "unverified"})
     } else {

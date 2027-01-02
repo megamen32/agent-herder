@@ -344,7 +344,7 @@ fn scoped_stdio_rejects_spoofed_identity_and_mutation() {
 fn owner_profile_requires_explicit_complete_protected_configuration() {
     let f = Fixture::new();
     assert!(scoped_profile::open_owner(&f.profile).is_err());
-    let profile = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"principal":"local-owner","node":"local","instance":"codex-test","executable":"/usr/bin/codex","code_home":f.root,"cwd":f.root}});
+    let profile = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"kind":"codex","principal":"local-owner","node":"local","instance":"codex-test","executable":"/usr/bin/codex","code_home":f.root,"cwd":f.root}});
     fs::write(&f.profile, profile.to_string()).unwrap();
     let opened = scoped_profile::open_owner(&f.profile).unwrap();
     assert_eq!(opened.owner.principal, "local-owner");

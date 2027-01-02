@@ -124,6 +124,16 @@ for line in sys.stdin:
         foreign[3]="another-host".into();
         assert!(matches!(swap("another_program",&args),Err(ReplaceError::Incompatible(_))));
         assert!(matches!(swap("herder_native_stdio",&foreign),Err(ReplaceError::Incompatible(_))));
+        // The binding check precedes startup even when no replacement can be launched.
+        let missing = dir.path().join("missing").join("herder_native_stdio");
+        assert!(matches!(
+            client.replace_runner(
+                RunnerLaunch { executable: missing, args: foreign },
+                Duration::from_secs(5),
+            ),
+            Err(ReplaceError::Incompatible(_))
+        ));
+        assert_eq!(client.runner_executable(), source);
         assert!(!subscribed.exists());
         for name in ["herder_native_stdio","herder_claude_ahap"]{
             swap(name,&args).unwrap();

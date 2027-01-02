@@ -21,7 +21,7 @@ const statuses = (): Record<string, SessionStatus> => ({
 const said = (list: Array<{ ref: string; left?: string }>) => ({ sessions: list.map(({ ref, left }) => ({ ref, left: left ?? `осталось доделать ${ref}`, next: "доделать и проверить" })) });
 
 function world(overrides: { ask?: (text: string) => unknown } = {}) {
-  const saved = new Map<string, any>(), prompts: string[] = [], listed: any[] = [];
+  const saved = new Map<string, any>(), prompts: string[] = [], routes: unknown[] = [], listed: any[] = [];
   vi.stubGlobal("now", async () => at);
   vi.stubGlobal("state", { get: async (key: string) => structuredClone(saved.get(key) ?? null), set: async (key: string, value: any) => void saved.set(key, structuredClone(value)) });
   vi.stubGlobal("herder", async (name: string, args: any) => {
@@ -29,9 +29,9 @@ function world(overrides: { ask?: (text: string) => unknown } = {}) {
     if (name === "session_status") return structuredClone(statuses()[args.session_ref] ?? status());
     return {};
   });
-  vi.stubGlobal("ask", async (text: string) => { prompts.push(text); return overrides.ask?.(text) ?? said([{ ref: "ses_stuck" }, { ref: "ses_dead" }]); });
+  vi.stubGlobal("ask", async (text: string, { route }: { route: unknown }) => { prompts.push(text); routes.push(route); return overrides.ask?.(text) ?? said([{ ref: "ses_stuck" }, { ref: "ses_dead" }]); });
   vi.stubGlobal("report", async (value: any) => void listed.push(value));
-  return { saved, prompts, listed };
+  return { saved, prompts, routes, listed };
 }
 
 test("a session running too long or ended without an answer counts as abandoned, a fresh one does not", () => {
@@ -64,7 +64,10 @@ test("the question names every session with its source and holds the answers as 
 
 test("one list of what is left, every row with its source, the healthy session absent", async () => {
   const w = world();
+  const route = [{ instance: "fixture-reviewer", retries: 2 }];
+  w.saved.set("reviewRoute", route);
   const answer = await main({ stalled_minutes: 30 });
+  expect(w.routes).toEqual([route]);
   expect(w.prompts).toHaveLength(1);
   expect(answer.left.map((one: Left) => [one.ref, one.left])).toEqual([["ses_stuck", "осталось доделать ses_stuck"], ["ses_dead", "осталось доделать ses_dead"]]);
   expect(answer.left.every((one: Left) => one.ref.startsWith("ses_"))).toBe(true);
@@ -100,7 +103,10 @@ test("a session that moved after its review is asked about once more and its row
 
 test("a chat that answers nothing leaves the sessions unreviewed for the next run", async () => {
   const w = world({ ask: () => ({ sessions: [] }) });
-  const answer = await main({});
+  w.saved.set("reviewRoute", [{ instance: "saved-reviewer" }]);
+  const route = [{ instance: "manual-reviewer" }];
+  const answer = await main({ reviewRoute: route });
+  expect(w.routes).toEqual([route]);
   expect(answer.left).toEqual([]);
   expect(answer.silent).toEqual(["ses_dead", "ses_stuck"]);
   expect(w.saved.get("read")).toBeUndefined();

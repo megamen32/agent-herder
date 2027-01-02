@@ -214,13 +214,22 @@ def run(home):
         with socket.socket() as test:
             test.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             test.bind(('127.0.0.1',port))
-        profile,code_home=setup(bundle,local)
+        workspace=private_dir(local/'workspace')
+        configured=os.environ.get('AGENT_HERDER_LOCAL_OWNER_PROFILE')
+        if configured:
+            profile=Path(configured).absolute()
+            private_json(profile)
+            code_home=None  # The declared owner profile supplies its own settings.
+        else:
+            profile,code_home=setup(bundle,local)
         runtime={name:private_dir(local/name) for name in ('home','tmp','leases','autopilot')}
         env={key:os.environ[key] for key in ('PATH','LANG','LC_ALL','TERM') if key in os.environ}
-        env.update(HOME=str(runtime['home']),TMPDIR=str(runtime['tmp']),CODEX_HOME=str(code_home),
+        env.update(HOME=str(runtime['home']),TMPDIR=str(runtime['tmp']),
                    HERDER_LEASE_DIR=str(runtime['leases']),AGENT_HERDER_AUTOPILOT_STATE_DIR=str(runtime['autopilot']),
                    AGENT_HERDER_COORDINATION_DB=str(local/'coordination.db'),
                    AGENT_HERDER_OAUTH_STATE=str(local/'oauth.json'))
+        if code_home is not None:
+            env['CODEX_HOME']=str(code_home)
         for key in ('AGENT_HERDER_MESHD_SOCKET', 'AGENT_HERDER_MESHD_SERVICE_SOCKET',
                     'AGENT_HERDER_MESHD_ALLOWED_PEERS', 'AGENT_HERDER_MAIL_HOME',
                     'AGENT_HERDER_TYPESCRIPT_MODULE'):
@@ -236,7 +245,7 @@ def run(home):
         with os.fdopen(os.open(log,flags,0o600),'w') as stream:
             process=subprocess.Popen([str(bundle/'bin/herder-http'),'--trusted-owner-profile',str(profile),
                 '--listen',address,'--web-root',str(bundle/'web-static')],env=env,stdout=stream,
-                stderr=subprocess.STDOUT,start_new_session=True,cwd=local/'workspace')
+                stderr=subprocess.STDOUT,start_new_session=True,cwd=workspace)
             def stop(signum,_frame):
                 if process.poll() is None:
                     process.send_signal(signum)
@@ -266,7 +275,7 @@ def run(home):
                 print(f'Healthy local cabinet: http://{address}/',flush=True)
                 owner = private_json(profile).get('owner', {})
                 selected = None if owner.get('executable') == '/bin/false' else Path(owner.get('executable', ''))
-                if owner.get('kind') == 'codex' and selected is not None:
+                if code_home is not None and owner.get('kind') == 'codex' and selected is not None:
                     print(f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(code_home))} codex login',flush=True)
                 print(harness_status(owner.get('kind', 'none'), selected),flush=True)
                 print('Keep this terminal open; Ctrl-C stops this cabinet. Updates never stop active sessions.',flush=True)

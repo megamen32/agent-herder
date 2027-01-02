@@ -45,7 +45,7 @@ import {projectDeliveredChat} from '../delivered-chat.js';
 import {QuotaStopLine} from '../quota-recovery-controls.js';
 type DotDisplay = {harness?:string;meta?:unknown};
 function dotObservation(session: DotDisplay | undefined) {
- return session?.harness==='chatgpt' ? session.meta as {dotDisplayActivity?:unknown;dotDisplayObservedAtMs?:unknown}|undefined : undefined;
+ return session?.meta as {dotDisplayActivity?:unknown;dotDisplayObservedAtMs?:unknown}|undefined;
 }
 /** Presentation only. Native status continues to control sends and stops. */
 export function dotDisplayActivity(session: DotDisplay | undefined, now=Date.now()): 'running'|'idle'|'unknown'|undefined {
@@ -79,14 +79,13 @@ type QueueResumeSubmissionPayload={target:QueueProcessingTarget;inputId:string;s
 type QueueResumeJobResult={ok:boolean;status:'accepted'|'stale-no-write'|'unknown'|'not-submitted';inputId:string;target?:QueueProcessingTarget;state?:unknown;outcome?:string;error?:string;nonRetryable?:boolean};
 type QueueJobRead={job:{id:string;state:string;result?:unknown;error?:string}};
 const sameQueueTarget=(left:QueueProcessingTarget|undefined,right:QueueProcessingTarget):boolean=>Boolean(left&&left.hostId===right.hostId&&left.harness===right.harness&&left.sessionId===right.sessionId);
-const queueTargetPath=(target:QueueProcessingTarget):string=>`/api/sessions/zcode/${encodeURIComponent(target.sessionId)}/queue-processing?hostId=${encodeURIComponent(target.hostId)}`;
+const queueTargetPath=(target:QueueProcessingTarget):string=>`/api/sessions/${encodeURIComponent(target.harness)}/${encodeURIComponent(target.sessionId)}/queue-processing?hostId=${encodeURIComponent(target.hostId)}`;
 const queueStateForUi=(target:QueueProcessingTarget,state:NativeQueueProcessingState,canResume:boolean,error?:string):QueueProcessingState=>({
  ...target,scope:'session',loaded:state.loaded===true,canResume:canResume&&state.loaded===true,capability:state.capability,
  revision:state.baseRevision,autoDrain:state.autoDrain,pendingCount:state.pendingCount,oldestQueueItemId:state.oldestQueueItemId,
  nativeStatus:state.nativeState,...(error?{reason:error}:{})
 });
 export async function readSessionQueueProcessing(target:QueueProcessingTarget,fetcher:typeof fetch=fetch):Promise<QueueProcessingRead>{
- if(target.harness!=='zcode')return{available:false,reason:'Native queue processing is available only for ZCode sessions.'};
  const response=await fetcher(queueTargetPath(target),{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(10_000)});
  const payload=await response.json().catch(()=>undefined) as QueueProcessingReadPayload|{error?:string}|undefined;
  if(!response.ok)throw new Error((payload as {error?:string}|undefined)?.error||'Состояние native-очереди недоступно.');
@@ -154,7 +153,6 @@ export async function submitSessionQueueProcessing(
  request:{inputId:string;expectedRevision:number},
  options:{fetcher?:typeof fetch;pause?:(ms:number)=>Promise<void>;now?:()=>number;maxWaitMs?:number}={}
 ):Promise<QueueProcessingResumeResult>{
- if(target.harness!=='zcode')throw new Error('Эта среда не поддерживает управление native-очередью.');
  const fetcher=options.fetcher??fetch,pause=options.pause??(ms=>new Promise(resolve=>setTimeout(resolve,ms))),now=options.now??Date.now,maxWaitMs=options.maxWaitMs??12_000;
  const post=await fetcher(queueTargetPath(target),{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'content-type':'application/json'},body:JSON.stringify({hostId:target.hostId,inputId:request.inputId,expectedRevision:request.expectedRevision}),signal:AbortSignal.timeout(10_000)});
  const submission=decodeQueueResumeSubmission(post.status,await post.json().catch(()=>undefined),target,request);
@@ -304,10 +302,9 @@ export async function fetchIntegratorTranscriptPage(input:{
   throw new Error('Ответ истории не относится к выбранной сессии и машине.');
  }
  if(latest){
-  const nativeExport=address.harness!=='codex' && page.source==='native-complete-export';
-  const eventPage=nativeExport || (address.harness==='codex' && page.source==='codex-rollout');
+  const eventPage=page.source==='native-complete-export'||page.source==='codex-rollout';
   const rows=eventPage?page.events:page.items;
-  if(page.order!=='latest'||(!eventPage&&(address.harness!=='codex'||page.source!=='codex-app-server'))||!Array.isArray(rows)||rows.length>limit
+  if(page.order!=='latest'||(!eventPage&&page.source!=='codex-app-server')||!Array.isArray(rows)||rows.length>limit
    ||(page.nextCursor!==null&&(!validHistoryCursor(page.nextCursor)||page.nextCursor===cursor||!rows.length))||page.complete!==(page.nextCursor===null)){
    throw new Error('Машина не вернула запрошенную страницу последних событий.');
   }
@@ -318,7 +315,10 @@ export async function fetchIntegratorTranscriptPage(input:{
  return value;
 }
 
-export function RemoteSessionView({address,host,scope,cache,onClose,groupWork,renderMessage}:{address:MeshAddress;host:FleetHost;scope:string;cache:SessionViewCache;onClose:()=>void;groupWork?:boolean;renderMessage?:(message:SessionMessageView,elapsedMs?:number)=>ReactNode}){
+// Host-local declarations from the fleet directory. Older peers may omit the field.
+type QueueAwareHost = FleetHost & {queueHarnesses?: readonly string[]};
+
+export function RemoteSessionView({address,host,scope,cache,onClose,groupWork,renderMessage}:{address:MeshAddress;host:QueueAwareHost;scope:string;cache:SessionViewCache;onClose:()=>void;groupWork?:boolean;renderMessage?:(message:SessionMessageView,elapsedMs?:number)=>ReactNode}){
  const captured=useMemo(()=>Object.freeze({...address}),[address.hostId,address.harness,address.nativeSessionId]);
  const storage=useMemo(()=>remoteSessionStorage(window.localStorage,scope,captured),[scope,captured]);
  const key=JSON.stringify([captured.hostId,captured.harness,captured.nativeSessionId]);
@@ -419,7 +419,7 @@ export function RemoteSessionView({address,host,scope,cache,onClose,groupWork,re
   {currentTranscript && freshHistory && session && <QuotaStopLine proof={currentTranscript.quotaStop} status={session.status} held={session.meta?.humanStopHeld}
     timestamps={[...displayMessages.map(row=>row.message.timestamp),...(currentView?.details.messages??[]).map(message=>message.timestamp)]}
     pending={sending || !!action || actionUnknown || entries.some(entry => entry.createdAt >= (currentTranscript.quotaStop?.observedAtMs ?? 0))}/>}
-  <div className="composer-stack"><SessionQuestions target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}}/>{captured.harness==='zcode'&&<QueueProcessingControl target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}{projection.pending.map(entry=><article className={`composer-outbox-entry status-${entry.status}`} key={entry.inputId}><div className="composer-outbox-meta"><span>{outboxStatusLabel(entry.status)}</span>{entry.status==='unknown'&&<button type="button" onClick={()=>void check(entry)}>Проверить доставку</button>}</div><div className="composer-outbox-text">{entry.text}</div>{entry.error&&<small>{entry.error}</small>}</article>)}
+  <div className="composer-stack"><SessionQuestions target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}}/>{host.queueHarnesses?.includes(captured.harness)&&<QueueProcessingControl target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}{projection.pending.map(entry=><article className={`composer-outbox-entry status-${entry.status}`} key={entry.inputId}><div className="composer-outbox-meta"><span>{outboxStatusLabel(entry.status)}</span>{entry.status==='unknown'&&<button type="button" onClick={()=>void check(entry)}>Проверить доставку</button>}</div><div className="composer-outbox-text">{entry.text}</div>{entry.error&&<small>{entry.error}</small>}</article>)}
   {away&&<button type="button" className="scroll-latest" aria-label="К последним сообщениям" onClick={()=>scroll.current?.scrollTo(0,scroll.current.scrollHeight)}>↓</button>}
   {readOnly&&!cached&&!currentView?.details.historyUnavailable&&<p className="chat-notice">Здесь доступно только чтение. Откройте чат на исходной машине.</p>}
   {available&&<form className="composer" onSubmit={e=>e.preventDefault()}><div className="composer-left"><select aria-label="Режим отправки" value={mode} onChange={e=>setMode(e.target.value as DeliveryMode)}><option value="queue">После ответа</option><option value="steer">В текущий ход</option></select></div><textarea aria-label="Сообщение удалённой сессии" placeholder={readOnly?'История доступна только для чтения':available?'Работайте с агентом':'Подключаю выбранную сессию…'} value={text} disabled={!available} onChange={e=>setText(e.target.value)} onKeyDown={e=>{if(isComposerSubmitShortcut(e)){e.preventDefault();void submit();}}}/><VoiceComposerControl key={key} sessionKey={key} disabled={!available||sending} onTranscript={transcript=>setText(current=>current?`${current}${current.endsWith('\n')?'':'\n'}${transcript}`:transcript)}/><ComposerSendControl disabled={!available||!text.trim()} busy={sending} onSend={nextMode=>{if(nextMode)setMode(nextMode);void submit(nextMode??mode);}} title={mode==='queue'?'Отправить после ответа агента':'Передать в текущий ход агента'}/></form>}</div>

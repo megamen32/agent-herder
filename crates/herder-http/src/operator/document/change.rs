@@ -12,6 +12,17 @@ fn entries(v: &Value) -> Result<Vec<(&String, &Value)>> {
     Ok(v.as_object().ok_or_else(bad)?.iter().collect())
 }
 
+fn profile_harness(profile: &Value) -> Result<&str> {
+    profile["harness"].as_str().map(str::trim).filter(|s| herder::domain::adapter::valid_harness_id(s)).ok_or_else(bad)
+}
+
+#[test]
+fn a_new_profile_requires_a_named_environment() {
+    assert_eq!(profile_harness(&json!({"harness":" fixture-adapter "})).ok(), Some("fixture-adapter"));
+    assert!(profile_harness(&json!({})).is_err());
+    assert!(profile_harness(&json!({"harness":" "})).is_err());
+}
+
 fn check_env(key: &str, v: &Value) -> Result<()> {
     if !valid_key(key) {
         return Err(bad());
@@ -111,7 +122,7 @@ impl Document {
             let mut list = self.json(PROFILES, profiles())?;
             for p in body["profiles"].as_array().ok_or_else(bad)? {
                 let id = p["id"].as_str().filter(|v| !v.is_empty()).ok_or_else(bad)?;
-                let mut next = json!({"id":id,"humanName":p["humanName"].as_str().unwrap_or(id),"action":p["action"].as_str().unwrap_or("Профиль ИИ."),"scope":{"kind":"mesh"},"harness":p["harness"].as_str().unwrap_or("codex")});
+                let mut next = json!({"id":id,"humanName":p["humanName"].as_str().unwrap_or(id),"action":p["action"].as_str().unwrap_or("Профиль ИИ."),"scope":{"kind":"mesh"},"harness":profile_harness(p)?});
                 for f in ["scope", "model", "fallbackModels", "allowedTools", "limits"] {
                     if let Some(v) = p.get(f) {
                         next[f] = v.clone()

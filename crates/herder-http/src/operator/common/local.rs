@@ -189,17 +189,7 @@ pub(super) fn document(c: &Context, role: &str) -> io::Result<Value> {
     Ok(doc)
 }
 pub(super) fn valid_policy(p: &Value) -> bool {
-    const HARNESSES: [&str; 9] = [
-        "opencode",
-        "claude",
-        "codex",
-        "qoder",
-        "hermes",
-        "zcode",
-        "fast-agent",
-        "chatgpt",
-        "zai",
-    ];
+    use herder::domain::adapter::valid_harness_id;
     let Some(fields) = p.as_object() else {
         return false;
     };
@@ -228,9 +218,9 @@ pub(super) fn valid_policy(p: &Value) -> bool {
     };
     let mut seen = std::collections::BTreeSet::new();
     p["version"] == 1
-        && HARNESSES.contains(&preferred)
+        && valid_harness_id(preferred)
         && models.iter().all(|(k, v)| {
-            HARNESSES.contains(&k.as_str())
+            valid_harness_id(k)
                 && v.as_str().is_some_and(|s| {
                     !s.trim().is_empty()
                         && s.encode_utf16().count() <= 256
@@ -464,4 +454,12 @@ fn migrate_legacy(c: &Context, s: &mut Value) -> io::Result<()> {
         write_state(c, s)?
     }
     Ok(())
+}
+
+#[test]
+fn synchronized_policy_keeps_configured_adapter_ids() {
+    let policy = |id: &str| json!({"version":1,"allowedHarnesses":[id],"preferredHarness":id,
+        "models":{(id):"fixture/model"}});
+    assert!(valid_policy(&policy("fixture-adapter")));
+    assert!(!valid_policy(&policy("../escape")));
 }

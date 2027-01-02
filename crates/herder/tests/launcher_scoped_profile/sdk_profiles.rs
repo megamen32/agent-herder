@@ -14,7 +14,7 @@ fn real_sdk_owner_stdio_create_task_and_reopened_messages() {
     let codex = std::env::var("HERDER_TEST_CODEX_BIN").unwrap();
     let binary = std::env::var("HERDER_OWNER_NATIVE_BINARY").unwrap();
     let probe = std::env::var("HERDER_OWNER_SDK_PROBE").unwrap();
-    let profile = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"principal":"isolated-owner","node":"isolated-node","instance":"isolated-codex","executable":codex,"code_home":home,"cwd":f.root}});
+    let profile = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"kind":"codex","principal":"isolated-owner","node":"isolated-node","instance":"isolated-codex","executable":codex,"code_home":home,"cwd":f.root}});
     fs::write(&f.profile, profile.to_string()).unwrap();
     let marker = format!(
         "HERDER_OWNER_INPUT_{}",

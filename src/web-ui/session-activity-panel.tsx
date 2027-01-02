@@ -173,12 +173,12 @@ function useScopedAutomation<T extends SessionAutomationValue>(api: AutomationAp
 }
 
 /** Session policy reads and writes keep the selection that originated them, including after global saves. */
-export function useSessionAutomation(api: AutomationApi, session: HerderSession | undefined) {
+export function useSessionAutomation(api: AutomationApi, session: HerderSession | undefined, canUseAutopilot: boolean) {
   // A new visit gets a new token even when it returns to the same native id.
   const scope = React.useMemo<AutomationScope | undefined>(() => session ? {
     harness: session.harness, id: session.id,
   } : undefined, [session?.harness, session?.id]);
-  const autopilot = useScopedAutomation<WebAutopilotSession>(api, scope, session?.cwd ?? "", "autopilot", Boolean(scope && scope.harness in AUTOPILOT_HARNESS_LABELS));
+  const autopilot = useScopedAutomation<WebAutopilotSession>(api, scope, session?.cwd ?? "", "autopilot", Boolean(scope && canUseAutopilot));
   const autostart = useScopedAutomation<WebSessionAutostart>(api, scope, session?.cwd ?? "", "session-autostart", Boolean(scope && AUTOCONTINUE_HARNESSES.has(scope.harness)));
   return {
     autopilotSession: autopilot.value, autopilotSessionSaving: autopilot.saving, autopilotSessionError: autopilot.error,

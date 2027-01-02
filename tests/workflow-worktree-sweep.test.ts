@@ -148,7 +148,11 @@ test("what is only in the folder goes into git, then the folder goes, and unfini
     expect(existsSync(dirty)).toBe(true);
     expect([...w.saved, ...w.items]).toEqual([]);
 
-    const said = await main() as any;
+    const reviewRoute = [
+      { instance: "test-primary", model: "test-model", retries: 2 },
+      { instance: "test-fallback", retries: 2 },
+    ];
+    const said = await main({ reviewRoute }) as any;
     expect(said.stays).toEqual({ [linked]: "in use", [locked]: "locked", [nested]: "another repository inside", [edited]: "still in work" });
     expect(said.removed.sort()).toEqual([clean, dirty, gone, local].sort());
     expect([dirty, clean, local].map(existsSync)).toEqual([false, false, false]);
@@ -162,11 +166,8 @@ test("what is only in the folder goes into git, then the folder goes, and unfini
     expect(w.git(w.repo, "ls-tree", "-r", "--name-only", ref)).not.toContain("node_modules");
     expect(w.git(w.repo, "rev-parse", "local")).toBe(head);
 
-    // Luna read both works; the pushed branches never carry the ignored file.
-    expect(w.routes).toEqual([[
-      { instance: "fast-agent-local", model: "opencodex/gpt-6-luna", retries: 2, cwd: w.repo },
-      { instance: "claude-code-local", model: "haiku", retries: 2, cwd: w.repo },
-    ]]);
+    // The configured route reads both works in their repository.
+    expect(w.routes).toEqual([[...reviewRoute.map(place => ({ ...place, cwd: w.repo }))]]);
     expect(w.items).toMatchObject([{ topic: "app", state: "open", needsOwner: true, text: expect.stringContaining("on origin") }]);
     const branches = w.git(join(w.home, origin), "for-each-ref", "--format=%(refname:short)", "refs/heads/leftover").split("\n");
     expect(branches).toHaveLength(2);

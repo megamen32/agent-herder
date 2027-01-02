@@ -67,9 +67,21 @@ npm run build
 
 ## Use a custom owner profile
 
-Follow the [isolated setup](dev-instance.md) to create a separate owner profile,
-state directory and lease directory. Replace the sample path with your protected
-profile:
+Follow the [isolated setup](dev-instance.md) to create a separate trusted owner
+profile with explicit `owner.kind`, state directory and lease directory. For an
+installed local console, pass the protected profile before starting it:
+
+```sh
+export AGENT_HERDER_LOCAL_OWNER_PROFILE=/absolute/path/to/owner-profile.json
+python3 ~/.local/share/agent-herder/current/start-local.py ~/.local/share/agent-herder
+```
+
+The same environment variable works with `install.sh --start-local`. In this mode
+the launcher neither creates nor changes a default Codex profile. Existing owner
+files without `kind` need an explicit value before upgrading; use the adapter
+that already owns the profile, not the name of the machine.
+
+For a source checkout, replace the sample path with your protected profile:
 
 ```sh
 npm start -- --trusted-owner-profile /protected/owner.json --listen 127.0.0.1:18787 --web-root dist/web-static

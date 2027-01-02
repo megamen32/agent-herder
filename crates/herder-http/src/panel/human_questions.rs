@@ -124,7 +124,7 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         asked.insert(name.clone());
         let (rows,mut said)=why::rows(result.as_ref());
         for row in &rows {
-            if let Some(item)=codex_row(row) {insert(item,&name);} else {said=Some(why::UNREADABLE_ROW.into());}
+            if let Some(item)=codex_row(row, &source.host, &source.harness) {insert(item,&name);} else {said=Some(why::UNREADABLE_ROW.into());}
         }
         why::note(&name,said.as_deref());
         if said.is_some() {failed.insert(name);}
@@ -139,7 +139,7 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         asked.insert(name.clone());
         let (rows,mut said)=why::rows(result.as_ref());
         for row in &rows {
-            if let Some(mut item)=claude_row(row,host) {
+            if let Some(mut item)=claude_row(row,host,&source.harness) {
                 item["origin"]=json!(name);
                 let id=item["id"].as_str().unwrap().to_owned();
                 if claude_items.insert(id.clone(),item).is_some() {ambiguous.insert(id);said=Some("the same question from two sources".into());}
@@ -218,16 +218,16 @@ fn ordinary_row(row:&Value)->Option<Value> {
     Some(item)
 }
 
-fn codex_row(row:&Value)->Option<Value> {
+fn codex_row(row:&Value,expected_host:&str,harness:&str)->Option<Value> {
     let id=row["id"].as_str().filter(|id|valid_codex_id(id))?;
     let kind=row["kind"].as_str()?;
     let secret=kind=="secret";
     if !matches!(kind,"user"|"secret") || row["source"]!="codex" || row["status"]!="pending"
-        || row["read_only"].as_bool()!=Some(secret) || row["session"]["harness"]!="codex" {return None;}
+        || row["read_only"].as_bool()!=Some(secret) || row["session"]["harness"]!=harness || row["session"]["hostId"]!=expected_host {return None;}
     let host=row["session"]["hostId"].as_str()?;
     let native=row["session"]["nativeSessionId"].as_str()?;
     let mut item=json!({"id":id,"kind":kind,"source":"codex","status":"pending","read_only":secret,
-        "session":{"hostId":host,"harness":"codex","nativeSessionId":native}});
+        "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
     if let Some(title)=row["session"]["title"].as_str() { item["session"]["title"]=json!(title); }
     if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
     if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
@@ -252,7 +252,7 @@ struct CodexSession {host_id:String,harness:String,native_session_id:String}
 struct CodexAnswer {id:String,session:CodexSession,answers:BTreeMap<String,String>}
 async fn codex_answer(State(panel):State<Panel>,Json(answer):Json<CodexAnswer>)->Result<(StatusCode,Json<Value>),Error> {
     let CodexAnswer{id,session:CodexSession{host_id,harness,native_session_id},answers}=answer;
-    if !valid_codex_id(&id)||harness!="codex"||host_id.is_empty()||native_session_id.is_empty()||answers.is_empty()||answers.len()>32
+    if !valid_codex_id(&id)||host_id.is_empty()||native_session_id.is_empty()||answers.is_empty()||answers.len()>32
         || answers.iter().any(|(key,value)|key.is_empty()||key.len()>256||value.trim().is_empty()||value.len()>4096) {
         return Err(error(StatusCode::BAD_REQUEST,"invalid_codex_question_answer"));
     }
@@ -260,6 +260,9 @@ async fn codex_answer(State(panel):State<Panel>,Json(answer):Json<CodexAnswer>)-
     let (Some(session_ref),Some(instance_ref))=(mapping["session_ref"].as_str(),mapping["owner"]["instance_ref"].as_str()) else {
         return Err(error(StatusCode::NOT_FOUND,"unknown session"));
     };
+    if panel.server.now().question_adapter()!=Some(QuestionAdapter::Codex) {
+        return Err(error(StatusCode::CONFLICT,"codex_question_unavailable"));
+    }
     let result=panel.server.now().panel_codex_answer(instance_ref.into(),host_id,harness,session_ref.into(),native_session_id,id,answers).await;
     let Some(result)=result else {return Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))));};
     let data=result.structured_content.unwrap_or_default();
@@ -279,10 +282,10 @@ fn bounded(value:&str,limit:usize)->bool {
 fn field_id(value:&str)->bool {
     bounded(value,256)&&!matches!(value,"__proto__"|"constructor"|"prototype")
 }
-fn claude_row(row:&Value,expected_host:&str)->Option<Value> {
+fn claude_row(row:&Value,expected_host:&str,harness:&str)->Option<Value> {
     let id=row["id"].as_str().filter(|id|valid_claude_id(id))?;
     if row["source"]!="claude"||row["kind"]!="user"||row["status"]!="pending"||row["read_only"]!=false||
-        row["session"]["harness"]!="claude" {return None;}
+        row["session"]["harness"]!=harness {return None;}
     let host=row["session"]["hostId"].as_str().filter(|h|*h==expected_host&&bounded(h,512))?;
     let native=row["session"]["nativeSessionId"].as_str().filter(|s|bounded(s,512))?;
     let fields=row["fields"].as_array()?;
@@ -300,7 +303,7 @@ fn claude_row(row:&Value,expected_host:&str)->Option<Value> {
         projected.push(json!({"id":fid,"question":question,"options":options,"descriptions":field["descriptions"],"allow_free_text":false,"multi_select":multi}));
     }
     Some(json!({"id":id,"kind":"user","source":"claude","status":"pending","read_only":false,
-        "session":{"hostId":host,"harness":"claude","nativeSessionId":native},"fields":projected}))
+        "session":{"hostId":host,"harness":harness,"nativeSessionId":native},"fields":projected}))
 }
 
 #[derive(Deserialize)]
@@ -308,7 +311,7 @@ fn claude_row(row:&Value,expected_host:&str)->Option<Value> {
 struct ClaudeAnswer {id:String,session:CodexSession,answers:BTreeMap<String,Vec<String>>}
 async fn claude_answer(State(panel):State<Panel>,Json(answer):Json<ClaudeAnswer>)->Result<(StatusCode,Json<Value>),Error> {
     let ClaudeAnswer{id,session:CodexSession{host_id,harness,native_session_id},answers}=answer;
-    if !valid_claude_id(&id)||harness!="claude"||!bounded(&host_id,512)||!bounded(&native_session_id,512)||
+    if !valid_claude_id(&id)||!bounded(&host_id,512)||!bounded(&native_session_id,512)||
         answers.is_empty()||answers.len()>32||answers.iter().any(|(key,values)|
             !field_id(key)||values.is_empty()||values.len()>64||values.iter().any(|v|!bounded(v,4096))||
             values.iter().collect::<BTreeSet<_>>().len()!=values.len()) {
@@ -322,6 +325,9 @@ async fn claude_answer(State(panel):State<Panel>,Json(answer):Json<ClaudeAnswer>
     let (Some(session_ref),Some(instance_ref))=(mapping["session_ref"].as_str(),mapping["owner"]["instance_ref"].as_str()) else {
         return Err(error(StatusCode::CONFLICT,"claude_question_unavailable"));
     };
+    if panel.server.now().question_adapter()!=Some(QuestionAdapter::Claude) {
+        return Err(error(StatusCode::CONFLICT,"claude_question_unavailable"));
+    }
     let result=panel.server.now().panel_claude_answer(instance_ref.into(),host_id,harness,session_ref.into(),native_session_id,id,answers).await;
     let Some(result)=result else {return Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))));};
     let data=result.structured_content.unwrap_or_default();
@@ -436,7 +442,8 @@ mod tests {
         let row=json!({"id":id,"kind":"secret","source":"codex","status":"pending","read_only":true,
             "session":{"hostId":"h","harness":"codex","nativeSessionId":"n"},"question":"private",
             "fields":[{"id":"secret","question":"DO_NOT_EXPOSE"}]});
-        let item=codex_row(&row).unwrap();
+        let item=codex_row(&row,"h","codex").unwrap();
+        assert!(codex_row(&row,"wrong-host","codex").is_none());
         assert!(item.get("fields").is_none());
         assert!(item.get("question").is_none());
         assert!(!item.to_string().contains("DO_NOT_EXPOSE"));

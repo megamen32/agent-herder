@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { complete, number, people, report, turnPrompt, type Args, type Complaint, type Person, type Problem, type Result } from "../crates/herder/workflows/focus-group.js";
+import main, { complete, defaultPeople, number, report, turnPrompt, type Args, type Complaint, type Person, type Problem, type Result } from "../crates/herder/workflows/focus-group.js";
 import { atHome, mayPass, readable, wholePage } from "../crates/herder/workflows/focus-group-browser.mjs";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -73,6 +73,7 @@ function installWorld(failAll = false) {
   vi.stubGlobal("now", async () => 123);
   vi.stubGlobal("exec", async ({ argv, stdin }: any) => {
     const script = argv[2];
+    if (script.endsWith('printf %s "$HOME"')) return { exitCode: 0, stdout: "/home/fixture", stderr: "", timedOut: false };
     const endpoint = argv.at(-1);
     if (endpoint === "open") {
       const input = JSON.parse(stdin);
@@ -99,18 +100,21 @@ test("one failed tester and failed merge still produce report and an L item", as
   expect(world.steps).toEqual(["tester-boss", "tester-broken"]);
   expect(world.artifacts).toHaveLength(1);
   expect(world.goals).toMatchObject([["goal_set", { topic: "focus-group", size: "L", state: "open" }]]);
+  expect(result.dir).toBe("/home/fixture/agents-projects/focus-group/runs/r123");
   expect(result.complaints).toBe(1);
 });
 
-test("focus group asks Luna through FastAgent for text, screenshots, and the final report", async () => {
+test("focus group uses the configured routes for screenshots and the final report", async () => {
   const world = installWorld();
-  await main({ ...args, people: people.filter(tester => tester.name === "phone") });
+  const route = [{ instance: "test-reviewer", model: "test-model" }];
+  const people = defaultPeople(route, route).filter(tester => tester.name === "phone");
+  await main({ ...args, people, textRoute: route, visualRoute: route });
   expect(world.calls).toHaveLength(3);
   expect(world.calls[1].prompt).toContain("Open these screenshots");
   expect(world.calls[2].prompt).toContain("Several people tried");
   for (const { route } of world.calls) {
     expect(route.find((place: any) => place.model)).toMatchObject({
-      instance: "fast-agent-local", model: "opencodex/gpt-6-luna",
+      instance: "test-reviewer", model: "test-model",
     });
   }
 });

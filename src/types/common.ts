@@ -154,7 +154,7 @@ export interface HarnessCapabilities {
   stableInputIdRequired?: boolean;
   imageInput?: boolean;
   fileInput?: boolean;
-  steer?: boolean;
+  steer?: boolean; serviceTier?: boolean; composerGoal?: boolean; autopilot?: boolean; continueByMessage?: boolean; pollHistory?: boolean; indexedSearch?: boolean; attachmentCaptionRequired?: boolean; queueProcessing?: boolean;
   cancelTurn: boolean;
   detach: boolean;
   resume: boolean;

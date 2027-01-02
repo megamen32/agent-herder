@@ -6,11 +6,19 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 /// Control keys the UI reads (`HarnessCapabilities` in `src/types/common.ts`).
-const CONTROL_KEYS: [&str; 14] = [
+const CONTROL_KEYS: &[&str] = &[
     "stableInputIdRequired",
     "imageInput",
     "fileInput",
     "steer",
+    "serviceTier",
+    "queueProcessing",
+    "continueByMessage",
+    "composerGoal",
+    "autopilot",
+    "pollHistory",
+    "attachmentCaptionRequired",
+    "indexedSearch",
     "cancelTurn",
     "detach",
     "resume",
@@ -25,16 +33,24 @@ const CONTROL_KEYS: [&str; 14] = [
 
 /// Only the boolean declarations the UI can act on; anything else is dropped, never inferred.
 pub(super) fn control_capabilities(declared: &Value) -> Option<Value> {
-    let control = declared.get("controlCapabilities")?.as_object()?;
-    let picked: Map<String, Value> = CONTROL_KEYS
+    let control = declared.get("controlCapabilities").and_then(Value::as_object);
+    let stop_hook = declared.pointer("/stopHook/ingressId").and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
+    if control.is_none() && !stop_hook {
+        return None;
+    }
+    let mut picked: Map<String, Value> = CONTROL_KEYS
         .iter()
         .filter_map(|key| {
             control
-                .get(*key)
+                .and_then(|object| object.get(*key))
                 .and_then(Value::as_bool)
                 .map(|flag| ((*key).to_owned(), json!(flag)))
         })
         .collect();
+    if stop_hook {
+        picked.entry("autopilot").or_insert(json!(true));
+    }
     Some(Value::Object(picked))
 }
 
@@ -128,6 +144,8 @@ mod tests {
             (json!({}), None),
             (json!({"controlCapabilities": null}), None),
             (json!({"controlCapabilities": []}), None),
+            (json!({"stopHook":{"ingressId":"test-hook"}}), Some(json!({"autopilot":true}))),
+            (json!({"stopHook":{"ingressId":"test-hook"},"controlCapabilities":{"autopilot":false}}), Some(json!({"autopilot":false}))),
             (json!({"controlCapabilities": {}}), Some(json!({}))),
             (
                 json!({"controlCapabilities": {"imageInput": true, "fileInput": false, "steer": "yes"}}),
