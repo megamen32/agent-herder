@@ -332,6 +332,13 @@ test("a PR that joins others is merged with its history, so that GitHub closes t
   expect(calls[0]).toEqual(["/merge", "megamen32/App", "9", "abc", "merge"]);
 });
 
+test("a stale broken joiner releases its members, but a stale green joiner still holds them", () => {
+  const oldJoiner = { ...pull, number: 60, joins: [9], committedMs: time - 4 * hour };
+  const member = { ...pull, number: 9 };
+  expect(look(member, [member, { ...oldJoiner, mergeable: "CONFLICTING" }], [], time)).not.toBe("in a batch");
+  expect(look(member, [member, oldJoiner], [], time)).toBe("in a batch");
+});
+
 test("a PR joined by hand holds others back from its files only while it is on its way", async () => {
   const joined = { ...pull, number: 60, branch: "joined", joins: [1, 2], checks: [queued] }, one = { ...pull, number: 20, branch: "b20" };
   const touches = { 60: ["src/b.ts"], 20: ["src/b.ts"] };

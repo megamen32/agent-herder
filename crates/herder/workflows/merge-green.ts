@@ -47,8 +47,10 @@ const cut = (p: Pull) => failed(p).length > 0 && failed(p).every(check => check.
 
 const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].join("\n")) || p.labels.some(label => /\bhold\b/i.test(label));
 
-const carries = (other: Pull, p: Pull) => other.repo === p.repo && other.number !== p.number
-  && owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number);
+const carries = (other: Pull, p: Pull, time: number) => other.repo === p.repo && other.number !== p.number
+  && owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number)
+  && !(time - other.committedMs > 180 * minute && (other.draft || other.mergeable === "CONFLICTING" || failed(other).length > 0
+    || other.checks.some(check => check.app === "status" && check.name === "integration / batch" && check.state === "FAILURE")));
 
 const recoveryRepo = "megamen32/agent-herder", recoveryStatus = "PR short CI / recovery";
 type Pin = [number, string];
@@ -61,7 +63,7 @@ export function checkRecovery(p: Pull, all: Pull[], batch: Pin[], off: string[],
     || batch.some(([number, head]) => number === p.number && head === p.head)
     || all.some(other => other.repo === p.repo && other.number !== p.number && owners.includes(other.author) && !other.fork
       && (legacyBatch(other) && other.batchHeads?.[p.number] === p.head
-        || (!Object.keys(other.batchHeads ?? {}).length && carries(other, p))))) return "leave";
+        || (!Object.keys(other.batchHeads ?? {}).length && carries(other, p, time))))) return "leave";
   const checks = p.checks.filter(c => c.app === "github-actions"
     || (c.app === "status" && ["integration / batch", recoveryStatus].includes(c.name)));
   if (checks.some(c => c.name === recoveryStatus || c.name === "integration / batch" && c.state === "SUCCESS")
@@ -81,7 +83,7 @@ export function checkRecovery(p: Pull, all: Pull[], batch: Pin[], off: string[],
 export function look(p: Pull, all: Pull[], off: string[], time: number): "ready" | "conflict" | "red" | string {
   if (off.includes(p.repo)) return "repository is off";
   if (!owners.includes(p.author) || p.fork) return "not the owner's";
-  if (all.some(other => carries(other, p))) return "in a batch";
+  if (all.some(other => carries(other, p, time))) return "in a batch";
   if (p.draft) return "draft";
   if (withdrawn(p)) return "do not merge";
   if (p.branch.startsWith("ci-repair/")) return "ci-repair merges it";
@@ -359,7 +361,7 @@ export default async function main() {
       if (legacyBatch(p)) { (waiting["legacy batch left for its owner"] ??= []).push(key); continue; }
       if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration"
         || withdrawn(p) || (mode === "merge" && off.includes(p.repo))
-        || pulls.some(other => carries(other, p))) continue;
+        || pulls.some(other => carries(other, p, time))) continue;
       if (!admitted.has(p.repo)) admitted.set(p.repo, []);
       const result = p.checks.find(c => c.name === "integration / batch" && c.app === "status");
       if (result?.state === "FAILURE" || p.mergeable === "CONFLICTING") {
