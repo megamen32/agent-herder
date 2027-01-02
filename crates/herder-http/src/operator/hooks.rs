@@ -26,6 +26,7 @@ const KINDS: [&str; 5] = [
 ];
 struct Context {
     home: PathBuf,
+    host: String,
     dir: PathBuf,
     activity: Mutex<Activity>,
 }
@@ -35,7 +36,7 @@ struct Activity {
     flushed: Option<Instant>,
 }
 type C = Arc<Context>;
-pub(super) fn routes(home: PathBuf, _host: String) -> Router {
+pub(super) fn routes(home: PathBuf, host: String) -> Router {
     let dir = std::env::var("AGENT_HERDER_AUTOPILOT_STATE_DIR")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -50,6 +51,7 @@ pub(super) fn routes(home: PathBuf, _host: String) -> Router {
         .route("/api/hooks/activity", post(record))
         .with_state(Arc::new(Context {
             home,
+            host,
             dir,
             activity: Mutex::default(),
         }))

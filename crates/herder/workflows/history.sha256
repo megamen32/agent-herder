@@ -1,6 +1,7 @@
 # 00605b7e… is the text of #1661 as it was saved on server-100 by hand, with one comment line on top.
 # A changed workflow file needs its new line here: sha256sum < crates/herder/workflows/NAME.ts
 # sha256 of every Git version of each crates/herder/workflows/*.ts file; the startup sync of saved copies trusts these texts.
+7baee157ddfb756bad0d9ca8bf2d8adbe2f4dc2397e92737d3198c8ee468e768 skill-review
 729bc43d846f32b49d0b6a85003f7248c2566ee8aab5ccf5c4b474d8c6b6fe20 skill-review
 b05bb604f95a2d74cdc753c8bbe05ec0b47653773767add1068a46882af32e34 skill-review
 2e16c7a976a997df34412e2f86ce9663bed999f37ac876b908bc2a8b6b077644 skill-review

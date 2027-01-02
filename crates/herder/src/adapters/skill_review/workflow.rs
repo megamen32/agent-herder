@@ -1,10 +1,10 @@
 use super::{
-    DAY_MS, Project, Request, Skill,
     decide::{Do, Proposal},
+    Project, Request, Skill, DAY_MS,
 };
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -97,6 +97,8 @@ struct Stored {
     seen: BTreeMap<String, String>,
     #[serde(default)]
     kept: BTreeMap<String, i64>,
+    #[serde(default)]
+    deferred: BTreeMap<String, i64>,
     pending: Option<Pending>,
 }
 
@@ -105,6 +107,8 @@ struct Pending {
     id: String,
     proposals: Vec<Proposal>,
     destination: Destination,
+    // Old pending rows retain their original question (and use their epoch ID as the start time).
+    deadline: Option<i64>,
     // Persist the disposition before closing the goal, which removes `answered`.
     note: Option<String>,
 }
@@ -114,13 +118,20 @@ struct Pending {
 enum Step {
     Prepare {
         now: i64,
+        slot: Option<i64>,
         stored: Stored,
         destination: Destination,
         proposals: Vec<Proposal>,
     },
     Resume {
+        #[serde(default)]
+        now: i64,
         stored: Stored,
         task: Value,
+    },
+    Expire {
+        now: i64,
+        stored: Stored,
     },
     Finish {
         now: i64,
@@ -134,15 +145,17 @@ pub fn workflow_step(input: Value) -> Result<Value, String> {
     match serde_json::from_value(input).map_err(|error| error.to_string())? {
         Step::Prepare {
             now,
+            slot,
             stored,
             destination,
             proposals,
-        } => prepare(now, stored, destination, proposals),
-        Step::Resume { stored, task } => stored
+        } => prepare(now, slot, stored, destination, proposals),
+        Step::Resume { now, stored, task } => stored
             .pending
             .as_ref()
-            .map(|pending| resume(pending, &task))
+            .map(|pending| resume(pending, &task, now))
             .ok_or_else(|| "missing pending review".into()),
+        Step::Expire { now, stored } => expire(now, stored),
         Step::Finish {
             now,
             stored,
@@ -154,6 +167,7 @@ pub fn workflow_step(input: Value) -> Result<Value, String> {
 
 fn prepare(
     now: i64,
+    slot: Option<i64>,
     mut stored: Stored,
     destination: Destination,
     mut proposals: Vec<Proposal>,
@@ -165,17 +179,28 @@ fn prepare(
         return Err("skill review needs an MCP target and a local instance_ref".into());
     }
     stored.kept.retain(|_, until| *until > now);
+    stored.deferred.retain(|_, until| *until > now);
     proposals.retain(|p| {
         !stored.seen.contains_key(&p.id)
+            && !stored.deferred.contains_key(&p.id)
             && !p.skills.iter().any(|name| stored.kept.contains_key(name))
     });
     if proposals.is_empty() {
         return Ok(json!({"proposals":[]}));
     }
+    let slot = slot.unwrap_or(now).min(now);
+    let deadline = slot.saturating_add(7 * DAY_MS);
+    if now >= deadline {
+        return Ok(json!({"proposals":[]}));
+    }
+    let moscow = DateTime::from_timestamp_millis(slot)
+        .ok_or("invalid review time")?
+        .with_timezone(&FixedOffset::east_opt(3 * 3600).expect("Moscow offset"));
     let pending = Pending {
-        id: format!("skill-review-{now}"),
+        id: format!("skill-review-{}", moscow.format("%Y-%m-%d")),
         proposals,
         destination,
+        deadline: Some(deadline),
         note: None,
     };
     let ask = question(&pending);
@@ -184,14 +209,29 @@ fn prepare(
 }
 
 fn question_text(pending: &Pending) -> String {
-    format!(
-        "Предложения по скиллам ({}): выключить или ограничить их проектом?",
-        pending.proposals.len()
-    )
+    if pending.deadline.is_none() {
+        return format!(
+            "Предложения по скиллам ({}): выключить или ограничить их проектом?",
+            pending.proposals.len()
+        );
+    }
+    let off = pending
+        .proposals
+        .iter()
+        .filter(|p| p.action == Do::Off)
+        .count();
+    let project = pending.proposals.len() - off;
+    format!("За 35 дней предложено выключить скиллы в {off} случаях и оставить их только в одном проекте в {project} случаях — применить всё?")
 }
 
 fn question(pending: &Pending) -> Value {
     let count = pending.proposals.len();
+    let ending = match (count % 100, count % 10) {
+        (11..=14, _) => "предложений",
+        (_, 1) => "предложение",
+        (_, 2..=4) => "предложения",
+        _ => "предложений",
+    };
     let text = question_text(pending);
     let details = pending
         .proposals
@@ -207,7 +247,7 @@ fn question(pending: &Pending) -> Value {
         .join("\n");
     json!({
         "id":pending.id,"state":"open","gain":"owner",
-        "title":format!("Лишние скиллы: {count}"),
+        "title":format!("Лишние скиллы: {count} {ending}"),
         "text":format!("{text}\n\n{}", details.chars().take(1500).collect::<String>()),
         "check":"Владелец выбрал действие.",
         "question":{"text":text,"options":[APPLY,MYSELF,LATER]}
@@ -218,19 +258,38 @@ fn question(pending: &Pending) -> Value {
 enum Decision {
     Apply,
     Keep,
+    Later,
     Wait,
 }
 
-fn decision(pending: &Pending, task: &Value) -> Decision {
+fn decision(pending: &Pending, task: &Value, now: i64) -> Decision {
     if task["id"] != pending.id
         || task["answered"]["text"] != question_text(pending)
         || matches!(task["state"].as_str(), Some("done" | "cancelled"))
     {
         return Decision::Wait;
     }
+    let deadline = pending.deadline.or_else(|| {
+        let start = pending
+            .id
+            .strip_prefix("skill-review-")?
+            .parse::<i64>()
+            .ok()?;
+        Some(start.saturating_add(7 * DAY_MS))
+    });
+    if deadline.is_some_and(|deadline| {
+        now >= deadline
+            && task["at"]
+                .as_str()
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .is_none_or(|at| at.timestamp_millis() >= deadline)
+    }) {
+        return Decision::Wait;
+    }
     match task["answered"]["answer"].as_str().map(str::trim) {
         Some(APPLY) => Decision::Apply,
-        Some(MYSELF | LATER) => Decision::Keep,
+        Some(MYSELF) => Decision::Keep,
+        Some(LATER) => Decision::Later,
         _ => Decision::Wait,
     }
 }
@@ -247,7 +306,7 @@ fn mutation(pending: &Pending, proposal: &Proposal) -> Value {
     })
 }
 
-fn resume(pending: &Pending, task: &Value) -> Value {
+fn resume(pending: &Pending, task: &Value, now: i64) -> Value {
     if task["id"] == pending.id && matches!(task["state"].as_str(), Some("done" | "cancelled")) {
         return json!({"action":"clear"});
     }
@@ -257,9 +316,10 @@ fn resume(pending: &Pending, task: &Value) -> Value {
     if task.is_null() {
         return json!({"action":"ask","question":question(pending)});
     }
-    match decision(pending, task) {
+    match decision(pending, task, now) {
         Decision::Wait => json!({"action":"wait"}),
         Decision::Keep => json!({"action":"keep"}),
+        Decision::Later => json!({"action":"later"}),
         Decision::Apply => json!({
             "action":"apply",
             "mutations":pending.proposals.iter().map(|p| mutation(pending,p)).collect::<Vec<_>>()
@@ -267,48 +327,61 @@ fn resume(pending: &Pending, task: &Value) -> Value {
     }
 }
 
-fn confirmed(pending: &Pending, proposal: &Proposal, receipt: &Value) -> bool {
-    let expected: BTreeSet<_> = proposal.skills.iter().map(String::as_str).collect();
+fn confirmed<'a>(pending: &Pending, proposal: &'a Proposal, receipt: &Value) -> BTreeSet<&'a str> {
     let Some(rows) = receipt["results"].as_array() else {
-        return false;
+        return BTreeSet::new();
     };
-    if expected.is_empty()
-        || rows.len() != expected.len()
-        || !receipt["error"].is_null()
+    if !receipt["error"].is_null()
         || !receipt["code"].is_null()
         || receipt["instance_ref"] != pending.destination.instance_ref
     {
-        return false;
+        return BTreeSet::new();
     }
-    let mut matched = BTreeSet::new();
-    for row in rows {
-        let Some(name) = row["name"].as_str() else {
-            return false;
-        };
-        if !expected.contains(name)
-            || !matched.insert(name)
-            || row["kind"] != "skill"
-            || row["instance_ref"] != pending.destination.instance_ref
-            || row["project"] != json!(proposal.project)
-            || !row["code"].is_null()
-            || !row["error"].is_null()
-            || !row["changed"].is_boolean()
-        {
-            return false;
-        }
-        let correct = match proposal.action {
-            Do::Off => row["outcome"] == "disabled" && row["scope"] == "global",
-            Do::Project => {
-                row["outcome"] == "working"
-                    && row["scope"] == "project"
-                    && row["status"] == "project"
-            }
-        };
-        if !correct {
-            return false;
-        }
+    proposal
+        .skills
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            let mut matches = rows.iter().filter(|row| row["name"] == *name);
+            let Some(row) = matches.next() else {
+                return false;
+            };
+            matches.next().is_none()
+                && row["kind"] == "skill"
+                && row["instance_ref"] == pending.destination.instance_ref
+                && row["project"] == json!(proposal.project)
+                && row["code"].is_null()
+                && row["error"].is_null()
+                && row["changed"].is_boolean()
+                && match proposal.action {
+                    Do::Off => row["outcome"] == "disabled" && row["scope"] == "global",
+                    Do::Project => {
+                        row["outcome"] == "working"
+                            && row["scope"] == "project"
+                            && row["status"] == "project"
+                    }
+                }
+        })
+        .collect()
+}
+
+// The owner has seen this question independent of whether the switches succeeded.
+fn mark_seen(seen: &mut BTreeMap<String, String>, proposals: &[Proposal], now: i64) {
+    for p in proposals {
+        seen.insert(p.id.clone(), now.to_string());
     }
-    true
+}
+
+fn expire(now: i64, mut stored: Stored) -> Result<Value, String> {
+    let pending = stored.pending.as_mut().ok_or("missing pending review")?;
+    if pending.note.is_none() {
+        mark_seen(&mut stored.seen, &pending.proposals, now);
+        pending.note = Some(
+            "Ответа не было семь дней. Ничего не переключено; предложения остались на странице «Скиллы».".into()
+        );
+    }
+    let note = pending.note.clone();
+    Ok(json!({"stored":stored,"note":note}))
 }
 
 fn finish(now: i64, mut stored: Stored, task: &Value, receipts: &[Value]) -> Result<Value, String> {
@@ -317,44 +390,53 @@ fn finish(now: i64, mut stored: Stored, task: &Value, receipts: &[Value]) -> Res
         return Err("review already settled".into());
     }
     let mut failed = Vec::new();
-    let note = match decision(pending, task) {
+    let note = match decision(pending, task, now) {
         Decision::Wait => return Err("review has no recognized owner answer".into()),
-        Decision::Keep => {
-            for skill in pending.proposals.iter().flat_map(|p| &p.skills) {
+        Decision::Later => {
+            for p in &pending.proposals {
                 stored
-                    .kept
-                    .insert(skill.clone(), now.saturating_add(30 * DAY_MS));
+                    .deferred
+                    .insert(p.id.clone(), now.saturating_add(30 * DAY_MS));
             }
-            "Владелец отложил предложения на 30 дней.".into()
+            "Предложения отложены на 30 дней. Ничего не переключено.".into()
+        }
+        Decision::Keep => {
+            mark_seen(&mut stored.seen, &pending.proposals, now);
+            "Ничего не переключено. Предложения остались на странице «Скиллы».".into()
         }
         Decision::Apply => {
-            let at = DateTime::from_timestamp_millis(now)
-                .ok_or("invalid review time")?
-                .to_rfc3339();
+            mark_seen(&mut stored.seen, &pending.proposals, now);
+            let mut off = Vec::new();
+            let mut project = Vec::new();
+            let mut failed_names = Vec::new();
             for (index, p) in pending.proposals.iter().enumerate() {
                 let receipt = receipts.get(index).unwrap_or(&Value::Null);
-                if confirmed(pending, p, receipt) {
-                    stored.seen.insert(p.id.clone(), at.clone());
-                } else {
-                    failed.push(json!({"id":p.id,"skills":p.skills,"receipt":receipt}));
+                let confirmed = confirmed(pending, p, receipt);
+                let missed: Vec<_> = p
+                    .skills
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| !confirmed.contains(name))
+                    .collect();
+                match p.action {
+                    Do::Off => off.extend(confirmed),
+                    Do::Project => project.extend(confirmed),
+                }
+                if !missed.is_empty() {
+                    failed.push(json!({"id":p.id,"skills":missed}));
+                    failed_names.extend(missed);
                 }
             }
-            if failed.is_empty() {
-                "Все предложения применены.".into()
-            } else {
-                let names = pending
-                    .proposals
-                    .iter()
-                    .filter(|p| !stored.seen.contains_key(&p.id))
-                    .flat_map(|p| &p.skills)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "Не подтверждены изменения: {}. Они остаются доступны для следующего обзора.",
-                    names.chars().take(250).collect::<String>()
-                )
-            }
+            [
+                ("Выключены", off),
+                ("Оставлены только в своих проектах", project),
+                ("Не получилось переключить", failed_names),
+            ]
+            .into_iter()
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(label, names)| format!("{label}: {}.", names.join(", ")))
+            .collect::<Vec<_>>()
+            .join(" ")
         }
     };
     pending.note = Some(note.clone());

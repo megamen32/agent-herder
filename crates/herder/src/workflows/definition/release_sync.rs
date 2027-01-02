@@ -5,6 +5,7 @@
 //! earlier start of herder recorded next to the store. A copy somebody changed by hand stays and is
 //! named in one `attention:` line. Triggers, automations, state and budgets stay; only the source
 //! changes, through the ordinary save with the copy's current revision. Nothing here stops the start.
+//! The disabled-by-default skill review is also saved for new owners.
 
 use super::super::*;
 use sha2::{Digest, Sha256};
@@ -114,11 +115,22 @@ impl WorkflowRepository {
 
     /// Owner start: bring saved copies of the workflow files to the texts of this release.
     pub fn sync_release_workflows(&self) -> Vec<String> {
-        self.sync_release_sources_with(
-            RELEASE_WORKFLOWS,
-            &compiled_history(),
-            &|name, source, revision, triggers| self.save_source_with_triggers(name, source, Some(revision), triggers, None),
-        )
+        let save = |name: &str, source: &str, revision, triggers| {
+            self.save_source_with_triggers(name, source, Some(revision), triggers, None)
+        };
+        let mut lines = self.sync_release_sources_with(RELEASE_WORKFLOWS, &compiled_history(), &save);
+        let name = "skill-review";
+        if let Ok(file) = self.read()
+            && !file.workflows.iter().any(|entry| entry.name == name)
+            && !file.deleted_workflow_revisions.contains_key(name)
+        {
+            let source = include_str!("../../../workflows/skill-review.ts");
+            lines.push(match save(name, source, 0, None) {
+                Ok(_) => "saved skill-review with its schedule disabled".into(),
+                Err(error) => format!("attention: skill-review not saved: {error}"),
+            });
+        }
+        lines
     }
 
     pub(in crate::workflows) fn sync_release_sources_with(
