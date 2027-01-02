@@ -74,6 +74,18 @@ fn a_project_refuses_a_foreign_account_at_create_and_at_every_turn() {
     std::fs::create_dir_all(tree.join("src")).unwrap();
     std::fs::write(tree.join(".git"), "gitdir: /w/films/.git/worktrees/tree\n").unwrap();
     let inside = tree.join("src").to_string_lossy().into_owned();
+    // Git may store linked-worktree gitdir paths relative to the worktree.
+    // Both worktrees have unrelated names and live outside the main project.
+    let repo = dir.path().join("films");
+    let relative_tree = |name: &str| {
+        let worktree = dir.path().join(name);
+        std::fs::create_dir_all(repo.join(".git/worktrees").join(name)).unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join(".git"), format!("gitdir: ../films/.git/worktrees/{name}\n")).unwrap();
+        worktree.join("src").to_string_lossy().into_owned()
+    };
+    let relative_one = relative_tree("other-one");
+    let relative_two = relative_tree("other-two");
     std::fs::write(dir.path().join("worker-models.json"), serde_json::json!({
         "accountPlaces": {"gpt/one": ["any-harness"], "gpt/two": ["other"]},
         "projects": {"films": {"onlyAccounts": ["gpt/two"]}},
@@ -107,6 +119,9 @@ fn a_project_refuses_a_foreign_account_at_create_and_at_every_turn() {
     };
     let control = native(None);
     assert!(matches!(create("a", &inside, &control), CreateResult::DefinitelyNotSent { reason } if reason == expected));
+    for (key, folder) in [("relative-one", &relative_one), ("relative-two", &relative_two)] {
+        assert!(matches!(create(key, folder, &control), CreateResult::DefinitelyNotSent { reason } if reason == expected), "{folder}");
+    }
     assert_eq!(control.calls.get(), 0, "nothing reaches the adapter");
     assert!(matches!(create("b", "/w/free", &control), CreateResult::Created(_)));
 
@@ -122,6 +137,11 @@ fn a_project_refuses_a_foreign_account_at_create_and_at_every_turn() {
     let (refused, calls) = turn("t1", &native(Some(&inside)));
     assert!(matches!(&refused, DurableDispatch::DefinitelyNotSent(Some(reason)) if reason == expected), "{refused:?}");
     assert_eq!(calls, 0);
+    for (key, folder) in [("turn-relative-one", &relative_one), ("turn-relative-two", &relative_two)] {
+        let (refused, calls) = turn(key, &native(Some(folder)));
+        assert!(matches!(&refused, DurableDispatch::DefinitelyNotSent(Some(reason)) if reason == expected), "{refused:?}");
+        assert_eq!(calls, 0, "{folder}");
+    }
     // Another project and a folder nobody can tell go on.
     assert_eq!(turn("t2", &native(Some("/w/free"))).1, 1);
     assert_eq!(turn("t3", &native(None)).1, 1);
