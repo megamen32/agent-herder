@@ -4,8 +4,8 @@ import unittest
 from deepseek_pace_probe import over_pace_result
 
 
-def refusal(reason, effect="none", error=True):
-    return {"isError": error, "structuredContent": {"reason": reason, "effect": effect}}
+def refusal(reason, effect="none", error=True, code="delivery_refused"):
+    return {"isError": error, "structuredContent": {"code": code, "reason": reason, "effect": effect}}
 
 
 REQUEST = {"session_ref": "fixture", "mode": "current", "message": "fixture",
@@ -42,7 +42,8 @@ class ProbeTests(unittest.TestCase):
     def test_never_retry_other_or_uncertain_receipts(self):
         for result in (PACED, refusal("outcome_unknown", "unknown"),
                        refusal("not_claimed", "unknown"), refusal("not_claimed", "sent"),
-                       refusal("not_claimed", error=False), refusal("denied")):
+                       refusal("not_claimed", error=False), refusal("not_claimed", code="other"),
+                       {"isError": True, "structuredContent": None}, refusal("denied")):
             with self.subTest(result=result):
                 send, read, calls, reads = self.fixture([self.task("one", result)])
                 self.assertEqual(over_pace_result(send, read, REQUEST), result)
@@ -60,6 +61,13 @@ class ProbeTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 over_pace_result(send, read, REQUEST)
             self.assertEqual(calls, [REQUEST])
+
+    def test_never_replay_without_an_explicit_request_key(self):
+        send, read, calls, reads = self.fixture([self.task("one", UNCLAIMED)])
+        request = {k: v for k, v in REQUEST.items() if k != "request_key"}
+        self.assertEqual(over_pace_result(send, read, request), UNCLAIMED)
+        self.assertEqual(calls, [request])
+        self.assertEqual(reads, ["one"])
 
     def test_direct_unknown_without_task_is_not_retried(self):
         send, read, calls, reads = self.fixture([(refusal("outcome_unknown", "unknown"), None)])
