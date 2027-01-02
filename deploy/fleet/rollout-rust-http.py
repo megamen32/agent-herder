@@ -688,20 +688,19 @@ def sync_build_lease(root: Path, sha: str) -> str | None:
     installed = Path.home() / ".local/share/agent-herder/build-lease/active/install.sh"
     try:
         # Rollback and direct invocations can use scripts from a different checkout.
-        helper = "build_lease_cargo.py"
+        helpers = ("build_lease_cargo.py", "build_lease_remote.py")
         files = subprocess.check_output(
-            [*git, "ls-tree", "--name-only", sha, "--", f"{keeper}/machines.json", f"{keeper}/{helper}"],
+            [*git, "ls-tree", "--name-only", sha, "--", f"{keeper}/machines.json",
+             *(f"{keeper}/{helper}" for helper in helpers)],
             timeout=5, text=True,
         ).splitlines()
         if f"{keeper}/machines.json" not in files:
             if installed.is_file():
                 subprocess.run(["bash", str(installed), "remove"], timeout=15, check=True, stdout=sys.stderr)
             return None
-        names = ["install.sh", "build_lease.py", "machines.json"]
-        if f"{keeper}/{helper}" in files:  # Older rollback targets still ship a standalone launcher.
-            names.append(helper)
-        if "build_lease_disk.py" not in names:
-            names.append("build_lease_disk.py")
+        names = ["install.sh", "build_lease.py", "build_lease_disk.py", "machines.json"]
+        # Older rollback targets may not ship these helpers.
+        names.extend(helper for helper in helpers if f"{keeper}/{helper}" in files)
         with tempfile.TemporaryDirectory(prefix="herder-build-lease-") as folder:
             for name in names:
                 blob = subprocess.check_output([*git, "show", f"{sha}:{keeper}/{name}"], timeout=5)
