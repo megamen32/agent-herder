@@ -113,7 +113,8 @@ class MacRunner(unittest.TestCase):
                      "pulls/45": proof["pulls"][0],
                      f"git/commits/{joined}": {"sha": joined, "tree": {"sha": tree},
                                                 "parents": [{"sha": base}, {"sha": head}]}}
-        api = responses.__getitem__
+        def api(path=""):
+            return responses[path]
         self.assertIsNotNone(provenance.verify_run(71, 1, tip, "false", api=api, fresh=True, now=NOW))
         self.assertIsNone(provenance.verify_run(71, 2, tip, "false", api=api))
         self.assertIsNone(provenance.verify_run(71, 1, tip, "true", api=api))
