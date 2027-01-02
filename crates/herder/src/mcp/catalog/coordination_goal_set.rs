@@ -4,8 +4,7 @@ use super::*;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct GoalSet {
-    /// Project name, e.g. `agent-herder`. In a git worktree pass the project's
-    /// name, not the worktree folder.
+    /// Project name even in worktrees (e.g. `agent-herder`), not the folder name.
     topic: Option<String>,
     /// Project folder; its last path component is the topic.
     cwd: Option<String>,
@@ -31,7 +30,7 @@ pub(super) struct GoalSet {
     goal_id: Option<String>,
     /// Shared item: the part of the project it belongs to, e.g. `UserIO`.
     area: Option<String>,
-    /// When filing a shared item, always supply a plain Russian title, one line, up to 80 characters, for the owner.
+    /// Required for new shared items: a plain Russian title, one line, up to 80 characters.
     title: Option<String>,
     /// Shared item: hand it to this member. Empty string: to nobody.
     assignee: Option<String>,
@@ -50,9 +49,8 @@ pub(super) struct GoalSet {
     /// with `me: "owner"` only. The branch then needs a decision at once and its
     /// lead is told. Agents never pass it: an owner's answer to a question is choice.
     say: Option<String>,
-    /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
-    /// that time herder asks you first; without an answer within an hour any
-    /// agent of the project may take it. Empty string: no time.
+    /// Date or timestamp (with time zone). Herder asks you first; after one hour
+    /// without an answer any project agent may take it. Empty: no time.
     due: Option<String>,
     /// Reserved for the hand-out: `due` is its own look-again time and is
     /// discarded when the item is explicitly opened for work again without a due.
@@ -61,10 +59,8 @@ pub(super) struct GoalSet {
     /// then its assignee gets a letter with their results. Name only items
     /// whose result it needs or that touch the same files.
     after: Option<Vec<String>>,
-    /// Shared item put off until a condition in words that no clock can see,
-    /// e.g. `when there are more limits`; give the reason in note. The planner
-    /// of its branch looks at it again on due; without due that is a week
-    /// later. Empty string: no condition.
+    /// Wait for a condition (e.g. `when there are more limits`); explain in note.
+    /// The branch planner checks on due, or after a week by default. Empty: none.
     until: Option<String>,
     /// Shared item: true when the owner puts it off. On due (default: a week
     /// later) herder asks the owner: do it now, put it off again or drop it.
@@ -95,7 +91,6 @@ pub(super) struct GoalSet {
     answer: Option<GoalAnswer>,
     /// With `answer`: the item revision answered.
     answer_revision: Option<String>,
-    /// Internal hand-out recovery: exact observed active claim revision.
-    /// A mismatch refuses the ordinary state-open mutation.
+    /// Hand-out only: reopen only if the active claim revision matches.
     recover_revision: Option<String>,
 }
