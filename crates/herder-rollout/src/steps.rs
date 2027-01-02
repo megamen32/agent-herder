@@ -77,11 +77,12 @@ pub fn prepare(place: &Place, build: &plan::Build, previous: &str, drop: &[Strin
     download(&work, build)?;
     let bin = work.join("bin");
     let mut launch = plan::launch(&edge::read(&place.dropin())?)?;
-    let dropped = leave_out(&mut launch, drop)?;
+    // Dropped profiles remain usable on rollback and still need cleanup protection.
     for path in &launch.profiles {
         let path = Path::new(path);
         crate::owner_storage::warn(path, &edge::json(path)?);
     }
+    let dropped = leave_out(&mut launch, drop)?;
     let listed = match &launch.owner_list {
         Some(path) => {
             let list = edge::json(Path::new(path))?;

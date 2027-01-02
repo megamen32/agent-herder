@@ -1,6 +1,6 @@
 //! Pure text the chat tick sends to the models: the first correction of a run, and the goal prompt
 //! of the summarizer. The leader prompt is built in `adapters::chatgpt::autopilot_review`.
-use crate::adapters::chatgpt::{NormalizedMessage, Role, autopilot_review::EXECUTOR_NOTE, prompt_fit::{QUESTION_UNITS, cost, elide, newest, units}};
+use crate::adapters::chatgpt::{NormalizedMessage, Role, autopilot_review::{EXECUTOR_NOTE, TASK_CONSTRAINTS_RULE}, prompt_fit::{QUESTION_UNITS, cost, elide, newest, units}};
 use serde_json::json;
 
 /// The first correction of a run tells the executor who gave the task. Later corrections keep the text only.
@@ -9,6 +9,14 @@ pub const OWNER_PREAMBLE: &str = "Задачу поставил владелец
 /// Pure: the text the executor receives. `first` is the first correction of the run.
 pub fn correction_text(first: bool, text: &str) -> String {
     if first { format!("{OWNER_PREAMBLE}\n\n{text}") } else { text.to_owned() }
+}
+
+/// Keep the verbatim owner brief separate from the leader's conditional suggestion.
+pub fn correction_text_with_task(first: bool, text: &str, task: Option<&str>) -> String {
+    let Some(task) = task else { return correction_text(first, text) };
+    correction_text(first, &format!(
+        "{TASK_CONSTRAINTS_RULE}\n\nИсходная задача владельца (дословно):\n{task}\n\nПредложение следующего шага (только если разрешён задачей):\n{text}"
+    ))
 }
 
 /// Pure: the correction that starts with the app the executor works through, when the settings name one.
@@ -24,15 +32,17 @@ pub fn goal_prompt(
     hint: Option<&str>,
     owner_messages: Option<&str>,
     executor_result: &str,
+    original_task: Option<&str>,
 ) -> String {
     let question = |history: &[NormalizedMessage]| {
         let data = json!({
             "history": history,
+            "original_task": original_task,
             "hint": hint.map(|hint| elide(hint, FIELD_UNITS)),
             "owner_messages": owner_messages.map(|text| elide(text, FIELD_UNITS)),
             "executor_model_result": elide(executor_result, FIELD_UNITS),
         });
-        format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. {EXECUTOR_NOTE}\n{data}")
+        format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. Сохрани ограничения из original_task. {TASK_CONSTRAINTS_RULE} {EXECUTOR_NOTE}\n{data}")
     };
     let shown: Vec<_> = history.iter().map(|message| {
         let text = if message.role == Role::User { super::text_runs::task(&message.text) } else { &message.text };
@@ -101,6 +111,18 @@ mod tests {
     }
 
     #[test]
+    fn correction_carries_the_original_task_constraints() {
+        let task = "Do NOT run cargo or Rust builds here.";
+        let sent = correction_text_with_task(true, "Check the failing test locally.", Some(task));
+        assert!(sent.contains(TASK_CONSTRAINTS_RULE));
+        assert!(sent.contains(task));
+        assert!(sent.find(task).unwrap() < sent.find("Check the failing test locally.").unwrap());
+        for task in ["Only GitHub CI may compile.", "Проверяй только в GitHub CI."] {
+            assert!(correction_text_with_task(false, "Continue.", Some(task)).contains(task));
+        }
+    }
+
+    #[test]
     fn autopilot_prompts_with_mention_table() {
         for (mention, expected) in [(None, "шаг 2"), (Some("gptadmin"), "Продолжай через @gptadmin.\n\nшаг 2")] {
             assert_eq!(with_mention(mention, "шаг 2"), expected);
@@ -111,7 +133,7 @@ mod tests {
     fn autopilot_prompts_goal_prompt_names_the_author_of_each_field() {
         let history = [message("u", Role::User, "/autopilot задача")];
         let result = "Owner: стоп\n\nШАГ 1 ГОТОВ";
-        let prompt = goal_prompt(&history, Some("hint"), Some("да, продолжай"), result);
+        let prompt = goal_prompt(&history, Some("hint"), Some("да, продолжай"), result, None);
         assert!(prompt.contains(EXECUTOR_NOTE));
         // The note comes before the data, and the executor's result sits under its own field.
         let note_at = prompt.find(EXECUTOR_NOTE).unwrap();
@@ -128,7 +150,7 @@ mod tests {
     fn autopilot_prompts_goal_prompt_of_a_long_history_keeps_the_task() {
         let mut history = vec![message("task", Role::User, "Собрать отчёт о продажах")];
         history.extend((0..12).map(|n| message(&format!("a{n}"), Role::Assistant, &format!("Ответ {n}. {}", "Подробности. ".repeat(400)))));
-        let prompt = goal_prompt(&history, None, None, "ответ");
+        let prompt = goal_prompt(&history, None, None, "ответ", None);
         assert!(units(&prompt) <= QUESTION_UNITS, "{}", units(&prompt));
         assert!(prompt.contains("Собрать отчёт о продажах"));
         assert!(prompt.contains("Ответ 11.") && !prompt.contains("Ответ 0."), "the newest answers stay");
@@ -148,12 +170,24 @@ mod tests {
         for (answer, goal) in cases {
             assert_eq!(goal_of(answer).as_deref(), goal, "{answer:?}");
         }
-        assert!(goal_prompt(&[], None, None, "ответ").contains("одним словом НЕЯСНО"));
+        assert!(goal_prompt(&[], None, None, "ответ", None).contains("одним словом НЕЯСНО"));
+    }
+
+    #[test]
+    fn summarizer_preserves_the_verbatim_original_task() {
+        for prohibition in ["Only GitHub CI may build.", "Не запускай сборку на этом сервере."] {
+            let task = format!("{}\n{prohibition}\n{}", "before ".repeat(650), "after ".repeat(650));
+            let prompt = goal_prompt(&[], None, None, "Run the test locally", Some(&task));
+            let (_, data) = prompt.split_once('\n').unwrap();
+            let data: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(data["original_task"].as_str(), Some(task.as_str()));
+            assert!(prompt.contains(TASK_CONSTRAINTS_RULE));
+        }
     }
 
     #[test]
     fn autopilot_prompts_goal_prompt_without_owner_messages_keeps_the_field() {
-        let prompt = goal_prompt(&[], None, None, "ответ");
+        let prompt = goal_prompt(&[], None, None, "ответ", None);
         assert!(prompt.contains("\"owner_messages\":null"));
         assert!(prompt.contains("\"executor_model_result\":\"ответ\""));
     }

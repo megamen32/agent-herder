@@ -225,10 +225,12 @@ fn autopilot_chain_from_leader_answer_to_done_is_reported_once() {
     assert_eq!(asks, ["enqueue:Summarizer", "enqueue:Leader", "enqueue:Leader", "enqueue:Leader"]);
     let deliveries: Vec<&String> = log.iter().filter(|line| line.starts_with("deliver:")).collect();
     assert_eq!(deliveries.len(), 2, "log: {log:?}");
-    // The first correction of the run carries the owner preamble; the second is the plain text.
-    let preamble = super::prompts::correction_text(true, "продолжай");
+    // The first correction carries the owner preamble; both carry the task.
+    let task = COMMAND.strip_prefix("/autopilot ");
+    let preamble = super::prompts::correction_text_with_task(true, "продолжай", task);
+    let next = super::prompts::correction_text_with_task(false, "продолжай", task);
     assert_eq!(deliveries[0], &format!("deliver:{}:{preamble}", delivery_key(&key, "r1")));
-    assert_eq!(deliveries[1], &format!("deliver:{}:продолжай", delivery_key(&key, "m2")));
+    assert_eq!(deliveries[1], &format!("deliver:{}:{next}", delivery_key(&key, "m2")));
     assert_eq!(
         log.iter().filter(|line| line.starts_with("stop:")).collect::<Vec<_>>(),
         [&format!("stop:{key}:done")],

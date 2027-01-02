@@ -43,7 +43,10 @@ jobs:
   short:
     needs: receipt
     permissions:
+      actions: read
       contents: read
+      pull-requests: read
+      statuses: read
     uses: ./.github/workflows/fleet-session.yml
     with:
       recovery-head: ${{ inputs.head }}
