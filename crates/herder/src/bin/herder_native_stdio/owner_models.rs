@@ -25,7 +25,7 @@ pub enum Source {
     },
     OpenCode(OpenCodeConnection),
     Zcode(PathBuf, Option<String>, Option<ZcodeInstance>),
-    FastAgent(PathBuf),
+    Ahap(Arc<herder::adapters::ahap_opencode::AhapOpenCode>),
     Unavailable,
 }
 
@@ -39,31 +39,18 @@ impl Source {
     }
 
     pub fn profile(owner: &OwnerProfile) -> Self {
-        use super::super::owner_enroll::profiles::{Reader as Binding, profile};
+        use super::super::owner_enroll::profiles::profile;
         match profile(&owner.kind) {
             p if p.task_index => Self::Zcode(
                 owner.code_home.join(".zcode/cli/config.json"),
                 owner.ahap_env.get("AHAP_ZCODE_CREATE_MODEL").cloned(),
                 native_zcode_profile(owner),
             ),
-            p if p.reader == Binding::Yaml => Self::FastAgent(
-                owner
-                    .ahap_env
-                    .get("FAST_AGENT_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| owner.code_home.join(".fast-agent"))
-                    .join("fast-agent.yaml"),
-            ),
             _ => Self::Unavailable,
         }
     }
 
     async fn read(&self) -> Result<CatalogObservation, String> {
-        let source = if matches!(self, Self::FastAgent(..)) {
-            "config"
-        } else {
-            "live"
-        };
         let rows = match self {
             Self::Codex {
                 instance,
@@ -90,27 +77,40 @@ impl Source {
             Self::Zcode(path, pinned, instance) => {
                 return zcode_models::read(path, pinned.as_deref(), instance.as_ref()).await;
             }
-            Self::FastAgent(path) => {
-                let path = path.clone();
+            Self::Ahap(adapter) => {
+                let adapter = adapter.clone();
                 let admission = herder::mcp::transport::retain_admission();
                 tokio::task::spawn_blocking(move || {
                     let _admission = admission;
-                    let config = serde_yaml_ng::from_slice(&std::fs::read(path).ok()?).ok()?;
-                    Some(models::fast_agent_config(&config))
+                    let raw = adapter.raw_call("listModels", json!({})).map_err(|e| e.0)?;
+                    ahap_model_rows(&raw).ok_or_else(|| "invalid AHAP model catalog".into())
                 })
                 .await
-                .ok()
-                .flatten()
-                .ok_or_else(String::new)
+                .map_err(|e| e.to_string())?
             }
             Self::Unavailable => Err(String::new()),
         }?;
         Ok(CatalogObservation {
             rows,
-            source: source.to_owned(),
+            source: "live".into(),
             warning: None,
         })
     }
+}
+
+fn ahap_model_rows(raw: &Value) -> Option<Vec<models::ObservedModel>> {
+    raw.as_array()?.iter().map(|value| {
+        let id = value.as_str()?.trim();
+        (!id.is_empty()).then(|| models::ObservedModel::new(id))
+    }).collect()
+}
+
+#[test]
+fn ahap_models_require_the_declared_array_of_ids() {
+    assert_eq!(ahap_model_rows(&json!(["one", "two"])).unwrap()[1].id, "two");
+    assert!(ahap_model_rows(&json!([])).unwrap().is_empty());
+    assert!(ahap_model_rows(&json!([{"id":"one"}])).is_none());
+    assert!(ahap_model_rows(&json!([" "])).is_none());
 }
 
 pub struct Reader(Source, CatalogCache);

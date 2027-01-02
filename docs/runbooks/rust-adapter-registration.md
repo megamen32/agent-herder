@@ -39,6 +39,30 @@
 ]
 ```
 
+## Scoped owner profiles
+
+Защищённые профили владельца подключают перечисленные ниже процессы напрямую
+через [AHAP](../external-adapter-protocol.md#connecting-a-harness-in-the-owner-profile),
+а не через отдельный реестр чтения. Сохраните прежние `instance`, `database`,
+`gate` и `generation`. Понадобится заменить прежний профиль чтения перед
+переходом на новую версию; не указывайте путь к обычному CLI вместо AHAP-процесса.
+
+| Прежний профиль | Что указать в профиле владельца |
+| --- | --- |
+| `hermes` | `executable` — защищённая обёртка, которая задаёт абсолютный существующий каталог `HERMES_AHAP_STATE` и `HERMES_AHAP_MODE` (`job` или `gateway`), затем делает `exec /absolute/herder_hermes_ahap`. В режиме `gateway` передайте токен через защищённое окружение; `ahap_args: []`. |
+| `qoder` | `executable` — `herder_qoder_ahap`; `ahap_args: []`, `code_home` — родитель каталога `.qoder`. Если нужны нестандартные пути или настройки CLI, задайте их в обёртке. |
+| `minimax-code` | `executable` — `herder_ahap_minimax`; `ahap_args: []`, `code_home` — родитель `.minimax`. На этой версии бинарь объявляет методы чтения; профиль не добавляет право отправлять. |
+| `acp` | `executable` — `herder_acp_ahap`; `ahap_args: ["acp", "profile-name", "/absolute/agent", "..."]`. Первое значение должно совпасть с `kind`; затем идут имя профиля ACP, команда и её аргументы. |
+| `external`, `external-ahap` | Используйте точный ID, возвращаемый адаптером на `initialize`, как `kind`. Используйте `ahap_args: []` для бинаря без аргументов или сохраните `ahap_script`. Удалите прежний `AHAP_HARNESS` из `ahap_env`. |
+| `fast-agent-archive` | `executable` — `herder_fast_agent_archive`; `ahap_args: ["/absolute/old-fast-agent-home"]`. Только чтение. |
+
+Если в старом профиле использовался псевдоним другого ID (например,
+`minimax` вместо `minimax-code`), старые регистрации не переатрибутируются
+автоматически: зарегистрируйте нужные нативные сессии заново для фактического
+ID. Обёртка должна использовать `exec` и не писать ничего, кроме AHAP, в stdout.
+Разрешения и остановка на странице включаются только при поддержке точного
+ответа и защищённой отмены ввода соответственно.
+
 ## 3. Минимальная запись по харнессам
 
 Бинари берутся из `crates/herder/src/bin/` (автообнаружение Cargo). Сборка: `cargo build --locked --release --manifest-path crates/herder/Cargo.toml --bin <name>`. Путь установки — `/ABS/PATH/TO/`.
