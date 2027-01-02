@@ -595,7 +595,7 @@ mod tests {
         ] {
             let file = item("a", &format!(r#","size":"{size}","urgent":{urgent}"#));
             let mut slots = Slots::default();
-            slots.free_members(1);
+            slots.free_members([("test-dot".to_owned(), 1)].into());
             let start = &startable(configured, &fold(&file), topic, &models, 1, 0, "r1", &[], &mut slots)[0];
             let mut route = vec![dot.clone()];
             if allowed { route.extend([place("deepseek-low"), place("deepseek-max")]); }

@@ -78,7 +78,7 @@ fn an_item_returned_by_a_member_skips_that_member_in_the_route() {
     let file = r#"{"type":"task","id":"one","from":"author","text":"do","size":"S","state":"active","assignee":"author"}
 {"type":"task","id":"one","from":"author","state":"open","note":"give it to a worker, not to me"}"#;
     let mut slots = Slots::default();
-    slots.free_members(1);
+    slots.free_members([("other".to_owned(), 1)].into());
 
     let starts = startable(configured, &fold(file), "p", &models, 1, 0, "r1", &[], &mut slots);
 
