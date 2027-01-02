@@ -37,6 +37,8 @@ fn a_new_calculation_waits_for_time_and_news() {
         (Some(old(14)), NOW, false),
         (Some(old(16)), NOW - 60_000, true),
         (Some(old(16)), NOW - 17 * 60_000, false),
+        (Some(StoredFit { steps: 0, ..old(14) }), 0, false),
+        (Some(StoredFit { steps: 0, ..old(16) }), 0, true),
     ] {
         assert_eq!(due(old.as_ref(), change, NOW), expected);
     }
@@ -62,7 +64,7 @@ fn readings_of_a_former_plan_are_left_out() {
 #[test]
 fn the_line_is_cut_at_a_reset_and_begins_14_days_ago() {
     let readings = [reading(9., WEEK_END, 30), reading(10., WEEK_END, 5), reading(12., WEEK_END, 4), reading(0., WEEK_END, 3), reading(1., WEEK_END, 2)];
-    let pieces: Vec<Vec<f64>> = timeline(&readings, NOW).iter().map(|p| p.as_array().unwrap().iter().map(|x| x[1].as_f64().unwrap()).collect()).collect();
+    let pieces: Vec<Vec<f64>> = timeline(&readings, &[], NOW).iter().map(|p| p.as_array().unwrap().iter().map(|x| x[1].as_f64().unwrap()).collect()).collect();
     assert_eq!(pieces, [vec![10., 10., 12., 12.], vec![0., 0., 1., 1.]]);
 }
 
@@ -88,7 +90,7 @@ fn the_model_that_takes_least_comes_first_and_measures_the_others() {
 
 #[test]
 fn a_provider_that_cannot_be_read_keeps_its_rates() {
-    let row = |id: &str| json!({"accountId": id, "rateReadingPolicy": 1});
+    let row = |id: &str| json!({"accountId": id, "rateReadingPolicy": READING_POLICY});
     let before = json!([row("codex:maha"), row("codex:gone"), row("claude:claude"), json!({"accountId":"minimax:legacy","models":[{"ratio":1.07}]})]);
     let plans = json!([{"provider":"codex","windows":[{"window":"weekly"}]}, {"provider":"claude","windows":[]}]);
     assert_eq!(with_unread(vec![row("codex:maha")], &before, &plans), [row("codex:maha"), row("claude:claude")]);
@@ -104,8 +106,10 @@ fn a_link_to_the_account_does_not_prove_the_historical_plan() {
     let different = Reading { account: old_week, plan: "pro".into(), ..reading(16., WEEK_END - 604_800, 1) };
     let supported_old = Reading { plan: "prolite".into(), ..unknown.clone() };
     let input = vec![unknown, different, confirmed.clone(), supported_old.clone()];
-    assert_eq!(fit_readings(&row, input.clone()), (vec![confirmed, supported_old], 2));
-    assert_eq!(fit_readings(&Row { plan: None, ..row }, input), (vec![], 4));
+    let fitted = fit_readings(&row, input.clone());
+    assert_eq!((fitted.readings, fitted.excluded), (vec![confirmed, supported_old], 2));
+    let fitted = fit_readings(&Row { plan: None, ..row }, input);
+    assert_eq!((fitted.readings, fitted.excluded), (vec![], 4));
 }
 
 #[test]
@@ -114,7 +118,7 @@ fn old_fit_cannot_be_reused_even_if_nothing_changed() {
         result: json!({"models":[{"ratio":1.07}]}) };
     let row = Row { provider: "codex".into(), id: "file-p".into(), name: Some("example".into()), plan: Some("prolite".into()) };
     assert!(!usable_fit(&old, &row));
-    old.result["rateReadingPolicy"] = json!(1);
+    old.result["rateReadingPolicy"] = json!(READING_POLICY);
     old.result["fitPlan"] = json!("prolite");
     old.result["name"] = json!("example");
     assert!(usable_fit(&old, &row));
@@ -268,4 +272,20 @@ fn a_failed_history_read_is_retried_without_a_new_provider_reading() {
     drop(db);
     let recovered = build_at(&path, dir.path(), &plans, &prices, NOW + REFIT_MS + 1);
     assert_eq!(recovered.accounts[0]["steps"], json!(2), "{:?}", recovered.accounts);
+}
+
+#[test]
+fn tariff_breaks_compare_only_the_same_source_and_keep_discontinuities() {
+    let same = |percent, minute| Reading {
+        first_ms: NOW + minute * 60_000,
+        last_ms: NOW + minute * 60_000,
+        ..reading(percent, WEEK_END, 0)
+    };
+    let left = same(11., 1);
+    let hidden = Reading { plan: String::new(), ..same(0., 2) };
+    let other = Reading { account: "codex:other".into(), ..hidden.clone() };
+    let different = Reading { plan: "other-plan".into(), ..same(12., 3) };
+    assert_eq!(tariff_breaks(&[left.clone(), hidden], 604_800, Some("pro")), [NOW + 2 * 60_000]);
+    assert!(tariff_breaks(&[left.clone(), other], 604_800, Some("pro")).is_empty());
+    assert_eq!(tariff_breaks(&[left, different], 604_800, Some("pro")), [NOW + 3 * 60_000]);
 }

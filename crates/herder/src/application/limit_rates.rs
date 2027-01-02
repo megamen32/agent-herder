@@ -28,8 +28,8 @@ const ENOUGH_STEPS: usize = 15;
 /// tokens come without them have that much.
 const PERIODS: [i64; 3] = [7, 14, 28];
 const TIMELINE_MS: i64 = 14 * DAY_MS;
-// Fits predating plan verification may have used unlabelled Codex rollouts.
-const READING_POLICY: u64 = 1;
+// Older fits may have used unlabelled Codex rollouts or crossed hidden resets.
+const READING_POLICY: u64 = 2;
 
 /// The measured rate of one model on one account.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,7 +95,10 @@ fn rows(plans: &Value, names: &[(String, i64)]) -> Vec<Row> {
 /// A new calculation: nothing yet, or a quarter of an hour old and the
 /// history has moved since.
 fn due(old: Option<&StoredFit>, last_change_ms: i64, now_ms: i64) -> bool {
-    old.is_none_or(|old| now_ms - old.calculated_ms >= REFIT_MS && last_change_ms > old.calculated_ms)
+    // Empty fits also need another chance after a transient read failure
+    // or delayed import, even if the source has no new timestamp.
+    old.is_none_or(|old| now_ms - old.calculated_ms >= REFIT_MS
+        && (old.steps == 0 || last_change_ms > old.calculated_ms))
 }
 
 fn for_fit(steps: Vec<Step>) -> Vec<limit_fit::Step> {
@@ -114,14 +117,46 @@ fn one_plan(mut readings: Vec<Reading>) -> Vec<Reading> {
 
 /// Account attribution (a reset match or a proxy link) does not identify a
 /// tariff. For the named Codex path both are needed to price a limit step.
-fn fit_readings(row: &Row, mut readings: Vec<Reading>) -> (Vec<Reading>, usize) {
+struct FitReadings {
+    readings: Vec<Reading>,
+    excluded: usize,
+    breaks: Vec<i64>,
+}
+
+fn fit_readings(row: &Row, mut readings: Vec<Reading>) -> FitReadings {
     if !row.needs_verified_plan() {
-        return (one_plan(readings), 0);
+        return FitReadings { readings: one_plan(readings), excluded: 0, breaks: Vec::new() };
     }
+    let verified = |r: &Reading| row.plan.as_deref().is_some_and(|plan| plan.eq_ignore_ascii_case(r.plan.trim()));
+    let longest = readings.iter().filter(|r| verified(r)).map(|r| r.period_s).max().unwrap_or_default();
+    let breaks = tariff_breaks(&readings, longest, row.plan.as_deref());
     let before = readings.len();
-    readings.retain(|r| row.plan.as_deref().is_some_and(|plan| plan.eq_ignore_ascii_case(r.plan.trim())));
+    readings.retain(verified);
     let excluded = before - readings.len();
-    (readings, excluded)
+    FitReadings { readings, excluded, breaks }
+}
+
+/// Excluded readings can prove a discontinuity, never a measured percent.
+/// Compare only the same window of the same source: two interleaved readers
+/// may have different values and must not manufacture a free reset.
+fn tariff_breaks(readings: &[Reading], period: i64, plan: Option<&str>) -> Vec<i64> {
+    let mut rows: Vec<_> = readings.iter().filter(|r| r.period_s == period).collect();
+    rows.sort_by(|a, b| (&a.account, &a.window, a.first_ms, a.last_ms)
+        .cmp(&(&b.account, &b.window, b.first_ms, b.last_ms)));
+    let mut breaks: Vec<_> = rows.windows(2).filter_map(|pair| {
+        let (a, b) = (pair[0], pair[1]);
+        (a.account == b.account && a.window == b.window
+            && !limit_history::weeks::continues(a.reset_at, a.percent, b.reset_at, b.percent))
+            .then_some(b.first_ms)
+    }).collect();
+    // A positively identified different tariff is also a boundary even
+    // when the reported percentage stays monotone.
+    breaks.extend(rows.into_iter().filter(|r| !r.plan.trim().is_empty()
+        && plan.is_some_and(|p| !p.eq_ignore_ascii_case(r.plan.trim())))
+        .map(|r| r.first_ms));
+    breaks.sort_unstable();
+    breaks.dedup();
+    breaks
 }
 
 fn current_policy(result: &Value) -> bool {
@@ -192,7 +227,7 @@ fn view(fit: &Fit) -> Vec<Value> {
 }
 
 /// The used percent of each window, as pieces that end at a reset.
-fn timeline(readings: &[Reading], now_ms: i64) -> Vec<Value> {
+fn timeline(readings: &[Reading], breaks: &[i64], now_ms: i64) -> Vec<Value> {
     let from = now_ms - TIMELINE_MS;
     let longest = readings.iter().map(|r| r.period_s).max().unwrap_or_default();
     let mut rows: Vec<&Reading> = readings.iter().filter(|r| r.period_s == longest && r.last_ms >= from).collect();
@@ -200,7 +235,8 @@ fn timeline(readings: &[Reading], now_ms: i64) -> Vec<Value> {
     let mut pieces: Vec<Vec<Value>> = Vec::new();
     let mut before: Option<&Reading> = None;
     for row in rows {
-        if before.is_none_or(|b| !limit_history::weeks::continues(b.reset_at, b.percent, row.reset_at, row.percent)) {
+        if before.is_none_or(|b| !limit_history::weeks::continues(b.reset_at, b.percent, row.reset_at, row.percent)
+            || steps::crosses_break(breaks, b.first_ms, row.first_ms)) {
             pieces.push(Vec::new());
         }
         let piece = pieces.last_mut().expect("a piece was begun");
@@ -259,18 +295,18 @@ fn step_source<'a>(row: &Row, spent: &'a BTreeMap<String, Vec<Spent>>) -> StepSo
     }
 }
 
-fn calculate(path: &Path, row: &Row, readings: &[Reading], excluded_readings: usize, used: &Used, prices: &Value, now_ms: i64) -> Option<StoredFit> {
+fn calculate(path: &Path, row: &Row, prepared: &FitReadings, used: &Used, prices: &Value, now_ms: i64) -> Option<StoredFit> {
     let source = step_source(row, &used.spent);
     let account = row.account();
     let (days, steps) = choose(|days| {
         let from = now_ms - days * DAY_MS;
         match source {
-            StepSource::Account(spent) => steps::steps(readings, spent, from),
+            StepSource::Account(spent) => steps::steps_with_breaks(&prepared.readings, spent, from, &prepared.breaks),
             StepSource::History => limit_history::steps_for(path, &account, from, &used.links).unwrap_or_default(),
             StepSource::Unavailable => Vec::new(),
         }
     });
-    finish_fit(row, days, steps, excluded_readings, prices, now_ms)
+    finish_fit(row, days, steps, prepared.excluded, prices, now_ms)
 }
 
 fn finish_fit(row: &Row, days: i64, steps: Vec<Step>, excluded_readings: usize, prices: &Value, now_ms: i64) -> Option<StoredFit> {
@@ -351,12 +387,12 @@ pub fn build_at(path: &Path, home: &Path, plans: &Value, prices: &Value, now_ms:
     // Which week was whose is needed for the lines too, but it costs seconds.
     let used = if rows.iter().all(|r| recent(kept(r))) { Used::default() } else { used(path, &rows, home, now_ms) };
     for row in rows {
-        let (readings, excluded_readings) = fit_readings(&row, limit_history::readings_for(path, &row.account(), &used.links).unwrap_or_default());
-        let changed = readings.iter().map(|r| r.first_ms).max().unwrap_or_default();
+        let prepared = fit_readings(&row, limit_history::readings_for(path, &row.account(), &used.links).unwrap_or_default());
+        let changed = prepared.readings.iter().map(|r| r.first_ms).chain(prepared.breaks.iter().copied()).max().unwrap_or_default();
         let old = kept(&row).cloned();
         let fit = if due(old.as_ref(), changed, now_ms) {
-            let new = calculate(path, &row, &readings, excluded_readings, &used, prices, now_ms).map(|mut fit| {
-                fit.result["timeline"] = json!(timeline(&readings, now_ms));
+            let new = calculate(path, &row, &prepared, &used, prices, now_ms).map(|mut fit| {
+                fit.result["timeline"] = json!(timeline(&prepared.readings, &prepared.breaks, now_ms));
                 let _ = limit_history::save_fit(path, &fit);
                 fit
             });
