@@ -66,6 +66,10 @@ pub(super) struct GoalSet {
     /// of its branch looks at it again on due; without due that is a week
     /// later. Empty string: no condition.
     until: Option<String>,
+    /// An external workflow will clear its own condition. Do not default a date for this update.
+    condition_only: Option<bool>,
+    /// With `until`: only its external signal clears the condition; do not send it to the planner on a calendar.
+    until_external: Option<bool>,
     /// Shared item: true when the owner puts it off. On due (default: a week
     /// later) herder asks the owner: do it now, put it off again or drop it.
     remind: Option<bool>,

@@ -1,0 +1,29 @@
+name: CI marks report
+description: Publish the scanner JSON for the exact main commit, without running a model or building the project
+runs:
+  using: composite
+  steps:
+    - name: Scan the checked main commit
+      shell: bash
+      run: |
+        set -eu
+        scanner="$GITHUB_ACTION_PATH/../../../scripts/ci_marks.py"
+        output="$RUNNER_TEMP/ci-marks/report.json"
+        mkdir -p "$(dirname "$output")"
+        before=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("before",""))' "$GITHUB_EVENT_PATH")
+        python3 "$scanner" scan --json --since "$before" > "$output"
+        python3 - "$output" "$GITHUB_SHA" "${GITHUB_REPOSITORY#*/}" <<'PY'
+        import json, sys
+        with open(sys.argv[1]) as f:
+            report = json.load(f)
+        if report.get("commit") != sys.argv[2] or report.get("repo") != sys.argv[3]:
+            raise ValueError("CI marks report does not match the main commit")
+        if not isinstance(report.get("marks"), list):
+            raise ValueError("No complete scanner report")
+        PY
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ci-marks-report
+        path: ${{ runner.temp }}/ci-marks/report.json
+        if-no-files-found: error
+        retention-days: 30

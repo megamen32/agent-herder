@@ -329,7 +329,7 @@ export default async function main() {
   const told = waiting.slice(0,20).map(t => `${t.id} (${t.note.trim().slice(0,120)})`);
   if (waiting.length > told.length) told.push(`${waiting.length - told.length} more`);
   if (told.length) lines.push(`waiting: ${told.join('; ')}`);
-  lines.push(...costLines);
+  lines.push(...costLines, ...[await herder('ci_marks_overdue', {}).catch(() => null)].filter(Boolean));
   // If the list failed, defer writes until open items can be checked again.
   if (!tasks) notes.push('Open items unavailable; filing deferred.');
   else for (const [key,detail] of Object.entries(faults)) {

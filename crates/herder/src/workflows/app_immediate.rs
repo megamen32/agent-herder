@@ -145,6 +145,12 @@ impl WorkflowApplication {
                 if matches!(tool, "mailbox_post" | "goal_set") && arguments.contains_key("ownerSaid") {
                     return Err(format!("herder() refused {tool}: the owner's words are not a script's to give"));
                 }
+                if tool == "ci_marks_reconcile" {
+                    return super::ci_marks::run(self, run_id, call).await;
+                }
+                if tool == "ci_marks_overdue" && self.workflow_for_run(run_id)?.as_str() == "daily-check" {
+                    return super::ci_marks::daily_line(self);
+                }
                 let mut input = Value::Object(arguments.clone());
                 #[cfg(unix)]
                 if memory_tidy::handles(tool) {

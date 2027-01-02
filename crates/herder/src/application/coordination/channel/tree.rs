@@ -181,6 +181,9 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if task.owner_said.is_some() {
         return Need::Decide { reason: OWNER_SAID };
     }
+    if task.until_external {
+        return Need::Later;
+    }
     if let Some(at) = look_at(task) {
         return if at > now_ms { Need::Later } else { Need::Decide { reason: CONDITION } };
     }

@@ -71,6 +71,12 @@ pub struct TaskLine {
     /// string clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    /// This update is driven by an external condition, not a calendar reminder.
+    #[serde(skip)]
+    pub condition_only: bool,
+    /// The condition is cleared by an external reconciler, not a time-based planner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_external: Option<bool>,
     /// The owner put it off: on its day herder asks the owner; see remind.rs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remind: Option<bool>,
@@ -153,6 +159,8 @@ pub struct Task {
     /// A condition in words; its branch's planner looks at it again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub until_external: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remind: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -363,6 +371,10 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
             None => current.is_some_and(|task| task.due_for_hand_out),
         },
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
+        until_external: match &line.until {
+            Some(_) => line.until_external == Some(true) && given(&line.until).is_some(),
+            None => current.is_some_and(|task| task.until_external),
+        },
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
         remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),

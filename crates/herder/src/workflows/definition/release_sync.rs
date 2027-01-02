@@ -17,6 +17,7 @@ type Save<'a> = dyn Fn(&str, &str, u64, Option<Vec<Trigger>>) -> io::Result<Work
 const RELEASE_WORKFLOWS: &[(&str, &str)] = &[
     ("account-move", include_str!("../../../workflows/account-move.ts")),
     ("bezbrowser-chat", include_str!("../../../workflows/bezbrowser-chat.ts")),
+    (crate::workflows::ci_marks::NAME, crate::workflows::ci_marks::SOURCE),
     ("ci-repair", include_str!("../../../workflows/ci-repair.ts")),
     ("daily-check", include_str!("../../../workflows/daily-check.ts")),
     ("focus-group", include_str!("../../../workflows/focus-group.ts")),
@@ -185,6 +186,7 @@ mod tests {
         let mut expected = fs::read_dir(&directory).unwrap()
             .filter_map(|entry| entry.ok()?.path().file_name()?.to_str()?.strip_suffix(".ts").map(str::to_owned))
             .collect::<Vec<_>>();
+        expected.push(crate::workflows::ci_marks::NAME.to_owned());
         // This recipe is embedded next to its Unix-only Rust host operations.
         #[cfg(unix)]
         expected.push(crate::workflows::memory_tidy::NAME.to_owned());
