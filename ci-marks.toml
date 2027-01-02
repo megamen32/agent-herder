@@ -1,0 +1,29 @@
+[pr]
+reject_default_off = true
+
+[[mark]]
+kind = "frozen"
+id = "legacy-resume-retirement"
+paths = ["packages/agent-resume/src/legacy-retirement.ts"]
+to = "crates/herder/src/workflows/resume.rs"
+size = "M"
+by = "version:0.4.0"
+text = "Retire the TypeScript implementation in favor of the Rust resume workflow."
+
+[[mark]]
+kind = "frozen"
+id = "legacy-resume-receipts"
+paths = ["packages/agent-resume/src/resume/receipts.ts"]
+to = "crates/workflows-core/src/resume.rs"
+size = "M"
+by = "version:0.4.0"
+text = "Retire the TypeScript receipts in favor of the Rust resume core."
+
+[[mark]]
+kind = "frozen"
+id = "legacy-opencode-client"
+paths = ["packages/agent-resume/src/harness/opencode/client.ts"]
+to = "crates/herder/src/adapters/opencode/connection.rs"
+size = "M"
+by = "version:0.4.0"
+text = "Retire the TypeScript client in favor of the Rust OpenCode connection."

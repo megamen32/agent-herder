@@ -5,6 +5,7 @@
 //! middle neither loses nor doubles anything.
 use super::{
     BACKFILL_MS, REQUESTS_KEPT_MS, Spent, hourly_before, note,
+    driver::Selection,
     parse::{self, ClaudeFile, CodexFile, ProxyLine, Route},
     sources::{Sources, files, new_lines},
     store::{self, Batch, Cursors},
@@ -20,10 +21,6 @@ use std::{
     time::Duration,
 };
 
-const EVERY: Duration = Duration::from_secs(120);
-const START_AFTER: Duration = Duration::from_secs(90);
-const PLAN_BUDGET: Duration = Duration::from_secs(20);
-
 /// What one pass did.
 #[derive(Debug, Default, PartialEq)]
 pub struct Pass {
@@ -31,39 +28,25 @@ pub struct Pass {
     pub skipped: bool,
     pub readings: usize,
     pub spent: usize,
-}
-
-/// Runs until the process ends: a pass every two minutes, one at a time, on
-/// a blocking thread.
-pub fn spawn(state_dir: PathBuf) {
-    if let Some(dir) = store::path(&state_dir).parent() {
-        crate::adapters::claude::spawn_usage(dir.to_path_buf());
-    }
-    tokio::spawn(async move {
-        tokio::time::sleep(START_AFTER).await;
-        loop {
-            let plans = crate::adapters::quota_providers::read_plans(PLAN_BUDGET).await;
-            let dir = state_dir.clone();
-            match tokio::task::spawn_blocking(move || run_once(&dir, &plans)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => crate::qlog!("limit history: {error}"),
-                Err(error) => crate::qlog!("limit history: pass stopped: {error}"),
-            }
-            tokio::time::sleep(EVERY).await;
-        }
-    });
+    pub codex_event_files: usize,
+    pub codex_reconcile_only_files: usize,
 }
 
 /// One pass over this user's home with the live OpenCode settings.
 pub fn run_once(state_dir: &Path, plans: &Value) -> io::Result<Pass> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("no HOME"))?;
     let now = chrono::Utc::now().timestamp_millis();
-    let mut sources = Sources::under(&home);
+    let sources = live_sources(&home, state_dir);
+    pass(&store::path(state_dir), &sources, plans, None, now)
+}
+
+pub(super) fn live_sources(home: &Path, state_dir: &Path) -> Sources {
+    let mut sources = Sources::under(home);
     if let Some(moved) = std::env::var_os("OPENCODE_DB_PATH").filter(|p| !p.is_empty()) {
         sources.opencode = Some(PathBuf::from(moved));
     }
     sources.proxy = Some(state_dir.join("limit-readings/requests"));
-    pass(&store::path(state_dir), &sources, plans, None, now)
+    sources
 }
 
 fn lock(db: &Path) -> io::Result<Option<std::fs::File>> {
@@ -81,29 +64,47 @@ fn lock(db: &Path) -> io::Result<Option<std::fs::File>> {
 /// One pass at `now_ms`. `opencode_config` stands in for the OpenCode
 /// settings file (tests); `None` reads the live one.
 pub fn pass(db_path: &Path, sources: &Sources, plans: &Value, opencode_config: Option<&Value>, now_ms: i64) -> io::Result<Pass> {
+    selected_pass(db_path, sources, plans, opencode_config, now_ms, None)
+}
+
+pub(super) fn selected_pass(db_path: &Path, sources: &Sources, plans: &Value, opencode_config: Option<&Value>, now_ms: i64, selection: Option<&Selection>) -> io::Result<Pass> {
     let Some(_lock) = lock(db_path)? else {
         return Ok(Pass { skipped: true, ..Pass::default() });
     };
     let routes = opencode_config.map_or_else(Routes::read, |config| Routes::from_config(config.clone()));
     let mut db = store::open(db_path).map_err(io::Error::other)?;
-    let cursors = store::cursors(&db).map_err(io::Error::other)?;
+    let periodic = selection.is_none_or(|s| s.periodic);
+    let cursors = match selection {
+        Some(s) if !periodic => store::cursors_for(&db, s.paths.iter().map(|p| format!("file:{}", p.display()))),
+        _ => store::cursors(&db),
+    }.map_err(io::Error::other)?;
     let since = now_ms - BACKFILL_MS;
-    let mut batch = Batch { hourly_before: hourly_before(now_ms), requests_before: now_ms - REQUESTS_KEPT_MS, ..Batch::default() };
+    let mut batch = Batch { retention: periodic.then(|| (hourly_before(now_ms), now_ms - REQUESTS_KEPT_MS)), ..Batch::default() };
     let mut observations = parse::plan_observations(plans, now_ms);
     let mut spent: Vec<Spent> = Vec::new();
 
-    for dir in &sources.codex {
-        for path in files(dir, &|name: &str| name.starts_with("rollout-")) {
-            let wanted = |text: &str| ["token_count", "turn_context", "session_meta"].iter().any(|w| text.contains(w));
-            let cursor = scan(&path, &cursors, since, wanted, |state: &mut CodexFile, row| {
-                batch.sessions.extend(parse::codex_session(state, row));
-                let (looks, used) = parse::codex_line(state, row, since);
-                observations.extend(looks);
-                batch.requests.extend(used.as_ref().map(|s| request("codex", &state.session, s)));
-                spent.extend(used);
-            });
-            batch.cursors.extend(cursor);
+    let mut done = Pass::default();
+    let paths = match selection {
+        Some(selection) => selection.paths.clone(),
+        None => sources.codex.iter().flat_map(|dir| files(dir, &|name| name.starts_with("rollout-"))).collect(),
+    };
+    for path in paths {
+        let wanted = |text: &str| ["token_count", "turn_context", "session_meta"].iter().any(|w| text.contains(w));
+        let cursor = scan(&path, &cursors, since, wanted, |state: &mut CodexFile, row| {
+            batch.sessions.extend(parse::codex_session(state, row));
+            let (looks, used) = parse::codex_line(state, row, since);
+            observations.extend(looks);
+            batch.requests.extend(used.as_ref().map(|s| request("codex", &state.session, s)));
+            spent.extend(used);
+        });
+        if let (Some(_), Some(selection)) = (&cursor, selection) {
+            if selection.events.contains(&path) {
+                done.codex_event_files += 1;
+            } else {
+                done.codex_reconcile_only_files += 1;
+            }
         }
+        batch.cursors.extend(cursor);
     }
     for (account, dir) in &sources.claude {
         for path in files(dir, &|_: &str| true) {
@@ -140,11 +141,16 @@ pub fn pass(db_path: &Path, sources: &Sources, plans: &Value, opencode_config: O
         batch.cursors.extend(cursor);
     }
 
-    let last = store::last_readings(&db).map_err(io::Error::other)?;
-    batch.readings = note::fold(last, observations);
+    if !observations.is_empty() {
+        let last = store::last_readings(&db).map_err(io::Error::other)?;
+        batch.readings = note::fold(last, observations);
+    }
     batch.spent = super::aggregate(spent);
-    let done = Pass { skipped: false, readings: batch.readings.len(), spent: batch.spent.len() };
-    store::commit(&mut db, batch).map_err(io::Error::other)?;
+    done.readings = batch.readings.len();
+    done.spent = batch.spent.len();
+    if periodic || !batch.cursors.is_empty() {
+        store::commit(&mut db, batch).map_err(io::Error::other)?;
+    }
     Ok(done)
 }
 
