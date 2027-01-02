@@ -56,19 +56,6 @@ export function afterLook(w: Waiting, look: Look): Waiting | { note: string } {
   return { ...w, errors, delayMs: Math.min(w.delayMs * 2, rarest) };
 }
 
-type QuotaReset = { place: Place; until: number };
-
-// Pure: one busy, untried or unmeasured place is enough to keep the item free.
-export function quotaAnswer(resets: QuotaReset[], route: Place[], before?: { result?: string; pr?: string }): { outcome: "quota"; result: string; until: number } | undefined {
-  const deadlines = new Map(resets.map(({ place, until }) => [placeKey(place), until]));
-  const times = route.map(place => deadlines.get(placeKey(place)));
-  if (!times.length || times.some(time => typeof time !== "number" || !Number.isSafeInteger(time) || time <= 0)) return undefined;
-  const names = route.map(place => [place.instance, place.model].filter(Boolean).join("/") || "default").join(", ");
-  const pr = before?.pr ? " Its PR is open, go on with it: " + before.pr : "";
-  const earlier = before ? ". Work was begun: " + String(before.result ?? "").slice(0, 600) + pr : "";
-  return { outcome: "quota", result: names + earlier, until: Math.min(...times as number[]) };
-}
-
 // Pure: what the checks of a PR say about the model that made it; undefined while they run.
 export function verdict(pull: Pick<GitPull, "state" | "checks">): "green" | "red" | undefined {
   if (pull.state === "MERGED") return "green";
@@ -350,8 +337,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     let route = start.route;
     let allowed: Place[] = start.allowedRoute ?? route;
     let judged: Place[] | undefined;
-    const known: QuotaReset[] = start.planner ? [] : (start.knownQuota ?? []);
-    const quota = [...known];
+    const known = start.planner ? [] : (start.knownQuota ?? []);
+    const attempts: Array<{ places: Place[]; resets: unknown[] }> = [];
+    const quotaAnswer = (before?: unknown) => known.length || attempts.some(attempt => attempt.resets.length)
+      ? decide("hand-out.quota", { route: allowed, known, attempts, before })
+      : null;
     let steps: any[][] = start.steps ?? [];
     if (start.router) {
       try {
@@ -395,18 +385,16 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           try { current = currentPlaces(current, await call("goal_set", { ...item, state: "active" })); }
           catch (_) { /* Keep the last known route when refresh fails. */ }
         }
-        const available = current.filter(place => !keptPlaces([place], known.map(reset => reset.place)).length);
+        const available: Place[] = known.length ? await decide("hand-out.available", { route: current, known }) : current;
         if (!available.length) throw Object.assign(new Error("No available place in the route"), { unsent: true });
         asked += 1;
-        // The latest observation for a place supersedes its earlier failure.
-        for (let i = quota.length - 1; i >= 0; i--) {
-          if (keptPlaces([quota[i].place], available).length) quota.splice(i, 1);
-        }
+        const attempt = { places: available, resets: [] as unknown[] };
+        attempts.push(attempt);
         const route = available.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
         try {
           return await ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, coordinatorTopic: topic, routeQuota: !start.planner });
         } catch (error) {
-          quota.push(...((error as any)?.quotaResets ?? []));
+          attempt.resets = (error as any)?.quotaResets ?? [];
           throw error;
         }
       };
@@ -559,7 +547,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       if (answer?.outcome === "done" && answer.pr && answer.checked === "nothing") {
         const rest = `${answer.result}\n${answer.pr}`;
         // Nobody holds the item meanwhile; if this run dies, it falls due by itself.
-        await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + longestLook + 3600000), note: `GitHub compiles its draft PR: ${rest}` });
+        await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + longestLook + 3600000), dueForHandOut: true, note: `GitHub compiles its draft PR: ${rest}` });
         const { outcome, note } = await compiled(answer.pr);
         const back = await call("goal_set", { ...item, state: "active", assignee: start.me });
         if (back.heldBy) return { id: start.id, heldBy: back.heldBy };
@@ -569,18 +557,18 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         const note = start.awaited ? `\n${await merged(answer.pr)}` : "";
         answer = { ...answer, result: `${answer.result}\n${answer.pr}${note}` };
       }
-      if (!answer) answer = quotaAnswer(quota, allowed) ?? (unavailable || start.knownQuota?.length || refused
+      if (!answer) answer = await quotaAnswer() ?? (unavailable || start.knownQuota?.length || refused
         ? { outcome: "unsent", result: unavailable ? failure(unavailable) : "No available place in the route" }
         : { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() });
     } catch (error) {
       // Quota and proven admission failures leave the item for the next run
       // unless every allowed place has a known reset.
       answer = noEffect(error)
-        ? quotaAnswer(quota, allowed, answer) ?? { outcome: "unsent", result: failure(error) }
+        ? await quotaAnswer(answer) ?? { outcome: "unsent", result: failure(error) }
         : { outcome: "lost", result: failure(error) };
     }
     if (answer.outcome === "waits") {
-      await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), note: `Waits, nothing to do until then: ${answer.result}` });
+      await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), dueForHandOut: true, note: `Waits, nothing to do until then: ${answer.result}` });
       return { id: start.id, outcome: "waits" };
     }
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };

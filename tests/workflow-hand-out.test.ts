@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { isoTime, afterLook, currentPlaces, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
+import main, { isoTime, afterLook, currentPlaces, deadRunNote, failure, keptPlaces, parts, verdict } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
@@ -238,7 +238,7 @@ test("an item that only waits is put off for hours, not tried again at once", as
   expect(asked).toHaveLength(1);
   expect(asked[0].prompt).toContain("outcome waits");
   expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", state: "open", assignee: "",
-    due: "2026-12-30T16:00:00Z", note: "Waits, nothing to do until then: PR 8 waits for its checks" });
+    due: "2026-12-30T16:00:00Z", dueForHandOut: true, note: "Waits, nothing to do until then: PR 8 waits for its checks" });
 });
 
 test("a GPT cyber_policy refusal moves the item at once to the places that are not GPT", async () => {
@@ -330,16 +330,8 @@ test("a proven unsent start goes back to the list whether busy or refused", asyn
 const until = Date.parse("2027-01-05T02:06:22.000Z");
 const glm = place("oc");
 const quotaError = Object.assign(new Error("quota"), { routeUnavailable: true, quotaResets: [{ place: glm, until }] });
-test("quota waits for the earliest reset only if every place has one", () => {
-  const opus = place("claude", "opus");
-  const resets = [{ place: opus, until: until + 1000 }, { place: glm, until }];
-  expect(quotaAnswer(resets, [opus, glm])).toEqual({ outcome: "quota", result: "claude/opus, oc/glm", until });
-  expect(quotaAnswer(resets, [opus, glm, { members: ["dot"] }])).toBeUndefined();
-  expect(quotaAnswer([{ place: glm, until: 1.5 }], [glm])).toBeUndefined();
-  expect(quotaAnswer([], [])).toBeUndefined();
-});
-
 test("a long quota wait is an answer, so herder checks who holds the item", async () => {
+  vi.stubGlobal("decide", async () => ({ outcome: "quota", result: "oc/glm", until }));
   const { result, sets } = await run(["a"], [quotaError]);
   expect(result).toEqual([{ id: "a", outcome: "quota" }]);
   expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "quota", result: "oc/glm", again: 0, until } });
@@ -352,6 +344,7 @@ test.each([[false, true], [true, false]])("planner %s: report route quota to the
 });
 
 test("a second try that meets the limit keeps the PR for the next worker", async () => {
+  vi.stubGlobal("decide", async () => ({ outcome: "quota", result: pr, until }));
   const { answer } = await follow([], false, [{ ...done, outcome: "not_done" }, quotaError]);
   expect(answer).toMatchObject({ outcome: "quota", until, result: expect.stringContaining(pr) });
 });

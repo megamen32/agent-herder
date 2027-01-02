@@ -1,6 +1,9 @@
-use super::{Channel, GoalState, Place, Standing, Task, standing};
-use serde::Serialize;
+use super::{Channel, GoalState, Place, Slots, Standing, Task, standing};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+mod workflow;
+pub(crate) use workflow::decision as workflow_decision;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -10,10 +13,28 @@ pub(super) struct QuotaRoute {
     pub known_quota: Vec<Reset>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Reset {
     pub place: Place,
     pub until: i64,
+}
+
+pub(super) struct Dispatchable {
+    pub allowed: Vec<Place>,
+    pub route: Vec<Place>,
+    pub known: Vec<Reset>,
+}
+
+pub(super) fn dispatchable(
+    slots: &Slots, allowed: Vec<Place>, task: &Task, planner: bool, now_ms: i64,
+) -> Option<Dispatchable> {
+    if sleep_due(task).is_some_and(|due| due > now_ms) && !slots.quota_recovered(&allowed, task) {
+        return None;
+    }
+    let known = if planner { vec![] } else { slots.known_quota(&allowed) };
+    let candidates: Vec<_> = allowed.iter().filter(|place| !known.iter().any(|reset| &reset.place == *place)).cloned().collect();
+    let route = if candidates.is_empty() && !known.is_empty() { vec![] } else { slots.fitting(candidates, task.urgent)? };
+    Some(Dispatchable { allowed, route, known })
 }
 
 /// Quota accounting can see busy places, but cannot expand the fallback route.
@@ -83,6 +104,21 @@ pub(super) fn can_wake(channel: &Channel, task: &Task, now_ms: i64) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sleeping_item_is_not_dispatched_without_a_fresh_quota_reading() {
+        let due = "2099-01-01T00:00:00Z";
+        let channel = super::super::super::channel::fold(&format!(
+            "{{\"type\":\"task\",\"id\":\"a\",\"from\":\"herder-hands-r0\",\"text\":\"work\",\"state\":\"open\",\"assignee\":\"\",\"due\":\"{due}\",\"note\":\"No model had quota until {due}: glm\"}}\n"
+        ));
+        let allowed = vec![serde_json::from_value(json!({"instance": "i", "model": "glm"})).unwrap()];
+        let task = &channel.tasks["a"];
+        let slots = Slots::default();
+        assert!(dispatchable(&slots, allowed.clone(), task, false, 0).is_none());
+        let next = dispatchable(&slots, allowed.clone(), task, false, sleep_due(task).unwrap()).unwrap();
+        assert_eq!(next.route, allowed);
+        assert!(next.known.is_empty());
+    }
 
     #[test]
     fn refusal_quota_route_keeps_busy_fallbacks_but_not_measurements() {

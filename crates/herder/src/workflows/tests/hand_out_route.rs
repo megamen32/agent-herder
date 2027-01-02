@@ -189,6 +189,10 @@ fn a_terminal_quota_observation_defers_a_single_place_but_a_pending_retry_does_n
                 other => panic!("{other:?}"),
             };
             for call in calls {
+                if call.kind == "decide" {
+                    journal.insert(call.key, super::super::dispatch_decide::decision_entry(&call.args));
+                    continue;
+                }
                 let answer = match (call.kind.as_str(), call.args["tool"].as_str()) {
                     ("agent.ask", _) => {
                         asks += 1;
@@ -242,7 +246,7 @@ fn quota_due_requires_every_allowed_place_and_uses_the_earliest_reset() {
         ("busy", true, None),
         ("refused", false, None),
         ("quota", false, Some(early)),
-        ("known", true, Some(early)),
+        ("known", false, Some(early)),
         ("free", false, None),
     ] {
         let first_model = if first == "free" { "deepseek-v4.1-flash-free" } else { "gpt-6.2" };
@@ -263,6 +267,10 @@ fn quota_due_requires_every_allowed_place_and_uses_the_earliest_reset() {
                 other => panic!("{other:?}"),
             };
             for call in calls {
+                if call.kind == "decide" {
+                    journal.insert(call.key, super::super::dispatch_decide::decision_entry(&call.args));
+                    continue;
+                }
                 let value = match (call.kind.as_str(), call.args["tool"].as_str()) {
                     ("agent.ask", _) => {
                         let name = call.args["model"].as_str().unwrap();
@@ -289,7 +297,7 @@ fn quota_due_requires_every_allowed_place_and_uses_the_earliest_reset() {
         }
         assert_eq!(answer["until"].as_u64(), expected, "{first}, {filtered}: {answer}");
         assert_eq!(answer["outcome"], if expected.is_some() { "quota" } else { "unsent" }, "{first}: {answer}");
-        assert_eq!(asked.len(), if filtered { 1 } else { 2 }, "{first}: {asked:?}");
+        assert_eq!(asked.len(), if filtered || first == "known" { 1 } else { 2 }, "{first}: {asked:?}");
     }
 }
 
@@ -414,7 +422,10 @@ fn an_item_put_off_gets_its_time_in_the_real_sandbox() {
                     ("now", _) => json!(1_798_761_599_000u64),
                     (_, Some("goal_list")) => json!({"start": [start], "held": []}),
                     (_, Some("goal_set")) => {
-                        if args["due"].is_string() { put_off = args["due"].as_str().map(str::to_owned); }
+                        if args["due"].is_string() {
+                            assert_eq!(args["dueForHandOut"], true, "{args}");
+                            put_off = args["due"].as_str().map(str::to_owned);
+                        }
                         json!({})
                     }
                     _ => json!({}),

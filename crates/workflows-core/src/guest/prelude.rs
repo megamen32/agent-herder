@@ -129,7 +129,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           routeUnavailable = routeUnavailable && (quota || failure.unsent === true);
           if (failure.action === "retry") continue;
           if (failure.action === "fallback" && quota && Number.isSafeInteger(failure.resetsAt)) {
-            quotaResets.push({place: step, until: failure.resetsAt});
+            quotaResets.push({place: {instance: step.instance, model: step.model}, until: failure.resetsAt});
           }
           if (failure.action === "fail") throw failed();
           if (failure.action === "model_fallback" && !/^gpt-/i.test(route[index + 1]?.model ?? "")) throw failed();

@@ -12,7 +12,7 @@ use std::cmp::Reverse;
 mod accounts;
 mod ladder;
 mod pace;
-mod quota;
+pub(crate) mod quota;
 pub(super) use quota::sleep_due;
 mod route;
 pub(super) use pace::fair;
@@ -257,11 +257,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
-        let allowed_route = in_folder(models, route, &folder);
-        if sleep_due(task).is_some_and(|due| due > now_ms) && !slots.quota_recovered(&allowed_route, task) { return None; }
-        let known_quota = if planner { vec![] } else { slots.known_quota(&allowed_route) };
-        let candidates: Vec<_> = allowed_route.iter().filter(|place| !known_quota.iter().any(|reset| &reset.place == *place)).cloned().collect();
-        let route = if candidates.is_empty() && !known_quota.is_empty() { vec![] } else { slots.fitting(candidates, task.urgent)? };
+        let quota::Dispatchable { allowed: allowed_route, route, known: known_quota } = quota::dispatchable(
+            &slots, in_folder(models, route, &folder), task, planner, now_ms)?;
         let by_member = slots.by_member(&route);
         if full && !by_member { return None; }
         slots.take(&route);

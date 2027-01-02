@@ -1,4 +1,5 @@
-use super::StepResult;
+use super::{JournalValue, StepResult};
+use crate::application::coordination::hand_out::quota::workflow_decision;
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,6 +30,13 @@ pub(super) fn dispatch(kind: &str, args: &Value) -> Dispatch {
         "sleep" => Dispatch::Timer,
         "wait" if args["kind"] == "timer" => Dispatch::Timer,
         _ => Dispatch::Ignore,
+    }
+}
+
+pub(super) fn decision_entry(args: &Value) -> JournalValue {
+    match workflow_decision(args["name"].as_str().unwrap_or_default(), &args["args"]) {
+        Ok(value) => JournalValue::Ok { ok: true, value, rev: 0, issued_rev: 0 },
+        Err(error) => JournalValue::Err { ok: false, error, rev: 0, issued_rev: 0 },
     }
 }
 
