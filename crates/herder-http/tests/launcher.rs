@@ -78,6 +78,10 @@ fn scenario(mode: &str) {
     assert!(status.success(), "{mode} HTTP scenario failed");
 }
 #[test]
+fn plain_cabinet_pages_load_directly_without_claiming_api_or_unknown_routes() {
+    scenario("plain-pages")
+}
+#[test]
 fn shutdown_cuts_off_stalled_http_stream_before_systemd_deadline() {
     scenario("drain")
 }

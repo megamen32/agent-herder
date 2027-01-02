@@ -594,6 +594,36 @@ def qdrant_real():
         status, _, body = http_call(base, "GET", "/api/rag/qdrant-ready", owner)
         assert status == 200 and json.loads(body)["ready"] is True, (status,body)
 
+def plain_pages():
+    # Exercise the deployed HTTP door, rather than just comparing route tables.
+    web = root / "web"
+    assets = web / "assets"
+    assets.mkdir(parents=True)
+    shell = b'<html><body>synthetic cabinet shell</body></html>'
+    asset = b'console.log("synthetic asset")'
+    (web / "index.html").write_bytes(shell)
+    (assets / "fixture.js").write_bytes(asset)
+    pages = (
+        "/", "/unfinished", "/questions", "/workflows", "/jobs", "/search",
+        "/machines", "/disks", "/statistics", "/limits", "/logs", "/projects",
+        "/skills", "/settings", "/harnesses", "/hooks", "/autopilot",
+        "/autocontinue", "/launch-policy", "/resources",
+        "/?page=questions&session=fixture&question=fixture",
+        "/harnesses?h=fixture",
+    )
+    with launcher(None, extra=("--web-root", str(web))) as base:
+        for path in pages:
+            status, _, body = http_call(base, "GET", path)
+            assert (status, body) == (200, shell), (path, status, body)
+        assert http_call(base, "GET", "/assets/fixture.js")[::2] == (200, asset)
+        for path in ("/not-a-cabinet-page", "/api/not-a-cabinet-page"):
+            status, _, body = http_call(base, "GET", path)
+            assert status == 404 and body != shell, (path, status, body)
+        status, _, body = http_call(base, "GET", "/api/sessions")
+        assert status == 200 and isinstance(json.loads(body), dict), (status, body)
+        assert tool(base, "discover_nodes", {})["nodes"][0]["node_ref"] == "http-node"
+
+
 def stalled_stream():
     web = root / "web"
     web.mkdir()
@@ -619,7 +649,7 @@ def stalled_stream():
             if child.poll() is None:
                 child.kill()
 
-{"drain":stalled_stream,"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin,"qdrant-readiness":qdrant_readiness,"qdrant-real":qdrant_real}[mode]()
+{"plain-pages":plain_pages,"drain":stalled_stream,"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin,"qdrant-readiness":qdrant_readiness,"qdrant-real":qdrant_real}[mode]()
 
 record("Checked response bodies and launcher stdout/stderr for fixture tokens and secret marker.")
 if artifact:

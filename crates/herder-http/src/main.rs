@@ -557,7 +557,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         for path in [
             "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines", "/disks",
             "/statistics", "/limits", "/logs", "/projects", "/skills", "/settings", "/harnesses",
-            "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
+            "/hooks", "/autopilot", "/autocontinue", "/launch-policy", "/resources",
         ] {
             routes = routes.route_service(path, ServeFile::new(index.clone()));
         }
