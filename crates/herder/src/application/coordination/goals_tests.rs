@@ -272,6 +272,27 @@ fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
 
 #[cfg(unix)]
 #[test]
+fn a_finished_pull_request_waits_instead_of_closing_the_item_or_holding_a_worker() {
+    let c = fold(r#"{"type":"task","id":"a","from":"lead","text":"do","state":"active","assignee":"herder-hands-r0"}"#);
+    let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"herder-hands-r0"})).unwrap();
+    let url = "https://github.com/megamen32/agent-herder/pull/42";
+    let answer = hand_out::Answer {
+        outcome: hand_out::Ended::Done, result: format!("Implemented and pushed.\n{url}"),
+        again: 0, gpt_refused: false, until: None,
+    };
+    let revision = hand_out::brief_revision("do", None);
+    let line = answered(&c, line, Some(&answer), Some(&revision), 0);
+    let t = super::super::channel::decide_task(&c, "agent-herder", line,
+        &super::super::channel::Clock { now_ms: 0, at: "1970-01-01T00:00:00Z", new_id: "wait" }).unwrap().task;
+    let value = task_json(&c, "agent-herder", &t, 0);
+    assert_eq!(value["state"], "open");
+    assert_eq!(value["standing"], "pull");
+    assert_eq!(value["pullWait"]["url"], url);
+    assert!(t.assignee.is_none());
+}
+
+#[cfg(unix)]
+#[test]
 fn reopening_frees_a_hand_out_wait_but_keeps_an_explicit_due() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path().join("channels"));

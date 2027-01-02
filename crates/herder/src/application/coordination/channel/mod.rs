@@ -27,6 +27,8 @@ mod owner_say;
 mod parse;
 mod plan;
 pub mod planner;
+pub(crate) mod pull_wait;
+mod recovery;
 mod remind;
 pub mod session;
 mod tag;
@@ -47,6 +49,7 @@ pub(crate) const READ_ONLY_REPORT_VIA: &str = "mailbox-only";
 
 pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
 pub use follow::follow_hint;
+pub(crate) use recovery::recipient as recovery_recipient;
 pub use gather::About;
 pub use known::{Way, taught, way};
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState};

@@ -49,7 +49,6 @@ impl ApplicationPort for EditedItem {
                         steps: vec![],
                         away: vec![],
                         router: None,
-                        awaited: false,
                     };
                     json!({"start":[start],"held":[]})
                 }

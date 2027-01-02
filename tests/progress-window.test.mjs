@@ -216,7 +216,7 @@ test("every item under a branch is one dot, finished ones first, and the legend 
   const [goal] = drawn.plan(tasks, "t");
   assert.deepEqual(drawn.dotsOf(goal.kids.find(k => k.id === "a")), { did: 2, rest: ["stuck", "active", "open", "later"] });
   assert.deepEqual(drawn.legendCounts(tasks, "t", page.view(tasks, [], [], [], now, "t"), [goal]),
-    { ask: 0, stuck: 1, active: 1, open: 1, later: 1, done: 3 });
+    { ask: 0, stuck: 1, active: 1, open: 1, later: 1, pull: 0, done: 3 });
   assert.deepEqual(["ждёт вас", "решается следующий шаг", "отложено до 05.01.2027", "в очереди"].map(drawn.kindOf), ["ask", "think", "later", "open"]);
 });
 
@@ -397,6 +397,30 @@ test("rendered untitled task leads with its title and keeps instructions in deta
   assert.deepEqual(visible(card.children[1]), ["Подробнее", "Короткий заголовок\nOld worker text"]);
   const question = { id: "legacy-question", topic: "t", what: "Old worker text", age: "1 ч", question: "Продолжать?", options: ["Да", "Нет"] };
   assert.deepEqual(visible(render.decide(question)), ["Продолжать?", "t · legacy-question · ждёт 1 ч"]);
+});
+
+test("a finished PR awaiting merge is not stuck; deferral names its author, not its assignee", () => {
+  const pr = "https://github.com/o/r/pull/42";
+  const waiting = task("pr", { state: "blocked", size: "S", pullWait: { url: pr, stage: "merge" } });
+  const seen = page.view([waiting], [], [], [], now, "");
+  assert.equal(tree.statusOf(waiting), "ждёт слияния PR");
+  assert.deepEqual(seen.stuck, []);
+  assert.equal(seen.queue[0].pr, pr);
+  const [parent] = tree.plan([task("direction", { level: "direction" }), { ...waiting, parent: "direction" }], "t");
+  assert.equal(parent.kids[0].pr, pr);
+  assert.equal(page.headline(seen), "0 дел в работе, 1 ждёт PR");
+  assert.equal(drawn.legendCounts([waiting], "t", seen, []).pull, 1);
+  for (const [by, label] of [["owner", "владелец"], ["herder", "пастух"], ["planner", "агент planner"]]) {
+    const off = task("off", { standing: "later", due: "2027-01-06", deferredBy: by, assignee: "worker" });
+    assert.equal(tree.statusOf(off), `отложено до 06.01.2027 · отложил ${label}`);
+  }
+});
+
+test("a genuinely blocked item can be looked after by its author without involving the owner", () => {
+  const item = task("blocked-author", { state: "blocked", blockedHandler: { kind: "author", name: "writer" } });
+  const seen = page.view([item], [], [], [], now, "");
+  assert.equal(seen.stuck[0].why, "Разбирает автор дела. С вас ничего не нужно.");
+  assert.deepEqual(seen.asks, []);
 });
 
 test("paired wait snapshots render only after both sources update", async () => {

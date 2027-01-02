@@ -151,6 +151,9 @@ fn ms(at: &Option<String>) -> Option<i64> {
 /// Whether an open item right under a branch is stuck, and whether it is a
 /// branch that needs a decision of its own.
 fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, bool) {
+    if let Some(wait) = super::pull_wait::current(child, now_ms) {
+        return (false, wait.review_due(child, now_ms));
+    }
     // A blocked item already has a reviewer (or a question on the
     // board). Do not start a parallel planner for the same blockage.
     if child.goal.state == GoalState::Blocked {
@@ -181,6 +184,9 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if task.owner_said.is_some() {
         return Need::Decide { reason: OWNER_SAID };
     }
+    if let Some(wait) = super::pull_wait::current(task, now_ms) {
+        return if wait.review_due(task, now_ms) { Need::Decide { reason: CONDITION } } else { Need::Later };
+    }
     if let Some(at) = look_at(task) {
         return if at > now_ms { Need::Later } else { Need::Decide { reason: CONDITION } };
     }
@@ -200,7 +206,9 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     let deciding = states.iter().any(|(_, deciding)| *deciding);
     // Put-off work moves nothing: only put-off items under it ask for a
     // decision, unless the branch was itself decided after the last change below.
-    let put_off = !open.is_empty() && open.iter().all(|child| waits_for_time(child, now_ms));
+    let put_off = !open.is_empty() && open.iter().all(|child| {
+        super::pull_wait::current(child, now_ms).is_none() && waits_for_time(child, now_ms)
+    });
     let reason = if under.is_empty() {
         Some(NOTHING_UNDER)
     } else if open.is_empty() {
@@ -230,11 +238,12 @@ pub struct Counts {
     pub done: usize,
 }
 
-pub fn counts(channel: &Channel, task: &Task) -> Counts {
+pub fn counts(channel: &Channel, task: &Task, now_ms: i64) -> Counts {
     let mut counts = Counts::default();
     for child in children(channel, task) {
         match child.goal.state {
             _ if child.needs_owner && child.goal.state.open() => counts.stuck += 1,
+            GoalState::Blocked if super::pull_wait::current(child, now_ms).is_some() => counts.open += 1,
             GoalState::Blocked => counts.stuck += 1,
             GoalState::Open => counts.open += 1,
             GoalState::Active => counts.active += 1,

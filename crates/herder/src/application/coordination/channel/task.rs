@@ -61,6 +61,8 @@ pub struct TaskLine {
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pull_wait: Option<super::pull_wait::PullWait>,
     /// The hand-out's own look-again time, not a requested deferral.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub due_for_hand_out: bool,
@@ -146,6 +148,10 @@ pub struct Task {
     pub owner_said: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    #[serde(skip)]
+    pub(crate) pull_wait: Option<super::pull_wait::PullWait>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred_by: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub due_for_hand_out: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -270,6 +276,14 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         let title = line.title.as_ref().map_or_else(|| task.title.clone(), |_| given(&line.title).map(Into::into));
         return Some(Task { followers, title, ..task.clone() });
     }
+    let due = line.due.clone().or_else(|| current.and_then(|t| t.due.clone()));
+    let until = line.until.clone().or_else(|| current.and_then(|t| t.until.clone()));
+    let deferred_by = super::deferred::author(current, &line, due.as_deref(), until.as_deref());
+    let pull_wait = line.pull_wait.clone().or_else(|| {
+        let t = current?;
+        (line.goal.state.is_none_or(|s| s == t.goal.state) && line.until.is_none())
+            .then(|| t.pull_wait.clone()).flatten()
+    });
     let goal = match current {
         None => next_goal(
             None,
@@ -357,6 +371,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         assignee: assignee.map(Into::into),
         member_reservation,
         tries,
+        deferred_by,
+        pull_wait,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         due_for_hand_out: match &line.due {
             Some(_) => line.due_for_hand_out && given(&line.due).is_some(),
@@ -558,6 +574,13 @@ pub fn decide_task(
             return Ok(unchanged(Some(&branch.goal.from)).unwrap());
         }
     }
+    // A scan can select the item just before a worker reports its PR.
+    if line.goal.state == Some(GoalState::Active)
+        && super::super::hand_out::is_hands(&line.goal.from)
+        && current.is_some_and(|task| standing(channel, task, clock.now_ms) == Standing::Pull)
+    {
+        return Ok(unchanged(Some(super::deferred::HERDER)).unwrap());
+    }
     let holder = held_by(channel, current, &line, clock.now_ms);
     if (refiled || holder.is_some() || late || follow::missed(current, &line))
         && let Some(answer) = unchanged(holder)
@@ -591,20 +614,24 @@ pub fn decide_task(
         return Ok(answer);
     }
     // An edit may free an item whose assignee was not told of it yet.
-    let held = known.is_some_and(|task| standing(channel, task, clock.now_ms) == Standing::After);
+    let held = known.is_some_and(|task| matches!(standing(channel, task, clock.now_ms), Standing::After | Standing::Pull));
     let blocked = next.goal.state == GoalState::Blocked;
     let asked = next
         .assignee
         .clone()
         .filter(|to| ordinary && !blocked && *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
-        .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
+        .filter(|_| next.goal.state != GoalState::Blocked && (
+            line.goal.via.as_deref() == Some("pull-repair")
+                || !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After | Standing::Pull)
+        ))
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));
     let closed = known.is_some() && next.goal.state == GoalState::Done && next.goal.from != from;
     // Whoever builds on it will see whether it holds; the author hears of the
     // end of the chain, not of every step.
     let closed = closed && !waited_for(channel, &next.id);
-    let news = current.and_then(|task| follow::news(topic, task, &next, &from));
+    let news = current.filter(|_| standing(channel, &next, clock.now_ms) != Standing::Pull)
+        .and_then(|task| follow::news(topic, task, &next, &from));
     let told = news.as_ref().map_or(vec![], |(to, _)| to.clone());
     // An author who follows gets the proof with the news.
     let closed = closed && !told.contains(&next.goal.from);
@@ -612,7 +639,14 @@ pub fn decide_task(
     let doing = next.goal.state == GoalState::Active && known.is_none_or(|task| task.assignee.is_none());
     let mail = match &asked {
         Some(to) if doing => Some((to.clone(), follow::worker_letter(topic, &next, &from, to))),
-        Some(to) => Some((to.clone(), letter(topic, &next, to))),
+        Some(to) => {
+            let mut text = letter(topic, &next, to);
+            if line.goal.via.as_deref() == Some("pull-repair") {
+                text.push_str("\n\n");
+                text.push_str(&start_of(next.goal.note.as_deref().unwrap_or_default()));
+            }
+            Some((to.clone(), text))
+        }
         None => closed.then(|| (next.goal.from.clone(), check_letter(topic, &next, &from))),
     };
     let free = match known.filter(|_| !next.goal.state.open()) {

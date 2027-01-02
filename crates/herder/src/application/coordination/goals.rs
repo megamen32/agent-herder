@@ -242,6 +242,7 @@ pub(super) fn item_decision(
         follow: args.follow,
         trial: None, tries: None,
         without_gpt: None,
+        pull_wait: None,
         goal: GoalLine {
             from: me.to_owned(),
             text: args.text.clone(),
@@ -366,7 +367,15 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
         }
         return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
     }
-    let change = hand_out::change(task, answer, now_ms);
+    let pull_wait = (answer.outcome == hand_out::Ended::Done)
+        .then(|| super::channel::pull_wait::delivery(&answer.result)).flatten();
+    let mut change = hand_out::change(task, answer, now_ms);
+    if pull_wait.is_some() {
+        // PR delivery ends the worker's turn, not the shared item.
+        change.state = GoalState::Open;
+        change.assignee = Some(String::new());
+        change.due = Some(String::new());
+    }
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
     // The unchecked draft is herder's own recheck timer. A lost worker's
@@ -377,7 +386,7 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
         line.due_for_hand_out
     };
     let due = change.due.or(line.due);
-    TaskLine { size: change.size, assignee: change.assignee, due, due_for_hand_out, trial, tries: change.tries, without_gpt, goal, ..line }
+    TaskLine { size: change.size, assignee: change.assignee, due, due_for_hand_out, trial, tries: change.tries, without_gpt, pull_wait, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the

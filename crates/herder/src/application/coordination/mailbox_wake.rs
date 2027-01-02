@@ -22,6 +22,8 @@ pub struct TopicWake {
 #[derive(Default)]
 pub struct Scan {
     seen: HashMap<String, (u64, Option<SystemTime>)>,
+    /// Open PR waits from the same topic reads, so polling GitHub needs no second disk sweep.
+    pulls: HashMap<String, Vec<super::pull_reconcile::Item>>,
     /// The same for the forward pass, which runs first so its copies wake in this round.
     forwarded: super::mailbox_address::Stamps,
     /// Who works, by topic: an item in one topic counts for letters in all.
@@ -31,6 +33,10 @@ pub struct Scan {
 }
 
 impl Scan {
+    pub fn pull_items(&self) -> Vec<super::pull_reconcile::Item> {
+        self.pulls.values().flatten().cloned().collect()
+    }
+
     /// `full` reads every topic again (retries and hourly re-wakes need it).
     pub fn due(
         &mut self,
@@ -43,7 +49,9 @@ impl Scan {
             crate::application::log_queue::line(format!("mailbox forward failed: {error}"));
         }
         let mut changed = Vec::new();
-        for topic in store.topics()? {
+        let topics = store.topics()?;
+        self.pulls.retain(|topic, _| topics.binary_search(topic).is_ok());
+        for topic in topics {
             let Some(path) = store.topic_path(&topic) else {
                 continue;
             };
@@ -55,9 +63,10 @@ impl Scan {
                 continue;
             }
             let mut channel = store.read(&path)?;
-            if full && remind_due(store, &path, &topic, &channel, now_ms)? {
+            if remind_due(store, &path, &topic, &channel, now_ms)? {
                 channel = store.read(&path)?;
             }
+            self.pulls.insert(topic.clone(), super::pull_reconcile::candidates(&topic, &path, &channel, now_ms));
             self.work.insert(topic.clone(), Work::of(&topic, &channel));
             self.taught.insert(topic.clone(), taught(&channel));
             self.seen.insert(topic.clone(), stamp);

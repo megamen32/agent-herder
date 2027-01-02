@@ -22,7 +22,7 @@ pub struct Named {
 }
 
 /// Pure: `https://github.com/<owner>/<repo>/pull/<number>` without what follows the number.
-fn pull_url(word: &str) -> Option<String> {
+pub(crate) fn pull_url(word: &str) -> Option<String> {
     let start = word.find("https://github.com/")?;
     let mut parts = word[start + "https://github.com/".len()..].split('/');
     let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
@@ -104,7 +104,7 @@ fn pull_fact(url: &str, answer: &Value) -> Value {
         "mergeable": answer["mergeable"],
         "conflict": if answer["mergeable"] == "CONFLICTING" || answer["mergeStateStatus"] == "DIRTY" { json!(true) }
             else if answer["mergeable"] == "MERGEABLE" { json!(false) } else { Value::Null },
-        "base": answer["baseRefName"], "checks": {"passed": passed, "failed": failed, "pending": pending},
+        "base": answer["baseRefName"], "mergeState": answer["mergeStateStatus"], "mergeCommit": answer["mergeCommit"]["oid"], "checks": {"passed": passed, "failed": failed, "pending": pending},
     })
 }
 
@@ -144,7 +144,7 @@ pub(crate) async fn pull(url: &str, gh: &Path) -> Result<Value, String> {
 /// The head check rollup for the hand-out follower, read with the `gh` of herder's own process. A text-command runner
 /// has no login of its own and reads on the host of its chat instead (`chatgpt::text_run::read_checks`); both ask `gh`
 /// for the same and read its answer the same way.
-async fn read_pull_head(url: &str, gh: &Path) -> Result<Value, String> {
+pub(crate) async fn read_pull_head(url: &str, gh: &Path) -> Result<Value, String> {
     if pull_url(url).as_deref() != Some(url) || url.contains("/pull/0")
         || url.split('/').nth(3).is_some_and(|owner| owner.contains(['.', '_']))
         || url.split('/').any(|part| matches!(part, "." | "..")) {
@@ -270,6 +270,14 @@ fi
         let fact = pull_fact("u", &answer);
         assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 1, "failed": ["e2e", "legacy"], "pending": ["lint", "parked"]}));
         assert_eq!(leader_fact("u", Err("offline".into())), json!({"url": "u", "state": "unknown"}));
+    }
+
+    #[test]
+    fn the_pr_read_requests_and_exposes_the_merge_commit_for_rollout() {
+        let oid = "a".repeat(40);
+        let fact = pull_fact("u", &json!({"state":"MERGED","mergeCommit":{"oid":oid}}));
+        assert!(checks::GH_FIELDS.split(',').any(|field| field == "mergeCommit"));
+        assert_eq!(fact["mergeCommit"].as_str(), Some(oid.as_str()));
     }
 
     #[test]

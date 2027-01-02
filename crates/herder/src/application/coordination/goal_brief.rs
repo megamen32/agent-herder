@@ -59,7 +59,7 @@ pub fn node(channel: &Channel, task: &Task, now_ms: i64) -> Value {
         if let Some(reason) = need.reason() {
             value.insert("reason".into(), json!(reason));
         }
-        let counts = json!(tree::counts(channel, task));
+        let counts = json!(tree::counts(channel, task, now_ms));
         let some: Map<String, Value> = counts.as_object().into_iter().flatten().filter(|(_, n)| *n != 0).map(|(k, n)| (k.clone(), n.clone())).collect();
         value.insert("children".into(), Value::Object(some));
     } else {
@@ -82,7 +82,7 @@ fn rank(channel: &Channel, task: &Task, now_ms: i64) -> (u8, &'static str) {
     match tree::need(channel, task, now_ms) {
         Need::Owner => (0, "owner"),
         Need::Decide { .. } => (1, "decide"),
-        _ if task.goal.state == GoalState::Blocked || tree::counts(channel, task).stuck > 0 => (2, "stuck"),
+        _ if stuck(task, now_ms) || tree::counts(channel, task, now_ms).stuck > 0 => (2, "stuck"),
         _ => (3, "moving"),
     }
 }
@@ -170,15 +170,19 @@ fn render(all: &BTreeMap<Key, Branch>, order: &[Key], shown: &BTreeSet<Key>, key
     value
 }
 
+fn stuck(task: &Task, now_ms: i64) -> bool {
+    task.goal.state == GoalState::Blocked && super::channel::pull_wait::current(task, now_ms).is_none()
+}
+
 /// Items of a topic without a tree, in one line.
-fn plain(topic: &str, channel: &Channel) -> Value {
+fn plain(topic: &str, channel: &Channel, now_ms: i64) -> Value {
     let open: Vec<&Task> = channel.tasks.values().filter(|task| task.goal.state.open()).collect();
-    let stuck = open.iter().filter(|task| task.goal.state == GoalState::Blocked).count();
+    let stuck = open.iter().filter(|task| stuck(task, now_ms)).count();
     let owner = open.iter().filter(|task| task.needs_owner).count();
     json!({"topic": topic, "open": open.len(), "stuck": stuck, "owner": owner})
 }
 
-fn view(topics: &[(String, Option<Channel>)], all: &BTreeMap<Key, Branch>, order: &[Key], shown: &BTreeSet<Key>) -> Value {
+fn view(topics: &[(String, Option<Channel>)], all: &BTreeMap<Key, Branch>, order: &[Key], shown: &BTreeSet<Key>, now_ms: i64) -> Value {
     let mut entries = Vec::new();
     let mut unreadable = Vec::new();
     for (topic, channel) in topics {
@@ -188,7 +192,7 @@ fn view(topics: &[(String, Option<Channel>)], all: &BTreeMap<Key, Branch>, order
         };
         let mine: Vec<&Key> = order.iter().filter(|key| key.0 == *topic).collect();
         if mine.is_empty() {
-            entries.push(plain(topic, channel));
+            entries.push(plain(topic, channel, now_ms));
             continue;
         }
         let roots: Vec<Value> = order
@@ -235,14 +239,14 @@ pub fn all(topics: &[(String, Option<Channel>)], now_ms: i64, budget: usize) -> 
         let b = &found[key];
         (b.rank.0, gains(b), key.clone())
     });
-    let fits = |count: usize| view(topics, &found, &order, &with_above(&found, &order, count)).to_string().len() <= budget;
+    let fits = |count: usize| view(topics, &found, &order, &with_above(&found, &order, count), now_ms).to_string().len() <= budget;
     // The longest beginning of the order that fits.
     let (mut low, mut high) = (0, order.len());
     while low < high {
         let middle = (low + high).div_ceil(2);
         if fits(middle) { low = middle } else { high = middle - 1 }
     }
-    view(topics, &found, &order, &with_above(&found, &order, low))
+    view(topics, &found, &order, &with_above(&found, &order, low), now_ms)
 }
 
 /// Every branch of one topic.

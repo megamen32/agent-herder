@@ -360,6 +360,23 @@ test("map filters keep visible chains and neighbours of hidden cards", () => {
   assert.equal(map.chains[0].holder.items[0].id, "working");
 });
 
+test("a PR wait can hold a dependent item without looking stuck", () => {
+  const wait = task("pr", { state: "blocked", pullWait: { url: "https://github.com/o/r/pull/42", stage: "merge" } });
+  const fixtures = items([wait, task("next", { after: ["pr"] })]);
+  const map = page.filteredWaitMap(fixtures, "t", new Set());
+  assert.deepEqual(map.stuck, []);
+  const [pr] = map.chains[0].holder.items;
+  assert.equal(pr.kind, "pull");
+  assert.equal(pr.said, "ждёт слияния PR");
+  assert.deepEqual(page.filteredWaitMap(fixtures, "t", new Set(["pull"])).loose.map(i => i.id), ["next"]);
+  const solo = page.filteredWaitMap(items([wait]), "t", new Set());
+  assert.deepEqual(solo.stuck, []);
+  assert.deepEqual(solo.pulls.map(i => i.id), ["pr"]);
+  assert.deepEqual(map.pulls, []);
+  assert.deepEqual(page.filteredWaitMap(items([wait]), "t", new Set(["pull"])).pulls, []);
+  assert.deepEqual(page.filteredWaitMap(items([wait]), "other", new Set()).pulls, []);
+});
+
 test("question text accepts the server's 160 Unicode scalar limit", () => {
   const question = "x".repeat(159) + "😀";
   const rows = page.waitItems([], [], new Set(), now, [], [

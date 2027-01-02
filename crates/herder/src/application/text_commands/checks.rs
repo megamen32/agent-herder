@@ -10,7 +10,7 @@ pub const RESULT_LINE: &str = "GitHub checks for ";
 /// How many reads in a row may fail before the chat is told that herder cannot read its checks.
 pub const UNREADABLE_READS: u32 = 5;
 /// What `gh pr view` is asked for, wherever it runs.
-pub const GH_FIELDS: &str = "state,isDraft,headRefName,baseRefName,mergeable,mergeStateStatus,statusCheckRollup";
+pub const GH_FIELDS: &str = "state,isDraft,headRefName,baseRefName,mergeable,mergeStateStatus,mergeCommit,statusCheckRollup";
 
 /// The PR in the final plain `WAIT: checks OWNER/REPO#N` line, as a canonical URL.
 pub fn request(markdown: &str) -> Option<String> {
