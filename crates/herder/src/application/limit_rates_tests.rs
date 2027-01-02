@@ -276,7 +276,7 @@ fn a_failed_history_read_is_retried_without_a_new_provider_reading() {
 
 #[test]
 fn tariff_breaks_compare_only_the_same_source_and_keep_discontinuities() {
-    let same = |percent, minute| Reading {
+    let same = |percent, minute: i64| Reading {
         first_ms: NOW + minute * 60_000,
         last_ms: NOW + minute * 60_000,
         ..reading(percent, WEEK_END, 0)
