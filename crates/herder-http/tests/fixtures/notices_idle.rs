@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 struct Reads {
     activity: usize,
     pages: usize,
+    listing_pages: usize,
+    details: usize,
     forms: usize,
 }
 
@@ -41,10 +43,17 @@ async fn respond(State(h): State<Harness>, uri: Uri) -> (StatusCode, Json<Value>
             }
         }
         "/api/session" => {
+            h.reads.lock().unwrap().listing_pages += 1;
             json!({"data":[row("ses_Live","/recent"),row("ses_Page1","/older")],"cursor":{}})
         }
-        "/api/session/ses_Live" => json!({"data":row("ses_Live","/recent")}),
-        "/api/session/ses_Page1" => json!({"data":row("ses_Page1","/older")}),
+        "/api/session/ses_Live" => {
+            h.reads.lock().unwrap().details += 1;
+            json!({"data":row("ses_Live","/recent")})
+        }
+        "/api/session/ses_Page1" => {
+            h.reads.lock().unwrap().details += 1;
+            json!({"data":row("ses_Page1","/older")})
+        }
         "/api/form" => {
             h.reads.lock().unwrap().forms += 1;
             let (id, session) = if query.contains("older") {
@@ -195,7 +204,15 @@ async fn owner_notices_idle_minute_does_not_reread_native_folders() {
     )
     .unwrap();
     assert!((2..=4).contains(&after.pages), "{after:?}");
-    assert_eq!(after.activity, after.pages, "{after:?}");
+    // The question snapshot reads one activity inventory per incremental
+    // page. The finished-session look has its own owner-authorized listing
+    // (60-second cache) which also reads the activity inventory. The initial
+    // look and the minute boundary may both fall in this measured window.
+    assert!((after.pages..=after.pages + 2).contains(&after.activity), "{after:?}");
+    assert!(after.listing_pages <= 2, "{after:?}");
+    assert!(after.details <= 4, "{after:?}");
     assert_eq!(after.forms, 0, "{after:?}");
+    let total = |r: Reads| r.activity + r.pages + r.listing_pages + r.details + r.forms;
+    assert!(total(after) * 2 < total(before), "before {before:?}, after {after:?}");
     fake.abort();
 }

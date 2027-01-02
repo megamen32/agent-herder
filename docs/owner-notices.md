@@ -109,8 +109,14 @@ without a form request. A form created without a revision change appears on
 the next full look. The idle-minute binary test replays seven independent
 looks for the baseline (7 activity reads + 14 session pages + 14 form reads),
 then runs the real loop plus page refreshes for a minute. It asserts 2–4
-activity reads, the same number of session pages and zero form reads after
-warm-up. It counts requests on the isolated fake, not on production.
+incremental session pages and zero form reads after warm-up. The separate
+finished-session listing (60-second cache) uses the owner-scoped active
+registration and completeness checks; the raw active IDs from the question
+scan do not replace that authority check. The initial and minute-boundary
+listing can add up to two activity reads, two listing pages, and four
+per-session metadata probes for the two fake sessions. The test counts these
+separately and requires the measured total to stay below half the baseline.
+It counts requests on the isolated fake, not on production.
 
 For shared items `goal_list {itemQuestions:true}` lists just questions, not
 the goal board or hand-out model state. Topics are folded again only after

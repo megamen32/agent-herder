@@ -267,6 +267,7 @@ mod tests {
 
     struct Busy {
         updated: i64,
+        form_version: u32,
         fail: bool,
         rows: Mutex<Vec<String>>,
     }
@@ -291,15 +292,45 @@ mod tests {
         async fn forms(&self, directory: &str) -> Option<Vec<Value>> {
             self.rows.lock().unwrap().push(directory.to_owned());
             (!(self.fail && directory == "/d5")).then(|| vec![json!({
-                "sessionID":format!("ses_{}", directory.trim_start_matches("/d")),"metadata":{"kind":"question"}
+                "sessionID":format!("ses_{}", directory.trim_start_matches("/d")),"metadata":{"kind":"question"},
+                "version":self.form_version
             })])
         }
+    }
+
+    #[tokio::test]
+    async fn periodic_full_observes_changed_form_with_unchanged_session_timestamp() {
+        let mut reader = Busy {
+            updated: 1_000_000,
+            form_version: 1,
+            fail: false,
+            rows: Mutex::default(),
+        };
+        let mut cache = Cache::default();
+        let (forms, failed) = scan(&reader, &mut cache, 1000).await;
+        assert!(!failed);
+        assert!(forms.iter().all(|(f, _)| f["version"] == 1));
+        assert_eq!(forms.len(), 2);
+
+        reader.form_version = 2;
+        reader.rows.get_mut().unwrap().clear();
+        let (forms, failed) = scan(&reader, &mut cache, 1020).await;
+        assert!(!failed);
+        assert_eq!(forms.len(), 2);
+        assert!(forms.iter().all(|(f, _)| f["version"] == 1));
+        assert_eq!(&*reader.rows.get_mut().unwrap(), &["page 0"]);
+
+        let (forms, failed) = scan(&reader, &mut cache, 1000 + look::FULL_EVERY_SECONDS).await;
+        assert!(!failed);
+        assert_eq!(forms.len(), 2);
+        assert!(forms.iter().all(|(f, _)| f["version"] == 2));
     }
 
     #[tokio::test]
     async fn idle_scan_changed_folder_retry_and_periodic_full() {
         let mut reader = Busy {
             updated: 1_000_000,
+            form_version: 1,
             fail: false,
             rows: Mutex::default(),
         };

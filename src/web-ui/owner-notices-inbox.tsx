@@ -51,11 +51,11 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
     setSaid(s => ({...s, [n.id]: "Отправляю…"}));
     try {
       const r = await post("/api/owner-notices/choose", {id: n.id, index});
-      const reason = r.reason ? \` (\${r.reason})\` : "";
+      const reason = r.reason ? ` (${r.reason})` : "";
       const recovery = r.can_choose_again && n.options.length > 1
         ? "Можно выбрать другой вариант или открыть сессию."
         : "Автоматического повтора не будет. Откройте сессию, чтобы проверить результат.";
-      const message = r.status === "failed" ? \`Не удалось продолжить сессию\${reason}. \${recovery}\`
+      const message = r.status === "failed" ? `Не удалось продолжить сессию${reason}. ${recovery}`
         : r.status === "answered" ? "Отправлено в сессию."
         : r.status === "already_closed" ? "Уже отвечено." : "Доставка пока не подтверждена.";
       setSaid(s => ({...s, [n.id]: message}));
