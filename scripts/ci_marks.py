@@ -9,12 +9,15 @@ from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from fnmatch import fnmatchcase
 import json
+import os
 from pathlib import PurePosixPath
 import re
 import shlex
 import subprocess
 import sys
 import tomllib
+
+import ci_marks_future as future
 
 KINDS = {"change", "no-new-use", "frozen", "remove"}
 FROZEN = {"frozen", "remove"}
@@ -106,7 +109,7 @@ def parse_manifest(text: str) -> tuple[list[Mark], bool]:
             problems.append("kind, id and text must be strings")
         keys = {key: value.isoformat() if key == "by" and type(value) is dt.date else value
                 for key, value in row.items() if key not in {"kind", "id", "text", "paths", "in"}}
-        scope_key = "in" if "count" in keys else "paths"
+        scope_key = "in" if {"count", "grow"} & keys.keys() else "paths"
         globs = row.get(scope_key, [])
         other = "paths" if scope_key == "in" else "in"
         if other in row or not isinstance(globs, list) or not globs or not all(
@@ -175,38 +178,8 @@ def collect_marks(tree: Tree) -> tuple[list[Mark], bool]:
     return marks, switches
 
 
-def test_status(mark: Mark, tree: Tree) -> str:
-    """Find a done test and its opt-out without importing or running test code."""
-    name = mark.keys.get("done", "").removeprefix("test:").rsplit("::", 1)[-1]
-    escaped = re.escape(name)
-    reason = re.compile(rf"CI-MARK[ \t]+{re.escape(mark.ident)}(?![\w-])")
-    declarations = {
-        ".rs": rf"(?m)^[ \t]*((?:#\[[^\n]+\][ \t]*\n[ \t]*)*)(?:async\s+)?fn\s+{escaped}\s*\(",
-        ".py": rf"(?m)^[ \t]*((?:@[^\n]+\n[ \t]*)*)(?:async\s+)?def\s+{escaped}\s*\(",
-        ".go": rf"(?ms)^func\s+{escaped}\s*\([^\n]*?\{{(.*?)(?:^}}|\Z)",
-    }
-    js = rf"""(?m)^\s*(?:it|test)(\.skip)?\s*\(\s*(['"`]){escaped}(?:[ \t]+CI-MARK[ \t]+{re.escape(mark.ident)})?\2"""
-    found = False
-    for path, text in tree.items():
-        if not text or name not in text:
-            continue
-        suffix = PurePosixPath(path).suffix
-        if suffix in declarations:
-            for declaration in re.finditer(declarations[suffix], text):
-                context = declaration[1]
-                if suffix == ".rs" and not re.search(r"#\[(?:[\w:]+::)?test\b", context):
-                    continue
-                found = True
-                if (reason.search(context)
-                        or suffix == ".rs" and re.search(r"#\[ignore\b", context)
-                        or suffix == ".py" and re.search(r"@(?:pytest\.mark\.|unittest\.)?skip\b", context)):
-                    return "disabled"
-        elif suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
-            for declaration in re.finditer(js, text):
-                found = True
-                if declaration[1]:
-                    return "disabled"
-    return "enabled" if found else "missing"
+def test_status(mark: Mark, tree: Tree, name: str | None = None) -> str:
+    return future.test_status(mark, tree, name or mark.keys["done"][5:])
 
 
 def problems_of(mark: Mark, duplicates: Counter, tree: Tree | None = None) -> list[str]:
@@ -223,8 +196,11 @@ def problems_of(mark: Mark, duplicates: Counter, tree: Tree | None = None) -> li
     if mark.kind != "change" and not str(keys.get("to", "")).strip():
         problems.append("missing replacement (to)")
     for key, value in keys.items():
-        if key not in INLINE_KEYS and not (key == "count" and mark.path == MANIFEST):
+        if key not in INLINE_KEYS and not (key in {"count", "grow", "target"} and mark.path == MANIFEST):
             problems.append(f"unknown key {key!r}")
+        elif key == "target":
+            if type(value) is not int or value < 1:
+                problems.append("target must be a positive integer")
         elif key == "moved":
             if type(value) not in {str, int} or not re.fullmatch(r"[0-9]+", str(value)):
                 problems.append("moved must be a nonnegative integer")
@@ -238,18 +214,27 @@ def problems_of(mark: Mark, duplicates: Counter, tree: Tree | None = None) -> li
                     dt.date.fromisoformat(value)
             except ValueError:
                 problems.append("by must be YYYY-MM-DD or version:x.y.z")
+        elif key == "when":
+            if problem := future.condition_problem(value, keys):
+                problems.append(problem)
         elif key == "done":
-            if not value.startswith("test:") or not value[5:].strip():
+            if not value.startswith("test:") or not future.NAME.fullmatch(value[5:]):
                 problems.append("done must name a test (test:<name>)")
-            elif tree is not None and test_status(mark, tree) == "missing":
-                problems.append(f"named test {value[5:]!r} is missing")
-        elif key == "count":
+        elif key in {"count", "grow"}:
             try:
                 re.compile(value)
             except re.error as exc:
-                problems.append(f"invalid count regex: {exc}")
+                problems.append(f"invalid {key} regex: {exc}")
         elif key == "sym" and not all(re.fullmatch(r"\w+", part.strip()) for part in value.split(",")):
             problems.append("sym must be a comma-separated list of identifiers")
+    if "grow" in keys and ("target" not in keys or "count" in keys):
+        problems.append("grow needs target and cannot be combined with count")
+    if "target" in keys and "grow" not in keys:
+        problems.append("target needs grow")
+    if tree is not None:
+        for name in sorted(future.test_names(mark)):
+            if (status := test_status(mark, tree, name)) != "disabled":
+                problems.append(f"named test {name!r} must be unique and switched off with CI-MARK {mark.ident} ({status})")
     if mark.kind == "no-new-use" and not any(key in keys for key in ("sym", "count")):
         problems.append("no-new-use needs sym or count")
     return problems
@@ -282,23 +267,28 @@ def symbol_pattern(mark: Mark) -> re.Pattern | None:
 
 
 def count_matches(mark: Mark, text: str) -> int:
-    if not (pattern := mark.keys.get("count")):
+    if not (pattern := mark.keys.get("count", mark.keys.get("grow"))):
         return 0
     count = re.compile(pattern)
     return sum(bool(count.search(line)) for line in text.splitlines())
 
 
-def state_of(mark: Mark, today: dt.date, problems: list[str]) -> str:
+def state_of(mark: Mark, today: dt.date, problems: list[str], version=None, ready=True) -> str:
     if problems:
         return "malformed"
     by = mark.keys.get("by", "")
+    if future.overdue(mark, today, version):
+        return "overdue"
     if re.fullmatch(DATE, by):
         remaining = (dt.date.fromisoformat(by) - today).days
-        return "overdue" if remaining < 0 else "soon" if remaining <= 14 else "open"
-    return "open"
+        if remaining <= 14:
+            return "soon"
+    return "open" if ready else "waiting"
 
 
-def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt.date) -> dict:
+def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt.date,
+                results: dict | None = None, version=None) -> dict:
+    results = results or {}
     duplicates = Counter(mark.ident for mark in marks)
     rows = []
     for mark in marks:
@@ -307,7 +297,7 @@ def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt
         if not problems:
             symbols = symbol_pattern(mark)
             uses = 0 if symbols else None
-            count = 0 if "count" in mark.keys else None
+            count = 0 if {"count", "grow"} & mark.keys.keys() else None
             for path, text in tree.items():
                 if text is None:
                     continue
@@ -323,23 +313,27 @@ def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt
                                 if not scope_of(mark, path, n)
                                 and (path != mark.path or n not in (mark.line, mark.end))
                                 and not START.match(line))
+        fired = not problems and future.when_true(
+            mark, tree, duplicates, count, today, results, scope_of,
+            lambda line: START.match(line) or END.match(line))
         rows.append({
             "id": mark.ident, "kind": mark.kind,
             **{key: value if isinstance(value := mark.keys.get(key), str) else None
                for key in ("size", "to", "by", "when", "done", "parent", "item")},
             "moved": 0 if problems else int(mark.keys.get("moved", 0)),
             "where": f"{mark.path}:{mark.line}", "text": mark.text, "scope_lines": scope_lines,
-            "uses_left": uses, "count": count, "when_true": count == 0,
-            "state": state_of(mark, today, problems), "problems": problems,
+            "uses_left": uses, "count": count, "target": mark.keys.get("target"), "when_true": fired,
+            "state": state_of(mark, today, problems, version, "when" not in mark.keys or fired), "problems": problems,
         })
-    return {"repo": repo, "commit": commit, "marks": rows, "future_tests": {}}
+    return {"repo": repo, "commit": commit, "marks": rows, "future_tests": results}
 
 
 def list_lines(report: dict, marks: list[Mark], path: str | None) -> list[str]:
     return [
         f"{row['where']}: {row['kind']} {row['id']} ({row['state']}): {row['text']}"
         + (f"; new work goes to {row['to']}" if row["to"] else "")
-        + (f"; {row['count']} matching lines" if row["count"] is not None else "")
+        + (f"; {row['count']}/{row['target']} matching lines" if row["target"] and row["count"] is not None
+           else f"; {row['count']} matching lines" if row["count"] is not None else "")
         + (f"; {'; '.join(row['problems'])}" if row["problems"] else "")
         for mark, row in zip(marks, report["marks"])
         if not path or mark.path == path or scope_of(mark, path)
@@ -375,9 +369,12 @@ def line_edits(base: Tree, head: Tree, paths: set[str]) -> list[Edit]:
 
 
 def work_remains(mark: Mark, head: Tree, edits: list[Edit]) -> bool:
-    if "count" in mark.keys:
-        return any(count_matches(mark, text) for path, text in head.items()
-                   if text is not None and scope_of(mark, path))
+    if {"count", "grow"} & mark.keys.keys():
+        count = sum(count_matches(mark, text) for path, text in head.items()
+                    if text is not None and scope_of(mark, path))
+        return count < mark.keys["target"] if "grow" in mark.keys else count != 0
+    if mark.kind == "change" and "done" in mark.keys:
+        return False  # the work changes behavior, not necessarily the file's existence
     if mark.carrier:
         # The named row no longer exists; a row without its date is instead malformed (R5).
         return False
@@ -456,7 +453,8 @@ def disabled_switches(edits: list[Edit]) -> list[str]:
             for path, key in sorted(added - removed)]
 
 
-def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], list[str]]:
+def pr_findings(base: Tree, head: Tree, pr_text: str = "", today: dt.date = dt.date.min,
+                version=None) -> tuple[list[str], list[str]]:
     base_marks, base_switches = collect_marks(base)
     head_marks, head_switches = collect_marks(head)
     base_ids = Counter(mark.ident for mark in base_marks)
@@ -477,12 +475,14 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
                 f"new work goes to {to}."
             )
 
-    definitions = Counter((mark.path, mark.source) for mark in base_marks)
+    definitions = {(mark.path, mark.source): mark for mark in base_marks}
     for mark in head_marks:
-        definition = mark.path, mark.source
-        if definitions[definition]:
-            definitions[definition] -= 1
-        elif problems := problems_of(mark, head_ids, head):
+        previous = definitions.get((mark.path, mark.source))
+        problems = problems_of(mark, head_ids, head)
+        if previous:
+            problems = [problem for problem in problems
+                        if problem not in problems_of(previous, base_ids, base)]
+        if problems:
             record("R5", mark, "Invalid mark: " + "; ".join(problems))
 
     changed = {path for path in base.keys() | head.keys() if base.get(path) != head.get(path)}
@@ -502,9 +502,9 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
         if ident not in head_ids:
             if work_remains(mark, head, edited):
                 record("R3", mark, "Mark was deleted while its code remains")
-            if ("done" in mark.keys and
-                    (test_status(mark, base), test_status(mark, head)) != ("disabled", "enabled")):
-                record("R3", mark, f"Mark was deleted without enabling {mark.keys['done']} in the same PR")
+            for name in sorted(future.test_names(mark)):
+                if (test_status(mark, base, name), test_status(mark, head, name)) != ("disabled", "enabled"):
+                    record("R3", mark, f"Mark was deleted without enabling test:{name} in the same PR")
         if ident in new and moved_later(mark, new[ident]):
             current = new[ident]
             if (int(current.keys.get("moved", 0)) <= int(mark.keys.get("moved", 0))
@@ -512,15 +512,17 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
                 record("R4", current, "A later deadline needs a higher moved value and a reason in the mark text")
 
     for mark in active:
-        if mark.kind == "change":
-            continue
         symbols = symbol_pattern(mark)
         count = re.compile(mark.keys["count"]) if "count" in mark.keys else None
         additions, removals = Counter(), Counter()
+        growth = 0
+        past_deadline = mark.ident in old and future.overdue(mark, today, version)
         locations = {}
         for edit in edited:
             path = edit.path
             scoped = scope_of(mark, path)
+            if scoped and "grow" in mark.keys:
+                growth += count_matches(mark, "\n".join(edit.added)) - count_matches(mark, "\n".join(edit.removed))
             if count and scoped:
                 removals.update(line.strip() for line in edit.removed if count.search(line))
             for number, line in enumerate(edit.added, edit.new + 1):
@@ -531,18 +533,30 @@ def pr_findings(base: Tree, head: Tree, pr_text: str = "") -> tuple[list[str], l
                     continue
                 # A baseline block uses base coordinates when its definition changes.
                 inside = scope_of(mark, path, number if mark is new.get(mark.ident) else edit.old + 1)
+                if inside and past_deadline:
+                    record("R6", mark, f"{path} is past its red line ({mark.keys['by']})")
                 if (inside and mark.kind in FROZEN
                         and not (mark.carrier and (mark.ident not in old
                                  or re.match(r"\s*(?:remove_after|replaced_by):", line)))):
                     record("R1", mark, f"{path} is {mark.kind}: the PR adds lines in its scope")
                 if not inside and symbols and symbols.search(line):
                     record("R2", mark, f"{path} adds a use of a marked identifier")
+        if growth < 0:
+            record("R2", mark, f"The PR lowers the marked grow count by {-growth}")
         for path in sorted({locations[line] for line in additions - removals}):
             record("R2", mark, f"{path} adds a line that matches the marked count")
     blocked = list(findings.values())
     if base_switches or head_switches:
         blocked.extend(disabled_switches(edited))
     return blocked, sorted(used)
+
+
+def release_findings(marks: list[Mark], tree: Tree, version) -> list[str]:
+    duplicates = Counter(mark.ident for mark in marks)
+    return [f"{mark.path}:{mark.line}: CI-MARK {mark.ident} still exists at {mark.keys['by']}; "
+            f"new work goes to {mark.keys.get('to', 'the plan in the mark')}."
+            for mark in marks if not problems_of(mark, duplicates, tree)
+            and (due := future.deadline(mark)) is not None and due <= version]
 
 
 def joined_batch(message: str) -> tuple[str, list[tuple[int, str]]]:
@@ -567,6 +581,8 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("scan").add_argument("--json", action="store_true")
     commands.add_parser("list").add_argument("path", nargs="?")
+    commands.add_parser("future")
+    commands.add_parser("release").add_argument("version", nargs="?")
     pr = commands.add_parser("pr")
     pr.add_argument("base", nargs="?", default="HEAD~1")
     pr.add_argument("--head", default="HEAD")
@@ -574,6 +590,9 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--violation-exit-code", type=int, choices=(1, 3), default=1, help=argparse.SUPPRESS)
     pr.add_argument("--joined-repo", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.command == "release" and args.version and not future.version_key(args.version):
+        parser.error("release version must be X.Y.Z or vX.Y.Z[-rc.N]")
+    today = dt.datetime.now(dt.timezone.utc).date()
 
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", *args], stderr=subprocess.PIPE)
@@ -612,13 +631,49 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("git cat-file failed")
         return {path: cache[oid] if oid else None for path, oid in entries.items()}
 
+    def configured_version(snapshot):
+        try:
+            return future.repository_version(snapshot)
+        except (ValueError, re.error) as exc:
+            print(f"warning: CI marks version source: {exc}", file=sys.stderr)
+            return None
+
+    def execute_future(snapshot, marks):
+        root = git("rev-parse", "--show-toplevel").decode().strip()
+        names = {name for mark in marks for name in future.test_names(mark)}
+        results = dict.fromkeys(sorted(names), "not_run")
+        if not names:
+            return results
+        if git("status", "--porcelain", "--untracked-files=no"):
+            print("warning: future tests need a checkout matching HEAD", file=sys.stderr)
+            return results
+        duplicates = Counter(mark.ident for mark in marks)
+        runnable = {name for mark in marks if not problems_of(mark, duplicates, snapshot)
+                    for name in future.test_names(mark)}
+        for name in sorted(runnable):
+            try:
+                template = future.settings(snapshot, "future").get("run")
+                command = future.future_argv(template, name)
+                run = subprocess.run(command, cwd=root, env={**os.environ, "CI_MARKS_FUTURE": "1"},
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, errors="replace", timeout=120)
+                results[name] = future.future_result(name, run.returncode, run.stdout)
+                if results[name] != "pass":
+                    print(f"Future test {name}: {results[name]}\n{run.stdout[-8000:]}", file=sys.stderr)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                print(f"warning: future test {name}: {exc}", file=sys.stderr)
+        return results
+
     try:
         head = revision(args.head if args.command == "pr" else "HEAD")
         cache = {}
         if args.command == "pr":
             def show_findings(before: str, after: str, text: str, number: int | None = None) -> bool:
                 base_tree, head_tree = tree(before, cache), tree(after, cache)
-                findings, exemptions = pr_findings(base_tree, head_tree, text)
+                versions = [v for snapshot in (base_tree, head_tree)
+                            if (v := configured_version(snapshot)) is not None]
+                version = max(versions, default=None)
+                findings, exemptions = pr_findings(base_tree, head_tree, text, today, version)
                 prefix = ""
                 if number is not None and (findings or exemptions):
                     prefix = f"PR #{number}: "
@@ -627,7 +682,7 @@ def main(argv: list[str] | None = None) -> int:
                     event = json.loads(payload)
                     if event["head"]["sha"] != revision(after + "^2"):
                         raise ValueError(f"{prefix}head changed since standing integration joined it")
-                    findings, exemptions = pr_findings(base_tree, head_tree, event["body"] or "")
+                    findings, exemptions = pr_findings(base_tree, head_tree, event["body"] or "", today, version)
                 for message in findings:
                     print(prefix + message)
                 for ident in exemptions:
@@ -653,8 +708,17 @@ def main(argv: list[str] | None = None) -> int:
         snapshot = tree(head, cache)
         marks, _ = collect_marks(snapshot)
         repo = PurePosixPath(git("rev-parse", "--show-toplevel").decode().strip()).name
-        report = scan_report(repo, head, snapshot, marks, dt.datetime.now(dt.timezone.utc).date())
-        if args.command == "scan" and args.json:
+        if args.command == "release":
+            version = future.version_key(args.version) if args.version else configured_version(snapshot)
+            if version is None:
+                raise ValueError("no release version (supply a version or configure [version])")
+            findings = release_findings(marks, snapshot, version)
+            for message in findings:
+                print(message)
+            return int(bool(findings))
+        results = execute_future(snapshot, marks) if args.command == "future" else None
+        report = scan_report(repo, head, snapshot, marks, today, results, configured_version(snapshot))
+        if args.command == "future" or (args.command == "scan" and args.json):
             print(json.dumps(report))
         else:
             for line in list_lines(report, marks, getattr(args, "path", None)):

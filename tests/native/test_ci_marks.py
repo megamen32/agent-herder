@@ -166,7 +166,7 @@ class PureTests(unittest.TestCase):
         self.assertRule("R3", {**base, "ci-marks.toml": manifest, "img": None}, {"img": None})
 
     def test_named_done_test_is_linted_and_enabled_without_running_it(self):
-        mark = "# CI-MARK change old size=S done=test:module::test_new -- migrate it\n"
+        mark = "# CI-MARK change old size=S done=test:test_new -- migrate it\n"
         declared = ci.parse_line(mark)
         path = "tests/example.rs"
         active = "#[test]\nfn test_new() {}\n"
@@ -375,6 +375,13 @@ esac
                     self.assertIn("PR #13: app/legacy.py adds a line that matches the marked count", result.stdout)
 
 
+class LegacyRetirementTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("CI_MARKS_FUTURE") == "1", "CI-MARK legacy-resume-retirement")
+    def test_legacy_resume_entry_is_gone(self):
+        old = Path(__file__).resolve().parents[2] / "packages/agent-resume/src/legacy-retirement.ts"
+        self.assertFalse(old.exists(), "The legacy TypeScript resume entry point is still shipped")
+
+
 def test_ci_marks_workflow_preserves_standing_integration():
     """The joined-tree PR guard must cover every member, not only HEAD~1."""
     root = Path(__file__).resolve().parents[2]
@@ -386,16 +393,15 @@ def test_ci_marks_workflow_preserves_standing_integration():
     assert workflow.count("uses: ./.github/actions/ci-marks") == 1
     assert "base: ${{ github.event.pull_request.base.sha || 'origin/main' }}" in workflow
     for native_test in (
-        "test_ci_marks.py", "test_check_replaced_code.py", "test_session_copy.py",
+        "test_ci_marks.py", "test_ci_marks_future.py", "test_session_copy.py",
         "test_pr_concurrency.py", "test_standing_integration.py", "test_ci_docs_only.py",
         "test_full_build_once.py", "test_called_workflow_permissions.py", "test_tested_tree.py", "test_traz.py",
     ):
         assert f"tests/native/{native_test}" in workflow
     for old in ("expired-ok", "check_remove_after.py", "uses: ./.github/actions/replaced-code-check"):
         assert old not in workflow
-    # The release-only version check is migrated in ci-marks-future, not this PR.
     release = (root / ".github/workflows/release.yml").read_text()
-    assert "scripts/check_replaced_code.py --expiry-only" in release
+    assert "scripts/ci_marks.py release" in release
 
 
 if __name__ == "__main__":
