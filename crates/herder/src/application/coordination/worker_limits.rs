@@ -617,6 +617,19 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
     (models, limits, targets)
 }
 
+/// Same cached inputs as the hand-out, with no background refresh or persisted target updates.
+pub(super) fn cached_for_explanation(store: &ChannelStore, models: WorkerModels, now: i64) -> (WorkerModels, Value, super::quota_targets::Targets) {
+    let root = store.root();
+    let file = root.join(CACHE);
+    let mut cached = inputs::load(&file);
+    let limits = cached["limits"].take();
+    let targets = super::quota_targets::Targets::observed(root, &cached["quotaWeeks"], now);
+    let plans = models.account_plans.clone();
+    let plan = |alias: &str, model: &str| inputs::defaults(model_plan(model))[plans.get(alias)?].as_f64();
+    let models = ranked(models, if inputs::fresh(&file, 900) { &limits } else { &Value::Null }, now, plan);
+    (models, limits, targets)
+}
+
 /// Every start to a place asks whether its account has nearly used its short window;
 /// models on one level are ordered by their limits, and a number per account needs to know the accounts.
 fn needs_limits(models: &WorkerModels) -> bool {

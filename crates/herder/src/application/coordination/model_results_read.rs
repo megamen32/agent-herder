@@ -150,6 +150,11 @@ fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized
     (asks, sizes, issues)
 }
 
+const DURATIONS_FILE: &str = "model-results-durations.json";
+pub(super) fn durations(root: &Path) -> super::why_not_running::Durations {
+    serde_json::from_value(crate::adapters::worker_usage::load(&root.join(DURATIONS_FILE))).unwrap_or_default()
+}
+
 /// The table of results per model, with what could not be read.
 pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
     let (mut asks, sizes, mut issues) = inputs(store, jobs);
@@ -164,6 +169,7 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         costs.attribute_legacy_ask(ask);
     }
     let rows = attempts(&asks, &sizes);
+    crate::adapters::worker_usage::save(&store.root().join(DURATIONS_FILE), &json!(super::model_results::typical_duration(&rows)));
     let routes = std::cell::OnceCell::new();
     let price = |session: &str, model: &str| {
         let routes = routes.get_or_init(crate::adapters::worker_usage::Routes::read);

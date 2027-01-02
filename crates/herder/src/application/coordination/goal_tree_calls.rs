@@ -288,3 +288,59 @@ fn goal_list_watch_default_keeps_late_take_and_hands_back_at_thirty_minutes() {
     std::fs::write(&mail_path, format!("{letter}{unrelated}{accepted}")).unwrap();
     assert_eq!(watch(32)["step"], "wait", "a valid take at twenty minutes survives the original thirty-minute deadline");
 }
+
+#[test]
+fn goal_list_shares_the_reason_after_reading_the_topic_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let path = store.topic_path("why").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, concat!(
+        r#"{"type":"task","id":"prepare","from":"owner","text":"Подготовить стенд","title":"Подготовка стенда","due":"2031-02-01","state":"open"}"#, "\n",
+        r#"{"type":"task","id":"run","from":"lead","text":"Проверить стенд","after":["prepare"]}"#, "\n",
+    )).unwrap();
+    let read = |args| call(&store, "goal_list", args, &ctx("why")).unwrap();
+    let listed = read(json!({"topic":"why","brief":false}));
+    let rows = listed["tasks"].as_array().unwrap();
+    let why = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap()["why"].clone();
+    assert_eq!(why("prepare")["kind"], "due");
+    assert_eq!(why("prepare")["name"], "вы");
+    assert_eq!(why("run")["kind"], "dependency");
+    assert_eq!(why("run")["name"], "Подготовка стенда");
+    assert_eq!(why("run")["aboutWhen"]["kind"], "unknown");
+    let detail = read(json!({"topic":"why","id":"run","brief":false}));
+    assert_eq!(detail["item"]["why"], why("run"));
+}
+
+#[test]
+fn goal_list_brief_keeps_the_same_wait_reason_in_each_topic() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    for (topic, body) in [
+        ("owner-wait", concat!(
+            r#"{"type":"task","id":"g","from":"owner","level":"goal","text":"Цель","needsOwner":true}"#, "\n",
+            r#"{"type":"task","id":"x","from":"lead","parent":"g","text":"Работа"}"#, "\n",
+        )),
+        ("date-wait", concat!(
+            r#"{"type":"task","id":"g","from":"owner","level":"goal","text":"Цель","state":"open","due":"2031-02-01"}"#, "\n",
+            r#"{"type":"task","id":"x","from":"lead","parent":"g","text":"Работа"}"#, "\n",
+        )),
+    ] {
+        let path = store.topic_path(topic).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let read = |args| call(&store, "goal_list", args, &ctx("brief-why")).unwrap();
+    let all = read(json!({"brief":true}));
+    for (topic, kind) in [("owner-wait", "owner"), ("date-wait", "due")] {
+        let full = read(json!({"topic":topic,"id":"g"}));
+        let expected = &full["item"]["why"];
+        assert_eq!(expected["kind"], kind);
+        let one = read(json!({"topic":topic,"brief":true}));
+        assert_eq!(&one["topics"][0]["tree"][0]["why"], expected);
+        let entry = all["topics"].as_array().unwrap().iter()
+            .find(|row| row["topic"] == topic).unwrap();
+        assert_eq!(&entry["tree"][0]["why"], expected);
+    }
+}
+

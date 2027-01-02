@@ -395,3 +395,21 @@ pub(super) fn table_with_costs(rows: &[Row], cost: impl Fn(&str, &str) -> Option
         .collect();
     Table { cells }
 }
+
+/// Median observed duration of successful work, in milliseconds. Use no
+/// default for an unmeasured size, and omit tiny samples.
+pub(super) fn typical_duration(rows: &[Row]) -> BTreeMap<Size, i64> {
+    let mut by_size: BTreeMap<Size, Vec<f64>> = BTreeMap::new();
+    for row in rows.iter().filter(|r| matches!(r.outcome, Outcome::First | Outcome::Repaired)) {
+        if let Some(minutes) = row.minutes.filter(|n| n.is_finite() && *n > 0.) {
+            by_size.entry(row.size).or_default().push(minutes);
+        }
+    }
+    by_size.into_iter().filter_map(|(size, mut times)| {
+        if times.len() < 3 { return None }
+        times.sort_by(f64::total_cmp);
+        let middle = times.len() / 2;
+        let median = (times[(times.len()-1)/2] + times[middle]) / 2.;
+        Some((size, (median * 60_000.).round() as i64))
+    }).collect()
+}

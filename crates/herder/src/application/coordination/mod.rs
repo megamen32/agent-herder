@@ -80,6 +80,7 @@ pub mod refusal;
 pub mod take;
 pub mod turn_end;
 pub mod worker_models;
+mod why_not_running;
 #[cfg(unix)]
 pub mod worker_limits;
 
