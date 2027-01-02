@@ -1,5 +1,5 @@
 //! One profile/file at a time. Never change a harness's trust configuration.
-mod proof;
+pub(super) mod proof;
 
 use super::{
     Profile,
