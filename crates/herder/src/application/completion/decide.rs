@@ -70,16 +70,21 @@ pub(super) fn can_defer_busy(record: &Record, parent: &SessionRef, now: u64) -> 
 }
 
 pub(super) fn needs_overdue_notice(record: &Record, now: u64, timeout: u64) -> bool {
+    notice_deadline(record, timeout).is_some_and(|due| now >= due)
+}
+
+pub(super) fn notice_deadline(record: &Record, timeout: u64) -> Option<u64> {
     let last = record.attempt_log.last();
     let only_busy = record.parent_busy
         && last.is_none_or(|attempt| attempt.error.as_deref() == Some(PARENT_BUSY));
     let failed = record.receipt.as_ref().is_some_and(|receipt| receipt["outcome"] == "unsupported");
     let created = record.created_at.or_else(|| record.attempt_log.first().map(|attempt| attempt.started_at));
-    !only_busy
-        && !record.bundle_missing
-        && (!record.finished || failed)
-        && record.item.payload["kind"] != "callback_delivery_failure"
-        && created.is_some_and(|created| now.saturating_sub(created) >= timeout)
+    if only_busy || record.bundle_missing || (record.finished && !failed)
+        || record.item.payload["kind"] == "callback_delivery_failure"
+    {
+        return None;
+    }
+    created.map(|created| created.saturating_add(timeout))
 }
 
 /// The key one try is sent under. A lost answer keeps the key, so nothing is

@@ -16,26 +16,28 @@ describe("меню сайта", () => {
     expect(reachable.sort()).toEqual(Object.keys(SECTIONS).sort());
   });
   it("подсвечивает раздел по адресу", () => {
-    const cases: [string, SectionId][] = [["chat", "chat"], ["quota", "quota"], ["logs", "logs"], ["hooks", "settings"], ["harnesses", "settings"], ["autopilot", "chat"]];
+    const cases: [string, SectionId][] = [["chat", "chat"], ["quota", "quota"], ["logs", "logs"], ["hooks", "skills"], ["harnesses", "settings"], ["autopilot", "chat"]];
     for (const [page, section] of cases) expect(sectionOfPage(page)).toBe(section);
     expect(sectionHref("chat")).toBe("/");
     expect(sectionHref("machines", "/ui/")).toBe("/machines");
     expect(pagePath("quota")).toBe("/limits");
   });
   it("разбирает адреса всех экранов, включая ссылку на вопрос", () => {
-    for (const page of [...Object.keys(SECTIONS), "harnesses", "hooks", "autopilot", "autocontinue", "launch-policy"] as HerderPage[])
+    for (const page of [...Object.keys(SECTIONS), "harnesses", "autopilot", "autocontinue", "launch-policy"] as HerderPage[])
       expect(pageFromSearch(`?page=${page}`)).toBe(page);
     expect(pageFromSearch("?page=questions&question=codex%3Afixture")).toBe("questions");
     expect(pageFromSearch("?page=unknown")).toBe("chat");
     expect(pageFromSearch("")).toBe("chat");
     expect(pageFromLocation("/statistics", "")).toBe("statistics");
     expect(pageFromLocation("/limits", "")).toBe("quota");
+    expect(pageFromLocation("/hooks", "")).toBe("skills");
+    expect(legacyPagePath("?page=hooks")).toBe(pagePath("skills"));
     expect(pageFromLocation("/", "?page=questions&question=fixture")).toBe("questions");
     expect(legacyPagePath("?page=questions&question=fixture")).toBe("/questions");
   });
   it("открывает ровно один экран на каждом адресе, а в чатах ни одного", () => {
     const opened = (page: HerderPage) => Object.values(screensOf(page)).filter(Boolean).length;
-    for (const page of [...Object.keys(SECTIONS), "harnesses", "hooks", "autopilot", "autocontinue", "launch-policy"] as HerderPage[])
+    for (const page of [...Object.keys(SECTIONS), "harnesses", "autopilot", "autocontinue", "launch-policy"] as HerderPage[])
       expect([page, opened(page)]).toEqual([page, page === "chat" ? 0 : 1]);
   });
 });

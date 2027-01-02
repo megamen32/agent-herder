@@ -34,8 +34,13 @@ struct FixtureNative {
     instance: InstanceRef,
     creates: AtomicUsize,
     refuse: bool,
+    models: Vec<String>,
 }
 impl BoundedFreshRootCreate for FixtureNative {
+    fn account_create_models(&self) -> Vec<String> {
+        self.models.clone()
+    }
+
     fn supports_child_create(&self) -> bool { !self.refuse }
     fn create_child(&self, parent: &str, _: &str, prompt: &str) -> Result<NativeReceipt, SubmitError> {
         assert_eq!((parent, prompt), ("fixture-native", "start"));
@@ -59,6 +64,7 @@ impl BoundedFreshRootCreate for FixtureNative {
     ) -> Result<SessionAddress, SubmitError> {
         assert_eq!(specification, "fixture-child");
         assert_eq!(options.name.as_deref(), Some("fixture-child"));
+        assert_eq!(options.model.as_deref(), self.models.last().map(String::as_str));
         self.creates.fetch_add(1, Ordering::SeqCst);
         if self.refuse {
             return Err(SubmitError::DefinitelyNotSent {
@@ -127,7 +133,7 @@ async fn child_create_recovers_the_first_post_without_a_second_send() {
     for (id, action) in [("fixture-issued", Action::Read), ("fixture-issued", Action::Write), ("child", Action::Write)] {
         grants.push(Grant {principal:principal.clone(), action, resource:PrivateResource::Session(SessionRef(id.into()))});
     }
-    let native = FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false};
+    let native = FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false, models: vec![]};
     let parent = CreateRequest {intent_id:"parent",task_id:"parent-task",request_key:"room",specification:"fixture-child",now:"now",retain_until:"later"};
     authority.create_bound_root(&identity,&grants,&native,&native,&native,&parent.into_payload_request(),
         &CodexCreateOptions {name:Some("fixture-child".into()),..Default::default()}).unwrap();
@@ -159,7 +165,7 @@ async fn a_named_create_says_that_the_project_refuses_the_account() {
     let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:principal.clone()}), None);
     let grants = vec![Grant {principal, action:Action::Write,
         resource:PrivateResource::Resource(format!("instance:{}",serde_json::to_string(&instance).unwrap()))}];
-    let native = Arc::new(FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false});
+    let native = Arc::new(FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false, models: vec![]});
     let app = ScopedCreateApplication::new(Arc::new(authority),"fixture-instance".into(),grants,native.clone(),native.clone(),
         native.clone(),native.clone(),native.clone(),Arc::new(NoAdditionalGrant),"later".into()).ok().unwrap();
     let body = app.call(&identity, named(false)).await.unwrap().structured_content.unwrap();
@@ -205,6 +211,7 @@ async fn delayed_named_create_missing_is_not_a_terminal_refusal() {
             instance,
             creates: AtomicUsize::new(0),
             refuse,
+            models: vec![],
         });
         let app = Arc::new(
             ScopedCreateApplication::new(
@@ -263,5 +270,72 @@ async fn delayed_named_create_missing_is_not_a_terminal_refusal() {
             "a missing read cannot terminate cancellation before the delayed create settles"
         );
         assert_eq!(absent["code"], "create_outcome_unknown");
+    }
+}
+
+#[tokio::test]
+async fn named_start_must_resolve_an_account_in_every_harness() {
+    use crate::application::coordination::channel_store::ChannelStore;
+
+    let harnesses = ["opencode", "fast-agent", "codex", "chatgpt", "claude-code"];
+    let settings = tempfile::tempdir().unwrap();
+    let project = settings.path().join("restricted");
+    let free = settings.path().join("free");
+    for folder in [&project, &free] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let places = |model| harnesses.map(|harness| format!("{harness}/{model}"));
+    std::fs::write(settings.path().join("worker-models.json"), json!({
+        "accountPlaces": {"gpt/allowed": places("pool/allowed"), "gpt/denied": places("pool/denied")},
+        "projects": {"restricted": {"folder": project, "onlyAccounts": ["gpt/allowed"]}},
+    }).to_string()).unwrap();
+    let principal = PrincipalId("fixture-owner".into());
+    let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: principal.clone() }), None);
+    for harness in harnesses {
+        for can_bind_model in [false, true] {
+            let (_root, path, gate) = v4_fixture();
+            drop(gate);
+            owner_store(&path);
+            let authority = Arc::new(
+                ScopedAuthority::new(path.clone(), path.with_file_name("gate"), "v5-fixture".into())
+                    .unwrap()
+                    .with_account_limits(Some(ChannelStore::new(settings.path()))),
+            );
+            let instance = InstanceRef { node: NodeRef("fixture-node".into()), instance_id: harness.into() };
+            let resource = PrivateResource::Resource(format!("instance:{}", serde_json::to_string(&instance).unwrap()));
+            let grants = vec![Grant { principal: principal.clone(), action: Action::Write, resource }];
+            let models = if can_bind_model {
+                ["pool/unmapped", "pool/denied", "pool/allowed"].map(str::to_owned).to_vec()
+            } else {
+                vec![]
+            };
+            let native = Arc::new(FixtureNative { instance, creates: AtomicUsize::new(0), refuse: false, models });
+            let app = ScopedCreateApplication::new(
+                authority, harness.into(), grants, native.clone(), native.clone(),
+                native.clone(), native.clone(), native.clone(), Arc::new(NoAdditionalGrant), "later".into(),
+            ).unwrap();
+            let request = |cwd: &std::path::Path| Request::Create(catalog::Create::Named {
+                instance_ref: harness.into(), cwd: cwd.to_str().unwrap().into(), name: "fixture-child".into(),
+                title: None, recover_only: false, model: None, reasoning_effort: None, service_tier: None,
+            });
+            let start = async |cwd: &std::path::Path| {
+                app.call(&identity, request(cwd)).await.unwrap().structured_content.unwrap()
+            };
+            let reply = start(&project).await;
+            if can_bind_model {
+                // The fixture asserts that the allowed model was sent, not just planned.
+                assert_eq!(reply["session_ref"], "fixture-issued", "{harness}: {reply}");
+                let replay = start(&project).await;
+                assert_eq!(replay["session_ref"], reply["session_ref"], "{harness}: {replay}");
+            } else {
+                assert_eq!((&reply["code"], &reply["effect"]), (&json!("create_not_sent"), &json!("none")), "{harness}: {reply}");
+                let message = reply["message"].as_str().unwrap();
+                assert!(message.contains("account_not_allowed: project restricted"), "{harness}: {reply}");
+                assert!(message.contains("account could not be determined"), "{harness}: {reply}");
+                assert_eq!(native.creates.load(Ordering::SeqCst), 0);
+                assert_eq!(start(&free).await["session_ref"], "fixture-issued", "{harness}");
+            }
+            assert_eq!(native.creates.load(Ordering::SeqCst), 1, "{harness}");
+        }
     }
 }

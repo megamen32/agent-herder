@@ -35,6 +35,17 @@ The planner gets the path up to the goal, the measure, what closed since the las
 
 Its answer becomes the note of the branch, which stays open unless the planner closed it, put it off or asked the owner. That note is the decision, so the same state never starts a second planner.
 
+If a decision depends on who last changed a file, use the relevant checkout and set `file` to the exact path relative to the current directory:
+
+```sh
+git --literal-pathspecs log -1 --follow --format='%H %an %aI' -- "$file"
+git --no-optional-locks --literal-pathspecs status --porcelain -- "$file"
+```
+
+The first command gives the last matching commit in the current branch's available history, its recorded author and author date. No result means there is no commit evidence in that checkout. If status shows local changes, report the commit separately from those changes. Name a session as the local editor only if its log records a successful edit of that file in that checkout; a GrepMesh hit can help find the event, but a mention or timestamp is not an edit. Without the event, say the local editor is unknown. Use the evidence to decide whether the condition holds, without changing the file.
+
+The existing session inspector also offers “Проверить редактора” for an exact local checkout file. It reads only that path: the Git commit author for a clean tracked file, or a successful, linked whole-file write/add receipt whose recorded checkout and current bytes match. It reports the previous commit separately if the working file is dirty. A mention, a relative path with no recorded checkout, incomplete history, an unsupported edit receipt, a remote checkout, or changed bytes cannot prove the last local editor. Such cases say “неизвестен” rather than attributing the file to the current session. This is recorded evidence, not a system-wide file-audit log; no background scans, new index or additional storage are required.
+
 ## On the board
 
 The progress board shows a section «План» above «Сейчас в работе» when the project has a branch: the goal, its directions folded, inside them items and subitems. It is drawn as a tree: the goal, a card for each direction with a bar for how far its measure has come from start to target, and one mark per item (ждёт вас, застряло, в работе, в очереди, отложено, готово); the words come on a press. Two views, remembered: directions in a row under the goal (wide screens) or in a column (phones). `/unfinished?plan=<topic>` opens the plan of one project; `goal_set` and the brief `goal_list` answer this link as `plan`, and the agent gives it to the owner. Each branch says its title, its measure as «было → сейчас → цель», one status (движется, решается следующий шаг, ждёт вас, отложено до …, цель достигнута), «в работе, в очереди, готово» and the last decision. Never a percentage of closed items. «Сказать своё» passes the owner's word to a branch: `goal_set` with `say`, accepted only with `me: "owner"` and only on a branch. The branch then needs a decision at once, and its lead gets the words marked as the owner's.

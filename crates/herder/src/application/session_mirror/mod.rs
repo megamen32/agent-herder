@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 mod format;
+mod history_plan;
 pub use format::chunks;
+pub use history_plan::{HistoryPlan, plan_history};
 
 #[derive(Deserialize, PartialEq, Clone)]
 pub struct Session {
@@ -76,6 +79,9 @@ pub struct Topic {
     pub session_ref: String,
     pub last: Option<String>,
     pub pairs: Vec<Pair>,
+    /// Confirmed group deliveries whose user rows have not been consumed yet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_group_anchors: BTreeSet<i64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Pair {
@@ -87,8 +93,38 @@ impl Topic {
     pub fn record(&mut self, p: Pair) {
         self.pairs.push(p);
         if self.pairs.len() > 500 {
-            self.pairs.remove(0);
+            let evicted = self.pairs.remove(0);
+            self.pending_group_anchors.remove(&evicted.telegram);
         }
+    }
+
+    pub fn record_delivery(&mut self, pair: Pair) {
+        if !self.place.private && pair.telegram > 0 && pair.native.is_some() {
+            self.pending_group_anchors.insert(pair.telegram);
+        }
+        self.record(pair);
+    }
+
+    pub fn advance_group_user(&mut self, id: String, text: &str, letters: bool) {
+        if !self.pairs.iter().any(|pair| pair.native.as_ref() == Some(&id)) {
+            recognise(self, &id, text);
+        }
+        // A hidden Herder mailbox notice is not a new group question. Keep
+        // the current anchor while consuming it, but a real Telegram pair
+        // (even an invalid anchor) and every ordinary user row
+        // still replace the anchor. Never create one for an unbound letter.
+        let bound = self.pairs.iter().any(|pair| pair.native.as_ref() == Some(&id));
+        if bound || !hidden_service_letter(letters, text) {
+            self.reply_to = self.pairs.iter().find_map(|pair| {
+                (pair.native.as_ref() == Some(&id) && pair.telegram > 0).then_some(pair.telegram)
+            });
+        }
+        for pair in &self.pairs {
+            if pair.native.as_ref() == Some(&id) {
+                self.pending_group_anchors.remove(&pair.telegram);
+            }
+        }
+        self.last = Some(id);
     }
 }
 
@@ -171,6 +207,10 @@ pub fn landed(t: &Topic, page: &Value, body: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn hidden_service_letter(letters: bool, text: &str) -> bool {
+    !letters && super::coordination::is_letter(text)
+}
+
 /// None asks for a wider window. Empty bodies advance the cursor silently.
 /// `before` is the newest row of the look before this one.
 pub fn changes(
@@ -194,10 +234,11 @@ pub fn changes(
         .iter()
         .position(|r| r["id"].as_str() == Some(last))
         .map(|i| i + 1);
-    let mut gap = start.is_none() && !last.is_empty();
-    if gap && !wide {
+    let missing_cursor = start.is_none() && !last.is_empty();
+    if missing_cursor && !wide {
         return None;
     }
+    let mut gap = missing_cursor && t.place.private;
     let mut out = vec![];
     let mut echoes: Vec<_> = t.pairs.iter().filter_map(|p| p.text.as_deref()).collect();
     for (at, row) in rows.iter().enumerate().skip(start.unwrap_or(0)) {
@@ -219,7 +260,7 @@ pub fn changes(
             }
             Some("user") => {
                 if t.pairs.iter().any(|p| p.native.as_deref() == Some(id))
-                    || (!letters && super::coordination::is_letter(text))
+                    || hidden_service_letter(letters, text)
                 {
                     out.push((id.into(), String::new()));
                     continue;

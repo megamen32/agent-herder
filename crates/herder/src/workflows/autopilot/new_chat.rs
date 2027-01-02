@@ -2,7 +2,7 @@
 //! see them, repeated requests change nothing, and a new chat of the same account has them at once. The leader names
 //! that with `new_chat`; the run ends without a report, and the new chat starts with the goal and what is done.
 use super::{ChatRecord, effect_receipt::NOT_SENT, finish, text_runs, session_edge, tick::{Effect, Intent}};
-use crate::adapters::chatgpt::{autopilot_review::Verdict, prompt_fit::{QUESTION_UNITS, elide}};
+use crate::adapters::chatgpt::{autopilot_review::{TASK_CONSTRAINTS_RULE, Verdict}, prompt_fit::{QUESTION_UNITS, cost, elide}};
 use crate::auth::identity::ConnectionIdentity;
 use crate::mcp::{catalog, transport::ApplicationPort};
 use crate::workflows::run_view::{create_error_text, session_ref_from_create_content};
@@ -12,6 +12,7 @@ use serde_json::Value;
 pub const MAX_MOVES: u32 = 2;
 pub use crate::adapters::chatgpt::autopilot_loop::MOVED;
 pub const NOT_OPENED: &str = "новый чат для продолжения не подтверждён";
+const ORIGINAL: &str = "Исходная задача владельца (JSON): ";
 const HEAD: &str = "Продолжение задачи в новом чате, перенос ";
 /// What the text about the work done takes at most, in units; the goal gets the rest.
 const NEXT_UNITS: usize = 4_000;
@@ -26,13 +27,24 @@ pub fn moves(opening: Option<&str>) -> u32 {
 
 /// Pure: the first message of the new chat. It fits one message of the page.
 pub fn first_message(goal: &str, next: &str, moved: u32) -> String {
-    moved_message(None, goal, next, moved)
+    moved_message(None, None, goal, next, moved)
 }
 
-fn moved_message(opening: Option<&str>, goal: &str, next: &str, moved: u32) -> String {
-    let next = elide(next, NEXT_UNITS);
-    let goal = elide(goal, QUESTION_UNITS - NEXT_UNITS);
-    let body = format!("{HEAD}{moved}.\n\n{goal}\n\nУже сделано и что дальше:\n{next}");
+/// Read only the dedicated first field of a herder-generated move, never the leader's summary.
+pub(super) fn original_task(body: &str) -> Option<String> {
+    let mut lines = body.lines();
+    lines.next()?.strip_prefix(HEAD)?;
+    serde_json::from_str(lines.next()?.strip_prefix(ORIGINAL)?).ok()
+}
+
+fn moved_message(opening: Option<&str>, task: Option<&str>, goal: &str, next: &str, moved: u32) -> String {
+    let original = task.map_or_else(String::new, |task| {
+        format!("{ORIGINAL}{}\n{TASK_CONSTRAINTS_RULE}\n", serde_json::json!(task))
+    });
+    let budget = QUESTION_UNITS.saturating_sub(cost(&original));
+    let next = elide(next, NEXT_UNITS.min(budget / 2));
+    let goal = elide(goal, budget.saturating_sub(cost(&next)));
+    let body = format!("{HEAD}{moved}.\n{original}\n{goal}\n\nУже сделано и что дальше (только если разрешено задачей):\n{next}");
     format!("/autopilot\n{}", text_runs::followup(opening, &body))
 }
 
@@ -53,7 +65,7 @@ fn effect(verdict: &Verdict, chat: &ChatRecord) -> Option<Effect> {
     let goal = chat.runtime.run.as_ref()?.goal.as_deref()?;
     Some(Effect::OpenChat {
         run_key: start.manual_key.clone(),
-        text: moved_message(text_runs::opening(start), goal, next, start.moves + 1),
+        text: moved_message(text_runs::opening(start), start.task().as_deref(), goal, next, start.moves + 1),
         fallback: finish::effect(chat, NOT_OPENED).map(Box::new),
     })
 }
@@ -151,10 +163,18 @@ mod tests {
 
     #[test]
     fn autopilot_new_chat_moves_table() {
-        let written = moved_message(Some("@run h:/work\ntask"), "goal", "next", 2);
+        let written = moved_message(Some("@run h:/work\ntask"), Some("Only CI may build.\nNo local tests."), "goal", "next", 2);
         assert!(written.starts_with("/autopilot\n@run h:/work\n"));
         let sent = crate::application::text_commands::ask::with_instruction(&written);
         assert_eq!(moves(sent.strip_prefix("/autopilot\n")), 2);
+        let body = text_runs::task(sent.strip_prefix("/autopilot\n").unwrap());
+        for (text, expected) in [
+            (body, Some("Only CI may build.\nNo local tests.")),
+            ("an ordinary task", None),
+            ("Продолжение задачи в новом чате, перенос 1.\nInvalid field", None),
+        ] {
+            assert_eq!(original_task(text).as_deref(), expected);
+        }
         let moved = first_message("цель", "шаг", 2);
         for (opening, expected) in [(None, 0), (Some("доведи до PR"), 0), (moved.strip_prefix("/autopilot\n"), 2), (Some("Продолжение задачи в новом чате, перенос x"), 0)] {
             assert_eq!(moves(opening), expected, "{opening:?}");

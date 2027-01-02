@@ -268,6 +268,9 @@ pub fn post_outcome(
                 "post": post_json(&post),
                 "duplicate": false,
             });
+            if !wakes.is_empty() {
+                sent["wakeStatus"] = json!("requested");
+            }
             let sleepers = asleep(channel, &post);
             if !sleepers.is_empty() {
                 sent["asleep"] = json!(sleepers);

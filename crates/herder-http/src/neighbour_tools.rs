@@ -4,7 +4,7 @@
 mod goal_session_links;
 
 use herder::{
-    application::{fleet::meshd::neighbours::{Neighbour, shared}, session_children::activity_ms},
+    application::{fleet::meshd::neighbours::{Neighbour, shared}, session_children::activity_ms, started_by::listing_answer},
     mcp::{catalog::{FLAT, routed_action, routed_tool}, transport::OpenCodeCallerSession},
 };
 use rmcp::{
@@ -81,6 +81,12 @@ fn plan(name: &str, args: &Map<String, Value>, mine: bool, local: &[Owner], othe
     }
 }
 
+/// Only the same unbound owner context as the cabinet may request a fleet view.
+fn callback_waits_request(name: &str, args: &Map<String, Value>, owner: bool) -> bool {
+    owner && name == "session_list" && args.len() == 1
+        && args.get("scope").and_then(Value::as_str) == Some("callback_waits")
+}
+
 /// The rows one machine adds to a listing. The native record stays behind: it
 /// is large, and the session can be read by its reference.
 fn rows(field: &str, other: &Neighbour) -> Vec<Value> {
@@ -114,6 +120,12 @@ impl Shape {
             limit: args.get("limit").and_then(Value::as_u64).map(|limit| limit as usize),
             status: args.get("status").and_then(Value::as_str).map(str::to_owned),
         }
+    }
+}
+
+fn with_starters(rows: &mut [Value]) {
+    for row in rows.iter_mut().filter(|row| row.is_object()) {
+        row["startedBy"] = listing_answer(row);
     }
 }
 
@@ -161,6 +173,7 @@ fn join(mut page: Value, field: &str, others: &[&Neighbour], shape: &Shape) -> V
             omitted += all.len().saturating_sub(limit);
             all.truncate(limit);
         }
+        with_starters(&mut all);
         if omitted > 0 {
             page["omitted"] = json!(page["omitted"].as_u64().unwrap_or(0) + omitted as u64);
             page["omitted_hint"] = json!("pass node_ref and a larger limit to see more of one machine");
@@ -199,6 +212,11 @@ fn answer(name: &str, host: Option<&str>, reply: Result<Value, &'static str>, lo
     match reply {
         Ok(mut value) => {
             let refused = refused(name, &value);
+            if name == "session_list"
+                && let Some(rows) = value.get_mut("sessions").and_then(Value::as_array_mut)
+            {
+                with_starters(rows);
+            }
             if let Some(fields) = value.as_object_mut() {
                 fields.insert("node_ref".into(), json!(host));
                 if lost_callback {
@@ -237,6 +255,7 @@ pub(crate) struct Fleet<H> {
     owners: Vec<Owner>,
     /// The session that launched this herder, if one did, is its caller.
     launched: bool,
+    mail_events: bool,
     questions:Option<crate::panel::human_question_mcp::Questions>,
     extension_fleet: Arc<crate::fleet_api::Fleet>,
 }
@@ -245,7 +264,12 @@ impl<H> Fleet<H> {
     pub(crate) fn new(own: Arc<H>, primary: (&str, &str), launched: bool, readers: &[crate::preflight::Reader],questions:Option<crate::panel::human_question_mcp::Questions>, extension_fleet: Arc<crate::fleet_api::Fleet>) -> Self {
         let mut owners: Vec<Owner> = readers.iter().map(|(node, id, ..)| (node.clone(), id.clone())).collect();
         owners.push((primary.0.into(), primary.1.into()));
-        Self { own, owners, launched, questions, extension_fleet }
+        Self { own, owners, launched, questions, extension_fleet, mail_events: false }
+    }
+
+    pub(crate) fn with_mail_events(mut self, enabled: bool) -> Self {
+        self.mail_events = enabled;
+        self
     }
 }
 
@@ -274,6 +298,10 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
     }
     fn get_info(&self) -> ServerConfig {
         let mut info=self.own.get_info();
+        if self.mail_events {
+            info.capabilities.extensions.get_or_insert_with(Default::default)
+                .insert(crate::mail_event_stream::EXTENSION.into(), Default::default());
+        }
         if self.questions.is_some() {
             if let Some(resources)=info.capabilities.resources.as_mut(){resources.subscribe=Some(true);}
         }
@@ -323,6 +351,10 @@ impl<H: ServerHandler> ServerHandler for Fleet<H> {
         {
             let answer = crate::operator::extensions::switch_fleet(&self.extension_fleet, &switch).await;
             return Ok(CallToolResult::structured(answer).into());
+        }
+        if callback_waits_request(&request.name, &args, !self.launched && caller.is_none()) {
+            let page = self.extension_fleet.callback_waits().await;
+            return Ok(CallToolResult::structured(page).into());
         }
         let Some(all) = shared() else { return self.own.call_tool(request, ctx).await };
         let others = all.everyone().await;

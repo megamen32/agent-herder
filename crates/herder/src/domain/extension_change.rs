@@ -15,6 +15,7 @@ pub enum ExtensionAction {
     Remove,
     Enable,
     Disable,
+    ProjectOnly,
 }
 
 impl ExtensionAction {
@@ -24,6 +25,7 @@ impl ExtensionAction {
             Self::Remove => "remove",
             Self::Enable => "enable",
             Self::Disable => "disable",
+            Self::ProjectOnly => "project_only",
         }
     }
 }
@@ -95,6 +97,7 @@ fn valid_name(kind: ExtensionKind, action: ExtensionAction, name: &str) -> bool 
     (1..=64).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && match kind {
+            ExtensionKind::Skill if action == ExtensionAction::ProjectOnly => letters("-_"),
             ExtensionKind::Mcp => letters("-_."),
             ExtensionKind::Skill if action != ExtensionAction::Add => letters("-_:"),
             ExtensionKind::Skill => letters("-_"),
@@ -137,6 +140,11 @@ fn valid_skill(name: &str, content: &str) -> bool {
 
 /// What the harness declares decides; the code tells the agent what to change in its call.
 pub fn plan_change(caps: &ExtensionCaps, change: &ExtensionChange) -> Result<(), &'static str> {
+    if change.change == ExtensionAction::ProjectOnly
+        && (change.kind != ExtensionKind::Skill || change.project.is_none())
+    {
+        return Err("skill_and_project_required");
+    }
     let Some(support) = caps.kind(change.kind) else {
         return Err("not_declared");
     };
@@ -161,7 +169,18 @@ pub fn plan_change(caps: &ExtensionCaps, change: &ExtensionChange) -> Result<(),
     {
         return Err("project_must_be_an_absolute_directory");
     }
-    if !valid_name(change.kind, change.change, &change.name) {
+    // Only an adapter that resolves a saved MCP by display name may accept this form.
+    let display_name = support.enable_by_display_name
+        && change.kind == ExtensionKind::Mcp
+        && change.change == ExtensionAction::Enable;
+    let valid = if display_name {
+        change.name.len() <= 256
+            && !change.name.trim().is_empty()
+            && !change.name.chars().any(char::is_control)
+    } else {
+        valid_name(change.kind, change.change, &change.name)
+    };
+    if !valid {
         return Err("invalid_name");
     }
     let wanted = match (change.change, change.kind) {

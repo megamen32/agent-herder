@@ -36,7 +36,7 @@ it.each([["opencode", "ses_sample"], ["codex", "thread"], ["fast_agent", "fast"]
 
     const assigneeLink = {...link,url:"https://herder.example" + link.url};
     const task = {id:"item",topic:"project",title,at,state:"active",assignee:id,assigneeLink};
-    const row = project.view([task], [], [], [], now, "").rest[0];
+    const row = project.view([task], [], [], [], now, "").work[0];
     const branch = project.plan([{...task,level:"goal"}], "")[0];
     const wait = project.waitItems([task], [], new Set(), now)[0];
     for (const item of [row, branch, wait]) {
@@ -59,6 +59,6 @@ it("does not print an opaque assignee address if its binding could not be read",
   const now = Date.parse("2026-12-31T02:00:00Z");
   const task = {id:"item", topic:"project", title:"Work", at:new Date(now).toISOString(),
     state:"active", assignee:"session:opaque", assigneeDisplayName:""};
-  expect(project.view([task], [], [], [], now, "").rest[0].why).not.toContain("session:opaque");
+  expect(project.view([task], [], [], [], now, "").work[0].who).not.toContain("session:opaque");
   expect(project.waitItems([task], [], new Set(), now)[0].who).toBe("");
 });

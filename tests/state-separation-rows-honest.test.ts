@@ -152,15 +152,13 @@ describe("the held-session row is read from the scoped filtered list", () => {
       .toEqual({ sessions: [], complete: false });
   });
 
-  it("uses a readable link or session id when a held session has no title", () => {
+  it("shows only the count in the text when held sessions have no titles", () => {
     const held = { complete: true, sessions: [
       { id: "native-a", harness: "codex", link: { label: "codex/native-a", url: "/#/session/codex%3Anative-a" } },
       { id: "native-b", harness: "codex" },
     ] };
     const text = sessionStopText(held, false);
-    expect(text).toContain("codex/native-a");
-    expect(text).toContain("native-b");
-    expect(text).not.toContain("( и ещё");
+    expect(text).toBe("остановлено сессий: 2");
   });
 
   it("distinguishes confirmed empty from partial known holds and malformed coverage", async () => {

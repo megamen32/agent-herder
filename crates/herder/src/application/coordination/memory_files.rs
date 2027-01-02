@@ -9,7 +9,6 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::Command,
     time::SystemTime,
 };
 
@@ -28,53 +27,56 @@ pub fn root() -> io::Result<PathBuf> {
         })
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let result = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .output()
-        .ok()?;
-    result.status.success().then(|| {
-        String::from_utf8_lossy(&result.stdout)
-            .trim_end_matches('\n')
-            .to_owned()
-    })
+/// Resolve the same checkout for the CLI and the session hook, without
+/// invoking Git. Only repository-local configuration is needed.
+pub(super) struct Checkout {
+    pub(super) project: String,
+    pub(super) current: PathBuf,
+    pub(super) primary: PathBuf,
 }
 
-pub(super) fn primary_checkout(cwd: &Path) -> Option<PathBuf> {
-    let worktrees = git(cwd, &["worktree", "list", "--porcelain", "-z"])?;
-    worktrees
-        .split('\0')
-        .next()?
-        .strip_prefix("worktree ")
-        .map(PathBuf::from)
-}
-
-pub(super) fn checkout_root(cwd: &Path) -> Option<PathBuf> {
-    git(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
-}
-
-pub(super) fn project(cwd: &Path) -> Option<String> {
-    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let origin =
-        git(&cwd, &["config", "--get", "remote.origin.url"]).filter(|url| !url.trim().is_empty());
-    let primary = if origin.is_none() {
-        let common = git(
-            &cwd,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        );
-        common
+impl Checkout {
+    pub(super) fn resolve(cwd: &Path) -> io::Result<Self> {
+        let cwd = cwd.canonicalize()?;
+        if !cwd.is_dir() {
+            return Err(io::Error::other("--cwd must be a directory"));
+        }
+        let repo = match git2::Repository::discover(&cwd) {
+            Ok(repo) => Some(repo),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+            Err(error) => return Err(io::Error::other(error)),
+        };
+        let current = repo
+            .as_ref()
+            .and_then(git2::Repository::workdir)
+            .unwrap_or(&cwd)
+            .to_owned();
+        let common_dir = repo
+            .as_ref()
+            .map(|repo| repo.commondir().canonicalize())
+            .transpose()?;
+        let primary = common_dir
             .as_deref()
-            .map(Path::new)
-            .filter(|path| path.file_name().is_some_and(|name| name == ".git"))
+            .filter(|dir| dir.file_name().is_some_and(|name| name == ".git"))
             .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .or_else(|| primary_checkout(&cwd))
-    } else {
-        None
-    };
-    format::project_name(origin.as_deref(), primary.as_deref().unwrap_or(&cwd))
+            .unwrap_or(&current)
+            .to_owned();
+        let origin = common_dir
+            .and_then(|dir| git2::Config::open(&dir.join("config")).ok())
+            .and_then(|config| config.get_string("remote.origin.url").ok());
+        let project = format::project_name(origin.as_deref(), &primary).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid project directory")
+        })?;
+        Ok(Self {
+            project,
+            current,
+            primary,
+        })
+    }
+}
+
+pub(crate) fn project(cwd: &Path) -> Option<String> {
+    Checkout::resolve(cwd).ok().map(|checkout| checkout.project)
 }
 
 pub(super) struct MemoryFiles<'a> {
@@ -205,19 +207,17 @@ impl<'a> MemoryFiles<'a> {
         Ok(written)
     }
 
-    fn brief_rows(&self) -> Vec<BriefRow> {
-        let Ok(dir) = Dir::project(self.root, self.project, false) else {
-            return vec![];
+    fn brief_rows(&self) -> io::Result<Vec<BriefRow>> {
+        let Some(dir) = optional(Dir::project(self.root, self.project, false))? else {
+            return Ok(vec![]);
         };
-        let Ok(mut index) = dir.read(INDEX) else {
-            return vec![];
+        let Some(mut index) = optional(dir.read(INDEX))? else {
+            return Ok(vec![]);
         };
         let mut bytes = Vec::new();
         // The brief is an index, not a full-text search of the memory files.
-        if index.read_to_end(&mut bytes).is_err() {
-            return vec![];
-        }
-        bytes
+        index.read_to_end(&mut bytes)?;
+        Ok(bytes
             .split(|byte| *byte == b'\n')
             .filter_map(|line| {
                 let line = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
@@ -248,7 +248,7 @@ impl<'a> MemoryFiles<'a> {
                     line.to_owned(),
                 ))
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -340,23 +340,31 @@ pub fn records(topic: &str) -> Vec<Memory> {
 /// Local, bounded index of the checkout's project, then common memory.
 pub fn brief(cwd: &Path, limit: usize) -> io::Result<String> {
     let root = root()?;
-    let project = project(cwd)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid project directory"))?;
-    let own = MemoryFiles {
-        root: &root,
-        project: &project,
-    }
-    .brief_rows();
-    let common = if project == "common" {
+    let checkout = Checkout::resolve(cwd)?;
+    brief_in(&root, &checkout.project, false, limit)
+}
+
+pub(super) fn brief_in(
+    root: &Path,
+    project: &str,
+    common_only: bool,
+    limit: usize,
+) -> io::Result<String> {
+    let own = if common_only {
+        vec![]
+    } else {
+        MemoryFiles { root, project }.brief_rows()?
+    };
+    let common = if !common_only && project == "common" {
         vec![]
     } else {
         MemoryFiles {
-            root: &root,
+            root,
             project: "common",
         }
-        .brief_rows()
+        .brief_rows()?
     };
-    Ok(format::render_brief(&project, own, common, limit.min(8000)))
+    Ok(format::render_brief(project, own, common, limit.min(8000)))
 }
 
 #[cfg(test)]

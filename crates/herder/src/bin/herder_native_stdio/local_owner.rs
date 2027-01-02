@@ -90,7 +90,7 @@ pub async fn server(
     } else if owner_launch::has_native_opencode_binding(&opened.owner) {
         owner_native_opencode::build(opened, registry.clone()).await
     } else if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
-        owner_opencode::build_with_registry(opened, registry.clone())
+        owner_opencode::build_standalone(opened, registry.clone())
     } else {
         owner_launch::build_with_registry(opened, registry.clone())
     };

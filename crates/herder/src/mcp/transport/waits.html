@@ -1,12 +1,12 @@
 <style>
 /* «Кто кого ждёт»: продолжение progress.html, цвета и значки оттуда же. */
-.modes{margin:0 0 16px}.modes+#board .legend{margin:0}
+.modes{margin:0 0 16px}
 .asks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:10px}
 .wait-direction{margin:8px 0;color:var(--dim);font-size:14px}
 .wait-chains{display:grid;gap:6px;max-width:640px;max-height:224px;overflow:auto;padding:3px;margin:0 0 10px}
 .wait-chains button{display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;padding:7px 10px}
 .wait-chains button[aria-pressed=true]{border-color:var(--wait);background:color-mix(in srgb,var(--wait) 12%,var(--panel))}
-.wait-chain-name{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.wait-chain-name{overflow-wrap:anywhere}
 .wait-chain-count{flex:none;color:var(--dim);font-size:13px}
 .wait{position:relative;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--k,var(--limb));border-radius:8px;padding:7px 9px;font-size:14px;line-height:1.27;overflow-wrap:anywhere}
 .wait>button{display:block;width:100%;min-height:28px;padding:0;border:0;background:none;text-align:left;line-height:inherit;font-size:inherit}
@@ -21,7 +21,8 @@
 .map .wait{position:absolute}.map .wait.on-way{border-color:var(--wait)}
 .map .wait.open{outline:2px solid var(--wait)}
 .map .off-way:not(:focus-within):not(:hover){opacity:.42}
-@media (max-width:759px){.wait>button{min-height:34px}}
+.wait details>summary{cursor:pointer;min-height:34px;padding:7px 0;color:var(--ink)}
+@media (max-width:759px){.wait>button,.wait details>summary{min-height:44px}}
 </style>
 <script>
 /* pure:start — кто кого ждёт: открытые дела на входе, связки карты на выходе */
@@ -34,9 +35,124 @@ const inChecks = (t, going) => { const { full, short } = pullsOf(t); return goin
 /* Что сейчас проверяет GitHub, знает последний проход merge-green. */
 const goingOf = runs => { const last = arr(runs).filter(r => r.result).sort((a, b) => b.updated_at_ms - a.updated_at_ms)[0]?.result; return arr(last?.going || last?.waiting?.["checks are running"]); };
 const CHECKS = "github/checks";
-function waitItems(tasks, going, lost, now) {
+/* Rows are the owner's scoped callback listing, not raw delivery receipts. */
+function callbackItems(rows, externalRows, now) {
+  const nodes = new Map(), valid = s => typeof s === "string" && s.length > 0 && s.length <= 4096 && !/[\x00-\x1f\x7f]/.test(s);
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const labelValue = (s, max) => valid(s) && s.length <= max ? s : "";
+  const node = (ref, label) => {
+    if (!nodes.has(ref)) nodes.set(ref, { key: "callback-session/" + encodeURIComponent(ref), id: ref, topic: "", title: "Сессия без названия", note: "", who: "", kind: "open", said: "callback", still: "", question: "", until: "", after: [], heard: [] });
+    const item = nodes.get(ref), title = labelValue(label?.title,120), purpose = labelValue(label?.purpose, 120), project = labelValue(label?.project, 160);
+    if (label?.link) item.session = label.link;
+    const human = s => s && s !== ref && s !== item.session?.label && !(!/\s/.test(s) && (/^(?:session:|[\da-f-]{16,}$)/i.test(s) || s.includes("::")));
+    if (human(title)) {
+      item.title = title; item.observedTitle = true;
+    } else if (human(purpose) && !item.observedTitle) item.title = purpose;
+    if (project && project !== ref && !project.includes("/") && !project.includes(String.fromCharCode(92))) item.topic = project;
+    return item;
+  };
+  for (const row of arr(rows)) {
+    const target = row?.session_ref, graph = row?.callback_wait_graph;
+    if (!valid(target) || graph?.scope !== "authorized_child_instance") continue;
+    for (const e of arr(graph.edges)) {
+      const optionalCount = n => n === undefined ? 0 : n;
+      const registered = optionalCount(e?.registered), armed = optionalCount(e?.armed);
+      if (e?.target !== target || !valid(e.waiter) || e.waiter === target || !count(e.queued) || !count(e.in_flight) || !count(registered) || !count(armed) || !(e.queued || e.in_flight || registered || armed)) continue;
+      const child = node(target, row.label), waiter = node(e.waiter, e.waiter_label);
+      const callback = e.queued || e.in_flight || registered || waiter.said.includes("ожидает callback");
+      const explicit = armed || waiter.said.includes("ожидает завершения сессии");
+      waiter.said = [callback && "ожидает callback", explicit && "ожидает завершения сессии"].filter(Boolean).join("; ");
+      if (!waiter.after.includes(child.key)) waiter.after.push(child.key);
+    }
+  }
+  const external = new Map();
+  for (const row of arr(externalRows).slice(0,200)) {
+    if (!valid(row?.waiter) || !valid(row?.target_ref)) continue;
+    const timer = row.kind === "timer", workflow = row.kind === "workflow_run", process = row.kind === "process";
+    const date = n => count(n) && n <= 8640000000000000;
+    const hasDeadline = row.deadline_unix_ms !== undefined, hasExpired = row.expired !== undefined;
+    if (!timer && !workflow && !process || timer && !date(row.due_unix_ms)
+        || !timer && row.due_unix_ms !== undefined
+        || process && (!["pending","running","ended","unknown"].includes(row.status)
+          || hasDeadline !== hasExpired || hasDeadline && (!date(row.deadline_unix_ms) || typeof row.expired !== "boolean"))) continue;
+    const key = "external-wait/" + row.kind + "/" + encodeURIComponent(row.target_ref);
+    const processStatus = {pending:"процесс ожидает запуска",running:"процесс выполняется",ended:"процесс завершён",unknown:"состояние процесса не подтверждено"};
+    const overdue = timer && row.due_unix_ms < now;
+    const stale = overdue || process && (row.status === "ended" || row.expired === true);
+    if (!external.has(key)) external.set(key, {key,id:row.target_ref,topic:"",
+      title:timer ? "Таймер" : workflow ? "Выполнение workflow" : "Процесс",
+      kind:stale ? "stuck" : timer ? "later" : "open",
+      said:process ? [processStatus[row.status],row.expired && "срок истёк"].filter(Boolean).join("; ") : overdue ? "Срок истёк; ожидание зарегистрировано" : "Ожидание зарегистрировано",
+      note:timer ? "Срок (UTC): " + new Date(row.due_unix_ms).toISOString() : process && hasDeadline ? "Срок (UTC): " + new Date(row.deadline_unix_ms).toISOString() : "",
+      who:"",still:"",question:"",until:"",after:[],heard:[]});
+    const waiter = node(row.waiter,row.waiter_label), status = timer ? "ожидает таймер" : workflow ? "ожидает workflow" : "ожидает процесс";
+    if (waiter.said === "callback") waiter.said = "";
+    if (!waiter.said.includes(status)) waiter.said = [waiter.said,status].filter(Boolean).join("; ");
+    if (!waiter.after.includes(key)) waiter.after.push(key);
+  }
+  return [...nodes.values(),...external.values()];
+}
+/* Only the bounded outstanding question projection from goal_list. */
+function questionItems(rows) {
+  const members = new Map(), valid = s => typeof s === "string" && s.length > 0 && [...s].length <= 160 && !/[\x00-\x1f\x7f]/.test(s);
+  function member(topic, name) {
+    const key = "mail-member/" + encodeURIComponent(topic) + "/" + encodeURIComponent(name);
+    if (!members.has(key)) members.set(key, {key,id:name || "Ответчик не указан",topic,title:name || "Ответчик не указан",kind:"open",said:"",note:"",who:"",still:"",question:"",questions:[],until:"",after:[],heard:[]});
+    return members.get(key);
+  }
+  for (const q of arr(rows).slice(0,200)) {
+    if (!valid(q?.topic) || !valid(q?.from) || !valid(q?.question) || !Array.isArray(q.to)) continue;
+    const targets = q.to.filter(t => valid(t) && t !== q.from);
+    if (q.to.length && !targets.length) continue;
+    const waiter = member(q.topic,q.from);
+    const date = typeof q.at === "string" && Number.isFinite(Date.parse(q.at)) ? "С " + dateOf(q.at) + ": " : "";
+    waiter.questions.push(date + q.question);
+    waiter.said = "ожидает ответа" + (waiter.questions.length > 1 ? " (" + waiter.questions.length + ")" : "");
+
+    for (const t of targets.length ? targets : [""]) {
+      const holder = member(q.topic,t);
+      if (!waiter.after.includes(holder.key)) waiter.after.push(holder.key);
+    }
+  }
+  return [...members.values()];
+}
+/* Join exact session refs already present in the callback graph. A resource
+ * is a distinct node; an unknown holder is not turned into an invented chat. */
+function resourceItems(callbacks, rows) {
+  const nodes = new Map(callbacks.map(i => [i.key,i]));
+  const valid = s => typeof s === "string" && s.length > 0 && s.length <= 4096 && !/[\x00-\x1f\x7f]/.test(s);
+  function session(ref) {
+    const key = "callback-session/" + encodeURIComponent(ref);
+    if (!nodes.has(key)) nodes.set(key,{key,id:ref,topic:"",title:"Сессия без названия",kind:"open",said:"",note:"",who:"",still:"",question:"",until:"",after:[],heard:[]});
+    return nodes.get(key);
+  }
+  let remaining = 200;
+  for (const row of arr(rows).slice(0,200)) {
+    if (!remaining) break;
+    if (!valid(row?.resource) || !Array.isArray(row.queue)) continue;
+    const holder = valid(row.holder) ? row.holder : null;
+    const queue = [...new Set(row.queue.filter(ref => valid(ref) && ref !== holder))].slice(0,remaining);
+    if (!queue.length) continue;
+    const key = "resource-wait/" + encodeURIComponent(row.resource);
+    if (nodes.has(key)) continue;
+    remaining -= queue.length;
+    const resource = {key,id:row.resource,topic:"",title:row.resource.slice(0,160),kind:holder && !row.unavailable ? "active" : "stuck",said:holder ? "ресурс занят" : "держатель не подтверждён",note:row.unavailable ? "Состояние ресурса неполное" : "",who:"",still:"",question:"",until:"",after:[],heard:[]};
+    nodes.set(key,resource);
+    if (holder) {
+      const owner = session(holder);
+      if (!owner.said.includes("держит ресурс")) owner.said = [owner.said,"держит ресурс"].filter(Boolean).join("; ");
+      resource.after.push(owner.key);
+    }
+    for (const ref of queue) {
+      const waiter = session(ref);
+      if (!waiter.said.includes("ожидает ресурса")) waiter.said = [waiter.said,"ожидает ресурса"].filter(Boolean).join("; ");
+      waiter.after.push(key);
+    }
+  }
+  return [...nodes.values()];
+}
+function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], resources = [], externalRows = []) {
   const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
-  const short = text => { const s = text.split(/(?<=[^\d\s]{2})[.:;]\s/)[0]; return s.length > 80 ? s.slice(0, 79).trimEnd() + "…" : s; };
   const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
   const keys = new Set(live.map(t => keyOf(t.topic, t.id)));
   const items = live.map(t => {
@@ -46,7 +162,9 @@ function waitItems(tasks, going, lost, now) {
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
     const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
     const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
-    return { key, id: t.id, topic: t.topic, title: t.title || short(titleOf(t)) || "Дело без названия", note: firstLine(t.note),
+    return { key, id: t.id, topic: t.topic, title: t.title || titleOf(t) || t.id, detail: itemLabel(t).detail,
+      filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
+      session: t.assigneeLink, who: assigneeName(t).startsWith(HANDS) ? "исполнитель пастуха" : assigneeName(t),
       kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
       said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
       still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
@@ -57,7 +175,7 @@ function waitItems(tasks, going, lost, now) {
     items.push({ key: CHECKS, id: "", topic: "", title: "Очередь проверок GitHub", note: "", who: "", kind: "active", said: "На проверке: " + plural(going.length, "изменение", "изменения", "изменений"), still: "", question: "", until: "", after: [], heard: [] });
     for (const i of items) if (held.includes(i.key)) i.after.push(CHECKS);
   }
-  return items;
+  return [...items, ...resourceItems(callbackItems(callbackRows,externalRows,now), resources), ...questionItems(questions)];
 }
 /* Связки: кто держит слева, кто ждёт правее; круг разрывается и помечается. */
 function waitGraph(items) {
@@ -117,12 +235,22 @@ function waitGraph(items) {
 }
 function waitMap(items, project) {
   const mine = i => !project || i.topic === project, clusters = waitGraph(items).filter(c => c.boxes.some(b => b.items.some(mine)));
+  const wide = c => c.holds > 2 || c.boxes.some(b => b.col > 1);
   const chains = clusters.map(c => ({ ...c, holder: c.boxes.reduce((a, b) => b.holds > a.holds ? b : a) }));
   const drawn = new Set(clusters.flatMap(c => c.boxes.flatMap(b => b.items.map(i => i.key))));
   return { asks: items.filter(i => i.kind === "ask" && mine(i)), chains,
-    big: clusters.filter(wide), few: clusters.filter(c => !wide(c)),
-    stuck: items.filter(i => i.kind === "stuck" && mine(i) && !drawn.has(i.key)),
+    stuck: items.filter(i => (i.kind === "stuck" || i.problem) && mine(i) && !drawn.has(i.key)),
     waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : b.items.filter(i => i.loop).length), 0), 0) };
+}
+/* Убрали связь — оставляем видимого соседа отдельной карточкой. */
+function filteredWaitMap(items, project, hidden) {
+  const members = m => [...new Map([...m.asks, ...m.stuck, ...m.chains.flatMap(c => c.boxes.flatMap(b => b.items))]
+    .map(i => [i.key, i])).values()];
+  const canonical = items.map(i => ({ ...i, kind: i.filterKind || i.kind, problem: i.kind === "stuck" }));
+  const original = waitMap(canonical, project), all = members(original), visible = all.filter(i => !hidden.has(i.kind));
+  if (visible.length === all.length) return { ...original, loose: [] };
+  const map = waitMap(visible, project), drawn = new Set(members(map).map(i => i.key));
+  return { ...map, loose: visible.filter(i => !drawn.has(i.key) && i.key !== CHECKS) };
 }
 /* За выбранным делом идём только по стрелкам, перед ним — только против. */
 function waitWay(boxes, id) {
@@ -162,13 +290,42 @@ function placeWaits(boxes, high, width, across, gap = 12) {
     height: Math.max(...[...bounds.values()].map(b => b.y + b.height)), bounds };
 }
 /* pure:end */
+/* Replace the snapshot even on a refusal: never display old waits as live. */
+async function readCallbacks(got, call) {
+  try {
+    const { failed, data } = await call("session_list", {scope: "callback_waits"});
+    if (failed || data?.scope !== "authorized_callback_waits" || !Array.isArray(data.sessions)) throw new Error("callback: недоступно");
+    got.callbacks = data.sessions;
+    got.externalWaits = arr(data.external_waits);
+    got.callbacksComplete = data.complete === true && !data.next_cursor && Array.isArray(data.external_waits);
+  } catch {
+    got.callbacks = [];
+    got.externalWaits = [];
+    got.callbacksComplete = false;
+  }
+}
 /* Сохраняем выбор при обновлении доски, но не переносим его в другую доску. */
 const waitSelection = new WeakMap();
-function drawWaits(box, map, { el, mark, opened, phone, answer }) {
+function drawWaits(box, map, { el, mark, opened, appendSession, phone, answer }) {
   const width = phone ? 158 : 216, gap = 30;
+  let relayout = () => {};
+  const folding = (key, title, parts) => {
+    const details = el("details"), summary = el("summary", "", title);
+    const openedKey = "wait-details/" + key;
+    summary.dataset.waitFocus = openedKey;
+    details.open = opened.has(openedKey);
+    details.append(summary, ...parts);
+    details.addEventListener("toggle", () => {
+      if (!details.isConnected) return;
+      if (details.open) opened.add(openedKey); else opened.delete(openedKey);
+      relayout();
+    });
+    return details;
+  };
   const line = (i, also) => {
     const row = el("span", "line"), words = el("span", "", i.title);
     row.append(mark(i.kind), el("span", "sr", WORDS[i.kind]));
+    if (i.key.startsWith("callback-session/") && i.topic) words.append(el("small", "still", i.topic));
     if (i.said) words.append(el("small", "", i.said));
     [i.loop && "ждут друг друга по кругу", i.still,
       also > 1 && "ждёт ещё " + (also - 1)].filter(Boolean).forEach(t => words.append(el("small", "still", t)));
@@ -177,7 +334,13 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   const more = (b, i) => {
     const part = el("div");
     if (b.items.length > 1) part.append(el("p", "", i.title));
-    [i.topic, i.who, i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    [i.topic, i.who, i.question, i.until && "Пока не: " + i.until, i.note, i.detail].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    appendSession?.(part, i.session);
+    for (const q of arr(i.questions).slice(0,2)) part.append(el("p", "what", q));
+    if (arr(i.questions).length > 2) {
+      part.append(folding("questions/" + i.key, "Ещё " + (i.questions.length - 2),
+        i.questions.slice(2).map(q => el("p", "what", q))));
+    }
     if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
     return part;
   };
@@ -187,11 +350,17 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     if (many) {
       const row = el("span", "line"), dots = el("span", "dots");
       row.append(el("b", "", plural(b.items.length, "дело", "дела", "дел")));
-      b.items.forEach(i => dots.append(mark(i.kind))); face.append(row, dots);
+      b.items.slice(0,12).forEach(i => dots.append(mark(i.kind)));
+      if (b.items.length > 12) dots.append(el("span", "dim", "+" + (b.items.length - 12)));
+      face.append(row, dots);
     } else b.items.forEach(i => face.append(line(i, b.from?.length)));
-    b.items.forEach(i => told.append(more(b, i)));
+    const shown = b.items.length > 6 ? 3 : b.items.length;
+    b.items.slice(0,shown).forEach(i => told.append(more(b, i)));
+    if (b.items.length > shown) told.append(folding("group/" + (b.id || first.key),
+      "Ещё " + (b.items.length - shown), b.items.slice(shown).map(i => more(b,i))));
     if (!told.textContent) told.append(el("p", "dim", "Подробностей пока нет."));
-    face.type = "button"; face.addEventListener("click", press);
+    face.type = "button"; face.dataset.waitFocus = "card/" + (b.id || first.key);
+    face.addEventListener("click", press);
     const show = open => {
       told.hidden = !open; e.classList.toggle("open", open);
       face.setAttribute("aria-expanded", String(open));
@@ -213,21 +382,19 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     box.append(el("h2", "", title), grid);
   };
   const { chains } = map;
-  const seen = new Set([...map.asks, ...map.stuck, ...chains.flatMap(c => c.boxes.flatMap(b => b.items))].map(i => i.kind));
-  const key = el("div", "legend");
-  Object.entries(WORDS).filter(([kind]) => seen.has(kind)).forEach(([kind, word]) => {
-    const s = el("span"); s.append(mark(kind), kind === "open" ? "ждёт" : word); key.append(s);
-  });
-  if (seen.size) box.append(key);
   cards("Ждут вас", map.asks);
-  if (!chains.length) {
+  const otherCards = () => {
     cards("Встали", map.stuck);
-    if (!seen.size) box.append(el("p", "dim", "Никто никого не ждёт."));
+    cards("Без видимых связей", map.loose);
+  };
+  if (!chains.length) {
+    otherCards();
+    if (!map.asks.length && !map.stuck.length && !map.loose.length) box.append(el("p", "dim", "Никто никого не ждёт."));
     return () => {};
   }
 
   const list = el("div", "wait-chains"), outer = el("div", "map"), inner = el("div");
-  outer.setAttribute("role", "region"); outer.setAttribute("aria-label", "Выбранная цепочка"); outer.tabIndex = 0;
+  outer.setAttribute("role", "region"); outer.setAttribute("aria-label", "Выбранная цепочка"); outer.tabIndex = 0; outer.dataset.waitFocus = "map-region";
   list.setAttribute("role", "group"); list.setAttribute("aria-label", "Выбрать цепочку");
   outer.append(inner);
   box.append(el("h2", "", "Цепочки ожидания"), list,
@@ -235,7 +402,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     el("p", "wait-direction", "Нажмите на дело, чтобы подсветить, чего оно ждёт и кто ждёт его."));
   if (phone) box.append(el("p", "wait-direction", "Длинную цепочку можно прокрутить вправо."));
   box.append(outer);
-  cards("Встали", map.stuck);
+  otherCards();
   const saved = waitSelection.get(opened);
   let chain = chains.find(c => c.holder.id === saved?.chain) || chains[0];
   let focus = chain.boxes.some(b => b.id === saved?.focus) ? saved.focus : null;
@@ -269,6 +436,16 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     }
     inner.querySelector("svg")?.remove(); inner.prepend(svg);
   };
+  // Nested details change actual measured heights asynchronously. Recompute
+  // arrows and positions after native toggle, but do not retain detached maps.
+  let pendingLayout = 0;
+  relayout = () => {
+    if (pendingLayout) return;
+    pendingLayout = requestAnimationFrame(() => {
+      pendingLayout = 0;
+      if (inner.isConnected && views) layout();
+    });
+  };
   const showFocus = () => {
     waitSelection.set(opened, { chain: chain.holder.id, focus });
     for (const [b, { show }] of views) show(b.id === focus);
@@ -286,7 +463,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   };
   const buttons = chains.map(c => {
     const button = el("button"), title = c.holder.items[0].title;
-    button.type = "button"; button.title = title;
+    button.type = "button"; button.title = title; button.dataset.waitFocus = "chain/" + c.holder.id;
     button.append(el("span", "wait-chain-name", title),
       el("span", "wait-chain-count", plural(c.holds, "дело ждёт", "дела ждут", "дел ждут")));
     button.addEventListener("click", () => {

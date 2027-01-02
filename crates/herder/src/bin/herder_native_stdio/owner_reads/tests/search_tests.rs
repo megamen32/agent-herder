@@ -13,8 +13,8 @@ use super::*;
                 &search("NeedleTitle"),
                 &f.policy,
                 &f.root,
-                |_| Ok((b"unrelated".to_vec(), "text")),
-                |address| {
+                |_, _| Ok((b"unrelated".to_vec(), "text")),
+                |address, _| {
                     if address.native_session_id == "native-missing" {
                         return Err(ReadError("session unavailable".into()));
                     }
@@ -27,6 +27,61 @@ use super::*;
         assert_eq!(result["hits"][0]["session_ref"], "owned", "{result}");
         assert_eq!(result["complete"], false);
     }
+    #[test]
+    fn bulk_search_reports_only_registered_metadata_and_marks_missing_rows_partial() {
+        let f = Fixture::new();
+        f.own();
+        let cached = f.create("alice", "older", &f.policy.instance, "native-older");
+        f.create("bob", "foreign", &f.policy.instance, "native-foreign");
+        f.index(&[(cached, "NeedleTitle from indexed history")]);
+        let inventory_calls = std::cell::Cell::new(0);
+        let result = payload(
+            native_search_with_inventory(
+                &identity("alice"),
+                &search("NeedleTitle"),
+                &f.policy,
+                &f.root,
+                |_, _| Err(ReadError("transcript temporarily unavailable".into())),
+                |ids, _| {
+                    assert_eq!(ids.iter().map(String::as_str).collect::<Vec<_>>(), ["native-older", "native-owned"]);
+                    inventory_calls.set(inventory_calls.get() + 1);
+                    Ok((vec![
+                        json!({"id":"native-owned", "title":"NeedleTitle"}),
+                        json!({"id":"native-foreign", "title":"NeedleTitle"}),
+                    ], false))
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(inventory_calls.get(), 1);
+        assert_eq!(result["total_hits"], 2, "{result}");
+        assert_eq!(result["hits"][0]["session_ref"], "older", "{result}");
+        assert_eq!(result["hits"][1]["session_ref"], "owned", "{result}");
+        assert_eq!(result["complete"], false);
+        assert!(result["limitations"].to_string().contains("no metadata observation"));
+    }
+
+    #[test]
+    fn project_search_with_no_observed_matches_stays_partial_when_inventory_stops_early() {
+        let f = Fixture::new();
+        f.own();
+        f.index(&[]);
+        let request = catalog::Request::Search(catalog::Search::Search {
+            query: "needle".into(),
+            project_ref: Some("/path/known-only-to-native".into()),
+            cursor: None,
+        });
+        let result = payload(native_search_with_inventory(
+            &identity("alice"), &request, &f.policy, &f.root,
+            |_, _| panic!("no session can be matched to the project without metadata"),
+            |_, _| Ok((vec![], false)),
+        ).unwrap());
+        assert_eq!(result["hits"], json!([]), "{result}");
+        assert_eq!(result["authorized_sessions"], 0, "{result}");
+        assert_eq!(result["complete"], false, "{result}");
+        assert!(result["limitations"].to_string().contains("no metadata observation"), "{result}");
+    }
+
     #[test]
     fn search_cursor_rejects_changed_snapshot() {
         let f = Fixture::new();

@@ -4,7 +4,10 @@ import { SessionLink, type SessionLinkData } from "./session-link.js";
 import React from "react";
 import { createPortal } from "react-dom";
 import "./model-results.css";
+import { LimitBar, share, type LimitWindow } from "./quota-bar.js";
+import { QuotaTargetControls, type QuotaRequest } from "./quota-target.js";
 import { AccountOwner, accountMail, useAccountNames, type AccountName } from "./codex-quota-settings.js";
+export { LimitBar, resetText, type LimitMark, type LimitWindow } from "./quota-bar.js";
 export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string};
 export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
 
@@ -79,10 +82,7 @@ async function getJson<T>(path: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-/** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). `endAt`: the reset the mark counts to when a held free reset comes before the provider's one; `note`: why one is left to burn. */
-export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null; endAt?: number | null; note?: string | null };
-export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
-export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; left?: Array<{ model: string; tokens: number }> };
+export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; left?: Array<{ model: string; tokens: number; items?: number }> };
 type Band = { low: number; high: number };
 type ModelRate = {
   model: string; level: "good" | "rough" | "none"; estimated: boolean; accuracy: string; steps: number;
@@ -94,20 +94,7 @@ export type AccountRates = { account: string; accountId?: string; title: string;
 /** The answer of /api/settings/worker-models/subscriptions (application/coordination/limit_board.rs). */
 export type LimitBoard = { headline: string; subscriptions: Subscription[]; modelRates?: AccountRates[]; checkedAt?: string | null };
 
-const WEEKDAY_IN = ["в воскресенье", "в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу"];
-/** «Обновится в среду, 00:00»; today and tomorrow by name, farther by date. */
-export function resetText(resetAt: number, now: Date): string {
-  const at = new Date(resetAt * 1000);
-  const time = at.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-  const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const days = Math.round((day(at) - day(now)) / 86_400_000);
-  if (days <= 0) return `Обновится сегодня в ${time}`;
-  if (days === 1) return `Обновится завтра в ${time}`;
-  if (days < 7) return `Обновится ${WEEKDAY_IN[at.getDay()]}, ${time}`;
-  return `Обновится ${at.toLocaleDateString("ru-RU", { day: "numeric", month: "long" })}, ${time}`;
-}
 export const subscriptionName = (s: Pick<Subscription, "title" | "account">): string => s.account ? `${s.title} · ${s.account}` : s.title;
-const share = (value: number) => Math.min(100, Math.max(0, value));
 
 const numberRu = (value: number, digits = 1) => value.toLocaleString("ru-RU", { maximumFractionDigits: digits });
 const tokensShort = (value: number) => value >= 1e9 ? `${numberRu(value / 1e9)} млрд` : `${numberRu(value / 1e6, value < 1e7 ? 1 : 0)} млн`;
@@ -115,13 +102,16 @@ const leftRows = (s: Subscription) => s.known && Array.isArray(s.left) ? s.left.
 export const leftScale = (subs: readonly Subscription[]) => subs.flatMap(leftRows).reduce((max, row) => Math.max(max, row.tokens), 0) || 1;
 const leftCount = (tokens: number, compact = true) => tokens > 0 && tokens < 1 ? "< 1 токена" : `${compact && tokens >= 1e6 ? tokensShort(tokens) : numberRu(tokens, 0)} токенов`;
 const leftDetails = "Оценка по прошлому расходу недельного лимита; не учитывает окно 5 ч.";
+const itemsPlural = new Intl.PluralRules("ru-RU");
+const itemWords: Record<string, string> = { one: "дело", few: "дела" };
+const itemsCount = (items: number) => `≈ ${numberRu(items, 0)} ${itemWords[itemsPlural.select(items)] ?? "дел"}`;
 export function LimitTokensLeft({ sub, scale }: { sub: Subscription; scale: number }) {
   const rows = leftRows(sub);
   if (!rows.length) return sub.known ? <div className="limit-left-unknown" title={leftDetails}>Нет оценки остатка токенов</div> : null;
   return <div className="limit-left" title={leftDetails}>
     <small>Примерно осталось до сброса недели</small>
-    {rows.map(({ model, tokens }) => <div key={model} className="limit-left-row">
-      <div className="limit-left-label"><span>{humanModelName(model)}</span><b>{leftCount(tokens)}</b></div>
+    {rows.map(({ model, tokens, items }) => <div key={model} className="limit-left-row">
+      <div className="limit-left-label"><span>{humanModelName(model)}</span><b>≈ {leftCount(tokens)}{items != null && Number.isSafeInteger(items) && items >= 0 ? ` · ${itemsCount(items)}` : ""}</b></div>
       <div className="limit-left-track" role="img" aria-label={`${humanModelName(model)}: примерно ${leftCount(tokens, false)}; ${leftDetails}`}><div className="limit-left-fill" style={{ width: `${share(tokens / scale * 100)}%` }} /></div>
     </div>)}
   </div>;
@@ -179,22 +169,6 @@ export function ModelLimitSection({ accounts, subscriptions = [] }: { accounts?:
       return <div className="qp-model-limit-account" key={sub.id}><strong>{subscriptionName(sub)}</strong><LimitTokensLeft sub={sub} scale={scale} />{details && <RateDetails account={details} />}</div>;
     })}
     {shown.filter(a => !attached(a)).map(a => <div className="qp-model-limit-account" key={a.account}><strong>{a.title}</strong><RateDetails account={a} /></div>)}
-  </div>;
-}
-
-/** A limit bar: the filled part is what was used, the thin line is how much of the period has passed. */
-export function LimitBar({ window: w, now = new Date() }: { window: LimitWindow; now?: Date }) {
-  const used = Math.round(w.usedPercent);
-  const passed = w.passedPercent == null ? undefined : share(w.passedPercent);
-  return <div className={`limit-bar tone-${w.tone ?? "neutral"}`}>
-    <div className="limit-bar-head"><span>{w.name}</span><b>использовано {used} %</b></div>
-    <div className="limit-bar-track">
-      <div className="limit-bar-fill" style={{ width: `${share(w.usedPercent)}%` }} />
-      {passed != null && <span className="limit-bar-mark" role="img" aria-label={w.aria || w.caption || `Прошло ${Math.round(passed)} % периода`} style={{ left: `${passed}%` }} />}
-    </div>
-    {passed != null && w.caption && <small className="limit-bar-caption" aria-hidden="true" style={{ marginLeft: `${passed}%`, transform: `translateX(-${passed}%)` }}>{w.caption}</small>}
-    {w.note ? <small className="limit-bar-reset">{w.note}</small> : null}
-    {(w.endAt ?? w.resetAt) ? <small className="limit-bar-reset">{resetText(w.endAt ?? w.resetAt ?? 0, now)}</small> : null}
   </div>;
 }
 
@@ -309,7 +283,7 @@ export function LimitRing({ model }: { model?: string }) {
   </button></LimitPeek>;
 }
 
-export function SubscriptionLimits({ request }: { request: <T>(path: string) => Promise<T> }) {
+export function SubscriptionLimits({ request }: { request: QuotaRequest }) {
   const [board, setBoard] = React.useState<LimitBoard | null>();
   const [saved, setSaved] = React.useState(0);
   const accounts = useAccountNames();
@@ -332,7 +306,7 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
         {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
           <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
           <AccountOwner account={accounts.find(account => account.id === s.accountId)} onSaved={() => setSaved(count => count + 1)} />
-          {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
+          {s.known && s.windows.length ? s.windows.map(w => <React.Fragment key={w.name}><LimitBar window={w} />{w.targetControl && <QuotaTargetControls target={w.targetControl} request={request} onSaved={() => setSaved(count => count + 1)} />}</React.Fragment>) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
         </div>)}
         <ModelLimitSection accounts={board.modelRates} subscriptions={board.subscriptions} />
       </>}

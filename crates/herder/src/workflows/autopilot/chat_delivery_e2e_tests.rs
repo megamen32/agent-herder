@@ -453,7 +453,7 @@ fn a_correction_names_the_app_and_the_model_of_the_account_settings() {
                 .unwrap();
         }
         let sent: Vec<String> = owner.calls.lock().unwrap().iter().map(|(_, _, text)| text.clone()).collect();
-        let expected = format!("{start}{}", prompts::correction_text(true, "Выполни шаг 2"));
+        let expected = format!("{start}{}", prompts::correction_text_with_task(true, "Выполни шаг 2", start_of_run.task().as_deref()));
         assert_eq!(sent, vec![expected.clone(), expected], "{mention}");
         assert_eq!(*owner.models.lock().unwrap(), vec![Some(model.unwrap_or("6.2 Sol Instant").to_owned()); 2], "{mention}");
         // The leader's list of sent corrections keeps its own words.
@@ -570,7 +570,7 @@ async fn a_chat_goes_on_when_its_leader_is_silent() {
 
     assert_eq!(sent, [0, 0, 0, 1, 1], "the leader has four minutes, then the chat goes on once");
     let text = owner.calls.lock().unwrap().iter().find(|(session, ..)| session == SESSION).unwrap().2.clone();
-    assert_eq!(text, prompts::correction_text(true, super::leader_silent::GO_ON));
+    assert_eq!(text, prompts::correction_text_with_task(true, super::leader_silent::GO_ON, start.task().as_deref()));
     assert!(record(&app).active.is_some());
 }
 

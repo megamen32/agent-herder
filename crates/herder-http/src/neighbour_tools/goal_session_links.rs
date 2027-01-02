@@ -5,21 +5,18 @@ use herder::session_link::{context_link, opaque_reference, SessionLink, DEFAULT_
 use std::collections::{BTreeMap, BTreeSet};
 
 fn references(value: &Value) -> BTreeSet<String> {
-    value["tasks"]
-        .as_array()
+    ["tasks", "goals"]
         .into_iter()
-        .flatten()
+        .flat_map(|key| value[key].as_array().into_iter().flatten())
         .filter_map(|task| opaque_reference(task["assigneeSessionRef"].as_str()?))
         .collect()
 }
 
 fn apply(value: &mut Value, links: &BTreeMap<String, SessionLink>) {
-    for task in value["tasks"]
-        .as_array_mut()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object_mut)
-    {
+    for task in value.as_object_mut().into_iter().flat_map(|object| {
+        object.iter_mut().filter(|(key, _)| matches!(key.as_str(), "tasks" | "goals"))
+    }).flat_map(|(_, rows)| rows.as_array_mut().into_iter().flatten())
+      .filter_map(Value::as_object_mut) {
         let Some(reference) = task.remove("assigneeSessionRef") else {
             continue;
         };
@@ -97,7 +94,7 @@ mod tests {
             {"assignee":"worker", "assigneeSessionRef":"session:a"},
             {"assignee":"other", "assigneeSessionRef":"session:b"},
             {"assignee":"person"},
-        ]});
+        ],"goals":[{"assigneeSessionRef":"session:a"}]});
         assert_eq!(
             references(&list),
             BTreeSet::from(["session:a".into(), "session:b".into()])
@@ -115,6 +112,7 @@ mod tests {
         }
         assert_eq!(list["tasks"][2], json!({"assignee":"other"}));
         assert_eq!(list["tasks"][3], json!({"assignee":"person"}));
-        assert!(references(&list).is_empty());
+        assert_eq!(list["goals"][0], json!({"assigneeLink":link}));
+    assert!(references(&list).is_empty());
     }
 }
