@@ -367,3 +367,8 @@ test("question text accepts the server's 160 Unicode scalar limit", () => {
   assert.equal(rows.find(row=>row.id === "alice")?.questions[0], question);
   assert.ok(!rows.some(row=>row.id === "charlie"));
 });
+
+test("waiting on a standing branch of the plan is not a wait on a missing item", () => {
+  const seen = items([task("trunk", { standing: "branch" }), task("leaf", { standing: "after", after: ["trunk"] })]);
+  assert.deepEqual(seen.map(i => [i.id, i.kind, i.said]), [["leaf", "open", ""]]);
+});
