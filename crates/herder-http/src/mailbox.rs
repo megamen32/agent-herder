@@ -343,6 +343,9 @@ impl Waker {
             Step::Record(failed) => {
                 self.pending.remove(&id);
                 mailbox_wake::record(store, &due, &given, failed.as_deref(), now_ms)?;
+                if failed.is_none() {
+                    herder::qlog!("mailbox wake delivered topic={} member={} up_to={}", id.0, id.1, due.wake.up_to);
+                }
                 if let Some((read, log)) = self.observer.clone() {
                     let first = move |seen: Option<&Value>| {
                         let status = seen.cloned().unwrap_or_default();
