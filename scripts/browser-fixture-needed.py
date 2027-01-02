@@ -19,6 +19,7 @@ FORCE_LABEL = "full-ci"
 # This static UI fixture needs only Node and Chromium, not the native recovery
 # owner build. Keep the heavy predicate below unchanged.
 PERMISSION_FILES = (
+    "src/web-ui/design.css", "src/web-ui/tokens.css", "tests/native/web_ui_button_surfaces.mjs",
     "src/web-ui/native-permission.tsx", "src/web-ui/native-permission.css", "src/web-ui/main.tsx",
     "src/web-ui/session-metadata.tsx", "tests/native/web_ui_session_inspector.mjs",
     "tests/web-ui-progress.test.ts",

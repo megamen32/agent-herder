@@ -1,4 +1,5 @@
 <style>
+
 /* «Кто кого ждёт»: продолжение progress.html, цвета и значки оттуда же. */
 .modes{margin:0 0 16px}
 .asks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:10px}
@@ -23,6 +24,24 @@
 .map .off-way:not(:focus-within):not(:hover){opacity:.42}
 .wait details>summary{cursor:pointer;min-height:34px;padding:7px 0;color:var(--ink)}
 @media (max-width:759px){.wait>button,.wait details>summary{min-height:44px}}
+
+/* Button surface treatment from buttons-look-like-buttons. */
+
+/* «Кто кого ждёт»: продолжение progress.html, цвета и значки оттуда же. */
+.modes{margin:0 0 16px}.modes+#board .legend{margin:0}.legend .holds{width:24px;height:24px;font-size:13px}.asks{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.wait{position:relative;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--k,var(--limb));border-radius:8px;padding:7px 9px;font-size:14px;line-height:1.27;overflow-wrap:break-word}
+.wait>button{display:block;width:100%;min-height:0;padding:0;border:0;text-align:left;line-height:inherit;font-size:inherit}
+.wait.k-ask,.wait.k-stuck{border-color:var(--k)}.wait .line{display:flex;gap:7px}.wait .line+.line{margin-top:7px;padding-top:7px;border-top:1px solid var(--line)}.wait .mark{width:14px;height:14px;margin-top:2px;font-size:10px}
+.wait small{display:block;font-size:13px;font-weight:400;color:var(--dim)}.wait small.still{color:var(--wait);font-weight:600}
+.wait.many{box-shadow:3px 3px 0 0 var(--panel),4px 4px 0 0 var(--limb)}.wait.many b{font-size:19px;line-height:1}
+.wait .dots{margin-top:6px;gap:4px}.wait .told{display:block;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);font-size:14px;font-weight:400}.wait .told p{margin:0 0 6px}
+.wait.root{border-width:2px;border-left-width:6px;padding:11px 12px;font-size:16px;font-weight:700}.wait.root .line{align-items:center;gap:12px}
+.holds{flex:none;display:grid;place-items:center;border-radius:50%;background:var(--wait);color:var(--panel);font-weight:800;font-style:normal}
+.map{overflow-x:auto;margin:0 0 24px;padding:0 6px 6px 0}.map>div{position:relative}.map svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}.map path{fill:none;stroke:var(--limb);stroke-width:2}
+.map .wait{position:absolute}.map .wait.open{z-index:2;box-shadow:0 8px 28px rgb(0 0 0/.28)}
+.few{display:grid;grid-template-columns:repeat(auto-fit,minmax(396px,1fr));gap:0 32px}
+.hang .wait{margin:0 0 7px;font-size:15px}.hang .wait>button{min-height:30px}.hang .kids{margin-left:11px;border-left:2px solid var(--limb);padding-left:12px}.hang{margin-bottom:20px}
+
 </style>
 <script>
 /* pure:start — кто кого ждёт: открытые дела на входе, связки карты на выходе */

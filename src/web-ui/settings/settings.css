@@ -354,10 +354,11 @@
 .worker-models .worker-off { color: var(--muted); background: var(--surface-2); }
 .worker-models :is(input, select, button) {
   box-sizing: border-box; min-height: 36px; min-width: 36px; max-width: 100%; margin: 0;
-  color: inherit; background: transparent; border: 1px solid var(--border-2); border-radius: 8px; font: inherit;
+    border: 1px solid var(--border-2); border-radius: 8px; font: inherit;
 }
 .worker-models :is(button, select, summary, [role=switch]) { cursor: pointer; }
 .worker-models select { width: 100%; }
+.worker-models :is(input, select) { color: inherit; background: transparent; }
 .worker-models input[type=number] { width: min(12em, 100%); }
 .worker-models input:not([role=switch]) { padding: 6px; }
 .worker-models li button { border: 0; font-size: 20px; padding: 0; }
@@ -403,7 +404,7 @@
 .worker-options summary { list-style: none; text-align: center; width: 44px; font-size: 20px; }
 .worker-models li .worker-options[open] { grid-column: 1 / -1; }
 .worker-options[open] summary { float: right; }
-.worker-models li .worker-options button { font-size: var(--text-sm); color: var(--muted); background: none; }
+.worker-models li .worker-options button { font-size: var(--text-sm); }
 .worker-models li .worker-options label { white-space: normal; font-size: var(--text-md); }
 .worker-models li .worker-options input { min-width: 20px; }
 .worker-models .worker-grip { width: 36px; }

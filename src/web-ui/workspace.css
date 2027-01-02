@@ -58,9 +58,9 @@ body {
 .command-dialog::backdrop { background: rgb(0 0 0 / .55); }
 .command-search { display: flex; align-items: center; gap: 8px; padding: 12px; border-bottom: 1px solid var(--border); }
 .command-search input { flex: 1; min-width: 0; padding: 8px; color: var(--text); background: transparent; border: 0; font: inherit; }
-.command-search button { padding: 5px 8px; color: var(--muted); background: var(--surface-2); }
+.command-search button { padding: 5px 8px; }
 .command-results { display: grid; padding: 8px; }
-.command-results button { padding: 10px 12px; text-align: left; border-radius: 6px; color: var(--text); background: transparent; }
+.command-results button { padding: 10px 12px; text-align: left; border-radius: 6px; }
 .command-results button:is(:hover, :focus-visible) { background: var(--accent-soft); }
 .command-results p { margin: 12px; color: var(--muted); }
 

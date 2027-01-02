@@ -45,7 +45,7 @@ const origin = 'http://bezharness-fixture.test';
    const older=pagination.locator('.session-row').filter({hasText:rows[firstSize+4].title});
    const moves=[];
    for(const {harness,title} of rows.slice(0,2)){
-    const row=pagination.locator(`button.session-row[data-harness="${harness}"]`).filter({hasText:title});
+    const row=pagination.locator(`a.session-row[data-harness="${harness}"]`).filter({hasText:title});
     await row.waitFor();
     assert.ok(await row.isEnabled(),`${harness} row remains selectable`);
     const controls=row.locator('..');

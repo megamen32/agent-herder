@@ -2,7 +2,7 @@
 .statistics-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 40px; }
 .statistics-bar > .tabs { flex: none; max-width: 100%; }
 .oc-app .statistics-bar > .tabs > button { align-items: flex-end; padding: 0 0 8px; }
-.statistics-bar > .btn { margin-left: auto; border-color: transparent; background: none; color: var(--muted); }
+.statistics-bar > .btn { margin-left: auto; }
 .statistics-bar > .btn:hover { background: var(--surface-2); color: var(--text); }
 
 .statistics-tiles .tile { min-width: 0; }

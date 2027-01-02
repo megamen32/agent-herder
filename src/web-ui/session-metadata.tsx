@@ -1,4 +1,6 @@
 import React from "react";
+import sharedTokens from "./tokens.css?raw";
+import sharedDesign from "./design.css?raw";
 import page from "../../crates/herder/src/mcp/transport/progress.html?raw";
 import activityPart from "../../crates/herder/src/mcp/transport/progress-activity.html?raw";
 import waitsPart from "../../crates/herder/src/mcp/transport/waits.html?raw";
@@ -673,8 +675,8 @@ export function ProgressScreen({cache,scope}:{cache?:SessionViewCache;scope?:str
     repaint.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     window.addEventListener("message", hear);
     // Только теперь: доска здоровается сразу, и без слушателя её приветствие пропало бы.
-    if (frame.current) frame.current.srcdoc = cachedBoardPage + activityPart + waitsPart;
-    return () => { controller.abort();window.removeEventListener("message", hear); repaint.disconnect(); };
+    if (frame.current) frame.current.srcdoc = cachedBoardPage.replace("</head>", `<style>${sharedTokens}\n${sharedDesign}</style></head>`) + activityPart + waitsPart;
+    return () => { controller.abort(); window.removeEventListener("message", hear); repaint.disconnect(); };
   }, []);
   return <div className="progress-page">
     {copyTime!==undefined&&<p className="cached-view-notice" role="status">{storedCopyLabel(copyTime)}</p>}
