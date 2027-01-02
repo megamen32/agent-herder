@@ -54,10 +54,16 @@ with no further turn, no open question, no unfinished children or waits.
 - Optional extra `{summary, options:[{label, text}]}` from the thread
   «Подсказывать, как продолжить сессию»: the summary replaces the line, the
   options stand on the page. Without it the notice goes out plain; it never
-  waits longer than `extra_wait_seconds` (default 0). A chosen option comes
-  out of `Store::choose` once, to be delivered with `deliver_message` into the
-  session as the owner's message. A repeat reads `deliver_receipt` first and
-  only sends again when the authority proves that no delivery was admitted.
+  waits longer than `extra_wait_seconds` (default 0). The first tap reserves
+  the option on disk. A successful send response can mean only admission.
+  The notice closes only when the durable receipt for that session and
+  request key confirms delivery. «Проверить доставку» checks the receipt
+  before resubmitting and sends the same option only if the key is still unused.
+  A terminal failure shows its reason. A rejection with durable proof that
+  nothing was sent releases the reservation so the owner can select another
+  option; the rejected key is never submitted again. If a turn already took
+  the input and then failed, the reservation is kept: open the session to
+  inspect the result rather than resending from the notice.
 
 ## Channels (`fanout.rs`)
 
@@ -99,10 +105,12 @@ It only reads further pages to place unknown active IDs or on the five-minute
 full look. `look::plan` rereads form lists only for new or changed directories
 (the fingerprint contains every active session ID and revision). Failures
 are reported as partial and attempted again; an inactive session drops out
-without a form request. The idle-minute binary test replays seven independent
-looks for the baseline (14 session pages + 14 form reads), then runs the real
-loop plus page refreshes for a minute (2–4 session pages, no form reads after
-warm-up). It counts requests on the isolated fake, not on production.
+without a form request. A form created without a revision change appears on
+the next full look. The idle-minute binary test replays seven independent
+looks for the baseline (7 activity reads + 14 session pages + 14 form reads),
+then runs the real loop plus page refreshes for a minute. It asserts 2–4
+activity reads, the same number of session pages and zero form reads after
+warm-up. It counts requests on the isolated fake, not on production.
 
 For shared items `goal_list {itemQuestions:true}` lists just questions, not
 the goal board or hand-out model state. Topics are folded again only after

@@ -23,6 +23,7 @@ use std::{
     sync::Mutex,
 };
 
+mod continuation;
 mod guard;
 pub(crate) mod routes;
 pub(crate) mod views;
@@ -143,8 +144,19 @@ impl Notices {
 
     pub async fn look_live(&self, panel: &Panel, inbox: &Value, now: i64) {
         let rows = self.rows(panel, inbox, now).await;
-        self.look_questions(inbox, &rows, &|_| Some(now), now);
-        let candidates = self.finish_candidates(inbox, &rows, now);
+        self.look_observed(panel, inbox, &rows, &|_| Some(now), now).await;
+    }
+
+    pub(super) async fn look_observed(
+        &self,
+        panel: &Panel,
+        inbox: &Value,
+        rows: &[Value],
+        first_seen: &(dyn Fn(&str) -> Option<i64> + Sync),
+        now: i64,
+    ) {
+        self.look_questions(inbox, rows, first_seen, now);
+        let candidates = self.finish_candidates(inbox, rows, now);
         if candidates.is_empty() {
             let _ = lock(&self.store).prune(now);
             return;

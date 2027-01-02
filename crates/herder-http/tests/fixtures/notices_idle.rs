@@ -163,6 +163,7 @@ async fn owner_notices_idle_minute_does_not_reread_native_folders() {
     let baseline_home = home();
     let (baseline, url) = start(baseline_home.path(), &endpoint, false);
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
@@ -173,7 +174,7 @@ async fn owner_notices_idle_minute_does_not_reread_native_folders() {
     }
     drop(baseline);
     let before = std::mem::take(&mut *reads.lock().unwrap());
-    assert_eq!((before.pages, before.forms), (14, 14), "{before:?}");
+    assert_eq!((before.activity, before.pages, before.forms), (7, 14, 14), "{before:?}");
 
     let cached_home = home();
     let (_cached, url) = start(cached_home.path(), &endpoint, true);
@@ -188,6 +189,7 @@ async fn owner_notices_idle_minute_does_not_reread_native_folders() {
     let after = *reads.lock().unwrap();
     eprintln!("OpenCode requests in an idle minute: before {before:?}, after {after:?}");
     assert!((2..=4).contains(&after.pages), "{after:?}");
+    assert_eq!(after.activity, after.pages, "{after:?}");
     assert_eq!(after.forms, 0, "{after:?}");
     fake.abort();
 }
