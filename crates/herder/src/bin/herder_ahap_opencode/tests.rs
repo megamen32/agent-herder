@@ -130,3 +130,69 @@ fn identity_is_native_only() {
     assert_eq!(project("getSessionMessages", &[], 3).unwrap(), json!([]));
     assert_eq!(project("getSessionMessages", &[json!({"type":"step-start"})], 3).unwrap(), Value::Null);
 }
+
+#[test]
+fn message_history_does_not_infer_completeness_from_projected_row_count() {
+    let rows = json!([
+        {"type":"user","id":"msg_a","text":"prompt"},
+        {"type":"step-start","id":"filtered-out"}
+    ]);
+    for (cursor, limit, complete) in [
+        (json!({"next":"older"}), 200, false),
+        (json!({"next":null}), 1, false),
+        (json!({"next":null}), 200, true),
+    ] {
+        let page = message_history(&json!({"data":rows,"cursor":cursor}), "ses_test", limit).unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(page["complete"], complete, "{cursor}");
+    }
+    assert!(message_history(
+        &json!({"data":[{"type":"user","id":"msg_a","sessionID":"other"}],"cursor":{"next":null}}),
+        "ses_test", 200,
+    ).is_err());
+}
+
+#[test]
+fn stopped_opencode_tool_step_is_not_a_completed_reply() {
+    for (marker, expected) in [(Value::Null, false), (json!(false), false), (json!(true), true)] {
+        let tool = json!({"type":"tool","tool":"read","state":{"status":"completed","input":{}},
+            "metadata":{"providerExecuted":marker}});
+        for nested in [false, true] {
+            let native = json!({"id":"msg_tool","type":"assistant","finish":"stop",
+                "time":{"created":100,"completed":110}});
+            let parts = json!([{"type":"text","text":"I checked the file."},tool]);
+            let input = if nested {
+                json!({"info":native,"parts":parts})
+            } else {
+                let mut row = native;
+                row["content"] = parts;
+                row
+            };
+            let reply = message(&input).unwrap();
+            assert_eq!(reply["phase"], "stop");
+            assert_eq!(reply["endTurn"] == true, expected, "{input}");
+            assert_eq!(reply["completionStatus"] == "finished_successfully", expected, "{input}");
+        }
+    }
+}
+
+#[test]
+fn stopped_opencode_reply_exports_only_error_free_completed_evidence() {
+    for (time, error, expected) in [
+        (json!({"created":100,"completed":110}), Value::Null, json!(true)),
+        (json!({"created":100}), Value::Null, Value::Null),
+        (json!({"created":100,"completed":90}), Value::Null, Value::Null),
+        (json!({"created":100,"completed":110}), json!({"type":"aborted"}), Value::Null),
+    ] {
+        for nested in [false, true] {
+            let native = json!({"id":"msg_a","type":"assistant","finish":"stop",
+                "text":"answer","time":time,"error":error});
+            let input = if nested { json!({"info":native}) } else { native };
+            let reply = message(&input).unwrap();
+            assert_eq!(reply["endTurn"], expected);
+            assert_eq!(reply["completionStatus"], if expected == true {
+                json!("finished_successfully")
+            } else { Value::Null });
+        }
+    }
+}

@@ -123,6 +123,10 @@ fn serve(mut stream: TcpStream, paths: &Arc<Mutex<Vec<String>>>) {
             json!({"data":[{"id":"msg_first","type":"user","text":"initial"}]}).to_string(),
         "/api/session/ses_fixture_001/message?limit=20&order=desc" =>
             json!({"data":[{"id":"msg_final","type":"assistant"},{"id":"msg_last","type":"user"}]}).to_string(),
+        "/api/session/ses_fixture_001/message?limit=200&order=desc" =>
+            json!({"data":[{"id":"msg_done","type":"assistant","text":"answer"},
+                           {"id":"msg_prompt","type":"user","text":"prompt"}],
+                   "cursor":{"previous":null,"next":null}}).to_string(),
         "/api/session/ses_fixture_001/message/msg_final" =>
             json!({"id":"msg_final","parentID":"msg_last"}).to_string(),
         "/api/session/ses_fixture_001/message" => json!({"data":[
@@ -170,6 +174,7 @@ fn ahap_rejects_changed_second_export() {
         ("sendMessage", json!({})),
         ("getFirstUserMessage", json!({"id":SESSION_ID})),
         ("getNativeMessageLinkage", json!({"id":SESSION_ID})),
+        ("getSessionMessagesPage", json!({"id":SESSION_ID})),
     ]
     .into_iter()
     .enumerate()
@@ -207,6 +212,11 @@ fn ahap_rejects_changed_second_export() {
         replies[8]["result"]["finalAssistantNativeParentMessageId"],
         "msg_last"
     );
+    let history = &replies[9]["result"];
+    assert_eq!(history["sessionId"], SESSION_ID);
+    assert_eq!(history["complete"], true);
+    assert_eq!(history["messages"][0]["id"], "msg_prompt");
+    assert_eq!(history["messages"][1]["id"], "msg_done");
     assert_eq!(
         fixture
             .finish()

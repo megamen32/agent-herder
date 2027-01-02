@@ -123,6 +123,24 @@ use super::*;
     }
 
     #[test]
+    fn owner_messages_preserve_opencode_history_completeness() {
+        let (f, session, _) = registered_fixture("opencode", "opencode-complete-readback");
+        for complete in [true, false] {
+            let result = payload(f.invoke(catalog::Request::Session(catalog::Session::Messages {
+                session_ref: session.0.clone(), cursor: None, last: None,
+            }), |method, params| {
+                assert_eq!(method, "getSessionMessagesPage");
+                assert_eq!(params, json!({"id":"native-owned","limit":200}));
+                Ok(json!({"sessionId":"native-owned","source":"native-db","complete":complete,
+                    "messages":[{"id":"prompt","role":"user","text":"recover me"}]}))
+            }));
+            assert_eq!(result["page"]["complete"], complete, "{result}");
+            assert_eq!(result["page"]["next_cursor"], Value::Null);
+            assert_eq!(result["page"]["messages"][0]["id"], "prompt");
+        }
+    }
+
+    #[test]
     fn complete_observation_removes_rows_missing_from_the_new_page() {
         let (f, session, address) = registered_fixture("qoder", "qoder-complete-observation");
         let who = identity("alice");

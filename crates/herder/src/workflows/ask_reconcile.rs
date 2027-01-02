@@ -22,8 +22,12 @@ fn message_id(row: &Value) -> Option<&str> {
 }
 
 fn timestamp(row: &Value) -> Option<u64> {
-    let at = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok()?;
-    u64::try_from(at.timestamp_millis()).ok()
+    if let Some(at) = row["timestamp"].as_str() {
+        let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+        return u64::try_from(at.timestamp_millis()).ok();
+    }
+    // Older OpenCode transcript rows expose creation time in epoch milliseconds.
+    row["timestamp"].is_null().then(|| row["created"].as_u64()).flatten()
 }
 
 fn row_digest(row: &Value) -> String {
@@ -41,7 +45,9 @@ struct Page<'a> {
 // An explicit complete page is also accepted. Never treat an arbitrary partial page,
 // an error, or a cursor/gap as the latest-window contract.
 fn page<'a>(value: &'a Value, requested: &str) -> Option<Page<'a>> {
-    if value.get("code").is_some() || value.get("observation").is_some() || value["isError"] == true {
+    if value.get("code").is_some() || value.get("observation").is_some()
+        || value["isError"] == true || value["wait"]["readsPaused"] == true
+        || value["page"]["draft_history_unknown"] == true {
         return None;
     }
     let scope = short_id(&value["session_ref"])?;
@@ -84,7 +90,9 @@ fn capture_anchor(value: &Value, requested: &str, before_send_ms: u64) -> Option
         return Some(json!({"scope":page.scope,"kind":"message","id":message_id(row)?,
             "digest":row_digest(row),"at_ms":at}));
     }
-    page.complete.then(|| json!({"scope":page.scope,"kind":"empty"}))
+    // A successful empty window leaves no ID anchor. Only a later complete
+    // history can identify the prompt; this does not authorize a resend.
+    Some(json!({"scope":page.scope,"kind":"empty"}))
 }
 
 /// Pure: one baseline, including an unavailable marker. It is bound to the actual transformed
@@ -125,14 +133,17 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
             }
             (&page.rows[index + 1..], at)
         }
-        "empty" if page.complete && page.tail_start.is_none() => (page.rows, 0),
+        "empty" if page.tail_start.is_none() && page.complete => (page.rows, 0),
         _ => return None,
     };
+    // An empty window has no retained anchor ID: any older row makes
+    // this look ambiguous, even if an equal prompt appears later.
+    let was_empty = anchor["kind"] == "empty";
     let expected = baseline["prompt_digest"].as_str()?;
     let mut matching = None;
     for row in suffix {
         let at = timestamp(row)?;
-        if at < previous_at || at > read_at_ms { return None; }
+        if at < previous_at || at > read_at_ms || was_empty && at <= before_send { return None; }
         previous_at = at;
         let role = row["role"].as_str()?;
         if role != "user" { continue; }
@@ -299,6 +310,7 @@ impl WorkflowApplication {
             }
             dispatch["ask_delivery_baseline"] = evidence.clone();
             dispatch["ask_observation_retry_at"] = Value::Null;
+            dispatch["ask_observation_pause_ms"] = Value::Null;
             admitted = true;
         });
         saved.is_ok() && admitted
@@ -342,6 +354,7 @@ impl WorkflowApplication {
             dispatch["awaiting_receipt"] = json!(false);
             dispatch["ask_delivery_baseline"] = Value::Null;
             dispatch["ask_observation_retry_at"] = Value::Null;
+            dispatch["ask_observation_pause_ms"] = Value::Null;
             dispatch["refusal"] = json!({"effect":"none"});
             released = true;
         });
@@ -353,11 +366,12 @@ impl WorkflowApplication {
     /// is committed; late reads cannot replace a newer delivery.
     pub(in crate::workflows) async fn observe_uncertain_ask(
         &self, id: &str, call: &PendingCall, expected: &Value, generation: u64, key: &str,
-        port: &Arc<dyn ApplicationPort>, identity: &ConnectionIdentity,
+        port: Option<&Arc<dyn ApplicationPort>>, identity: &ConnectionIdentity,
+        readback_deadline: Option<u64>,
     ) {
         let Some(session) = expected["session_ref"].as_str() else { return; };
         let evidence = &expected["ask_delivery_baseline"];
-        if evidence["anchor"].is_null() || evidence["delivery_key"] != key
+        if evidence["delivery_key"] != key
             || evidence["session_ref"] != session || evidence["generation"].as_u64() != Some(generation) {
             return;
         }
@@ -373,16 +387,35 @@ impl WorkflowApplication {
         let saved = self.jobs.update(id, |job| {
             if !current(job) { return; }
             let dispatch = &mut job.result.as_mut().expect("active ask has result")["dispatch"][&call.key];
-            if dispatch["ask_observation_retry_at"].as_u64().is_some_and(|at| at > now) { return; }
-            dispatch["ask_observation_retry_at"] = json!(now.saturating_add(REMOTE_POLL_MS));
+            let Some(backoff) = claim_observation_read(
+                now,
+                dispatch["ask_observation_retry_at"].as_u64(),
+                dispatch["ask_observation_pause_ms"].as_u64(),
+                readback_deadline,
+            ) else {
+                return;
+            };
+            dispatch["ask_observation_pause_ms"] = json!(backoff.pause_ms);
+            dispatch["ask_observation_retry_at"] = json!(backoff.retry_at);
             claimed = true;
         });
         if saved.is_err() || !claimed { return; }
-        let value = read_page(port, identity, session, wall_deadline(call, expected["started_at"].as_u64().unwrap_or(now))).await;
-        let Some(observation) = reconcile(evidence, &value, unix_ms()) else { return; };
+        let Some(port) = port.filter(|_| !evidence["anchor"].is_null()) else { return; };
+        let value = read_page(port, identity, session, readback_deadline.or_else(||
+            wall_deadline(call, expected["started_at"].as_u64().unwrap_or(now)))).await;
+        let read_at = unix_ms();
+        let observation = reconcile(evidence, &value, read_at);
         let _ = self.jobs.update(id, |job| {
             if !current(job) { return; }
             let dispatch = &mut job.result.as_mut().expect("active ask has result")["dispatch"][&call.key];
+            let Some(observation) = &observation else {
+                dispatch["ask_observation_retry_at"] = json!(observation_retry_at(
+                    read_at,
+                    dispatch["ask_observation_pause_ms"].as_u64(),
+                    readback_deadline,
+                ));
+                return;
+            };
             dispatch["observed_delivery"] = observation.clone();
             // Open only the read path. The native receipt remains null.
             dispatch["awaiting_receipt"] = json!(false);
@@ -476,22 +509,36 @@ mod tests {
     }
 
     #[test]
-    fn empty_baseline_requires_complete_page_and_unavailable_marker_is_bound_to_key() {
-        let mut empty = latest(vec![]);
-        let unknown = baseline(&empty, SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000);
+    fn empty_latest_window_only_proves_positive_readback() {
+        let empty = latest(vec![]);
+        let known = baseline(&empty, SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000);
+        assert!(reconcile(&known, &empty, 1300).is_none());
+        let mut page = latest(vec![row("prompt", "user", PROMPT, 1100)]);
+        // The serialized OpenCode reader also has a numeric creation time.
+        page["page"]["messages"][0]["timestamp"] = Value::Null;
+        page["page"]["messages"][0]["created"] = json!(1100);
+        // The original prompt might have fallen outside a latest-only window
+        // while a later identical user message remained in it.
+        assert!(reconcile(&known, &page, 1300).is_none());
+        page["page"]["complete"] = json!(true);
+        page["page"]["limitations"] = json!([]);
+        assert_eq!(reconcile(&known, &page, 1300).unwrap()["prompt_id"], "prompt");
+        let mut duplicate = page.clone();
+        duplicate["page"]["messages"].as_array_mut().unwrap().push(row("duplicate", "user", PROMPT, 1200));
+        assert!(reconcile(&known, &duplicate, 1300).is_none());
+        page["page"]["messages"].as_array_mut().unwrap().insert(0, row("old", "user", "old", 900));
+        assert!(reconcile(&known, &page, 1300).is_none());
+
+        let mut paused = empty;
+        paused["wait"]["readsPaused"] = json!(true);
+        let unknown = baseline(&paused, SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000);
         assert!(unknown["anchor"].is_null());
         let bad = latest(vec![row("later","user","old",200),row("earlier","assistant","old",100)]);
         assert!(baseline(&bad,SESSION,KEY,3,&digest(PROMPT.as_bytes()),1000)["anchor"].is_null());
-        assert!(baseline_matches(&unknown,SESSION,KEY,3,&digest(PROMPT.as_bytes())));
-        assert!(!baseline_matches(&unknown,SESSION,"new-key",3,&digest(PROMPT.as_bytes())));
-        assert!(!baseline_matches(&unknown,SESSION,KEY,4,&digest(PROMPT.as_bytes())));
-        assert!(!baseline_matches(&unknown,SESSION,KEY,3,"different-prompt"));
-        empty["page"]["complete"]=json!(true);
-        let known = baseline(&empty,SESSION,KEY,3,&digest(PROMPT.as_bytes()),1000);
-        let mut page = latest(vec![row("prompt","user",PROMPT,1100)]);
-        assert!(reconcile(&known,&page,1300).is_none());
-        page["page"]["complete"]=json!(true);
-        assert_eq!(reconcile(&known,&page,1300).unwrap()["prompt_id"], "prompt");
+        assert!(baseline_matches(&unknown, SESSION, KEY, 3, &digest(PROMPT.as_bytes())));
+        assert!(!baseline_matches(&unknown, SESSION, "new-key", 3, &digest(PROMPT.as_bytes())));
+        assert!(!baseline_matches(&unknown, SESSION, KEY, 4, &digest(PROMPT.as_bytes())));
+        assert!(!baseline_matches(&unknown, SESSION, KEY, 3, "different-prompt"));
     }
 
     #[test]

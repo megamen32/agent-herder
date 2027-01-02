@@ -161,6 +161,14 @@ fn remote_answer_bound(
     {
         return Ok(None);
     }
+    // An observed admission is not a successful completion. The adapter
+    // supplies explicit completion evidence; a raw phase/parent is not enough.
+    if observed_prompt.is_some_and(|prompt| {
+        message["completionStatus"] == "failed"
+            || message["nativeParentMessageId"].as_str().is_some_and(|parent| parent != prompt)
+    }) {
+        return Ok(None);
+    }
     let reply_ended = message["endTurn"] == true && message["completionStatus"] == "finished_successfully"
         || message["id"].as_str().is_some_and(|id| {
             messages["page"]["ended_message_ids"].as_array().is_some_and(|ids| ids.iter().any(|ended| ended == id))
@@ -575,6 +583,24 @@ mod observed_prompt_tests {
         let mut partial = page.clone();
         partial["page"]["messages"][3]["endTurn"]=json!(false);
         assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None));
+        partial["page"]["messages"][3]["phase"] = json!("stop");
+        partial["page"]["messages"][3]["nativeParentMessageId"] = json!("other");
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None));
+        partial["page"]["messages"][3]["nativeParentMessageId"] = json!("observed");
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None),
+            "raw stop plus parent does not establish a completed answer");
+        partial["page"]["messages"][3]["endTurn"] = json!(true);
+        partial["page"]["messages"][3]["completionStatus"] = json!("failed");
+        partial["page"]["ended_message_ids"] = json!(["right"]);
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None),
+            "an explicit failed reply does not become a successful answer");
+        partial["page"]["messages"][3]["completionStatus"] = json!("finished_successfully");
+        partial["page"]["ended_message_ids"] = json!([]);
+        partial["page"]["messages"][3]["nativeParentMessageId"] = json!("other");
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed"),Ok(None),
+            "native parent contradicts the observed prompt");
+        partial["page"]["messages"][3]["nativeParentMessageId"] = json!("observed");
+        assert_eq!(remote_observed_answer(&status,&partial,None,"observed").unwrap().unwrap().message_id, "right");
         let mut duplicate = page.clone();
         duplicate["page"]["messages"][4]["id"]=json!("observed");
         assert_eq!(remote_observed_answer(&status,&duplicate,None,"observed"),Ok(None));

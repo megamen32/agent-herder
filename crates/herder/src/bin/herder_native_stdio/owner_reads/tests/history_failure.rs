@@ -60,8 +60,9 @@ fn history_failure_keeps_authorized_owner_and_native_delay() {
         &f.policy,
         &f.policy.instance,
         &f.root,
-        &|method, _| {
-            assert_eq!(method, "getSessionMessages");
+        &|method, params| {
+            assert_eq!(method, "getSessionMessagesPage");
+            assert_eq!(params, json!({"id":"native-owned","limit":200}));
             Err(ReadFailure::RateLimited(Some(4200)))
         },
     )

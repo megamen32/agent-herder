@@ -308,6 +308,21 @@ impl WorkflowApplication {
         ) else {
             return;
         };
+        let deadline = idle_key
+            .is_none()
+            .then(|| delivery_receipt_deadline(call, dispatch))
+            .flatten();
+        let original_readback_deadline = deadline
+            .filter(|_| dispatch["ask_delivery_baseline"].is_object())
+            .map(|deadline| original_receipt_readback_deadline(call, dispatch, deadline));
+        let ReceiptReadback::Poll { cutoff: readback_cutoff } = receipt_readback(
+            original_readback_deadline,
+            original_receipt_hard_deadline(call, dispatch),
+            dispatch["ask_observation_retry_at"].as_u64(),
+            unix_ms(),
+        ) else {
+            return;
+        };
         let inflight_key = format!("receipt:{id}:{}", call.key);
         {
             let mut inflight = self
@@ -335,10 +350,6 @@ impl WorkflowApplication {
             request_key: request_key.to_owned(),
             reconcile: true,
         });
-        let deadline = idle_key
-            .is_none()
-            .then(|| delivery_receipt_deadline(&call, dispatch))
-            .flatten();
         let receipt_key = request_key.to_owned();
         let receipt_session = session_ref.to_owned();
         let expected_dispatch = dispatch.clone();
@@ -348,16 +359,20 @@ impl WorkflowApplication {
             None
         };
         tokio::spawn(async move {
-            let read = port.call(&identity, request);
-            let response = match deadline {
-                Some(deadline) => tokio::time::timeout(
-                    Duration::from_millis(receipt_look_ms(deadline, unix_ms())),
-                    read,
-                )
-                .await
-                .ok()
-                .flatten(),
-                None => read.await,
+            let now = unix_ms();
+            let response = if readback_cutoff.is_some_and(|end| now >= end) {
+                None
+            } else {
+                let read = port.call(&identity, request);
+                match deadline {
+                    Some(deadline) => {
+                        let budget = receipt_look_ms(deadline, now);
+                        let budget = readback_cutoff.map_or(budget, |end| budget.min(end - now));
+                        tokio::time::timeout(Duration::from_millis(budget), read)
+                            .await.ok().flatten()
+                    }
+                    None => read.await,
+                }
             };
             let answered = response.is_some();
             let mut rejected_original = false;
@@ -446,12 +461,16 @@ impl WorkflowApplication {
                     }
                 }
             }
-            if !rejected_original && let Some(read_port) = observation_port {
-                application.observe_uncertain_ask(&id, &call, &expected_dispatch, generation,
-                    &receipt_key, &read_port, &identity).await;
+            if !rejected_original && original_baseline
+                && (original_readback_deadline.is_some() || observation_port.is_some())
+            {
+                application.observe_uncertain_ask(
+                    &id, &call, &expected_dispatch, generation, &receipt_key,
+                    observation_port.as_ref(), &identity, readback_cutoff,
+                ).await;
             }
             if !rejected_original
-                && deadline.is_some_and(|deadline| receipt_given_up(deadline, answered, unix_ms()))
+                && deadline.is_some_and(|deadline| unresolved_receipt_given_up(deadline, answered, original_readback_deadline, unix_ms()))
                 && application.ask_pending(&id, &call.key)
                 && application
                     .jobs

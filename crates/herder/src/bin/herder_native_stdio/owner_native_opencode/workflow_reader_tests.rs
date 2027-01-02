@@ -174,6 +174,7 @@ fn mail_during_ask_keeps_the_json_answer() {
         "../../../../tests/fixtures/opencode-runner/mail_during_ask.json"
     )).unwrap();
     let page = OpenCodeSessionMessages {
+        complete: true,
         session_id: "ses_fixture".into(), previous: None, next: None,
         messages: rows.iter().rev().map(|row| {
             let mut item = message(row["id"].as_str().unwrap(), row["role"].as_str().unwrap(),
@@ -193,6 +194,7 @@ fn mail_during_ask_keeps_the_json_answer() {
 #[test]
 fn observes_only_the_finished_assistant_message_of_the_requested_turn() {
     let mut page = OpenCodeSessionMessages {
+        complete: true,
         session_id: "ses_fixture".into(),
         previous: None,
         next: None,
@@ -241,6 +243,7 @@ fn an_errored_row_ends_the_ask_before_the_later_good_answer() {
     errored.completed = Some(3.0);
     errored.error = Some(json!({"status":503,"message":"provider unavailable"}));
     let page = OpenCodeSessionMessages {
+        complete: true,
         session_id: "ses_fixture".into(), previous: None, next: None,
         messages: vec![
             message("prompt", "user", "Work", 1.0, None),
@@ -308,6 +311,7 @@ fn workflow_error_keeps_http_status_for_retry_classification() {
     failed.error = Some(json!({"type":"provider.internal","status":503}));
     let observation = opencode_observation(
         Ok(OpenCodeSessionMessages {
+            complete: true,
             session_id: "ses_fixture".into(),
             previous: None,
             next: None,

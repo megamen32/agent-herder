@@ -8,7 +8,7 @@ use herder::{
             create::OpenCodeCreateControl,
             extension_set,
             extensions::{self, ExtensionReadError},
-            read::{OpenCodeSession, OpenCodeSessionPage, OpenCodeSessionReader},
+            read::{OpenCodeSession, OpenCodeSessionPage, OpenCodeSessionReader, message_cursor_exhausted},
         },
     },
     application::{
@@ -37,6 +37,7 @@ const METHODS: &[&str] = &[
     "respondPermission",
     "setPermissions",
     "getSessionMessages",
+    "getSessionMessagesPage",
     "observeTurn",
     "getFirstUserMessage",
     "getNativeMessageLinkage",
@@ -82,6 +83,7 @@ fn message(row: &Value) -> Reply {
     let mut parts = vec![];
     let mut text = vec![];
     let mut tools = vec![];
+    let mut has_client_tool_call = false;
     for p in row["content"].as_array().or_else(|| row["parts"].as_array()).into_iter().flatten() {
         match p["type"].as_str() {
             Some("text" | "reasoning") => {
@@ -95,6 +97,7 @@ fn message(row: &Value) -> Reply {
                 parts.push(json!({"type":kind,"text":t}));
             }
             Some("tool" | "tool_call") => {
+                has_client_tool_call |= p["metadata"]["providerExecuted"] != true;
                 let name = p["tool"].as_str().or_else(|| p["name"].as_str()).ok_or(FAILED)?;
                 if !tools.contains(&name) {
                     tools.push(name)
@@ -143,8 +146,18 @@ fn message(row: &Value) -> Reply {
     if let (Some(p), Some(m)) = (row["model"]["providerID"].as_str(), row["model"]["id"].as_str()) {
         out["model"] = json!(format!("{p}/{m}"))
     }
-    if let Some(t) = row["time"]["created"].as_i64().and_then(chrono::DateTime::from_timestamp_millis) {
+    let time = if source["time"].is_object() { &source["time"] } else { &row["time"] };
+    if let Some(t) = time["created"].as_i64().and_then(chrono::DateTime::from_timestamp_millis) {
         out["timestamp"] = json!(t.to_rfc3339())
+    }
+    // OpenCode loops after client tool calls even when the provider says "stop".
+    if role == "assistant" && out["phase"] == "stop" && !has_client_tool_call && source["error"].is_null()
+        && row["error"].is_null()
+        && time["created"].as_i64().zip(time["completed"].as_i64())
+            .is_some_and(|(created, completed)| created >= 0 && completed >= created && completed > 0)
+    {
+        out["endTurn"] = json!(true);
+        out["completionStatus"] = json!("finished_successfully");
     }
     serde_json::from_value::<wire::SessionMessageView>(out.clone()).map_err(|_| FAILED)?;
     Ok(out)
@@ -188,6 +201,20 @@ fn project(method: &str, rows: &[Value], limit: usize) -> Reply {
         return Ok(json!((!lines.is_empty()).then(|| lines.join("\n\n"))));
     }
     Ok(Value::Array(views))
+}
+
+fn message_history(raw: &Value, id: &str, limit: usize) -> Reply {
+    let rows = raw["data"].as_array().ok_or(FAILED)?;
+    if rows.iter().any(|row| !scoped(row, id)) {
+        return Err(FAILED);
+    }
+    let messages = project("getSessionMessages", rows, limit)?;
+    if messages.is_null() {
+        return Ok(Value::Null);
+    }
+    // Check the native cursor before using the projected (filtered, capped) rows.
+    let complete = message_cursor_exhausted(raw) && rows.len() <= limit;
+    Ok(json!({"sessionId":id,"source":"native-db","messages":messages,"complete":complete}))
 }
 
 fn session(s: OpenCodeSession, has_job: bool) -> Reply {
@@ -441,6 +468,11 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
         "getRawTranscript" => match reader.raw_transcript(&addr).await {
             Ok((bytes, _)) => archive(&bytes, format!("{}{path}", peer.endpoint().as_str().trim_end_matches('/'))),
             Err(_) => Ok(Value::Null),
+        },
+        "getSessionMessagesPage" => {
+            let n = c.params.limit.unwrap_or(200).min(200);
+            let raw = get(peer, &format!("{path}?{}", query(method, n))).await?;
+            message_history(&raw, id, n as usize)
         },
         _ => {
             let n = c.params.limit.unwrap_or(if method == "getTranscript" { 50 } else { 3 }).min(200);

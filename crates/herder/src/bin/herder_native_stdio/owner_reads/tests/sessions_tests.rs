@@ -435,11 +435,18 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
             last: None,
         });
         let result = payload(f.invoke(request, |method, params| {
-            assert_eq!(method, "getSessionMessages");
-            assert_eq!(params["id"], "native-owned");
-            Ok(json!([]))
+            assert_eq!(method, "getSessionMessagesPage");
+            assert_eq!(params, json!({"id":"native-owned","limit":200}));
+            Ok(json!({
+                "sessionId": "native-owned",
+                "source": "native-db",
+                "complete": true,
+                "messages": []
+            }))
         }));
         assert_eq!(result["session_ref"], "owned");
+        assert_eq!(result["page"]["complete"], true);
+        assert_eq!(result["page"]["messages"], json!([]));
     }
 
 

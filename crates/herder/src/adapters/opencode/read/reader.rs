@@ -337,8 +337,10 @@ impl OpenCodeSessionReader {
             .json::<serde_json::Value>()
             .await
             .map_err(|error| ReadError(error.to_string()))?;
+        let complete = !query.contains("cursor=") && message_cursor_exhausted(&value);
         let wire = parse_message_list(value, &address.native_session_id)?;
         Ok(OpenCodeSessionMessages {
+            complete,
             session_id: address.native_session_id.clone(),
             messages: wire.data.into_iter().filter_map(project_message).collect(),
             previous: wire

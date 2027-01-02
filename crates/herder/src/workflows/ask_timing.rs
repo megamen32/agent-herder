@@ -116,12 +116,181 @@ pub(crate) fn receipt_given_up(deadline: u64, answered: bool, now_ms: u64) -> bo
     now_ms >= deadline.saturating_add(if answered { 0 } else { 5 * 60_000 })
 }
 
+/// A missing/ambiguous answer to a receipt lookup is not evidence that
+/// the message was not submitted. Give the original pinned ask its bounded
+/// readback grace, never beyond its existing hard wall-clock limit.
+pub(crate) fn original_receipt_readback_deadline(call: &PendingCall, dispatch: &Value, deadline: u64) -> u64 {
+    let grace = deadline.saturating_add(5 * 60_000);
+    original_receipt_hard_deadline(call, dispatch).map_or(grace, |end| grace.min(end))
+}
+
+pub(crate) fn original_receipt_hard_deadline(call: &PendingCall, dispatch: &Value) -> Option<u64> {
+    let started = dispatch["started_at"].as_u64().or_else(|| dispatch["dispatched_at"].as_u64());
+    started.zip(call.args["max_ms"].as_u64()).map(|(started, max)| started.saturating_add(max))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptReadback {
+    Defer,
+    Poll { cutoff: Option<u64> },
+}
+
+pub(crate) fn receipt_readback(
+    grace_end: Option<u64>,
+    hard_end: Option<u64>,
+    retry_at: Option<u64>,
+    now_ms: u64,
+) -> ReceiptReadback {
+    use ReceiptReadback::{Defer, Poll};
+
+    match grace_end {
+        None => Poll { cutoff: None },
+        // Scheduling can delay even the first look past grace. Allow that one
+        // look, but still cap it at the ask's hard deadline if there is one.
+        Some(end) if now_ms >= end && retry_at.is_none() => Poll { cutoff: hard_end },
+        Some(end) if now_ms < end && retry_at.is_some_and(|at| at > now_ms) => Defer,
+        // At expiry, poll without issuing I/O so the waiting ask can settle.
+        Some(end) => Poll { cutoff: Some(end) },
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ObservationBackoff {
+    pub(crate) pause_ms: u64,
+    pub(crate) retry_at: u64,
+}
+
+/// Claim a due read by reserving the next slot before doing any I/O.
+pub(crate) fn claim_observation_read(
+    now_ms: u64,
+    retry_at: Option<u64>,
+    previous_pause_ms: Option<u64>,
+    cutoff: Option<u64>,
+) -> Option<ObservationBackoff> {
+    if retry_at.is_some_and(|at| at > now_ms) {
+        return None;
+    }
+    let pause_ms = previous_pause_ms
+        .unwrap_or_default()
+        .saturating_mul(2)
+        .clamp(REMOTE_POLL_MS, 60_000);
+    Some(ObservationBackoff {
+        pause_ms,
+        retry_at: observation_retry_at(now_ms, Some(pause_ms), cutoff),
+    })
+}
+
+/// After a failed read, anchor the same pause to read completion so slow
+/// reads do not consume their own backoff. The cutoff still bounds the wait.
+pub(crate) fn observation_retry_at(now_ms: u64, pause_ms: Option<u64>, cutoff: Option<u64>) -> u64 {
+    let next = now_ms.saturating_add(pause_ms.unwrap_or(REMOTE_POLL_MS));
+    cutoff.map_or(next, |end| next.min(end))
+}
+
+#[test]
+fn unreadable_transcript_uses_bounded_exponential_backoff() {
+    let mut previous = None;
+    let mut now_ms = 1_000;
+    for expected in [5_000, 10_000, 20_000, 40_000, 60_000, 60_000] {
+        let backoff = claim_observation_read(now_ms, Some(now_ms), previous, None).unwrap();
+        assert_eq!(backoff.pause_ms, expected);
+        assert_eq!(backoff.retry_at, now_ms + expected);
+        previous = Some(backoff.pause_ms);
+        now_ms = backoff.retry_at;
+    }
+}
+
+#[test]
+fn observation_read_claim_checks_retry_time_and_cutoff() {
+    let backoff = |pause_ms, retry_at| Some(ObservationBackoff { pause_ms, retry_at });
+    for (now_ms, retry_at, previous, cutoff, expected) in [
+        (1_000, None, None, None, backoff(5_000, 6_000)),
+        (1_000, None, None, Some(4_000), backoff(5_000, 4_000)),
+        (5_999, Some(6_000), Some(5_000), None, None),
+        (6_000, Some(6_000), Some(5_000), None, backoff(10_000, 16_000)),
+    ] {
+        assert_eq!(
+            claim_observation_read(now_ms, retry_at, previous, cutoff),
+            expected
+        );
+    }
+}
+
+#[test]
+fn failed_observation_read_restarts_the_pause_at_completion() {
+    let claim = claim_observation_read(1_000, None, None, None).unwrap();
+    assert_eq!(claim.retry_at, 6_000);
+    for (read_at, pause_ms, cutoff, expected) in [
+        (9_000, Some(claim.pause_ms), None, 14_000),
+        (9_000, Some(claim.pause_ms), Some(12_000), 12_000),
+        (9_000, Some(claim.pause_ms), Some(9_000), 9_000),
+        (9_000, Some(claim.pause_ms), Some(8_000), 8_000),
+        (9_000, None, None, 14_000),
+        (u64::MAX - 1, None, None, u64::MAX),
+    ] {
+        assert_eq!(observation_retry_at(read_at, pause_ms, cutoff), expected);
+    }
+}
+
+#[test]
+fn original_receipt_readback_respects_backoff_and_deadlines() {
+    use ReceiptReadback::{Defer, Poll};
+
+    let poll_until = |end| Poll { cutoff: Some(end) };
+    for (grace, hard, retry, now, expected) in [
+        (None, Some(40), Some(30), 20, Poll { cutoff: None }),
+        (Some(30), Some(40), None, 10, poll_until(30)),
+        (Some(30), Some(40), Some(20), 19, Defer),
+        (Some(30), Some(40), Some(20), 20, poll_until(30)),
+        (Some(30), Some(40), None, 30, poll_until(40)),
+        (Some(30), None, None, 30, Poll { cutoff: None }),
+        (Some(30), Some(40), Some(35), 30, poll_until(30)),
+        (Some(30), Some(40), None, 40, poll_until(40)),
+        (Some(25), Some(25), None, 25, poll_until(25)),
+        (Some(25), Some(25), Some(25), 26, poll_until(25)),
+    ] {
+        assert_eq!(receipt_readback(grace, hard, retry, now), expected, "{grace:?} {hard:?} {retry:?} {now}");
+    }
+}
+
+/// Only unresolved original delivery gets the readback grace. Existing
+/// native receipt/explicit no-send outcomes settle before this decision.
+pub(crate) fn unresolved_receipt_given_up(
+    deadline: u64, answered: bool, original_readback_deadline: Option<u64>, now_ms: u64,
+) -> bool {
+    original_readback_deadline.map_or_else(
+        || receipt_given_up(deadline, answered, now_ms),
+        |end| now_ms >= end,
+    )
+}
+
 #[test]
 fn a_receipt_is_given_up_after_an_answered_look_or_five_minutes() {
     assert_eq!((receipt_look_ms(90_000, 30_000), receipt_look_ms(90_000, 80_000), receipt_look_ms(1, 80_000)), (60_000, 20_000, 20_000));
     for (now, answered, expected) in [(999, true, false), (1000, true, true), (1000, false, false), (301_000, false, true)] {
         assert_eq!(receipt_given_up(1000, answered, now), expected, "{now} {answered}");
     }
+}
+
+#[test]
+fn an_answered_missing_original_receipt_keeps_only_the_bounded_readback_window() {
+    let mut call = PendingCall {
+        key: "0:agent.ask".into(), kind: "agent.ask".into(), args: json!({}), issued_rev: 0,
+    };
+    let dispatch = json!({"started_at":1000,"dispatched_at":2000,"ask_delivery_baseline":{}});
+    let soft = 3000;
+    let end = original_receipt_readback_deadline(&call, &dispatch, soft);
+    assert_eq!(end, 303000);
+    assert!(!unresolved_receipt_given_up(soft, true, Some(end), soft));
+    assert!(!unresolved_receipt_given_up(soft, false, Some(end), end - 1));
+    assert!(unresolved_receipt_given_up(soft, false, Some(end), end));
+    call.args["max_ms"] = json!(5000);
+    let hard = original_receipt_readback_deadline(&call, &dispatch, soft);
+    assert_eq!(hard, 6000);
+    assert!(!unresolved_receipt_given_up(soft, true, Some(hard), hard - 1));
+    assert!(unresolved_receipt_given_up(soft, true, Some(hard), hard));
+    // Other receipt kinds retain the previous deadline contract.
+    assert!(unresolved_receipt_given_up(soft, true, None, soft));
 }
 
 pub(crate) fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {

@@ -77,6 +77,8 @@ pub struct OpenCodeMessage {
 pub struct OpenCodeSessionMessages {
     pub session_id: String,
     pub messages: Vec<OpenCodeMessage>,
+    #[serde(skip)]
+    pub complete: bool,
     pub previous: Option<String>,
     pub next: Option<String>,
 }

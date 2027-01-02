@@ -490,11 +490,14 @@ struct TranscriptState {
     sent: Vec<(String,String)>,
     baseline_reads: usize,
     later_reads: usize,
+    receipt_looks: usize,
     stops: usize,
+    goal_answers: Vec<Value>,
+    letters: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum EvidenceCase { Unique, Duplicate, MissingAnchor, ReadError, WrongSchema, PendingAnswer }
+enum EvidenceCase { Unique, LateRead, Duplicate, MissingAnchor, ReadError, WrongSchema, PendingAnswer }
 
 struct MissingReceiptChat {
     state: Mutex<TranscriptState>,
@@ -507,6 +510,26 @@ impl ApplicationPort for MissingReceiptChat {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             match request {
+                catalog::Request::Create(catalog::Create::Named { .. }) if matches!(self.case, EvidenceCase::LateRead) =>
+                    Some(CallToolResult::structured(json!({"session_ref":SESSION,"native_session_id":"fake-opencode"}))),
+                catalog::Request::Coordination { name: "goal_list", .. } if matches!(self.case, EvidenceCase::LateRead) =>
+                    Some(CallToolResult::structured(json!({"start":[{
+                        "id":"late", "topic":"plan", "me":"herder-hands-job", "prompt":"do it",
+                        "route":[{"instance":"test-instance","harness":"opencode","model":"test-model"}]
+                    }], "held":[]}))),
+                catalog::Request::Coordination { name: "goal_set", arguments } if matches!(self.case, EvidenceCase::LateRead) => {
+                    // A lost answer at the final attempt would write the filer.
+                    if let Some(answer) = arguments.get("answer") {
+                        let mut state = self.state.lock().unwrap();
+                        state.goal_answers.push(answer.clone());
+                        state.letters += usize::from(answer["outcome"] == "lost");
+                    }
+                    Some(CallToolResult::structured(json!({"changed":true})))
+                }
+                catalog::Request::Coordination { name: "mailbox_post", .. } if matches!(self.case, EvidenceCase::LateRead) => {
+                    self.state.lock().unwrap().letters += 1;
+                    Some(CallToolResult::structured(json!({"seq":1})))
+                }
                 catalog::Request::Deliver(catalog::Deliver::Session {
                     session_ref, message, request_key, ..
                 }) => {
@@ -523,7 +546,7 @@ impl ApplicationPort for MissingReceiptChat {
                     ).unwrap().to_rfc3339();
                     if matches!(self.case, EvidenceCase::MissingAnchor) { state.rows.clear(); }
                     state.rows.push(json!({"role":"user","id":"new-prompt","text":message,"timestamp":sent}));
-                    if !matches!(self.case, EvidenceCase::PendingAnswer) {
+                    if !matches!(self.case, EvidenceCase::PendingAnswer | EvidenceCase::LateRead) {
                         let answer = if matches!(self.case, EvidenceCase::WrongSchema) { "{\"ok\":\"bad\"}" } else { "{\"ok\":true}" };
                         state.rows.push(json!({"role":"assistant","id":"new-answer","text":answer,
                             "timestamp":answered,"endTurn":true,"completionStatus":"finished_successfully"}));
@@ -536,6 +559,16 @@ impl ApplicationPort for MissingReceiptChat {
                 catalog::Request::Deliver(catalog::Deliver::Receipt { session_ref, reconcile, .. }) => {
                     assert_eq!(session_ref, SESSION);
                     assert!(reconcile);
+                    if matches!(self.case, EvidenceCase::LateRead) {
+                        let first = {
+                            let mut state = self.state.lock().unwrap();
+                            state.receipt_looks += 1;
+                            state.receipt_looks == 1
+                        };
+                        if first {
+                            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                        }
+                    }
                     Some(CallToolResult::structured(json!({"found":false})))
                 }
                 catalog::Request::Session(catalog::Session::Messages { session_ref, cursor, .. }) => {
@@ -548,17 +581,27 @@ impl ApplicationPort for MissingReceiptChat {
                         state.baseline_reads += 1;
                     } else {
                         state.later_reads += 1;
-                        if matches!(self.case, EvidenceCase::ReadError) {
+                        if matches!(self.case, EvidenceCase::ReadError)
+                            || matches!(self.case, EvidenceCase::LateRead) && state.later_reads == 1 {
                             return Some(CallToolResult::structured_error(json!({"code":"provider_unreachable"})));
                         }
+                        if matches!(self.case, EvidenceCase::LateRead) && state.later_reads == 3 {
+                            let answered = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(unix_ms() as i64)
+                                .unwrap().to_rfc3339();
+                            state.rows.push(json!({"role":"assistant","id":"new-answer","text":r#"{"outcome":"done","result":"the original worker finished","checked":"no_code"}"#,
+                                "timestamp":answered,"phase":"stop","nativeParentMessageId":"new-prompt",
+                                "endTurn":true,"completionStatus":"finished_successfully"}));
+                        }
                     }
-                    let ended = if state.sent.is_empty() || matches!(self.case, EvidenceCase::PendingAnswer) { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };
-                    // Actual legacy owner's latest-window shape, intentionally
-                    // complete=false (older history is not claimed complete).
+                    let ended = if state.sent.is_empty() || matches!(self.case, EvidenceCase::PendingAnswer | EvidenceCase::LateRead) { json!(["old-answer"]) } else { json!(["old-answer","new-answer"]) };
+                    // The OpenCode reader can verify a whole short history. Other
+                    // cases still exercise the legacy latest-window contract.
+                    let complete = matches!(self.case, EvidenceCase::LateRead);
+                    let limitations = if complete { json!([]) } else { json!([LATEST]) };
                     Some(CallToolResult::structured(json!({
                         "session_ref": SESSION, "requested_reference": SESSION,
                         "page":{"messages":state.rows,"ended_message_ids":ended,
-                            "next_cursor":null,"complete":false,"limitations":[LATEST]}
+                            "next_cursor":null,"complete":complete,"limitations":limitations}
                     })))
                 }
                 catalog::Request::Session(catalog::Session::Status { session_ref, .. }) => {
@@ -578,7 +621,9 @@ impl ApplicationPort for MissingReceiptChat {
 }
 
 impl WorkflowCompletionReader for MissingReceiptChat {
-    fn harness(&self) -> &str { "chatgpt" }
+    fn harness(&self) -> &str {
+        if matches!(self.case, EvidenceCase::LateRead) { "opencode" } else { "chatgpt" }
+    }
     fn completion(&self, _: &str, _: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {
         panic!("an observed message receipt must use its generic answer window, not a native receipt")
     }
@@ -619,6 +664,36 @@ async fn ask_recovers_unique_post_baseline_wire_prompt_without_resending() {
     let dispatch = &done.metadata.as_ref().unwrap()["dispatch"]["0:agent.ask"];
     assert!(dispatch["turn_id"].is_null(), "never manufacture a native receipt");
     assert_eq!(dispatch["observed_delivery"]["prompt_id"], "new-prompt");
+}
+
+/// Actual first delivery is accepted but receipt is missing. The first
+/// post-send transcript lookup is temporarily unreadable, as on a loaded
+/// provider. Receipt timeout must not wake the filer or lose the worker.
+#[tokio::test]
+async fn ask_keeps_worker_after_answered_missing_receipt_and_temporary_read_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(MissingReceiptChat {
+        case: EvidenceCase::LateRead,
+        state: Mutex::new(TranscriptState::default()),
+    });
+    let mut application = hosted(directory.path(), child.clone());
+    Arc::get_mut(Arc::get_mut(&mut application).unwrap().host.as_mut().unwrap())
+        .unwrap().reader = child.clone();
+    application.attach_reads(child.clone());
+    let source = include_str!("../../../workflows/hand-out.ts").replace(
+        "schema: SCHEMA, maxMs:",
+        "schema: SCHEMA, timeoutMs: 500, maxMs:",
+    );
+    let run = application.start_run("late-receipt-worker-kept".into(), source, Value::Null).unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    let state = child.state.lock().unwrap();
+    assert_eq!(state.sent.len(), 1, "the admitted task is never sent twice");
+    assert_eq!(state.stops, 0, "no stop for an unproven native receipt");
+    assert_eq!(state.baseline_reads, 1);
+    assert!(state.later_reads >= 3, "read the prompt after the deadline, then wait for its own answer");
+    assert_eq!(done.result, Some(json!([{"id":"late","outcome":"done"}])), "{done:?}");
+    assert_eq!(state.goal_answers, [json!({"outcome":"done","result":"the original worker finished","again":0})]);
+    assert_eq!(state.letters, 0);
 }
 
 #[path = "ask_uncertain_negative.rs"]
