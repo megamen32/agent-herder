@@ -1,4 +1,5 @@
 //! One hook entry point; local effects are bounded and the plan is pure.
+mod ci_marks;
 mod hand_out_watch;
 mod plan;
 mod process;
@@ -239,6 +240,7 @@ async fn invoke(
                     found_keys_hook::try_run(&input)
                 }
                 "turn-end" => Ok(turn_end::run(&input)),
+                "ci-marks" => Ok(ci_marks::hook(&input, deadline)),
                 "account-rule" => account(&input, place.as_deref(), profile),
                 "loop-guard" => loop_guard(&input, &dir, profile),
                 "memory-brief" => {
