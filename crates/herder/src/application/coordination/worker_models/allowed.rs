@@ -220,7 +220,19 @@ pub fn refused_model(models: &WorkerModels, topic: &str, model: &str) -> bool {
 fn main_repository(git_file: &str) -> Option<PathBuf> {
     let git = git_file.trim().strip_prefix("gitdir:")?.trim();
     let (main, _) = git.split_once("/.git/worktrees/").or_else(|| git.split_once(".git/worktrees/"))?;
-    Some(PathBuf::from(main)).filter(|path| path.is_absolute())
+    Some(PathBuf::from(main)).filter(|path| !path.as_os_str().is_empty())
+}
+
+fn worktree_repository(root: &Path, git_file: &str) -> Option<PathBuf> {
+    let main = main_repository(git_file)?;
+    // Relative gitdir entries are resolved from the directory containing
+    // the .git file, not Herder's process cwd. Canonicalize the local repo
+    // so restrictions also match an exact configured folder path.
+    if main.is_absolute() {
+        Some(main)
+    } else {
+        root.join(main).canonicalize().ok()
+    }
 }
 
 /// The name of the repository behind the remote `origin`, from a git config.
@@ -237,7 +249,7 @@ fn origin(config: &str) -> Option<PathBuf> {
 pub fn paths(folder: &str) -> Vec<PathBuf> {
     let folder = PathBuf::from(folder);
     let root = folder.ancestors().find(|path| path.join(".git").exists());
-    let main = root.and_then(|root| std::fs::read_to_string(root.join(".git")).ok()).and_then(|text| main_repository(&text));
+    let main = root.and_then(|root| worktree_repository(root, &std::fs::read_to_string(root.join(".git")).ok()?));
     let config = main.as_deref().or(root).and_then(|main| std::fs::read_to_string(main.join(".git/config")).ok());
     let name = config.and_then(|text| origin(&text));
     [Some(folder), main, name].into_iter().flatten().collect()
@@ -397,6 +409,7 @@ mod tests {
         for (text, expected) in [
             ("gitdir: /w/broker/.git/worktrees/peers\n", Some("/w/broker")),
             ("gitdir: /w/broker.git/worktrees/peers", Some("/w/broker")),
+            ("gitdir: ../films/.git/worktrees/peers", Some("../films")),
             ("gitdir: ../.git/modules/x", None),
             ("", None),
         ] {
