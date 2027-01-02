@@ -321,3 +321,6 @@ mod dispatch_error_tests {
         assert!(message.starts_with("invalid arguments for `job_get`: invalid type"));
     }
 }
+
+#[allow(dead_code)]
+fn ci_marks_probe(harness: &str) -> bool { harness == "codex" }
