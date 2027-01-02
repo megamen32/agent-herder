@@ -220,7 +220,8 @@ class StandingIntegrationTest(unittest.TestCase):
         gh.jobs = [
             dict(name="fleet / integration-macos / macos (macos-15, aarch64-apple-darwin) / hosted / macos-15",
                  status="completed", conclusion="cancelled"),
-            dict(name="Browser fixture and ChatGPT recovery", status="completed", conclusion="failure"),
+            dict(name="Browser fixture and ChatGPT recovery", status="completed", conclusion="failure",
+                 steps=[dict(name="Confirm the integration workflow passed", status="completed", conclusion="failure")]),
             dict(name="fleet / Rust core tests", status="completed", conclusion="success"),
         ]
         result = queue.tick(gh, "merge", members, [])
@@ -238,12 +239,15 @@ class StandingIntegrationTest(unittest.TestCase):
         self.assertEqual(gh.statuses, {})
 
     def test_abandoned_runner_does_not_hide_a_real_failure_or_retest_stale_batch(self):
-        summary = dict(name="Browser fixture and ChatGPT recovery", status="completed", conclusion="failure")
+        summary = dict(name="Browser fixture and ChatGPT recovery", status="completed", conclusion="failure",
+                       steps=[dict(name="Confirm the integration workflow passed", status="completed", conclusion="failure")])
         cancelled = dict(name="fleet / integration-macos", status="completed", conclusion="cancelled")
         for jobs, attempt, stale in [
             ([summary, cancelled, dict(name="fleet / Rust core tests", status="completed", conclusion="failure")], 1, False),
             ([summary, cancelled, dict(name="fleet / Browser fixture and ChatGPT recovery", status="completed", conclusion="failure")], 1, False),
             ([summary], 1, False),
+            ([dict(summary, steps=[dict(name="Run browser tests", status="completed", conclusion="failure")]), cancelled], 1, False),
+            ([dict(summary, steps=[]), cancelled], 1, False),
             ([summary, cancelled, dict(name="fleet / Rust core tests", status="completed", conclusion="timed_out")], 1, False),
             ([summary, cancelled, dict(name="unknown", status="queued", conclusion=None)], 1, False),
             ([summary, cancelled], 2, False),
