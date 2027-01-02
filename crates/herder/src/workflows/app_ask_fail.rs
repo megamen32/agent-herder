@@ -315,19 +315,14 @@ impl WorkflowApplication {
         let original_readback_deadline = deadline
             .filter(|_| dispatch["ask_delivery_baseline"].is_object())
             .map(|deadline| original_receipt_readback_deadline(call, dispatch, deadline));
-        let now = unix_ms();
-        let retry_at = dispatch["ask_observation_retry_at"].as_u64();
-        // Keep one initial look if scheduling was delayed past the soft grace.
-        let first_look = retry_at.is_none();
-        let hard_deadline = original_receipt_hard_deadline(call, dispatch);
-        let readback_cutoff = original_readback_deadline.and_then(|end| {
-            if first_look && now >= end { hard_deadline } else { Some(end) }
-        });
-        if original_readback_deadline.is_some_and(|end| now < end)
-            && retry_at.is_some_and(|at| at > now)
-        {
+        let ReceiptReadback::Poll { cutoff: readback_cutoff } = receipt_readback(
+            original_readback_deadline,
+            original_receipt_hard_deadline(call, dispatch),
+            dispatch["ask_observation_retry_at"].as_u64(),
+            unix_ms(),
+        ) else {
             return;
-        }
+        };
         let inflight_key = format!("receipt:{id}:{}", call.key);
         {
             let mut inflight = self

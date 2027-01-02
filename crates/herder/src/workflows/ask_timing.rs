@@ -129,6 +129,52 @@ pub(crate) fn original_receipt_hard_deadline(call: &PendingCall, dispatch: &Valu
     started.zip(call.args["max_ms"].as_u64()).map(|(started, max)| started.saturating_add(max))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptReadback {
+    Defer,
+    Poll { cutoff: Option<u64> },
+}
+
+pub(crate) fn receipt_readback(
+    grace_end: Option<u64>,
+    hard_end: Option<u64>,
+    retry_at: Option<u64>,
+    now_ms: u64,
+) -> ReceiptReadback {
+    use ReceiptReadback::{Defer, Poll};
+
+    match grace_end {
+        None => Poll { cutoff: None },
+        // Scheduling can delay even the first look past grace. Allow that one
+        // look, but still cap it at the ask's hard deadline if there is one.
+        Some(end) if now_ms >= end && retry_at.is_none() => Poll { cutoff: hard_end },
+        Some(end) if now_ms < end && retry_at.is_some_and(|at| at > now_ms) => Defer,
+        // At expiry, poll without issuing I/O so the waiting ask can settle.
+        Some(end) => Poll { cutoff: Some(end) },
+    }
+}
+
+#[test]
+fn original_receipt_readback_respects_backoff_and_deadlines() {
+    use ReceiptReadback::{Defer, Poll};
+
+    let poll_until = |end| Poll { cutoff: Some(end) };
+    for (grace, hard, retry, now, expected) in [
+        (None, Some(40), Some(30), 20, Poll { cutoff: None }),
+        (Some(30), Some(40), None, 10, poll_until(30)),
+        (Some(30), Some(40), Some(20), 19, Defer),
+        (Some(30), Some(40), Some(20), 20, poll_until(30)),
+        (Some(30), Some(40), None, 30, poll_until(40)),
+        (Some(30), None, None, 30, Poll { cutoff: None }),
+        (Some(30), Some(40), Some(35), 30, poll_until(30)),
+        (Some(30), Some(40), None, 40, poll_until(40)),
+        (Some(25), Some(25), None, 25, poll_until(25)),
+        (Some(25), Some(25), Some(25), 26, poll_until(25)),
+    ] {
+        assert_eq!(receipt_readback(grace, hard, retry, now), expected, "{grace:?} {hard:?} {retry:?} {now}");
+    }
+}
+
 /// Only unresolved original delivery gets the readback grace. Existing
 /// native receipt/explicit no-send outcomes settle before this decision.
 pub(crate) fn unresolved_receipt_given_up(
