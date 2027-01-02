@@ -211,6 +211,22 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
         return Err("non-loopback mode none requires --insecure-no-auth".into());
     }
     let profile_paths = herder_http::profile_paths(&arg_refs)?;
+    let address_opt_in = std::env::var(operator::mcp_address::OPT_IN).ok();
+    let address_editable = operator::mcp_address::Startup {
+        loopback: address.ip().is_loopback(),
+        fixed_profiles: profile_paths.len(),
+        has_profile_list: profile_list.is_some(),
+        insecure,
+        auth_config_supplied,
+        has_public_origin: public_origin.is_some(),
+        opt_in: address_opt_in.as_deref(),
+    }
+    .editable();
+    if address_editable {
+        let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
+        public_origin = operator::mcp_address::saved_origin(home)
+            .map_err(|_| "MCP address settings are invalid or unavailable; use --public-origin to restore the known HTTPS origin")?;
+    }
     let origin = match public_origin {
         Some(value) => oidc::endpoint(&value).map_err(|_| "invalid public origin")?,
         None => format!("http://{address}").parse()?,
@@ -292,7 +308,7 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
             let handler = live.clone();
             return serve_http(
                 listener, address, origin, web, cfg, insecure, local_workflow_rest, owner, Some(live),
-                move || handler.primary(), server, Arc::new(Vec::new), ownership, oauth,
+                move || handler.primary(), server, Arc::new(Vec::new), ownership, oauth, address_editable,
             ).await;
         }
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
@@ -316,6 +332,7 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
             no_readers,
             ownership,
             oauth.clone(),
+            address_editable,
         )
         .await;
     }
@@ -343,6 +360,7 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
         readers,
         ownership,
         oauth,
+        address_editable,
     )
     .await
 }
@@ -434,6 +452,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     readers: preflight::Readers,
     ownership: &mut production::Ownership,
     oauth: Arc<oauth::OAuthService>,
+    address_editable: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
     let workflow_sso = matches!(auth_mode, "oauth" | "none").then(|| oauth.clone());
@@ -523,12 +542,15 @@ async fn serve_http<S: ServerHandler + 'static>(
         .merge(preflight::routes(fleet.clone(), readers, production))
         .merge(fleet_api::cabinet(fleet.clone()))
         .merge(operator::routes(
-            home,
+            home.clone(),
             node.clone(),
             server.clone(),
             harness,
             workflow_sso.clone(),
             fleet,
+            operator::mcp_address::routes(
+                home, node.clone(), oauth.clone(), address_editable, local_workflow_rest,
+            ),
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,

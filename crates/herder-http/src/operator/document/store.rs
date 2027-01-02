@@ -18,7 +18,7 @@ pub(super) const AUDIT: &str = ".local/state/agent-herder/settings/audit.jsonl";
 pub(super) const PROFILES: &str = ".local/state/agent-herder/settings/profiles.json";
 pub(super) const PROJECTS: &str = ".local/state/agent-herder/settings/projects.json";
 pub(super) const META: &str = ".local/state/agent-herder/settings/secrets.json";
-const PATHS: [&str; 9] = [
+const PATHS: [&str; 10] = [
     VAULT,
     ENV,
     NODE,
@@ -28,6 +28,7 @@ const PATHS: [&str; 9] = [
     HISTORY,
     AUDIT,
     super::super::connection_settings::RECORD,
+    super::super::mcp_address::RECORD,
 ];
 
 pub(super) fn fingerprint(s: &str) -> String {

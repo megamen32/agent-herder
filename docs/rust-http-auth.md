@@ -97,6 +97,8 @@ location / {
 }
 ```
 
+See [Permanent MCP address](mcp-public-address.md) for installing an already provisioned HTTPS origin from the owner cabinet and the tunnel privacy boundaries.
+
 ## MCP and panel coverage
 
 The baseline launcher provided only `/mcp` with an unavailable authority/application. The new `/mcp` uses the native sessionless MCP 2026-07-28 protocol, including discover, sessions, session, create, deliver, resume, stop and task readback. Resume enqueues one continuation with its request key and preserves HumanStop. Client protocol translation is a separate component.
