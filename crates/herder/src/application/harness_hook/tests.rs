@@ -225,13 +225,14 @@ async fn common_pre_edit_hook_warns_about_a_committed_frozen_path() {
     };
     git(&["init", "-q"]);
     fs::write(repo.join("old.py"), "# CI-MARK frozen old size=S to=new.py -- retire old code\n").unwrap();
+    fs::write(repo.join("legacy.py"), "# CI-MARK frozen legacy size=S to=current.py -- retire old code\n").unwrap();
     git(&["add", "."]);
     git(&["-c", "user.name=CI fixture", "-c", "user.email=ci@invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
     let parts: Vec<_> = plan::builtins().into_iter()
         .filter(|part| part.id == "ci-marks").collect();
     for (profile, tool_name, tool_input, warned) in [
         (Profile::Claude, "Edit", json!({"file_path":"old.py"}), true),
-        (Profile::Codex, "apply_patch", json!({"command":"*** Begin Patch\\n*** Update File: old.py\\n*** End Patch"}), true),
+        (Profile::Codex, "apply_patch", json!({"command":"*** Begin Patch\n*** Update File: old.py\n@@\n-old\n+new\n*** Update File: legacy.py\n@@\n-old\n+current\n*** End Patch"}), true),
         (Profile::Claude, "Edit", json!({"file_path":"unmarked.py"}), false),
     ] {
         let answer = route(
@@ -241,7 +242,11 @@ async fn common_pre_edit_hook_warns_about_a_committed_frozen_path() {
         ).await;
         if warned {
             assert!(answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").contains("new.py"),
-                "missing replacement: {answer}");
+                "missing replacement for {tool_name}: {answer}");
+            if tool_name == "apply_patch" {
+                assert!(answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").contains("current.py"),
+                    "missing second replacement for {tool_name}: {answer}");
+            }
         } else {
             assert_eq!(answer, json!({}));
         }

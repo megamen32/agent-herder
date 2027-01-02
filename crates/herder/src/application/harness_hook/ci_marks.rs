@@ -94,6 +94,13 @@ fn python_in(managed: Option<&Path>) -> Option<std::path::PathBuf> {
     None
 }
 
+fn path_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ':' | ',' | ';' | '!' | '?'
+    )
+}
+
 fn mentioned_paths<'a>(parts: &[&'a str]) -> Vec<&'a str> {
     let mut paths = Vec::new();
     for (index, fragment) in parts.iter().flat_map(|text| text.split('`').enumerate()) {
@@ -104,29 +111,11 @@ fn mentioned_paths<'a>(parts: &[&'a str]) -> Vec<&'a str> {
             fragment.split_whitespace().collect()
         };
         for word in words {
-            let word = word.trim_matches(|c| {
-                matches!(
-                    c,
-                    '(' | ')'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                        | '<'
-                        | '>'
-                        | '"'
-                        | '\''
-                        | ':'
-                        | ','
-                        | ';'
-                        | '!'
-                        | '?'
-                )
-            });
             let word = if quoted {
                 word
             } else {
-                word.trim_end_matches('.')
+                word.trim_start_matches(path_punctuation)
+                    .trim_end_matches(|c| path_punctuation(c) || c == '.')
             };
             if valid_path(word)
                 && !word.contains("://")
@@ -264,9 +253,9 @@ mod tests {
         assert_eq!(
             mentioned_paths(&[
                 "Edit `directory with space/old.rs` and (fresh.py).",
-                "Then ./src/. See https://example.com/a."
+                "Then ./src/. See https://example.com/a. Also [old.rs], and `(quoted).py`. "
             ]),
-            ["directory with space/old.rs", "fresh.py", "./src/"]
+            ["directory with space/old.rs", "fresh.py", "./src/", "old.rs", "(quoted).py"]
         );
     }
 
