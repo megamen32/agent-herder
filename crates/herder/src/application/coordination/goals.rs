@@ -643,8 +643,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let summary = task_json(&channel, topic, task, ctx.now_ms);
                 let (models, _) = worker_models::file::read(store);
                 let (models, slots) = if task.native_only {
-                    let (models, limits) = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
-                    let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
+                    let (models, limits, targets) = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
+                    let mut slots = hand_out::Slots::read(&models, limits, &targets, store, jobs, ctx.now_ms).map_err(io)?;
                     slots.read_refused(jobs, ctx.now_ms).map_err(io)?;
                     (models, slots)
                 } else { (models, Default::default()) };
