@@ -113,10 +113,13 @@ fn denied_admission_preserves_outbox_then_delivers_once() {
         sends.set(sends.get() + 1);
         Ok(Some(json!({"native_receipt_id": "fixture-receipt"})))
     };
+    let mut notes = Vec::new();
     assert_eq!(
-        deliver_due_if(&store, || now.get(), |_, _| false, &mut send, |_| {}),
+        deliver_due_if(&store, || now.get(), |_, _| false, &mut send, |line| notes.push(line)),
         0
     );
+    assert!(notes.iter().any(|line| line.contains("claim skipped")));
+    assert!(!notes.iter().any(|line| line.contains("fixture")));
     assert_eq!(sends.get(), 0);
     assert_eq!(snapshot(), before);
     assert_eq!(

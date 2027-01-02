@@ -156,6 +156,11 @@ async fn lost_answer() {
     let mut first = started(chat_config(home.path(), browser.clone())).await;
     let lost = call(&mut first, "sendMessage", &send("lost-answer", "hello")).await.unwrap();
     assert_eq!(lost["nativeInputMessageId"], "native-1", "the send itself landed");
+    let confirmed = call(&mut first, "getSessionMessages", &json!({"id":REMOTE,"confirmMessageId":"native-1"})).await.unwrap();
+    assert_eq!(confirmed[0]["nativeMessageId"], "native-1");
+    assert_eq!(confirmed.as_array().unwrap().len(), 1);
+    let refused = call(&mut first, "getSessionMessages", &json!({"id":REMOTE,"confirmMessageId":"unknown-fixture-message"})).await;
+    assert_eq!(refused, Err(RpcError::Invalid));
     // The answer never reaches herder, and the runner restarts.
     Box::pin(first.closing.shutdown(&mut first.sessions)).await.unwrap();
     drop(first);
