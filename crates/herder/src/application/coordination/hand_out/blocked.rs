@@ -96,7 +96,7 @@ impl Start {
                 .ok()?
                 .find_remote("origin")
                 .ok()?
-                .url()?
+                .url().ok()?
                 .to_owned();
             let repo = origin
                 .strip_prefix("https://github.com/")
