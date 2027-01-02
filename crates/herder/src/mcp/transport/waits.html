@@ -159,19 +159,20 @@ function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], r
   const items = live.map(t => {
     const key = keyOf(t.topic, t.id), named = arr(t.after).map(id => full(t, id)), broken = lost.has(key);
     const dead = t.standing === "after" && !named.some(k => keys.has(k) || branches.has(k));
-    const stuck = !t.needsOwner && (t.state === "blocked" || broken || dead);
+    const pull = !!(t.pullWait || reviewingDelivery(t)) && !t.needsOwner;
+    const stuck = !pull && !t.needsOwner && (t.state === "blocked" || broken || dead);
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
-    const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
+    const heard = !pull && t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
     const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
     return { key, id: t.id, topic: t.topic, title: titleOf(t) || t.id, detail: itemLabel(t).detail,
-      filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
+      filterKind: pull ? "pull" : stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
       who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
-      kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
-      said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
-      still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
+      kind: t.needsOwner ? "ask" : pull ? "pull" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
+      said: pull ? statusOf(t) : broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" ? later(t) : t.notStarted || deliveryOf(t),
+      still: !pull && (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
       question: t.question?.text || "", until: t.until && t.standing === "later" ? t.until : "", after: named, heard };
   });
-  const held = live.filter(t => t.state === "active" && inChecks(t, going)).map(t => keyOf(t.topic, t.id));
+  const held = live.filter(t => !t.pullWait && t.state === "active" && inChecks(t, going)).map(t => keyOf(t.topic, t.id));
   if (held.length) {
     items.push({ key: CHECKS, id: "", topic: "", title: "Очередь проверок GitHub", note: "", who: "", kind: "active", said: "На проверке: " + plural(going.length, "изменение", "изменения", "изменений"), still: "", question: "", until: "", after: [], heard: [] });
     for (const i of items) if (held.includes(i.key)) i.after.push(CHECKS);
@@ -240,12 +241,13 @@ function waitMap(items, project) {
   const chains = clusters.map(c => ({ ...c, holder: c.boxes.reduce((a, b) => b.holds > a.holds ? b : a) }));
   const drawn = new Set(clusters.flatMap(c => c.boxes.flatMap(b => b.items.map(i => i.key))));
   return { asks: items.filter(i => i.kind === "ask" && mine(i)), chains,
+    pulls: items.filter(i => i.kind === "pull" && mine(i) && !drawn.has(i.key)),
     stuck: items.filter(i => (i.kind === "stuck" || i.problem) && mine(i) && !drawn.has(i.key)),
     waiting: clusters.reduce((n, c) => n + c.boxes.reduce((m, b) => m + (b.from.length ? b.items.length : b.items.filter(i => i.loop).length), 0), 0) };
 }
 /* Убрали связь — оставляем видимого соседа отдельной карточкой. */
 function filteredWaitMap(items, project, hidden) {
-  const members = m => [...new Map([...m.asks, ...m.stuck, ...m.chains.flatMap(c => c.boxes.flatMap(b => b.items))]
+  const members = m => [...new Map([...m.asks, ...m.pulls, ...m.stuck, ...m.chains.flatMap(c => c.boxes.flatMap(b => b.items))]
     .map(i => [i.key, i])).values()];
   const canonical = items.map(i => ({ ...i, kind: i.filterKind || i.kind, problem: i.kind === "stuck" }));
   const original = waitMap(canonical, project), all = members(original), visible = all.filter(i => !hidden.has(i.kind));
@@ -384,12 +386,13 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   const { chains } = map;
   cards("Ждут вас", map.asks);
   const otherCards = () => {
+    cards("Ждут доставки", map.pulls);
     cards("Встали", map.stuck);
     cards("Без видимых связей", map.loose);
   };
   if (!chains.length) {
     otherCards();
-    if (!map.asks.length && !map.stuck.length && !map.loose.length) box.append(el("p", "dim", "Никто никого не ждёт."));
+    if (!map.asks.length && !map.pulls.length && !map.stuck.length && !map.loose.length) box.append(el("p", "dim", "Никто никого не ждёт."));
     return () => {};
   }
 

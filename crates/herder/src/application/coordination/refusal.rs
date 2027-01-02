@@ -57,6 +57,7 @@ pub fn explain(code: &str) -> &'static str {
         "task_not_found" => "No item with this id in this topic: goal_list shows the ids; to file it as a new item, give text.",
         "goal_not_set" => "You have no goal in this topic yet and this call gives no text: give text to set one.",
         "proof_required_in_note" => "Closing an item as done needs the proof in note of the same call.",
+        "live_delivery_proof_required" => "For an owner item report the observed check on the running revision. If no rollout is required, give No rollout: <reason> and Check passed on delivered path: <result>.",
         "too_many_todos" => "todos has more than 200 entries.",
         "invalid_todo" => "A todo is empty or longer than 2 KiB: give every todo a short text.",
         "invalid_title" => "title is empty, longer than 80 characters or has control characters.",

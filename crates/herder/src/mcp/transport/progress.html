@@ -46,7 +46,8 @@ button:disabled{cursor:default;opacity:.4}.picked,.picked:disabled{background:va
 .mark.k-think{border-color:var(--wait);background:var(--wait)}.mark.k-think::after{content:"…"}
 .mark.k-stuck{background:var(--bad);border-color:var(--bad);border-radius:3px}.mark.k-stuck::after{content:"!"}
 .mark.k-ask{background:var(--hot);border-color:var(--hot)}.mark.k-ask::after{content:"?"}
-.mark.k-later{border-style:dashed}
+.mark.k-later{border-style:dashed}.mark.k-pull{border-color:var(--wait)}.k-pull{--k:var(--wait)}
+.leaf:has(.wait-label){flex-wrap:wrap}.leaf .wait-label{flex-basis:100%;padding-left:24px;font-size:13px}
 @keyframes beat{50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 25%,transparent)}}
 .gauge{margin-top:8px;font-size:13px;color:var(--dim)}.gauge .what{font-size:13px}
 .bar{position:relative;height:6px;margin:9px 6px 5px 0;border-radius:3px;background:var(--line)}.bar i{position:absolute;inset:0 auto 0 0;border-radius:3px;background:var(--ok)}
@@ -142,7 +143,9 @@ function itemLabel(t) {
   const detail = [split && t.title ? line : title !== raw && !full.includes(raw) ? raw : "", full && full.replace(/^(Goal|Цель):\s*/i, "") !== title ? full : ""].filter(Boolean).join("\n");
   return { ...(t.title ? { title, what: "" } : { what: title }), detail };
 }
-const blockedText = t => ({
+const unverifiedScope = t => t.state === "blocked" && t.deliveryReview?.status === "unavailable";
+const blockedText = t => unverifiedScope(t) ?
+  [deliveryOf(t), "охват просьбы владельца не проверен"].filter(Boolean).join(" · ") : ({
   follower: "Разбирает агент, который следит за делом. С вас ничего не нужно.",
   planner: "Разбирает планировщик направления. С вас ничего не нужно.",
   coordinator: "Разбирает координатор проекта. С вас ничего не нужно.",
@@ -173,6 +176,7 @@ function view(tasks, waiting, running, failed, now, project) {
     if (project && t.topic !== project) continue;
     if (t.standing === "closed") continue;
     if (t.answered?.text && now - Date.parse(t.at) < 864e5) out.answered.push({ ...row(t), question: t.answered.text, options: arr(t.answered.options), answer: t.answered.answer, known: true });
+    if ((t.pullWait || reviewingDelivery(t)) && !t.needsOwner) { out.queue.push({ ...row(t), why: statusOf(t), pr: t.pullWait?.url || t.delivery?.url }); continue; }
     if (t.state === "blocked" && t.blockedHandler) {
       const item = { ...row(t), note: "", plain: true };
       if (t.blockedHandler.kind === "owner" && t.question?.text) out.asks.push({ ...item, question: t.question.text, options: arr(t.question.options) });
@@ -184,22 +188,22 @@ function view(tasks, waiting, running, failed, now, project) {
     if (t.state === "active" && !hasHolder(t) && !t.needsOwner) {
       out.rest.push({ ...row(t), why: "исполнителя нет" });
     } else if (!dealt && t.state !== "blocked") {
-      const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
-      if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
+      const who = t.assignee, why = t.standing === "later" ? later(t) : !who ? "исполнителя нет" : t.state === "active" ? "делает " + who : "предложено " + who;
+      if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why: [deliveryOf(t), why].filter(Boolean).join(" · "), ...(t.delivery?.url ? { pr: t.delivery.url } : {}) });
     } else if (active && !t.needsOwner) {
       const ask = held && asks.get(t.topic + "/" + t.id);
       const fresh = now - Date.parse(t.at) < 5 * 60000;
       const [step, said, warn] = !held ? [null, "", false] : ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
         : following ? [2, "", false] : fresh ? [0, "", false] : [2, "запуск не найден, похоже, оборвался", true];
-      out.work.push({ ...row(t), who: [held ? "herder" : t.assignee, t.session_id].filter(Boolean).join(" · "), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
+      out.work.push({ ...row(t), who: [held ? "herder" : t.assignee, t.session_id].filter(Boolean).join(" · "), step, said, warn, model: ask?.model || "", pr: ask?.pr || t.delivery?.url || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
     } else if (t.needsOwner && t.question?.text) out.asks.push({ ...row(t), question: t.question.text, options: arr(t.question.options) });
     else if (t.needsOwner) out.stuck.push({ ...row(t), why: "разбирает координатор проекта" });
-    else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
+    else if (t.state === "blocked") out.stuck.push({ ...row(t), why: blockedText(t) || "вернулось без результата" });
     else if (t.state === "open") {
       const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
-      const why = t.standing === "later" ? "отложено" : before.length ? "после: " + before.join(", ")
-        : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assignee || "исполнителя"));
-      out.queue.push({ ...row(t), why });
+      const why = t.standing === "later" ? later(t) : before.length ? "после: " + before.join(", ")
+        : deliveryOf(t) || reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assignee || "исполнителя"));
+      out.queue.push({ ...row(t), why, ...(t.delivery?.url ? { pr: t.delivery.url } : {}) });
     }
   }
   out.failed = arr(failed).filter(r => now - r.updated_at_ms < 864e5)
@@ -212,8 +216,35 @@ const keyed = tasks => new Map(arr(tasks).map(t => [keyOf(t.topic, t.id), t]));
 const titleOf = t => { const label = t && itemLabel(t); return label?.title || label?.what || ""; };
 const dateOf = due => { const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(due || "")); return m ? m[3] + "." + m[2] + "." + m[1] : ""; };
 const NEED = { owner: "ждёт вас", decide: "решается следующий шаг", moving: "движется", closed: "цель достигнута" };
-const later = t => dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено";
+const deferred = t => !t.deferredBy ? "" : " · отложил " + ({ owner: "владелец", herder: "пастух" }[t.deferredBy] || "агент " + t.deferredBy);
+const later = t => (dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено") + deferred(t);
+const PULL_STATUS = { unknown: "ждёт сведений о PR", checks: "ждёт проверок PR", review: "ждёт готовности PR к слиянию", merge: "ждёт слияния PR", rollout: "ждёт выкладки PR" };
+const DELIVERY_STATUS = {
+  unknown: "написано", checks: "написано", review: "написано", merge: "написано",
+  repair: "написано · PR нужно исправить", rollout: "слито",
+  live: "выложено · нужна проверка на рабочем пути",
+  verify: "выложено · сверяем рабочую версию",
+  acceptance: "слито · нужна проверка результата",
+  merged: "слито · выкладка не требуется или не настроена",
+  proved: "проверено на рабочем пути",
+};
+const reviewingDelivery = t => t.standing === "pull" && ["queued", "asked", "recorded"].includes(t.deliveryReview?.status);
+const deliveryOf = t => {
+  const d = t.delivery;
+  if (!d) return "";
+  if (d.noRollout && ["merged", "proved"].includes(d.stage)) return (d.stage === "proved" ? "проверено" : "слито") + " · без выкладки";
+  if (d.stage === "live" && t.state === "done") return "выложено";
+  return DELIVERY_STATUS[d.stage] || "";
+};
+const JAM_STATUS = "ждёт разгрузки очереди PR";
+const REVIEW_STATUS = "сверяем с просьбой владельца";
+const isPull = status => status.split(" · ").some(part => Object.values(PULL_STATUS).includes(part) || part === REVIEW_STATUS || part === "сверяем рабочую версию");
 function statusOf(t) {
+  if (reviewingDelivery(t)) return [deliveryOf(t), REVIEW_STATUS].filter(Boolean).join(" · ");
+  if (t.pullWait && !t.needsOwner) {
+    const stage = t.pullWait.stage;
+    return [deliveryOf(t), PULL_STATUS[stage] || (!deliveryOf(t) ? PULL_STATUS.unknown : "")].filter(Boolean).join(" · ") + deferred(t);
+  }
   if (t.blockedHandler) return t.blockedHandler.kind === "owner" ? "ждёт вас" : "застряло";
   if (t.needsOwner || t.need === "owner") return "ждёт вас";
   if (t.state === "blocked") return "застряло";
@@ -222,11 +253,12 @@ function statusOf(t) {
   if (t.need) return t.state === "cancelled" ? "остановлено" : NEED[t.need] || NEED.moving;
   if (t.state === "done") return "готово";
   if (t.standing === "later") return later(t);
+  if (t.deliveryJam) return JAM_STATUS;
   return "в очереди";
 }
 /* Сначала реальная работа, затем дела, которым нужно внимание. */
 const RANK = { "ждёт вас": 0, "решается следующий шаг": 1, "застряло": 1, "движется": 2, "в работе": -1, "в очереди": 4 };
-const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") ? 3 : 4;
+const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") || isPull(status) ? 3 : 4;
 function measureText(m) {
   if (!m || !["what", "start", "now", "target"].some(k => m[k])) return "";
   const part = k => String(m[k] || "").trim() || "?";
@@ -253,8 +285,8 @@ function gauge(m) {
   return { what: String(m.what || "").trim(), start: brief(m.start), now: String(m.now || "").trim(), target: brief(m.target), at };
 }
 const KIND = { "ждёт вас": "ask", "застряло": "stuck", "решается следующий шаг": "think", "движется": "active", "в работе": "active", "готово": "done", "цель достигнута": "done" };
-const kindOf = status => KIND[status] || (status.startsWith("отложено") || status === "остановлено" ? "later" : "open");
-const WORDS = { ask: "ждёт вас", stuck: "застряло", active: "в работе", open: "в очереди", later: "отложено", done: "готово" };
+const kindOf = status => KIND[status] || (isPull(status) ? "pull" : status.startsWith("отложено") || status === "остановлено" ? "later" : "open");
+const WORDS = { ask: "ждёт вас", stuck: "застряло", active: "в работе", open: "в очереди", later: "отложено", pull: "ждёт PR", done: "готово" };
 /* Дела под веткой на любой глубине; сами направления не дела. */
 const itemsOf = n => n.kids.flatMap(k => [...(k.limb || k.context ? [] : [k]), ...itemsOf(k)]);
 const doneOf = n => n.done + n.kids.reduce((sum, k) => sum + doneOf(k), 0);
@@ -284,7 +316,7 @@ function filterRows(v, hidden) {
     stuck: v.stuck.filter(shown), queue: v.queue.filter(shown), rest: v.rest.filter(shown) };
 }
 function legendCounts(tasks, project, rows, roots) {
-  const counts = { ask: 0, stuck: 0, active: rows.work.length, open: 0, later: 0, done: arr(roots).reduce((n, r) => n + doneOf(r), 0) };
+  const counts = { ask: 0, stuck: 0, active: rows.work.length, open: 0, later: 0, pull: 0, done: arr(roots).reduce((n, r) => n + doneOf(r), 0) };
   for (const t of arr(tasks)) {
     if ((project && t.topic !== project) || t.standing === "closed") continue;
     const status = statusOf(t), kind = stateKind(kindOf(status));
@@ -318,7 +350,7 @@ function plan(tasks, project) {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
     return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: Math.min(rankOf(status), ...kids.map(k => k.rank)), branch: !!(t.level || t.need || kids.length),
-      limb: isLimb(t), detail: itemLabel(t).detail, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
+      limb: isLimb(t), detail: itemLabel(t).detail, kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler && !t.pullWait ? blockedText(t) : [t.deliveryJam, !t.pullWait && deliveryOf(t), firstLine(t.note)].filter(Boolean).join(" · "), pr: t.pullWait?.url || t.delivery?.url, kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
@@ -336,13 +368,15 @@ function headline(v) {
   parts.push(plural(v.work.length, "дело", "дела", "дел") + " в работе");
   const queued = v.queue.filter(r => r.kind === "open").length;
   if (queued) parts.push(queued + " в очереди");
+  const pulls = v.queue.filter(r => r.kind === "pull").length;
+  if (pulls) parts.push(plural(pulls, "ждёт доставки", "ждут доставки", "ждут доставки"));
   if (v.stuck.length) parts.push(plural(v.stuck.length, "застряло", "застряли", "застряли"));
   return parts.join(", ");
 }
 function doneToday(tasks, midnight) {
   return arr(tasks).filter(t => t.state === "done" && Date.parse(t.at) >= midnight)
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
-    .map(t => ({ id: t.id, topic: t.topic, ...itemLabel(t), pr: prOf(t.note), at: Date.parse(t.at) }));
+    .map(t => ({ id: t.id, topic: t.topic, ...itemLabel(t), pr: t.delivery?.url || prOf(t.note), delivery: deliveryOf(t), at: Date.parse(t.at) }));
 }
 /* Один промах чтения ничего не меняет для человека: говорим, только когда данные правда устарели. */
 function trouble(failed, stamp, now) {
@@ -364,437 +398,4 @@ function dataOf(result) {
 /* Список дел читается за секунду, запуски десятки секунд: показываем после каждого шага. */
 async function pass(list, runs, show, paired = false) { await list(); if (!paired) show(); await runs(); show(); }
 /* pure:end */
-</script>
-<script>
-{
-const EVERY = 45000;
-const $ = id => document.getElementById(id);
-const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-const got = {}, bad = {};
-let home = false, waits = false, project = "", everywhere = [], stamp = 0, hosts = null;
-/* Мост MCP Apps (io.modelcontextprotocol/ui, 2026-01-26): JSON-RPC с чатом через postMessage. */
-let nextId = 1;
-const calls = new Map();
-const send = message => window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
-const notify = (method, params = {}) => send({ method, params });
-const ask = (method, params) => new Promise((resolve, reject) => {
-  const id = nextId++;
-  const timer = setTimeout(() => { calls.delete(id); reject(new Error("нет ответа 45 секунд")); }, 45000);
-  calls.set(id, { resolve, reject, timer });
-  send({ id, method, params });
-});
-const paint = context => {
-  if (context?.theme) document.documentElement.dataset.theme = context.theme;
-  /* Шрифт даёт любой чат, цвета доски только веб-форма пастуха. */
-  for (const name of ["--font-sans", "--panel", "--ink", "--dim", "--line", "--hot", "--bad", "--ok", "--wait"]) {
-    const value = context?.styles?.variables?.[name];
-    if (value) document.documentElement.style.setProperty(name, value);
-  }
-};
-const HEARD = {
-  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); waits = p.arguments?.view === "waits"; if (typeof p.arguments?.hidden === "string") hidden = readHidden(p.arguments.hidden); if (!waits) chosenView = String(p.arguments?.view || chosenView); draw(); if (waits) refresh(); },
-  "ui/notifications/host-context-changed": paint,
-};
-window.addEventListener("message", event => {
-  if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
-  const { id, method, params, result, error } = event.data;
-  if (method) {
-    HEARD[method]?.(params || {});
-    if (id !== undefined) {
-      if (method === "ui/resource-teardown") clearInterval(ticking);
-      if (method === "ui/resource-teardown" || method === "ping") send({ id, result: {} });
-      else send({ id, error: { code: -32601, message: "Method not found" } });
-    }
-    return;
-  }
-  const wait = calls.get(id);
-  if (!wait) return;
-  calls.delete(id); clearTimeout(wait.timer);
-  if (error) wait.reject(new Error(error.message || "ошибка")); else wait.resolve(result);
-});
-/* Отказ инструмента остаётся данными: в нём названы хозяева сценариев. */
-const call = async (name, args) => { const r = await ask("tools/call", { name, arguments: args }); return { failed: r?.isError === true, data: dataOf(r) }; };
-const line = (r, right) => {
-  const li = el("li"), top = el("div", "top");
-  top.append(el("b", "", r.title || r.what || r.id || r.name || "Дело без названия"), el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
-  li.append(top);
-  if (r.detail && !r.plain) { const d = el("details", "item-detail"); d.append(el("summary", "", "Подробнее"), el("p", "what", r.detail)); li.append(d); }
-  if (r.serves && !r.plain) li.append(el("p", "dim", "Для: " + r.serves));
-  return li;
-};
-const link = url => { const a = el("a", "", "PR " + url.split("/").pop()); a.href = url; a.target = "_blank"; a.rel = "noopener"; a.addEventListener("click", e => { e.preventDefault(); ask("ui/open-link", { url }).catch(() => {}); }); return a; };
-const track = r => {
-  const ol = el("ol");
-  STEPS.forEach((s, i) => { const li = el("li", i < r.step ? "past" : i === r.step ? "now" : "", s); if (i === r.step) li.setAttribute("aria-current", "step"); ol.append(li); });
-  return ol;
-};
-const section = (box, title, rows, draw, said) => {
-  if (!rows.length) return;
-  const ul = el("ul"); rows.forEach(r => ul.append(draw(r)));
-  box.append(el("h2", "", title)); if (said) box.append(el("p", "dim said", said)); box.append(ul);
-};
-/* Ответ владельца: нажатая кнопка сразу выбрана, остальные отступают, потом вопрос сворачивается в строку. */
-const forms = new Map(), picks = new Map(), changing = new Set();
-const choices = (li, r) => {
-  const box = el("div", "answers"), own = el("form"), text = el("input"), said = el("p", "warn");
-  const answer = async (choice, pressed) => {
-    const parts = [...li.querySelectorAll("button,input")];
-    const button = pressed || el("button", "", choice);
-    if (!pressed) { box.append(button); button.disabled = true; }
-    box.querySelectorAll(".picked").forEach(x => x.classList.remove("picked"));
-    parts.forEach(x => { x.disabled = true; }); button.classList.add("picked"); box.classList.add("sent"); own.hidden = true; said.textContent = "";
-    try {
-      const { failed, data } = await call("goal_set", { topic: r.topic, me: "owner", id: r.id, choice: { answer: choice, question: r.question } });
-      if (failed) throw new Error(data?.message || data?.code || "отказ");
-      if (data?.changed === false && choice !== r.answer) throw new Error("на этот вопрос уже ответили, или его изменили");
-      setTimeout(() => { picks.set(askKey(r), { answer: choice, at: r.at }); changing.delete(askKey(r)); forms.clear(); draw(); refresh(); }, 600);
-    } catch (e) {
-      said.textContent = "Ответ не дошёл: " + e.message + ". Нажмите ещё раз.";
-      parts.forEach(x => { x.disabled = false; }); button.classList.remove("picked"); box.classList.remove("sent"); own.hidden = false;
-      if (!pressed) button.remove();
-    }
-  };
-  [...new Set([...r.options, ...(r.answer ? [r.answer] : [])])].forEach(option => {
-    const b = el("button", option === r.answer ? "picked" : "", option); b.type = "button";
-    b.addEventListener("click", () => answer(option, b)); box.append(b);
-  });
-  text.placeholder = r.options.length ? "Или свой ответ" : "Ваш ответ"; text.setAttribute("aria-label", "Свой ответ"); text.maxLength = 500; text.required = true;
-  own.append(text, el("button", "", "Ответить"));
-  own.addEventListener("submit", e => { e.preventDefault(); if (text.value.trim()) answer(text.value.trim()); });
-  said.setAttribute("role", "status");
-  li.append(box, own, said);
-};
-const decide = r => {
-  const key = JSON.stringify([r.topic, r.id, r.title, r.question, r.options]);
-  if (forms.has(key)) return forms.get(key);
-  const li = el("li");
-  if (r.title) li.append(el("b", "", r.title), el("p", "dim", [r.topic, r.id, "ждёт " + r.age].filter(Boolean).join(" · ")), el("p", "ask", r.question));
-  else li.append(el("p", "ask", r.question), el("p", "dim", about(r)));
-  choices(li, r);
-  forms.set(key, li);
-  return li;
-};
-const told = r => {
-  const key = askKey(r), li = el("li"), top = el("div", "told"), open = changing.has(key);
-  if (open && forms.has(key)) return forms.get(key);
-  top.append(el("span", "", r.question), el("b", "", "✓ " + r.answer));
-  if (r.known) { const b = el("button", "", open ? "Оставить как есть" : "Изменить"); b.type = "button"; b.addEventListener("click", () => { if (!changing.delete(key)) changing.add(key); forms.delete(key); draw(); }); top.append(b); }
-  li.append(top);
-  if (open) { choices(li, r); forms.set(key, li); }
-  return li;
-};
-/* «Сказать своё»: слово владельца ветке. Пастух записывает его как слова владельца и сразу зовёт решить. */
-const sayForms = new Map();
-const sayTo = n => {
-  if (sayForms.has(n.key)) return sayForms.get(n.key);
-  const box = el("div", "say"), open = el("button", "", "Сказать своё"), own = el("form"), text = el("input"), said = el("p", "dim");
-  open.type = "button"; open.setAttribute("aria-expanded", "false"); own.hidden = true; said.setAttribute("role", "status");
-  open.addEventListener("click", () => { own.hidden = !own.hidden; open.setAttribute("aria-expanded", String(!own.hidden)); if (!own.hidden) text.focus(); });
-  const pass = async words => {
-    const parts = box.querySelectorAll("button,input");
-    parts.forEach(p => { p.disabled = true; });
-    said.className = "dim"; said.textContent = "Передаю: " + words;
-    try {
-      const { failed, data } = await call("goal_set", { topic: n.topic, me: "owner", id: n.id, say: words });
-      if (failed) throw new Error(data?.message || data?.code || "отказ");
-      said.textContent = "Передано. Ветка ждёт решения с учётом ваших слов.";
-      setTimeout(() => { sayForms.delete(n.key); refresh(); }, 2500);
-    } catch (e) {
-      said.className = "warn"; said.textContent = "Не дошло: " + e.message + ". Нажмите ещё раз.";
-      parts.forEach(p => { p.disabled = false; });
-    }
-  };
-  const quick = words => { const b = el("button", "", words); b.type = "button"; b.addEventListener("click", () => pass(words)); return b; };
-  text.placeholder = "Например: изменить цель на …"; text.setAttribute("aria-label", "Ваши слова для «" + n.title + "»"); text.maxLength = 500; text.required = true;
-  own.append(text, el("button", "", "Передать"), quick("Это важнее"), quick("Остановить это"));
-  own.addEventListener("submit", e => { e.preventDefault(); if (text.value.trim()) pass(text.value.trim()); });
-  box.append(open, own, said);
-  sayForms.set(n.key, box);
-  return box;
-};
-const mark = (kind, more = "") => { const m = el("span", "mark k-" + kind + more); m.setAttribute("aria-hidden", "true"); return m; };
-const gaugeOf = g => {
-  const box = el("div", "gauge"), ends = el("div", "ends"), now = el("span");
-  if (g.what) { const w = el("div", "what", g.what); w.title = g.what; box.append(w); }
-  if (g.at !== null) { const bar = el("div", "bar"), done = el("i"); bar.style.setProperty("--at", g.at * 100 + "%"); done.style.width = g.at * 100 + "%"; bar.append(done); box.append(bar); }
-  now.append("сейчас ", el("b", "", g.now || g.start || "не считали"));
-  /* Полоска идёт от начала к цели, поэтому начало подписано. */
-  if (g.at !== null) { box.lastChild.before(now); ends.append(el("span", "", "было " + g.start)); } else ends.append(now);
-  ends.append(el("span", "", "цель: " + (g.target || "не названа"))); box.append(ends);
-  return box;
-};
-const toggles = (button, key, apply) => {
-  const show = () => { button.setAttribute("aria-expanded", String(opened.has(key))); apply(opened.has(key)); };
-  button.type = "button";
-  button.addEventListener("click", () => { if (!opened.delete(key)) opened.add(key); show(); });
-  show();
-};
-/* Узел цели или направления: картинка сразу, слова по нажатию. */
-const knot = (n, cls, onOpen = () => {}) => {
-  const box = el("div", "knot" + (n.context ? "" : " k-" + n.kind) + cls), face = el("button", "face"), more = el("div", "more"), { did, rest } = dotsOf(n);
-  if (!n.context) face.append(mark(n.kind));
-  face.append(el("b", "", n.title || n.id));
-  if (!n.context) face.append(el("span", "sr", n.status));
-  box.append(face);
-  if (n.gauge) box.append(gaugeOf(n.gauge));
-  if (cls !== " goal" && did + rest.length) {
-    const dots = el("div", "dots"); dots.setAttribute("aria-hidden", "true");
-    for (let i = 0; i < Math.min(did, 24); i++) dots.append(mark("done", " did"));
-    if (did > 24) dots.append(el("span", "dim did", "+" + (did - 24)));
-    rest.forEach(kind => dots.append(mark(kind, " rest"))); box.append(dots);
-  }
-  [!n.context && n.status + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note, n.detail].filter(Boolean)
-    .forEach(text => more.append(el("p", "what detail", text)));
-  more.append(sayTo(n)); box.append(more);
-  toggles(face, n.key, open => { more.hidden = !open; box.classList.toggle("open", open); onOpen(open); });
-  return box;
-};
-const SHOWN = 6;
-const twigs = (key, kids) => {
-  const ul = el("ul", "twigs"), rest = [];
-  kids.forEach((k, i) => {
-    const li = el("li"), face = el("button", "leaf"), note = el("div", "more");
-    if (!k.context) face.append(mark(k.kind));
-    face.append(el("span", "", k.title || k.id));
-    if (!k.context) face.append(el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
-    [!k.context && k.status, k.measure, k.note, k.detail].filter(Boolean).forEach(text => note.append(el("p", "what detail", text)));
-    toggles(face, k.key, open => { note.hidden = !open; });
-    li.append(face, note); if (k.kids.length) li.append(twigs(k.key, k.kids));
-    if (k.rank >= 0 && i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
-    ul.append(li);
-  });
-  if (rest.length) {
-    const li = el("li"), all = el("button", "all");
-    toggles(all, key + "/all", open => { rest.forEach(x => { x.hidden = !open; }); all.textContent = open ? "Свернуть" : "Ещё " + rest.length; });
-    li.append(all); ul.append(li);
-  }
-  return ul;
-};
-const treeOf = root => {
-  const tree = el("div", "tree " + planView() + (root.kids.length ? "" : " bare")), limbs = el("ul", "limbs");
-  root.kids.forEach(k => { const li = el("li", k.rank < 0 ? "has-work" : ""); li.append(knot(k, "", open => li.classList.toggle("open", open))); if (k.kids.length) li.append(twigs(k.key, k.kids)); limbs.append(li); });
-  tree.append(knot(root, " goal")); if (root.kids.length) tree.append(limbs);
-  return tree;
-};
-/* Вид плана: в ряд или столбиком. Без выбора широкий экран показывает ряд, телефон столбик. */
-let chosenView = ""; try { chosenView = localStorage.getItem("plan-view") || ""; } catch { /* рамка без хранилища: выбор помнит сайт */ }
-const planView = () => viewOf(chosenView, innerWidth);
-const viewsOf = () => {
-  const box = el("div", "views"); box.setAttribute("role", "group"); box.setAttribute("aria-label", "Вид плана");
-  [["row", "В ряд"], ["down", "Столбиком"]].forEach(([view, word]) => {
-    const b = el("button", "", word); b.type = "button"; b.setAttribute("aria-pressed", String(planView() === view));
-    b.addEventListener("click", () => { chosenView = view; try { localStorage.setItem("plan-view", view); } catch { /* см. выше */ } tellHome(); draw(); });
-    box.append(b);
-  });
-  return box;
-};
-const tellHome = () => { if (home) notify("herder/plan", { topic: project, view: chosenView, waits }); };
-window.matchMedia("(min-width:760px)").addEventListener("change", () => draw());
-let hidden = new Set();
-try { hidden = readHidden(localStorage.getItem("progress-hidden-states")); } catch { /* рамка без хранилища */ }
-const filtersOf = counts => {
-  const bar = $("filters"), focused = document.activeElement?.dataset.state;
-  bar.replaceChildren(...["active", "open", "later", "done", "stuck", "ask"].map(kind => {
-    const b = el("button", "legend-count"); b.type = "button"; b.dataset.state = kind;
-    b.setAttribute("aria-pressed", String(!hidden.has(kind)));
-    b.append(mark(kind), WORDS[kind] + " " + counts[kind]);
-    return b;
-  }));
-  if (Object.hasOwn(WORDS, focused)) bar.querySelector('[data-state="' + focused + '"]')?.focus({ preventScroll: true });
-};
-$("filters").addEventListener("click", e => {
-  const kind = e.target.closest("button")?.dataset.state;
-  if (!kind) return;
-  if (!hidden.delete(kind)) hidden.add(kind);
-  if (home) notify("herder/progress-filters", { hidden: [...hidden] });
-  try { localStorage.setItem("progress-hidden-states", JSON.stringify([...hidden])); } catch { /* выбор действует до перезагрузки */ }
-  draw();
-});
-const planned = (box, nodes) => arr(nodes).forEach((n, i) => {
-  const part = el("section", "plan"), top = el("div", "top");
-  top.append(el("h2", "", project ? "План" : "План: " + n.topic)); if (!i) top.append(viewsOf());
-  part.append(top, treeOf(n)); box.append(part);
-});
-const opened = new Set();
-const folded = (box, title, rows, draw) => {
-  if (!rows.length) return;
-  const d = el("details"), ul = el("ul"); d.open = opened.has(title);
-  d.addEventListener("toggle", () => { if (d.open) opened.add(title); else opened.delete(title); });
-  rows.forEach(r => ul.append(draw(r)));
-  d.append(el("summary", "", title + ": " + rows.length), ul); box.append(d);
-};
-function draw() {
-  /* Пока владелец пишет ответ, доска стоит: иначе поле потеряет курсор. */
-  if (!got.tasks || ($("board").contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
-  const seen = settle(view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project), picks);
-  const roots = plan(got.tasks, project), v = filterRows(seen, hidden);
-  filtersOf(legendCounts(got.tasks, project, seen, roots));
-  document.querySelectorAll("#modes button").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.mode === "waits") === waits)));
-  $("done").hidden = waits || hidden.has("done");
-  $("head").textContent = headline(v);
-  const pick = $("project"), names = [...new Set([...v.topics, ...(project ? [project] : [])])].sort();
-  if (pick.dataset.names !== names.join()) {
-    pick.dataset.names = names.join();
-    pick.replaceChildren(new Option("Все проекты", ""), ...names.map(n => new Option(n, n)));
-  }
-  pick.value = project;
-  const box = el("div");
-  if (waits) return drawMap(box, v);
-  const noRuns = !got.waiting;
-  section(box, "Ждёт вашего решения", v.asks, decide);
-  folded(box, "Вы ответили", v.answered, told);
-  const activityNow = activity(got.goals, got.tasks, Date.now());
-  const distinct = rows => rows.filter(r => !activityNow.mirrored.has(activityKey(r.topic, r.id)));
-  whoDoesWhat(box, activityNow, got.tasks, noRuns ? [] : seen.work, { el, track, link, folded, openChat: url => ask("ui/open-link", { url }).catch(() => {}) });
-  planned(box, filterPlan(roots, hidden));
-  folded(box, "Сейчас в работе", distinct(v.work), r => {
-    const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
-    if (!noRuns && r.step !== null) {
-      li.append(track(r));
-      if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));
-      if (r.pr) li.append(link(r.pr));
-    }
-    return li;
-  });
-  folded(box, "Застряло", distinct(v.stuck), r => { const li = line({ ...r, detail: [r.note, r.detail].filter(Boolean).join("\n") }, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); return li; });
-  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
-  folded(box, "В очереди", v.queue.filter(r => r.kind === "open"), waiting);
-  folded(box, "Отложено", v.queue.filter(r => r.kind === "later"), waiting);
-  folded(box, "Агенты ведут сами", distinct(v.rest), waiting);
-  folded(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
-  folded(box, "Сбои за сутки", v.failed, r => line({ ...r, detail: r.error }, r.age + " назад"));
-  /* Каждая минута перерисовывает доску: ряд остаётся там, куда его пролистали. */
-  const slid = [...$("board").querySelectorAll(".row")].map(x => x.scrollLeft);
-  document.querySelector("main").classList.toggle("wide", !!box.querySelector(".tree.row:not(.bare)"));
-  $("board").replaceChildren(box);
-  $("board").querySelectorAll(".row").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
-  fresh();
-}
-function fresh() {
-  $("fresh").textContent = "Данные на " + new Date(stamp).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" }) + ". Обновляется само раз в минуту, модель не тратится.";
-}
-/* «Кто кого ждёт» рисует waits.html; места карточек считаются, когда они уже на странице. */
-function drawMap(box, v) {
-  const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
-  const map = filteredWaitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now(), got.callbacks, got.questions, got.resources, got.externalWaits), project, hidden);
-  $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
-  if (got.callbacksComplete !== true) $("head").textContent += " · callback: неполные данные";
-  if (got.resourcesComplete !== true) $("head").textContent += " · ресурсы: неполные данные";
-  if (got.questionsComplete !== true) $("head").textContent += " · вопросы: неполные данные";
-  const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
-  const board = $("board"), active = document.activeElement;
-  const focusKey = board.contains(active) ? active.dataset.waitFocus : null;
-  const slid = [...board.querySelectorAll(".map")].map(x => x.scrollLeft);
-  const chainsScrolled = board.querySelector(".wait-chains")?.scrollTop || 0;
-  document.querySelector("main").classList.add("wide");
-  board.replaceChildren(box); place();
-  board.querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
-  const chainList = board.querySelector(".wait-chains");
-  if (chainList) chainList.scrollTop = chainsScrolled;
-  if (focusKey) [...board.querySelectorAll("[data-wait-focus]")]
-    .find(x => x.dataset.waitFocus === focusKey)?.focus({preventScroll:true});
-  fresh();
-}
-function mode(on) { waits = on; tellHome(); draw(); if (on) refresh(); }
-$("modes").addEventListener("click", e => { const b = e.target.closest("button"); if (b) mode(b.dataset.mode === "waits"); });
-async function read(name, tool, input, take, waitSnapshot = got) {
-  try {
-    const { failed, data } = await call(tool, input);
-    if (failed) throw new Error(data?.message || data?.code || "отказ");
-    got[name] = arr(data?.[take]); delete bad[name];
-    if (tool === "goal_list") {
-      everywhere = arr(data.topics); got.goals = arr(data.goals);
-      Object.assign(waitSnapshot, { questions: arr(data.waitQuestions), questionsComplete: data.waitQuestionsComplete === true,
-        resources: arr(data.waitResources), resourcesComplete: data.waitResourcesComplete === true });
-    }
-  } catch (e) {
-    bad[name] = e.message;
-    if (tool === "goal_list") { waitSnapshot.questions = []; waitSnapshot.questionsComplete = false; waitSnapshot.resources = []; waitSnapshot.resourcesComplete = false; }
-  }
-}
-async function findHosts() {
-  try {
-    const { data } = await call("workflow_runs", { state: "waiting", limit: 1 });
-    hosts = hostsOf(data);
-    if (!hosts.length) hosts = [null];
-  } catch (e) { bad.runs = e.message; }
-}
-/* Запросы идут по одному: окошко не занимает очередь пастуха. */
-async function runs(state, limit, more = {}) {
-  const rows = [];
-  let answered = false;
-  for (const host of hosts || []) {
-    const name = state + "/" + (host || "");
-    await read(name, "workflow_runs", { ...(host ? { instance_ref: host } : {}), state, limit, ...more }, "runs");
-    if (got[name]) { answered = true; rows.push(...got[name]); }
-  }
-  if (answered) got[state] = once(rows);
-}
-let busy = false, runsBusy = false, again;
-async function refresh() {
-  if (busy || document.hidden || (waits && runsBusy)) return;
-  busy = true;
-  const paired = waits, waitSnapshot = {}, args = { brief: false, recentGoals: true };
-  const list = async () => {
-    await read("tasks", "goal_list", paired ? { ...args, waitQuestions: true, waitResources: true } : args, "tasks", waitSnapshot);
-    if (paired && bad.tasks) await read("tasks", "goal_list", args, "tasks", waitSnapshot);
-    if (!bad.tasks) stamp = Date.now();
-    else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
-  };
-  const slow = async () => {
-    if (runsBusy) return;
-    runsBusy = true;
-    try {
-      delete bad.runs;
-      if (!hosts) await findHosts();
-      await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
-      if (paired) {
-        await runs("merges", 1, { name: "merge-green", state: "completed" });
-        await readCallbacks(waitSnapshot, call);
-        Object.assign(got, waitSnapshot);
-      }
-    } finally { runsBusy = false; }
-  };
-  const show = () => {
-    const why = Object.values(bad)[0] || "";
-    $("problem").textContent = trouble(why, stamp, Date.now());
-    $("problem").title = why;
-    draw();
-  };
-  try { await pass(async () => { try { await list(); } finally { if (!paired) busy = false; } }, slow, show, paired); }
-  finally { if (paired) busy = false; }
-  /* Отказ пастуха длится секунды: спрашиваем снова раньше, чем через минуту. */
-  if (Object.values(bad)[0]) { clearTimeout(again); again = setTimeout(refresh, 15000); }
-}
-$("project").addEventListener("change", e => { project = e.target.value; tellHome(); draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
-$("showDone").addEventListener("click", async () => {
-  const button = $("showDone"), midnight = new Date().setHours(0, 0, 0, 0), rows = [], missed = [];
-  button.disabled = true;
-  const names = project ? [project] : everywhere;
-  for (const [i, topic] of names.entries()) {
-    $("doneSaid").textContent = `Читаю ${topic}, ${i + 1} из ${names.length}`;
-    const answer = await call("goal_list", { topic, all: true }).catch(() => ({ failed: true }));
-    if (answer.failed) missed.push(topic); else rows.push(...doneToday(answer.data?.tasks, midnight));
-  }
-  rows.sort((a, b) => b.at - a.at);
-  const box = el("div");
-  section(box, "Готово сегодня: " + rows.length, rows, r => { const li = line(r, r.topic + " · " + new Date(r.at).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })); if (r.pr.startsWith("https://")) li.append(link(r.pr)); return li; });
-  $("doneList").replaceChildren(box);
-  $("doneSaid").textContent = missed.length ? "Не удалось прочитать: " + missed.join(", ") : rows.length ? "" : "Сегодня пока ничего не закрыто.";
-  button.disabled = false; button.textContent = "Обновить готовое за сегодня";
-});
-new ResizeObserver(() => { const { width, height } = document.querySelector("main").getBoundingClientRect(); notify("ui/notifications/size-changed", { width: Math.ceil(width), height: Math.ceil(height) }); }).observe(document.querySelector("main"));
-document.addEventListener("visibilitychange", refresh);
-(async () => {
-  try {
-    const host = await ask("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "herder-progress", version: "1.0.0" }, appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] } });
-    paint(host?.hostContext);
-    home = host?.hostInfo?.name === "agent-herder"; /* сайт пастуха держит выбранный проект в адресе */
-    setTimeout(() => { if (!got.tasks && !bad.tasks) $("fresh").textContent = "Пастух отвечает дольше обычного. Дела появятся сами, обновлять страницу не нужно."; }, 8000);
-    notify("ui/notifications/initialized");
-  } catch { $("head").textContent = "Прогресс пастуха"; $("problem").textContent = "Этот чат не отвечает окошку. Откройте его в claude.ai или Claude Desktop."; return; }
-  setInterval(refresh, EVERY);
-  refresh();
-})();
-}
 </script>

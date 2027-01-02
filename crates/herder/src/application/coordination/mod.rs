@@ -52,6 +52,12 @@ pub mod mailbox_view;
 #[cfg(unix)]
 pub mod mailbox_wake;
 #[cfg(unix)]
+pub mod pull_reconcile;
+#[cfg(unix)]
+mod delivery_revision;
+#[cfg(unix)]
+mod delivery_queue;
+#[cfg(unix)]
 pub(crate) mod newcomers;
 pub mod owner_notices;
 pub mod offers;

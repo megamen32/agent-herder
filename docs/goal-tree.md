@@ -50,7 +50,7 @@ The existing session inspector also offers “Проверить редакто�
 
 The progress board shows a section «План» above «Сейчас в работе» when the project has a branch: the goal, its directions folded, inside them items and subitems. It is drawn as a tree: the goal, a card for each direction with a bar for how far its measure has come from start to target, and one mark per item (ждёт вас, застряло, в работе, в очереди, отложено, готово); the words come on a press. Two views, remembered: directions in a row under the goal (wide screens) or in a column (phones). `/unfinished?plan=<topic>` opens the plan of one project; `goal_set` and the brief `goal_list` answer this link as `plan`, and the agent gives it to the owner. Each branch says its title, its measure as «было → сейчас → цель», one status (движется, решается следующий шаг, ждёт вас, отложено до …, цель достигнута), «в работе, в очереди, готово» and the last decision. Never a percentage of closed items. «Сказать своё» passes the owner's word to a branch: `goal_set` with `say`, accepted only with `me: "owner"` and only on a branch. The branch then needs a decision at once, and its lead gets the words marked as the owner's.
 
-The same board has a second face, «Кто кого ждёт» (`/unfinished?view=waits`, in a chat `progress_show` with `view: "waits"`): a map over all projects of what waits for what. What holds stands left with the number of items that hang on it, what waits stands to the right. An item waits through `after`; through `until` in words when its holder follows an open item; and through GitHub, when its note names a PR that merge-green last saw in checks. Items that wait for the same and hold the same are one pile, a wait already said through another item is not drawn twice, a circle is cut and marked, and finished items disappear with the next reading. Free items are not on it. A call that changes only an item's `title` keeps the time of its last movement, so «без новостей … ч» stays true.
+The same board has a second face, «Кто кого ждёт» (`/unfinished?view=waits`, in a chat `progress_show` with `view: "waits"`): a map over all projects of what waits for what. What holds stands left with the number of items that hang on it, what waits stands to the right. An item waits through `after`; through `until` in words when its holder follows an open item; and through GitHub, when it has a named PR wait (or merge-green last saw its PR in checks). Items that wait for the same and hold the same are one pile, a wait already said through another item is not drawn twice, a circle is cut and marked, and finished items disappear with the next reading. Free items are not on it. A call that changes only an item's `title` keeps the time of its last movement, so «без новостей … ч» stays true.
 
 ## Put-off work
 
@@ -66,7 +66,11 @@ If `goal_set` sets the date for you, its `hint` tells you the date and how to ov
 
 Only an explicit \`needsOwner\` question with options goes on the board as a decision for the owner. Its mail goes to \`claude-goal-tree\`, not to the owner. A bare mark or question without options stays with a reviewer to sort out. Herder does not infer a blocking reason from a note.
 
-**What an agent put off** with `until` is **Later** and nobody is offered it until its `due`. Then it needs a decision, like a branch: its lead gets one letter, or a planner starts. The planner's prompt names the condition and the reason; it starts the work (`until: ""`, state open, no assignee), puts it off again with a fresh reason (a week later, or on the new `due`), or asks the owner if only the owner can know. An older item without a date is looked at 7 days after its last change. The planner's answer on such an item is a decision, never its proof of work. Put-off items under a branch are listed in each decision prompt of that branch with their conditions (`Put off … until: …`).
+**A pull request is a wait, not a blockage.** A hand-out worker returns as soon as its finished PR is pushed. The item waits without a worker for checks and merge, and for Herder's own PRs for the running release to contain the merge commit. A failed check, merge conflict or closure without merging puts the item back to work with the same PR address. Herder reads the named PRs on the owner's mailbox pass (about every two minutes); a temporary read failure is not proof of failure or completion.
+
+Use `until: "https://github.com/OWNER/REPO/pull/42 is merged"` for an item that should **start** at merge. For Agent Herder use `until: "https://github.com/megamen32/agent-herder/pull/42 is merged and rolled out on server-100"` to wait for the installed release too. This event clears `until` and the fallback `due`; any separate `after` dependencies still apply. The plan shows what it is waiting for and who put it off, independently of the assignee.
+
+**What an agent put off** with an ordinary `until` is **Later** and nobody is offered it until its `due`. Then it needs a decision, like a branch: its lead gets one letter, or a planner starts. The planner's prompt names the condition and the reason; it starts the work (`until: ""`, state open, no assignee), puts it off again with a fresh reason (a week later, or on the new `due`), or asks the owner if only the owner can know. An older item without a date is looked at 7 days after its last change. The planner's answer on such an item is a decision, never its proof of work. Put-off items under a branch are listed in each decision prompt of that branch with their conditions (`Put off … until: …`).
 
 An agent that joins a topic with a goal (`mailbox_join`), or calls `goal_list {topic, me}` there first, gets `tree`: two lines, the goal and the direction its own items serve, or the ids of the open directions when it has none. Once per agent and topic (marked in `tree-told.jsonl` beside the topics).
 
@@ -98,3 +102,52 @@ The end goal of herder, in the owner's words: one main coordinator that looks af
 
 - «Веди план через пастуха»: open the project's tree, or create it from the owner's words, and lead it.
 - «Работай через пастуха»: file items for one small goal, under the direction they serve if there is a tree. Said to the lead of a tree without a small goal, it means the plan.
+
+## Written, merged, live, proved
+
+The worker still returns its PR once pushed. The existing mailbox PR reader is
+the only watcher: an open PR is **written**, a GitHub merge is **merged**, and a
+merge contained in the running build is **live**. None of these substitutes for
+an owner item's **proved** check. For Herder the running executable supplies
+the release identity. Other projects use the operator's existing
+`AGENT_HERDER_DELIVERY_CONTAINERS` JSON map. A string value remains an exact
+local Docker name, requiring a running container and a full OCI source
+revision. Universal UserIO does **not** use the old Docker name, even if that
+container runs the requested revision; its designated production workload must
+be configured explicitly.
+
+A Kubernetes map entry is an object, for example (synthetic target):
+`{"owner/repo":{"kind":"k3s","namespace":"example","deployment":"app","container":"server","receipt":"/operator/image-receipt.json"}}`.
+The existing read-only `kubectl` connection must be able to read that exact
+Deployment, its matchLabels-selected Pods and owning ReplicaSet. A complete
+ready/updated/available replica set must be serving the same immutable
+`imageID`; a protected operator/build receipt with full `source_sha` and
+`image_id` must match that running digest (not a mutable image tag, desired
+spec or Deployment revision). If any observation is missing, denied,
+mixed, changed or does not match the receipt, the revision stays unknown.
+No runtime access or deployment settings are granted by this map itself.
+Only the owner's separate real-path check proves acceptance.
+
+An owner item reports \`Live check passed on <revision>: <observed result>\`
+on the owner's actual path. Herder reads the running revision again before
+closing. For work with no deployment, report \`No rollout: <reason>\` and
+\`Check passed on delivered path: <observed result>\`. A service outside the
+two defaults can use \`Rollout required: <path>\` in its PR report. If the project
+has no rollout reader, merge is displayed as merge, not live. An item without a
+successful owner acceptance stays open; a worker does not hold a slot simply
+while waiting for checks, merge, or rollout.
+
+Only an item carrying the owner's words gets a scope comparison, using one
+turn of the configured free mailbox judge. The review compares the report to
+the words, not just the check. It records covered and missing parts. Missing
+work becomes a follow-up leaf in the same direction, and the original waits
+for it. If the judge is unavailable the board says that scope was not verified;
+it does not retry an uncertain send or waive the live acceptance check.
+
+At eight distinct written PRs awaiting checks, merge, repair or rollout in a
+topic, the hand-out prefers PR repair and live acceptance over starting more
+ordinary work. The queue names the project-local reason; urgent items and
+the project planner can still start. There is no separate polling loop or
+cross-project stop. Existing waits with explicit \`until\` still start work only
+after their dependency, and the brief backfill reads recent old hand-out
+reports without reinterpreting years of archived closure notes.

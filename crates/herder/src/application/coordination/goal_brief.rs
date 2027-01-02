@@ -82,7 +82,7 @@ fn rank(channel: &Channel, task: &Task, now_ms: i64) -> (u8, &'static str) {
     match tree::need(channel, task, now_ms) {
         Need::Owner => (0, "owner"),
         Need::Decide { .. } => (1, "decide"),
-        _ if task.goal.state == GoalState::Blocked || tree::counts(channel, task).stuck > 0 => (2, "stuck"),
+        _ if stuck(task) || tree::counts(channel, task).stuck > 0 => (2, "stuck"),
         _ => (3, "moving"),
     }
 }
@@ -170,10 +170,14 @@ fn render(all: &BTreeMap<Key, Branch>, order: &[Key], shown: &BTreeSet<Key>, key
     value
 }
 
+fn stuck(task: &Task) -> bool {
+    task.goal.state == GoalState::Blocked && super::channel::pull_wait::current(task).is_none()
+}
+
 /// Items of a topic without a tree, in one line.
 fn plain(topic: &str, channel: &Channel) -> Value {
     let open: Vec<&Task> = channel.tasks.values().filter(|task| task.goal.state.open()).collect();
-    let stuck = open.iter().filter(|task| task.goal.state == GoalState::Blocked).count();
+    let stuck = open.iter().filter(|task| stuck(task)).count();
     let owner = open.iter().filter(|task| task.needs_owner).count();
     json!({"topic": topic, "open": open.len(), "stuck": stuck, "owner": owner})
 }

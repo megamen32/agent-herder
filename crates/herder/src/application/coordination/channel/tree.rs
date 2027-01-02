@@ -161,7 +161,10 @@ fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, boo
         return (need == Need::Owner, matches!(need, Need::Decide { .. }));
     }
     // The same as `leaf(..)` without reading the others.
-    let waits = child.needs_owner || super::remind::come(child, now_ms);
+    if super::pull_wait::current(child).is_some() || super::delivery_review::pending(child) {
+        return (false, false);
+    }
+    let waits = child.needs_owner || super::remind::come(child, now_ms) || child.goal.state == GoalState::Blocked;
     let look = child.goal.state == GoalState::Open && look_at(child).is_some_and(|at| at <= now_ms);
     (waits, look && !waits)
 }
@@ -180,6 +183,9 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     }
     if task.owner_said.is_some() {
         return Need::Decide { reason: OWNER_SAID };
+    }
+    if super::pull_wait::current(task).is_some() || super::delivery_review::pending(task) {
+        return Need::Later;
     }
     if let Some(at) = look_at(task) {
         return if at > now_ms { Need::Later } else { Need::Decide { reason: CONDITION } };
@@ -200,7 +206,9 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     let deciding = states.iter().any(|(_, deciding)| *deciding);
     // Put-off work moves nothing: only put-off items under it ask for a
     // decision, unless the branch was itself decided after the last change below.
-    let put_off = !open.is_empty() && open.iter().all(|child| waits_for_time(child, now_ms));
+    let put_off = !open.is_empty() && open.iter().all(|child| {
+        super::pull_wait::current(child).is_none() && waits_for_time(child, now_ms)
+    });
     let reason = if under.is_empty() {
         Some(NOTHING_UNDER)
     } else if open.is_empty() {
@@ -235,6 +243,7 @@ pub fn counts(channel: &Channel, task: &Task) -> Counts {
     for child in children(channel, task) {
         match child.goal.state {
             _ if child.needs_owner && child.goal.state.open() => counts.stuck += 1,
+            GoalState::Blocked if super::pull_wait::current(child).is_some() => counts.open += 1,
             GoalState::Blocked => counts.stuck += 1,
             GoalState::Open => counts.open += 1,
             GoalState::Active => counts.active += 1,

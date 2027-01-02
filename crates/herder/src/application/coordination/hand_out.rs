@@ -72,8 +72,6 @@ pub struct Start {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub router: Option<RouterStart>,
     pub folder: String,
-    /// Other items wait for this one: its PR has to be merged before it is done.
-    pub awaited: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -230,7 +228,9 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let mut planning = false;
     let mut busy = 0;
     let mut free = Vec::new();
+    let mut delivery = super::delivery_queue::Queue::default();
     for (key, task) in &channel.tasks {
+        if task.pull_wait.is_some() && !super::channel::tree::cancelled(channel, task) { delivery.count(task); }
         match standing(channel, task, now_ms) {
             Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
             Standing::Held | Standing::Asked if is_busy(&task) && !slots.only_waits(topic, task) => busy += 1,
@@ -240,7 +240,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         }
     }
     let (chains, gains) = (chains(channel), gains(channel));
-    free.sort_by_cached_key(|(key, task, _)| (!task.urgent, gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
+    free.retain(|(_, task, planner)| !delivery.holds(task, *planner));
+    free.sort_by_cached_key(|(key, task, _)| (!task.urgent, !super::delivery_queue::clears(task), gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let members_free = slots.members_free();
     let mut start = |(_, task, planner): (&String, &Task, bool), full: bool| {
         if planner && planning { return None; }
@@ -286,7 +287,6 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             away,
             router,
             folder,
-            awaited: super::channel::waited_for(channel, &task.id),
         }))
     };
     // An urgent item begins above the number of the project as well.
@@ -320,7 +320,7 @@ pub(super) const LIST_PART: &str = " and do not change the shared list; that is 
 pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you. Where the item names files or a language, it wins over a general rule of the repository: do it and say so in the PR. Every code step is atomic or safe to repeat and its state can be read back; make it so and finish the work, never leave a state \"outcome unknown, not repeated\", and add no checks nobody asked for. Build and test only with the ordinary command from PATH: it finds room on this machine or tells you that there is none now. Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
 
 /// The worker ends with its PR (owner, 30.12): later breakage goes to a fresh one.
-const PR_PART: &str = "If the item ends in a PR, test the change as far as this machine lets you, push (where the repository has scripts/local-prepush.py, through it if you can: `python3 scripts/local-prepush.py --repo OWNER/REPO --branch BRANCH`), open the PR ready for review (no draft) and answer done with its address (https://github.com/OWNER/REPO/pull/N) in pr. Answer in checked what really ran on your last commit: tests (the narrow tests of the change passed), compiled (it only compiled), no_code (nothing to compile or test) or nothing; name the command and the machine in result. When this machine takes no builds now and nothing ran, leave the PR a draft and answer nothing: one machine at GitHub compiles it, and a fresh worker repairs what is red. Do not wait for CI or the merge: whatever breaks later goes to a fresh worker.";
+const PR_PART: &str = "Any changes to repository files need a PR; a local commit is not delivered. If the item ends in a PR, test the change as far as this machine lets you, push (where the repository has scripts/local-prepush.py, through it if you can: `python3 scripts/local-prepush.py --repo OWNER/REPO --branch BRANCH`), open the PR ready for review (no draft) and answer done with its address (https://github.com/OWNER/REPO/pull/N) in pr. Answer in checked what really ran on your last commit: tests (the narrow tests of the change passed), compiled (it only compiled), no_code (nothing to compile or test for this change) or nothing; name the command and the machine in result. If no repository files changed and there is no PR, use checked: no_code and report any verification in result. When this machine takes no builds now and nothing ran, leave the PR a draft and answer nothing: one machine at GitHub compiles it, and a fresh worker repairs what is red. Do not wait for CI or the merge: whatever breaks later goes to a fresh worker.";
 
 /// What the worker needs and nothing else.
 fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
@@ -339,6 +339,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
         Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and a branch whose name contains `{}` for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.", task.id)),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
         Some(PR_PART.into()),
+        super::channel::delivery_review::worker_instruction(channel, task),
         Some(ANSWER_PART.into()),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
@@ -368,6 +369,8 @@ pub enum Ended {
 pub struct Answer {
     pub outcome: Ended,
     pub result: String,
+    #[serde(default)]
+    pub checked: Option<Checked>,
     /// How many times the worker was asked again in this run.
     #[serde(default)]
     pub again: u32,
@@ -377,6 +380,15 @@ pub struct Answer {
     /// With `quota`: when the provider lets the last model work again, in ms.
     #[serde(default)]
     pub until: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Checked {
+    Tests,
+    Compiled,
+    NoCode,
+    Nothing,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -613,11 +625,10 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_ends_with_its_pr_and_only_an_awaited_item_waits_for_the_merge() {
+    fn a_worker_ends_with_its_pr_even_if_other_items_wait_for_it() {
         let file = item("api", r#","size":"S""#) + &item("alone", r#","size":"S""#) + &item("ui", r#","size":"S","after":["API"]"#);
         let starts = startable(configured, &fold(&file), "p", &models(), 9, 0, "r1", &[], &mut Slots::default());
-        let awaited: Vec<_> = starts.iter().map(|start| (start.id.as_str(), start.awaited)).collect();
-        assert_eq!(awaited, [("api", true), ("alone", false)]);
+        assert_eq!(starts.iter().map(|start| start.id.as_str()).collect::<Vec<_>>(), ["api", "alone"]);
         for part in ["with its address (https://github.com/OWNER/REPO/pull/N) in pr", "whatever breaks later goes to a fresh worker"] {
             assert!(starts[0].prompt.contains(part), "{}", starts[0].prompt);
         }
@@ -754,7 +765,7 @@ mod tests {
             ("L", Ended::Quota, GoalState::Open, None, Some(""), Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
-            let answer = Answer { outcome, result: "why".into(), again: 0, gpt_refused: false, until: (outcome == Ended::Quota).then_some(1_798_941_982_000) };
+            let answer = Answer { outcome, result: "why".into(), checked: None, again: 0, gpt_refused: false, until: (outcome == Ended::Quota).then_some(1_798_941_982_000) };
             let got = change(&channel.tasks["a"], &answer, 0);
             assert_eq!(tried(&answer, &got), expected);
             assert_eq!((got.state, got.size, got.assignee.as_deref()), (state, next, assignee), "{size} {outcome:?}");
@@ -773,7 +784,7 @@ mod tests {
     /// 30.12: an item went back to its author by letter four times, each time after the author had freed it.
     #[test]
     fn an_item_goes_to_fresh_workers_before_its_author_hears_of_it() {
-        let answer = |outcome| Answer { outcome, result: "why".into(), again: 0, gpt_refused: false, until: None };
+        let answer = |outcome| Answer { outcome, result: "why".into(), checked: None, again: 0, gpt_refused: false, until: None };
         for outcome in [Ended::Lost, Ended::NotDone, Ended::Broken] {
             for (tries, state, assignee, next) in [
                 (0, GoalState::Open, "", 1), (1, GoalState::Open, "", 2), (2, GoalState::Blocked, "lead", 3), (3, GoalState::Blocked, "lead", 4),

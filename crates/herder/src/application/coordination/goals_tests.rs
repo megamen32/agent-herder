@@ -38,7 +38,7 @@ fn page_quotes_what_agents_wrote() {
 
 #[test]
 fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
-    let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), again: 1, gpt_refused: false, until: None };
+    let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), checked: None, again: 1, gpt_refused: false, until: None };
     for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
         let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
         let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
@@ -54,7 +54,7 @@ fn an_answer_for_a_previous_brief_is_not_applied() {
         let file = format!(r#"{{"type":"task","id":"a","from":"lead","assignee":"w1","state":"active","size":"S","text":"do","check":"new check","note":"previous progress"{planned}}}"#);
         let channel = fold(&file);
         for outcome in [hand_out::Ended::Done, hand_out::Ended::Lost] {
-            let answer = hand_out::Answer { outcome, result: "proof for the old check".into(), again: 0, gpt_refused: false, until: None };
+            let answer = hand_out::Answer { outcome, result: "proof for the old check".into(), checked: None, again: 0, gpt_refused: false, until: None };
             let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
             let line = answered(&channel, line, Some(&answer), Some(&version), 0);
             let updated = fold(&format!("{file}\n{}", super::super::channel::render_entry(&super::super::channel::Entry::Task(line))));
@@ -78,7 +78,7 @@ fn an_answer_for_a_previous_brief_is_not_applied() {
 #[test]
 fn a_quota_answer_frees_the_item_until_the_reset_unless_somebody_else_has_it() {
     let until = 1_798_941_982_000;
-    let answer = hand_out::Answer { outcome: hand_out::Ended::Quota, result: "glm".into(), again: 0, gpt_refused: true, until: Some(until) };
+    let answer = hand_out::Answer { outcome: hand_out::Ended::Quota, result: "glm".into(), checked: None, again: 0, gpt_refused: true, until: Some(until) };
     for (holder, freed) in [("herder-hands-r0", true), ("dot", false)] {
         let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S","state":"active","assignee":"{holder}","at":"1970-01-01T00:00:00Z"}}"#) + "\n";
         let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
@@ -99,7 +99,7 @@ fn a_gpt_refusal_is_kept_on_planned_items_too() {
     for planned in [r#""level":"goal""#, r#""until":"after the move""#] {
         for (refused, holder, kept) in [(true, "herder-hands-r0", true), (false, "herder-hands-r0", false), (true, "dot", false)] {
             let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","state":"active","assignee":"{holder}",{planned}}}"#) + "\n";
-            let answer = hand_out::Answer { outcome: hand_out::Ended::Done, result: "why".into(), again: 0, gpt_refused: refused, until: None };
+            let answer = hand_out::Answer { outcome: hand_out::Ended::Done, result: "why".into(), checked: None, again: 0, gpt_refused: refused, until: None };
             let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
             let line = answered(&fold(&file), line, Some(&answer), None, 0);
             let channel = fold(&(file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n"));
@@ -124,7 +124,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     let free = file.replace(r#","state":"active","assignee":"herder-hands-r0""#, "");
     let before = &starts(&free)[0];
     assert_eq!(json!(before.away), json!([{"instance": "oc", "model": "zai/glm"}]), "the places to move to at once");
-    let answer = hand_out::Answer { outcome: hand_out::Ended::Refused, result: "cyber_policy".into(), again: 0, gpt_refused: true, until: None };
+    let answer = hand_out::Answer { outcome: hand_out::Ended::Refused, result: "cyber_policy".into(), checked: None, again: 0, gpt_refused: true, until: None };
     let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
     let line = answered(&fold(&file), line, Some(&answer), None, 0);
     let reread = file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n";
@@ -214,6 +214,34 @@ fn follow_is_read_as_a_value_or_as_its_word() {
         assert_eq!(read, expected, "{follow}");
     }
     assert_eq!(refusal::arguments::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
+}
+
+#[test]
+fn a_finished_pull_request_waits_instead_of_closing_the_item_or_holding_a_worker() {
+    let c = fold(r#"{"type":"task","id":"a","from":"lead","text":"do","state":"active","assignee":"herder-hands-r0"}"#);
+    let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"herder-hands-r0"})).unwrap();
+    let url = "https://github.com/megamen32/agent-herder/pull/42";
+    let answer = hand_out::Answer {
+        outcome: hand_out::Ended::Done, result: format!("Implemented and pushed.\n{url}"),
+        checked: Some(hand_out::Checked::Tests), again: 0, gpt_refused: false, until: None,
+    };
+    for checked in [Some(hand_out::Checked::Tests), None] {
+        let local = hand_out::Answer {
+            result: "Code committed locally as 711d459.".into(), checked, ..answer.clone()
+        };
+        let local_line = answered(&c, line.clone(), Some(&local), None, 0);
+        assert_eq!(local_line.goal.state, Some(GoalState::Open));
+        assert!(local_line.goal.note.unwrap().starts_with("No PR was reported"));
+        assert!(local_line.pull_wait.is_none());
+    }
+    let line = answered(&c, line, Some(&answer), None, 0);
+    let t = super::super::channel::decide_task(&c, "agent-herder", line,
+        &super::super::channel::Clock { now_ms: 0, at: "1970-01-01T00:00:00Z", new_id: "wait" }).unwrap().task;
+    let value = task_json(&c, "agent-herder", &t, 0);
+    assert_eq!(value["state"], "open");
+    assert_eq!(value["standing"], "pull");
+    assert_eq!(value["pullWait"]["url"], url);
+    assert!(t.assignee.is_none());
 }
 
 #[cfg(unix)]
