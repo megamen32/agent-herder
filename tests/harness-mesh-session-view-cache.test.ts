@@ -1,6 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import {SessionViewCache,cacheRemovals,defaultViewCacheSettings,readViewCacheSettings,type CacheRow,type ViewCacheSettings,type ViewCacheStore} from '../src/web-ui/fleet/view-cache.js';
-function fixture(){let time=1000;let settings:ViewCacheSettings={...defaultViewCacheSettings};const rows=new Map<string,CacheRow>();const store:ViewCacheStore={read:async k=>rows.get(k),commit:async(r,settings,now)=>{const meta=[...rows.values()].filter(row=>row.key!==r?.key);if(r)meta.unshift(r);const remove=cacheRemovals(meta,settings,now);for(const k of remove)rows.delete(k);if(r&&!remove.includes(r.key))rows.set(r.key,r);},clear:async()=>{rows.clear();}};return {cache:new SessionViewCache(store,()=>settings,()=>time),otherCache:new SessionViewCache(store,()=>settings,()=>time),rows,advance:(n:number)=>{time+=n;},settings:(s:ViewCacheSettings)=>{settings=s;}};}
+function fixture(){let time=1000;let settings:ViewCacheSettings={...defaultViewCacheSettings};const rows=new Map<string,CacheRow>();const store:ViewCacheStore={read:async k=>rows.get(k),commit:async(r,settings,now)=>{const meta=[...rows.values()].filter(row=>row.key!==r?.key);if(r)meta.unshift(r);const remove=cacheRemovals(meta,settings,now);for(const k of remove)rows.delete(k);if(r&&!remove.includes(r.key))rows.set(r.key,r);},clear:async()=>{rows.clear();}};const cache=new SessionViewCache(store,()=>settings,()=>time);const otherCache=new SessionViewCache(store,()=>settings,()=>time);cache.authorize('owner');otherCache.authorize('owner');return {cache,otherCache,rows,advance:(n:number)=>{time+=n;},settings:(s:ViewCacheSettings)=>{settings=s;}};}
 const address={hostId:'44',harness:'codex',nativeSessionId:'same'};
 describe('recent read-view cache (fast unit; expected 1s, max 10s)',()=>{
  it('defaults to a day; expires by live-read time, not by repeat opens',async()=>{const f=fixture();await f.cache.put('owner',address,{text:'hello'});f.advance(23*3600000);expect((await f.cache.get<any>('owner',address))?.value.text).toBe('hello');f.advance(3600000);expect(await f.cache.get('owner',address)).toBeUndefined();expect(f.rows.size).toBe(0);});
@@ -26,4 +26,29 @@ it('retains exact hydrated history while merging ordered latest ids and rejects 
   expect(mergeLocalDetailTail({...old,session:foreign},tail)).toEqual(tail);
  }
  expect(mergeLocalDetailTail({...old,messages:Array.from({length:50},(_,i)=>msg(String(i+1)))},{...tail,messages:[msg('50'),msg('51')]}).messages.map(m=>m.id)).toEqual(Array.from({length:50},(_,i)=>String(i+2)));
+});
+
+it('evicts the least recently opened view, not the oldest saved copy', async()=>{
+ const f=fixture();
+ await f.cache.put('owner',address,{text:'keep'});
+ for(let i=0;i<127;i++){f.advance(1);await f.cache.put('owner',{...address,nativeSessionId:String(i)},{text:'other'});}
+ f.advance(1);
+ expect((await f.cache.get('owner',address))?.savedAt).toBe(1000);
+ f.advance(1);
+ await f.cache.put('owner',{...address,nativeSessionId:'new'},{text:'new'});
+ expect((await f.cache.get('owner',address))?.value).toEqual({text:'keep'});
+ expect(await f.cache.get('owner',{...address,nativeSessionId:'0'})).toBeUndefined();
+});
+
+it('does not expose a stored copy before cache identity authorization',async()=>{const f=fixture();f.rows.set(JSON.stringify(['owner','44','codex','same']),{key:JSON.stringify(['owner','44','codex','same']),scope:'owner',savedAt:1000,accessedAt:1000,bytes:18,json:'{"text":"private"}'});const pending=new SessionViewCache({read:async k=>f.rows.get(k),commit:async()=>{},clear:async()=>{}},()=>defaultViewCacheSettings,()=>1000);expect(await pending.get('owner',address)).toBeUndefined();pending.authorize('owner');expect((await pending.get<any>('owner',address))?.value.text).toBe('private');});
+
+it('reports whether pruning another account completed, including a retry after a transient failure', async()=>{
+ let attempts=0;
+ const cache=new SessionViewCache({
+  read:async()=>undefined,commit:async()=>{},clear:async()=>{},
+  retain:async()=>{if(++attempts===1)throw new Error('transaction aborted');},
+ },()=>defaultViewCacheSettings);
+ expect(await cache.retain('owner')).toBeUndefined();
+ expect(await cache.retain('owner')).toBe(true);
+ expect(attempts).toBe(2);
 });

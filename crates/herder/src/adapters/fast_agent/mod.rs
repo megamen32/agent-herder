@@ -1,4 +1,5 @@
 //! Read a Fast Agent session from its explicitly selected native home.
+pub mod archive;
 use herder::{
     application::scoped_stop::mcp_read::ScopedMessageReader,
     domain::address::{InstanceRef, SessionAddress},
