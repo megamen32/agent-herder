@@ -30,6 +30,20 @@ def awaits_rerun(conclusion, base, built_on, tip):
     return conclusion not in ("failure", "success") and base in (built_on, tip)
 
 
+def abandoned_runner(jobs):
+    """A cancelled runner can make only the exact integration summary red.
+
+    Unknown or incomplete job conclusions are not evidence of a runner-only
+    failure; substantive failures (including a failed browser fixture) stay red.
+    """
+    failed = [job for job in jobs if job.get("conclusion") == "failure"]
+    return (any(job.get("conclusion") == "cancelled" for job in jobs)
+            and bool(failed)
+            and all(job.get("name") == "Browser fixture and ChatGPT recovery" for job in failed)
+            and all(job.get("status") == "completed" and job.get("conclusion") in
+                    ("success", "neutral", "skipped", "cancelled", "failure") for job in jobs))
+
+
 def orphaned(batch, base, candidates, age):
     """A published batch with no run at all is dropped once it is old and no longer what would be published."""
     members = batch["group"] + ([batch["probe"]] if batch["probe"] else [])
@@ -49,6 +63,13 @@ def tick(github, mode, candidates, urgent):
             return "waiting for the run of " + tip
         # A workflow GitHub refuses to start is broken by what was joined, like any red check.
         conclusion = "failure" if run["conclusion"] == "startup_failure" else run["conclusion"]
+        if (conclusion == "failure" and run.get("conclusion") == "failure"
+                and run.get("run_attempt") == 1 and base == batch["base"] and base != tip
+                and abandoned_runner(github.run_jobs(run))):
+            # The run attempt is GitHub's durable one-rerun budget. Never
+            # republish the batch, cancel work or blame members on this tick.
+            github.rerun_failed(run, tip)
+            return f"{tip}: abandoned runner; rerun failed jobs once, no member blamed"
         if awaits_rerun(conclusion, base, batch["base"], tip):
             return f"{tip}: {conclusion}; rerun the integration workflow, no member blamed"
         group = batch["group"]
@@ -204,6 +225,26 @@ class GitHub:
                     and run["event"] == "push" and run["head_repository"]["full_name"] == self.repo):
                 return run
         return None
+
+    def run_jobs(self, run):
+        # Attempt-specific, with pagination: omitting a later failed job
+        # could incorrectly classify a red batch as an infrastructure failure.
+        pages = self.api(
+            f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100",
+            "--paginate", "--slurp")
+        jobs = [job for page in pages for job in page["jobs"]]
+        if not pages or any(page["total_count"] != len(jobs) for page in pages):
+            raise CommandError("incomplete integration attempt job list")
+        return jobs
+
+    def rerun_failed(self, run, tip):
+        # A concurrent/manual rerun or a changed integration ref wins.
+        if self.refs("integration").get("integration") != tip:
+            return
+        current = self.api(f"actions/runs/{run['id']}")
+        if (current.get("head_sha") == tip and current.get("status") == "completed"
+                and current.get("conclusion") == "failure" and current.get("run_attempt") == 1):
+            self.api(f"actions/runs/{run['id']}/rerun-failed-jobs", "-X", "POST")
 
     def eligible(self, members):
         for number, sha in members:
