@@ -64,6 +64,7 @@ mod peer;
 mod read_deadline;
 mod session_ops;
 mod types;
+mod versions;
 
 #[cfg(test)]
 mod flat_retry_tests;

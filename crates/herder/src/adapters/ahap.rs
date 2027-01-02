@@ -61,6 +61,7 @@ pub enum AhapError {
     CodexCreateQuotaNotSubmitted,
     CodexInvalidCreateOptions,
     Protocol,
+    VersionMismatch(&'static str),
     Initialization {
         phase: &'static str,
         cause: Box<AhapError>,
@@ -307,6 +308,13 @@ fn rpc(
             if !valid {
                 return Err(protocol_failure(s, method));
             }
+            if method == "initialize" && object["error"]["code"] == -32012 {
+                use crate::wire_versions::{AHAP, compatibility};
+                return Err(compatibility(AHAP, object["error"].pointer("/data/ahapVersion").and_then(Value::as_str))
+                    .error("AHAP major differs: update Herder on this machine",
+                           "AHAP major differs: update this adapter")
+                    .map_or(AhapError::Remote, AhapError::VersionMismatch));
+            }
             return Err(if safe_read(method) {
                 AhapError::Read(ReadFailure::remote_of(&object["error"], method, &read_failure::subject(&s.instance, &params)))
             } else if let Some(failure) = admitted_turn_failed(method, &object["error"]) {
@@ -419,7 +427,7 @@ impl AhapClient {
             .current_dir(&config.cwd)
             .env_clear()
             .envs(env::forwarded(&config.env, env::current))
-            .env("AHAP_VERSION", "0.1")
+            .env("AHAP_VERSION", crate::wire_versions::AHAP)
             .env("AHAP_HARNESS", &config.harness)
             .env("AHAP_ROLE", "adapter")
             .stdin(Stdio::piped())
@@ -485,7 +493,7 @@ impl AhapClient {
         let init = rpc(
             &mut state,
             "initialize",
-            json!({"harness":config.harness,"ahapVersion":"0.1"}),
+            crate::wire_versions::ahap_client_hello(&config.harness),
             deadline.saturating_duration_since(Instant::now()),
             &config.harness,
         )
@@ -495,6 +503,14 @@ impl AhapClient {
         })?;
         if init.get("harness").and_then(Value::as_str) != Some(config.harness.as_str()) {
             return Err(AhapError::Protocol);
+        }
+        use crate::wire_versions::{AHAP, LEGACY, compatibility};
+        let remote = init.get("ahapVersion").map_or(Some(LEGACY), Value::as_str);
+        if let Some(message) = compatibility(AHAP, remote).error(
+            "AHAP major differs: update Herder on this machine",
+            "AHAP major differs: update this adapter",
+        ) {
+            return Err(AhapError::VersionMismatch(message));
         }
         let entries = init
             .pointer("/capabilities/methods")

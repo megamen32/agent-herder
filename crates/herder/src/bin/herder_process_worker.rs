@@ -1,5 +1,9 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() {
+    if herder::wire_versions::version_requested(std::env::args_os().skip(1)) {
+        println!("{}", herder::VERSION);
+        return;
+    }
     herder::process::worker_cli::worker_main();
 }
 

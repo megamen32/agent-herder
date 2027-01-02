@@ -38,8 +38,8 @@ impl OwnerHttp {
             .header(ACCEPT,"application/json, text/event-stream")
             .header("MCP-Protocol-Version",version).header("Mcp-Method","tools/call").header("Mcp-Name",name)
             .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args,"_meta":{
-                "io.modelcontextprotocol/protocolVersion":version,"io.modelcontextprotocol/clientCapabilities":{},
-                "io.modelcontextprotocol/clientInfo":{"name":"agent-herder-fleet","version":"1"}}}}))
+                (crate::wire_versions::PEER_META):crate::wire_versions::peer_hello(), "io.modelcontextprotocol/protocolVersion":version,"io.modelcontextprotocol/clientCapabilities":{},
+                "io.modelcontextprotocol/clientInfo":{"name":"agent-herder-fleet","version":crate::VERSION}}}}))
             .send().await.map_err(|_|"fleet_owner_unavailable")?;
         if !response.status().is_success() {
             return Err(match response.status().as_u16() {
@@ -64,6 +64,8 @@ impl OwnerHttp {
         if result["isError"] == true {
             return Err(match result["structuredContent"]["code"].as_str() {
                 Some("unauthorized" | "permission_denied") => "fleet_permission_denied",
+                Some("fleet_update_caller") => "fleet_update_caller",
+                Some("fleet_update_peer") => "fleet_update_peer",
                 Some("human_stop_active") => "human_stop_active",
                 Some("key_conflict" | "idempotency_conflict" | "request_key_conflict") => {
                     "request_key_conflict"

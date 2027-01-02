@@ -26,6 +26,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 jobs:
   routing:
     name: ${{ inputs.os }}
@@ -111,6 +114,7 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_install_local.py
           python3 -m unittest discover -s tests/native -p test_platform_service.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py
+          python3 -m unittest discover -s tests/native -p test_herder_version.py
           cargo test --locked --manifest-path scripts/harness-bench/report/Cargo.toml
           python3 -m unittest discover -s tests/native -p test_harness_bench.py
           python3 -m unittest discover -s tests/native -p test_main_compiles_mail.py

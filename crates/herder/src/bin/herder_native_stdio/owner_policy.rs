@@ -89,7 +89,7 @@ impl OwnerPolicy {
                 .is_none_or(|node| node == &self.instance.node.0)
                 .then(|| {
                     let mut row = json!({"instance_ref":self.instance.instance_id,
-                        "node_ref":self.instance.node.0,"harness":self.harness});
+                        "node_ref":self.instance.node.0,"harness":self.harness,"herder":herder::wire_versions::peer_hello()});
                     if let Some(capabilities) = capabilities {
                         if let Some(methods) =
                             capabilities.get("methods").and_then(serde_json::Value::as_array)

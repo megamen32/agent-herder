@@ -153,7 +153,8 @@ impl<'a> Profile<'a> {
             caps["quotaWait"] = json!(true);
             caps["quotaRetry429"] = json!(true);
         }
-        json!({"harness":self.harness,"name":self.harness,"capabilities":caps})
+        json!({"harness":self.harness,"name":self.harness,"capabilities":caps,
+            "ahapVersion":crate::wire_versions::AHAP,"adapterVersion":crate::VERSION})
     }
 
     fn call(&self, name: &str, params: Value) -> Result<Call, Fault> {
@@ -171,14 +172,20 @@ impl<'a> Profile<'a> {
 
     fn route(&self, phase: Phase, method: &str, params: Value) -> Result<Action, Fault> {
         match method {
-            "initialize"
-                if phase != Phase::New
-                    || params["harness"] != self.harness
-                    || params["ahapVersion"] != "0.1" =>
-            {
-                Err(PARAMS)
+            "initialize" if phase != Phase::New || params["harness"] != self.harness => Err(PARAMS),
+            "initialize" => {
+                use crate::wire_versions::{AHAP, Compatibility, compatibility};
+                let remote = params.get("supportedAhapVersion").unwrap_or(&params["ahapVersion"]);
+                let fit = compatibility(AHAP, remote.as_str());
+                if let Some(message) = fit.error(
+                    "AHAP major differs: update this adapter",
+                    "AHAP major differs: update Herder on the supervisor",
+                ) {
+                    return Err(Fault { code: -32012, message, data: Some(json!({"ahapVersion":AHAP})) });
+                }
+                if fit != Compatibility::Compatible { return Err(PARAMS); }
+                Ok(Action::Initialized(self.initialize_result()))
             }
-            "initialize" => Ok(Action::Initialized(self.initialize_result())),
             _ if phase == Phase::New => Err(INVALID),
             "shutdown" if params == json!({}) => Ok(Action::Shutdown),
             "shutdown" => Err(PARAMS),

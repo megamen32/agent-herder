@@ -70,7 +70,13 @@ impl MeshdClient {
             // A write is sent only to a peer whose herder service answers;
             // otherwise the failure is known to precede dispatch.
             match self.send(peer, wire::PING, &serde_json::json!({})).await {
-                Ok(_) => {}
+                Ok(pong) => {
+                    use crate::wire_versions::{PEER, LEGACY, compatibility};
+                    let remote = pong["herder"].get("protocolVersion").map_or(Some(LEGACY), Value::as_str);
+                    if let Some(code) = compatibility(PEER, remote).error("fleet_update_caller", "fleet_update_peer") {
+                        return Err(MeshdFailure::Refused(code));
+                    }
+                }
                 Err(MeshdFailure::Refused(code)) => return Err(MeshdFailure::Refused(code)),
                 Err(_) => return Err(MeshdFailure::NoService),
             }

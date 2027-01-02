@@ -12,6 +12,10 @@ fn no_lifecycle_mark(_: &str) -> Option<(AgentStatus, i64)> {
 }
 
 fn main() -> ExitCode {
+    if herder::wire_versions::version_requested(std::env::args_os().skip(1)) {
+        println!("{}", herder::VERSION);
+        return ExitCode::SUCCESS;
+    }
     let vars: Vec<(String, String)> = env::vars().collect();
     let config = match ahap_config::parse(&vars) {
         Ok(config) => config,

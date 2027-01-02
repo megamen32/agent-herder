@@ -1,5 +1,5 @@
 use super::wire::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const PEER: &str = "ab56f645792b4e4a0c93745ba5b252f468087b8087447ec06d975e62e1b94504";
 
@@ -34,7 +34,7 @@ fn reads_get_fresh_task_ids_and_writes_reuse_their_idempotency_key() {
 fn send_body_addresses_the_herder_service_on_the_peer_key() {
     let bytes = send_body(PEER, "t1", "session_list", &json!({"limit":5})).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value, json!({"peer":PEER,"service":"herder","task_id":"t1","body":{"tool":"session_list","arguments":{"limit":5}}}));
+    assert_eq!(value, json!({"peer":PEER,"service":"herder","task_id":"t1","body":{"tool":"session_list","arguments":{"limit":5},"herder":crate::wire_versions::peer_hello()}}));
     assert_eq!(send_body("server-44", "t", "x", &json!({})), Err(MeshdFailure::PeerUnknown));
     assert_eq!(send_body(PEER, "t", "x", &json!({"m":"a".repeat(LIMIT)})), Err(MeshdFailure::TooLarge));
 }
@@ -83,7 +83,7 @@ fn failures_fall_back_only_when_nothing_can_run_twice() {
 #[test]
 fn inbound_envelopes_from_meshd_are_parsed_and_checked() {
     let raw = json!({"peer":PEER,"task_id":"t","body":{"tool":"session_list","arguments":{"limit":1}}}).to_string();
-    assert_eq!(parse_inbound(raw.as_bytes()), Ok(Inbound{peer:PEER.into(),task_id:"t".into(),tool:"session_list".into(),arguments:json!({"limit":1})}));
+    assert_eq!(parse_inbound(raw.as_bytes()), Ok(Inbound{peer:PEER.into(),task_id:"t".into(),tool:"session_list".into(),arguments:json!({"limit":1}),herder:Value::Null}));
     for bad in [
         json!({"peer":"x","task_id":"t","body":{"tool":"a"}}),
         json!({"peer":PEER,"body":{"tool":"a/b"}}),

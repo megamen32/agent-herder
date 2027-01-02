@@ -86,6 +86,7 @@ pub(super) async fn directory(
     #[derive(Default)]
     struct Host {
         live: bool,
+        builds: BTreeMap<String, Value>,
         reason: Option<&'static str>,
         create: Vec<String>,
         unavailable: Vec<String>,
@@ -107,6 +108,9 @@ pub(super) async fn directory(
             }
         };
         host.live = true;
+        if let Some(version) = meta.pointer("/herder/version").and_then(Value::as_str) {
+            host.builds.insert(version.to_owned(), meta["herder"].clone());
+        }
         let methods = meta
             .pointer("/capabilities/methods")
             .and_then(Value::as_array);
@@ -162,6 +166,8 @@ pub(super) async fn directory(
         complete &= host.live;
         let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else{"ready"},
             "createHarnesses":host.create,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
+        let local = (id == fleet.local_host).then(herder::wire_versions::peer_hello);
+        row["builds"] = super::versions::rows(host.builds.into_values().chain(local));
         if let Some(reason) = host.reason {
             row["reason"] = json!(reason);
         }

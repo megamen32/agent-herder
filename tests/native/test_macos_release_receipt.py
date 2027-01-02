@@ -16,7 +16,7 @@ import package_macos
 
 SHA="a"*40
 TARGET="aarch64-apple-darwin"
-VERSION="dev-20261229.0100-aaaaaaaa"
+VERSION="0.3.0-dev.3472+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 class ReceiptTests(unittest.TestCase):
     def stage(self,tmp):
@@ -71,7 +71,7 @@ elif a[:2]==['run','download']:
 elif a[:2]==['release','download']:
  dest=Path(a[a.index('-D')+1])
  (dest/'SOURCE_SHA').write_text(os.environ['FAKE_RELEASE_SHA']+'\\n')
- (dest/'VERSION').write_text('dev-20261229.0100-aaaaaaaa\\n')
+ (dest/'VERSION').write_text('0.3.0-dev.3472+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n')
 elif a[:2]==['release','view']:
  if 'name' in a: print('dev '+os.environ['FAKE_RELEASE_SHA'])
 elif a[:2]==['release','upload']:

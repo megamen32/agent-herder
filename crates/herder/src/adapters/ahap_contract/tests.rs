@@ -83,10 +83,12 @@ fn schemas_cover_both_sides_and_reject_bad_payloads() {
             .unwrap(),
         caps
     );
-    assert!(
-        serde_json::from_value::<InitializeParams>(json!({"ahapVersion":"0.2","harness":"x"}))
-            .is_err()
-    );
+    let minor = json!({"ahapVersion":"0.2","harness":"x"});
+    assert!(serde_json::from_value::<InitializeParams>(minor.clone()).is_ok());
+    assert!(jsonschema::is_valid(
+        &contract_document()["initialize"]["params"],
+        &minor
+    ));
 }
 use std::collections::HashSet;
 #[test]
@@ -125,10 +127,10 @@ fn event_roundtrip() {
     let parsed: HarnessEvent = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(parsed.kind, EventKind::PermissionRequested);
     assert_eq!(serde_json::to_value(parsed).unwrap(), value);
-    assert!(
-        serde_json::from_value::<HarnessEvent>(serde_json::json!({"kind":"bad","harness":"codex"}))
-            .is_err()
-    );
+    assert!(serde_json::from_value::<HarnessEvent>(
+        serde_json::json!({"kind":"bad","harness":"codex"})
+    )
+    .is_err());
 }
 #[test]
 fn params_and_results_roundtrip() {
@@ -141,22 +143,31 @@ fn params_and_results_roundtrip() {
     assert_eq!(serde_json::to_value(result).unwrap(), wire);
 }
 
-
 #[test]
 fn attachment_metadata_opt_in_is_typed_and_preserves_the_normal_session_contract() {
     let spec = by_name("getSession").unwrap();
     let params = json!({"id":"chatgpt::fixture","options":{"attachmentDeliveryOnly":true}});
-    assert_eq!(serde_json::to_value(serde_json::from_value::<GetSession>(params.clone()).unwrap()).unwrap(), params);
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<GetSession>(params.clone()).unwrap())
+            .unwrap(),
+        params
+    );
     assert!(jsonschema::is_valid(&spec.params_schema(), &params));
-    assert!(!jsonschema::is_valid(&spec.params_schema(), &json!({"id":"fixture","options":{"attachmentDeliveryOnly":"true"}})));
+    assert!(!jsonschema::is_valid(
+        &spec.params_schema(),
+        &json!({"id":"fixture","options":{"attachmentDeliveryOnly":"true"}})
+    ));
     let result = spec.result_schema();
     let ordinary = json!({"id":"fixture","harness":"chatgpt","status":"idle","title":"fixture","cwd":"/fixture","hostId":"fixture-host","lastActivity":"2026-01-01T00:00:00Z","needsPermission":false});
     assert!(jsonschema::is_valid(&result, &ordinary));
     let metadata = json!({"id":"fixture","meta":{"attachmentDelivery":{"imageInput":true,"fileInput":true,"maxFiles":16,"maxTotalBytes":2097152}}});
     assert!(jsonschema::is_valid(&result, &metadata));
-    for bad in [json!({"id":"fixture"}),json!({"id":"fixture","meta":{"attachmentDelivery":{}}}),
+    for bad in [
+        json!({"id":"fixture"}),
+        json!({"id":"fixture","meta":{"attachmentDelivery":{}}}),
         json!({"id":"fixture","meta":{"attachmentDelivery":{"imageInput":"true","fileInput":true,"maxFiles":16,"maxTotalBytes":2097152}}}),
-        json!({"id":"fixture","meta":{"attachmentDelivery":{"imageInput":true,"fileInput":true,"maxFiles":0,"maxTotalBytes":2097152}}})] {
+        json!({"id":"fixture","meta":{"attachmentDelivery":{"imageInput":true,"fileInput":true,"maxFiles":0,"maxTotalBytes":2097152}}}),
+    ] {
         assert!(!jsonschema::is_valid(&result, &bad));
     }
     assert!(jsonschema::is_valid(&result, &Value::Null));
