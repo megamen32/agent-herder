@@ -452,3 +452,9 @@ test("a long or machine title becomes one short line, the full text stays in det
   assert.equal(row.title, "Вход в GPT Admin временами отвечает 503 или не отвечает");
   assert.ok(row.detail.includes(long) && row.detail.includes("worker text"));
 });
+
+test("a shared item without a personal goal is named by its title", () => {
+  const [node] = crewPure.crew([{ topic: "t", id: "board", from: "pro100-dot", status: "active", title: "Починить доску", text: "Fix board and verify it" }],
+    [{ topic: "t", id: "board", title: "Починить доску" }]);
+  assert.equal(node.rows[0].brief, "Починить доску");
+});

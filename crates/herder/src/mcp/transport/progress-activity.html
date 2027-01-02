@@ -93,7 +93,7 @@ function crew(live, tasks) {
     if (!nodes.has(name)) nodes.set(name, { name, rows: [], counts: { active: 0, blocked: 0, quiet: 0 } });
     const node = nodes.get(name);
     node.counts[row.status]++;
-    node.rows.push({ ...row, brief: shortLine(row, titles.get(activityKey(row.topic, row.item))) });
+    node.rows.push({ ...row, brief: shortLine(row, titles.get(activityKey(row.topic, row.item || row.id))) });
   }
   const place = node => node.name === "Разовые исполнители" ? 2 : node.name.endsWith("-dot") ? 0 : 1;
   return [...nodes.values()].sort((a, b) => place(a) - place(b) || b.counts.active - a.counts.active ||
