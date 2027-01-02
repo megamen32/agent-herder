@@ -32,6 +32,15 @@ pub(super) fn state_path() -> PathBuf {
     dir.join("session-autostart.json")
 }
 
+pub(super) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
 pub(super) fn now_iso() -> String {
     chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -97,6 +106,25 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_the_limit_saves_its_previous_cutoff_with_the_new_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("session-autostart.json");
+        fs::write(&path, br#"{"version":8,"enabled":true,"sessions":[],"recoverWithinMinutes":60}"#).unwrap();
+        let at = 10 * 60 * 60_000u64;
+        update(&path, |file| {
+            let previous = file.recover_within_minutes;
+            let options = model::GlobalOptions {
+                enabled: None, wait_for_quota: None, fallback_for_quota: None,
+                recover_within_minutes: Some(90),
+            };
+            Ok(model::remember_expired(model::set_global(file, &options), previous, at))
+        }).expect("write");
+        let saved = load(&path).expect("read back").file;
+        assert_eq!(saved.recover_within_minutes, 90);
+        assert_eq!(saved.recover_expired_before_ms, Some(at - 60 * 60_000));
+    }
 
     #[test]
     fn update_then_load_round_trips_under_a_private_directory() {

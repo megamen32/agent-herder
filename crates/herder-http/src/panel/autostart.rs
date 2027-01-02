@@ -58,12 +58,14 @@ async fn global_put(body: Bytes) -> Response {
         let body = model::parse_json(&body)?;
         let path = store::state_path();
         let saved = match model::parse_global(&body)? {
-            GlobalPut::Options(options) => {
-                store::update(&path, |file| Ok(model::set_global(file, &options)))?
-            }
-            GlobalPut::Runtime(runtime) => {
-                store::update(&path, |file| Ok(model::set_runtime(file, &runtime)))?
-            }
+            GlobalPut::Options(options) => store::update(&path, |file| {
+                let previous = file.recover_within_minutes;
+                Ok(model::remember_expired(model::set_global(file, &options), previous, store::now_ms()))
+            })?,
+            GlobalPut::Runtime(runtime) => store::update(&path, |file| {
+                let previous = file.recover_within_minutes;
+                Ok(model::remember_expired(model::set_runtime(file, &runtime), previous, store::now_ms()))
+            })?,
         };
         Ok(model::global_view(&saved, true))
     })

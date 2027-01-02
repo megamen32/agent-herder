@@ -153,7 +153,7 @@ export default async function main(args: { instance_ref?: string; parent?: strin
       for (const row of left) covers[row.ref] = batch.find(b => b.session_ref === row.ref)?.last_activity_ms ?? covers[row.ref];
       await state.set("read", covers);
     }
-    if (one.length) await state.set("left", one);
+    await state.set("left", one);
   }
   await report({ left: one });
   return {
