@@ -16,6 +16,15 @@ pub(super) struct Reset {
     pub until: i64,
 }
 
+/// Quota accounting can see busy places, but cannot expand the fallback route.
+pub(super) fn refusal_places(
+    fallback: &[Place], allowed: &[Place], dispatchable: &[Place], is_gpt: impl Fn(&Place) -> bool,
+) -> (Vec<Place>, Vec<Place>) {
+    let eligible: Vec<_> = fallback.iter().filter(|place| allowed.contains(place) && !is_gpt(place)).cloned().collect();
+    let ready = eligible.iter().filter(|place| dispatchable.contains(place)).cloned().collect();
+    (eligible, ready)
+}
+
 /// All accounts reachable by a place must be exhausted. Within an account,
 /// every active blocking window must end; across accounts, the first one suffices.
 pub(super) fn reset(limit: &Value, now_ms: i64) -> Option<i64> {
@@ -74,6 +83,20 @@ pub(super) fn can_wake(channel: &Channel, task: &Task, now_ms: i64) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn refusal_quota_route_keeps_busy_fallbacks_but_not_measurements() {
+        let place = |model| serde_json::from_value::<Place>(json!({"model":model})).unwrap();
+        let (gpt, measure, busy, free, excluded) = (place("gpt"), place("measure"), place("busy"), place("free"), place("excluded"));
+        let (eligible, ready) = refusal_places(
+            &[excluded, gpt.clone(), busy.clone(), free.clone()],
+            &[gpt.clone(), measure.clone(), busy.clone(), free.clone()],
+            &[gpt.clone(), measure, free.clone()],
+            |place| place == &gpt,
+        );
+        assert_eq!(eligible, [busy, free.clone()]);
+        assert_eq!(ready, [free]);
+    }
 
     #[test]
     fn only_a_fully_exhausted_place_has_a_reset() {

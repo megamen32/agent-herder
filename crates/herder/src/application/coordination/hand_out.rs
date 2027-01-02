@@ -262,7 +262,6 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let known_quota = if planner { vec![] } else { slots.known_quota(&allowed_route) };
         let candidates: Vec<_> = allowed_route.iter().filter(|place| !known_quota.iter().any(|reset| &reset.place == *place)).cloned().collect();
         let route = if candidates.is_empty() && !known_quota.is_empty() { vec![] } else { slots.fitting(candidates, task.urgent)? };
-        let allowed_away = allowed_route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
         let by_member = slots.by_member(&route);
         if full && !by_member { return None; }
         slots.take(&route);
@@ -273,8 +272,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         planning |= planner;
         // New measurement places are not destinations for a policy-refusal retry.
         let refusal_route = refusal_names.map(|names| worker_models::project_route(models, topic, &names));
-        let away = refusal_route.as_deref().unwrap_or(&route).iter()
-            .filter(|place| !worker_models::gpt(models, place) && route.contains(place)).cloned().collect();
+        let (allowed_away, away) = quota::refusal_places(refusal_route.as_deref().unwrap_or(&allowed_route),
+            &allowed_route, &route, |place| worker_models::gpt(models, place));
         let router = if !planner && task.kind.is_none() {
             let prompt = router_prompt(models, task);
             let configured = models.router.as_ref();
