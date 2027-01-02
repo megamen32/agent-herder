@@ -95,8 +95,10 @@ class Node:
                  "cwd": str(self.root), "ahap_env": {"AHAP_ZCODE_TRANSPORT": "official-server", "AHAP_ZCODE_CWD": str(self.root)},
                  "fleet_peers": [{"host": peer.root.name, "instance": peer.root.name, "harness": "zcode",
                                   "endpoint": "", "mesh_peer": peer.key}]}
-        seed.pop("profile_seed", None)
-        config = protected / "owner.json"
+        # Each binary's own bootstrap chooses its authority directory. The
+        # trusted profile is required to be a sibling of the database and gate;
+        # do not weaken that check or substitute the candidate's layout.
+        config = Path(seed.pop("profile_seed")).parent / "profile.json"
         config.write_text(json.dumps({**seed, "owner": owner}))
         config.chmod(0o600)
         self.port = free_port()
